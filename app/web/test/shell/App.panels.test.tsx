@@ -76,7 +76,7 @@ async function mount(panelPort: MemoryPanelPort, hostsPort: MemoryHostsPort = ho
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   return layoutPort;
 }
 

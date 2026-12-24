@@ -30,6 +30,8 @@ import { TerminalPanel } from '../panels/TerminalPanel';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
+import { AskButton, RequestThread } from '../panels/RequestThread';
+import type { PanelThreads } from './usePanelThreads';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
 
@@ -130,6 +132,8 @@ interface TileTreeProps {
   pageAttempts?: ReadonlyMap<string, PageAttempts> | null;
   panelPort?: PanelPort;
   openUrlPort?: OpenUrlPort;
+  /** The request threads of the space's panels, drawn under each. */
+  threads?: PanelThreads | undefined;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
   onPinPanel?: (panel: string) => void;
   /** Asked for by the Review and approve button of an untrusted plugin panel. */
@@ -363,6 +367,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     pageAttempts,
     panelPort,
     openUrlPort,
+    threads,
     onCloseTab,
     onPinPanel,
     onReviewApprove,
@@ -393,6 +398,11 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
         : null
       : terminalTabEntry(id, terminalTabs);
   const activeEntry = active === null ? null : terminalEntry(active);
+  // The thread hangs on the panel a tile shows, never on a terminal tab.
+  const threaded =
+    threads !== undefined && space !== null && active !== null && activeEntry === null
+      ? { threads, space, panel: active }
+      : null;
   const source = drag.drag?.source;
   const tileDragged = source?.kind === 'tile' && source.tile === node.id;
   const tabDragged = (panel: string): true | undefined =>
@@ -511,6 +521,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           })}
         </div>
         <div className="tile-actions">
+          {threaded !== null && panelEntry(list, threaded.panel).kind === 'listed' && (
+            <AskButton key={threaded.panel} {...threaded} disabledTitle={offlineTitle} />
+          )}
           {panelPort !== undefined && onAddPanel !== undefined && (
             <button
               type="button"
@@ -619,6 +632,14 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           })()
         )}
       </div>
+      {threaded !== null && (
+        <RequestThread
+          key={`${spaceKeyId(threaded.space)}/${threaded.panel}`}
+          {...threaded}
+          title={tabLabel(list, threaded.panel)}
+          offline={offlineTitle ?? (panels?.connected === false ? 'Reconnecting' : null)}
+        />
+      )}
     </div>
   );
 }

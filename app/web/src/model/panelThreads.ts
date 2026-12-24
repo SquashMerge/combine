@@ -51,6 +51,9 @@ export interface PanelThread {
   requests: PanelRequest[];
 }
 
+/** The most UTF-8 bytes a request or an answer holds. */
+export const REQUEST_MAX_BYTES = 8192;
+
 /** A new request, or with `replyTo` the answer to that request's question. `terminal` picks the agent. */
 export interface NewPanelRequest {
   space: string;
@@ -164,7 +167,12 @@ export interface RequestView {
   agentSelect: boolean;
   buttons: ThreadButton[];
   disabled: boolean;
+  urgency: Urgency;
 }
+
+/** Which request a collapsed thread shows first: a question, then a problem, then work under way. */
+export const URGENCY = { question: 0, problem: 1, working: 2, quiet: 3 } as const;
+export type Urgency = (typeof URGENCY)[keyof typeof URGENCY];
 
 const ANSWER: ThreadButton = { action: 'answer', label: 'Answer' };
 const SEND: ThreadButton = { action: 'send', label: 'Send' };
@@ -175,15 +183,18 @@ function view(
   label: string,
   note: string | null,
   buttons: ThreadButton[],
-  extra: { spinner?: boolean; agentSelect?: boolean } = {},
+  extra: { spinner?: boolean; agentSelect?: boolean; urgency?: Urgency } = {},
 ): RequestView {
-  return { label, note, buttons, spinner: false, agentSelect: false, disabled: false, ...extra };
+  const urgency = URGENCY.quiet;
+  return { label, note, buttons, spinner: false, agentSelect: false, disabled: false, urgency, ...extra };
 }
 
 /** The user's last message on a request, whose delivery says how far the request got. */
 function lastAsked(request: PanelRequest) {
   return [...request.messages].reverse().find((message) => message.from === 'user');
 }
+
+const PROBLEM = { urgency: URGENCY.problem };
 
 const FINISHED_LABEL = { done: 'Done', error: "Couldn't do it", closed: 'Closed' } as const;
 
@@ -198,27 +209,28 @@ function queuedView(thread: PanelThread): RequestView {
   const agent = thread.agent?.app ?? 'The agent';
   switch (thread.hold) {
     case 'no_agent':
-      return view('Waiting for an agent', 'Choose one to send it', [SEND, CLOSE], { agentSelect: true });
+      return view('Waiting for an agent', 'Choose one to send it', [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
     case 'panel_unavailable':
-      return view('Waiting to send', "Combine can't read this panel now", [CLOSE]);
+      return view('Waiting to send', "Combine can't read this panel now", [CLOSE], PROBLEM);
     case 'blocked':
-      return view('Waiting to send', `${agent} is waiting for an answer in its terminal`, [CLOSE]);
+      return view('Waiting to send', `${agent} is waiting for an answer in its terminal`, [CLOSE], PROBLEM);
     case 'not_saved':
-      return view('Waiting to send', "Combine can't save this request. It keeps trying.", [CLOSE]);
+      return view('Waiting to send', "Combine can't save this request. It keeps trying.", [CLOSE], PROBLEM);
     case 'busy':
     case null:
       return view('Sending…', null, []);
     case 'gone':
       return view('Not sent', "The agent's terminal is gone. Choose another agent.", [SEND, CLOSE], {
         agentSelect: true,
+        ...PROBLEM,
       });
     case 'other_program':
-      return view('Not sent', 'Another program runs in that terminal now', [SEND, CLOSE], { agentSelect: true });
+      return view('Not sent', 'Another program runs in that terminal now', [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
     case 'old':
       return view('Not sent', 'Written over a day ago', [
         { action: 'send', label: thread.agent === null ? 'Send' : `Send to ${thread.agent.app}` },
         CLOSE,
-      ]);
+      ], PROBLEM);
   }
 }
 
@@ -235,19 +247,20 @@ function sentView(
 ): RequestView {
   const terminal = terminals.find((entry) => entry.id === agent?.terminal);
   if (agent === null || terminal === undefined || agentGone(agent, terminals)) {
-    return view('The agent is gone', null, [SEND_AGAIN, CLOSE], { agentSelect: true });
+    return view('The agent is gone', null, [SEND_AGAIN, CLOSE], { agentSelect: true, ...PROBLEM });
   }
   const working = request.phase === 'working';
   const label = working ? 'Working' : `Sent to ${agent.app}`;
-  const spinner = { spinner: working };
+  const spinner = { spinner: working, urgency: working ? URGENCY.working : URGENCY.quiet };
+  const problem = { spinner: working, ...PROBLEM };
   const status = terminal.agent?.state ?? 'unknown';
   switch (status) {
     case 'blocked':
-      return view(label, `${agent.app} is waiting in its terminal`, [CLOSE], spinner);
+      return view(label, `${agent.app} is waiting in its terminal`, [CLOSE], problem);
     case 'error':
-      return view(label, `${agent.app} reports an error in its terminal`, [SEND_AGAIN, CLOSE], spinner);
+      return view(label, `${agent.app} reports an error in its terminal`, [SEND_AGAIN, CLOSE], problem);
     case 'unknown':
-      return view(label, `${agent.app}'s status is unknown: look at its terminal`, [SEND_AGAIN, CLOSE], spinner);
+      return view(label, `${agent.app}'s status is unknown: look at its terminal`, [SEND_AGAIN, CLOSE], problem);
     case 'idle':
     case 'done': {
       if (terminal.idleSinceMs === undefined || nowMs - terminal.idleSinceMs < IDLE_UNANSWERED_MS) break;
@@ -257,12 +270,22 @@ function sentView(
         'No answer yet',
         `${agent.app} is idle. If its Combine tools stopped working, restart its Combine MCP server.`,
         [SEND_AGAIN, CLOSE],
+        PROBLEM,
       );
     }
     case 'working':
       break;
   }
   return view(label, working ? request.progress : null, [CLOSE], spinner);
+}
+
+export function isUnfinished(request: PanelRequest): boolean {
+  return request.phase !== 'done' && request.phase !== 'error' && request.phase !== 'closed';
+}
+
+/** How many requests hold a message that the next send naming an agent takes with it. */
+export function waitingRequests(requests: readonly PanelRequest[]): number {
+  return requests.filter((request) => isUnfinished(request) && lastAsked(request)?.delivery === 'queued').length;
 }
 
 function onlineView(
@@ -279,7 +302,7 @@ function onlineView(
       .reverse()
       .find((message) => message.from === 'agent' && message.kind === 'question');
     const by = question?.from === 'agent' ? question.by : null;
-    return view(`${by?.app ?? 'The agent'} asks`, question?.text ?? null, [ANSWER, CLOSE]);
+    return view(`${by?.app ?? 'The agent'} asks`, question?.text ?? null, [ANSWER, CLOSE], { urgency: URGENCY.question });
   }
   const asked = lastAsked(request);
   switch (asked?.delivery) {
@@ -292,7 +315,7 @@ function onlineView(
         'May not have arrived',
         "Check the agent's terminal first: it may have been typed",
         [SEND_AGAIN, CLOSE],
-        { agentSelect: thread.hold === 'gone' || agentGone(thread.agent, terminals) },
+        { agentSelect: thread.hold === 'gone' || agentGone(thread.agent, terminals), ...PROBLEM },
       );
     default:
       return sentView(request, thread.agent, terminals, nowMs);

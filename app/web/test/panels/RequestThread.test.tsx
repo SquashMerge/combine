@@ -1,0 +1,473 @@
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
+import type { HoldReason, PanelRequest, PanelThread, ThreadMessage, ThreadPhase, ThreadTerminal } from '../../src/model/panelThreads';
+import type { SpaceKey } from '../../src/model/space';
+import { AskButton, RequestThread } from '../../src/panels/RequestThread';
+import { THREAD_SWEEP_MS, ThreadStore, type PanelThreads, type ThreadSpace } from '../../src/shell/usePanelThreads';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+
+const SPACE: SpaceKey = { hostId: 'host-1' as HostId, path: '/work' };
+const T8 = 'hc:t8' as TermId;
+const T9 = 'hc:t9' as TermId;
+const AGENT = { terminal: T8, app: 'codex' };
+
+type Delivery = Extract<ThreadMessage, { from: 'user' }>['delivery'];
+type State = NonNullable<ThreadTerminal['agent']>['state'];
+
+const user = (delivery: Delivery, text = 'Rerun the tests'): ThreadMessage =>
+  ({ from: 'user', text, atMs: 1, queuedMs: 1, delivery });
+const agent = (kind: 'reply' | 'question' | 'done', text: string, proven = true): ThreadMessage =>
+  ({ from: 'agent', text, atMs: 2, kind, by: proven ? AGENT : null });
+
+function request(phase: ThreadPhase, messages: ThreadMessage[], patch: Partial<PanelRequest> = {}): PanelRequest {
+  return { id: '1' as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages, createdMs: 1, updatedMs: 2, ...patch };
+}
+
+const thread = (requests: PanelRequest[], hold: HoldReason | null = null, bound: PanelThread['agent'] = AGENT): PanelThread =>
+  ({ agent: bound, hold, requests });
+
+function terminal(id: TermId, state: State, idleSinceMs?: number): ThreadTerminal {
+  return {
+    id,
+    state: 'running',
+    agent: { state, word: null, kind: null, progress: null, msg: null, turn: '1' as DecimalU64 },
+    ...(idleSinceMs === undefined ? {} : { idleSinceMs }),
+  };
+}
+
+function mount({ offline = null, asks = false }: { offline?: string | null; asks?: boolean } = {}) {
+  const port = new MemoryPanelPort();
+  const store = new ThreadStore(port);
+  const offered: ThreadSpace = {
+    terminals: [terminal(T8, 'working'), terminal(T9, 'working')],
+    agents: [{ id: T8, name: 'codex' }, { id: T9, name: 'claude' }],
+    session: { connectionNumber: '1' as DecimalU64, instance: 'core-a' },
+    instance: 'core-a',
+    lastAgent: T9,
+  };
+  const threads: PanelThreads = { store, space: () => offered };
+  const tree = (why: string | null) => (
+    <div className="tile">
+      {!asks && <AskButton threads={threads} space={SPACE} panel="p" />}
+      <RequestThread threads={threads} space={SPACE} panel="p" title="Flow" offline={why} asks={asks} />
+    </div>
+  );
+  const view = render(tree(offline));
+  const redraw = (why: string | null = offline) => view.rerender(tree(why));
+  /** The host pushes the panel's thread. */
+  const push = (next: PanelThread | null) =>
+    act(() => store.receive({ kind: 'thread', hostId: 'host-1', nativeSession: '1' as DecimalU64, space: '/work', panel: 'p', thread: next }));
+  return { port, store, offered, push, redraw };
+}
+
+const summary = () => screen.getByTestId('thread-summary');
+const box = () => screen.queryByTestId('thread-text') as HTMLTextAreaElement | null;
+const field = () => screen.getByTestId('thread-text') as HTMLTextAreaElement;
+const selects = () => screen.queryAllByTestId('thread-agent') as HTMLSelectElement[];
+const select = () => screen.getByTestId('thread-agent') as HTMLSelectElement;
+const chosen = () => select().selectedOptions[0]?.textContent;
+const sendButton = () => screen.getByTestId('thread-send');
+const off = (element: Element) => element.getAttribute('aria-disabled') === 'true';
+const ask = () => fireEvent.click(screen.getByRole('button', { name: /^(Ask about this panel|Ask)$/ }));
+const show = () => fireEvent.click(screen.getByRole('button', { name: 'Show requests' }));
+const type = (text: string) => fireEvent.change(field(), { target: { value: text } });
+const cmdEnter = (over: object = {}) => fireEvent.keyDown(field(), { key: 'Enter', metaKey: true, ...over });
+const row = () => screen.getByTestId('thread-request');
+const rowButtons = () => within(row()).queryAllByRole('button').map((button) => button.textContent);
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe('what a request says', () => {
+  const sent = [user('sent')];
+  const queued = [user('queued')];
+  const working = { progress: 'Reading the log' };
+  const cases: [string, PanelThread, State | 'gone', string, string | null, string[]][] = [
+    ['done', thread([request('done', [user('sent'), agent('done', 'Reran.')])]), 'working', 'Done', 'Reran.', []],
+    ['failed, never sent', thread([request('error', queued, { reached: false })]), 'working', "Couldn't do it", 'Not sent', []],
+    ['closed', thread([request('closed', sent)]), 'working', 'Closed', 'Rerun the tests', []],
+    ['done over unsure', thread([request('done', [user('unsure'), agent('done', 'Reran.')])]), 'working', 'Done', 'Reran.', []],
+    ['a question', thread([request('waiting', [user('sent'), agent('question', 'Which?')])]), 'working', 'codex asks', 'Which?', ['Answer', 'Close']],
+    ['an unproven question', thread([request('waiting', [user('sent'), agent('question', 'Which?', false)])]), 'working', 'The agent asks', 'Which?', ['Answer', 'Close']],
+    ['a question over unsure', thread([request('waiting', [user('sent'), agent('question', 'Which?'), user('unsure')])]), 'working', 'codex asks', 'Which?', ['Answer', 'Close']],
+    ['no agent', thread([request('open', queued)], 'no_agent', null), 'working', 'Waiting for an agent', 'Choose one to send it', ['Send', 'Close']],
+    ['panel unavailable', thread([request('open', queued)], 'panel_unavailable'), 'working', 'Waiting to send', "Combine can't read this panel now", ['Close']],
+    ['blocked', thread([request('open', queued)], 'blocked'), 'working', 'Waiting to send', 'codex is waiting for an answer in its terminal', ['Close']],
+    ['not saved', thread([request('open', queued)], 'not_saved'), 'working', 'Waiting to send', "Combine can't save this request. It keeps trying.", ['Close']],
+    ['busy', thread([request('open', queued)], 'busy'), 'working', 'Sending…', null, []],
+    ['queued', thread([request('open', queued)]), 'working', 'Sending…', null, []],
+    ['gone', thread([request('open', queued)], 'gone'), 'working', 'Not sent', "The agent's terminal is gone. Choose another agent.", ['Send', 'Close']],
+    ['other program', thread([request('open', queued)], 'other_program'), 'working', 'Not sent', 'Another program runs in that terminal now', ['Send', 'Close']],
+    ['old', thread([request('open', queued)], 'old'), 'working', 'Not sent', 'Written over a day ago', ['Send to codex', 'Close']],
+    ['sending', thread([request('open', [user('sending')])]), 'working', 'Sending…', null, []],
+    ['unsure', thread([request('open', [user('unsure')])]), 'working', 'May not have arrived', "Check the agent's terminal first: it may have been typed", ['Send again', 'Close']],
+    ['terminal gone, sent', thread([request('open', sent)]), 'gone', 'The agent is gone', null, ['Send again', 'Close']],
+    ['terminal gone, working', thread([request('working', sent, working)]), 'gone', 'The agent is gone', null, ['Send again', 'Close']],
+    ['sent', thread([request('open', sent)]), 'working', 'Sent to codex', null, ['Close']],
+    ['working', thread([request('working', sent, working)]), 'working', 'Working', 'Reading the log', ['Close']],
+    ['blocked, sent', thread([request('open', sent)]), 'blocked', 'Sent to codex', 'codex is waiting in its terminal', ['Close']],
+    ['blocked, working', thread([request('working', sent, working)]), 'blocked', 'Working', 'codex is waiting in its terminal', ['Close']],
+    ['error, sent', thread([request('open', sent)]), 'error', 'Sent to codex', 'codex reports an error in its terminal', ['Send again', 'Close']],
+    ['error, working', thread([request('working', sent, working)]), 'error', 'Working', 'codex reports an error in its terminal', ['Send again', 'Close']],
+    ['unknown, sent', thread([request('open', sent)]), 'unknown', 'Sent to codex', "codex's status is unknown: look at its terminal", ['Send again', 'Close']],
+    ['unknown, working', thread([request('working', sent, working)]), 'unknown', 'Working', "codex's status is unknown: look at its terminal", ['Send again', 'Close']],
+  ];
+
+  it.each(cases)('%s', (_name, pushed, state, label, note, buttons) => {
+    const app = mount();
+    app.offered.terminals = state === 'gone' ? [] : [terminal(T8, state)];
+    app.push(pushed);
+    expect(summary().querySelector('strong')?.textContent).toBe(label);
+    expect(summary().querySelector('.request-note')?.textContent ?? null).toBe(note);
+    expect(summary().querySelector('.request-spinner') !== null).toBe(label === 'Working');
+    show();
+    // The open list says the rest, so the line above keeps only the state.
+    expect(summary().textContent).toBe(label);
+    expect(row().querySelector('strong')?.textContent).toBe(label);
+    expect(rowButtons()).toEqual(buttons);
+  });
+
+  it('is Working until the agent has been idle for 30 s, then has no answer yet', () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const app = mount();
+    // Idle for long before the request: the 30 s count from the last thing heard about it.
+    app.offered.terminals = [terminal(T8, 'idle', 0)];
+    app.push(thread([request('working', [user('sent')], { progress: 'Reading the log' })]));
+    act(() => vi.advanceTimersByTime(29_999));
+    expect(summary().textContent).toBe('WorkingReading the log');
+    act(() => vi.advanceTimersByTime(1));
+    expect(summary().querySelector('strong')?.textContent).toBe('No answer yet');
+    // The same thread pushed again is not news.
+    app.push(thread([request('working', [user('sent')], { progress: 'Reading the log' })]));
+    expect(summary().querySelector('strong')?.textContent).toBe('No answer yet');
+  });
+
+  it('keeps the label and turns everything off offline', () => {
+    const app = mount({ offline: 'Host disconnected' });
+    app.push(thread([request('open', [user('unsure')])]));
+    expect(summary().textContent).toBe('May not have arrivedHost disconnected');
+    show();
+    const buttons = within(row()).getAllByRole('button');
+    expect(buttons.every(off)).toBe(true);
+    for (const button of buttons) fireEvent.click(button);
+    expect(app.port.threadActions).toHaveLength(0);
+    // The text can still be written, so that nothing typed is lost.
+    ask();
+    type('Again?');
+    expect(off(sendButton())).toBe(true);
+    cmdEnter();
+    expect(app.port.threadRequests).toHaveLength(0);
+  });
+
+  it('speaks for the most urgent request and counts the rest', () => {
+    const app = mount();
+    const of = (id: string, phase: ThreadPhase, messages: ThreadMessage[]) =>
+      request(phase, messages, { id: id as DecimalU64, createdMs: Number(id), updatedMs: Number(id) });
+    app.push(thread([
+      of('1', 'waiting', [user('sent'), agent('question', 'Which?')]),
+      of('2', 'open', [user('unsure')]),
+      of('3', 'working', [user('sent')]),
+    ]));
+    expect(summary().textContent).toBe('codex asksWhich?+2 more');
+    app.push(thread([of('2', 'open', [user('unsure')]), of('3', 'working', [user('sent')])]));
+    expect(summary().querySelector('strong')?.textContent).toBe('May not have arrived');
+    app.push(thread([of('1', 'done', [user('sent'), agent('done', 'First.')]), of('2', 'done', [user('sent'), agent('done', 'Second.')])]));
+    expect(summary().textContent).toBe('DoneSecond.');
+    // A push never opens the list or the box.
+    expect(screen.queryByTestId('thread-request')).toBeNull();
+    expect(box()).toBeNull();
+  });
+
+  it('lists a waiting question before newer requests, and Ask starts a new request below the list', () => {
+    const app = mount();
+    const of = (id: string, phase: ThreadPhase, messages: ThreadMessage[]) =>
+      request(phase, messages, { id: id as DecimalU64, createdMs: Number(id), updatedMs: Number(id) });
+    app.push(thread([
+      of('1', 'waiting', [user('sent'), agent('question', 'Which?')]),
+      of('2', 'open', [user('sent', 'Second')]),
+      of('3', 'working', [user('sent', 'Third')]),
+    ]));
+    show();
+    const rows = () => screen.getAllByTestId('thread-request').map((item) => item.querySelector('strong')?.textContent);
+    expect(rows()).toEqual(['codex asks', 'Working', 'Sent to codex']);
+    expect(box()).toBeNull();
+    ask();
+    expect(screen.getByText('New request')).toBeTruthy();
+    expect(field().getAttribute('aria-label')).toBe('Request about Flow');
+    const list = screen.getByRole('list', { name: 'Requests' });
+    expect(list.compareDocumentPosition(field()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(within(screen.getAllByTestId('thread-request')[0]!).getByRole('button', { name: 'Answer' }));
+    expect(screen.getByText('Your answer')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Hide requests' }));
+    expect(screen.getByText('Your answer to: Which?')).toBeTruthy();
+  });
+
+  it.each([
+    ['has gone', thread([request('open', [user('unsure')])])],
+    ['was never picked', thread([request('open', [user('unsure')])], null, null)],
+  ])('leaves Send again off until an agent is chosen when the one it went to %s', async (_name, pushed) => {
+    const app = mount();
+    app.offered.terminals = [terminal(T9, 'working')];
+    app.offered.agents = [{ id: T9, name: 'claude' }];
+    app.push(pushed);
+    show();
+    expect(chosen()).toBe('Choose an agent');
+    const again = within(row()).getByRole('button', { name: 'Send again' });
+    expect(off(again)).toBe(true);
+    fireEvent.click(again);
+    expect(app.port.threadActions).toHaveLength(0);
+    fireEvent.change(select(), { target: { value: T9 } });
+    fireEvent.click(again);
+    expect(app.port.threadActions[0]?.action).toEqual({ type: 'send', requests: ['1'], terminal: T9 });
+  });
+
+  it('draws what an agent wrote as typed', () => {
+    const app = mount();
+    const text = '<img src=x onerror=alert(1)> **bold** [link](http://x)\nsecond line';
+    app.push(thread([request('open', [user('sent'), agent('reply', text)])]));
+    show();
+    const message = row().querySelector('[data-author="agent"]') as HTMLElement;
+    expect(message.textContent).toBe(`codex${text}`);
+    expect(message.querySelector('img, a, strong')).toBeNull();
+  });
+
+  it('drops a thread that a new watch doesn’t push again, and never one it does', () => {
+    vi.useFakeTimers();
+    const app = mount();
+    const watched = () => act(() => app.store.receive({
+      kind: 'list', hostId: 'host-1', nativeSession: '1' as DecimalU64, request: '4' as DecimalU64,
+      list: { space: '/work', panels: [], closedPanels: [], skipped: [], error: null },
+    }));
+    const stored = thread([request('open', [user('sent')])]);
+    app.push(stored);
+    watched();
+    app.push(stored);
+    act(() => vi.advanceTimersByTime(THREAD_SWEEP_MS));
+    expect(screen.queryByTestId('request-thread')).not.toBeNull();
+    watched();
+    act(() => vi.advanceTimersByTime(THREAD_SWEEP_MS - 1));
+    expect(screen.queryByTestId('request-thread')).not.toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByTestId('request-thread')).toBeNull();
+    // A host lost in between leaves what was last heard, to be drawn offline.
+    app.push(stored);
+    watched();
+    act(() => app.store.receive({ kind: 'disconnected', hostId: 'host-1', nativeSession: '1' as DecimalU64 }));
+    act(() => vi.advanceTimersByTime(THREAD_SWEEP_MS));
+    expect(screen.queryByTestId('request-thread')).not.toBeNull();
+  });
+
+  it('keeps an earlier thread off the screen until there is something to show', () => {
+    const app = mount();
+    expect(screen.queryByTestId('request-thread')).toBeNull();
+    app.push(thread([request('open', [user('sent')])]));
+    expect(screen.getByRole('region', { name: 'Requests on Flow' })).toBeTruthy();
+    app.push(null);
+    expect(screen.queryByTestId('request-thread')).toBeNull();
+  });
+});
+
+describe('the box', () => {
+  it('takes the focus on Ask, and gives it back on Escape, but not during composition', () => {
+    const app = mount();
+    const button = screen.getByRole('button', { name: 'Ask about this panel' });
+    ask();
+    expect(document.activeElement).toBe(field());
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    type('Half a');
+    fireEvent.keyDown(field(), { key: 'Escape', isComposing: true });
+    expect(box()).not.toBeNull();
+    const beyond = vi.fn();
+    window.addEventListener('keydown', beyond);
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    window.removeEventListener('keydown', beyond);
+    expect(box()).toBeNull();
+    expect(beyond).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(button);
+    ask();
+    expect(field().value).toBe('Half a');
+    // A push redraws the box and takes no focus.
+    act(() => button.focus());
+    app.push(thread([request('open', [user('sent')])]));
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('starts at the bound agent, else the last-focused one, else no agent', () => {
+    const bound = mount();
+    bound.push(thread([], null, AGENT));
+    ask();
+    expect(chosen()).toBe('codex');
+    cleanup();
+    mount();
+    ask();
+    expect(chosen()).toBe('claude');
+    cleanup();
+    const none = mount();
+    none.offered.agents = [];
+    none.offered.lastAgent = null;
+    ask();
+    expect(chosen()).toBe('No agent yet');
+  });
+
+  it.each<[string, PanelThread['agent']]>([
+    ['No agent yet', null],
+    ['codex (gone)', AGENT],
+  ])('with %s selected sends no terminal', (label, bound) => {
+    const app = mount();
+    app.offered.agents = [];
+    app.offered.lastAgent = null;
+    if (bound !== null) app.push(thread([], null, bound));
+    ask();
+    expect(chosen()).toBe(label);
+    type('Why?');
+    expect(screen.getByText('The request waits until an agent is chosen.')).toBeTruthy();
+    expect(off(sendButton())).toBe(false);
+    cmdEnter();
+    expect(app.port.threadRequests[0]?.request).toEqual({ space: '/work', panel: 'p', text: 'Why?' });
+  });
+
+  it.each([
+    ['leaves the space', (offered: ThreadSpace) => { offered.agents = [{ id: T8, name: 'codex' }]; }],
+    ['belongs to another backend instance', (offered: ThreadSpace) => { offered.instance = 'core-b'; }],
+  ])('goes to Choose an agent when the chosen one %s, and keeps the draft', (_name, change) => {
+    const app = mount();
+    ask();
+    type('Why?');
+    change(app.offered);
+    app.redraw();
+    expect(chosen()).toBe('Choose an agent');
+    expect(off(sendButton())).toBe(true);
+    cmdEnter();
+    expect(app.port.threadRequests).toHaveLength(0);
+    expect(field().value).toBe('Why?');
+    fireEvent.change(select(), { target: { value: T8 } });
+    expect(off(sendButton())).toBe(false);
+  });
+
+  it('says how many waiting requests go along when it names an agent', () => {
+    const app = mount();
+    const waiting = (id: string) => request('open', [user('queued')], { id: id as DecimalU64 });
+    app.push(thread([waiting('1'), waiting('2')], 'gone'));
+    ask();
+    fireEvent.change(select(), { target: { value: T8 } });
+    expect(screen.getByText('Also sends 2 waiting requests')).toBeTruthy();
+    fireEvent.change(select(), { target: { value: T9 } });
+    expect(screen.getByText('Also sends 2 waiting requests')).toBeTruthy();
+    app.offered.agents = [];
+    app.redraw();
+    fireEvent.change(select(), { target: { value: '' } });
+    expect(screen.queryByText(/Also sends/)).toBeNull();
+  });
+
+  it('sends once while a send is out, with the text read-only and the buttons off', async () => {
+    const app = mount();
+    app.push(thread([request('open', [user('unsure')])]));
+    ask();
+    show();
+    type('Why?');
+    cmdEnter({ repeat: true });
+    expect(app.port.threadRequests).toHaveLength(0);
+    cmdEnter({ isComposing: true });
+    expect(app.port.threadRequests).toHaveLength(0);
+    cmdEnter();
+    cmdEnter();
+    fireEvent.click(sendButton());
+    for (const button of within(row()).getAllByRole('button')) fireEvent.click(button);
+    expect(app.port.threadRequests).toHaveLength(1);
+    expect(app.port.threadActions).toHaveLength(0);
+    expect(app.port.threadRequests[0]).toMatchObject({
+      request: { space: '/work', panel: 'p', text: 'Why?', terminal: T8 },
+      expected: { connectionNumber: '1', instance: 'core-a' },
+    });
+    expect(field().readOnly).toBe(true);
+    expect(off(sendButton())).toBe(true);
+    expect(within(row()).getAllByRole('button').every(off)).toBe(true);
+    await act(async () => app.port.threadRequests[0]?.resolve('2' as DecimalU64));
+    expect(field().readOnly).toBe(false);
+    expect(field().value).toBe('');
+    expect(within(row()).getAllByRole('button').some(off)).toBe(false);
+  });
+
+  it('keeps the draft and says why when the host refuses', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    fireEvent.click(sendButton());
+    await act(async () => app.port.threadRequests[0]?.reject(new Error('That panel is closed.')));
+    expect(screen.getByRole('alert').textContent).toBe('That panel is closed.');
+    expect(field().value).toBe('Why?');
+    type('Why now?');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('answers a question, and says when it was answered elsewhere', () => {
+    const app = mount();
+    const asked = request('waiting', [user('sent'), agent('question', 'Which?')], { id: '7' as DecimalU64 });
+    app.push(thread([asked]));
+    show();
+    fireEvent.click(within(row()).getByRole('button', { name: 'Answer' }));
+    expect(document.activeElement).toBe(field());
+    expect(field().getAttribute('aria-label')).toBe('Answer about Flow');
+    type('All');
+    cmdEnter();
+    expect(app.port.threadRequests[0]?.request).toMatchObject({ replyTo: '7', text: 'All', terminal: T8 });
+    cleanup();
+    const other = mount();
+    other.push(thread([asked]));
+    show();
+    fireEvent.click(within(row()).getByRole('button', { name: 'Answer' }));
+    type('All');
+    other.push(thread([request('working', [user('sent'), agent('question', 'Which?'), user('sent', 'Some')], { id: '7' as DecimalU64 })]));
+    expect(screen.getByText('That question was already answered.')).toBeTruthy();
+    expect(off(sendButton())).toBe(true);
+    expect(field().value).toBe('All');
+    // Ask makes it a new request, with the same text.
+    ask();
+    expect(off(sendButton())).toBe(false);
+  });
+
+  it('turns Send off over 8192 bytes and for blank text', () => {
+    mount();
+    ask();
+    type('  \n ');
+    expect(off(sendButton())).toBe(true);
+    type('é'.repeat(4096));
+    expect(off(sendButton())).toBe(false);
+    type(`${'é'.repeat(4096)}.`);
+    expect(off(sendButton())).toBe(true);
+    expect(screen.getByText('Too long: at most 8192 bytes.')).toBeTruthy();
+  });
+
+  it('sends the row’s action to the agent the row names', async () => {
+    const app = mount();
+    const actions = () => app.port.threadActions.map((sent) => sent.action);
+    const press = async (name: string) => {
+      fireEvent.click(within(row()).getByRole('button', { name }));
+      await act(async () => app.port.threadActions.at(-1)?.resolve());
+    };
+    app.push(thread([request('open', [user('queued')])], 'old'));
+    show();
+    await press('Send to codex');
+    app.push(thread([request('open', [user('unsure')])]));
+    await press('Send again');
+    await press('Close request');
+    // With no agent the row has its own select, and sends nothing until one is picked.
+    app.offered.lastAgent = null;
+    app.push(thread([request('open', [user('queued')])], 'no_agent', null));
+    expect(selects()).toHaveLength(1);
+    expect(chosen()).toBe('Choose an agent');
+    fireEvent.click(within(row()).getByRole('button', { name: 'Send' }));
+    expect(actions()).toHaveLength(3);
+    fireEvent.change(select(), { target: { value: T9 } });
+    await press('Send');
+    expect(actions()).toEqual([
+      { type: 'send', requests: [], terminal: T8 },
+      { type: 'send', requests: ['1'], terminal: T8 },
+      { type: 'close', id: '1' },
+      { type: 'send', requests: [], terminal: T9 },
+    ]);
+  });
+});

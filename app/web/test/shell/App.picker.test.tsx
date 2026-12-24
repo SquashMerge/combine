@@ -88,7 +88,7 @@ async function setup(options: { readOnly?: boolean } = {}) {
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   act(() => layoutPort.push(HOST_A, layoutOf(options.readOnly ?? false)));
   act(() => panelPort.emit(listEvent()));
   act(() => panelPort.emitSpacePlugins(HOST_A, listing));

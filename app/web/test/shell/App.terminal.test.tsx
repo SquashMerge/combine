@@ -111,7 +111,7 @@ async function mountApp({ hosts = hostsOf(), state = stored(), layout, panelPort
     />,
   );
   await waitFor(() => expect(layoutPort.listenerCount()).toBe(1));
-  if (panelPort !== undefined) await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  if (panelPort !== undefined) await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
   act(() => layoutPort.push(HOST_A, layout ?? defaultLayoutSnapshot(PATH)));
   await act(async () => {});

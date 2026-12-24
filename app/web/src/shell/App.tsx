@@ -76,6 +76,7 @@ import {
 } from '../model/layoutTabs';
 import { type LayoutTabMarks, NO_TAB_MARKS, markedTabs, nextTabMarks, withoutTabMarks } from '../model/layoutTabMarks';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
+import { isUnfinished } from '../model/panelThreads';
 import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
 import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
@@ -113,6 +114,7 @@ import { busyKey, busyPanelsOf } from './busyPanels';
 import { type CloseOpener, type CloseQuestion, questionStillMatches } from './closeQuestion';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
+import { usePanelThreads, useThreadEntry } from './usePanelThreads';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
 import { DetailModal } from './DetailModal';
 import {
@@ -575,6 +577,7 @@ export function App({
   const [chooser, setChooser] = useState<{ space: SpaceKey; tile: string; keyHeld: boolean; awaitingSplit: boolean } | null>(null);
   // Per space, the terminal of the last tile that gained the focus while showing an agent. In memory only.
   const [lastAgents, setLastAgents] = useState<LastAgents>(new Map());
+  const threads = usePanelThreads(panelPort, snapshot, lastAgents);
   // A tile gained the focus by a click or the keyboard; `n` makes a repeat on the same tile a new gesture.
   const [focusGesture, setFocusGesture] = useState<{ tile: string; n: number } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
@@ -1780,6 +1783,7 @@ export function App({
     confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
       ? confirmClose
       : null;
+  const questionThread = useThreadEntry(threads, shownQuestion?.space ?? null, shownQuestion?.panel ?? null);
   useEffect(() => {
     setConfirmClose((question) =>
       question !== null && !questionStillMatches(panelList, question) ? null : question,
@@ -3065,6 +3069,7 @@ export function App({
           {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0, armDetail) })}
           {...(relatedDetail === undefined ? {} : { relatedDetail })}
           {...(panelPort === undefined ? {} : { panelPort })}
+          threads={threads}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
           {...(createAdapter === undefined ? {} : { createAdapter })}
         />
@@ -3131,6 +3136,7 @@ export function App({
           label={shownQuestion.label}
           lifetime={shownQuestion.lifetime}
           keyHeld={shownQuestion.keyHeld}
+          unfinished={questionThread.thread?.requests.filter(isUnfinished).length ?? 0}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
             setConfirmClose(null);
@@ -3169,6 +3175,7 @@ export function App({
           session={layout.panels?.session ?? 0}
           connected={layout.panels?.connected ?? false}
           port={panelPort}
+          threads={threads}
           busy={busyPanels.has(modalPanel.id)}
           // Pin changes the layout; Close of a scratch panel doesn't, so it works in a read-only one.
           pinBlocked={layoutEditable ? null : READ_ONLY_TITLE}
