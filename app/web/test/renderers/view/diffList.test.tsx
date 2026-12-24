@@ -596,6 +596,27 @@ it('30: copies the side the selection began on through files that are not mounte
   }
 });
 
+it('30: copies two columns with no side to go by as one column does', () => {
+  const patch = ['@@ -1,6 +1,6 @@', ' a', '-b', '-c', '+B', '+C', ' d', '-e', '+E', ' f', ''].join('\n');
+  const each = ['a', 'b', 'c', 'B', 'C', 'd', 'e', 'E', 'f'];
+  const texts = [];
+  for (const width of [1_000, 600]) {
+    geometry({ height: HEIGHT, width, size: (_index, element) => laidOut(element) });
+    const drawn = render(show([file(0, 6, { patch }), file(1, 6, { patch }), file(2, 1)]));
+    expect(row(0).querySelector('[data-layout="two"]') !== null).toBe(width === 1_000);
+    const path = (index: number) => header(index).querySelector('.combine-view__diff-path')!.firstChild!;
+    select(path(0), path(2), 0, 1);
+    texts.push(copied(viewport()));
+    // An end on a line, but in neither of its sides.
+    const line = lineAt(1, 1)!;
+    act(() => { document.getSelection()!.setBaseAndExtent(path(0), 0, line, line.childNodes.length); });
+    expect(copied(viewport())!.split('\n')).toEqual([...each, 'a']);
+    drawn.unmount();
+    vi.restoreAllMocks();
+  }
+  expect(texts).toEqual(Array(2).fill([...each, ...each].join('\n')));
+});
+
 it('30: copies only the lines opened when the selection ends on the button for more', () => {
   sizes();
   render(show([file(0, 600), file(1, 3)]));
