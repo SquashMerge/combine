@@ -47,6 +47,24 @@ export function focusViewRowsControl(collection: HTMLElement): boolean {
   return viewElementIsLive(collection) && collections.get(collection)?.focusControl?.() === true;
 }
 
+/** What the tooltip of the focused element was doing: shown for the focus, or dismissed. */
+export type FocusTooltip = 'shown' | 'dismissed' | undefined;
+
+let givenBack: { tooltip: FocusTooltip } | null = null;
+
+/** Focuses, without scrolling, what had the focus before a newer draw: no act of the user's. */
+export function giveBackFocus(element: HTMLElement, tooltip?: FocusTooltip): void {
+  givenBack = { tooltip };
+  try {
+    element.focus({ preventScroll: true });
+  } finally {
+    givenBack = null;
+  }
+}
+
+/** Set while a `focusin` is one of `giveBackFocus`, which a listener must not take for the user's. */
+export const focusGivenBack = (): { tooltip: FocusTooltip } | null => givenBack;
+
 export function registerViewBoundary(element: Element): () => void {
   boundaries.add(element);
   return () => { boundaries.delete(element); };

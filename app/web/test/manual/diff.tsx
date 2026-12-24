@@ -936,6 +936,104 @@ async function narrowHeader(): Promise<Check> {
   };
 }
 
+/** Tab goes from a file's row into its lines, and Shift+Tab back, without moving the reader. */
+async function tabStays(): Promise<Check> {
+  const stage = await show(BARE, [record(1, 150), record(2, 8), record(3, 150)]);
+  await settleLayout();
+  const list = scroller(stage);
+  const seen: { at: string; into: number; back: number }[] = [];
+  /** Presses Tab as a page can: where nothing stops the key, the engine focuses `next` and scrolls to it. */
+  const tab = async (next: HTMLElement, shiftKey: boolean) => {
+    const from = list.scrollTop;
+    const init = { key: 'Tab', shiftKey, bubbles: true, cancelable: true };
+    if (document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', init))) next.focus();
+    await settle();
+    return document.activeElement === next ? list.scrollTop - from : NaN;
+  };
+  const second = () => parseFloat(fileRow(stage, 1).style.top);
+  for (const [at, index, top] of [['the top', 0, () => 0], ['a short file above', 1, () => second() + 100],
+    ['a short file below', 1, () => second() - 450], ['mid-file', 0, () => 700]] as const) {
+    await scrollTo(list, top());
+    const row = fileRow(stage, index);
+    row.focus({ preventScroll: true });
+    await settle();
+    await scrollTo(list, top());
+    const region = one(row, '[role="region"]');
+    seen.push({ at, into: await tab(region, false), back: await tab(row, true) });
+  }
+  return {
+    name: "Tab from a file's row into its lines, and Shift+Tab back, scroll nothing",
+    pass: seen.every(({ into, back }) => into === 0 && back === 0),
+    measured: seen,
+  };
+}
+
+/** A press with Shift that goes on as a drag extends the selection until the button is let go. */
+async function shiftDrag(width: number): Promise<Check> {
+  const stage = await show(BARE, [record(1, 8), record(2, 8)], false, width);
+  await settleLayout();
+  const text = (index: number, line: number) => all(fileRow(stage, index),
+    '.combine-view__diff-code:not([data-side="old"]) > .combine-view__diff-text')[line]!;
+  const point = (element: HTMLElement) => {
+    const box = element.getBoundingClientRect();
+    return [box.left + 40, box.top + 9] as const;
+  };
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  pressAt(text(0, 0), ...point(text(0, 0)), false);
+  const send = (type: string, element: HTMLElement, buttons: number) => {
+    const [clientX, clientY] = point(element);
+    return element.dispatchEvent(new MouseEvent(type, {
+      bubbles: true, cancelable: true, shiftKey: true, button: 0, buttons, clientX, clientY, detail: 1,
+    }));
+  };
+  send('mousedown', text(0, 2), 1);
+  const seen = [];
+  for (const [index, line] of [[0, 4], [1, 3], [0, 1]] as const) {
+    send('mousemove', text(index, line), 1);
+    seen.push(text(index, line).contains(selection.focusNode));
+  }
+  send('mouseup', text(0, 1), 0);
+  send('mousemove', text(1, 5), 0);
+  const after = text(0, 1).contains(selection.focusNode);
+  const from = text(0, 0).contains(selection.anchorNode);
+  selection.removeAllRanges();
+  return {
+    name: `a Shift-press that goes on as a drag extends the selection until it ends, at ${width}px`,
+    pass: seen.every(Boolean) && after && from,
+    measured: { layout: layouts(stage), seen, after, from },
+  };
+}
+
+/** Code scrolled sideways ends short of the signs, and each side of a change has its bar, clear of the sign. */
+async function edges(width: number): Promise<Check> {
+  const stage = await show(BARE, PAIRS, false, width);
+  await settleLayout();
+  one(fileRow(stage, 0), '.combine-view__diff-scroll').scrollLeft = 200;
+  await settle();
+  const gaps: number[] = [];
+  const bars = new Set<string>();
+  const signs = new Set<string>();
+  for (const row of all(fileRow(stage, 0), '.combine-view__diff-row:not([data-kind="context"])')) {
+    for (const sign of all(row, '.combine-view__diff-sign:not([data-filler])')) {
+      const { side } = sign.dataset;
+      const code = one(row, side === undefined ? '.combine-view__diff-code' : `.combine-view__diff-code[data-side="${side}"]`);
+      const [a, b] = [sign.getBoundingClientRect(), code.getBoundingClientRect()];
+      // Code is cut at its cell's edge.
+      gaps.push(side === 'old' ? a.left - (b.left + code.clientLeft + code.clientWidth) : b.left + code.clientLeft - a.right);
+      const number = side === undefined ? one(row, '.combine-view__diff-num') : one(row, `.combine-view__diff-num[data-side="${side}"]`);
+      bars.add(`${row.dataset.kind} ${side ?? '-'}: ${/3px 0px 0px 0px inset/.test(getComputedStyle(number).boxShadow)}`);
+      if (side !== undefined) signs.add(getComputedStyle(sign).textAlign);
+    }
+  }
+  return {
+    name: `code scrolled sideways stays clear of the signs, which have a bar on each changed side, at ${width}px`,
+    pass: gaps.length > 5 && Math.min(...gaps) >= 3.5 && [...bars].every((bar) => bar.endsWith('true'))
+      && [...signs].every((align) => align === 'center'),
+    measured: { layout: layouts(stage), rows: gaps.length, least: Math.min(...gaps), bars: [...bars], signs: [...signs] },
+  };
+}
+
 /** The popup is as tall as its content up to its limit, and at most 960px wide. */
 async function treeInModal(records: readonly unknown[], name: string): Promise<Check> {
   const stage = await show(NAMED, records, true, 960);
@@ -1212,7 +1310,8 @@ async function run() {
     () => colourHeights(WIDE, false), () => colourHeights(WIDE, true),
     lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), () => shiftClick(NARROW), () => shiftClick(WIDE),
     () => treeAt(1_200, true, 'two'), () => treeAt(800, false, 'one'), () => treeAt(600, null, 'one'),
-    follows, chosen, treeKeepsLine, ticksClear, namesFirst, narrowHeader, copyFar, () => treeInModal(NESTED, 'with many files'),
+    follows, chosen, treeKeepsLine, ticksClear, namesFirst, narrowHeader, copyFar, tabStays,
+    () => shiftDrag(NARROW), () => shiftDrag(WIDE), () => edges(NARROW), () => edges(WIDE), () => treeInModal(NESTED, 'with many files'),
     () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
   ]) {
     try {

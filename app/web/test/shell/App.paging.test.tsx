@@ -340,7 +340,9 @@ describe('App paging and the selection', () => {
 
     expect(list()).not.toBe(before);
     expect(offsetOf(50)).toBe(-10);
-    expect(screen.queryByText('Issue 3')).toBeNull();
+    // The clicked row keeps the focus, out of sight: nothing scrolls back to it.
+    expect(document.activeElement).toBe(app.rowOf(3));
+    expect(offsetOf(3)).toBeLessThan(-28);
     scroll(0);
     expect(current(app.rowOf(3))).toBe(true);
     expect(app.panels.selections).toHaveLength(1);

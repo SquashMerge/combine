@@ -9,7 +9,7 @@ import { parsedFile, rowsOf } from './diffList';
 import { CHUNK_ROWS } from './diffModel';
 import type { Columns, DisplayRow } from './diffModel';
 
-/** A copy stops at the end of the file that takes it past this many characters of patches. */
+/** A copy stops at the end of the file that takes it past this many characters copied. */
 export const COPY_CHARACTERS = 4 * 1_048_576;
 
 /** What each diff on the page draws: its file, and how many of its rows its open steps have. */
@@ -27,27 +27,48 @@ export function useCopiedList(host: RefObject<Element | null>, items: readonly B
 const sideOf = (node: Node | null): string | undefined =>
   (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-side]')?.dataset.side;
 
-/**
- * Shift-click on a diff's line. A press there focuses what has a tabindex, which drops the
- * selection, so the press is stopped and the selection extended to where it landed.
- */
-function extendByHand(event: MouseEvent): void {
+/** Ends the drag a Shift-press began. */
+let stopDrag = () => {};
+
+/** Extends the selection to where the mouse is on a diff's line. False where it is on none. */
+function extendTo(event: MouseEvent): boolean {
   const selection = document.getSelection();
   const diffOf = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)
     ?.closest('.combine-view__diff-lines');
   const to = diffOf(event.target as Node | null);
-  if (event.button !== 0 || !selection?.anchorNode || !to) return;
+  if (!selection?.anchorNode || !to) return false;
   // WebKit's only has the older call.
   const caret = document.caretPositionFromPoint?.(event.clientX, event.clientY);
   const range = caret ? null : document.caretRangeFromPoint?.(event.clientX, event.clientY);
   const node = caret?.offsetNode ?? range?.startContainer;
-  if (!node || diffOf(node) !== to) return;
-  event.preventDefault();
+  if (!node || diffOf(node) !== to) return false;
   selection.extend(node, caret?.offset ?? range!.startOffset);
+  return true;
+}
+
+/**
+ * Shift-click on a diff's line. A press there focuses what has a tabindex, which drops the
+ * selection, so the press is stopped and the selection extended to where it landed. That stops the
+ * browser's own drag too, so a drag from there is followed until the button is let go.
+ */
+function extendByHand(event: MouseEvent): void {
+  if (event.button !== 0 || !extendTo(event)) return;
+  event.preventDefault();
+  const events = new AbortController();
+  stopDrag = () => events.abort();
+  const options = { capture: true, signal: events.signal };
+  document.addEventListener('mousemove', (move) => {
+    // The button may be let go outside the window.
+    if ((move.buttons & 1) === 0) stopDrag();
+    else extendTo(move);
+  }, options);
+  document.addEventListener('mouseup', stopDrag, options);
+  window.addEventListener('blur', stopDrag, options);
 }
 
 /** A press on one side of a two-column diff makes the other unselectable until the next press. */
 function pressSide(event: Event): void {
+  stopDrag();
   if (event instanceof MouseEvent && event.shiftKey) extendByHand(event);
   const side = sideOf(event.target instanceof Node ? event.target : null);
   const root = document.documentElement;
@@ -252,8 +273,10 @@ function selectedCode(selection: Selection): string | null {
     }
     if (part.root !== null) columns = part.root.dataset.layout === 'two' ? 'two' : 'one';
     // One at a time: a file can have more lines than a call takes arguments.
-    for (const line of copyPart(part, selected, columns, side)) copied.push(line);
-    characters += part.node.patch.length;
+    for (const line of copyPart(part, selected, columns, side)) {
+      copied.push(line);
+      characters += line.text.length + 1;
+    }
   }
   // Lines missing before the first line copied, or after the last, aren't a hole in it.
   const start = copied.findIndex((line) => !line.missing);
@@ -293,6 +316,7 @@ export function useDiffCopy(root: RefObject<Element | null>, node: BoundDiff, op
       if (diffs > 0) return;
       document.removeEventListener('copy', copyCode);
       document.removeEventListener('mousedown', pressSide, true);
+      stopDrag();
       delete document.documentElement.dataset.diffSide;
     };
   }, []);

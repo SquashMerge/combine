@@ -23,6 +23,7 @@ export function diffBox(element: HTMLElement, line: (row: HTMLElement) => number
     const more = file.querySelector('.combine-view__diff-more') === null ? 0 : 36;
     return { top: 0, height: (box === null ? header : box.top + box.height) + more };
   }
+  if (element.matches('.combine-view__diff-body')) return { top: header, height: diffBox(file, line)!.height - header };
   for (const part of parts) {
     const spacer = parseFloat((part as HTMLElement).style.height);
     const rows = Number.isFinite(spacer) ? [] : [...part.children];

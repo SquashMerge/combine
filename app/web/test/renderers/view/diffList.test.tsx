@@ -663,6 +663,14 @@ it('30: stops a very long copy at the end of a file, and says so in it', () => {
   expect(text.at(-1)).toBe('⋯ The selection is too long to copy whole. The rest was left out.');
 });
 
+it('30: counts what is copied against the limit, not the files it is copied from', () => {
+  sizes();
+  const wide = 'x'.repeat(COPY_CHARACTERS + 1);
+  render(show([file(0, 2, { patch: `@@ -0,0 +1,2 @@\n+${wide}\n+last\n` }), file(1, 1), file(2, 1)]));
+  select(code(lineAt(0, 2)!), code(lineAt(2, 1)!));
+  expect(copied(viewport())!.split('\n')).toEqual(['last', 'line 1', 'line 1']);
+});
+
 it('30: keeps a control\'s click and keys from the row, but not Escape', () => {
   sizes();
   const send = vi.fn();
@@ -851,6 +859,101 @@ it('38: extends a selection with Shift-click by hand, within a file and into ano
   expect(fireEvent.mouseDown(text(0, 1).parentElement!, { button: 0 })).toBe(true);
   delete (document as { caretPositionFromPoint?: unknown }).caretPositionFromPoint;
   selection.removeAllRanges();
+});
+
+it('38: goes on extending as a Shift-press is dragged, until the button is let go', () => {
+  laid();
+  render(show([file(0, 4, { patch: added(4, 'first') }), file(1, 3, { patch: added(3, 'second') })]));
+  const text = (index: number, line = 0) => row(index).querySelectorAll('.combine-view__diff-text')[line]!.firstChild!;
+  const selection = document.getSelection()!;
+  const at = (type: 'mouseDown' | 'mouseMove' | 'mouseUp', to: Node, buttons = 1) => {
+    document.caretPositionFromPoint = () => ({ offsetNode: to, offset: 3 }) as unknown as CaretPosition;
+    return fireEvent[type](to.parentElement!, { shiftKey: true, button: 0, buttons });
+  };
+  selection.collapse(text(0), 2);
+  at('mouseDown', text(0, 1));
+  for (const to of [text(0, 3), text(1, 2), text(0, 2)]) {
+    at('mouseMove', to);
+    expect([selection.anchorNode, selection.focusNode, selection.focusOffset]).toEqual([text(0), to, 3]);
+  }
+  // Out of the lines there is nothing to extend to.
+  at('mouseMove', header(0).querySelector('.combine-view__diff-path')!.firstChild!);
+  expect(selection.focusNode).toBe(text(0, 2));
+  at('mouseUp', text(0, 2), 0);
+  at('mouseMove', text(1));
+  expect(selection.focusNode).toBe(text(0, 2));
+  // A button let go outside the window sends nothing.
+  at('mouseDown', text(0, 1));
+  at('mouseMove', text(1), 0);
+  at('mouseMove', text(1));
+  expect(selection.focusNode).toBe(text(0, 1));
+  delete (document as { caretPositionFromPoint?: unknown }).caretPositionFromPoint;
+  selection.removeAllRanges();
+});
+
+it.each(['another press', 'the last diff going', 'the window losing the focus'])('38: ends a Shift-drag at %s', (ending) => {
+  laid();
+  const drawn = render(show([file(0, 4, { patch: added(4, 'first') })]));
+  const text = (line: number) => row(0).querySelectorAll('.combine-view__diff-text')[line]!.firstChild!;
+  // Lines that are there whatever is drawn.
+  const other = document.body.appendChild(document.createElement('div'));
+  other.className = 'combine-view__diff-lines';
+  other.innerHTML = '<p>from</p><p>second</p>';
+  const [from, second] = [...other.children].map((each) => each.firstChild!);
+  const selection = document.getSelection()!;
+  const at = (type: 'mouseDown' | 'mouseMove', to: Node) => {
+    document.caretPositionFromPoint = () => ({ offsetNode: to, offset: 2 }) as unknown as CaretPosition;
+    fireEvent[type](to.parentElement!, { shiftKey: type === 'mouseDown', button: 0, buttons: 1 });
+  };
+  selection.collapse(from!, 0);
+  at('mouseDown', text(1));
+  at('mouseMove', second!);
+  expect(selection.focusNode).toBe(second);
+  if (ending === 'another press') fireEvent.mouseDown(header(0), { button: 0, buttons: 1 });
+  else if (ending === 'the last diff going') drawn.unmount();
+  else fireEvent.blur(window);
+  at('mouseMove', from!);
+  expect(selection.focusNode).toBe(second);
+  delete (document as { caretPositionFromPoint?: unknown }).caretPositionFromPoint;
+  selection.removeAllRanges();
+  other.remove();
+});
+
+it('38: goes between a file and its lines by Tab without scrolling, and leaves the other stops to the browser', () => {
+  laid();
+  const section = { node: 'list', item: { node: 'section', title: '/path', collapsible: true, children: [FILE] } };
+  const drawn = render(show([file(0), file(1)]));
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  const tab = (from: HTMLElement, shiftKey = false) => fireEvent.keyDown(from, { key: 'Tab', shiftKey });
+  act(() => row(0).focus());
+  expect(tab(row(0))).toBe(false);
+  expect(focused()).toBe(region(0));
+  key(region(0), 'ArrowDown');
+  expect(tab(focused(), true)).toBe(false);
+  expect(focused()).toBe(region(0));
+  expect(tab(region(0), true)).toBe(false);
+  expect(focused()).toBe(row(0));
+  expect(focus.mock.calls.slice(1).every(([options]) => options?.preventScroll)).toBe(true);
+  // Out of the list, and from a folded file, it is the browser's.
+  expect(tab(row(0), true)).toBe(true);
+  expect(tab(region(0))).toBe(true);
+  key(row(0), 'ArrowLeft');
+  expect(tab(row(0))).toBe(true);
+  // Nor is what is out of sight reached without the browser scrolling to it.
+  key(row(0), 'ArrowRight');
+  drawn.rerender(show([file(0), ...Array.from({ length: 5 }, (_, index) => file(index + 1, 100))]));
+  viewport().scrollTop = 5_000;
+  fireEvent.scroll(viewport());
+  expect(tab(row(0))).toBe(true);
+  expect(focused()).toBe(row(0));
+  viewport().scrollTop = 0;
+  fireEvent.scroll(viewport());
+  key(row(0), 'ArrowLeft');
+  // A title that folds is a stop of its own, between the row and the lines.
+  drawn.rerender(show([file(0), file(1)], section));
+  key(row(0), 'ArrowRight');
+  expect(tab(row(0))).toBe(true);
+  expect(tab(region(0), true)).toBe(true);
 });
 
 it('38: keeps the focus on its line, not its row number, across the change of columns', () => {

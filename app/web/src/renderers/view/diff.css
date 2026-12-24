@@ -168,7 +168,8 @@
 
 .combine-view__diff-code {
   min-inline-size: 0;
-  padding-inline: 4px;
+  /* Not padding, which code scrolled sideways shows through, up to the sign. */
+  border-inline: 4px solid transparent;
   overflow: hidden;
   overflow: clip;
 }
@@ -305,6 +306,11 @@
   font-family: var(--font-mono);
 }
 
+/* Clear of the edge bar on one side and of the code on the other. */
+.combine-view__diff[data-layout="two"] .combine-view__diff-sign {
+  text-align: center;
+}
+
 /* The chip shares the new side's column, so the code there is placed by name, ends where the chip
    starts and, scrolled, is cut there: the cell's own overflow reaches under it. */
 .combine-view__diff[data-layout="two"] .combine-view__diff-row > [data-side="new"].combine-view__diff-code {
@@ -312,6 +318,7 @@
 }
 
 .combine-view__diff[data-layout="two"] .combine-view__diff-row[style*="--chip"] > [data-side="new"].combine-view__diff-code {
+  border-inline-end-width: 0;
   padding-inline-end: var(--chip);
   clip-path: inset(0 var(--chip) 0 0);
 }
@@ -343,6 +350,10 @@
 
 .combine-view__diff[data-layout="two"] .combine-view__diff-row[data-kind="removed"] > [data-side="old"].combine-view__diff-num {
   box-shadow: inset 3px 0 0 var(--text-muted);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row[data-kind="changed"] > [data-side="old"].combine-view__diff-num {
+  box-shadow: inset 3px 0 0 var(--lavender);
 }
 
 .combine-view__diff[data-layout="two"] .combine-view__diff-row[data-kind="changed"] > [data-side="new"].combine-view__diff-num {
