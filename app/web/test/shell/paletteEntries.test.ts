@@ -779,6 +779,14 @@ describe('layout tab entries', () => {
     expect(goTo({ ...samplePanels(), editable: false, otherTabs: tabs })).toHaveLength(2);
   });
 
+  it('come before the panel actions, with the shown tab\'s own first', () => {
+    const tabActions = { shown: 'main', add: true, close: true };
+    const entries = buildPaletteEntries(sample(), { ...samplePanels(), otherTabs: tabs, tabActions });
+    expect(entries.slice(0, 6).map((entry) => entry.action.kind)).toEqual([
+      'new-tab', 'rename-tab', 'close-tab', 'go-to-tab', 'go-to-tab', 'close-panel',
+    ]);
+  });
+
   it('offers none without other tabs', () => {
     expect(goTo(samplePanels())).toEqual([]);
   });

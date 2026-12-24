@@ -68,6 +68,12 @@ struct WatchedSpace {
     armed: Option<FolderId>,
     /// Why the last attempt to watch an existing `.workspace/` failed, until one succeeds.
     arm_error: Option<String>,
+    /// An event reported a change while this `.workspace/` wasn't watched, so the next [`poll`]
+    /// reports everything once more. One folder open under two names has the events of either
+    /// name's watch, so one can come before its other name is armed. The daemon then reads a
+    /// `.workspace/` that can be gone again before that check: neither check would have seen it,
+    /// and it would stay served (#477).
+    owed: bool,
 }
 
 /// A folder's device and inode, which tell a replaced `.workspace/` from the one that was armed.
@@ -142,6 +148,7 @@ impl WatchRoots {
             workspaces,
             armed: None,
             arm_error: None,
+            owed: false,
         });
         if let Some(baseline) = baseline {
             self.baselines.insert(space.clone(), baseline);
@@ -561,7 +568,8 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
 /// what is there, though the check before found the same: one watched but gone was made and
 /// removed since, and one there but not watched was gone for a moment. One that failed to arm
 /// waits for the check every [`ARM_RETRY`]. Settling reports everything once the watch is in
-/// place or gone, so the differences are sent only when it changed nothing.
+/// place or gone, so the differences are sent only when it changed nothing. A space that was
+/// reported to while it wasn't watched has everything reported once more ([`WatchedSpace::owed`]).
 fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>) {
     let (spaces, baselines) = {
         let mut roots = shared.roots();
@@ -577,6 +585,7 @@ fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>)
     // the space since, so a change back to that record must be reported too.
     seen.extend(baselines);
     for space in spaces {
+        let owed = shared.take_owed(&space);
         let served = shared.served.of(&space);
         let before = seen.get(&space);
         let now = look(&space, before, &served);
@@ -589,8 +598,12 @@ fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>)
             {
                 continue;
             }
-            for change in changes {
-                let _ = shared.changes.send(change);
+            if owed {
+                send_space_changes(shared, &space);
+            } else {
+                for change in changes {
+                    let _ = shared.changes.send(change);
+                }
             }
         }
         seen.insert(space, now);
@@ -729,6 +742,13 @@ impl Shared {
         })
     }
 
+    /// Whether `space` is owed one more report, which the caller now makes.
+    fn take_owed(&self, space: &SpaceId) -> bool {
+        let mut roots = self.roots();
+        let watched = roots.spaces.iter_mut().find(|w| &w.space == space);
+        watched.is_some_and(|watched| std::mem::take(&mut watched.owed))
+    }
+
     /// The spaces whose watch doesn't match the disk, each with whether an event about its
     /// `.workspace/` was missed: one that failed to arm, one that exists but isn't watched or
     /// was replaced since it was armed (an event missed), and one that is watched but gone.
@@ -843,6 +863,7 @@ fn arm(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Result<b
             Ok(found) => {
                 watched.armed = Some(found);
                 watched.arm_error = None;
+                watched.owed = false;
                 drop(roots);
                 shared.arms.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
@@ -1279,8 +1300,8 @@ fn send_space_changes(shared: &Shared, space: &SpaceId) {
 /// unreported, asks about every space.
 fn handle(shared: &Shared, rearm: &mpsc::Sender<SpaceId>, result: notify::Result<Event>) {
     let (changes, wanted) = {
-        let roots = shared.roots();
-        match &result {
+        let mut roots = shared.roots();
+        let (changes, wanted) = match &result {
             Ok(event) if !event.need_rescan() => {
                 let wanted: Vec<SpaceId> = roots
                     .spaces
@@ -1298,7 +1319,12 @@ fn handle(shared: &Shared, rearm: &mpsc::Sender<SpaceId>, result: notify::Result
                     .collect();
                 (all_changes(&roots), wanted)
             }
+        };
+        for watched in &mut roots.spaces {
+            watched.owed |= watched.armed.is_none()
+                && changes.iter().any(|change| change.space == watched.space);
         }
+        (changes, wanted)
     };
     for change in changes {
         let _ = shared.changes.send(change);
@@ -1640,6 +1666,43 @@ mod tests {
         std::fs::create_dir(&rig.workspace).unwrap();
         settled(&rig, &mut BTreeMap::new());
         assert!(armed(&rig));
+    }
+
+    /// One folder open under two names: its events come from either name's registration, so one
+    /// reports a file while the other name isn't armed. The `.workspace/` it was read from can be
+    /// gone before the next check, which must say so though it finds what the last one did.
+    #[test]
+    fn a_report_to_a_name_that_is_not_armed_is_made_once_more() {
+        let mut rig = rig();
+        let link = rig.workspace.with_file_name("link");
+        std::os::unix::fs::symlink(rig.workspace.parent().unwrap(), &link).unwrap();
+        let other = SpaceId(link.to_str().unwrap().to_string());
+        assert!(roots_within(&rig.shared).add(&other));
+        let mut seen = BTreeMap::new();
+        polled(&mut rig, &mut seen);
+        let (tx, _requests) = mpsc::channel();
+        let reported = |rig: &mut Rig| {
+            let mut changes = Vec::new();
+            while let Ok(change) = rig.changes.try_recv() {
+                if change.space == other {
+                    changes.push(change.path);
+                }
+            }
+            changes
+        };
+        std::fs::create_dir(&rig.workspace).unwrap();
+        std::fs::write(rig.workspace.join(LAYOUT_FILE), "{}").unwrap();
+        assert!(settled(&rig, &mut seen));
+        let written = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(rig.workspace.canonicalize().unwrap().join(LAYOUT_FILE));
+        handle(&rig.shared, &tx, Ok(written));
+        assert_eq!(reported(&mut rig), [LAYOUT_FILE]);
+
+        std::fs::remove_dir_all(&rig.workspace).unwrap();
+        poll(&rig.shared, &rig.cell, &mut seen);
+        assert_eq!(reported(&mut rig), EVERYTHING);
+        poll(&rig.shared, &rig.cell, &mut seen);
+        assert_eq!(reported(&mut rig), Vec::<String>::new());
     }
 
     /// Settles the space as an event naming its `.workspace/` asks. True when that armed or

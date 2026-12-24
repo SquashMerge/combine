@@ -145,11 +145,11 @@ async function mountApp({
     list: { space: ALPHA, panels: summaries, closedPanels, skipped: [], error: null },
   }));
   await act(async () => {});
-  /** The panel list again, as the newest watch is answered. */
-  const list = async (next: PanelSummary[]) => {
+  /** The panel list again, as the newest watch is answered; one with an error is partial. */
+  const list = async (next: PanelSummary[], error: string | null = null) => {
     act(() => panels.emit({
       kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: watch,
-      list: { space: ALPHA, panels: next, closedPanels: [], skipped: [], error: null },
+      list: { space: ALPHA, panels: next, closedPanels: [], skipped: [], error },
     }));
     await act(async () => {});
   };
@@ -985,6 +985,19 @@ describe('App layout tabs: the strip', () => {
     await app.list(PANELS);
     await app.list([...PANELS, scratch]);
     expect(document.getElementById('records-modal-title')).not.toBeNull();
+  });
+
+  it('a partial list without a closed tab\'s records panel doesn\'t open the modal once it is listed again', async () => {
+    const scratch: PanelSummary = { ...summary('s1'), renderer: 'records', lifetime: 'scratch' };
+    const app = await mountApp({
+      tabs: [MAIN, layoutTab('lt-1', tile('r1', ['s1']), 'Review')], summaries: [...PANELS, scratch],
+    });
+    await press(closeTabButton('Review'));
+    await press(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Close tab' }));
+    await reply(app, [MAIN]);
+    await app.list(PANELS, 'the scratch panels could not be listed');
+    await app.list([...PANELS, scratch]);
+    expect(document.getElementById('records-modal-title')).toBeNull();
   });
 
   it('a scratch records panel a hidden tab holds opens no modal', async () => {
