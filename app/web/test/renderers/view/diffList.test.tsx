@@ -527,21 +527,18 @@ it('30: copies the lines between the ends that are no longer mounted, in one fil
 function acrossFiles(last: number) {
   const first = code(lineAt(0, 1)!);
   select(first, code(lineAt(0, 3)!));
-  scroll(top(row(last)) || 1e6);
-  scroll(top(row(last)));
+  for (let pass = 0; pass < 3; pass += 1) scroll(row(last) === undefined ? 1e6 : top(row(last)));
   select(first, code(lineAt(last, 5)!));
   return copied(first)!.split('\n');
 }
 
 it('30: copies the files between the ends that are no longer mounted', () => {
   sizes();
-  render(show(Array.from({ length: 8 }, (_, i) => file(i, 100, { patch: added(100, `file ${i} line`) }))));
-  scroll(7 * fileHeight);
-  scroll(0);
-  const text = acrossFiles(7);
-  expect(row(3)).toBeUndefined();
+  render(show(Array.from({ length: 30 }, (_, i) => file(i, 100, { patch: added(100, `file ${i} line`) }))));
+  const text = acrossFiles(29);
+  expect(row(12)).toBeUndefined();
   expect(text).toEqual([
-    ...Array.from({ length: 7 }, (_, i) => numbered(1, 100, `file ${i} line`)).flat(), ...numbered(1, 5, 'file 7 line'),
+    ...Array.from({ length: 29 }, (_, i) => numbered(1, 100, `file ${i} line`)).flat(), ...numbered(1, 5, 'file 29 line'),
   ]);
 });
 
@@ -577,26 +574,34 @@ it('30: copies the side the selection began on through files that are not mounte
   const pairs = (name: string) => ['@@ -1,40 +1,41 @@',
     ...Array.from({ length: 40 }, (_, i) => [`-${name} old ${i + 1}`]).flat(),
     ...Array.from({ length: 41 }, (_, i) => [`+${name} new ${i + 1}`]).flat(), ''].join('\n');
-  render(show(Array.from({ length: 8 }, (_, i) => file(i, 81, { patch: pairs(`f${i}`) }))));
+  render(show(Array.from({ length: 30 }, (_, i) => file(i, 81, { patch: pairs(`f${i}`) }))));
   const cell = (index: number, side: string, n: number) => row(index).querySelector(
     `[data-${side}-line="${n}"] > .combine-view__diff-code[data-side="${side}"] > .combine-view__diff-text`)!;
   for (const [side, count] of [['old', 40], ['new', 41]] as const) {
     scroll(0);
     const first = cell(0, side, 1);
     select(first, first, 0, 1);
-    for (let pass = 0; pass < 3; pass += 1) scroll(row(7) === undefined ? 1e5 : top(row(7)));
+    for (let pass = 0; pass < 3; pass += 1) scroll(row(29) === undefined ? 1e5 : top(row(29)));
     act(() => {
-      document.getSelection()!.setBaseAndExtent(first, 0, cell(7, side, 2), cell(7, side, 2).childNodes.length);
+      document.getSelection()!.setBaseAndExtent(first, 0, cell(29, side, 2), cell(29, side, 2).childNodes.length);
     });
-    expect(row(3)).toBeUndefined();
+    expect(row(12)).toBeUndefined();
     expect(copied(first)!.split('\n')).toEqual([
-      ...Array.from({ length: 7 }, (_, i) => numbered(1, count, `f${i} ${side}`)).flat(), ...numbered(1, 2, `f7 ${side}`),
+      ...Array.from({ length: 29 }, (_, i) => numbered(1, count, `f${i} ${side}`)).flat(), ...numbered(1, 2, `f29 ${side}`),
     ]);
     act(() => {
       document.getSelection()!.removeAllRanges();
       document.dispatchEvent(new Event('selectionchange'));
     });
   }
+});
+
+it('30: copies only the lines opened when the selection ends on the button for more', () => {
+  sizes();
+  render(show([file(0, 600), file(1, 3)]));
+  fireEvent.click(header(0));
+  select(code(lineAt(0, 1)!), more(0)!.firstChild!, 0, 1);
+  expect(copied(viewport())!.split('\n')).toEqual(numbered(1, 500));
 });
 
 it('30: stops a very long copy at the end of a file, and says so in it', () => {
