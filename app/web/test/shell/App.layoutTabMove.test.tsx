@@ -14,6 +14,7 @@ import '../../src/renderers/records/render';
 import { App } from '../../src/shell/App';
 import { SCROLL_REPEAT_MS } from '../../src/shell/useLayoutTabDrag';
 import { applyLayoutOps } from '../support/applyLayoutOps';
+import { parseRules, srcRoot } from '../support/css';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -165,6 +166,24 @@ const drawnTiles = () => [...document.querySelectorAll('[data-tile-id]')].map((n
 const preview = () => document.querySelector<HTMLElement>('.tile-drop-preview');
 const shield = () => document.querySelector('.tile-drop-shield');
 
+const addOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"] .tile-add`)!;
+
+async function runCommand(label: string) {
+  fireEvent.keyDown(window, { key: 'k', metaKey: true });
+  const entry = within(screen.getByRole('listbox')).getAllByRole('option')
+    .find((option) => option.querySelector('.label')?.textContent === label);
+  if (entry === undefined) throw new Error(`no entry ${label}`);
+  fireEvent.click(entry, { detail: 1 });
+  await act(async () => {});
+}
+
+/** Picks up the tile's bar and takes it to the point, with the clock stopped. */
+function dragTile(id: string, to: Point): void {
+  vi.useFakeTimers();
+  fireEvent.pointerDown(document.querySelector(`[data-tile-id="${id}"] .tile-bar`)!, at([390, 120]));
+  move(to);
+}
+
 async function push(app: Mounted, tabs: LayoutTab[], revision = '2') {
   act(() => app.layoutPort.push(HOST_A, layoutOf(tabs, revision)));
   await act(async () => {});
@@ -215,6 +234,61 @@ describe('App layout tabs: a drop on a label', () => {
     await release(onLabel(0));
     expect(mutations(app)).toEqual([]);
   });
+
+  it('takes nothing on a label the strip has scrolled out of view', async () => {
+    const five = ['a', 'b', 'c'].map((id) => layoutTab('lt-' + id, tile('x' + id)));
+    const app = await mountApp({ tabs: [...TWO, ...five] });
+    drag('p1', onLabel(4));
+    expect(preview()).toBeNull();
+    wait(HOLD_SWITCH_MS * 2);
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    await release(onLabel(4));
+    expect(mutations(app)).toEqual([]);
+  });
+
+  it('draws the box only as far as the strip shows the label', async () => {
+    await mountApp();
+    screen.getByRole('tablist', { name: 'Tabs of this space' }).getBoundingClientRect = () => rect(0, 0, 150, 30);
+    drag('p1', onLabel(1));
+    expect(preview()?.style.width).toBe('50px');
+  });
+
+  it('is no drop on the own tab\'s label for a panel of a tile that isn\'t focused', async () => {
+    const app = await mountApp();
+    drag('p2', onLabel(0));
+    expect(preview()).toBeNull();
+    await release(onLabel(0));
+    expect(mutations(app)).toEqual([]);
+  });
+
+  it('leaves the tab the user went to since, and its focus, when the reply comes late', async () => {
+    const third = layoutTab('lt-2', tile('n1'));
+    const app = await mountApp({ tabs: [...TWO, third] });
+    drag('p1', onLabel(1));
+    await release(onLabel(1));
+    vi.useRealTimers();
+    fireEvent.click(document.querySelector('[data-layout-tab="lt-2"]')!, { detail: 1 });
+    await act(async () => {});
+    const focus = document.activeElement;
+    await reply(app, applyLayoutOps([...TWO, third], mutations(app).flat()));
+    expect(drawnTiles()).toEqual(['n1']);
+    expect(document.activeElement).toBe(focus);
+    expect(written(app)).toMatchObject({ shownTab: 'lt-2', tabFocus: { 'lt-1': 'r2' } });
+  });
+
+  it('says so, and sends nothing again, when the target tab closed before the move was taken', async () => {
+    const app = await mountApp();
+    drag('p1', onLabel(1));
+    await release(onLabel(1));
+    const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+    act(() => app.layoutPort.push(HOST_A, layoutOf([MAIN], '2')));
+    act(() => app.layoutPort.emit({
+      kind: 'error', hostId: HOST_A, request: String(request) as DecimalU64, code: 'stale_layout', message: 'stale',
+    }));
+    await act(async () => {});
+    expect(mutations(app)).toHaveLength(1);
+    expect(document.body.textContent).toContain("Layout changed elsewhere; your change wasn't applied.");
+  });
 });
 
 describe('App layout tabs: a terminal its target tab already holds', () => {
@@ -260,18 +334,30 @@ describe('App layout tabs: a tile drag over a strip arrow', () => {
     expect(list.scrollLeft).toBe(200);
     expect(mutations(app)).toEqual([]);
   });
+
+  it('stops scrolling at Escape', async () => {
+    await mountApp();
+    const list = screen.getByRole('tablist', { name: 'Tabs of this space' });
+    Object.defineProperties(list, {
+      clientWidth: { configurable: true, value: 200 }, scrollWidth: { configurable: true, value: 900 },
+      scrollLeft: { configurable: true, writable: true, value: 0 },
+    });
+    fireEvent.scroll(list);
+    screen.getByRole('button', { name: 'Show later tabs' }).getBoundingClientRect = () => rect(600, 0, 40, 30);
+    drag('p1', [620, 15]);
+    wait(SCROLL_REPEAT_MS);
+    expect(list.scrollLeft).toBe(100);
+    act(() => void fireEvent.keyDown(window, { key: 'Escape' }));
+    wait(SCROLL_REPEAT_MS * 3);
+    expect(list.scrollLeft).toBe(100);
+  });
 });
 
-describe('App layout tabs: a picker move into a hidden tab', () => {
+describe('App layout tabs: the move picker', () => {
   it('gives the focus to the + of the shown tab\'s focused tile', async () => {
     const app = await mountApp();
-    const addOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"] .tile-add`)!;
     act(() => addOf('t1').focus());
-    fireEvent.keyDown(window, { key: 'k', metaKey: true });
-    const entry = within(screen.getByRole('listbox')).getAllByRole('option')
-      .find((option) => option.querySelector('.label')?.textContent === 'Move panel to…')!;
-    fireEvent.click(entry, { detail: 1 });
-    await act(async () => {});
+    await runCommand('Move panel to…');
     fireEvent.click(document.querySelector('[data-picker-option="r1:Into this tile"]')!);
     await act(async () => {});
     const sent = mutations(app);
@@ -279,6 +365,42 @@ describe('App layout tabs: a picker move into a hidden tab', () => {
     await reply(app, applyLayoutOps(TWO, sent.flat()));
     expect(drawnTiles()).toEqual(['t1', 't2']);
     expect(document.activeElement).toBe(addOf('t1'));
+  });
+
+  it('closes once its tile is in a hidden tab', async () => {
+    const app = await mountApp();
+    act(() => addOf('t1').focus());
+    await runCommand('Move panel to…');
+    expect(screen.queryByRole('dialog')).not.toBeNull();
+    const gone = layoutTab('main', tile('t2', ['p2']));
+    await push(app, [gone, layoutTab('lt-1', split(tile('r1', ['p3']), tile('t1', ['p1', 'p4'])), 'Review')]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('lists the shown tab\'s tiles first, each under its own heading', async () => {
+    await mountApp();
+    fireEvent.click(document.querySelector('[data-layout-tab="lt-1"]')!, { detail: 1 });
+    await act(async () => {});
+    fireEvent.click(document.querySelector('[data-tile-id="r1"] .tile-body')!);
+    fireEvent.pointerDown(document.querySelector('[data-tile-id="r1"] .tile-body')!);
+    act(() => addOf('r1').focus());
+    await runCommand('Move panel to…');
+    const ids = screen.getAllByRole('group').map((g) => g.getAttribute('aria-labelledby')!);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.map((id) => document.getElementById(id)?.textContent)[0]).toMatch(/^Review, tile 1: p3/);
+    expect(ids).toHaveLength(4);
+  });
+
+  it('opens for a tab\'s only panel, which another tab can take', async () => {
+    await mountApp({ tabs: [layoutTab('main', tile('t1', ['p1'])), REVIEW] });
+    await runCommand('Move panel to…');
+    expect(screen.queryByRole('dialog')).not.toBeNull();
+  });
+
+  it('opens for a tab\'s only tile, which another tab can take', async () => {
+    await mountApp({ tabs: [layoutTab('main', tile('t1', ['p1'])), REVIEW] });
+    await runCommand('Move tile to…');
+    expect(screen.queryByRole('dialog')).not.toBeNull();
   });
 });
 
@@ -369,6 +491,51 @@ describe('App layout tabs: holding a drag over a label', () => {
     expect(document.activeElement).toBe(input);
     input.remove();
   });
+
+  it('leaves the focus nowhere when the pressed panel tab goes with its tab', async () => {
+    await mountApp();
+    act(() => panelTab('p1').focus());
+    drag('p1', onLabel(1));
+    wait(HOLD_SWITCH_MS);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['r1', 'r2']);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('moves the pointer capture to the layout at the switch', async () => {
+    const captured: string[] = [];
+    Object.assign(HTMLElement.prototype, {
+      setPointerCapture(this: HTMLElement) { captured.push(this.tagName); }, releasePointerCapture() {},
+    });
+    try {
+      await mountApp();
+      drag('p1', onLabel(1)); wait(HOLD_SWITCH_MS);
+      expect(captured).toEqual(['BUTTON', 'MAIN']);
+    } finally {
+      delete (HTMLElement.prototype as Partial<HTMLElement>).setPointerCapture;
+      delete (HTMLElement.prototype as Partial<HTMLElement>).releasePointerCapture;
+    }
+  });
+
+  it('boxes and bars the label of the source\'s own tab while it is hidden', async () => {
+    await mountApp();
+    drag('p1', onLabel(1));
+    wait(HOLD_SWITCH_MS);
+    move(onLabel(0));
+    expect(preview()?.getAttribute('data-zone')).toBe('label');
+    wait(HOLD_BAR_MS);
+    expect(preview()?.getAttribute('data-holding')).toBe('true');
+  });
+
+  it('drops a whole tile held through a switch in the new tab', async () => {
+    const app = await mountApp();
+    dragTile('t1', onLabel(1));
+    wait(HOLD_SWITCH_MS);
+    move(center(0));
+    await release(center(0));
+    expect(mutations(app)[0]?.at(-1)).toEqual({ op: 'close_tile', tile: 't1' });
+    expect(mutations(app)[0]?.[0]).toMatchObject({ toTile: 'r1' });
+  });
 });
 
 describe('App layout tabs: a drag whose layout goes', () => {
@@ -404,6 +571,97 @@ describe('App layout tabs: a drag whose layout goes', () => {
     await release(center(1));
     expect(mutations(app)).toEqual([]);
     expect(document.body.textContent).toContain("Layout changed elsewhere; your change wasn't applied.");
+  });
+
+  it('ends at a shortcut step, which leaves the tab held over shown', async () => {
+    await mountApp();
+    drag('p1', onLabel(1));
+    wait(HOLD_SWITCH_MS);
+    act(() => void fireEvent.keyDown(window, { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true }));
+    await act(async () => {});
+    expect(shield()).toBeNull();
+    expect(drawnTiles()).toEqual(['r1', 'r2']);
+  });
+
+  it('sends nothing, and says so, once the source left its tile during a hold', async () => {
+    const app = await mountApp();
+    drag('p1', onLabel(1));
+    wait(HOLD_SWITCH_MS);
+    await push(app, [layoutTab('main', split(tile('t1', ['p4']), tile('t2', ['p2', 'p1']))), REVIEW]);
+    move(center(0));
+    await release(center(0));
+    expect(mutations(app)).toEqual([]);
+    expect(document.body.textContent).toContain("Layout changed elsewhere; your change wasn't applied.");
+  });
+});
+
+describe('App layout tabs: a label that changes under the drag', () => {
+  it('takes nothing where the label was, once its tab has gone', async () => {
+    const app = await mountApp();
+    drag('p1', onLabel(1));
+    wait(HOLD_BAR_MS);
+    await push(app, [MAIN]);
+    expect(preview()).toBeNull();
+    wait(HOLD_SWITCH_MS * 2);
+    await release(onLabel(1));
+    expect(mutations(app)).toEqual([]);
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+  });
+
+  it('drops into the tab\'s remaining tile once its focused one has gone', async () => {
+    const app = await mountApp();
+    drag('p1', onLabel(1));
+    await push(app, [MAIN, layoutTab('lt-1', tile('r1', ['p3']), 'Review')]);
+    await release(onLabel(1));
+    expect(mutations(app)).toEqual([[{ op: 'move_panel', panel: 'p1', fromTile: 't1', toTile: 'r1', index: 1 }]]);
+  });
+
+  it('drops into the tab now under the pointer, and switches to neither early', async () => {
+    const app = await mountApp({ tabs: [MAIN, REVIEW, layoutTab('lt-2', tile('n1'))] });
+    drag('p1', onLabel(1));
+    wait(HOLD_SWITCH_MS - 10);
+    await push(app, [MAIN, layoutTab('lt-2', tile('n1')), REVIEW]);
+    wait(20);
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    await release(onLabel(1));
+    expect(mutations(app)).toEqual([[{ op: 'move_panel', panel: 'p1', fromTile: 't1', toTile: 'n1', index: 0 }]]);
+  });
+});
+
+describe('App layout tabs: a whole tile on a label', () => {
+  it('moves every panel to that tab\'s focused tile and closes its own', async () => {
+    const app = await mountApp();
+    dragTile('t1', onLabel(1));
+    await release(onLabel(1));
+    expect(mutations(app)).toEqual([[
+      { op: 'move_panel', panel: 'p1', fromTile: 't1', toTile: 'r2', index: 0 },
+      { op: 'move_panel', panel: 'p4', fromTile: 't1', toTile: 'r2', index: 1 },
+      { op: 'set_active', tile: 'r2', panel: 'p1' }, { op: 'close_tile', tile: 't1' },
+    ]]);
+  });
+
+  it('leaves a tab\'s only tile in place, empty', async () => {
+    const only = [layoutTab('main', tile('t1', ['p1'])), REVIEW];
+    const app = await mountApp({ tabs: only });
+    dragTile('t1', onLabel(1));
+    await release(onLabel(1));
+    expect(mutations(app)).toEqual([[{ op: 'move_panel', panel: 'p1', fromTile: 't1', toTile: 'r2', index: 0 }]]);
+    await reply(app, applyLayoutOps(only, mutations(app).flat()));
+    expect(drawnTiles()).toEqual(['t1']);
+  });
+});
+
+describe('App layout tabs: the box over a label', () => {
+  const declared = (selector: string) =>
+    parseRules(readFileSync(resolve(srcRoot, 'shell/shell.css'), 'utf8'))
+      .find((rule) => rule.selector === selector)?.declarations;
+
+  it('is an outline only, so the name shows', () => {
+    expect(declared('.tile-drop-preview[data-zone="label"]')).toMatchObject({ background: 'transparent' });
+  });
+
+  it('holds a bar once a switch is coming', () => {
+    expect(declared('.tile-drop-preview[data-holding="true"]::after')).toMatchObject({ height: '4px', background: 'var(--lavender)' });
   });
 });
 

@@ -467,6 +467,28 @@ describe('LayoutTabs: reordering', () => {
     fireEvent.pointerUp(label('Tab 1'), at(280, 0));
     expect(onMove).not.toHaveBeenCalled();
   });
+
+  it('Escape over an arrow stops the scroll of a reorder drag', () => {
+    draw();
+    const list = screen.getByRole('tablist');
+    list.parentElement!.getBoundingClientRect = () => rect(0, 400);
+    Object.defineProperties(list, {
+      clientWidth: { configurable: true, value: 300 }, scrollWidth: { configurable: true, value: 1200 },
+      scrollLeft: { configurable: true, writable: true, value: 0 },
+    });
+    fireEvent.scroll(list);
+    screen.getByRole('button', { name: 'Show later tabs' }).getBoundingClientRect = () => rect(300, 40);
+    vi.useFakeTimers();
+    const at = (x: number) => ({ pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 16 });
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(320));
+    act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS));
+    expect(list.scrollLeft).toBe(150);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS * 3));
+    expect(list.scrollLeft).toBe(150);
+    vi.useRealTimers();
+  });
 });
 
 describe('LayoutTabs: tabs out of view and marks', () => {
