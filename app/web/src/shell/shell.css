@@ -1445,6 +1445,15 @@ li[data-dimmed="true"] > .terminal-entry .name {
   flex: none;
 }
 
+/* A button that sends is wide: in a narrow tile it goes under the count, and doesn't cut it. */
+.request-line-wraps {
+  flex-wrap: wrap;
+}
+
+.request-line-wraps > .request-summary {
+  flex-basis: 12em;
+}
+
 /* The list alone scrolls, so the line stays at the top and the box at the foot. */
 .request-list {
   display: flex;
@@ -1464,6 +1473,30 @@ li[data-dimmed="true"] > .terminal-entry .name {
   flex: none;
   flex-direction: column;
   gap: 6px;
+}
+
+/* Which lines a comment is on; a long path wraps rather than widening the tile. */
+.request-place {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.request-group {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-muted);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.request-drafts {
+  flex: none;
 }
 
 /* What the user and the agent wrote keeps its line breaks. */

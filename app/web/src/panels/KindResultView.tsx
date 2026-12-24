@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
+import { type DiffComments, DiffCommentsContext } from '../renderers/view/diffComments';
 import { fillsPanel } from '../renderers/view/diffList';
 import type { ViewPaging } from '../renderers/view/LoadMore';
 import { View, type ViewReadiness } from '../renderers/view/View';
@@ -22,7 +23,7 @@ export interface KindViewActions {
 }
 
 export function KindResultView({
-  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites,
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, comments,
 }: {
   draw: KindDraw;
   preparing: boolean;
@@ -36,6 +37,8 @@ export function KindResultView({
   paging?: ViewPaging;
   /** What the panel keeps for the View's tables and lists across its draws. */
   sites?: ViewSites;
+  /** Given to the draw on screen alone, so that only its diff is reported and commented on. */
+  comments?: DiffComments | undefined;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -118,18 +121,20 @@ export function KindResultView({
       hidden={!visible}
       inert={preparing}
     >
-      <View
-        view={draw.kind.definition.view}
-        records={records ?? draw.content.result.records}
-        nowMs={nowMs}
-        zone={localZone}
-        preparing={preparing}
-        onReadiness={preparing ? ready : undefined}
-        onRelativeBoundary={preparing ? undefined : setBoundary}
-        interaction={interaction}
-        paging={paging}
-        sites={sites}
-      />
+      <DiffCommentsContext.Provider value={comments}>
+        <View
+          view={draw.kind.definition.view}
+          records={records ?? draw.content.result.records}
+          nowMs={nowMs}
+          zone={localZone}
+          preparing={preparing}
+          onReadiness={preparing ? ready : undefined}
+          onRelativeBoundary={preparing ? undefined : setBoundary}
+          interaction={interaction}
+          paging={paging}
+          sites={sites}
+        />
+      </DiffCommentsContext.Provider>
     </div>
   );
 }

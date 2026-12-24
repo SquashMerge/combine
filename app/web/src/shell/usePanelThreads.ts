@@ -13,8 +13,17 @@ import type { HostsSnapshot, TerminalSummary } from '../model/hosts';
 import type { DecimalU64, TermId } from '../model/ids';
 import { type LastAgents, currentLastAgent } from '../model/lastAgent';
 import {
+  COMMENT_TARGET,
+  type CommentBox,
+  type DiffAnchor,
+  type DraftPlace,
   EMPTY_THREAD_ENTRY,
   type PanelThread,
+  type PanelDraft,
+  type PickedBy,
+  REQUEST_MAX_BYTES,
+  pathTooLong,
+  sameLines,
   type PanelThreads,
   type RowChoice,
   type ThreadAction,
@@ -30,10 +39,43 @@ import {
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
+import { type DrawnDiff, placeOf } from '../renderers/view/diffComments';
 import { isMacPlatform, shortcutLabel } from './platform';
 
 /** How long after a watch is answered a thread the host didn't push again is kept. */
 export const THREAD_SWEEP_MS = 1_000;
+
+/** Why leaving a comment didn't save it. */
+const NOT_SAVED_OFFLINE = "Not saved: the host can't be reached now.";
+const NOT_SAVED_LONG = `Not saved: at most ${REQUEST_MAX_BYTES} bytes.`;
+
+/** The entry without its comment box, whose text is stored or wasn't worth storing. */
+function commentDone(entry: ThreadEntry): Partial<ThreadEntry> {
+  const { [COMMENT_TARGET]: _text, ...drafts } = entry.drafts;
+  return { comment: null, open: false, drafts, error: null, wantsFocus: false };
+}
+
+/** Where a draft's lines are, as it is sent. Only lines looked for and not found are lost. */
+function draftPlace(anchor: DiffAnchor, diff: DrawnDiff | undefined): DraftPlace {
+  const place = diff === undefined ? null : placeOf(anchor, diff);
+  switch (place?.at) {
+    case 'here':
+    case 'moved':
+      return { type: 'at', start: place.start, end: place.end, section: place.section, blob: place.blob };
+    case 'hidden':
+    case 'gone':
+    case 'outdated':
+      return { type: 'lost' };
+    default:
+      return { type: 'unchecked' };
+  }
+}
+
+const sameDiff = (a: DrawnDiff, b: DrawnDiff): boolean => {
+  const [was, is] = [[...a.files], [...b.files]];
+  return a.subject?.id === b.subject?.id && a.complete === b.complete && was.length === is.length
+    && was.every((file, at) => file.path === is[at]!.path && file.patch === is[at]!.patch);
+};
 
 /** The threads as the shell holds them, with the whole store. */
 export type ShellThreads = PanelThreads<ThreadStore>;
@@ -63,6 +105,11 @@ export class ThreadStore implements ThreadControls {
   private readonly dismissed = new Set<string>();
   /** By space, the closed panels its newest full list named. */
   private readonly closed = new Map<string, ReadonlySet<string>>();
+  /** The diff each panel draws now, which only the panel that draws it knows. */
+  private readonly diffs = new Map<string, DrawnDiff>();
+  private diffChanges = 0;
+  /** How many threads draw each panel now. */
+  private readonly drawing = new Map<string, number>();
 
   constructor(private readonly port: PanelPort | undefined) {}
 
@@ -87,9 +134,15 @@ export class ThreadStore implements ThreadControls {
         return [request.id, before?.seen === seen ? before : { at: Date.now(), seen }];
       }));
       this.arrivals += 1;
+      // A save whose answer was lost, seen stored.
+      const box = held.comment;
+      const stored = box?.before !== undefined && box.before !== null && !held.out && (event.thread?.drafts ?? []).some(
+        (draft) => (box.id === null ? !box.before!.includes(draft.id) : draft.id === box.id)
+          && draft.text === held.drafts[COMMENT_TARGET] && sameLines(draft.anchor, box.anchor));
       const key = keyOf(space, event.panel);
+      const wanted = { ...held, ...stillWanted(held, event.thread) };
       this.write(key, {
-        ...held, ...stillWanted(held, event.thread), thread: event.thread, arrival: this.arrivals, changed,
+        ...wanted, ...(stored ? commentDone(wanted) : {}), thread: event.thread, arrival: this.arrivals, changed,
       });
       this.prune(key);
     } else if (event.kind === 'list') {
@@ -160,14 +213,14 @@ export class ThreadStore implements ThreadControls {
       this.discard(space, panel);
       return;
     }
-    const replyTo = target === '' ? null : (target as DecimalU64);
+    const replyTo = target === '' || target === COMMENT_TARGET ? null : (target as DecimalU64);
     this.removals += 1;
     const kept = keyOf(space, removedName(panel, this.removals));
     const tile = this.tiles.get(key);
     if (tile !== undefined) this.tiles.set(kept, tile);
     this.tiles.delete(key);
     this.entries.delete(key);
-    this.write(kept, { ...EMPTY_THREAD_ENTRY, open: true, replyTo, drafts: { [target]: text }, gone: true });
+    this.write(kept, { ...EMPTY_THREAD_ENTRY, open: true, replyTo, drafts: { [replyTo ?? '']: text }, gone: true });
   }
 
   drawn(space: SpaceKey, panel: string, tile: string | undefined): void {
@@ -248,11 +301,162 @@ export class ThreadStore implements ThreadControls {
     this.sweeps.clear();
   }
 
+  mounted(space: SpaceKey, panel: string, session: () => ActionSession | null): () => void {
+    const key = keyOf(space, panel);
+    this.drawing.set(key, (this.drawing.get(key) ?? 0) + 1);
+    return () => {
+      this.drawing.set(key, (this.drawing.get(key) ?? 1) - 1);
+      // A thread drawn again in the same commit, as after a tile moved, was never left.
+      queueMicrotask(() => {
+        if (this.drawing.get(key) === 0 && this.entry(space, panel).open) this.leave(space, panel, session());
+      });
+    };
+  }
+
+  /** What the panel's diff draws now, or `null` once it draws none. */
+  report(space: SpaceKey, panel: string, drawn: DrawnDiff | null): void {
+    const key = keyOf(space, panel);
+    const before = this.diffs.get(key);
+    if (drawn === null) {
+      if (!this.diffs.delete(key)) return;
+      this.change(space, panel, () => ({ diff: null }));
+    } else {
+      if (before !== undefined && sameDiff(before, drawn)) return;
+      this.diffs.set(key, drawn);
+      this.diffChanges += 1;
+      this.change(space, panel, () => ({ diff: { subject: drawn.subject?.id ?? null, change: this.diffChanges } }));
+    }
+  }
+
+  rank(space: SpaceKey, panel: string, anchor: DiffAnchor): number {
+    const files = [...(this.diffs.get(keyOf(space, panel))?.files ?? [])];
+    const file = files.findIndex(({ path }) => path === anchor.path);
+    return (file === -1 ? files.length : file) * 1e9 + anchor.start;
+  }
+
+  /** The box goes to lines just picked. One with text on other lines is saved first. */
+  pick(
+    space: SpaceKey, panel: string, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
+    expected: ActionSession | null,
+  ): void {
+    const entry = this.entry(space, panel);
+    if (entry.gone || entry.out) return;
+    const box = entry.open ? entry.comment : null;
+    // Lines made longer or shorter are the same comment, and so is the same pick again.
+    if (box !== null && ((extended && box.id === null) || sameLines(box.anchor, anchor))) {
+      const next = box.id === null ? { ...box, anchor, by } : { ...box, by };
+      this.change(space, panel, () => ({ comment: next, wantsFocus: true }));
+      return;
+    }
+    this.leave(space, panel, expected, () => this.onComment(space, panel, { anchor, id: null, by, before: null }, '', choice));
+  }
+
+  edit(space: SpaceKey, panel: string, draft: PanelDraft, choice: ThreadChoice, expected: ActionSession | null): void {
+    const box = this.entry(space, panel).comment;
+    if (box?.id === draft.id) {
+      this.change(space, panel, () => ({ open: true, wantsFocus: true }));
+      return;
+    }
+    this.leave(space, panel, expected, () => this.onComment(
+      space, panel, { anchor: draft.anchor, id: draft.id, by: 'pointer', before: null }, draft.text, choice));
+  }
+
+  private onComment(space: SpaceKey, panel: string, comment: CommentBox, text: string, choice: ThreadChoice): void {
+    this.change(space, panel, (entry) => ({
+      open: true,
+      comment,
+      replyTo: null,
+      drafts: { ...entry.drafts, [COMMENT_TARGET]: text },
+      choice: entry.choice ?? choice,
+      error: null,
+      wantsFocus: true,
+    }));
+  }
+
+  leave(space: SpaceKey, panel: string, expected: ActionSession | null, then?: () => void): void {
+    const entry = this.entry(space, panel);
+    const box = entry.comment;
+    if (box === null) {
+      then?.();
+      return;
+    }
+    const text = entry.drafts[COMMENT_TARGET] ?? '';
+    const saved = entry.thread?.drafts.find((draft) => draft.id === box.id);
+    // An empty new comment leaves nothing, and an edit left empty or as it was changes nothing.
+    if (text.trim() === '' || text === saved?.text || pathTooLong(box.anchor.path)) {
+      this.change(space, panel, commentDone);
+      then?.();
+    } else if (entry.out) {
+      return;
+    } else if (expected === null) {
+      this.change(space, panel, () => ({ error: NOT_SAVED_OFFLINE }));
+    } else if (new TextEncoder().encode(text).length > REQUEST_MAX_BYTES) {
+      this.change(space, panel, () => ({ error: NOT_SAVED_LONG }));
+    } else {
+      void this.saveComment(space, panel, expected).then((stored) => {
+        if (stored) then?.();
+      });
+    }
+  }
+
+  saveComment(
+    space: SpaceKey, panel: string, expected: ActionSession, send?: { terminal: TermId | null },
+  ): Promise<boolean> {
+    const port = this.port;
+    const entry = this.entry(space, panel);
+    const box = entry.comment;
+    if (port === undefined || box === null || entry.out) return Promise.resolve(false);
+    const text = entry.drafts[COMMENT_TARGET] ?? '';
+    const drafts = entry.thread?.drafts ?? [];
+    // A draft deleted or sent elsewhere: the next save makes a new one.
+    const id = drafts.some((draft) => draft.id === box.id) ? box.id : null;
+    this.change(space, panel, () => ({ comment: { ...box, id, before: drafts.map((draft) => draft.id) } }));
+    return this.run(
+      space,
+      panel,
+      async (current) => {
+        const stored = await port.savePanelDraft(
+          space.hostId,
+          { space: space.path, panel, text, ...(id === null ? { anchor: box.anchor } : { id }) },
+          expected,
+        );
+        // A panel removed meanwhile takes the send with it, and a new one's box is another.
+        if (send === undefined || !current()) return;
+        // Stored: from here the box edits that draft, whatever becomes of the send.
+        this.change(space, panel, (now) => (now.comment === null ? {} : {
+          comment: { ...now.comment, id: stored, before: null },
+        }));
+        await port.actOnPanelThread(space.hostId, space.path, panel, {
+          type: 'send_drafts',
+          drafts: [{ id: stored, place: draftPlace(box.anchor, this.diffs.get(keyOf(space, panel))) }],
+          ...(send.terminal === null ? {} : { terminal: send.terminal }),
+        }, expected);
+      },
+      commentDone,
+    );
+  }
+
+  sendDrafts(
+    space: SpaceKey, panel: string, ids: readonly DecimalU64[], terminal: TermId | null, expected: ActionSession,
+  ): Promise<boolean> {
+    const drafts = this.entry(space, panel).thread?.drafts ?? [];
+    const diff = this.diffs.get(keyOf(space, panel));
+    return this.act(space, panel, {
+      type: 'send_drafts',
+      drafts: ids.flatMap((id) => {
+        const draft = drafts.find((each) => each.id === id);
+        return draft === undefined ? [] : [{ id, place: draftPlace(draft.anchor, diff) }];
+      }),
+      ...(terminal === null ? {} : { terminal }),
+    }, expected);
+  }
+
   /** Opens the box for a new request, or with `replyTo` for an answer. `choice` is where it starts. */
   open(space: SpaceKey, panel: string, choice: ThreadChoice, replyTo: DecimalU64 | null = null): void {
     this.change(space, panel, (entry) => ({
       open: true,
       replyTo,
+      comment: null,
       choice: entry.choice ?? choice,
       wantsFocus: true,
     }));
@@ -319,14 +523,22 @@ export class ThreadStore implements ThreadControls {
   act(space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession): Promise<boolean> {
     const port = this.port;
     if (port === undefined) return Promise.resolve(false);
-    return this.run(space, panel, () => port.actOnPanelThread(space.hostId, space.path, panel, action, expected), () => ({}));
+    return this.run(
+      space,
+      panel,
+      () => port.actOnPanelThread(space.hostId, space.path, panel, action, expected),
+      (entry) => (action.type === 'remove' && entry.comment?.id === action.id ? commentDone(entry) : {}),
+    );
   }
 
-  /** One call at a time for a panel: a second press while it is out does nothing. */
+  /**
+   * One call at a time for a panel: a second press while it is out does nothing. Resolves whether
+   * it was taken for the entry it began from.
+   */
   private run(
     space: SpaceKey,
     panel: string,
-    call: () => Promise<unknown>,
+    call: (current: () => boolean) => Promise<unknown>,
     accepted: (entry: ThreadEntry, stored: unknown) => Partial<ThreadEntry>,
   ): Promise<boolean> {
     if (this.entry(space, panel).out) return Promise.resolve(false);
@@ -335,20 +547,21 @@ export class ThreadStore implements ThreadControls {
     const number = ++this.calls;
     this.calling.set(key, number);
     // Not current: the panel was removed meanwhile, or closed, and its entry is another.
-    const current = (): boolean => {
+    const current = (): boolean => this.calling.get(key) === number && this.entry(space, panel).out;
+    // Asked as the call settles, when the newest call's key is let go.
+    const settle = (): boolean => {
       if (this.calling.get(key) !== number) return false;
       this.calling.delete(key);
       return this.entry(space, panel).out;
     };
-    return call().then(
+    return call(current).then(
       (stored) => {
-        if (current()) {
-          this.change(space, panel, (entry) => ({ ...accepted(entry, stored), out: false }));
-        }
-        return true;
+        const settles = settle();
+        if (settles) this.change(space, panel, (entry) => ({ ...accepted(entry, stored), out: false }));
+        return settles;
       },
       (cause: unknown) => {
-        if (current()) {
+        if (settle()) {
           this.change(space, panel, () => ({ out: false, error: cause instanceof Error ? cause.message : String(cause) }));
         }
         return false;
@@ -387,7 +600,7 @@ function stillWanted(entry: ThreadEntry, thread: PanelThread | null): Partial<Th
   return {
     rows: Object.fromEntries(Object.entries(entry.rows).filter(([id]) => ids.has(id))),
     drafts: Object.fromEntries(Object.entries(entry.drafts)
-      .filter(([target, draft]) => target === '' || target === shown || waiting.has(target)
+      .filter(([target, draft]) => target === '' || target === COMMENT_TARGET || target === shown || waiting.has(target)
         || (draft !== '' && unfinished.has(target)))),
   };
 }

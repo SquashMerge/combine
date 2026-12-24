@@ -281,7 +281,7 @@ export const IDLE_UNANSWERED_MS = 30_000;
 export type ThreadTerminal = Pick<TerminalSummary, 'id' | 'state' | 'agent'> & { idleSinceMs?: number };
 
 export interface ThreadButton {
-  action: 'answer' | 'send' | 'send_again' | 'close';
+  action: 'answer' | 'send' | 'send_again' | 'close' | 'remove';
   label: string;
 }
 
@@ -304,6 +304,7 @@ const ANSWER: ThreadButton = { action: 'answer', label: 'Answer' };
 const SEND: ThreadButton = { action: 'send', label: 'Send' };
 const SEND_AGAIN: ThreadButton = { action: 'send_again', label: 'Send again' };
 const CLOSE: ThreadButton = { action: 'close', label: 'Drop request' };
+const REMOVE: ThreadButton = { action: 'remove', label: 'Remove' };
 
 function view(
   label: string,
@@ -436,7 +437,7 @@ function onlineView(
   nowMs: number,
 ): RequestView {
   if (request.phase === 'done' || request.phase === 'error' || request.phase === 'closed') {
-    return view(FINISHED_LABEL[request.phase], finishedNote(request), []);
+    return view(FINISHED_LABEL[request.phase], finishedNote(request), request.anchor === null ? [] : [REMOVE]);
   }
   if (request.phase === 'waiting') {
     const question = [...request.messages]
@@ -512,6 +513,10 @@ export interface ThreadEntry {
   drafts: Readonly<Record<string, string>>;
   /** The request whose question the box answers, or `null` for a new request. */
   replyTo: DecimalU64 | null;
+  /** Set while the box is on a comment and not on a request. */
+  comment: CommentBox | null;
+  /** What the panel's diff, drawn now, is of; `null` while none is drawn. `change` counts its redraws. */
+  diff: { subject: string | null; change: number } | null;
   /** The box's agent. */
   choice: ThreadChoice | null;
   /** By request ID, the agent of that row. */
@@ -527,6 +532,18 @@ export interface ThreadEntry {
   scrollTo: DecimalU64 | null;
 }
 
+/** How lines were picked, which says where the focus goes back to once the box is done. */
+export type PickedBy = 'pointer' | 'key';
+
+/** The box's comment: on lines just picked, or with `id` new text for a saved draft. */
+export interface CommentBox {
+  anchor: DiffAnchor;
+  id: DecimalU64 | null;
+  by: PickedBy;
+  /** The drafts there were as a save was tried: another with this text and these lines is that save, stored. */
+  before: readonly DecimalU64[] | null;
+}
+
 /** The entry of a panel nothing is known about. */
 export const EMPTY_THREAD_ENTRY: ThreadEntry = {
   thread: null,
@@ -537,6 +554,8 @@ export const EMPTY_THREAD_ENTRY: ThreadEntry = {
   order: [],
   drafts: {},
   replyTo: null,
+  comment: null,
+  diff: null,
   choice: null,
   rows: {},
   gone: false,
@@ -546,8 +565,12 @@ export const EMPTY_THREAD_ENTRY: ThreadEntry = {
   scrollTo: null,
 };
 
-/** What the box is writing: the answer to a question, or a new request. */
-export const draftTarget = (entry: ThreadEntry): string => entry.replyTo ?? '';
+/** The key of a comment's text among the drafts. */
+export const COMMENT_TARGET = 'comment';
+
+/** What the box is writing: a comment, the answer to a question, or a new request. */
+export const draftTarget = (entry: ThreadEntry): string =>
+  entry.comment !== null ? COMMENT_TARGET : (entry.replyTo ?? '');
 
 export const draftOf = (entry: ThreadEntry): string => entry.drafts[draftTarget(entry)] ?? '';
 
@@ -583,6 +606,26 @@ export interface ThreadControls {
   chooseRow: (space: SpaceKey, panel: string, request: DecimalU64, choice: RowChoice) => void;
   send: (space: SpaceKey, panel: string, terminal: TermId | null, expected: ActionSession) => Promise<boolean>;
   act: (space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession) => Promise<boolean>;
+  /** A thread is drawn until the returned call; a box on a comment is then saved as a draft. */
+  mounted: (space: SpaceKey, panel: string, session: () => ActionSession | null) => () => void;
+  /** The box goes to lines just picked in the panel's diff. */
+  pick: (
+    space: SpaceKey, panel: string, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
+    expected: ActionSession | null,
+  ) => void;
+  /** Opens the box on a draft's text. */
+  edit: (space: SpaceKey, panel: string, draft: PanelDraft, choice: ThreadChoice, expected: ActionSession | null) => void;
+  /** Leaves the box's comment, saving its text as a draft, and runs `then` once nothing is lost. */
+  leave: (space: SpaceKey, panel: string, expected: ActionSession | null, then?: () => void) => void;
+  /** Saves the box's comment, and with `send` sends it. */
+  saveComment: (
+    space: SpaceKey, panel: string, expected: ActionSession, send?: { terminal: TermId | null },
+  ) => Promise<boolean>;
+  sendDrafts: (
+    space: SpaceKey, panel: string, ids: readonly DecimalU64[], terminal: TermId | null, expected: ActionSession,
+  ) => Promise<boolean>;
+  /** Where lines come in the diff drawn now, for listing comments in its order. */
+  rank: (space: SpaceKey, panel: string, anchor: DiffAnchor) => number;
 }
 
 export interface PanelThreads<Store extends ThreadControls = ThreadControls> {
@@ -598,3 +641,39 @@ export const removedName = (panel: string, removal: number): string => `${panel}
 
 /** The panel ID in a name from `removedName`, or the ID given. */
 export const panelOfName = (name: string): string => name.split('\u0000')[0]!;
+
+/** The lines a comment is on, as the box and the list name them. */
+export function linesLabel({ path, side, start, end }: DiffAnchor): string {
+  return `${path}, ${side} ${start === end ? `line ${start}` : `lines ${start}–${end}`}`;
+}
+
+export const sameLines = (a: DiffAnchor, b: DiffAnchor): boolean =>
+  a.path === b.path && a.side === b.side && a.section === b.section && a.start === b.start && a.end === b.end
+  && a.subject?.id === b.subject?.id;
+
+/** The most bytes a path takes once quoted; a comment on a longer one is refused. */
+export const PATH_QUOTED_MAX_BYTES = 1_024;
+
+/** With the brackets, so that nothing in a path reads as one of the markers of the daemon's frame. */
+const UNSEEN = /[\p{Cc}\p{Cf}\u2028\u2029[\]]/u;
+
+/** An `@` an agent program would read as the mention of a file outside the project. */
+const fileMention = (before: string, at: string, next: string | undefined): boolean =>
+  at === '@' && (before === ' ' || before === '\t') && ['/', '~', '.', '"'].includes(next ?? '');
+
+/** A path as a JSON string that also escapes what can't be seen, as the daemon types it. */
+export function quotedPath(path: string): string {
+  const characters = [...path];
+  const escaped = characters.map((character, index) => {
+    if (character === '"' || character === '\\') return `\\${character}`;
+    if (!UNSEEN.test(character) && !fileMention(characters[index - 1] ?? ' ', character, characters[index + 1])) {
+      return character;
+    }
+    return Array.from({ length: character.length }, (_, at) =>
+      `\\u${character.charCodeAt(at).toString(16).padStart(4, '0')}`).join('');
+  });
+  return `"${escaped.join('')}"`;
+}
+
+export const pathTooLong = (path: string): boolean =>
+  new TextEncoder().encode(quotedPath(path)).length > PATH_QUOTED_MAX_BYTES;

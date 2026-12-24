@@ -641,6 +641,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 {...(relatedDetail === undefined ? {} : { relatedDetail })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}
                 {...(onReviewSources === undefined ? {} : { onReviewSources })}
+                {...(threads === undefined ? {} : { threads })}
                 {...(storedTable === undefined ? {} : { storedTable: storedTable(active) })}
                 {...(onTableView === undefined
                   ? {}

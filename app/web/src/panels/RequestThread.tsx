@@ -16,7 +16,10 @@ import {
 } from 'react';
 import type { DecimalU64, TermId } from '../model/ids';
 import {
+  type CommentBox,
+  type DiffAnchor,
   EMPTY_THREAD_ENTRY,
+  type PanelDraft,
   IDLE_UNANSWERED_MS,
   REQUEST_MAX_BYTES,
   type PanelRequest,
@@ -32,10 +35,13 @@ import {
   appName,
   draftOf,
   isUnfinished,
+  linesLabel,
+  pathTooLong,
   requestView,
   waitingRequests,
 } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
+import { focusPicked } from '../renderers/view/diffPick';
 
 /** A panel's entry, redrawing the caller when it changes. */
 export function useThreadEntry(
@@ -62,7 +68,7 @@ const NONE = '';
 const bytes = (text: string): number => new TextEncoder().encode(text).length;
 
 /** Where a panel's pick starts: the bound agent, else the last-focused one, else none. */
-function startingChoice(thread: PanelThread | null, space: ThreadSpace): ThreadChoice {
+export function startingChoice(thread: PanelThread | null, space: ThreadSpace): ThreadChoice {
   const { instance } = space;
   const bound = thread?.agent?.terminal ?? null;
   // Another program where the agent was: no other one is offered in its place, the user picks.
@@ -92,7 +98,7 @@ const composing = (event: KeyboardEvent): boolean => event.nativeEvent.isComposi
  */
 function focusFallback(root: Element | null): void {
   const target = root?.querySelector<HTMLElement>('[data-ask]:not(:disabled)')
-    ?? root?.querySelector<HTMLElement>('.request-line button')
+    ?? root?.querySelector<HTMLElement>('.request-line button[aria-expanded]')
     ?? root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
   target?.focus();
 }
@@ -119,8 +125,12 @@ interface AskProps {
   panel: string;
 }
 
-function openBox(threads: PanelThreads, space: SpaceKey, panel: string): void {
-  threads.store.open(space, panel, startingChoice(threads.store.entry(space, panel).thread, threads.space(space)));
+/** A box on a comment saves it first, and stays where it is if that isn't possible. */
+function openBox(threads: PanelThreads, space: SpaceKey, panel: string, replyTo: DecimalU64 | null = null): void {
+  const offered = threads.space(space);
+  const open = () => threads.store.open(space, panel, startingChoice(threads.store.entry(space, panel).thread, offered), replyTo);
+  if (threads.store.entry(space, panel).comment === null) open();
+  else threads.store.leave(space, panel, offered.session, open);
 }
 
 /** The tile bar's button that opens the box. */
@@ -223,6 +233,45 @@ function Status({ view }: { view: RequestView }) {
   );
 }
 
+/** A button of a row, or one that sends drafts: held back where a redraw just moved it. */
+function RowButton({ id, label, blocked, title, close, describedBy, justMoved, onPress }: {
+  /** `<row>:<action>`, by which its place is known. */
+  id: string;
+  label: string;
+  blocked: boolean;
+  title?: string | undefined;
+  /** It takes its row away, so the focus can move to the next one's. */
+  close?: boolean;
+  describedBy?: string | undefined;
+  justMoved: (button: string) => boolean;
+  onPress: (button: HTMLButtonElement) => void;
+}) {
+  return (
+    <button
+      type="button"
+      data-button={id}
+      className={close === true ? 'request-close' : undefined}
+      aria-disabled={blocked ? 'true' : undefined}
+      aria-describedby={describedBy}
+      title={title}
+      onKeyDown={(event) => {
+        // A held key presses once.
+        if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+      }}
+      onClick={(event) => {
+        // A keyboard's click has no count; a double-click's second one presses nothing.
+        if (blocked || event.detail > 1) return;
+        if (event.detail === 1 && justMoved(id)) return;
+        onPress(event.currentTarget);
+      }}
+    >
+      {label}
+    </button>
+  );
+}
+
+const removes = (action: ThreadButton['action']): boolean => action === 'close' || action === 'remove';
+
 interface RowProps extends Shown {
   thread: PanelThread;
   entry: ThreadEntry;
@@ -284,6 +333,7 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
   const also = others > 0 && sending && (view.agentSelect ? value : bound) !== undefined ? alsoSends(others) : null;
   return (
     <li ref={row} className="request-row" data-request={request.id} data-testid="thread-request">
+      {request.anchor !== null && <p className="request-place">{linesLabel(request.anchor)}</p>}
       {request.messages.map((message, index) => (
         <p key={index} className="request-message" data-author={message.from}>
           <span className="request-author">{message.from === 'user' ? 'You' : appName(message.by, message.by === null ? 'Agent' : 'The agent')}</span>
@@ -297,37 +347,28 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
       {view.buttons.length > 0 && (
         <div className="request-buttons">
           {/* Drop comes first, so that a button or a select that appears never takes its place. */}
-          {[...view.buttons].sort((a, b) => Number(b.action === 'close') - Number(a.action === 'close')).map((button) => {
+          {[...view.buttons].sort((a, b) => Number(removes(b.action)) - Number(removes(a.action))).map((button) => {
             const sends = button.action === 'send' || button.action === 'send_again';
             const terminal = sends ? (view.agentSelect ? value : bound) : undefined;
-            const blocked = off || (sends && terminal === undefined);
             const drawn = (
-              <button
+              <RowButton
                 key={button.action}
-                type="button"
-                data-button={`${request.id}:${button.action}`}
-                className={button.action === 'close' ? 'request-close' : undefined}
-                aria-disabled={blocked ? 'true' : undefined}
-                aria-describedby={sends && also !== null ? alsoId : undefined}
+                id={`${request.id}:${button.action}`}
+                label={button.label}
+                close={removes(button.action)}
+                describedBy={sends && also !== null ? alsoId : undefined}
+                blocked={off || (sends && terminal === undefined)}
                 title={view.disabled ? (view.note ?? undefined) : button.action === 'close' ? "The agent isn't stopped" : undefined}
-                onKeyDown={(event) => {
-                  // A held key presses once.
-                  if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-                }}
-                onClick={(event) => {
-                  // A keyboard's click has no count; a double-click's second one presses nothing.
-                  if (blocked || event.detail > 1) return;
-                  if (event.detail === 1 && justMoved(`${request.id}:${button.action}`)) return;
+                justMoved={justMoved}
+                onPress={() => {
                   if (button.action === 'answer') {
                     onAnswer();
                     return;
                   }
-                  moveOn(row.current, button.action === 'close');
+                  moveOn(row.current, removes(button.action));
                   onAct(button, terminal);
                 }}
-              >
-                {button.label}
-              </button>
+              />
             );
             if (button.action !== 'close' || !view.agentSelect) return drawn;
             return (
@@ -351,6 +392,56 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
   );
 }
 
+/** A comment not sent, in the list. */
+function DraftRow({ draft, off, sendOff, also, justMoved, onEdit, onDelete, onSend }: {
+  draft: PanelDraft;
+  off: boolean;
+  /** No agent can be sent to now. */
+  sendOff: boolean;
+  /** What else its send takes along, or `null`. */
+  also: string | null;
+  justMoved: (button: string) => boolean;
+  onEdit: () => void;
+  onDelete: () => void;
+  onSend: () => void;
+}) {
+  const row = useRef<HTMLLIElement>(null);
+  const alsoId = useId();
+  return (
+    <li ref={row} className="request-row" data-request={draft.id} data-testid="thread-draft">
+      <p className="request-place">{linesLabel(draft.anchor)}</p>
+      <p className="request-message">{draft.text}</p>
+      <p className="request-status">
+        <strong>Not sent</strong>
+      </p>
+      <div className="request-buttons">
+        <RowButton id={`${draft.id}:edit`} label="Edit" blocked={off} justMoved={justMoved} onPress={onEdit} />
+        <RowButton id={`${draft.id}:delete`} label="Delete" close blocked={off} justMoved={justMoved}
+          onPress={() => {
+            moveOn(row.current, true);
+            onDelete();
+          }} />
+        <RowButton id={`${draft.id}:send`} label="Send" blocked={off || sendOff} justMoved={justMoved}
+          describedBy={also === null ? undefined : alsoId}
+          onPress={() => {
+            moveOn(row.current, false);
+            onSend();
+          }} />
+      </div>
+      {also !== null && <p id={alsoId} className="request-note">{also}</p>}
+    </li>
+  );
+}
+
+/** One comment of the list: a draft, or one that was sent. */
+type Comment = { id: DecimalU64; anchor: DiffAnchor } & ({ draft: PanelDraft } | { draft: undefined; sent: Shown });
+
+const commentsOf = (drafts: readonly PanelDraft[], shown: readonly Shown[]): Comment[] => [
+  ...drafts.map((draft): Comment => ({ id: draft.id, anchor: draft.anchor, draft })),
+  ...shown.flatMap((sent): Comment[] => (sent.request.anchor === null ? []
+    : [{ id: sent.request.id, anchor: sent.request.anchor, draft: undefined, sent }])),
+];
+
 interface BoxProps extends AskProps {
   title: string;
   entry: ThreadEntry;
@@ -360,7 +451,7 @@ interface BoxProps extends AskProps {
   /** An answer to `request` is out. */
   onAnswerSent: (request: string, call: Promise<boolean>) => void;
   /** The focus was in the box as it went. */
-  onLeftFocused: () => void;
+  onLeftFocused: (owner: Element | null) => void;
   /** For a removed panel: closes what is left of it, where no modal footer does. */
   onDiscard: (() => void) | undefined;
 }
@@ -371,6 +462,8 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   const root = useRef<HTMLDivElement>(null);
   const { thread, replyTo, out, gone } = entry;
   const draft = draftOf(entry);
+  const { comment } = entry;
+  const unquotable = comment !== null && pathTooLong(comment.anchor.path);
 
   // A layout effect's cleanup runs while the box is still in the document.
   const left = useRef(onLeftFocused);
@@ -378,7 +471,8 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   useLayoutEffect(() => {
     const box = root.current;
     return () => {
-      if (box?.contains(document.activeElement) === true) left.current();
+      // Asked here: the thread around the box may go with it.
+      if (box?.contains(document.activeElement) === true) left.current(ownerOf(box));
     };
   }, []);
 
@@ -404,21 +498,33 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   const blocked =
     out || offline !== null || offered.session === null || !chosen || answered || tooLong || draft.trim() === '';
 
+  // A draft needs no agent; to send it does.
+  const unsaved = out || offline !== null || offered.session === null || tooLong || unquotable || draft.trim() === '';
+  const save = (): void => {
+    if (!unsaved && offered.session !== null) void store.saveComment(space, panel, offered.session);
+  };
   const send = (): void => {
     if (blocked || offered.session === null || terminal === undefined) return;
+    if (comment !== null) {
+      if (!unquotable) void store.saveComment(space, panel, offered.session, { terminal });
+      return;
+    }
     const call = store.send(space, panel, terminal, offered.session);
     if (replyTo !== null) onAnswerSent(replyTo, call);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || composing(event)) return;
     event.preventDefault();
-    if (!event.repeat) send();
+    if (event.repeat) return;
+    if (comment === null) send();
+    else save();
   };
 
   return (
     <div ref={root} className="request-box">
-      <p className="request-note request-heading">
-        {replyTo === null ? 'New request' : 'Your answer'}
+      {/* A comment's lines are never cut: the numbers come last. */}
+      <p className={comment !== null ? 'request-place' : 'request-note request-heading'}>
+        {comment !== null ? linesLabel(comment.anchor) : replyTo === null ? 'New request' : 'Your answer'}
         {question !== undefined && !answered &&
           ` to: ${[...question.messages].reverse().find((m) => m.from === 'agent')?.text ?? ''}`}
       </p>
@@ -426,10 +532,11 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
         ref={field}
         rows={2}
         data-testid="thread-text"
-        aria-label={replyTo === null ? `Request about ${title}` : `Answer about ${title}`}
-        placeholder={replyTo === null ? 'Ask about this panel' : 'Your answer'}
+        aria-label={comment !== null ? `Comment on ${linesLabel(comment.anchor)}`
+          : replyTo === null ? `Request about ${title}` : `Answer about ${title}`}
+        placeholder={comment !== null ? 'Your comment' : replyTo === null ? 'Ask about this panel' : 'Your answer'}
         value={draft}
-        readOnly={out || gone}
+        readOnly={out || gone || unquotable}
         onChange={(event) => store.setDraft(space, panel, event.target.value)}
         onKeyDown={onKeyDown}
       />
@@ -455,21 +562,50 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
               seen={thread?.otherApp ?? null}
               onChoose={(choice) => store.choose(space, panel, choice)}
             />
+            {comment !== null && (
+              <button
+                type="button"
+                data-testid="comment-save"
+                aria-disabled={unsaved ? 'true' : undefined}
+                title={offline ?? undefined}
+                onClick={(event) => {
+                  if (event.detail > 1) return;
+                  save();
+                  if (event.detail > 0) field.current?.focus();
+                }}
+              >
+                {comment.id === null ? 'Add comment' : 'Save'}
+              </button>
+            )}
             <button
               type="button"
               data-testid="thread-send"
-              aria-disabled={blocked ? 'true' : undefined}
+              aria-disabled={blocked || unquotable ? 'true' : undefined}
               title={offline ?? undefined}
               onClick={(event) => {
+                if (event.detail > 1) return;
                 send();
                 // WebKit focuses no clicked button, and takes the focus from the field.
                 if (event.detail > 0) field.current?.focus();
               }}
             >
-              Send
+              {comment === null ? 'Send' : 'Send now'}
             </button>
-            <span className="request-hint">{sendHint}</span>
+            {comment !== null && comment.id !== null && (
+              <button
+                type="button"
+                aria-disabled={out || offered.session === null ? 'true' : undefined}
+                onClick={(event) => {
+                  if (event.detail > 1 || out || offered.session === null || comment.id === null) return;
+                  void store.act(space, panel, { type: 'remove', id: comment.id }, offered.session);
+                }}
+              >
+                Delete
+              </button>
+            )}
+            {comment === null && <span className="request-hint">{sendHint}</span>}
           </div>
+          {unquotable && <p className="request-error">This file's path is too long to quote, so it can't be commented on.</p>}
           {terminal === null && none !== null && <p className="request-note">The request waits until an agent is chosen.</p>}
           {typeof terminal === 'string' && waiting > 0 && (
             <p className="request-note">{alsoSends(waiting)}</p>
@@ -534,6 +670,11 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
       : { ...terminal, idleSinceMs: Math.max(terminal.idleSinceMs, entry.changed[request]?.at ?? 0) });
   useUnansweredTick((thread?.requests ?? []).flatMap((request) => terminalsFor(request.id)));
 
+  // What a box left behind by another tab saves its comment with.
+  const session = useRef(offered.session);
+  session.current = offline === null ? offered.session : null;
+  useEffect(() => store.mounted(space, panel, () => session.current), [panel, space, store]);
+
   const off = offline ?? (offered.session === null ? NOT_LIVE : null);
   const now = Date.now();
   const shown: Shown[] = thread === null
@@ -566,12 +707,40 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     store.scrolled(space, panel);
   });
 
+  // Comments on the diff drawn now, or all of them while none is, then those on others.
+  const drafts = thread?.drafts ?? [];
+  const here = (anchor: DiffAnchor): boolean => entry.diff === null || (anchor.subject?.id ?? null) === entry.diff.subject;
+  const rank = (anchor: DiffAnchor): number => store.rank(space, panel, anchor);
+  const comments = commentsOf(drafts, shown).sort((a, b) => rank(a.anchor) - rank(b.anchor) || Number(a.id) - Number(b.id));
+  const mine = comments.flatMap((comment) => (comment.draft !== undefined && here(comment.anchor) ? [comment.draft] : []));
+  const others = new Map<string, Comment[]>();
+  for (const comment of comments) {
+    if (here(comment.anchor)) continue;
+    const label = comment.anchor.subject?.label || 'Another diff';
+    others.set(label, [...(others.get(label) ?? []), comment]);
+  }
+  const plain = shown.filter(({ request }) => request.anchor === null);
+
+  // The agent drafts go to: the box's pick, else where a pick would start.
+  const choice = entry.choice ?? (thread === null ? null : startingChoice(thread, offered));
+  const terminal = picked(choice, offered, thread);
+  // Sending drafts to an agent releases every waiting request of the thread with them.
+  const waiting = thread === null ? 0 : waitingRequests(thread.requests);
+  const also = typeof terminal === 'string' && waiting > 0 ? alsoSends(waiting) : null;
+  const alsoId = useId();
+  const agent = offered.agents.find((candidate) => candidate.id === terminal)?.name;
+  const cantSend = offline !== null || offered.session === null || entry.out;
+
   // A redraw the user didn't ask for (a push, the agent's state, the idle tick) may move buttons
   // under the pointer. While it is drawn the page still shows where they were.
-  const rowsNow = new Map<string, string>(shown.map(({ request, view }) => [
-    request.id,
-    JSON.stringify([request.messages.length, view.label, view.note, view.buttons, view.agentSelect]),
-  ]));
+  const rowsNow = new Map<string, string>([
+    ...shown.map(({ request, view }): [string, string] => [
+      request.id,
+      JSON.stringify([request.messages.length, view.label, view.note, view.buttons, view.agentSelect,
+        request.anchor === null ? 0 : rank(request.anchor)]),
+    ]),
+    ...drafts.map((draft): [string, string] => [draft.id, JSON.stringify([draft.text, rank(draft.anchor), here(draft.anchor)])]),
+  ]);
   const drawnRows = useRef(rowsNow);
   /** The requests the user acted on whose next change hasn't been drawn: that one is the user's doing. */
   const own = useRef(new Map<string, { until: number }>());
@@ -643,26 +812,81 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
 
   // What had the focus in the box left with it: the user closed it, or sent the answer.
   const leftFocused = useRef<Element | null>(null);
+  // The comment the box was last on, for the way back to its lines.
+  const commented = useRef<CommentBox | null>(null);
+  if (open) commented.current = entry.comment;
   useLayoutEffect(() => {
     const owner = leftFocused.current;
     leftFocused.current = null;
     if (owner !== null && (document.activeElement === null || document.activeElement === document.body)) {
-      focusFallback(owner);
+      const lines = commented.current;
+      if (lines === null || !focusPicked(owner, lines.anchor, lines.by)) focusFallback(owner);
     }
   });
 
-  if (!asks && !open && shown.length === 0) return null;
+  if (!asks && !open && shown.length === 0 && drafts.length === 0) return null;
 
   const { first, more } = summaryOf(shown);
+  const unfinished = shown.filter(({ request }) => isUnfinished(request)).length;
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
     if (event.key !== 'Escape' || !open || gone || composing(event)) return;
     event.preventDefault();
     event.stopPropagation();
+    if (entry.comment !== null) {
+      // The box gives the focus back as it goes.
+      store.leave(space, panel, session.current);
+      return;
+    }
     const owner = ownerOf(event.currentTarget);
     store.close(space, panel);
     focusFallback(owner);
   };
-  const rows = expanded ? inOrder(shown, entry.order) : [];
+  const rows = expanded ? inOrder(plain, entry.order) : [];
+  const toggle = () => store.toggle(space, panel, listed(plain).map(({ request }) => request.id));
+  const sendDrafts = (ids: DecimalU64[]) => {
+    if (cantSend || offered.session === null || terminal === undefined) return;
+    const call = store.sendDrafts(space, panel, ids, terminal, offered.session);
+    for (const id of ids) expectChange(id, call);
+  };
+  const sendAll = (of: readonly PanelDraft[]) => `Send ${of.length}${agent === undefined ? '' : ` to ${agent}`}`;
+  const requestRow = ({ request, view }: Shown) => (
+    <Row
+      key={request.id}
+      request={request}
+      view={view}
+      justMoved={justMoved}
+      thread={thread!}
+      entry={entry}
+      space={offered}
+      onAnswer={() => openBox(threads, space, panel, request.id)}
+      onChoose={(choice) => store.chooseRow(space, panel, request.id, choice)}
+      onAct={(button, to) => {
+        if (offered.session === null) return;
+        if (button.action === 'close' || button.action === 'remove') {
+          expectChange(request.id, store.act(space, panel, { type: button.action, id: request.id }, offered.session));
+        } else if (to !== undefined) {
+          const requests = button.action === 'send_again' ? [request.id] : [];
+          expectChange(request.id, store.act(space, panel, { type: 'send', requests, terminal: to }, offered.session));
+        }
+      }}
+    />
+  );
+  const commentRow = (comment: Comment) => (comment.draft === undefined ? requestRow(comment.sent) : (
+    <DraftRow
+      key={comment.id}
+      draft={comment.draft}
+      off={offline !== null || offered.session === null || entry.out}
+      sendOff={terminal === undefined}
+      also={also}
+      justMoved={justMoved}
+      onEdit={() => store.edit(space, panel, comment.draft, startingChoice(thread, offered), session.current)}
+      onDelete={() => {
+        if (offered.session === null) return;
+        expectChange(comment.id, store.act(space, panel, { type: 'remove', id: comment.id }, offered.session));
+      }}
+      onSend={() => sendDrafts([comment.id])}
+    />
+  ));
 
   return (
     <section
@@ -673,29 +897,42 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
       onKeyDown={onKeyDown}
     >
       {!gone && (
-        <div className="request-line">
+        <div className={mine.length > 0 && !expanded ? 'request-line request-line-wraps' : 'request-line'}>
           <div className="request-summary" data-testid="thread-summary">
             <p className="request-state">
-              {first?.view.spinner === true && <span className="request-spinner" aria-hidden="true" />}
+              {mine.length === 0 && first?.view.spinner === true && <span className="request-spinner" aria-hidden="true" />}
               {/* Only the state is announced: what an agent wrote is read when the user goes to it. */}
               <span role="status" data-testid="thread-state">
-                <strong>{first?.view.label}</strong>
+                <strong>
+                  {mine.length > 0 ? `${mine.length} ${mine.length === 1 ? 'comment' : 'comments'} not sent`
+                    : first?.view.label ?? (drafts.length === 0 ? undefined
+                      : `${drafts.length} ${drafts.length === 1 ? 'comment' : 'comments'} on another diff`)}
+                </strong>
               </span>
               {/* The open list says the rest right below. */}
-              {!expanded && first !== undefined && first.view.note !== null && (
+              {!expanded && mine.length === 0 && first !== undefined && first.view.note !== null && (
                 <span className="request-note">{first.view.note}</span>
               )}
             </p>
             {/* Beside the two lines, so that they never cut it off. */}
-            {more > 0 && <span className="request-note request-more">+{more} more</span>}
+            {(mine.length > 0 ? unfinished : more) > 0 && (
+              <span className="request-note request-more">+{mine.length > 0 ? unfinished : more} more</span>
+            )}
           </div>
-          {shown.length > 0 && (
-            <button
-              type="button"
-              aria-label={expanded ? 'Hide requests' : 'Show requests'}
-              aria-expanded={expanded}
-              onClick={() => store.toggle(space, panel, listed(shown).map(({ request }) => request.id))}
-            >
+          {mine.length > 0 && !expanded && (
+            <RowButton
+              id="drafts:send"
+              label={agent === undefined ? 'Choose an agent' : sendAll(mine)}
+              describedBy={also === null ? undefined : alsoId}
+              blocked={agent !== undefined && cantSend}
+              title={offline ?? undefined}
+              justMoved={justMoved}
+              onPress={() => (agent === undefined ? toggle() : sendDrafts(mine.map((draft) => draft.id)))}
+            />
+          )}
+          {(shown.length > 0 || drafts.length > 0) && (
+            <button type="button" aria-label={expanded ? 'Hide requests' : 'Show requests'} aria-expanded={expanded}
+              onClick={toggle}>
               {expanded ? 'Hide' : 'Show'}
             </button>
           )}
@@ -706,30 +943,51 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
           )}
         </div>
       )}
+      {mine.length > 0 && !expanded && also !== null && <p id={alsoId} className="request-note">{also}</p>}
+      {/* Not beside the box: a short tile has no room for both. */}
+      {expanded && mine.length > 0 && !open && (
+        <div className="request-buttons request-drafts">
+          <AgentSelect
+            space={offered}
+            value={terminal}
+            none={thread?.agent == null ? 'No agent yet'
+              // With another program there, the bound one is named no more.
+              : thread.otherApp !== null || offered.agents.some((candidate) => candidate.id === thread.agent!.terminal)
+                ? null
+                : `${appName(thread.agent)} (gone)`}
+            disabled={entry.out}
+            seen={thread?.otherApp ?? null}
+            onChoose={(chosen) => store.choose(space, panel, chosen)}
+          />
+          <RowButton id="drafts:send" label={sendAll(mine)} blocked={cantSend || terminal === undefined}
+            describedBy={also === null ? undefined : alsoId}
+            title={offline ?? undefined} justMoved={justMoved} onPress={() => sendDrafts(mine.map((draft) => draft.id))} />
+          {also !== null && <p id={alsoId} className="request-note">{also}</p>}
+        </div>
+      )}
       {expanded && thread !== null && (
         <ul ref={list} className="request-list" aria-label="Requests" onScroll={() => measure(false)}>
-          {rows.map(({ request, view }) => (
-            <Row
-              key={request.id}
-              request={request}
-              view={view}
-              justMoved={justMoved}
-              thread={thread}
-              entry={entry}
-              space={offered}
-              onAnswer={() => store.open(space, panel, startingChoice(thread, offered), request.id)}
-              onChoose={(choice) => store.chooseRow(space, panel, request.id, choice)}
-              onAct={(button, terminal) => {
-                if (offered.session === null) return;
-                if (button.action === 'close') {
-                  expectChange(request.id, store.act(space, panel, { type: 'close', id: request.id }, offered.session));
-                } else if (terminal !== undefined) {
-                  const requests = button.action === 'send_again' ? [request.id] : [];
-                  expectChange(request.id, store.act(space, panel, { type: 'send', requests, terminal }, offered.session));
-                }
-              }}
-            />
-          ))}
+          {comments.filter((comment) => here(comment.anchor)).map(commentRow)}
+          {rows.map(requestRow)}
+          {[...others].map(([label, group], index) => {
+            const unsent = group.flatMap((comment) => (comment.draft === undefined ? [] : [comment.draft]));
+            return (
+              <Fragment key={label}>
+                <li className="request-group">
+                  <span>{label}</span>
+                  {unsent.length > 0 && (
+                    <RowButton id={`${label}:send`} label={sendAll(unsent)} blocked={cantSend || terminal === undefined}
+                      describedBy={also === null ? undefined : `${alsoId}-${index}`}
+                      justMoved={justMoved} onPress={() => sendDrafts(unsent.map((draft) => draft.id))} />
+                  )}
+                  {unsent.length > 0 && also !== null && (
+                    <span id={`${alsoId}-${index}`} className="request-note">{also}</span>
+                  )}
+                </li>
+                {group.map(commentRow)}
+              </Fragment>
+            );
+          })}
         </ul>
       )}
       {gone && !asks && <p role="status">This panel is gone.</p>}
@@ -754,8 +1012,8 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
             store.discard(space, panel);
             focusFallback(owner);
           }}
-          onLeftFocused={() => {
-            leftFocused.current = section.current === null ? null : ownerOf(section.current);
+          onLeftFocused={(owner) => {
+            leftFocused.current = owner;
           }}
         />
       )}

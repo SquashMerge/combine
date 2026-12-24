@@ -166,6 +166,8 @@ export interface DiffComments {
   picked: { anchor: DiffAnchor; fixed: boolean } | null;
   /** Takes the lines picked. Undefined while there is no commenting, as offline. */
   pick: ((anchor: DiffAnchor, how: Picking) => void) | undefined;
+  /** A list of diffs says what it draws, and `null` once it draws it no more. */
+  report?: (drawn: DrawnDiff | null) => void;
 }
 
 export const DiffCommentsContext = createContext<DiffComments | undefined>(undefined);

@@ -6,6 +6,7 @@ import { resolvePointer } from './binder';
 import type { BoundDiff, BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { useCopiedList } from './diffCopy';
+import { DiffCommentsContext } from './diffComments';
 import {
   columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, isViewed, lastLine,
   linesAreNext, lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openSteps, parsedFile, readUnstoredMarks,
@@ -286,6 +287,15 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const context = useContext(ViewSitesContext);
   // A list inside a list item keeps nothing: its path names a row by its position.
   const memory = path.includes('/items/') ? undefined : context?.sites.site(path);
+  const comments = useContext(DiffCommentsContext);
+  const report = comments?.report;
+  const subject = comments?.subject ?? null;
+  const complete = memory?.pending() == null;
+  useLayoutEffect(() => {
+    if (!fill || report === undefined) return;
+    report({ files: files.filter((file) => file !== null), subject, complete });
+    return () => report(null);
+  }, [complete, fill, files, report, subject]);
   // Folds and wrap are stored for a list that fills its panel; elsewhere they last while it is mounted.
   const [ownFolds, setFolds] = useState((): DiffFolds => (path === '' && memory === undefined
     ? { ...NO_FOLDS, viewed: readUnstoredMarks() } : foldsFrom(memory?.read()?.diff)));

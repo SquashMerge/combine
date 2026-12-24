@@ -3185,6 +3185,7 @@ export function App({
           lifetime={shownQuestion.lifetime}
           keyHeld={shownQuestion.keyHeld}
           unfinished={questionThread.thread?.requests.filter(isUnfinished).length ?? 0}
+          drafts={questionThread.thread?.drafts.length ?? 0}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
             setConfirmClose(null);
