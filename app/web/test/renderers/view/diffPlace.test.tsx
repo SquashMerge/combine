@@ -180,6 +180,17 @@ it('23: keeps the line when a refresh brings the same diff', () => {
   expect(offsetOf(lineAt(3, 50))).toBe(at);
 });
 
+it('4: stays in the second of two files with one path as the width changes', () => {
+  const sized = sizes(NARROW);
+  render(show([file(1), file(1), file(2)]));
+  settle(sized);
+  const at = read(sized, 1, 50);
+  for (const width of [NARROW + 60, WIDE]) {
+    widen(sized, width);
+    expect(offsetOf(lineAt(1, 50))).toBe(at);
+  }
+});
+
 it('24: goes to the top of the file when a refresh changes its diff', () => {
   const sized = sizes();
   const drawn = render(show(files(4)));

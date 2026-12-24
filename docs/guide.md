@@ -111,7 +111,7 @@ Each file has a header with its path, status and line counts. It stays at the to
 
 - **Long diffs:** large files start folded, and an open one shows 500 lines at a time, with a button for more.
 - **Long lines:** scroll them sideways, or turn on **Wrap long lines** in the toolbar.
-- **Copying:** select code and copy it. Line numbers and signs are left out, and in two columns you get the side you started on. Select-all also picks up headers and notes, and only the lines near the screen.
+- **Copying:** select code and copy it. Line numbers and signs are left out, and in two columns you get the side you started on. A long selection holds every line between its ends, folded files too. A line starting with `⋯` stands for lines the diff doesn't have. Select-all also picks up headers and notes, and only the lines near the screen.
 - **Colour:** code is coloured by the file's type. It is added as you reach each part; extremely long lines stay plain, and code that begins partway through a comment or a string can be coloured wrongly.
 - **Coming back:** a panel showing a list of files remembers your place, what you folded and the wrap setting.
 

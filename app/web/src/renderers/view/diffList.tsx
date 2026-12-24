@@ -79,6 +79,17 @@ export function lineIndex(rows: readonly DisplayRow[], line: LinePlace): number 
   return rows.findIndex((row) => row.type === 'line' && row.section === line.section && row[line.side]?.n === line.n);
 }
 
+export const BINARY_NOTE = 'Binary file, contents not shown.';
+
+/** All the rows of a file, those of steps not opened too. */
+export function rowsOf(file: DiffFile, binary: boolean, columns: Columns): DisplayRow[] {
+  const rows = displayRows(file, columns);
+  if (binary && !file.sections.some((section) => section.binary)) {
+    rows.unshift({ type: 'note', section: 0, side: null, text: BINARY_NOTE });
+  }
+  return rows;
+}
+
 export function columnsAt(width: number): Columns {
   return width >= WIDE_WIDTH ? 'two' : 'one';
 }
@@ -272,97 +283,6 @@ export function useSelectionEnds(
   }, [host, attribute, enabled]);
   // With nothing to read, such as a folded file, nothing is held.
   return enabled ? held : NONE;
-}
-
-const sideOf = (node: Node | null): string | undefined =>
-  (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-side]')?.dataset.side;
-
-/**
- * Shift-click on a diff's line. A press there focuses what has a tabindex, which drops the
- * selection, so the press is stopped and the selection extended to where it landed.
- */
-function extendByHand(event: MouseEvent): void {
-  const selection = document.getSelection();
-  const diffOf = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)
-    ?.closest('.combine-view__diff-lines');
-  const to = diffOf(event.target as Node | null);
-  if (event.button !== 0 || !selection?.anchorNode || !to) return;
-  // WebKit's only has the older call.
-  const caret = document.caretPositionFromPoint?.(event.clientX, event.clientY);
-  const range = caret ? null : document.caretRangeFromPoint?.(event.clientX, event.clientY);
-  const node = caret?.offsetNode ?? range?.startContainer;
-  if (!node || diffOf(node) !== to) return;
-  event.preventDefault();
-  selection.extend(node, caret?.offset ?? range!.startOffset);
-}
-
-/** A press on one side of a two-column diff makes the other unselectable until the next press. */
-function pressSide(event: Event): void {
-  if (event instanceof MouseEvent && event.shiftKey) extendByHand(event);
-  const side = sideOf(event.target instanceof Node ? event.target : null);
-  const root = document.documentElement;
-  if (side === undefined) delete root.dataset.diffSide;
-  // Shift extends the selection there is.
-  else if (!(event instanceof MouseEvent && event.shiftKey)) root.dataset.diffSide = side;
-}
-
-/** The selected part of each code cell, one line each: never a number, a sign or a note. */
-function selectedCode(selection: Selection): string | null {
-  // A selection that only passes over a diff, from outside it to outside it, is the browser's to copy.
-  const inDiff = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)
-    ?.closest('.combine-view__diff') != null;
-  if (selection.isCollapsed || selection.rangeCount === 0
-    || !(inDiff(selection.anchorNode) || inDiff(selection.focusNode))) return null;
-  const selected = selection.getRangeAt(0);
-  const lines: string[] = [];
-  // In two columns, the side the selection began on.
-  const side = sideOf(selection.anchorNode) ?? sideOf(selection.focusNode);
-  for (const cell of document.querySelectorAll<HTMLElement>('.combine-view__diff-code')) {
-    if (!selected.intersectsNode(cell) || cell.dataset.filler !== undefined
-      || (side !== undefined && cell.dataset.side !== undefined && cell.dataset.side !== side)) continue;
-    const part = document.createRange();
-    part.selectNodeContents(cell);
-    if (part.compareBoundaryPoints(Range.START_TO_START, selected) < 0) {
-      part.setStart(selected.startContainer, selected.startOffset);
-    }
-    if (part.compareBoundaryPoints(Range.END_TO_END, selected) > 0) {
-      part.setEnd(selected.endContainer, selected.endOffset);
-    }
-    const text = part.toString();
-    // A selection that only touches the end of a line selects nothing of it.
-    if (text !== '' || cell.textContent === '') lines.push(text);
-  }
-  return lines.length === 0 ? null : lines.join('\n');
-}
-
-function copyCode(event: ClipboardEvent): void {
-  if (event.defaultPrevented || event.clipboardData === null) return;
-  if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return;
-  const selection = document.getSelection();
-  const text = selection === null ? null : selectedCode(selection);
-  if (text === null) return;
-  event.clipboardData.setData('text/plain', text);
-  event.preventDefault();
-}
-
-let diffs = 0;
-
-/** One set of listeners for every diff on the page, since a selection can span several. */
-export function useDiffCopy(): void {
-  useEffect(() => {
-    if (diffs === 0) {
-      document.addEventListener('copy', copyCode);
-      document.addEventListener('mousedown', pressSide, true);
-    }
-    diffs += 1;
-    return () => {
-      diffs -= 1;
-      if (diffs > 0) return;
-      document.removeEventListener('copy', copyCode);
-      document.removeEventListener('mousedown', pressSide, true);
-      delete document.documentElement.dataset.diffSide;
-    };
-  }, []);
 }
 
 const lineAt = (lines: HTMLElement | null, index: number) => lines
