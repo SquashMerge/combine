@@ -1672,10 +1672,10 @@ export function App({
     && (!open.awaitingSplit || (layout.snapshot !== null && tabOfTile(layout.snapshot.tabs, open.tile) !== null));
   const pickerLeft = tileLeft(shownPicker);
   const chooserLeft = tileLeft(shownChooser);
+  // The chooser ends itself, since it first waits for a request that is out.
   useEffect(() => {
     if (pickerLeft) setPicker(null);
-    if (chooserLeft) setChooser(null);
-  }, [pickerLeft, chooserLeft]);
+  }, [pickerLeft]);
   // The move picker is dropped, as a Cancel, on the same terms, and once its source is gone.
   const moveSource =
     movePicker !== null && layout.snapshot !== null && shownLayoutTab !== null && layoutEditable
@@ -3081,6 +3081,11 @@ export function App({
           describeLatest={describeLatest}
           keyHeld={shownChooser.keyHeld}
           waiting={chooserWaiting}
+          left={chooserLeft}
+          onLeft={(failure) => {
+            setChooser(null);
+            if (failure !== null) setPanelActionError(failure);
+          }}
           onPlugin={(byKey, opener) => {
             setChooser(null);
             openPicker(shownChooser.space, shownChooser.tile, byKey && enterDown.current, shownChooser.awaitingSplit, opener);

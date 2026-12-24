@@ -34,7 +34,7 @@ Two actions in the rail manage the herdr spaces that herdr-core keeps on a conne
 
 A tile can hold two kinds of terminal tab:
 
-- **Follow-active (`.active-terminal`):** the default tab in a fresh space. It follows whichever terminal you pick in the rail or command palette. A layout holds at most one follow-active tab.
+- **Follow-active (`.active-terminal`):** the default tab in a fresh space. It follows whichever terminal you pick in the rail or command palette. A layout tab holds at most one follow-active tab.
 - **Pinned terminal (`.terminal/<instance>/<id>`):** stays fixed to one specific terminal. Click a tile's `+` button (or split a tile) and pick **Herdr terminal** to pin an existing terminal or start a new one in that tile.
 
 ### Input ownership
