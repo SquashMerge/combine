@@ -83,6 +83,8 @@ export interface TablePresentation {
     key(site: CollectionSite, event: KeyboardEvent, intent: ViewKeyIntent, row?: HTMLElement): boolean;
     textColumn(shown: readonly Column[]): string | undefined;
     matchesSelection(site: CollectionSite): boolean;
+    /** The user's own sort, filter or free text brought the held row into view. */
+    selectionShown?(): void;
     typeAhead: ReturnType<typeof createTypeAhead>;
     /** Runs after placement, including retained rows whose bound actions may have changed. */
     rowPainted?(rowId: string, element: HTMLElement, shownAt: readonly number[]): void;
@@ -175,9 +177,9 @@ function textsOf(draw: TableDraw): string[][] {
 export function drawTable(
   columns: readonly Column[],
   rows: readonly TableRow[],
-  { onOpen, nowMs, keys, session, presentation, rowKey, memory: site, status }: TableOptions,
+  { onOpen, nowMs, keys, session, presentation, rowKey, memory: given, status }: TableOptions,
 ): LiveTable {
-  let memory = site;
+  let memory = given;
   let draw: TableDraw = { columns, rows, keys, nowMs, ...(memory === undefined ? {} : { memory }) };
   let texts = textsOf(draw);
   // The table starts from what its panel kept of the last draw: `layout` prunes it to these columns.
@@ -1033,6 +1035,7 @@ export function drawTable(
     const stay = quiet || (cause !== 'user' && memory?.returning() === true);
     if (!stay && selected !== undefined && (selectionChanged || orderChanged || cause === 'user')) {
       revealHeld(selected.position);
+      if (cause === 'user') collection.selectionShown?.();
       viewportHeight = height;
     } else if (quiet) viewportHeight = height;
     else remeasureCollection(height);

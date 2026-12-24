@@ -1748,8 +1748,8 @@ struct Server {
     setup_running: Option<BoxFuture<'static, Result<Option<WatchSetup>, JoinError>>>,
     /// What `setup_running` is doing.
     setup_work: Option<SetupWork>,
-    /// Watches waiting to be started or stopped, in the order asked. No two in a row for one
-    /// space, the running one included, ask the same.
+    /// Watches waiting to be started or stopped, each space's in the order asked. No two in a
+    /// row for one space, the running one included, ask the same.
     setup_queue: VecDeque<SetupWork>,
     /// The space whose first watch, in the watch-setup queue, the panel lane waits for.
     panel_watch: Option<SpaceId>,
@@ -6460,6 +6460,16 @@ impl Server {
         }
     }
 
+    /// Moves `space`'s queued setups to the front, in the order asked: the panel lane waits for
+    /// its watch, and a stop asked before it still comes first.
+    fn setups_first(&mut self, space: &SpaceId) {
+        let (mut first, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.setup_queue)
+            .into_iter()
+            .partition(|work| work.space() == space);
+        first.extend(rest);
+        self.setup_queue = first;
+    }
+
     /// Starts the next queued watch setup or stop if none is running. They run one at a time on
     /// a thread of their own, so a slow one holds neither the loop nor the layout lane.
     fn start_watch_setup(&mut self) {
@@ -6476,18 +6486,21 @@ impl Server {
     /// pause, is read again, since an edit made before the watch was in place raised no event: the
     /// layout and the panels here, and its settings and lock in `watched`. A recovery already
     /// re-reads the layout and the panels, and panels whose first listing waited for this watch
-    /// haven't been read yet.
+    /// haven't been read yet. A setup for a space that is watched already, as a client's first
+    /// `watch_layout` asks for, doesn't list its panels again: the watch has reported their
+    /// changes all along.
     fn apply_watch_setup(&mut self, setup: WatchSetup) {
         let unlisted = self.panel_watch.as_ref() == Some(&setup.space);
         if unlisted {
             self.panel_watch = None;
         }
         let ok = setup.result.is_ok();
+        let first = !self.ever_watched.contains(&setup.space);
         let recovered = ok && self.unwatched.contains_key(&setup.space);
         self.watched(&setup.space, setup.result);
         if ok && !recovered {
             self.layouts.apply_change(&setup.space);
-            if !unlisted {
+            if first && !unlisted {
                 self.panel_change(setup.space, PANELS_DIR.to_string());
             }
         }
@@ -7800,7 +7813,8 @@ impl Server {
     /// hashes of its own writes before their echoes arrive. A check is started and not awaited:
     /// its verdict arrives as `Wake::Checked`, so a slow diagram never holds terminal output. A
     /// watch joins the watch-setup queue, so it can't overtake a stop of the same space, and the
-    /// next effect, the space's first listing, waits until it ends.
+    /// next effect, the space's first listing, waits until it ends. So that watch goes ahead
+    /// of the other spaces' setups.
     fn pump_panels(&mut self) {
         loop {
             if self.panel_running.is_some() || self.panel_watch.is_some() {
@@ -7849,7 +7863,8 @@ impl Server {
                     }
                     if let PanelEffect::Watch { space } = effect {
                         self.panel_watch = Some(space.clone());
-                        self.queue_watch(space);
+                        self.queue_watch(space.clone());
+                        self.setups_first(&space);
                     } else {
                         self.panel_running = Some(self.panel_io.start(effect));
                     }
@@ -10430,6 +10445,55 @@ mod tests {
                 rig.server.setup_queue,
                 [SetupWork::Unwatch(rig.space.clone())]
             );
+        }
+
+        /// A start asked while a stop of its space waits in the queue comes after it.
+        #[tokio::test]
+        async fn a_start_stays_behind_a_waiting_stop() {
+            let mut rig = Rig::new().await;
+            rig.drain_panels().await;
+            let space = rig.space.clone();
+            let (stop, start) = (
+                SetupWork::Unwatch(space.clone()),
+                SetupWork::Watch(space.clone()),
+            );
+            let other = SetupWork::Unwatch(SpaceId("/other".to_owned()));
+            rig.server.setup_queue.clear();
+            rig.server.setup_running = Some(Box::pin(std::future::pending()));
+            rig.server.setup_work = Some(other.clone());
+            rig.server.queue_setup(stop.clone());
+            rig.server.queue_watch(space.clone());
+            rig.server.queue_watch(space);
+            assert_eq!(rig.server.setup_queue, [stop, start]);
+        }
+
+        /// The panel lane waits for a space's first watch, so it goes ahead of the other spaces'
+        /// setups, though not of a stop of its own.
+        #[tokio::test]
+        async fn a_first_watch_goes_ahead_of_other_spaces_setups() {
+            for stopping in [false, true] {
+                let mut rig = Rig::new().await;
+                rig.drain_panels().await;
+                let new = SpaceId("/new".to_owned());
+                let stop = SetupWork::Unwatch(new.clone());
+                let others =
+                    ["/a", "/b"].map(|other| SetupWork::Unwatch(SpaceId(other.to_owned())));
+                rig.server.setup_queue.clear();
+                rig.server.setup_running = Some(Box::pin(std::future::pending()));
+                rig.server.setup_work = Some(SetupWork::Unwatch(SpaceId("/run".to_owned())));
+                for other in &others {
+                    rig.server.queue_setup(other.clone());
+                }
+                if stopping {
+                    rig.server.queue_setup(stop.clone());
+                }
+                rig.server.panels.add_space(&new, Millis(0));
+                rig.server.pump_panels();
+                assert_eq!(rig.server.panel_watch.as_ref(), Some(&new));
+                let own = [stop, SetupWork::Watch(new)];
+                let own = &own[usize::from(!stopping)..];
+                assert_eq!(rig.server.setup_queue, [own, &others].concat());
+            }
         }
 
         /// The pass that sees a space used again has its panels' reads under way when it ends, so

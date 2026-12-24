@@ -727,7 +727,7 @@ describe('the user and the selection', () => {
 });
 
 describe('an unpaged list', () => {
-  it.each(['as first drawn', 'once it came back'])('an_unpaged_list_goes_to_the_top_on_a_newer_draw (%s)', async (when) => {
+  it.each(['as first drawn', 'once it came back'])('an_unpaged_list_keeps_its_position_on_a_newer_draw (%s)', async (when) => {
     let panel = mount({}, UNPAGED_KIND);
     await panel.pull(range(1, 40));
     await drawnList();
@@ -745,7 +745,19 @@ describe('an unpaged list', () => {
     await panel.pull(range(1, 40));
     await waitFor(() => expect(list()).not.toBe(before));
 
-    expect(list().scrollTop).toBe(0);
+    expect(offsetOf(11)).toBe(-10);
+    expect(kept()?.place).toMatchObject({ key: null, index: 10, offset: -10 });
+  });
+
+  it('one_nobody_moved_starts_a_newer_draw_as_a_new_one', async () => {
+    const panel = mount({ held: 30 }, UNPAGED_KIND);
+    await panel.pull(range(1, 20));
+    const before = await drawnList();
+    expect(before.scrollTop).toBe(0);
+    panel.show({ resultId: '20' });
+    await panel.pull(range(1, 40));
+    await waitFor(() => expect(list()).not.toBe(before));
+    expect(inView(30)).toBe(true);
   });
 });
 
@@ -890,5 +902,48 @@ describe('a list shown larger in between', () => {
     await shownAt(HEIGHT);
     expect(offsetOf(36)).toBe(-10);
     expect(kept()?.place).toMatchObject({ key: null, index: 35, offset: -10 });
+  });
+});
+
+describe('a table in the rows of a snapshot', () => {
+  it('is another one once the next page puts another record in its row', async () => {
+    const kind: JsonObject = {
+      record: { type: 'object', properties: {
+        id: { type: 'integer' },
+        entries: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' } } } },
+      } },
+      paging: { mode: 'snapshot', key: '/id' },
+      view: { node: 'list', item: { node: 'table', items: '/entries',
+        columns: [{ label: 'Name', cell: { node: 'text', value: '/name' }, sort: '/name' }] } },
+    };
+    const page = (numbers: readonly number[]) =>
+      numbers.map((id) => ({ id, entries: [{ name: `${id} one` }, { name: `${id} two` }] }));
+    const boxes = () => screen.getAllByRole<HTMLInputElement>('searchbox', { name: 'Filter rows' });
+    const type = (at: number, value: string) => fireEvent.input(boxes()[at]!, { target: { value } });
+    const queryOf = (id: number) => new PanelSites(HOST, SPACE, PANEL, () => undefined)
+      .site(KIND_HASH, `/items/${JSON.stringify(String(id))}/item`).read()?.query;
+    const { port, show } = mount({}, kind);
+    const answer = async (at: number, numbers: readonly number[], cursor: string | null) => {
+      await waitFor(() => expect(port.resultSends.length).toBeGreaterThan(at));
+      const send = port.resultSends[at]!;
+      await act(async () => send.resolve(pageContent(send.resultId, page(numbers), cursor)));
+    };
+    await answer(0, [1, 2], 'c2');
+    await act(async () => port.kindSends[0]!.resolve(kind));
+    await waitFor(() => expect(boxes()).toHaveLength(2));
+    const drawn = list();
+    type(0, 'one');
+    expect(queryOf(1)).toBe('one');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await act(async () => port.pageRequests[0]!.resolve({ outcome: 'published', resultId: '11' as DecimalU64 }));
+    show({ later: ['11'] });
+    await answer(1, [3, 2], null);
+    // The same list, its first row now another record's.
+    expect(list()).toBe(drawn);
+    await waitFor(() => expect(screen.queryByText('3 two')).not.toBeNull());
+    expect(boxes().map((each) => each.value)).toEqual(['', '']);
+    type(0, 'two');
+    expect([queryOf(1), queryOf(3)]).toEqual(['one', 'two']);
   });
 });

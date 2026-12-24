@@ -735,7 +735,7 @@ impl SpaceState {
 
     /// Moves the pending ops onto an outside edit. When they don't all survive it, the ones
     /// that share no layout tab with a conflicting op are kept, and the rest are dropped. A
-    /// strict placement whose tile is gone is forgotten. A client's add into a tile that is gone
+    /// strict placement whose tile is gone is forgotten, not counted as dropped. A client's add into a tile that is gone
     /// stays in that tile's layout tab, and clashes when the tab is gone too.
     fn rebase(&mut self, new: SpaceLayout) {
         let Some(mut pending) = self.pending.take() else {
@@ -766,7 +766,12 @@ impl SpaceState {
         if replayed.is_none() {
             keep = vec![false; total];
         }
-        let lost = keep.iter().filter(|kept| !**kept).count();
+        let lost = pending
+            .ops
+            .iter()
+            .zip(&keep)
+            .filter(|(timed, kept)| !**kept && !misses_its_tile(&timed.op, &new))
+            .count();
         if let Some(applied) = &mut replayed {
             forget_missed_placements(&pending.ops, &mut keep, &mut applied.reach);
         }
@@ -971,6 +976,11 @@ fn forget_missed_placements(ops: &[TimedOp], keep: &mut [bool], reach: &mut Vec<
             reach.push(reached);
         }
     }
+}
+
+/// Whether `op` is a strict placement into a tile `layout` doesn't have.
+fn misses_its_tile(op: &LayoutOp, layout: &SpaceLayout) -> bool {
+    matches!(op, LayoutOp::PlacePanel { tile, .. } if !has_tile(layout, tile))
 }
 
 /// Which ops survive an outside edit, group by group: a group is dropped when one of its ops

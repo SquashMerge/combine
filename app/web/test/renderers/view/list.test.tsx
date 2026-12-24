@@ -917,3 +917,19 @@ it('a_list_inside_a_list_item_keeps_nothing', () => {
   expect(kept.panel.site(null, '').read()?.moved).toBe(true);
   expect(kept.panel.site(null, '/items/0/item').read()).toBeUndefined();
 });
+
+it('comes back to its row when all its rows were gone for a while', () => {
+  geometry({ clamp: true });
+  const sites = panelSites().view((at) => `k${at}`);
+  const draw = (count: number) => (
+    <View view={list(text('/name'))} records={records(count)} nowMs={0} zone={0} sites={sites} />
+  );
+  const { rerender } = render(draw(60));
+  scroll(30 * ROW + 10);
+  const before = viewport();
+  rerender(draw(0));
+  viewport().scrollTop = 0;
+  rerender(draw(60));
+  expect(viewport()).toBe(before);
+  expect(top(row(30)) - viewport().scrollTop).toBe(-10);
+});

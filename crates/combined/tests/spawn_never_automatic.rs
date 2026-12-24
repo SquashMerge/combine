@@ -8,7 +8,7 @@ mod layout_support;
 mod spawn_support;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, RequestId, SpaceManagement, SpaceManagementOp as Op,
@@ -17,7 +17,7 @@ use combine_protocol::{
 use combined::core::LAYOUT_FILE;
 use combined::ports::FileStore;
 use combined::testing::{MemoryFileStore, ANSWER_WAIT};
-use daemon_support::{server_on, DaemonPaths, WireClient};
+use daemon_support::{server_on, wait_until, DaemonPaths, WireClient};
 use layout_support::{bytes_of, layout, split, tile};
 use spawn_support::*;
 
@@ -50,29 +50,28 @@ fn recv_within_skipping_panels(
     }
 }
 
-/// A rig whose project has valid templates and a layout naming them.
+/// A rig whose project had valid templates and a layout naming them before the server started.
+/// The daemon has listed the panels and read each template once, to tell it from a view panel:
+/// that first listing waits for the space's watch, so no second one follows it.
 fn rig_with_templates() -> (Rig, Arc<MemoryFileStore>) {
-    let (rig, store) = Rig::in_memory();
-    for panel in ["agent", "build"] {
-        write_panel_memory(
-            &store,
-            &rig.space,
-            panel,
-            &terminal_panel_json(&["sh"], None),
+    let store = Arc::new(MemoryFileStore::new());
+    let rig = Rig::seeded(store.clone(), |space| {
+        for panel in ["agent", "build"] {
+            write_panel_memory(&store, space, panel, &terminal_panel_json(&["sh"], None));
+        }
+        let tiles = split(
+            0.5,
+            tile("left", &["agent"], Some("agent")),
+            tile("right", &["build"], Some("build")),
         );
-    }
-    let tiles = split(
-        0.5,
-        tile("left", &["agent"], Some("agent")),
-        tile("right", &["build"], Some("build")),
-    );
-    store.write_outside(&rig.space, LAYOUT_FILE, bytes_of(&layout(tiles)));
+        store.write_outside(space, LAYOUT_FILE, bytes_of(&layout(tiles)));
+    });
     assert_eq!(spawn_attempts(&rig.control), 1);
+    reach_counts(&store, &rig, (1, 1, 1));
     (rig, store)
 }
 
-/// The template listing count and the two templates' read counts. Nothing in this file mutates
-/// a template's files after the panel store has read them, so the triple must not move.
+/// The template listing count and the two templates' read counts.
 fn counts(store: &MemoryFileStore, rig: &Rig) -> (u64, u64, u64) {
     (
         store.list_count(&rig.space, "panels"),
@@ -81,27 +80,22 @@ fn counts(store: &MemoryFileStore, rig: &Rig) -> (u64, u64, u64) {
     )
 }
 
-/// The counts once both templates have been read and nothing has changed for a second, twice
-/// the panel store's debounce: its own listing and reads (it reads each template to tell it
-/// from a view panel) are done by then. Polls every 50 ms and panics after [`ANSWER_WAIT`].
-fn settled_counts(store: &MemoryFileStore, rig: &Rig) -> (u64, u64, u64) {
-    let deadline = Instant::now() + ANSWER_WAIT;
-    let mut last = counts(store, rig);
-    let mut since = Instant::now();
-    loop {
-        std::thread::sleep(Duration::from_millis(50));
-        let now = counts(store, rig);
-        if now != last {
-            last = now;
-            since = Instant::now();
-        } else if since.elapsed() >= Duration::from_secs(1) && now.1 >= 1 && now.2 >= 1 {
-            return now;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the template counts never settled: {now:?}"
-        );
-    }
+/// Waits for the listing and the reads that are due.
+fn reach_counts(store: &MemoryFileStore, rig: &Rig, due: (u64, u64, u64)) {
+    let reached = wait_until(ANSWER_WAIT, || counts(store, rig) == due);
+    assert!(reached, "{:?}, not {due:?}", counts(store, rig));
+}
+
+/// Nothing is listed or read past `due`, also not a while later: a change has the panels read
+/// only after the panel store's debounce of half a second.
+fn assert_counts_stay(store: &MemoryFileStore, rig: &Rig, due: (u64, u64, u64)) {
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(counts(store, rig), due);
+}
+
+/// The watch that a client's first `watch_layout` asks for, after the panels' own, is set up.
+fn wait_layout_watch(store: &MemoryFileStore, rig: &Rig) {
+    assert!(wait_until(ANSWER_WAIT, || store.watch_count(&rig.space) >= 2));
 }
 
 fn watch_layout(client: &mut WireClient, rig: &Rig, request: u64) {
@@ -121,10 +115,10 @@ fn watch_layout(client: &mut WireClient, rig: &Rig, request: u64) {
 #[test]
 fn no_spawn_on_connect_watch_list_and_mutate() {
     let (rig, store) = rig_with_templates();
-    let before = settled_counts(&store, &rig);
     let mut client = rig.client();
     watch_terminals(&mut client, 1);
     watch_layout(&mut client, &rig, 2);
+    wait_layout_watch(&store, &rig);
     client.send(&ClientMessage::MutateLayout(
         combine_protocol::MutateLayout {
             request: RequestId(3),
@@ -137,14 +131,13 @@ fn no_spawn_on_connect_watch_list_and_mutate() {
         },
     ));
     assert!(recv_within_skipping_panels(&client, QUIET).is_some());
-    std::thread::sleep(QUIET);
 
+    assert_counts_stay(&store, &rig, (1, 1, 1));
     assert_eq!(spawn_attempts(&rig.control), 1);
-    assert_eq!(counts(&store, &rig), before);
 
     let templates = rig.list(&mut client, 4);
     assert_eq!(templates.templates.len(), 2);
-    assert_eq!(store.list_count(&rig.space, "panels"), before.0 + 1);
+    assert_counts_stay(&store, &rig, (2, 2, 2));
     assert_eq!(spawn_attempts(&rig.control), 1);
 }
 
@@ -153,6 +146,7 @@ fn no_spawn_on_layout_or_panel_file_change() {
     let (rig, store) = rig_with_templates();
     let mut client = rig.client();
     watch_layout(&mut client, &rig, 1);
+    wait_layout_watch(&store, &rig);
 
     for panel in ["agent", "build"] {
         write_panel_memory(
@@ -162,7 +156,8 @@ fn no_spawn_on_layout_or_panel_file_change() {
             &terminal_panel_json(&["zsh"], None),
         );
     }
-    let before = settled_counts(&store, &rig);
+    // One read of each, for its change.
+    reach_counts(&store, &rig, (1, 2, 2));
     store.write_outside(
         &rig.space,
         LAYOUT_FILE,
@@ -172,16 +167,14 @@ fn no_spawn_on_layout_or_panel_file_change() {
         DaemonMessage::Layout(push) => assert_eq!(push.request, None),
         other => panic!("expected the layout push, got {other:?}"),
     }
-    std::thread::sleep(QUIET);
 
+    assert_counts_stay(&store, &rig, (1, 2, 2));
     assert_eq!(spawn_attempts(&rig.control), 1);
-    assert_eq!(counts(&store, &rig), before);
 }
 
 #[test]
 fn terminal_tabs_spawn_nothing() {
     let (rig, store) = rig_with_templates();
-    let before = settled_counts(&store, &rig);
     let mut client = rig.client();
     watch_terminals(&mut client, 1);
 
@@ -193,10 +186,10 @@ fn terminal_tabs_spawn_nothing() {
     );
     store.write_outside(&rig.space, LAYOUT_FILE, bytes_of(&layout(tiles)));
     watch_layout(&mut client, &rig, 2);
-    std::thread::sleep(QUIET);
+    wait_layout_watch(&store, &rig);
 
+    assert_counts_stay(&store, &rig, (1, 1, 1));
     assert_eq!(spawn_attempts(&rig.control), 1);
-    assert_eq!(counts(&store, &rig), before);
 }
 
 #[test]
