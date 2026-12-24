@@ -32,6 +32,8 @@ interface RenameFieldProps {
 /** Enter keeps the name, Escape cancels, leaving the field keeps it. */
 function RenameField({ name, place, onDone }: RenameFieldProps) {
   const field = useRef<HTMLInputElement>(null);
+  // Another window may rename the tab while the field is open: untouched means as it opened.
+  const opened = useRef(name);
   const [value, setValue] = useState(name);
   const done = useRef(false);
 
@@ -45,15 +47,19 @@ function RenameField({ name, place, onDone }: RenameFieldProps) {
   function end(text: string | null, how: 'key' | 'leave'): void {
     if (done.current) return;
     done.current = true;
-    onDone(text, how);
+    onDone(text === opened.current ? null : text, how);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
-    event.stopPropagation();
     // A key while composing is the input method's, Enter and Escape included.
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      event.stopPropagation();
+      return;
+    }
+    // Every other key goes on, so the app's shortcuts work during a rename.
     if (event.key !== 'Enter' && event.key !== 'Escape') return;
     event.preventDefault();
+    event.stopPropagation();
     if (event.repeat) return;
     end(event.key === 'Enter' ? event.currentTarget.value : null, 'key');
   }
@@ -89,6 +95,8 @@ interface LayoutTabsProps {
   lockedTitle?: string | undefined;
   /** The tab whose name is being edited. */
   renaming: string | null;
+  /** A sent name is still unanswered: the tabs stay, so a first name doesn't blink them away. */
+  keepTabs?: boolean;
   onChoose: (tab: string) => void;
   onAdd: () => void;
   onRename: (tab: string) => void;
@@ -105,6 +113,7 @@ export function LayoutTabs({
   shown,
   lockedTitle,
   renaming,
+  keepTabs = false,
   onChoose,
   onAdd,
   onRename,
@@ -126,25 +135,14 @@ export function LayoutTabs({
 
   const full = tabs.length >= MAX_LAYOUT_TABS;
   const addTitle = lockedTitle ?? (full ? FULL_TITLE : 'New tab');
-
-  if (!showsTabs(tabs, renaming)) {
-    return (
-      <div className="layout-tabs" data-single="true">
-        <button
-          type="button"
-          className="layout-tab-new"
-          aria-label="New tab"
-          title={addTitle}
-          disabled={locked}
-          onClick={onAdd}
-        >
-          + New tab
-        </button>
-      </div>
-    );
-  }
+  const tabbed = keepTabs || showsTabs(tabs, renaming);
 
   function onLabelKey(event: KeyboardEvent, tab: string, index: number): void {
+    // A repeated Enter would click the label it has just been given the focus by, and reach a terminal.
+    if (event.key === 'Enter' && event.repeat) {
+      event.preventDefault();
+      return;
+    }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const to = {
       ArrowLeft: (index + tabs.length - 1) % tabs.length,
@@ -166,74 +164,85 @@ export function LayoutTabs({
   }
 
   return (
-    <div className="layout-tabs">
-      <div
-        ref={list}
-        className="layout-tab-list"
-        role="tablist"
-        aria-label="Tabs of this space"
-        onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null);
-        }}
-      >
-        {tabs.map((tab, index) => {
-          const label = layoutTabLabel(tab, index);
-          const selected = tab.id === shown;
-          return (
-            <span key={tab.id} role="presentation" className="tab-wrap layout-tab-wrap" onFocus={() => setFocused(tab.id)}>
-              {renaming === tab.id ? (
-                <RenameField
-                  name={tab.name ?? ''}
-                  place={index + 1}
-                  onDone={(text, how) => onRenamed(tab.id, text, how)}
-                />
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    role="tab"
-                    className="layout-tab"
-                    data-layout-tab={tab.id}
-                    aria-selected={selected}
-                    {...(selected ? { id: SHOWN_TAB_ID, 'aria-controls': TAB_PANEL_ID } : {})}
-                    tabIndex={tab.id === stop ? 0 : -1}
-                    title={locked ? label : `${label}. Double-click to rename`}
-                    onClick={() => onChoose(tab.id)}
-                    onDoubleClick={() => {
-                      if (!locked) onRename(tab.id);
-                    }}
-                    onKeyDown={(event) => onLabelKey(event, tab.id, index)}
-                  >
-                    <span className="layout-tab-label">{label}</span>
-                  </button>
-                  {tabs.length > 1 && (
+    <div className="layout-tabs" data-single={tabbed ? undefined : 'true'}>
+      {tabbed && (
+        <div
+          ref={list}
+          className="layout-tab-list"
+          role="tablist"
+          aria-label="Tabs of this space"
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null);
+          }}
+        >
+          {tabs.map((tab, index) => {
+            const label = layoutTabLabel(tab, index);
+            const selected = tab.id === shown;
+            return (
+              <span key={tab.id} role="presentation" className="tab-wrap layout-tab-wrap" onFocus={() => setFocused(tab.id)}>
+                {renaming === tab.id ? (
+                  <RenameField
+                    name={tab.name ?? ''}
+                    place={index + 1}
+                    onDone={(text, how) => onRenamed(tab.id, text, how)}
+                  />
+                ) : (
+                  <>
                     <button
                       type="button"
-                      className="tab-close"
-                      aria-label={`Close tab ${label}`}
-                      title={lockedTitle ?? 'Close tab'}
-                      disabled={locked}
+                      role="tab"
+                      className="layout-tab"
+                      data-layout-tab={tab.id}
+                      aria-selected={selected}
+                      {...(selected ? { id: SHOWN_TAB_ID, 'aria-controls': TAB_PANEL_ID } : {})}
                       tabIndex={tab.id === stop ? 0 : -1}
-                      onClick={(event) => onClose(tab.id, event.detail === 0 ? 'key' : 'pointer')}
+                      title={locked ? label : `${label}. Double-click to rename`}
+                      onClick={() => onChoose(tab.id)}
+                      onDoubleClick={() => {
+                        if (!locked) onRename(tab.id);
+                      }}
+                      onKeyDown={(event) => onLabelKey(event, tab.id, index)}
                     >
-                      ×
+                      <span className="layout-tab-label">{label}</span>
                     </button>
-                  )}
-                </>
-              )}
-            </span>
-          );
-        })}
-      </div>
+                    {tabs.length > 1 && (
+                      <button
+                        type="button"
+                        className="tab-close"
+                        aria-label={`Close tab ${label}`}
+                        title={lockedTitle ?? 'Close tab'}
+                        disabled={locked}
+                        tabIndex={tab.id === stop ? 0 : -1}
+                        onClick={(event) => onClose(tab.id, event.detail === 0 ? 'key' : 'pointer')}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </>
+                )}
+              </span>
+            );
+          })}
+        </div>
+      )}
+      {/* One button in both shapes of the strip, so a rename that ends doesn't replace it. */}
       <button
         type="button"
-        className="layout-tab-add"
+        className={tabbed ? 'layout-tab-add' : 'layout-tab-new'}
         aria-label="New tab"
         title={addTitle}
-        disabled={locked || full}
-        onClick={onAdd}
+        disabled={locked || (tabbed && full)}
+        // The press leaves the focus in a rename field: ending the rename on the press could move
+        // the button away before the click.
+        onMouseDown={(event) => {
+          if (renaming !== null) event.preventDefault();
+        }}
+        onClick={() => {
+          if (renaming !== null && document.activeElement instanceof HTMLElement) document.activeElement.blur();
+          onAdd();
+        }}
       >
-        +
+        {tabbed ? '+' : '+ New tab'}
       </button>
     </div>
   );

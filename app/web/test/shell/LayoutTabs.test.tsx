@@ -112,6 +112,12 @@ describe('LayoutTabs: the strip', () => {
       expect(calls.onChoose).toHaveBeenCalledWith('main');
     });
 
+  it('a repeated Enter on a label clicks nothing', () => {
+    draw();
+    expect(fireEvent.keyDown(label('Review'), { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(label('Review'), { key: 'Enter' })).toBe(true);
+  });
+
   it('at 16 tabs New tab is disabled and says why', () => {
     const tabs = Array.from({ length: 16 }, (_, i) => tab(`t${i}`));
     draw({ tabs, shown: 't0' });

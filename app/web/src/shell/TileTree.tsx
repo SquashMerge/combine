@@ -84,6 +84,8 @@ interface TileTreeProps {
   tab: LayoutTab;
   /** Drawn above the notices and the tab's tiles. */
   strip: ReactNode;
+  /** News about the layout tabs, beside any other notice. */
+  tabNotice?: string | null;
   /** The tree is the tab panel of this tab, when the strip has tab roles. */
   tabPanel?: { id: string; labelledBy: string } | null;
   notice: string | null;
@@ -145,7 +147,7 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabPanel' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabNotice' | 'tabPanel' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
   node: LayoutNode;
   drag: TileDrag;
   closable: boolean;
@@ -616,7 +618,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   );
 }
 
-export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, tabPanel = null, onMove, ...rest }: TileTreeProps) {
+export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, tabPanel = null, tabNotice = null, onMove, ...rest }: TileTreeProps) {
   const main = useRef<HTMLElement>(null);
   const { root } = tab;
   const drag = useTileDrag({
@@ -660,6 +662,11 @@ export function TileTree({ layout, tab, strip, notice, relatedNotice, error, act
       {actionError !== null && (
         <p className="panel-action-error" role="alert">
           {actionError}
+        </p>
+      )}
+      {tabNotice !== null && (
+        <p className="layout-notice" role="status">
+          {tabNotice}
         </p>
       )}
       {dropped !== null && (

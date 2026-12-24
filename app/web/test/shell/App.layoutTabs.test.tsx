@@ -750,7 +750,11 @@ describe('App layout tabs: the strip', () => {
   it('another window closing the shown tab shows the neighbour with a notice and takes no focus', async () => {
     const app = await mountApp({ tabs: TERMS });
     await goLive(await streams(app, 1), 7);
-    act(() => inTile('t1').getAllByRole('button')[0]!.focus());
+    // As xterm has it: a field inside the instance's element holds the keyboard.
+    const keys = document.createElement('textarea');
+    app.fake.instances[0]!.host.append(keys);
+    act(() => keys.focus());
+    expect(document.activeElement).toBe(keys);
     await push(app, [TERMS[1]!]);
     expect(drawnTiles()).toEqual(['r1']);
     expect(notices()).toEqual(['Tab 1 was closed in another window or by a file change. Showing Review.']);
@@ -1003,5 +1007,99 @@ describe('App layout tabs: the strip', () => {
     fireEvent.keyDown(renameField()!, { key: 'Enter' });
     await act(async () => {});
     expect(mutations(app)).toEqual([[{ op: 'rename_tab', tab: 'lt-1', name: null }]]);
+  });
+
+  it('a first name for the only tab keeps the strip and the focus through the reply', async () => {
+    const app = await mountApp({ tabs: [MAIN] });
+    openPalette();
+    await choose('Rename tab…');
+    fireEvent.change(renameField()!, { target: { value: 'Work' } });
+    fireEvent.keyDown(renameField()!, { key: 'Enter' });
+    await act(async () => {});
+    expect(document.activeElement).toBe(stripTab('Tab 1'));
+    await reply(app, [{ ...MAIN, name: 'Work' }]);
+    expect(document.activeElement).toBe(stripTab('Work'));
+  });
+
+  it('a press on New tab during a rename of the only tab keeps the name and adds a tab', async () => {
+    const app = await mountApp({ tabs: [MAIN] });
+    openPalette();
+    await choose('Rename tab…');
+    fireEvent.change(renameField()!, { target: { value: 'Work' } });
+    const add = newTabButton();
+    expect(fireEvent.mouseDown(add)).toBe(false);
+    await press(add);
+    expect(renameField()).toBeNull();
+    await reply(app, [{ ...MAIN, name: 'Work' }]);
+    expect(mutations(app).map((ops) => ops[0]?.op)).toEqual(['rename_tab', 'add_tab']);
+  });
+
+  it('Escape on the only tab\'s name, and taking the name away, leave the focus on New tab', async () => {
+    const app = await mountApp({ tabs: [MAIN] });
+    openPalette();
+    await choose('Rename tab…');
+    fireEvent.keyDown(renameField()!, { key: 'Escape' });
+    await act(async () => {});
+    expect(document.activeElement).toBe(newTabButton());
+    await push(app, [{ ...MAIN, name: 'Work' }]);
+    fireEvent.doubleClick(stripTab('Work'));
+    fireEvent.change(renameField()!, { target: { value: '' } });
+    fireEvent.keyDown(renameField()!, { key: 'Enter' });
+    await act(async () => {});
+    expect(document.activeElement).toBe(stripTab('Work'));
+    await reply(app, [MAIN], '3');
+    expect(document.activeElement).toBe(newTabButton());
+  });
+
+  it.each([true, false])('a close that leaves one unnamed tab focuses New tab only from nowhere (%s)', async (nowhere) => {
+    const app = await mountApp({ tabs: [MAIN, layoutTab('lt-2', tile('n1'))] });
+    const input = nowhere ? null : fieldOutsideTiles();
+    await press(closeTabButton('Tab 2'));
+    await reply(app, [MAIN]);
+    expect(document.activeElement).toBe(input ?? newTabButton());
+    input?.remove();
+  });
+
+  it('a close whose layout arrives before its request ID still moves the focus', async () => {
+    const other = layoutTab('lt-5', tile('n5'), 'Other');
+    const app = await mountApp({ tabs: [MAIN, layoutTab('lt-2', tile('n1'), 'Empty'), other] });
+    act(() => stripTab('Empty').focus());
+    fireEvent.keyDown(stripTab('Empty'), { key: 'Delete' });
+    // No await between: the layout is here before the send has answered with its request ID.
+    const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+    act(() => app.layoutPort.push(HOST_A, layoutOf([MAIN, other], '2'), String(request) as DecimalU64));
+    await act(async () => {});
+    expect(document.activeElement).toBe(stripTab('Other'));
+  });
+
+  it('a field left as it opened sends nothing, though another window renamed the tab', async () => {
+    const app = await mountApp();
+    fireEvent.doubleClick(stripTab('Review'));
+    await push(app, [MAIN, { ...REVIEW, name: 'Theirs' }]);
+    fireEvent.keyDown(renameField()!, { key: 'Enter' });
+    await act(async () => {});
+    expect(mutations(app)).toEqual([]);
+  });
+
+  it('the palette opens during a rename', async () => {
+    await mountApp();
+    fireEvent.doubleClick(stripTab('Review'));
+    fireEvent.keyDown(renameField()!, { key: 'k', metaKey: true });
+    await act(async () => {});
+    expect(screen.queryByRole('combobox')).not.toBeNull();
+  });
+
+  it('the closed-elsewhere notice hides no later notice', async () => {
+    const app = await mountApp({ tabs: [MAIN, REVIEW] });
+    await push(app, [REVIEW]);
+    await press(inTile('r1').getByRole('button', { name: 'Split right' }));
+    const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+    act(() => app.layoutPort.emit({
+      kind: 'error', hostId: HOST_A, request: String(request) as DecimalU64, code: 'invalid_request', message: 'no room',
+    }));
+    await act(async () => {});
+    expect(notices()).toEqual([
+      'Tab 1 was closed in another window or by a file change. Showing Review.', 'no room',
+    ]);
   });
 });
