@@ -615,7 +615,7 @@ fn raw_create(era: Era, id: &str, panel: &str) -> String {
     let params = mcp_era::params_in(
         era,
         &format!(
-            r#"{{"name":"create_panel","arguments":{{"id":"{panel}","renderer":"markdown","content":"{panel}"}}}}"#
+            r#"{{"name":"create_panel","arguments":{{"id":"{panel}","renderer":"markdown","content":"{panel}","placement":"main"}}}}"#
         ),
     );
     format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{params}}}"#)
@@ -752,7 +752,7 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
     let _hold = server.check.hold("graph TD; A-->B");
     send(
         &mut stream,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_panel","arguments":{"renderer":"mermaid","content":"graph TD; A-->B"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_panel","arguments":{"renderer":"mermaid","content":"graph TD; A-->B","placement":"main"}}}"#,
     );
     assert!(
         wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),

@@ -44,7 +44,7 @@ emit_event {"topic": "agent/handoff", "payload": {"step": "review", "ready": tru
 
 ## Events panel
 
-The built-in Events panel shows the latest events of chosen topics. The user or an agent makes it with `create_panel` and `plugin` `combine@1/events`: see `skill://combine/panels/SKILL.md`.
+The built-in Events panel shows the latest events of chosen topics. The user or an agent makes it with `create_panel` and `plugin` `combine@1/events`, an agent in a tile the user names: see `skill://combine/panels/SKILL.md`.
 
 ## Receive events
 

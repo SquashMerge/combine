@@ -102,7 +102,10 @@ fn tile_panels(rig: &PanelRig, id: &str) -> Option<Vec<String>> {
         find(&node["a"], id).or_else(|| find(&node["b"], id))
     }
     let layout: Value = serde_json::from_slice(&rig.bytes(LAYOUT_FILE)?).ok()?;
-    find(&layout["root"], id)
+    match layout["tabs"].as_array() {
+        Some(tabs) => tabs.iter().find_map(|tab| find(&tab["root"], id)),
+        None => find(&layout["root"], id),
+    }
 }
 
 fn wait_tile(rig: &PanelRig, id: &str, expected: &[&str]) {
@@ -953,3 +956,239 @@ fn the_101st_panel_is_panel_limit(era: Era) {
 }
 
 both_eras!(the_101st_panel_is_panel_limit);
+
+fn a_create_without_a_tile_is_refused(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let nowhere = json!({"renderer": "markdown", "content": "x", "placement": "nowhere"});
+    for (tool, arguments, message) in [
+        (
+            "create_panel",
+            json!({"renderer": "markdown", "content": "x"}),
+            "placement is required: ask the user where to put the panel",
+        ),
+        (
+            "show_diagram",
+            json!({"source": "graph TD; A-->B"}),
+            "placement is required: ask the user where to put the panel",
+        ),
+        (
+            "create_panel",
+            nowhere,
+            "placement names no tile in this space (nowhere): ask the user",
+        ),
+    ] {
+        let refused = wire.tool_exact(tool, arguments);
+        assert_eq!(refused.code(), "invalid_field", "{:?}", refused.body);
+        assert_eq!(refused.body["error"]["field"], "placement");
+        let text = refused.body["error"]["message"].as_str().unwrap();
+        assert!(text.starts_with(message), "{text}");
+    }
+    assert!(rig.list_ids().is_empty());
+    assert_eq!(rig.write_count(LAYOUT_FILE), 0);
+}
+
+both_eras!(a_create_without_a_tile_is_refused);
+
+fn a_repeated_key_needs_no_placement(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let mut args = markdown_args("k", "x");
+    args["idempotency_key"] = json!("K");
+    assert!(!wire.tool("create_panel", args.clone()).is_error);
+    wait_tile(&rig, "main", &["k"]);
+
+    for placement in [None, Some("nowhere")] {
+        let mut again = args.clone();
+        if let Some(tile) = placement {
+            again["placement"] = json!(tile);
+        }
+        let answered = wire.tool_exact("create_panel", again);
+        assert!(!answered.is_error, "{:?}", answered.body);
+        assert_eq!(answered.body["panel"], "k");
+    }
+    assert_eq!(rig.list_ids(), ["k"]);
+    assert_eq!(rig.write_count(LAYOUT_FILE), 1);
+
+    assert!(!wire.tool("remove_panel", json!({"panel": "k"})).is_error);
+    let refused = wire.tool_exact("create_panel", args);
+    assert_eq!(refused.code(), "invalid_field");
+    assert_eq!(refused.body["error"]["field"], "placement");
+}
+
+both_eras!(a_repeated_key_needs_no_placement);
+
+/// Two layout tabs: a tile beside two stacked ones, and one tile.
+const TWO_TABS: &str = r#"{"version":2,"tabs":[
+    {"id":"main","root":{"type":"split","dir":"h","ratio":0.6,
+        "a":{"type":"tile","id":"main","panels":[".active-terminal"],"active":".active-terminal"},
+        "b":{"type":"split","dir":"v","ratio":0.5,
+            "a":{"type":"tile","id":"t-4f","panels":["p"],"active":"p"},
+            "b":{"type":"tile","id":"t-9a","panels":[],"active":null}}}},
+    {"id":"lt-77","name":"Review",
+        "root":{"type":"tile","id":"t-c1","panels":[".pinned"],"active":".pinned"}}]}"#;
+
+fn list_tiles_gives_each_tabs_tiles_in_reading_order(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, TWO_TABS.as_bytes().to_vec());
+    let mut args = markdown_args("p", "x");
+    args["title"] = json!("Flow");
+    args["placement"] = json!("t-4f");
+    assert!(!wire.tool("create_panel", args).is_error);
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    assert_eq!(listed.body["space"], wire.space.as_str());
+    assert_eq!(
+        listed.body["tabs"],
+        json!([
+            {"tab": "main", "position": 1, "name": null, "tiles": [
+                {"tile": "main", "place": "left", "share": 60,
+                    "shown": {"panel": ".active-terminal", "title": "the active terminal"}},
+                {"tile": "t-4f", "place": "top right", "share": 20,
+                    "shown": {"panel": "p", "title": "Flow"}},
+                {"tile": "t-9a", "place": "bottom right", "share": 20, "shown": null},
+            ]},
+            {"tab": "lt-77", "position": 2, "name": "Review", "tiles": [
+                {"tile": "t-c1", "place": "whole tab", "share": 100,
+                    "shown": {"panel": ".pinned", "title": "a pinned terminal"}},
+            ]},
+        ])
+    );
+    assert_eq!(listed.body["truncated"], false);
+    assert!(listed.body["note"]
+        .as_str()
+        .unwrap()
+        .contains("which tab a user is looking at"));
+    assert_eq!(rig.write_count(LAYOUT_FILE), 0);
+}
+
+both_eras!(list_tiles_gives_each_tabs_tiles_in_reading_order);
+
+/// A two by two grid whose tree goes column by column, and a tab with a tile in its middle.
+const GRIDS: &str = r#"{"version":2,"tabs":[
+    {"id":"main","root":{"type":"split","dir":"h","ratio":0.5,
+        "a":{"type":"split","dir":"v","ratio":0.5,
+            "a":{"type":"tile","id":"nw","panels":[],"active":null},
+            "b":{"type":"tile","id":"sw","panels":[],"active":null}},
+        "b":{"type":"split","dir":"v","ratio":0.5,
+            "a":{"type":"tile","id":"ne","panels":[],"active":null},
+            "b":{"type":"tile","id":"se","panels":[],"active":null}}}},
+    {"id":"lt-1","root":{"type":"split","dir":"h","ratio":0.25,
+        "a":{"type":"tile","id":"l","panels":[],"active":null},
+        "b":{"type":"split","dir":"h","ratio":0.5,
+            "a":{"type":"split","dir":"v","ratio":0.25,
+                "a":{"type":"tile","id":"t","panels":[],"active":null},
+                "b":{"type":"split","dir":"v","ratio":0.5,
+                    "a":{"type":"tile","id":"m","panels":[],"active":null},
+                    "b":{"type":"tile","id":"b","panels":[],"active":null}}},
+            "b":{"type":"tile","id":"r","panels":[],"active":null}}}}]}"#;
+
+fn list_tiles_reads_a_grid_row_by_row(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, GRIDS.as_bytes().to_vec());
+    let events =
+        json!({"plugin": "combine@1/events", "params": {"topics": "agent/*"}, "placement": "m"});
+    assert!(!wire.tool("create_panel", events).is_error);
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    let places = |tab: usize| -> Vec<(String, String)> {
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        listed.body["tabs"][tab]["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tile| (text(&tile["tile"]), text(&tile["place"])))
+            .collect()
+    };
+    let expect = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(tile, place)| ((*tile).to_owned(), (*place).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        places(0),
+        expect(&[
+            ("nw", "top left"),
+            ("ne", "top right"),
+            ("sw", "bottom left"),
+            ("se", "bottom right"),
+        ])
+    );
+    assert_eq!(
+        places(1),
+        expect(&[
+            ("l", "left"),
+            ("t", "top center"),
+            ("r", "right"),
+            ("m", "center"),
+            ("b", "bottom center"),
+        ])
+    );
+    assert_eq!(
+        listed.body["tabs"][1]["tiles"][3]["shown"]["title"],
+        "combine@1/events"
+    );
+}
+
+both_eras!(list_tiles_reads_a_grid_row_by_row);
+
+/// A tab of three full-width rows and a tab of three equal columns.
+const STRIPES: &str = r#"{"version":2,"tabs":[
+    {"id":"main","root":{"type":"split","dir":"v","ratio":0.3333333333333333,
+        "a":{"type":"tile","id":"r1","panels":[],"active":null},
+        "b":{"type":"split","dir":"v","ratio":0.5,
+            "a":{"type":"tile","id":"r2","panels":[],"active":null},
+            "b":{"type":"tile","id":"r3","panels":[],"active":null}}}},
+    {"id":"lt-1","root":{"type":"split","dir":"h","ratio":0.3333333333333333,
+        "a":{"type":"tile","id":"c1","panels":[],"active":null},
+        "b":{"type":"split","dir":"h","ratio":0.5,
+            "a":{"type":"tile","id":"c2","panels":[],"active":null},
+            "b":{"type":"tile","id":"c3","panels":[],"active":null}}}}]}"#;
+
+fn list_tiles_names_rows_and_equal_columns(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, STRIPES.as_bytes().to_vec());
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    let tile =
+        |id: &str, place: &str| json!({"tile": id, "place": place, "share": 33, "shown": null});
+    assert_eq!(
+        listed.body["tabs"][0]["tiles"],
+        json!([
+            tile("r1", "top"),
+            tile("r2", "middle"),
+            tile("r3", "bottom")
+        ])
+    );
+    assert_eq!(
+        listed.body["tabs"][1]["tiles"],
+        json!([
+            tile("c1", "left"),
+            tile("c2", "center"),
+            tile("c3", "right")
+        ])
+    );
+}
+
+both_eras!(list_tiles_names_rows_and_equal_columns);
+
+fn list_tiles_waits_for_the_first_layout_read(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, TWO_TABS.as_bytes().to_vec());
+    assert_eq!(rig.store.read_count(&rig.space, LAYOUT_FILE), 0);
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    assert_eq!(listed.body["tabs"][1]["tab"], "lt-77");
+}
+
+both_eras!(list_tiles_waits_for_the_first_layout_read);

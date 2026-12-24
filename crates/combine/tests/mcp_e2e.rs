@@ -76,7 +76,7 @@ fn failure(line: u32, column: u32) -> DiagramVerdict {
 }
 
 fn mermaid(source: &str) -> Value {
-    json!({"renderer": "mermaid", "content": source})
+    json!({"renderer": "mermaid", "content": source, "placement": "main"})
 }
 
 fn status_of(shim: &mut Shim, panel: &str) -> Value {
@@ -88,7 +88,7 @@ fn status_of(shim: &mut Shim, panel: &str) -> Value {
 // AC1
 
 #[test]
-fn tools_list_through_the_shim_is_exactly_fifteen() {
+fn tools_list_through_the_shim_is_exactly_sixteen() {
     let server = server();
     let mut shim = shim_for(&server);
     let reply = shim.request("tools/list", json!({}));
@@ -115,7 +115,8 @@ fn tools_list_through_the_shim_is_exactly_fifteen() {
             "unsubscribe_events",
             "refresh_panel",
             "list_kinds",
-            "get_kind"
+            "get_kind",
+            "list_tiles"
         ]
     );
     for tool in reply["result"]["tools"].as_array().unwrap().iter().skip(6) {
@@ -142,7 +143,7 @@ fn a_dual_era_client_probes_server_discover_and_works_in_the_modern_era() {
 
     let listed = shim.request_modern("tools/list", json!({}));
     assert_eq!(listed["result"]["resultType"], "complete", "{listed}");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 16);
 
     // A cancel for an id the server doesn't know gets no reply and doesn't disturb the channel.
     shim.send(&json!({
@@ -182,7 +183,7 @@ fn a_dual_era_client_retries_after_32022() {
     meta["io.modelcontextprotocol/protocolVersion"] = supported[0].clone();
     let retried = shim.request("tools/list", json!({"_meta": meta}));
     assert_eq!(retried["result"]["resultType"], "complete", "{retried}");
-    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 16);
 }
 
 #[test]
@@ -204,7 +205,7 @@ fn a_legacy_client_still_works() {
 
     let listed = shim.request("tools/list", json!({}));
     assert!(listed["result"].get("resultType").is_none(), "{listed}");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 16);
 
     let created = shim.request(
         "tools/call",
@@ -250,7 +251,10 @@ fn broken_mermaid_fails_with_line_and_column_within_5s_with_pele() {
     }));
     // Pele starts its engine beside the server: the timed call is the second, on a warm engine.
     let mut warm = shim_for(&server);
-    let shown = warm.call_tool("show_diagram", json!({"source": PELE_VALID}));
+    let shown = warm.call_tool(
+        "show_diagram",
+        json!({"source": PELE_VALID, "placement": "main"}),
+    );
     assert!(!shown.is_error, "{shown:?}");
     let id = shown.body["panel"].as_str().unwrap().to_string();
     assert!(
@@ -298,7 +302,12 @@ fn an_update_validates_at_a_higher_revision() {
 #[test]
 fn idempotency_holds_across_a_daemon_restart() {
     let mut server = server();
-    let args = json!({"renderer": "mermaid", "content": MERMAID, "idempotency_key": "K"});
+    let args = json!({
+        "renderer": "mermaid",
+        "content": MERMAID,
+        "idempotency_key": "K",
+        "placement": "main",
+    });
     let mut first = shim_for(&server);
     let created = first.call_tool("create_panel", args.clone());
     assert!(!created.is_error, "{created:?}");
@@ -511,10 +520,13 @@ fn created_by_is_agent_with_null_slot_and_no_terminal_id_is_written() {
 
     let persistent = shim.call_tool(
         "create_panel",
-        json!({"id": "kept", "renderer": "markdown", "content": "a note"}),
+        json!({"id": "kept", "renderer": "markdown", "content": "a note", "placement": "main"}),
     );
     assert!(!persistent.is_error, "{persistent:?}");
-    let scratch = shim.call_tool("show_diagram", json!({"id": "shown", "source": MERMAID}));
+    let scratch = shim.call_tool(
+        "show_diagram",
+        json!({"id": "shown", "source": MERMAID, "placement": "main"}),
+    );
     assert!(!scratch.is_error, "{scratch:?}");
     assert!(
         wait_until(ANSWER_WAIT, || {

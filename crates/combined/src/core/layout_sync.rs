@@ -15,9 +15,9 @@ use combine_protocol as wire;
 
 use crate::core::effects::ConnectionId;
 use crate::core::layout::{
-    apply_ops, default_layout, diff_fields, encode_layout, identity_origins, parse_layout,
-    tile_holding, validate_layout, AppliedOps, FieldPath, LayoutError, LayoutOp, OpReach, Origins,
-    LAYOUT_MAX_BYTES,
+    apply_ops, default_layout, diff_fields, encode_layout, has_tile, identity_origins,
+    parse_layout, tile_holding, validate_layout, AppliedOps, FieldPath, LayoutError, LayoutOp,
+    OpReach, Origins, LAYOUT_MAX_BYTES,
 };
 use crate::model::{
     ContentHash, LayoutRevision, LayoutTabId, Millis, PanelId, SpaceId, SpaceLayout, SplitDir,
@@ -443,11 +443,22 @@ struct SpaceState {
     baseline: Option<LayoutRevision>,
 }
 
+/// Why a space's layout can't be answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutUnread {
+    /// Its first read hasn't finished.
+    Loading,
+    /// The file is invalid or couldn't be read, with the error clients are shown.
+    Unusable(String),
+}
+
 /// A panel waiting to be put in a tile.
 #[derive(Debug, Clone)]
 struct Placement {
     panel: PanelId,
     hint: Option<TileId>,
+    /// Goes in the hinted tile or nowhere.
+    strict: bool,
     /// It was applied once, so a later application never activates it.
     placed: bool,
 }
@@ -521,11 +532,20 @@ impl SpaceState {
     }
 
     /// Removals first, then placements in creation order. Applies nothing unless the layout is
-    /// usable. Returns whether the held tree changed.
+    /// usable, and forgets a strict placement whose tile it doesn't have. Returns whether the
+    /// held tree changed.
     fn reconcile(&mut self, now: Millis, timing: LayoutTiming) -> bool {
         if !self.usable() {
             return false;
         }
+        let current = &self.current;
+        self.placements.retain(|placement| {
+            !placement.strict
+                || placement
+                    .hint
+                    .as_ref()
+                    .is_some_and(|tile| has_tile(current, tile))
+        });
         let mut applied = false;
         for panel in std::mem::take(&mut self.unplacing) {
             if self.holds(&panel) {
@@ -537,10 +557,18 @@ impl SpaceState {
                 continue;
             }
             if !self.holds(&placement.panel) {
-                let op = LayoutOp::AddPanel {
-                    panel: placement.panel.clone(),
-                    tile: placement.hint.clone(),
-                    activate: !placement.placed,
+                let (panel, activate) = (placement.panel.clone(), !placement.placed);
+                let op = match &placement.hint {
+                    Some(tile) if placement.strict => LayoutOp::PlacePanel {
+                        panel,
+                        tile: tile.clone(),
+                        activate,
+                    },
+                    hint => LayoutOp::AddPanel {
+                        panel,
+                        tile: hint.clone(),
+                        activate,
+                    },
                 };
                 if self.apply_daemon_op(op, now) {
                     placement.placed = true;
@@ -1017,6 +1045,23 @@ impl Layouts {
     /// and nothing is written over the file. An entry for the same ID in `unplacing` stays: the
     /// next reconcile removes the old tab first and then places this panel, appended and active.
     pub fn place(&mut self, space: &SpaceId, panel: PanelId, hint: Option<TileId>, now: Millis) {
+        self.await_placement(space, panel, hint, false, now);
+    }
+
+    /// [`Layouts::place`] in `tile` or nowhere: the placement is forgotten if the layout has no
+    /// such tile when it would be applied.
+    pub fn place_in(&mut self, space: &SpaceId, panel: PanelId, tile: TileId, now: Millis) {
+        self.await_placement(space, panel, Some(tile), true, now);
+    }
+
+    fn await_placement(
+        &mut self,
+        space: &SpaceId,
+        panel: PanelId,
+        hint: Option<TileId>,
+        strict: bool,
+        now: Millis,
+    ) {
         let timing = self.timing;
         let state = self.hold(space);
         if !state
@@ -1027,6 +1072,7 @@ impl Layouts {
             state.placements.push(Placement {
                 panel,
                 hint,
+                strict,
                 placed: false,
             });
         }
@@ -1037,6 +1083,24 @@ impl Layouts {
         if applied {
             self.publish(space);
         }
+    }
+
+    /// Holds `space`'s layout as [`Layouts::place`] does, and answers it if it can be used. A
+    /// file whose last read failed is read again after the retry interval.
+    pub fn open(&mut self, space: &SpaceId, now: Millis) -> Result<&SpaceLayout, LayoutUnread> {
+        let timing = self.timing;
+        let state = self.hold(space);
+        if !state.loaded {
+            return Err(LayoutUnread::Loading);
+        }
+        if state.unread && state.pending_reads == 0 && state.deadline.is_none() {
+            state.deadline = Some(now.saturating_add(Millis(timing.retry_ms)));
+        }
+        if state.blocked() {
+            let why = state.error.as_ref().map(|error| error.text.clone());
+            return Err(LayoutUnread::Unusable(why.unwrap_or_default()));
+        }
+        Ok(&state.current)
     }
 
     /// Takes `panel` out of the tree and forgets its waiting placement. On a usable layout the

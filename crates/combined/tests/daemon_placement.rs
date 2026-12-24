@@ -15,14 +15,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use combine_protocol::PanelState;
+use combine_protocol::{PanelState, Renderer};
 use combined::adapters::fs::file_store::FsFileStore;
-use combined::core::{LayoutTiming, PanelTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
+use combined::core::{LayoutTiming, PanelCreate, PanelTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
+use combined::model::{Lifetime, PanelBody};
 use combined::ports::FileStore;
+use combined::rpc::ServeOptions;
 use combined::testing::ANSWER_WAIT;
 use daemon_support::{wait_until, ShortTempDir};
 use mcp_era::Era;
-use mcp_support::{cwd_caller, wire_options, McpWire};
+use mcp_support::{cwd_caller, tool_result, wire_options, McpWire};
 use panel_support::{watch_panels, PanelRig, PanelServerConfig, TEST_TIMING};
 use serde_json::{json, Value};
 
@@ -177,14 +179,11 @@ fn placement_names_a_tile_and_the_tab_lands_there() {
 
     let mut unknown = markdown_args("q");
     unknown["placement"] = json!("nowhere");
-    assert!(!wire.tool("create_panel", unknown).is_error);
-    wait_stored(
-        &rig,
-        &[
-            tile("main", &["q"], Some("q")),
-            tile("side", &["p"], Some("p")),
-        ],
-    );
+    let refused = wire.tool("create_panel", unknown);
+    assert_eq!(refused.code(), "invalid_field");
+    assert_eq!(refused.body["error"]["field"], "placement");
+    assert_eq!(rig.list_ids(), ["p"]);
+    assert_eq!(rig.write_count(LAYOUT_FILE), 1);
 }
 
 #[test]
@@ -226,15 +225,22 @@ fn shutdown_writes_a_pending_placement() {
 
 #[test]
 fn shutdown_never_writes_a_placement_over_an_invalid_file() {
-    let (mut rig, mut wire) = rig_and_wire(HOUR);
+    let (mut rig, _wire) = rig_and_wire(HOUR);
     let invalid = b"{ not json".to_vec();
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, invalid.clone());
-    assert!(
-        !wire
-            .tool("show_diagram", json!({"id": "d1", "source": MERMAID}))
-            .is_error
-    );
+    // An agent's create over such a file is refused; a user's waits for a usable one.
+    let create = PanelCreate {
+        id: Some("d1".to_string()),
+        lifetime: Lifetime::Scratch,
+        body: PanelBody::Static(Renderer::Mermaid),
+        title: None,
+        idempotency_key: None,
+        created_by: None,
+        placement: None,
+        content: MERMAID.to_string(),
+    };
+    rig.panels.create(&rig.space, create).unwrap();
     wait_read(&rig);
 
     assert!(rig.server.shutdown().is_none());
@@ -459,4 +465,108 @@ fn an_expired_scratch_panel_leaves_the_layout() {
     rig.wall.advance(SCRATCH_TTL_MS + 1);
 
     wait_stored(&rig, &[tile("main", &[FOLLOW], Some(FOLLOW))]);
+}
+
+#[test]
+fn a_create_before_the_first_layout_read_waits() {
+    let (rig, mut wire) = rig_and_wire(PROMPT);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, TWO_TILES.as_bytes().to_vec());
+    assert_eq!(rig.store.read_count(&rig.space, LAYOUT_FILE), 0);
+
+    let mut args = markdown_args("p");
+    args["placement"] = json!("side");
+    let created = wire.tool("create_panel", args);
+
+    assert!(!created.is_error, "{created:?}");
+    assert_eq!(created.body.get("placement_note"), None);
+    wait_stored(
+        &rig,
+        &[tile("main", &[], None), tile("side", &["p"], Some("p"))],
+    );
+}
+
+#[test]
+fn a_create_goes_in_a_tile_of_a_later_tab() {
+    let (rig, mut wire) = rig_and_wire(PROMPT);
+    let two_tabs = r#"{"version":2,"tabs":[
+        {"id":"main","root":{"type":"tile","id":"main","panels":[],"active":null}},
+        {"id":"lt-1","root":{"type":"tile","id":"review","panels":[],"active":null}}]}"#;
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, two_tabs.as_bytes().to_vec());
+
+    let mut args = markdown_args("p");
+    args["placement"] = json!("review");
+    let created = wire.tool("create_panel", args);
+
+    assert!(!created.is_error, "{created:?}");
+    assert_eq!(created.body.get("placement_note"), None);
+    let placed = || {
+        let layout: Value = serde_json::from_slice(&rig.bytes(LAYOUT_FILE)?).unwrap();
+        Some(layout["tabs"][1]["root"]["panels"].clone())
+    };
+    assert!(wait_until(ANSWER_WAIT, || placed() == Some(json!(["p"]))));
+}
+
+#[test]
+fn a_create_over_an_unusable_layout_is_refused() {
+    let (rig, mut wire) = rig_and_wire(PROMPT);
+    let invalid = b"{ not json".to_vec();
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, invalid.clone());
+
+    let refused = wire.tool("create_panel", markdown_args("p"));
+
+    assert_eq!(refused.code(), "layout_unavailable");
+    assert!(rig.list_ids().is_empty());
+    assert_eq!(rig.bytes(LAYOUT_FILE), Some(invalid));
+}
+
+#[test]
+fn a_tile_gone_after_the_call_leaves_the_panel_unplaced() {
+    let (mut rig, mut wire) = wire_for(PanelRig::with_config(PanelServerConfig {
+        // Long enough that the answer waits for the verdict the test holds back.
+        options: ServeOptions {
+            mcp_wait: ANSWER_WAIT / 2,
+            ..wire_options()
+        },
+        ..config(HOUR)
+    }));
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, TWO_TILES.as_bytes().to_vec());
+    let hold = rig.check.hold(MERMAID);
+    let id = wire.send_call(
+        "show_diagram",
+        json!({"id": "d1", "source": MERMAID, "placement": "side"}),
+    );
+    assert!(
+        wait_until(ANSWER_WAIT, || rig.check.in_flight() == 1),
+        "the create never reached the check"
+    );
+
+    let reads = rig.store.read_count(&rig.space, LAYOUT_FILE);
+    let one_tile = br#"{"version":1,
+        "root":{"type":"tile","id":"main","panels":[],"active":null},"groups":[]}"#;
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, one_tile.to_vec());
+    assert!(
+        wait_until(ANSWER_WAIT, || rig
+            .store
+            .read_count(&rig.space, LAYOUT_FILE)
+            > reads),
+        "the daemon never read the edited layout"
+    );
+    std::thread::sleep(QUIET);
+    hold.release();
+
+    let reply = wire.recv();
+    assert_eq!(reply["id"], id, "{reply}");
+    let shown = tool_result(&reply);
+    assert!(!shown.is_error, "{shown:?}");
+    assert_eq!(
+        shown.body["placement_note"],
+        "the panel isn't in a tile now; the user can show it from the command palette"
+    );
+    assert!(rig.server.shutdown().is_none());
+    assert_eq!(stored(&rig), Some(vec![tile("main", &[], None)]));
 }

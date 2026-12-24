@@ -2622,3 +2622,36 @@ fn a_snapshot_carries_every_tab_in_order_with_its_name() {
     assert_eq!(tabs, stored);
     assert_eq!(tabs.len(), 3);
 }
+
+#[test]
+fn an_agents_placement_goes_in_its_tile_or_nowhere() {
+    let main = space("main");
+    let mut sim = Sim::open(&three_tabs());
+    let before = sim.current("main");
+
+    sim.layouts.place_in(&main, p("new"), t("gone"), Millis(0));
+    assert_eq!(sim.current("main"), before);
+    sim.layouts.flush_all(Millis(100_000));
+    sim.settle(Millis(100_000));
+    assert_eq!(sim.written(), 0);
+}
+
+/// A pending add into a tab that an outside edit removes: the daemon's strict placement lands
+/// nowhere, and isn't applied again when the tab comes back.
+#[test]
+fn a_placement_into_a_tab_removed_outside_is_forgotten() {
+    let main = space("main");
+    let kept = tab("main", tile("a", &[], None));
+    let removed = tab("other", tile("b", &[], None));
+    let mut sim = Sim::open(&tabbed(vec![kept.clone(), removed.clone()]));
+    sim.layouts.place_in(&main, p("new"), t("b"), Millis(0));
+    assert!(sim.layouts.is_placed(&main, &p("new")));
+
+    sim.outside_write(bytes_of(&tabbed(vec![kept.clone()])), Millis(10));
+    assert!(!sim.layouts.is_placed(&main, &p("new")));
+    sim.layouts.flush_all(Millis(20));
+    sim.settle(Millis(20));
+
+    sim.outside_write(bytes_of(&tabbed(vec![kept, removed])), Millis(30));
+    assert!(!sim.layouts.is_placed(&main, &p("new")));
+}

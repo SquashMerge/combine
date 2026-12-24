@@ -2787,6 +2787,8 @@ fn a_known_lockfile_change_that_matches_runs_the_withdrawn_runs_once_after_the_r
             .unwrap()
             .to_owned(),
     );
+    // Its layout is read now: a create's placement can't be checked while that read is held.
+    assert!(!in_other.tool("list_tiles", json!({})).is_error);
     let hash = world.plugin_hash.clone();
     let (holders, stall) =
         queue_behind_a_held_lockfile_read(&mut world, &engine, &gate, &store, &gated_lock(&hash));

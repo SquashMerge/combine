@@ -205,12 +205,13 @@ impl Server {
                 now,
                 wall_ms,
                 self.driver.core_mut(),
+                || Ok(()),
                 |file| selections.check_create(&space, file, scheduler),
             )
             .map_err(|error| refusal_of(&error))?;
         let view = outcome.view;
         if outcome.created {
-            self.place(&space, &view, now);
+            self.place(&space, &view, false, now);
             self.pending_creates.insert(
                 (space.clone(), view.id.clone()),
                 PendingCreate {

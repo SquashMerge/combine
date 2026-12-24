@@ -106,15 +106,15 @@ pub use kinds::{
     BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
 };
 pub use layout::{
-    apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
+    apply_ops, default_layout, diff_fields, encode_layout, first_tile, has_tile, identity_origins,
     parse_layout, tab_tile_holding, target_tile, tile_holding, touched_with_origins,
     validate_layout, AppliedOps, FieldPath, LayoutError, LayoutOp, OpReach, Origins, SplitKey,
     LAYOUT_MAX_BYTES, LAYOUT_MAX_DEPTH, LAYOUT_MAX_TABS, LAYOUT_TAB_NAME_MAX_BYTES,
 };
 pub use layout_sync::{
     dropped_notice, layout_snapshot, ops_from_wire, DroppedBatch, LayoutEffect, LayoutRead,
-    LayoutReply, LayoutTiming, LayoutWritten, Layouts, MutateError, SpaceLayoutStatus, WatchError,
-    WriteStart, LAYOUT_FILE, MAX_WIRE_OPS,
+    LayoutReply, LayoutTiming, LayoutUnread, LayoutWritten, Layouts, MutateError,
+    SpaceLayoutStatus, WatchError, WriteStart, LAYOUT_FILE, MAX_WIRE_OPS,
 };
 pub use log::{AckError, Appended, EventLog, LogEnd, LogLimits, LogStats, ResumeError};
 pub use machine::{Core, OwnershipState};
