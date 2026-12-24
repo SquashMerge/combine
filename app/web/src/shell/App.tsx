@@ -1672,10 +1672,10 @@ export function App({
     && (!open.awaitingSplit || (layout.snapshot !== null && tabOfTile(layout.snapshot.tabs, open.tile) !== null));
   const pickerLeft = tileLeft(shownPicker);
   const chooserLeft = tileLeft(shownChooser);
+  // The chooser ends itself, since it first waits for a request that is out.
   useEffect(() => {
     if (pickerLeft) setPicker(null);
-    if (chooserLeft) setChooser(null);
-  }, [pickerLeft, chooserLeft]);
+  }, [pickerLeft]);
   // The move picker is dropped, as a Cancel, on the same terms, and once its source is gone.
   const moveSource =
     movePicker !== null && layout.snapshot !== null && shownLayoutTab !== null && layoutEditable
@@ -2201,15 +2201,11 @@ export function App({
 
   const showActiveTerminalHere = useCallback(
     (space: SpaceKey, tile: string) => {
-      if (shownLayout === null || shownLayoutTab === null || selectedId === null || spaceKeyId(space) !== selectedId) return;
-      const { root } = shownLayoutTab;
-      const holder = tileHolding(root, ACTIVE_TERMINAL_TAB);
-      // A holder that is already this tile, perhaps as a hidden tab, is only shown.
-      if (holder === null) layout.addPanelTo(ACTIVE_TERMINAL_TAB, tile);
-      else if (holder !== tile) layout.movePanelTo(ACTIVE_TERMINAL_TAB, holder, tile, layoutTiles(root).get(tile)?.panels.length ?? 0);
+      if (shownLayout === null || selectedId === null || spaceKeyId(space) !== selectedId) return;
+      layout.showPanelIn(ACTIVE_TERMINAL_TAB, tile);
       focusInLayout(space, shownLayout.tabs, tile, ACTIVE_TERMINAL_TAB);
     },
-    [focusInLayout, layout, selectedId, shownLayout, shownLayoutTab],
+    [focusInLayout, layout, selectedId, shownLayout],
   );
 
   const busyPanels = useMemo(() => busyPanelsOf(busyActions, selectedId), [busyActions, selectedId]);
@@ -3081,6 +3077,11 @@ export function App({
           describeLatest={describeLatest}
           keyHeld={shownChooser.keyHeld}
           waiting={chooserWaiting}
+          left={chooserLeft}
+          onLeft={(failure) => {
+            setChooser(null);
+            if (failure !== null) setPanelActionError(failure);
+          }}
           onPlugin={(byKey, opener) => {
             setChooser(null);
             openPicker(shownChooser.space, shownChooser.tile, byKey && enterDown.current, shownChooser.awaitingSplit, opener);

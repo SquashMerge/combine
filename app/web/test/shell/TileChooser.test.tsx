@@ -87,6 +87,8 @@ function mount(over: Over = {}) {
       describeLatest={latest}
       keyHeld={over.keyHeld ?? false}
       waiting={over.waiting ?? false}
+      left={false}
+      onLeft={vi.fn()}
       existing={over.existing ?? []}
       {...handlers}
     />
