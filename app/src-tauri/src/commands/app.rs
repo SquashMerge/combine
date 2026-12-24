@@ -8,7 +8,7 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 use super::terminals::{self, TauriTerminalSink};
 use super::{
     clipboard, hosts, layout, look, open_url, panels, plugin_management, space_management, spawn,
-    state, terminal_actions,
+    state, terminal_actions, threads,
 };
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
@@ -68,6 +68,8 @@ macro_rules! with_commands {
             panels::request_panel_refresh,
             panels::emit_panel_event,
             panels::report_render,
+            threads::send_panel_request,
+            threads::act_on_panel_thread,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
             terminal_actions::send_prompt,

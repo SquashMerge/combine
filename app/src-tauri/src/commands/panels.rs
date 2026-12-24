@@ -32,6 +32,7 @@ use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use super::spawn::IpcSkippedPanel;
+use super::threads::{thread_done_event, thread_event, IpcPanelThread};
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{
     check_refresh_retry, present_decimal, DetailCall, DetailDelivery, Outbound, RequestKind,
@@ -557,6 +558,20 @@ impl From<SpacePlugins> for IpcSpacePlugins {
     rename_all_fields = "camelCase"
 )]
 pub enum IpcPanelsEvent {
+    Thread {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        panel: String,
+        thread: Option<IpcPanelThread>,
+    },
+    ThreadDone {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+        id: Option<DecimalU64>,
+    },
     DetailModal {
         host_id: String,
         native_session: DecimalU64,
@@ -965,6 +980,7 @@ pub fn session_event(
     match event {
         SessionPanels::List(list) => list_event(host_id, native_session, list),
         SessionPanels::Reply(reply) => reply_event(host_id, native_session, reply),
+        SessionPanels::Thread(push) => thread_event(host_id, native_session, push),
         SessionPanels::Append(append) => append_event(host_id, native_session, append),
         SessionPanels::SelectionReply { pending, outcome }
         | SessionPanels::DetailSelection {
@@ -1137,6 +1153,7 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             key: saved.key,
             approved: saved.approved,
         },
+        PanelReply::ThreadDone(done) => thread_done_event(host_id, done),
         PanelReply::PageRequested(page) => IpcPanelsEvent::PageRequested {
             host_id,
             native_session: DecimalU64(native_session),

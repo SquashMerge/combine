@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 use combine_app::hosts::attachments::{StreamDelivery, StreamId, TerminalSink};
 use combine_app::hosts::config::Transport;
 use combine_app::hosts::local::{LocalSocketConnector, SocketGuardEnv};
-use combine_app::hosts::model::{ConnectionState, HostsSnapshot};
-use combine_app::hosts::outbound::RequestKind;
+use combine_app::hosts::model::{ConnectionState, DecimalU64, ExpectedSession, HostsSnapshot};
+use combine_app::hosts::outbound::{RequestKind, SendError};
 use combine_app::hosts::panels::PanelReply;
-use combine_app::hosts::service::{HostsService, ServiceDeps, SnapshotSink};
+use combine_app::hosts::service::{HostsService, ServiceDeps, SessionSendError, SnapshotSink};
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_protocol::{
     ClientMessage, ClosePanel, ErrorCode, GetPanel, HostId, LayoutNode, PanelState, Panels,
-    PinPanel, RenderStatus, Renderer, ReportRender, WatchLayout,
+    PinPanel, RenderStatus, Renderer, ReportRender, ThreadAction, ThreadHold, WatchLayout,
 };
 use combined::core::{PanelCreate, PANELS_LOADING};
 use combined::model::{Lifetime, PanelBody};
@@ -244,7 +244,10 @@ fn next_answer(events: &Receiver<PanelEvent>, what: &str) -> PanelReply {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         if let PanelEvent::PanelReply(
             _,
-            reply @ (PanelReply::Closed(_) | PanelReply::Pinned(_) | PanelReply::Error { .. }),
+            reply @ (PanelReply::Closed(_)
+            | PanelReply::Pinned(_)
+            | PanelReply::ThreadDone(_)
+            | PanelReply::Error { .. }),
         ) = next_event(events, what)
         {
             return reply;
@@ -363,6 +366,143 @@ fn close_and_pin_reach_the_client() {
             assert!(!message.is_empty());
         }
         other => panic!("expected a refusal, got {other:?}"),
+    }
+
+    service.stop();
+    daemon.stop();
+}
+
+#[test]
+fn a_panel_request_to_a_changed_session_is_refused() {
+    let scratch = ScratchDir::new();
+    let mut daemon = PanelDaemon::new(&scratch, "core", HOST);
+    daemon.seed_layout(LAYOUT);
+    daemon.start();
+    let client_dir = scratch.path.join("client");
+    write_hosts(
+        &client_dir,
+        serde_json::json!([{ "name": "core", "socket": daemon.checked_socket() }]),
+    );
+    let (sink, events) = RecordingPanels::new();
+    let service = start_service(&client_dir, Arc::clone(&sink));
+    let space = daemon.space();
+    let host = daemon.host_id.clone();
+    let session = || {
+        service.snapshot().hosts.iter().find_map(|view| {
+            (view.host_id.as_ref() == Some(&host) && view.spaces_live).then(|| ExpectedSession {
+                connection_number: view.connection_number,
+                instance: view
+                    .backend
+                    .as_ref()
+                    .and_then(|backend| backend.instance.clone()),
+            })
+        })
+    };
+    wait_until("the host's live list", || session().is_some());
+    let current = session().expect("a session");
+    service
+        .outbound()
+        .send(&host, RequestKind::Layout, |request| {
+            ClientMessage::WatchLayout(WatchLayout {
+                request,
+                space: space.0.clone(),
+            })
+        })
+        .expect("send the watch");
+    wait_until("the space's panels to be read", || {
+        daemon.panels().list(&space).is_ok()
+    });
+    daemon
+        .panels()
+        .create(&space, markdown_create("doc", Lifetime::Persistent))
+        .expect("create doc");
+
+    let stale = [
+        ExpectedSession {
+            connection_number: DecimalU64(current.connection_number.0 + 1),
+            ..current.clone()
+        },
+        ExpectedSession {
+            instance: Some("another-instance".to_string()),
+            ..current.clone()
+        },
+    ];
+    let send = |expected: &ExpectedSession, text: &str| {
+        service.send_panel_request(
+            &host,
+            expected,
+            space.0.clone(),
+            "doc".to_string(),
+            text.to_string(),
+            None,
+            None,
+        )
+    };
+    let close = |expected: &ExpectedSession, id: u64| {
+        service.act_on_panel_thread(
+            &host,
+            expected,
+            space.0.clone(),
+            "doc".to_string(),
+            ThreadAction::Close { id },
+        )
+    };
+    for expected in &stale {
+        assert_eq!(
+            send(expected, "stale"),
+            Err(SessionSendError::SessionChanged)
+        );
+    }
+
+    // A detail modal's private panel handle is refused in both, before it is sent.
+    let private = "@detail/1".to_string();
+    assert!(matches!(
+        service.send_panel_request(
+            &host,
+            &current,
+            space.0.clone(),
+            private.clone(),
+            "Why?".to_string(),
+            None,
+            None,
+        ),
+        Err(SessionSendError::Send(SendError::Unencodable(_)))
+    ));
+    assert!(matches!(
+        service.act_on_panel_thread(
+            &host,
+            &current,
+            space.0.clone(),
+            private,
+            ThreadAction::Close { id: 1 },
+        ),
+        Err(SessionSendError::Send(SendError::Unencodable(_)))
+    ));
+
+    let sent = send(&current, "Rename this step").expect("send the request");
+    let id = match next_answer(&events, "the stored request") {
+        PanelReply::ThreadDone(done) => {
+            assert_eq!(done.request, sent);
+            done.id.expect("the new request's ID")
+        }
+        other => panic!("expected the stored request, got {other:?}"),
+    };
+    wait_until("the thread", || sink.thread().is_some());
+    let thread = sink
+        .thread()
+        .and_then(|push| push.thread)
+        .expect("a thread");
+    assert_eq!(thread.hold, Some(ThreadHold::NoAgent));
+    let stored: Vec<_> = thread.requests.iter().map(|request| request.id).collect();
+    assert_eq!(stored, [id], "a refused send stored nothing");
+
+    for expected in &stale {
+        assert_eq!(close(expected, id), Err(SessionSendError::SessionChanged));
+    }
+    let closed = close(&current, id).expect("send the close");
+    match next_answer(&events, "the close") {
+        PanelReply::ThreadDone(done) => assert_eq!((done.request, done.id), (closed, None)),
+        other => panic!("expected the close, got {other:?}"),
     }
 
     service.stop();

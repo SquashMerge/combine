@@ -25,6 +25,7 @@ import type {
   RelatedSelectionMutation,
   SelectionReply,
 } from '../model/panels';
+import type { NewPanelRequest, ThreadAction } from '../model/panelThreads';
 import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
@@ -169,6 +170,20 @@ export interface PanelPort {
     scope: DetailScope, source: DetailSource | RelatedDetailSource,
     onState: (views: readonly DetailView[]) => void, onOutcome?: (outcome: DetailOutcome) => void,
   ): DetailActivation;
+  /**
+   * Stores a request on a panel, or an answer to its question; resolves with the request's ID once
+   * the host has stored it, which says nothing about delivery, and rejects with PanelRequestError.
+   * `expected` binds the call to a session as it does for `TerminalActionPort.endTerminal`.
+   */
+  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<DecimalU64>;
+  /** Picks the agent, sends again or closes a request, on the same terms as `sendPanelRequest`. */
+  actOnPanelThread(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    action: ThreadAction,
+    expected: ActionSession,
+  ): Promise<void>;
   /** Resolves once queued, not applied. Outcomes arrive on onPanelsEvent. */
   setSelection(mutation: SelectionMutation): Promise<DecimalU64>;
   onPanelsEvent(listener: (event: PanelsEvent) => void): Promise<Unsubscribe>;

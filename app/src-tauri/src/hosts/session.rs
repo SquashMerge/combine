@@ -37,7 +37,8 @@ pub trait LayoutSink: Send + Sync {
             SessionPanels::SelectionReply { .. }
             | SessionPanels::SelectionCleared(_)
             | SessionPanels::DetailSelection { .. }
-            | SessionPanels::Detail(_) => {}
+            | SessionPanels::Detail(_)
+            | SessionPanels::Thread(_) => {}
         }
     }
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot);
@@ -396,6 +397,18 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::PageRequested(reply) => {
                             panel_reply(PanelReply::PageRequested(reply));
+                        }
+                        DaemonMessage::PanelThreadDone(done) => {
+                            panel_reply(PanelReply::ThreadDone(done));
+                        }
+                        DaemonMessage::PanelThread(push) => {
+                            registration.notify(|| {
+                                events.session_panels(
+                                    host_id,
+                                    native_session,
+                                    SessionPanels::Thread(push),
+                                )
+                            });
                         }
                         DaemonMessage::PanelRefreshRequested(reply) => {
                             registration.refresh_reply(
