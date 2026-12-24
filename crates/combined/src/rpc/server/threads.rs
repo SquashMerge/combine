@@ -16,9 +16,10 @@ use futures::stream::FuturesUnordered;
 use super::{ConnectionId, Server};
 use crate::core::{
     add_request, answer_question, close_request, finish_send, hold, oldest_queued, release,
-    restore_thread, take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts, PromptStart,
-    SendOutcome, SendTicket, ThreadRefusal,
+    respond, restore_thread, take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts,
+    PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket, ThreadRefusal,
 };
+use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
     AgentStatus, Delivery, PanelPresence, PanelRequest, ReplyKind, RequestOrigin, RequestPhase,
     SpaceId, TermState, Thread, ThreadAgent, ThreadMessage,
@@ -105,9 +106,7 @@ impl Server {
     /// settle pass, before the sends start.
     pub(super) fn pump_threads(&mut self) {
         // First: a workspace panel may already hold the ID of an ended scratch panel.
-        for key in self.panels.take_ended_scratch() {
-            self.drop_thread(&key);
-        }
+        self.drop_ended_scratch();
         let idle = self.panel_lane_idle();
         if idle {
             let gone: Vec<ThreadKey> = self
@@ -320,6 +319,81 @@ impl Server {
         self.threads.store.put(&thread);
         self.threads.threads.insert(key.clone(), thread);
         self.thread_changed(&key);
+    }
+
+    fn drop_ended_scratch(&mut self) {
+        for key in self.panels.take_ended_scratch() {
+            self.drop_thread(&key);
+        }
+    }
+
+    /// Starts the thread of a panel just made, bound to the agent that made it when a prompt
+    /// can be typed into it. Anything left under the ID was another panel's.
+    pub(super) fn start_thread(&mut self, key: ThreadKey, creator: Option<TermId>) {
+        // An ended scratch panel of this ID must not take the new thread with it.
+        self.drop_ended_scratch();
+        self.drop_thread(&key);
+        let Some(agent) = creator.and_then(|terminal| self.thread_agent(&key.0, terminal).ok())
+        else {
+            return;
+        };
+        let mut thread = Thread::new(key.0, key.1);
+        thread.agent = Some(agent);
+        self.keep_thread(thread);
+    }
+
+    /// An agent's `respond`: the thread changes as a whole or not at all, and the sends still
+    /// out forget the messages the answer proves arrived.
+    pub(super) fn answer_requests(
+        &mut self,
+        space: SpaceId,
+        args: RespondArgs,
+    ) -> Result<Responded, RespondError> {
+        let key = (space, args.panel);
+        let by = args.by.map(|terminal| ThreadAgent {
+            instance: self.backend_instance(),
+            app: self
+                .terminals
+                .terminal_agent(&terminal)
+                .and_then(|status| status.app.clone())
+                .unwrap_or_default(),
+            terminal,
+        });
+        let response = Response {
+            requests: args.requests,
+            phase: args.phase,
+            text: args.text,
+            by,
+        };
+        let known = self.threads.threads.contains_key(&key);
+        let mut thread = self.thread_or_new(&key);
+        let done = respond(&mut thread, &response, self.wall.now_unix_ms()).map_err(|refusal| {
+            let field = |field, rule: String| {
+                RespondError::Panel(PanelApiError::InvalidField { field, rule })
+            };
+            match refusal {
+                ThreadRefusal::UnknownRequest(id) => {
+                    if !known && self.panels.presence(&key.0, &key.1) == PanelPresence::Gone {
+                        RespondError::Panel(PanelApiError::UnknownPanel { id: key.1.clone() })
+                    } else {
+                        RespondError::UnknownRequest(id)
+                    }
+                }
+                ThreadRefusal::RequestClosed(id) => RespondError::RequestClosed(id),
+                ThreadRefusal::NotSent(id) => RespondError::NotSent(id),
+                ThreadRefusal::ThreadFull => RespondError::ThreadFull,
+                ThreadRefusal::Text(rule) => field("text", rule),
+                other => field("requests", format!("can't be taken: {other}")),
+            }
+        })?;
+        for send in self.threads.sends.values_mut() {
+            if send.key == key {
+                send.messages
+                    .retain(|message| !done.settled.contains(message));
+            }
+        }
+        self.keep_thread(thread);
+        Ok(done)
     }
 
     fn drop_thread(&mut self, key: &ThreadKey) {

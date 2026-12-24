@@ -503,13 +503,11 @@ fn agent_text(response: &Response) -> Result<Option<String>, ThreadRefusal> {
         .filter(|text| !text.is_empty())
         .map(clean_agent_text);
     match (response.phase, &text) {
-        (ResponsePhase::Start, Some(_)) => refuse("start takes no text"),
+        (ResponsePhase::Start, Some(_)) => refuse("is refused with start"),
         (ResponsePhase::Reply | ResponsePhase::NeedsReply | ResponsePhase::Error, None) => {
-            refuse("this phase needs a text")
+            refuse("is required for this phase")
         }
-        (_, Some(text)) if text.len() > REQUEST_TEXT_MAX_BYTES => {
-            refuse("the text is over 8192 bytes")
-        }
+        (_, Some(text)) if text.len() > REQUEST_TEXT_MAX_BYTES => refuse("is over 8192 bytes"),
         _ => Ok(text),
     }
 }

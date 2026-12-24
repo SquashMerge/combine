@@ -1,4 +1,4 @@
-//! The sixteen tools: names, descriptions and input schemas, as `tools/list` offers them.
+//! The seventeen tools: names, descriptions and input schemas, as `tools/list` offers them.
 
 use super::TOOL_NAMES;
 
@@ -76,8 +76,11 @@ const LIST_TILES_DESCRIPTION: &str = "Lists this space's layout tabs in order an
 
 const LIST_TILES_SCHEMA: &str = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 
-/// The sixteen tools, in `TOOL_NAMES` order.
-pub(super) const TOOLS: [ToolSpec; 16] = [
+const RESPOND_DESCRIPTION: &str = r#"Answer the user's requests on a panel of this space. A request reaches you as a prompt that starts with [combine request] and names the panel and the request numbers. Answer with this tool, because the user reads the answer on the panel. phase is: start, when you begin; progress, with an optional short text that replaces the last one; reply, to say something and keep the request open; needs-reply, to ask the user one question about exactly one request (the answer comes as a new prompt); done, when finished, with an optional short text; error, when you can't do it, with the reason. text is plain text of at most 8,192 bytes, required for reply, needs-reply and error. requests holds 1 to 20 request numbers of that panel; the phase and text apply to each. If one of them can't take the call, nothing changes: unknown_panel means the panel is gone and its requests with it (stop working on them), unknown_request means the panel has no such request, request_not_sent means the user's request hasn't gone to an agent yet (leave it alone), request_closed means it is finished or the user closed it (stop working on it), and thread_full means the text doesn't fit (send a shorter one). done, error and a user's close are final. Returns {space, panel, requests: [{id, phase}]}."#;
+const RESPOND_SCHEMA: &str = r#"{"type":"object","properties":{"panel":{"type":"string","description":"The panel's ID, as the request named it."},"requests":{"type":"array","items":{"type":"integer","minimum":1},"minItems":1,"maxItems":20,"uniqueItems":true,"description":"The request numbers."},"phase":{"type":"string","enum":["start","progress","reply","needs-reply","done","error"]},"text":{"type":"string","description":"Plain text, at most 8,192 bytes. Required for reply, needs-reply and error; refused with start."}},"required":["panel","requests","phase"],"additionalProperties":false}"#;
+
+/// The seventeen tools, in `TOOL_NAMES` order.
+pub(super) const TOOLS: [ToolSpec; 17] = [
     ToolSpec {
         name: TOOL_NAMES[0],
         description: CREATE_DESCRIPTION,
@@ -158,9 +161,14 @@ pub(super) const TOOLS: [ToolSpec; 16] = [
         description: LIST_TILES_DESCRIPTION,
         input_schema: LIST_TILES_SCHEMA,
     },
+    ToolSpec {
+        name: TOOL_NAMES[16],
+        description: RESPOND_DESCRIPTION,
+        input_schema: RESPOND_SCHEMA,
+    },
 ];
 
-/// The `tools/list` result: the sixteen entries and nothing else.
+/// The `tools/list` result: the seventeen entries and nothing else.
 pub(super) fn list_result() -> String {
     let entries: Vec<String> = TOOLS
         .iter()

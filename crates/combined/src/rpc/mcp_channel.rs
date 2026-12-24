@@ -22,10 +22,12 @@ use crate::core::{
     sample_lines_json, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
     EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType,
     Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
+    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller, Responded,
     SubscribeRefusal, Subscribed, TokenBucket, TopicList,
 };
-use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
+use crate::mcp_server::{
+    CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi, RespondArgs, RespondError,
+};
 use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId, SpaceLayout};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
@@ -448,7 +450,20 @@ impl PanelApi for SpacePanels {
     }
 
     fn create(&self, create: PanelCreate) -> Result<PanelView, PanelApiError> {
-        self.handle.create_for_agent(&self.space.get(), create)
+        self.create_by(create, None)
+    }
+
+    fn create_by(
+        &self,
+        create: PanelCreate,
+        creator: Option<TermId>,
+    ) -> Result<PanelView, PanelApiError> {
+        self.handle
+            .create_for_agent(&self.space.get(), create, creator)
+    }
+
+    fn respond(&self, args: RespondArgs) -> Result<Responded, RespondError> {
+        self.handle.respond(&self.space.get(), args)
     }
 
     fn layout(&self) -> Result<SpaceLayout, PanelApiError> {

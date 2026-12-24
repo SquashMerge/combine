@@ -1,4 +1,4 @@
-//! The sixteen tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! The seventeen tools: their arguments, the wait for a verdict, the remove read-back, the event
 //! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the kind
 //! list and lookup, the results and the audit lines.
 
@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer, SubscriptionDelivery,
+    CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer,
+    SubscriptionDelivery, TermId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use super::api::PanelApi;
+use super::api::{PanelApi, RespondArgs, RespondError};
 use super::era::{Caching, Era};
 use super::jsonrpc::{
     clip, error_reply, fits, present, quoted, result_reply, INTERNAL_ERROR, SERDE_TEXT_MAX,
@@ -25,16 +26,16 @@ use crate::core::{
     ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits,
     LastGoodStatus, LastRun, ListedAvailability, ListedKind, PanelApiError, PanelCreate,
     PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
-    RefreshRefusal, ResolvedCaller, ResolvedParam, ResultOutcome, RunFailure, RunOutcome,
-    RunReport, RunStatus, SelectedStatusRefusal, SelectionContext, SelectionReadRefusal,
-    SelectionRefreshRefusal, StatusSelector, SubscribeNote, SubscribeRefusal, TopicInfo,
-    TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
-    SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
+    RefreshRefusal, ResolvedCaller, ResolvedParam, ResponsePhase, ResultOutcome, RunFailure,
+    RunOutcome, RunReport, RunStatus, SelectedStatusRefusal, SelectionContext,
+    SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote, SubscribeRefusal,
+    ThreadRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
+    PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
     valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, LayoutTab, Lifetime, PanelBody,
-    PanelId, PluginPanelFile, PluginRef, RefreshPolicy, Slot, SourceMode, SplitDir, SplitNode,
-    Tile, PARAMS_MAX,
+    PanelId, PluginPanelFile, PluginRef, RefreshPolicy, RequestPhase, Slot, SourceMode, SplitDir,
+    SplitNode, Tile, PARAMS_MAX,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
@@ -93,6 +94,10 @@ const UNSUBSCRIBE_ARGUMENTS: &str = "unsubscribe_events takes no arguments";
 pub(super) const STANDALONE: &str = ResolvedCaller::STANDALONE;
 /// The `agent_program` of a caller that OpenCode's shared service runs.
 const SHARED_SERVICE: &str = "opencode";
+const RESPOND_REQUESTS_MAX: usize = 20;
+const RESPOND_REQUESTS_RULE: &str = "requests must hold 1 to 20 request numbers, each at least 1";
+const RESPOND_PHASE_RULE: &str =
+    r#"phase must be "start", "progress", "reply", "needs-reply", "done" or "error""#;
 const REMOVE_CONFLICT: &str = "the panel's files changed outside Combine, so it wasn't removed";
 
 #[derive(Clone, Copy)]
@@ -113,6 +118,7 @@ pub(super) enum Tool {
     ListKinds,
     GetKind,
     ListTiles,
+    Respond,
 }
 
 impl Tool {
@@ -134,6 +140,7 @@ impl Tool {
             "list_kinds" => Some(Tool::ListKinds),
             "get_kind" => Some(Tool::GetKind),
             "list_tiles" => Some(Tool::ListTiles),
+            "respond" => Some(Tool::Respond),
             _ => None,
         }
     }
@@ -169,6 +176,7 @@ impl Tool {
             Tool::ListKinds => "list_kinds",
             Tool::GetKind => "get_kind",
             Tool::ListTiles => "list_tiles",
+            Tool::Respond => "respond",
         }
     }
 }
@@ -984,6 +992,68 @@ fn interrupted(shown: &Shown) -> Outcome {
     (None, entry_of(shown))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RespondInput {
+    panel: String,
+    requests: Vec<u64>,
+    phase: String,
+    text: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RespondedBody<'a> {
+    space: &'a str,
+    panel: &'a str,
+    requests: Vec<RespondedRequest>,
+}
+
+#[derive(Serialize)]
+struct RespondedRequest {
+    id: u64,
+    phase: RequestPhase,
+}
+
+/// The call `respond`'s arguments ask for, with the phase as they name it.
+fn respond_args(
+    arguments: Option<&RawValue>,
+    by: Option<TermId>,
+) -> Result<(RespondArgs, String), ToolError> {
+    let input: RespondInput = parse_args(arguments)?;
+    let phase = match input.phase.as_str() {
+        "start" => ResponsePhase::Start,
+        "progress" => ResponsePhase::Progress,
+        "reply" => ResponsePhase::Reply,
+        "needs-reply" => ResponsePhase::NeedsReply,
+        "done" => ResponsePhase::Done,
+        "error" => ResponsePhase::Error,
+        _ => return Err(ToolError::invalid(RESPOND_PHASE_RULE)),
+    };
+    let count = input.requests.len();
+    if count == 0 || count > RESPOND_REQUESTS_MAX || input.requests.contains(&0) {
+        return Err(ToolError::invalid(RESPOND_REQUESTS_RULE));
+    }
+    let args = RespondArgs {
+        panel: input.panel,
+        requests: input.requests,
+        phase,
+        text: input.text,
+        by,
+    };
+    Ok((args, input.phase))
+}
+
+fn respond_refusal(error: &RespondError) -> ToolError {
+    let (code, refusal) = match *error {
+        RespondError::Panel(ref error) => return ToolError::api(error),
+        RespondError::UnknownRequest(id) => ("unknown_request", ThreadRefusal::UnknownRequest(id)),
+        RespondError::RequestClosed(id) => ("request_closed", ThreadRefusal::RequestClosed(id)),
+        RespondError::NotSent(id) => ("request_not_sent", ThreadRefusal::NotSent(id)),
+        RespondError::ThreadFull => ("thread_full", ThreadRefusal::ThreadFull),
+    };
+    ToolError::new(code, refusal.to_string())
+}
+
 fn parse_args<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, ToolError> {
     let text = raw.map_or("{}", |raw| raw.get());
     if !text.trim_start().starts_with('{') {
@@ -1287,6 +1357,7 @@ impl McpServer {
             Tool::GetKind => return Some(answer(self.get_kind(arguments, api, era))),
             Tool::RefreshPanel => self.refresh_panel(arguments, api),
             Tool::ListTiles => return self.list_tiles(arguments, api, closed, id, era).map(answer),
+            Tool::Respond => return Some(answer(self.respond(arguments, api, era))),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| answer(reply.result(era)))
@@ -1533,6 +1604,64 @@ impl McpServer {
         self.create_and_wait(request, named, api, closed)
     }
 
+    /// The caller's terminal when the call is known to come from it. An OpenCode server's claim
+    /// may be another agent's, unless the server runs for one agent alone.
+    fn proven_terminal(&self) -> Option<TermId> {
+        let own = matches!(
+            self.caller.agent_program.as_deref(),
+            None | Some(STANDALONE)
+        );
+        self.caller
+            .terminal
+            .clone()
+            .filter(|_| own && self.caller.by == CallerMatch::Terminal)
+    }
+
+    /// The result JSON of `respond`, with its audit line written: it names the requests and
+    /// the phase, never the text.
+    fn respond(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, era: Era) -> String {
+        let parsed = respond_args(arguments, self.proven_terminal());
+        let named = parsed.as_ref().ok().map(|(args, phase)| {
+            (
+                format!("{:?}", clip(&args.panel, PANEL_ID_MAX_BYTES)),
+                format!("{:?}", args.requests).replace(' ', ""),
+                phase.clone(),
+            )
+        });
+        let responded = parsed.and_then(|(args, _)| {
+            let panel = args.panel.clone();
+            let done = api.respond(args).map_err(|error| respond_refusal(&error))?;
+            Ok(Reply {
+                text: to_json(&RespondedBody {
+                    space: &self.space().0,
+                    panel: &panel,
+                    requests: done
+                        .requests
+                        .iter()
+                        .map(|&(id, phase)| RespondedRequest { id, phase })
+                        .collect(),
+                }),
+                is_error: false,
+            })
+        });
+        let (end, reply) = match responded {
+            Ok(reply) => (String::new(), reply),
+            Err(error) => (format!(" error={}", error.code), error.reply()),
+        };
+        let (panel, requests, phase) =
+            named.unwrap_or_else(|| ("null".into(), "null".into(), "null".into()));
+        let slot = self
+            .caller
+            .slot
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), |slot| format!("{slot:?}"));
+        self.audit.record(&format!(
+            "mcp respond space={:?} slot={slot} panel={panel} requests={requests} phase={phase}{end}",
+            self.space().0
+        ));
+        reply.result(era)
+    }
+
     fn created_by(&self) -> CreatedBy {
         CreatedBy::Agent {
             slot: self.caller.slot.clone(),
@@ -1547,7 +1676,9 @@ impl McpServer {
         closed: &AtomicBool,
     ) -> Outcome {
         let placement_asked = request.placement.is_some();
-        match self.past_first_read(closed, || api.create(request.clone())) {
+        let creator = self.proven_terminal();
+        let create = || api.create_by(request.clone(), creator.clone());
+        match self.past_first_read(closed, create) {
             Some(Ok(view)) => self.wait(view, placement_asked, api, closed),
             Some(Err(error)) => refused(ToolError::api(&error), named),
             None => {

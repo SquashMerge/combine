@@ -1061,6 +1061,7 @@ fn a_write_from_a_resting_space_keeps_an_outside_edit() {
                 placement: Some("main".to_owned()),
                 ..named("brief", scratch(markdown("x")))
             },
+            None,
         )
         .unwrap();
     let placed = || rig.layout_file().to_string().contains("\"brief\"");
