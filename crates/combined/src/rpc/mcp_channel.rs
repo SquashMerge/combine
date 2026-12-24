@@ -26,7 +26,7 @@ use crate::core::{
     SubscribeRefusal, Subscribed, TokenBucket, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId};
+use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId, SpaceLayout};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
 };
@@ -443,7 +443,15 @@ impl PanelApi for SpacePanels {
     }
 
     fn create(&self, create: PanelCreate) -> Result<PanelView, PanelApiError> {
-        self.handle.create(&self.space.get(), create)
+        self.handle.create_for_agent(&self.space.get(), create)
+    }
+
+    fn layout(&self) -> Result<SpaceLayout, PanelApiError> {
+        self.handle.layout(&self.space.get())
+    }
+
+    fn is_placed(&self, panel: &str) -> Result<bool, PanelApiError> {
+        self.handle.is_placed(&self.space.get(), panel)
     }
 
     fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError> {

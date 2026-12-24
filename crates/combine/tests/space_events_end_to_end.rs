@@ -89,7 +89,7 @@ fn built_in_events_and_an_agent_emit_land_in_one_space_ring_in_order() {
     });
     let created = shim.call_tool(
         "create_panel",
-        json!({"renderer": "mermaid", "content": "graph TD; A-->B"}),
+        json!({"renderer": "mermaid", "content": "graph TD; A-->B", "placement": "main"}),
     );
     assert!(!created.is_error, "{created:?}");
     let panel = created.body["panel"].as_str().unwrap().to_owned();

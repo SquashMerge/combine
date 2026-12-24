@@ -16,7 +16,7 @@ A plugin panel runs a loader instead of taking static content, and the built-in 
 
 ## Draw and repair a diagram
 
-1. Draw with `show_diagram`, which takes `source` and optionally `title`, `id`, `idempotency_key` and `placement`. It is `create_panel` with `renderer` "mermaid" and `lifetime` "scratch". For a note, or for a diagram that should stay in the project, call `create_panel` with `renderer`, `content` and the optional `title`, `id`, `lifetime`, `idempotency_key` and `placement`.
+1. Draw with `show_diagram`, which takes `source`, `placement` and optionally `title`, `id` and `idempotency_key`. It is `create_panel` with `renderer` "mermaid" and `lifetime` "scratch". For a note, or for a diagram that should stay in the project, call `create_panel` with `renderer`, `content` and the optional `title`, `id`, `lifetime` and `idempotency_key`. Both need `placement`, the tile to show the panel in: if you weren't told where to put it, ask the user first (see Placement).
 2. Read the reply's `state`:
    - `validated`: done.
    - `failed`: read `error`, which has `code`, `message`, `line`, `column` and `snippet`. Fix the source and send the whole new source with `update_panel` on the same panel id. Then read the state again.
@@ -25,8 +25,10 @@ A plugin panel runs a loader instead of taking static content, and the built-in 
 
 Always repair the same panel with `update_panel`. Creating a new panel for each attempt leaves the failed ones behind.
 
+After the user said where:
+
 ```
-show_diagram {"source": "flowchart TD\n  A[Start] --> B[Done]", "title": "Flow"}
+show_diagram {"source": "flowchart TD\n  A[Start] --> B[Done]", "title": "Flow", "placement": "main"}
 update_panel {"panel": "panel-1", "content": "flowchart TD\n  A[Start] --> B[Finish]"}
 ```
 
@@ -48,8 +50,10 @@ create_panel {"renderer": "records", "title": "Open issues", "columns": [{"id": 
 
 `create_panel` with `plugin` `combine@1/events` makes a built-in Events panel: a log of the latest space events. It runs no loader and needs no approval. Its `params` are `topics`, a string of 1 to 16 topic patterns separated by single spaces, and `keep`, how many events to show (1 to 200, default 50). It re-reads the events when one is admitted. An event that matches while a projection is in flight can leave the view behind until another event is admitted or `refresh_panel` re-projects it. See `skill://combine/space-events/SKILL.md`.
 
+After the user said where:
+
 ```
-create_panel {"plugin": "combine@1/events", "params": {"topics": "agent.status agent/*", "keep": 50}}
+create_panel {"plugin": "combine@1/events", "params": {"topics": "agent.status agent/*", "keep": 50}, "placement": "main"}
 ```
 
 ## Waiting and status
@@ -74,7 +78,7 @@ Give `create_panel` or `show_diagram` an `idempotency_key` of 1 to 256 bytes whe
 
 There are no panel groups, group definitions, or group placement. Place each eligible panel individually, from the app's panel picker or with `create_panel`.
 
-`placement` is the ID of a layout tile, a hint. The new panel becomes a tab, the active one, in that tile, or in the first tile when none is named or the named tile is gone from the layout. It never makes a new tile. A records panel takes no `placement`.
+Every panel but a records panel needs `placement`, the ID of the layout tile to show it in, from a Describe request or `list_tiles`. If you weren't told where to put it, ask the user; never choose a tile yourself. The panel becomes a tab of that tile, the active one; no tile or layout tab is made. A call without `placement`, or with a tile the space doesn't have, is refused, unless its `idempotency_key` names a panel that is still there: that panel is answered, where it is. If the tile goes away during the call, the panel stays out of the layout and the reply says so. A records panel takes no `placement`.
 
 Panels from different plugins can follow the selection keys their panel types read or react to space events. That works wherever the panels sit; putting them together in a tile doesn't link them. See `skill://combine/plugins/SKILL.md` and `skill://combine/space-events/SKILL.md`.
 
@@ -87,6 +91,7 @@ Panels from different plugins can follow the selection keys their panel types re
 
 ## List and remove
 
+- `list_tiles` lists this space's layout tabs in order and the tiles of each, with each tile's ID, place, share of the tab and shown panel, so you can turn the user's answer into a `placement`. It can't tell which tab a user is looking at.
 - `list_panels` lists this space's panels sorted by id. The reply has `count`, `skipped` (folders under `.workspace/panels` that hold no usable panel, with reasons), `truncated` (the first panels by id are listed when they don't all fit one reply) and `dropped` (set when layout changes were dropped because the layout was edited outside Combine).
 - `remove_panel` with `panel` deletes the panel's files, or its scratch data, and takes its tab out of the layout.
 - If the panel's files changed outside Combine since the daemon last read them, nothing is deleted and the call fails with the error code `remove_conflict`, which carries the panel's current id, revision and state. Look at the files or at `panel_status`, then remove it again if you still want to.

@@ -178,7 +178,7 @@ fn exercise_registry(
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 15, "live registry: {names:?}");
+    assert_eq!(tools.len(), 16, "live registry: {names:?}");
     approvals.unchanged("tools/list");
     wire.wait_kinds_loaded();
     approvals.unchanged("list_kinds poll");

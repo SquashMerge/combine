@@ -68,7 +68,7 @@ When an agent adds a panel to a tab you aren't looking at, the tab says **new** 
 
 ## Panels
 
-Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar's icon buttons to add a panel (`+`), split right, split down or close a tile (hover one for its name). A tab's × appears when you point at the tab or give it keyboard focus. Drag split dividers to resize (double-click resets to 50/50).
+Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar's icon buttons to add a panel (`+`), split right, split down or close a tile (hover one for its name). A tab's × appears when you point at the tab or give it keyboard focus. Drag split dividers to resize (double-click resets to 50/50). An agent asks you where to put a panel before making it, unless you asked for it from a tile with **Describe…**: name the tab and the place, such as "top right of Review".
 
 To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
 
@@ -292,7 +292,7 @@ Register `combine mcp` per project (never user-global) as shown in [install.md](
 
 | Group | Tools | What agents can do |
 | --- | --- | --- |
-| **Panels** | `show_diagram`, `create_panel`, `update_panel`, `panel_status`, `list_panels`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, pop up scratch records tables/logs/charts, place or refresh plugin panels, and remove panels |
+| **Panels** | `show_diagram`, `create_panel`, `update_panel`, `panel_status`, `list_panels`, `list_tiles`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, pop up scratch records tables/logs/charts, find the tile you named, place or refresh plugin panels, and remove panels |
 | **Loaders & sources** | `run_loader`, `list_sources` | Test a loader in the sandbox against approved CLI sources and inspect which CLI and MCP sources exist on the host |
 | **Kinds** | `list_kinds`, `get_kind` | Discover built-in and installed kinds available in the space and read their definitions |
 | **Space events** | `emit_event`, `list_event_topics`, `subscribe_events`, `unsubscribe_events` | Coordinate across agents and panels on `agent/<name>` or plugin topics, and opt in to receiving matching events (see [Events sent to agents](#events-sent-to-agents)) |

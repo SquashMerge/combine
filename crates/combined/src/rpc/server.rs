@@ -50,7 +50,7 @@ use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
-    execution_manifest_reply, finish_run, layout_snapshot, loader_events, merge_listened,
+    execution_manifest_reply, finish_run, has_tile, layout_snapshot, loader_events, merge_listened,
     ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
     panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
     render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
@@ -58,7 +58,7 @@ use crate::core::{
     AutomaticClear, BuiltIn, BuiltInNote, CallSource, CheckedPluginEvent, ClearReason,
     ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryResult,
     Departure, Driver, EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams,
-    LastGood, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
+    LastGood, LayoutEffect, LayoutOp, LayoutUnread, Layouts, ListChange, ListenedTopic, Listeners,
     ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
     PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
     PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
@@ -350,6 +350,39 @@ impl ManagementLane {
             ManagementAccess::Authorize => self.readers -= 1,
             ManagementAccess::Mutate => self.writing = false,
         }
+    }
+}
+
+const PLACEMENT_REQUIRED: &str = "placement is required: ask the user where to put the panel, then pass that tile's ID. list_tiles lists this space's tabs and tiles";
+
+/// An agent's new panel needs a tile of the space's layout to go in.
+fn check_placement(
+    layouts: &mut Layouts,
+    space: &SpaceId,
+    placement: Option<&str>,
+    now: Millis,
+) -> Result<(), PanelApiError> {
+    let refused = |rule: String| PanelApiError::InvalidField {
+        field: "placement",
+        rule,
+    };
+    let Some(id) = placement else {
+        return Err(refused(PLACEMENT_REQUIRED.to_owned()));
+    };
+    let layout = layouts.open(space, now).map_err(unread)?;
+    if TileId::new(id).is_ok_and(|tile| has_tile(layout, &tile)) {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "placement names no tile in this space ({id}): ask the user where to put the panel. list_tiles lists this space's tabs and tiles"
+        )))
+    }
+}
+
+fn unread(why: LayoutUnread) -> PanelApiError {
+    match why {
+        LayoutUnread::Loading => PanelApiError::LayoutLoading,
+        LayoutUnread::Unusable(why) => PanelApiError::LayoutUnusable { why },
     }
 }
 
@@ -6792,6 +6825,7 @@ impl Server {
             PanelCall::Create {
                 space,
                 create,
+                needs_placement,
                 reply,
             } => {
                 self.panels.add_space(&space, now);
@@ -6801,11 +6835,12 @@ impl Server {
                     self.parked_create = Some(PanelCall::Create {
                         space,
                         create,
+                        needs_placement,
                         reply,
                     });
                     return;
                 }
-                self.create_panel(space, create, reply)
+                self.create_panel(space, create, needs_placement, reply)
             }
             PanelCall::Update {
                 space,
@@ -6832,6 +6867,17 @@ impl Server {
                     self.removals.push((space.clone(), id));
                 }
                 PanelAnswer::Ended(space, reply, result)
+            }
+            PanelCall::Layout { space, reply } => {
+                let result = self.layouts.open(&space, now).cloned().map_err(unread);
+                drop(reply.send(result));
+                return;
+            }
+            PanelCall::Placed { space, id, reply } => {
+                let placed =
+                    PanelId::new(id).is_ok_and(|panel| self.layouts.is_placed(&space, &panel));
+                drop(reply.send(Ok(placed)));
+                return;
             }
             PanelCall::Pin { space, id, reply } => {
                 PanelAnswer::View(reply, self.panels.pin(&space, &id, now))
@@ -7041,6 +7087,7 @@ impl Server {
         &mut self,
         space: SpaceId,
         create: PanelCreate,
+        needs_placement: bool,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
     ) -> PanelAnswer {
         let now = self.clock.now();
@@ -7063,17 +7110,26 @@ impl Server {
         };
         let selections = &self.selections;
         let scheduler = &self.scheduler;
+        let layouts = &mut self.layouts;
+        let placement = create.placement.clone();
         let result = self.panels.create_guarded(
             &space,
             create,
             now,
             wall_ms,
             self.driver.core_mut(),
+            || {
+                if needs_placement {
+                    check_placement(layouts, &space, placement.as_deref(), now)
+                } else {
+                    Ok(())
+                }
+            },
             |file| selections.check_create(&space, file, scheduler),
         );
         if let Ok(outcome) = &result {
             if outcome.created {
-                self.place(&space, &outcome.view, now);
+                self.place(&space, &outcome.view, needs_placement, now);
                 if matches!(outcome.view.file.body, PanelBody::Plugin(_)) {
                     self.pending_creates.insert(
                         (space.clone(), outcome.view.id.clone()),
@@ -7241,8 +7297,8 @@ impl Server {
     }
 
     /// Adds an MCP-created panel the store just made to its space's layout, in the tile its
-    /// placement names.
-    fn place(&mut self, space: &SpaceId, view: &PanelView, now: Millis) {
+    /// placement names. A `strict` one goes there or nowhere.
+    fn place(&mut self, space: &SpaceId, view: &PanelView, strict: bool, now: Millis) {
         // A scratch records panel opens over the window, not in a tile.
         if view.lifetime == Lifetime::Scratch
             && view.file.body.renderer() == Some(Renderer::Records)
@@ -7257,7 +7313,10 @@ impl Server {
             .placement
             .clone()
             .and_then(|tile| TileId::new(tile).ok());
-        self.layouts.place(space, panel, hint, now);
+        match hint {
+            Some(tile) if strict => self.layouts.place_in(space, panel, tile, now),
+            hint => self.layouts.place(space, panel, hint, now),
+        }
     }
 
     /// Adds a reopened panel to its space's layout, in `tile` when the client named one, else in
@@ -7370,12 +7429,13 @@ impl Server {
         let PanelCall::Create {
             space,
             create,
+            needs_placement,
             reply,
         } = call
         else {
             return;
         };
-        let answer = self.create_panel(space, create, reply);
+        let answer = self.create_panel(space, create, needs_placement, reply);
         self.panel_answers.push(answer);
         self.pump_panels();
     }
@@ -9853,6 +9913,7 @@ mod tests {
                                 placement: Some("main".to_owned()),
                                 content: String::new(),
                             },
+                            false,
                             reply,
                         ) else {
                             unreachable!()
@@ -15736,6 +15797,7 @@ mod tests {
                             placement: None,
                             content: "# Static".to_owned(),
                         },
+                        false,
                         reply,
                     );
                     assert!(matches!(answer, PanelAnswer::View(_, Ok(_))));
@@ -15820,6 +15882,7 @@ mod tests {
                         placement: None,
                         content: String::new(),
                     },
+                    false,
                     reply,
                 );
                 let PanelAnswer::View(_, Err(error)) = answer else {
@@ -16210,6 +16273,7 @@ mod tests {
                     placement: None,
                     content: "# Temporary".to_owned(),
                 },
+                needs_placement: false,
                 reply,
             });
             rig.drain_panels().await;
@@ -17496,10 +17560,18 @@ mod tests {
                 let members = panels.plugin_panels(&space);
                 let called = Cell::new(0);
                 let error = panels
-                    .create_guarded(&space, create, Millis(1), 1, &mut ids, |_| {
-                        called.set(called.get() + 1);
-                        Err(conflict())
-                    })
+                    .create_guarded(
+                        &space,
+                        create,
+                        Millis(1),
+                        1,
+                        &mut ids,
+                        || Ok(()),
+                        |_| {
+                            called.set(called.get() + 1);
+                            Err(conflict())
+                        },
+                    )
                     .unwrap_err();
                 match case {
                     "invalid_id" => assert!(matches!(error, PanelApiError::InvalidId { .. })),
@@ -17539,7 +17611,15 @@ mod tests {
         fn prospective_guard_does_not_revalidate_live_idempotent_creates() {
             let (mut panels, space, mut ids) = fixture();
             let made = panels
-                .create_guarded(&space, candidate(), Millis(1), 1, &mut ids, |_| Ok(()))
+                .create_guarded(
+                    &space,
+                    candidate(),
+                    Millis(1),
+                    1,
+                    &mut ids,
+                    || Ok(()),
+                    |_| Ok(()),
+                )
                 .unwrap();
             assert!(made.created);
             let original = made.view;
@@ -17579,9 +17659,15 @@ mod tests {
                 });
                 retry.placement = Some("other".to_owned());
                 let retried = panels
-                    .create_guarded(&space, retry, Millis(4), 4, &mut ids, |_| {
-                        panic!("a pending or failed live retry must not call the guard")
-                    })
+                    .create_guarded(
+                        &space,
+                        retry,
+                        Millis(4),
+                        4,
+                        &mut ids,
+                        || Ok(()),
+                        |_| panic!("a pending or failed live retry must not call the guard"),
+                    )
                     .unwrap();
                 assert!(!retried.created);
                 assert_eq!(retried.view.id, original.id);
@@ -17610,11 +17696,18 @@ mod tests {
             panels.take_events_and_notes();
             let before = panels.list(&space).unwrap();
             let called = Cell::new(false);
-            let result =
-                panels.create_guarded(&space, candidate(), Millis(5_005), 5_005, &mut ids, |_| {
+            let result = panels.create_guarded(
+                &space,
+                candidate(),
+                Millis(5_005),
+                5_005,
+                &mut ids,
+                || Ok(()),
+                |_| {
                     called.set(true);
                     Err(conflict())
-                });
+                },
+            );
             assert_eq!(result.unwrap_err(), conflict());
             assert!(
                 called.get(),

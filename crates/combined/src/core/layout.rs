@@ -549,6 +549,13 @@ pub enum LayoutOp {
         tile: Option<TileId>,
         activate: bool,
     },
+    /// [`LayoutOp::AddPanel`] into the tile `tile` only: with no such tile it succeeds and
+    /// changes nothing. The daemon places an agent's panel with it.
+    PlacePanel {
+        panel: PanelId,
+        tile: TileId,
+        activate: bool,
+    },
     /// Takes a panel ID out of the tile `tile`, or out of the first tile in tab order that holds
     /// it; that tile's `active` moves as `remove_panel` does.
     RemovePanel {
@@ -689,6 +696,11 @@ pub fn touched_with_origins(
                 tile_fields(&target.id);
             }
         }
+        LayoutOp::PlacePanel { tile, .. } => {
+            if has_tile(layout, tile) {
+                tile_fields(tile);
+            }
+        }
         LayoutOp::RemovePanel { panel, tile } => {
             if let Some(source) = source_tile(layout, tile.as_ref(), panel) {
                 tile_fields(&source.id);
@@ -723,7 +735,8 @@ fn named_tabs(layout: &SpaceLayout, op: &LayoutOp) -> BTreeSet<LayoutTabId> {
     match op {
         LayoutOp::SetActive { tile, .. }
         | LayoutOp::SplitTile { tile, .. }
-        | LayoutOp::CloseTile { tile } => tab(tile).into_iter().collect(),
+        | LayoutOp::CloseTile { tile }
+        | LayoutOp::PlacePanel { tile, .. } => tab(tile).into_iter().collect(),
         LayoutOp::SetRatio { leaves, .. } => leaves.iter().filter_map(tab).collect(),
         LayoutOp::MovePanel {
             panel,
@@ -856,23 +869,14 @@ fn apply_op(layout: &mut SpaceLayout, op: &LayoutOp) -> Result<(), LayoutError> 
             panel,
             tile,
             activate,
+        } => add_panel(layout, panel, tile.as_ref(), *activate)?,
+        LayoutOp::PlacePanel {
+            panel,
+            tile,
+            activate,
         } => {
-            let target = target_tile(layout, tile.as_ref())
-                .ok_or(LayoutError::NoTabs)?
-                .id
-                .clone();
-            let held = if panel.is_terminal_tab() {
-                tab_of_tile(layout, &target).and_then(|tab| tab_tile_holding(tab, panel))
-            } else {
-                tile_holding(layout, panel)
-            };
-            if held.is_some() {
-                return Err(LayoutError::PanelInLayout(panel.clone()));
-            }
-            let tile = find_tile_mut(layout, &target)?;
-            tile.panels.push(panel.clone());
-            if *activate || tile.active.is_none() {
-                tile.active = Some(panel.clone());
+            if has_tile(layout, tile) {
+                add_panel(layout, panel, Some(tile), *activate)?;
             }
         }
         LayoutOp::RemovePanel { panel, tile: from } => {
@@ -1120,6 +1124,37 @@ pub fn first_tile(node: &SplitNode) -> &Tile {
 pub fn target_tile<'a>(layout: &'a SpaceLayout, hint: Option<&TileId>) -> Option<&'a Tile> {
     hint.and_then(|id| layout.tabs.iter().find_map(|tab| find_tile(&tab.root, id)))
         .or_else(|| layout.tabs.first().map(|tab| first_tile(&tab.root)))
+}
+
+/// A tile of some tab has this ID.
+pub fn has_tile(layout: &SpaceLayout, id: &TileId) -> bool {
+    tab_of_tile(layout, id).is_some()
+}
+
+fn add_panel(
+    layout: &mut SpaceLayout,
+    panel: &PanelId,
+    hint: Option<&TileId>,
+    activate: bool,
+) -> Result<(), LayoutError> {
+    let target = target_tile(layout, hint)
+        .ok_or(LayoutError::NoTabs)?
+        .id
+        .clone();
+    let held = if panel.is_terminal_tab() {
+        tab_of_tile(layout, &target).and_then(|tab| tab_tile_holding(tab, panel))
+    } else {
+        tile_holding(layout, panel)
+    };
+    if held.is_some() {
+        return Err(LayoutError::PanelInLayout(panel.clone()));
+    }
+    let tile = find_tile_mut(layout, &target)?;
+    tile.panels.push(panel.clone());
+    if activate || tile.active.is_none() {
+        tile.active = Some(panel.clone());
+    }
+    Ok(())
 }
 
 fn find_tile<'a>(node: &'a SplitNode, id: &TileId) -> Option<&'a Tile> {

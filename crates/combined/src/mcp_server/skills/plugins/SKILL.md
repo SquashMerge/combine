@@ -124,7 +124,7 @@ The user installs a plugin in the app, or with `combine plugin install <dir>`, w
 
 ## Make a panel
 
-`create_panel` with `plugin` as `<plugin>@<major>/<panel type>`, and optionally `params`, `title`, `id`, `idempotency_key` and `placement`. The panel has no content and is persistent: `lifetime` "scratch" is refused with `invalid_field`. `placement` works as for any panel: the panel becomes the active tab of the tile it names, or of the first tile when it names none or a tile that is gone.
+`create_panel` with `plugin` as `<plugin>@<major>/<panel type>`, and optionally `params`, `title`, `id`, `idempotency_key` and `placement`. The panel has no content and is persistent: `lifetime` "scratch" is refused with `invalid_field`. `placement` is required, as for any panel: ask the user where to put it if you weren't told.
 
 Problems are reported with these codes: `plugin_missing`, `plugin_wrong_major`, `plugin_unavailable`, `lockfile_mismatch`, `lockfile_unusable`, `unknown_panel_type`, `untrusted`, `invalid_params`, `settings_unusable` and `kind_missing`.
 

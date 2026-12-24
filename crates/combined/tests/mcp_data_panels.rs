@@ -268,3 +268,15 @@ fn records_columns_and_x_axis_are_refused_on_the_plugin_form(era: Era) {
 }
 
 both_eras!(records_columns_and_x_axis_are_refused_on_the_plugin_form);
+
+#[test]
+fn a_records_create_carries_no_placement_note() {
+    let (_rig, mut wire) = rig_and_wire(Era::Legacy);
+    let created = wire.tool(
+        "create_panel",
+        json!({"renderer": "records", "records": log_envelope(), "id": "rec"}),
+    );
+    assert!(!created.is_error, "{:?}", created.body);
+    assert_eq!(created.body["state"], "validated");
+    assert_eq!(created.body.get("placement_note"), None);
+}

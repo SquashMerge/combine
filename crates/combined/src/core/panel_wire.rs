@@ -420,6 +420,8 @@ pub fn panel_error_code(error: &PanelApiError) -> ErrorCode {
         PanelApiError::NotReopened { .. } => ErrorCode::InvalidRequest,
         PanelApiError::SpaceLoading
         | PanelApiError::SelectionLoading
+        | PanelApiError::LayoutLoading
+        | PanelApiError::LayoutUnusable { .. }
         | PanelApiError::Removed { .. }
         | PanelApiError::ReadOnly
         | PanelApiError::InvalidId { .. }
