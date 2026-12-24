@@ -171,3 +171,73 @@ fn a_snapshot_carries_its_tabs_in_order_with_a_null_name_for_an_unnamed_one() {
     assert_eq!(message.encode().unwrap(), frame);
     assert_eq!(DaemonMessage::decode(&frame).unwrap().0, message);
 }
+
+fn row() -> SelectDetailRow {
+    SelectDetailRow::new(
+        RequestId(3),
+        "/work".into(),
+        "selected_issue".into(),
+        SelectionJson::new(r#"{"id":"7"}"#.into()).unwrap(),
+        "issues".into(),
+        1,
+        1,
+        0,
+        None,
+    )
+}
+
+fn related() -> SelectRelatedDetail {
+    SelectRelatedDetail::new(
+        RequestId(4),
+        "/work".into(),
+        "detail".into(),
+        1,
+        None,
+        RelatedDetailLocator {
+            list: RelatedDetailList::Detail,
+            index: 0,
+            source_activation: None,
+        },
+    )
+}
+
+/// Both detail gestures with `tab`, which is set after `new`.
+fn detail_gestures(tab: Option<&str>) -> [ClientMessage; 2] {
+    let mut row = row();
+    row.layout_tab = tab.map(str::to_owned);
+    let mut related = related();
+    related.layout_tab = tab.map(str::to_owned);
+    [
+        ClientMessage::SelectDetailRow(row),
+        ClientMessage::SelectRelatedDetail(related),
+    ]
+}
+
+#[test]
+fn a_detail_gesture_names_the_layout_tab_it_was_made_in_or_none() {
+    let longest = "t".repeat(256);
+    for tab in [None, Some("lt-1"), Some(longest.as_str())] {
+        for message in detail_gestures(tab) {
+            let frame = message.encode().unwrap();
+            let json = std::str::from_utf8(&frame[5..]).unwrap();
+            assert_eq!(json.contains("layout_tab"), tab.is_some(), "{json}");
+            assert_eq!(decode_client(json).unwrap(), message);
+        }
+    }
+}
+
+#[test]
+fn a_detail_gesture_refuses_a_tab_that_is_no_id() {
+    let long = "t".repeat(257);
+    for tab in ["", "a\nb", long.as_str()] {
+        for message in detail_gestures(Some(tab)) {
+            assert!(message.encode().is_err(), "{tab:?}");
+        }
+    }
+    let frame = detail_gestures(None)[0].encode().unwrap();
+    let json = std::str::from_utf8(&frame[5..]).unwrap();
+    for invalid in [r#""a\u0007b""#, r#""""#, "null"] {
+        let with = json.replacen('{', &format!(r#"{{"layout_tab":{invalid},"#), 1);
+        assert!(decode_client(&with).is_err(), "{with}");
+    }
+}

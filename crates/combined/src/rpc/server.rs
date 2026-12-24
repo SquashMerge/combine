@@ -854,12 +854,15 @@ struct DetailProposal {
     selection: SetSelection,
     anchor: DetailAnchor,
     slots: usize,
+    /// The layout tab the gesture was made in, for a row and a related link alike.
+    layout_tab: Option<String>,
 }
 
 struct ActiveDetail {
     epoch: u64,
     selection: SetSelection,
     anchor: DetailAnchor,
+    layout_tab: Option<String>,
     handles: Vec<String>,
     sent: DetailModalState,
     offers: BTreeMap<String, ResultOffer>,
@@ -902,6 +905,7 @@ impl DetailWorld<'_> {
         space: &SpaceId,
         key: &str,
         destination: Option<&RelatedDetailRef>,
+        layout_tab: Option<&str>,
     ) -> Result<(), DetailOutcome> {
         if !self.scheduler.selection_ready(space) {
             return Err(DetailOutcome::NotReady);
@@ -913,13 +917,15 @@ impl DetailWorld<'_> {
             .layouts
             .authoritative(space)
             .ok_or(DetailOutcome::NotReady)?;
+        let compatible = |panel: &str| {
+            destination.map_or(Some(true), |destination| {
+                self.scheduler.related_detail_pin(space, panel, destination)
+            })
+        };
         match self
             .selections
-            .detail_pin(space, key, layout, self.panels, |panel| {
-                destination.map_or(Some(true), |destination| {
-                    self.scheduler.related_detail_pin(space, panel, destination)
-                })
-            }) {
+            .detail_pin(space, key, layout, self.panels, compatible, layout_tab)
+        {
             Some(false) => Ok(()),
             Some(true) => Err(DetailOutcome::Pinned),
             None => Err(DetailOutcome::NotReady),
@@ -2673,14 +2679,19 @@ impl Server {
             expected: None,
         };
         let proof = (|| {
-            self.detail_world()
-                .no_pin(&space, &set.key, Some(&destination))?;
+            let layout_tab = request.layout_tab.clone();
+            self.detail_world().no_pin(
+                &space,
+                &set.key,
+                Some(&destination),
+                layout_tab.as_deref(),
+            )?;
             let route = self
                 .scheduler
                 .related_detail_route(&space, destination)
                 .ok_or(DetailOutcome::Unavailable)?;
             let slots = route.slots();
-            self.detail_capacity(conn, &set, DetailAnchor::Related(route), slots)
+            self.detail_capacity(conn, &set, DetailAnchor::Related(route), layout_tab, slots)
         })();
         self.apply_detail_selection(conn, set, proof);
     }
@@ -2829,12 +2840,14 @@ impl Server {
         if !world.proves(conn, space, &row, state) {
             return Err(DetailOutcome::StaleSource);
         }
-        world.no_pin(space, &row.key, None)?;
+        let layout_tab = row.layout_tab.clone();
+        world.no_pin(space, &row.key, None, layout_tab.as_deref())?;
         let slots = self
             .scheduler
             .detail_slots(space, conn, &row, &self.selections)
             .ok_or(DetailOutcome::Unavailable)?;
-        self.detail_capacity(conn, selection, DetailAnchor::Row { row, source }, slots)
+        let anchor = DetailAnchor::Row { row, source };
+        self.detail_capacity(conn, selection, anchor, layout_tab, slots)
     }
 
     fn detail_world(&self) -> DetailWorld<'_> {
@@ -2851,6 +2864,7 @@ impl Server {
         conn: ConnectionId,
         selection: &SetSelection,
         anchor: DetailAnchor,
+        layout_tab: Option<String>,
         slots: usize,
     ) -> Result<DetailProposal, DetailOutcome> {
         let state = &self.conns[&conn];
@@ -2868,6 +2882,7 @@ impl Server {
             selection: selection.clone(),
             anchor,
             slots,
+            layout_tab,
         })
     }
 
@@ -3070,7 +3085,12 @@ impl Server {
                 scheduler: &self.scheduler,
                 selections: &self.selections,
             };
-            match world.no_pin(&space, &active.selection.key, active.anchor.destination()) {
+            match world.no_pin(
+                &space,
+                &active.selection.key,
+                active.anchor.destination(),
+                active.layout_tab.as_deref(),
+            ) {
                 Err(DetailOutcome::NotReady) => {
                     self.pause_detail_owner(owner, &space);
                 }
@@ -4561,7 +4581,12 @@ impl Server {
             scheduler: &self.scheduler,
             selections: &self.selections,
         };
-        let ready = match world.no_pin(&space, &active.selection.key, active.anchor.destination()) {
+        let ready = match world.no_pin(
+            &space,
+            &active.selection.key,
+            active.anchor.destination(),
+            active.layout_tab.as_deref(),
+        ) {
             Ok(()) if self.scheduler_dirty.contains(&space) => false,
             Ok(()) if world.source_current(&space, &active.anchor) => true,
             Err(DetailOutcome::NotReady) => false,
@@ -7904,6 +7929,7 @@ impl Server {
                             &space,
                             &proposal.selection.key,
                             proposal.anchor.destination(),
+                            proposal.layout_tab.as_deref(),
                         )?;
                         if !detail_world.source_current(&space, &proposal.anchor)
                             || matches!(&proposal.anchor, DetailAnchor::Row { row, .. }
@@ -7956,6 +7982,7 @@ impl Server {
                             epoch: proposal.epoch,
                             selection: proposal.selection,
                             anchor: proposal.anchor,
+                            layout_tab: proposal.layout_tab,
                             sent: snapshot,
                         };
                         opening = Some((active, plan, message));

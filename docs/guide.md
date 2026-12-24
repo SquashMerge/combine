@@ -240,7 +240,7 @@ systemctl --user restart combined.service
 Panels in a space coordinate through **selection keys** such as `selected_issue` and `selected_pr`, held per client connection and space.
 
 - **With a detail panel placed:** clicking or pressing `Enter` on a row in an issue or pull request list updates every placed detail panel in the space that follows that key, regardless of tile or plugin. For example, clicking a GitHub PR updates placed GitHub **Pull request detail**, **Checks** and **Diff** panels, and updates a placed Jira **Issue detail** panel if it finds a matching Jira key.
-- **Without a detail panel placed (detail popup):** if no placed tab in the layout follows that selection (inactive tabs count as placed), clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View:
+- **Without a detail panel placed (detail popup):** if no placed tab in the layout tab you are looking at follows that selection (inactive panel tabs there count as placed; detail panels in other layout tabs don't), clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View:
   - GitHub, Jira and Linear issue lists open that plugin's issue detail.
   - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**.
   - Dismiss with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
@@ -254,7 +254,7 @@ Issue and pull request details include **Detail links** and **Record links** sec
 Each link entry can offer up to two separate controls:
 
 - **Open in browser:** opens an `http://` or `https://` URL in your system browser (Combine's webview never navigates).
-- **Open detail:** follows a related issue or pull request reference inside Combine. Offered from the built-in issue and pull request detail Views, it reaches GitHub issues and pull requests on `github.com`, Jira issues on the space's resolved Jira site, and Linear issues in its resolved workspace and team through the starter plugins. If a matching detail panel is placed in the space, that panel updates without switching tabs; otherwise the detail popup opens or updates with the related item. Works from both placed detail panels and inside the detail popup.
+- **Open detail:** follows a related issue or pull request reference inside Combine. Offered from the built-in issue and pull request detail Views, it reaches GitHub issues and pull requests on `github.com`, Jira issues on the space's resolved Jira site, and Linear issues in its resolved workspace and team through the starter plugins. If a matching detail panel is placed in the layout tab you are looking at, that panel updates without switching tabs; otherwise the detail popup opens or updates with the related item. Works from both placed detail panels and inside the detail popup.
 
 ## Approvals and trust
 

@@ -12,7 +12,8 @@
         "sourcePanel": "@detail/7/0",
         "firstResultId": "9007199254740993",
         "targetGeneration": "18446744073709551614",
-        "related": { "list": "record", "index": 31, "sourceActivation": "2" }
+        "related": { "list": "record", "index": 31, "sourceActivation": "2" },
+        "layoutTab": "lt-1"
       }
     },
     "ack": "9"

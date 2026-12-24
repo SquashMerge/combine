@@ -525,7 +525,7 @@ describe('App placed GitHub followers', () => {
       expect(owner.scope).toEqual({ hostId: HOST_A, nativeSession: NATIVE, space: PATH });
       expect(owner.source).toEqual({
         sourcePanel: source.kind, firstResultId: '10', rowResultId: '10',
-        rowIndex: index, targetGeneration: '7',
+        rowIndex: index, targetGeneration: '7', layoutTab: 'main',
       });
       expect(owner.mutation).toBe(mutation);
       expect(mutation).toEqual({
@@ -639,7 +639,7 @@ describe('App private detail from the committed row', () => {
     expect(document.activeElement).toBe(row);
     const [owner] = app.activations;
     expect(owner?.source).toEqual({
-      sourcePanel: 'a', firstResultId: '10', rowResultId: '10', rowIndex: 1, targetGeneration: '1',
+      sourcePanel: 'a', firstResultId: '10', rowResultId: '10', rowIndex: 1, targetGeneration: '1', layoutTab: 'main',
     });
     expect(app.panels.selections).toHaveLength(1);
     expect(app.panels.selections[0]?.valueJson).toBe(JSON.stringify(anotherRecord.ref));
@@ -1743,7 +1743,7 @@ describe('D2 placed Jira detail follows GitHub PR rows', () => {
       expect(owner.scope).toEqual({ hostId: HOST_A, nativeSession: NATIVE, space: PATH });
       expect(owner.activation).toBe(String(index + 2));
       expect(owner.source).toEqual({
-        sourcePanel: prPanel, firstResultId: '10', rowResultId: '10', rowIndex: index, targetGeneration: '4',
+        sourcePanel: prPanel, firstResultId: '10', rowResultId: '10', rowIndex: index, targetGeneration: '4', layoutTab: 'main',
       });
       expect(owner.mutation).toEqual({
         hostId: HOST_A, nativeSession: NATIVE, space: PATH, key: 'selected_pr', reason: 'gesture',
