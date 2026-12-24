@@ -430,6 +430,22 @@ describe('App terminal tabs', () => {
     expect(mutations(layoutPort)).toEqual([[{ op: 'remove_panel', panel: PIN_1, tile: 't1' }]]);
   });
 
+  it('closing_a_terminal_tab_in_the_second_layout_tab_names_the_tile_shown_there', async () => {
+    const layout: LayoutSnapshot = {
+      ...layoutOf(tile('t1', [PIN_1])),
+      tabs: [...oneTab(tile('t1', [PIN_1])), { id: 'lt-1', name: null, root: tile('t9', [PIN_1]) }],
+    };
+    const state = stored();
+    const { layoutPort } = await mountApp({
+      layout,
+      state: { ...state, spaces: { [PATH]: { ...state.spaces[PATH]!, shownTab: 'lt-1' } } },
+    });
+    await screen.findByTestId('terminal-panel');
+    fireEvent.click(document.querySelector('[data-tile-id="t9"] button.tab-close') as Element);
+    await act(async () => {});
+    expect(mutations(layoutPort)).toEqual([[{ op: 'remove_panel', panel: PIN_1, tile: 't9' }]]);
+  });
+
   it('navigator_click_always_sets_the_active_terminal_and_last_space', async () => {
     const { layoutPort, clientStatePort } = await mountApp();
     await clickTerminal('term-2');

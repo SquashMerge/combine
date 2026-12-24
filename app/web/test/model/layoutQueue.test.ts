@@ -3,7 +3,6 @@ import type { DecimalU64 } from '../../src/model/ids';
 import type { LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
 import { loadLayoutEventFixture, oneTab } from '../support/memoryLayoutPort';
 import { LayoutQueue, STALE_NOTICE } from '../../src/model/layoutQueue';
-import { firstRoot } from '../../src/model/layout';
 
 function snap(revision: string, tiles: string[] = ['t1', 't2']): LayoutSnapshot {
   const [first = 't1', ...rest] = tiles;
@@ -317,13 +316,13 @@ describe('LayoutQueue', () => {
   it('builds the add_panel and remove_panel ops', async () => {
     const { queue, sent } = setup();
     queue.onSnapshot(null, snap('5'));
-    queue.addPanel('notes');
+    queue.addPanelTo('notes', 't2');
     await flush();
     queue.onSnapshot(rid(1), snap('6'));
     queue.removePanel('notes', 't2');
     await flush();
     expect(sent.map((s) => s.ops)).toEqual([
-      [{ op: 'add_panel', panel: 'notes', tile: null }],
+      [{ op: 'add_panel', panel: 'notes', tile: 't2' }],
       [{ op: 'remove_panel', panel: 'notes', tile: 't2' }],
     ]);
   });
@@ -376,7 +375,7 @@ describe('LayoutQueue', () => {
           ? { ...node, panels: t2, active: t2[0] ?? null }
           : node
         : { ...node, a: fill(node.a), b: fill(node.b) };
-    return { ...base, tabs: oneTab(fill(firstRoot(base.tabs))) };
+    return { ...base, tabs: oneTab(fill(base.tabs[0]!.root)) };
   }
 
   it('replace_panel_is_not_sent_once_the_tile_no_longer_holds_the_old_pin', async () => {

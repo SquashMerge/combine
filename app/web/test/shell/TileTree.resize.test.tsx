@@ -6,7 +6,7 @@ import { OFFLINE_TITLE } from '../../src/shell/offlineLayout';
 import { READ_ONLY_TITLE, TileTree } from '../../src/shell/TileTree';
 import { NUDGE_DEBOUNCE_MS } from '../../src/shell/useSplitResize';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
-import { oneTab } from '../support/memoryLayoutPort';
+import { firstTab, oneTab } from '../support/memoryLayoutPort';
 
 const split = (ratio: number, dir: 'h' | 'v' = 'h'): LayoutNode => ({
   type: 'split',
@@ -48,6 +48,8 @@ function mount({ ratio = 0.25, dir = 'h', readOnly = false, offline = null }: Mo
   const tree = (root: LayoutNode, flags: Pick<MountOptions, 'readOnly' | 'offline'> = { readOnly, offline }) => (
     <TileTree
       layout={snapshot(root, flags.readOnly)}
+      tab={firstTab(snapshot(root, flags.readOnly))}
+      strip={null}
       notice={null}
       error={null}
       focusedTile="t1"

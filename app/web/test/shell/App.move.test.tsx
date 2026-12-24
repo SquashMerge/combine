@@ -7,7 +7,6 @@ import { STALE_NOTICE } from '../../src/model/layoutQueue';
 import { MOVE_TOO_LARGE_NOTICE } from '../../src/model/tileDrop';
 import { App } from '../../src/shell/App';
 import { applyLayoutOps } from '../support/applyLayoutOps';
-import { firstRoot } from '../../src/model/layout';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
@@ -158,7 +157,7 @@ afterEach(() => {
 
 /** What the daemon makes of a move's ops on a one-tab layout. */
 const applied = (root: LayoutNode, ops: readonly LayoutOp[]): LayoutNode =>
-  firstRoot(applyLayoutOps(oneTab(root), ops));
+  applyLayoutOps(oneTab(root), ops)[0]!.root;
 
 describe('App drag and drop', () => {
   it('tab to right edge splits the target', async () => {

@@ -59,6 +59,13 @@ pub struct ClientSpaceState {
     /// Stored and returned, never read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub view_state: BTreeMap<String, BTreeMap<String, Value>>,
+    /// The layout tab shown (#289); left out while the layout has one tab. Stored and returned,
+    /// never read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_tab: Option<String>,
+    /// The focused tile of each layout tab but the shown one, whose focus is `focused_tile`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tab_focus: BTreeMap<String, String>,
 }
 
 /// Only the retired field is tolerated. Its value is skipped, not interpreted or retained.
@@ -75,6 +82,10 @@ struct StoredSpaceState {
     selection_state: BTreeMap<String, Value>,
     #[serde(default)]
     view_state: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(default)]
+    shown_tab: Option<String>,
+    #[serde(default)]
+    tab_focus: BTreeMap<String, String>,
 }
 
 impl From<StoredSpaceState> for ClientSpaceState {
@@ -86,6 +97,8 @@ impl From<StoredSpaceState> for ClientSpaceState {
             active_tabs: state.active_tabs,
             selection_state: state.selection_state,
             view_state: state.view_state,
+            shown_tab: state.shown_tab,
+            tab_focus: state.tab_focus,
         }
     }
 }

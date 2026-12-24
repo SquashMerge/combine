@@ -214,13 +214,6 @@ export function tabOfTile(tabs: readonly LayoutTab[], tile: string): LayoutTab |
   return tabs.find((tab) => layoutTiles(tab.root).has(tile)) ?? null;
 }
 
-/** The tree of the first tab, the one the app draws. */
-export function firstRoot(tabs: readonly LayoutTab[]): LayoutNode {
-  const [first] = tabs;
-  if (first === undefined) throw new ModelError('a layout has no tabs');
-  return first.root;
-}
-
 export function firstTileId(root: LayoutNode): string {
   return root.type === 'tile' ? root.id : firstTileId(root.a);
 }

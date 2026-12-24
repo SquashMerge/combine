@@ -19,7 +19,7 @@ import {
 } from '../support/memoryTerminalPort';
 import { terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
-import { oneTab } from '../support/memoryLayoutPort';
+import { firstTab, oneTab } from '../support/memoryLayoutPort';
 
 const INSTANCE = 'core-a';
 const BACKEND: BackendView = { id: 'herdr-core', instance: INSTANCE };
@@ -83,6 +83,8 @@ function tree(
   return (
     <TileTree
       layout={snapshot}
+      tab={firstTab(snapshot)}
+      strip={null}
       notice={null}
       error={null}
       focusedTile={focused}

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
-import { type LayoutEvent, type LayoutSnapshot, type SplitDirection, firstRoot } from '../model/layout';
+import { type LayoutEvent, type LayoutSnapshot, type SplitDirection, tabOfTile } from '../model/layout';
 import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE } from '../model/layoutQueue';
 import {
   type PanelList,
@@ -61,9 +61,7 @@ export interface SpaceLayoutView {
    */
   split: (tile: string, dir: SplitDirection, onRefused?: () => void) => string | null;
   close: (tile: string) => void;
-  /** Puts the panel in a tile of the daemon's choosing. */
-  addPanel: (panel: string) => void;
-  /** Takes the panel out of every tile. */
+  /** Takes the panel out of the named tile only. */
   removePanel: (panel: string, tile: string) => void;
   /**
    * Puts the panel in the named tile. `outcome.onApplied` runs once the daemon has applied it, and
@@ -561,7 +559,6 @@ export function useSpaceLayout(
     [],
   );
   const close = useCallback((tile: string) => queue.current?.close(tile), []);
-  const addPanel = useCallback((panel: string) => queue.current?.addPanel(panel), []);
   const removePanel = useCallback((panel: string, tile: string) => queue.current?.removePanel(panel, tile), []);
   const addPanelTo = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
     const current = queue.current;
@@ -596,7 +593,12 @@ export function useSpaceLayout(
         return 'none';
       }
       const newTile = current.nextTileId();
-      const plan = planMove(firstRoot(snapshot.tabs), source, target, newTile);
+      // The layout tab that holds the source tile, shown or not: the user may have switched since.
+      const planIn = (held: LayoutSnapshot): MoveOutcome => {
+        const root = tabOfTile(held.tabs, source.tile)?.root;
+        return root === undefined ? { kind: 'stale' } : planMove(root, source, target, newTile);
+      };
+      const plan = planIn(snapshot);
       if (plan.kind === 'move') {
         const { shows } = plan;
         // Changes queued ahead of this one can empty the source or lengthen the destination, so
@@ -604,7 +606,7 @@ export function useSpaceLayout(
         // change to a read-only layout, so a move checks that here.
         const replan: Replan = (sentAgainst) => {
           if (sentAgainst.readOnly) return 'stale';
-          const again = planMove(firstRoot(sentAgainst.tabs), source, target, newTile);
+          const again = planIn(sentAgainst);
           if (again.kind === 'move') return again.ops;
           return again.kind === 'none' ? 'none' : 'stale';
         };
@@ -700,7 +702,6 @@ export function useSpaceLayout(
       capturePanelWatch,
       split,
       close,
-      addPanel,
       removePanel,
       addPanelTo,
       openBeside,
@@ -725,7 +726,6 @@ export function useSpaceLayout(
       capturePanelWatch,
       split,
       close,
-      addPanel,
       removePanel,
       addPanelTo,
       openBeside,
