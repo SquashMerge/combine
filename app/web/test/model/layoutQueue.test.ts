@@ -26,6 +26,16 @@ function snap(revision: string, tiles: string[] = ['t1', 't2']): LayoutSnapshot 
   };
 }
 
+/** One layout tab of tiles side by side, each with its panels. */
+function holding(revision: string, tiles: Record<string, string[]>): LayoutSnapshot {
+  const [first, ...rest] = Object.entries(tiles).map(
+    ([id, panels]): LayoutNode => ({ type: 'tile', id, panels, active: panels[0] ?? null }),
+  );
+  if (first === undefined) throw new Error('no tiles');
+  const root = rest.reduce((a, b): LayoutNode => ({ type: 'split', dir: 'h', ratio: 0.5, a, b }), first);
+  return { ...snap(revision), tabs: oneTab(root) };
+}
+
 const rid = (n: number) => String(n) as DecimalU64;
 /** Valid opaque tile IDs that name properties every plain object inherits. */
 const INHERITED = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
@@ -547,18 +557,50 @@ describe('LayoutQueue', () => {
     expect(notices).toEqual([STALE_NOTICE]);
   });
 
-  it('builds the add-to-tile and move ops', async () => {
+  it('builds the add-to-tile and show-in-tile ops', async () => {
     const { queue, sent } = setup();
     queue.onSnapshot(null, snap('5'));
     queue.addPanelTo('p', 't2');
     await flush();
-    queue.onSnapshot(rid(1), snap('6'));
-    queue.movePanelTo('p', 't2', 't1', 3);
+    queue.onSnapshot(rid(1), holding('6', { t1: ['a', 'b', 'c'], t2: ['p'] }));
+    queue.showPanelIn('p', 't1');
     await flush();
     expect(sent.map((s) => s.ops)).toEqual([
       [{ op: 'add_panel', panel: 'p', tile: 't2' }],
       [{ op: 'move_panel', panel: 'p', fromTile: 't2', toTile: 't1', index: 3 }],
     ]);
+  });
+
+  it('shows a tab in B then C before the first reply, moving it from B', async () => {
+    const { queue, sent, notices } = setup();
+    queue.onSnapshot(null, holding('5', { a: ['.active-terminal'], b: [], c: ['x'] }));
+    queue.showPanelIn('.active-terminal', 'b');
+    queue.showPanelIn('.active-terminal', 'c');
+    await flush();
+    queue.onSnapshot(rid(1), holding('6', { a: [], b: ['.active-terminal'], c: ['x'] }));
+    await flush();
+    expect(sent.map((s) => s.ops)).toEqual([
+      [{ op: 'move_panel', panel: '.active-terminal', fromTile: 'a', toTile: 'b', index: 0 }],
+      [{ op: 'move_panel', panel: '.active-terminal', fromTile: 'b', toTile: 'c', index: 1 }],
+    ]);
+    expect(notices).toEqual([]);
+  });
+
+  it('adds the tab when its holder is gone or in another layout tab by then, and leaves one already there', async () => {
+    const { queue, sent, notices } = setup();
+    const leaf = (id: string, panels: string[] = []): LayoutNode => ({ type: 'tile', id, panels, active: panels[0] ?? null });
+    queue.onSnapshot(null, {
+      ...snap('5'),
+      tabs: [
+        { id: 'main', name: null, root: leaf('t1') },
+        { id: 'lt-1', name: null, root: leaf('t2', ['.active-terminal']) },
+      ],
+    });
+    queue.showPanelIn('.active-terminal', 't2');
+    queue.showPanelIn('.active-terminal', 't1');
+    await flush();
+    expect(sent.map((s) => s.ops)).toEqual([[{ op: 'add_panel', panel: '.active-terminal', tile: 't1' }]]);
+    expect(notices).toEqual([]);
   });
 
   describe('layout tabs', () => {
@@ -584,7 +626,7 @@ describe('LayoutQueue', () => {
       const { queue, sent, notices } = setup();
       queue.onSnapshot(null, tabbed('5'));
       queue.removePanel('p', 'gone');
-      queue.movePanelTo('p', 'gone', 't1', 0);
+      queue.showPanelIn('p', 'gone');
       await flush();
       expect(sent).toEqual([]);
       expect(notices).toEqual([STALE_NOTICE, STALE_NOTICE]);

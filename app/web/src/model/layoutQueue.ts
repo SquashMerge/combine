@@ -5,7 +5,10 @@ import {
   SPLIT_RATIO,
   type SplitDirection,
   allTiles,
+  layoutTiles,
   opsTilesHeld,
+  tabOfTile,
+  tileHolding,
 } from './layout';
 import { tabPanels } from './layoutTabs';
 
@@ -215,8 +218,21 @@ export class LayoutQueue {
     this.enqueue([{ op: 'set_ratio', leaves, ratio }], [], onRefused);
   }
 
-  movePanelTo(panel: string, fromTile: string, toTile: string, index: number): void {
-    this.enqueue([{ op: 'move_panel', panel, fromTile, toTile, index }]);
+  /**
+   * Brings the tab to `tile`: moved from the tile of the same layout tab that holds it, else added.
+   * The holder is the one in the layout the change is sent against, since a change queued ahead can
+   * move the tab.
+   */
+  showPanelIn(panel: string, tile: string): void {
+    this.enqueue([], [{ tile }], undefined, undefined, ({ tabs }) => {
+      const root = tabOfTile(tabs, tile)?.root;
+      if (root === undefined) return 'stale';
+      const holder = tileHolding(root, panel);
+      if (holder === tile) return 'none';
+      if (holder === null) return [{ op: 'add_panel', panel, tile }];
+      const index = layoutTiles(root).get(tile)?.panels.length ?? 0;
+      return [{ op: 'move_panel', panel, fromTile: holder, toTile: tile, index }];
+    });
   }
 
   removePanel(panel: string, tile: string): void {

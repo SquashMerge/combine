@@ -87,8 +87,8 @@ export interface SpaceLayoutView {
   replacePanel: (previous: string, next: string, tile: string, outcome?: IntentOutcome) => void;
   /** Sets the ratio of the split over the tiles; `onRefused` runs if the change is given up on. */
   setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
-  /** Moves the panel to the tile at the index. */
-  movePanelTo: (panel: string, fromTile: string, toTile: string, index: number) => void;
+  /** Brings the tab to the tile, from the tile of its layout tab that holds it, else as a new one. */
+  showPanelIn: (panel: string, tile: string) => void;
   /**
    * Drops a tab or a tile on a target, as one batch planned against the newest layout received, and
    * returns what the plan came to. A stale or too large plan sends nothing and says why. With no
@@ -609,11 +609,7 @@ export function useSpaceLayout(
     (leaves: string[], ratio: number, onRefused?: () => void) => queue.current?.setRatio(leaves, ratio, onRefused),
     [],
   );
-  const movePanelTo = useCallback(
-    (panel: string, fromTile: string, toTile: string, index: number) =>
-      queue.current?.movePanelTo(panel, fromTile, toTile, index),
-    [],
-  );
+  const showPanelIn = useCallback((panel: string, tile: string) => queue.current?.showPanelIn(panel, tile), []);
 
   const move = useCallback(
     (source: DragSource, target: DropTarget, outcome: MoveResult = {}): MoveOutcome['kind'] => {
@@ -742,7 +738,7 @@ export function useSpaceLayout(
       openBeside,
       replacePanel,
       setRatio,
-      movePanelTo,
+      showPanelIn,
       move,
       currentPanels,
       currentPlugins,
@@ -770,7 +766,7 @@ export function useSpaceLayout(
       openBeside,
       replacePanel,
       setRatio,
-      movePanelTo,
+      showPanelIn,
       move,
       currentPanels,
       currentPlugins,

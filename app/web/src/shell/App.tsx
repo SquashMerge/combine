@@ -2201,15 +2201,11 @@ export function App({
 
   const showActiveTerminalHere = useCallback(
     (space: SpaceKey, tile: string) => {
-      if (shownLayout === null || shownLayoutTab === null || selectedId === null || spaceKeyId(space) !== selectedId) return;
-      const { root } = shownLayoutTab;
-      const holder = tileHolding(root, ACTIVE_TERMINAL_TAB);
-      // A holder that is already this tile, perhaps as a hidden tab, is only shown.
-      if (holder === null) layout.addPanelTo(ACTIVE_TERMINAL_TAB, tile);
-      else if (holder !== tile) layout.movePanelTo(ACTIVE_TERMINAL_TAB, holder, tile, layoutTiles(root).get(tile)?.panels.length ?? 0);
+      if (shownLayout === null || selectedId === null || spaceKeyId(space) !== selectedId) return;
+      layout.showPanelIn(ACTIVE_TERMINAL_TAB, tile);
       focusInLayout(space, shownLayout.tabs, tile, ACTIVE_TERMINAL_TAB);
     },
-    [focusInLayout, layout, selectedId, shownLayout, shownLayoutTab],
+    [focusInLayout, layout, selectedId, shownLayout],
   );
 
   const busyPanels = useMemo(() => busyPanelsOf(busyActions, selectedId), [busyActions, selectedId]);
