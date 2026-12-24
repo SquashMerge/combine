@@ -95,6 +95,16 @@ describe('LayoutTabs: the strip', () => {
     expect(calls.onClose.mock.calls).toEqual([['lt-1', 'key'], ['lt-2', 'key'], ['main', 'pointer']]);
   });
 
+  it('a held Delete, and Delete or Backspace with a modifier, close nothing', () => {
+    const { onClose } = draw();
+    for (const key of ['Delete', 'Backspace']) {
+      fireEvent.keyDown(label('Review'), { key, repeat: true });
+      fireEvent.keyDown(label('Review'), { key, metaKey: true });
+      fireEvent.keyDown(label('Review'), { key, ctrlKey: true });
+    }
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it.each(['Host disconnected', 'This layout is read-only'])(
     'locked (%s): tabs switch, and nothing changes them', (title) => {
       const calls = draw({ lockedTitle: title });

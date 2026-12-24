@@ -657,7 +657,7 @@ describe('App layout tabs: a detail popup still pending', () => {
   }];
 
   /** A records panel in `main`, with a row clicked and its popup not yet open. */
-  async function clickRow() {
+  async function clickRow(beforeClick: () => Promise<void> = async () => {}, arms = 1) {
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(120);
@@ -677,9 +677,10 @@ describe('App layout tabs: a detail popup still pending', () => {
     await waitFor(() => expect(panels.kindSends).toHaveLength(1));
     await act(async () => panels.kindSends[0]!.resolve(kind));
     const row = (await screen.findByText(record.title)).closest<HTMLElement>('[role="row"], [role="listitem"]')!;
+    await beforeClick();
     fireEvent.click(row);
     await act(async () => {});
-    expect(owners).toHaveLength(1);
+    expect(owners).toHaveLength(arms);
     return { app, owner: owners[0] as HeldDetail };
   }
 
@@ -693,6 +694,13 @@ describe('App layout tabs: a detail popup still pending', () => {
     const { app, owner } = await clickRow();
     await answer(app, owner);
     expect(screen.queryByTestId('detail-modal')).not.toBeNull();
+  });
+
+  it('arms no popup for a row behind the close question of a tab', async () => {
+    await clickRow(async () => {
+      await press(closeTabButton('Tab 1'));
+      expect(question()).not.toBeNull();
+    }, 0);
   });
 
   it('never opens after a palette switch', async () => {
@@ -901,6 +909,33 @@ describe('App layout tabs: the strip', () => {
     input.remove();
   });
 
+  it('closing a tab between two others leaves the focus in a field outside', async () => {
+    const other = layoutTab('lt-5', tile('n5'), 'Other');
+    const app = await mountApp({ tabs: [MAIN, layoutTab('lt-2', tile('n1'), 'Empty'), other] });
+    const input = fieldOutsideTiles();
+    await press(closeTabButton('Empty'));
+    await reply(app, [MAIN, other]);
+    expect(document.activeElement).toBe(input);
+    input.remove();
+  });
+
+  it('the close question keeps the palette shut', async () => {
+    await mountApp();
+    await press(closeTabButton('Review'));
+    openPalette();
+    expect(document.querySelector('.palette-backdrop')).toBeNull();
+    expect(question()).not.toBeNull();
+  });
+
+  it('the close question ends, with nothing sent, when the layout turns read-only', async () => {
+    const app = await mountApp();
+    await press(closeTabButton('Review'));
+    expect(question()).not.toBeNull();
+    await push(app, TWO, '2', { readOnly: true });
+    expect(question()).toBeNull();
+    expect(mutations(app)).toEqual([]);
+  });
+
   it('a refused tab change says which, in the action error', async () => {
     const app = await mountApp({ tabs: [MAIN, layoutTab('lt-2', tile('n1'))] });
     await press(closeTabButton('Tab 2'));
@@ -990,6 +1025,19 @@ describe('App layout tabs: the strip', () => {
       expect(stripTab('Tab 3').getAttribute('aria-selected')).toBe('false');
       expect(written(app)?.shownTab).toBe('lt-1');
     }
+  });
+
+  it('a new tab takes no focus after a later choice that has not moved it yet', async () => {
+    const app = await mountApp({ tabs: [MAIN] });
+    await press(newTabButton());
+    const tab = added(app);
+    const focus = document.activeElement;
+    // A rail terminal not yet in a tile: the choice is made, and its focus waits for the pin.
+    await press(document.querySelector('[data-term-id="term-2"] button') as Element);
+    expect(document.activeElement).toBe(focus);
+    await reply(app, [MAIN, tab]);
+    expect(stripTab('Tab 2').getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(focus);
   });
 
   it('a new tab is shown but takes no focus the user moved elsewhere', async () => {
