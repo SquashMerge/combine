@@ -395,6 +395,24 @@ it.each([
   }
 });
 
+it.each([
+  ['a file scrolled into', -500, 0, {}],
+  ['a folded file', -20, -20, { folds: [['src/file-0.ts', 0]] as const }],
+])('13: comes back to %s, stored at %i px with no line, at %i px', (_name, offset, expected, diff) => {
+  const sized = sizes();
+  const first = remembered(files(20));
+  const drawn = first.draw();
+  settle(sized);
+  read(sized, 0, 62);
+  const left = first.site().read()!;
+  const { line: _line, ...place } = left.place!;
+  drawn.unmount();
+  first.site().write({ ...left, diff, place: { ...place, offset } }, null);
+  remembered([file(0, 100, 'a1a1a1a..c2c2c2c'), ...files(20).slice(1)]).draw();
+  settle(sized);
+  expect(parseFloat(row(0).style.top) - viewport().scrollTop).toBe(expected);
+});
+
 it('13: opens a large file at its line when the stored state arrives with new records', () => {
   const sized = sizes();
   const large = () => [file(0, 1_200), ...files(4).slice(1)];

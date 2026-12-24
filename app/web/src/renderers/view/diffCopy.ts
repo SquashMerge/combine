@@ -122,8 +122,12 @@ function partsIn(selected: Range): Part[] {
 }
 
 /** The selected part of each code cell of a row that holds an end of the selection. */
-function clipped(row: Element, selected: Range, side: string | undefined): string[] {
+function clipped(row: HTMLElement, selected: Range, side: string | undefined): string[] {
   const texts: string[] = [];
+  // Both sides of an unchanged line are the same: with no side to go by, one of them is taken.
+  const same = side === undefined && row.dataset.kind === 'context'
+    ? row.querySelector<HTMLElement>('.combine-view__diff-code[data-side="new"]') : null;
+  if (same !== null && selected.intersectsNode(same)) side = 'new';
   for (const cell of row.querySelectorAll<HTMLElement>('.combine-view__diff-code')) {
     if (!selected.intersectsNode(cell) || cell.dataset.filler !== undefined
       || (side !== undefined && cell.dataset.side !== undefined && cell.dataset.side !== side)) continue;
@@ -162,10 +166,30 @@ function whole(row: DisplayRow, columns: Columns, side: string | undefined): Cop
   }
 }
 
+/**
+ * What whole rows give. Two columns with no side to go by are read as one: an unchanged line once,
+ * the old lines of a change before the new.
+ */
+function wholeRows(rows: readonly DisplayRow[], columns: Columns, side: string | undefined): Copied[] {
+  if (columns === 'one' || side !== undefined) return rows.flatMap((row) => whole(row, columns, side));
+  const copied: Copied[] = [];
+  let added: Copied[] = [];
+  for (const row of rows) {
+    if (row.type === 'line' && row.kind !== 'context') {
+      copied.push(...whole(row, columns, 'old'));
+      added.push(...whole(row, columns, 'new'));
+    } else if (row.type !== 'note') {
+      copied.push(...added, ...whole(row, 'one', side));
+      added = [];
+    }
+  }
+  return [...copied, ...added];
+}
+
 /** The rows of a file the selection holds, those not mounted, folded or not opened yet too. */
 function copyPart({ node, root }: Part, selected: Range, columns: Columns, side: string | undefined): Copied[] {
   const rows = rowsOf(parsedFile(node), node.binary === true, columns);
-  const take = (from: number, to: number) => rows.slice(from, to).flatMap((row) => whole(row, columns, side));
+  const take = (from: number, to: number) => wholeRows(rows.slice(from, to), columns, side);
   if (root === null) return take(0, rows.length);
   const past = holds(selected, root.parentNode!, [...root.parentNode!.childNodes].indexOf(root) + 1);
   const lines = root.querySelector('.combine-view__diff-lines');
@@ -179,10 +203,10 @@ function copyPart({ node, root }: Part, selected: Range, columns: Columns, side:
   /** The mounted rows the selection touches, which hold its ends if they are in this file. */
   let first = -1;
   let last = -1;
-  const ends = new Map<number, Element>();
+  const ends = new Map<number, HTMLElement>();
   for (const chunk of chunks) {
     if (!selected.intersectsNode(chunk)) continue;
-    [...chunk.children].forEach((row, at) => {
+    ([...chunk.children] as HTMLElement[]).forEach((row, at) => {
       if (!selected.intersectsNode(row)) return;
       const index = Number(chunk.dataset.chunk) * CHUNK_ROWS + at;
       if (first < 0) first = index;
