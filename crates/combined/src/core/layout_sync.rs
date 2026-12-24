@@ -15,9 +15,9 @@ use combine_protocol as wire;
 
 use crate::core::effects::ConnectionId;
 use crate::core::layout::{
-    apply_ops, default_layout, diff_fields, encode_layout, has_tile, identity_origins,
-    parse_layout, tile_holding, validate_layout, AppliedOps, FieldPath, LayoutError, LayoutOp,
-    OpReach, Origins, LAYOUT_MAX_BYTES,
+    apply_ops, default_layout, diff_fields, encode_layout, find_tile, first_tile, has_tile,
+    identity_origins, parse_layout, tile_holding, validate_layout, AppliedOps, FieldPath,
+    LayoutError, LayoutOp, OpReach, Origins, LAYOUT_MAX_BYTES,
 };
 use crate::model::{
     ContentHash, LayoutRevision, LayoutTabId, Millis, PanelId, SpaceId, SpaceLayout, SplitDir,
@@ -387,6 +387,7 @@ struct SpaceError {
 struct TimedOp {
     op: LayoutOp,
     at: Millis,
+    by_client: bool,
     /// What the op reached when last applied, its fields in the coordinates of `disk`.
     reach: OpReach,
 }
@@ -511,16 +512,18 @@ impl SpaceState {
         };
         self.current = applied.layout;
         self.origins = applied.origins;
-        self.queue(vec![op], applied.reach, now);
+        self.queue(vec![op], applied.reach, false, now);
         true
     }
 
     /// Appends ops that were just applied to the held tree to the pending batch.
-    fn queue(&mut self, ops: Vec<LayoutOp>, reach: Vec<OpReach>, at: Millis) {
-        let timed = ops
-            .into_iter()
-            .zip(reach)
-            .map(|(op, reach)| TimedOp { op, at, reach });
+    fn queue(&mut self, ops: Vec<LayoutOp>, reach: Vec<OpReach>, by_client: bool, at: Millis) {
+        let timed = ops.into_iter().zip(reach).map(|(op, reach)| TimedOp {
+            op,
+            at,
+            by_client,
+            reach,
+        });
         match &mut self.pending {
             Some(pending) => pending.ops.extend(timed),
             None => {
@@ -731,15 +734,18 @@ impl SpaceState {
     }
 
     /// Moves the pending ops onto an outside edit. When they don't all survive it, the ones
-    /// that share no layout tab with a conflicting op are kept, and the rest are dropped.
+    /// that share no layout tab with a conflicting op are kept, and the rest are dropped. A
+    /// strict placement whose tile is gone is forgotten. A client's add into a tile that is gone
+    /// stays in that tile's layout tab, and clashes when the tab is gone too.
     fn rebase(&mut self, new: SpaceLayout) {
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             self.origins = identity_origins(&new);
             self.disk = new.clone();
             self.current = new;
             return;
         };
-        let changed = diff_fields(&self.disk, &new);
+        let mut changed = diff_fields(&self.disk, &new);
+        changed.extend(retarget_adds(&self.disk, &new, &mut pending.ops));
         let overlap: BTreeSet<FieldPath> = pending
             .ops
             .iter()
@@ -760,6 +766,10 @@ impl SpaceState {
         if replayed.is_none() {
             keep = vec![false; total];
         }
+        let lost = keep.iter().filter(|kept| !**kept).count();
+        if let Some(applied) = &mut replayed {
+            forget_missed_placements(&pending.ops, &mut keep, &mut applied.reach);
+        }
         let survivors = keep.iter().filter(|kept| **kept).count();
         if let Some(writing) = &mut self.writing {
             writing.op_count = keep
@@ -769,9 +779,9 @@ impl SpaceState {
                 .count();
             writing.cut_off |= survivors == 0;
         }
-        if survivors < total {
+        if lost > 0 {
             self.dropped = Some(DroppedBatch {
-                op_count: total - survivors,
+                op_count: lost,
                 fields: if overlap.is_empty() { changed } else { overlap },
             });
         }
@@ -908,6 +918,59 @@ fn replay(new: &SpaceLayout, ops: &[TimedOp], keep: &[bool]) -> Option<AppliedOp
         .map(|(timed, _)| timed.op.clone())
         .collect();
     apply_ops(new, &identity_origins(new), &kept).ok()
+}
+
+/// Points each client add into a tile that `new` no longer has at the first tile of the same
+/// layout tab. Returns the fields of the adds whose tab is gone too.
+fn retarget_adds(
+    disk: &SpaceLayout,
+    new: &SpaceLayout,
+    ops: &mut [TimedOp],
+) -> BTreeSet<FieldPath> {
+    let mut lost = BTreeSet::new();
+    for timed in ops.iter_mut().filter(|timed| timed.by_client) {
+        let LayoutOp::AddPanel {
+            tile: Some(tile), ..
+        } = &mut timed.op
+        else {
+            continue;
+        };
+        if has_tile(new, tile) {
+            continue;
+        }
+        let Some(held) = disk
+            .tabs
+            .iter()
+            .find(|tab| find_tile(&tab.root, tile).is_some())
+        else {
+            continue;
+        };
+        match new.tabs.iter().find(|tab| tab.id == held.id) {
+            Some(tab) => *tile = first_tile(&tab.root).id.clone(),
+            None => {
+                lost.insert(FieldPath::TilePanels(tile.clone()));
+            }
+        }
+    }
+    lost
+}
+
+/// Unmarks the strict placements that found no tile when replayed, and removes their reach:
+/// they touched nothing. `reach` has one entry for each op `keep` marks.
+fn forget_missed_placements(ops: &[TimedOp], keep: &mut [bool], reach: &mut Vec<OpReach>) {
+    let mut replayed = std::mem::take(reach).into_iter();
+    for (timed, kept) in ops.iter().zip(keep) {
+        if !*kept {
+            continue;
+        }
+        let Some(reached) = replayed.next() else {
+            break;
+        };
+        *kept = !matches!(timed.op, LayoutOp::PlacePanel { .. }) || !reached.touched.is_empty();
+        if *kept {
+            reach.push(reached);
+        }
+    }
 }
 
 /// Which ops survive an outside edit, group by group: a group is dropped when one of its ops
@@ -1297,7 +1360,7 @@ impl Layouts {
             .collect();
         state.current = applied.layout;
         state.origins = applied.origins;
-        state.queue(ops, applied.reach, now);
+        state.queue(ops, applied.reach, true, now);
         state.dropped = None;
         let ended: Vec<PanelId> = held_before
             .into_iter()

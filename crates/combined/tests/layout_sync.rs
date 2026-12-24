@@ -2636,8 +2636,8 @@ fn an_agents_placement_goes_in_its_tile_or_nowhere() {
     assert_eq!(sim.written(), 0);
 }
 
-/// A pending add into a tab that an outside edit removes: the daemon's strict placement lands
-/// nowhere, and isn't applied again when the tab comes back.
+/// A pending add into a tab that an outside edit removes: the daemon's strict placement is
+/// forgotten, not reported as dropped, and isn't applied when the tab comes back before a flush.
 #[test]
 fn a_placement_into_a_tab_removed_outside_is_forgotten() {
     let main = space("main");
@@ -2649,9 +2649,80 @@ fn a_placement_into_a_tab_removed_outside_is_forgotten() {
 
     sim.outside_write(bytes_of(&tabbed(vec![kept.clone()])), Millis(10));
     assert!(!sim.layouts.is_placed(&main, &p("new")));
-    sim.layouts.flush_all(Millis(20));
-    sim.settle(Millis(20));
+    assert_eq!(sim.layouts.status(&main).unwrap().dropped, None);
 
-    sim.outside_write(bytes_of(&tabbed(vec![kept, removed])), Millis(30));
+    let restored = tabbed(vec![kept, removed]);
+    sim.outside_write(bytes_of(&restored), Millis(20));
     assert!(!sim.layouts.is_placed(&main, &p("new")));
+    assert_eq!(sim.current("main"), restored);
+    sim.layouts.flush_all(Millis(100_000));
+    sim.settle(Millis(100_000));
+    assert_eq!(sim.written(), 0);
+}
+
+#[test]
+fn a_clients_add_into_a_tile_removed_outside_stays_in_its_layout_tab() {
+    let first = tab("main", tile("a", &[], None));
+    let second = tab(
+        "other",
+        split(0.5, tile("b", &[], None), tile("c", &[], None)),
+    );
+    let mut sim = Sim::open(&tabbed(vec![first.clone(), second]));
+    sim.mutate(vec![add_panel("mine", "c")], Millis(0)).unwrap();
+
+    let closed = tabbed(vec![first.clone(), tab("other", tile("b", &[], None))]);
+    sim.outside_write(bytes_of(&closed), Millis(10));
+    let kept = tabbed(vec![
+        first,
+        tab("other", tile("b", &["mine"], Some("mine"))),
+    ]);
+    assert_eq!(sim.current("main"), kept);
+    assert_eq!(sim.layouts.status(&space("main")).unwrap().dropped, None);
+}
+
+#[test]
+fn a_clients_add_into_a_layout_tab_removed_outside_is_dropped() {
+    let first = tab("main", tile("a", &[], None));
+    let mut sim = Sim::open(&tabbed(vec![
+        first.clone(),
+        tab("other", tile("b", &[], None)),
+    ]));
+    sim.mutate(vec![add_panel("mine", "b")], Millis(0)).unwrap();
+
+    let removed = tabbed(vec![first]);
+    sim.outside_write(bytes_of(&removed), Millis(10));
+    assert_eq!(sim.current("main"), removed);
+    let dropped = sim.layouts.status(&space("main")).unwrap().dropped;
+    assert_eq!(dropped.map(|batch| batch.op_count), Some(1));
+}
+
+/// The daemon's own add isn't a client's: it keeps the first tile of the first tab.
+#[test]
+fn a_daemon_add_into_a_tile_removed_outside_goes_to_the_first_tile() {
+    let first = tab("main", tile("a", &[], None));
+    let second = tab(
+        "other",
+        split(0.5, tile("b", &[], None), tile("c", &[], None)),
+    );
+    let mut sim = Sim::open(&tabbed(vec![first.clone(), second]));
+    place(&mut sim, "p9", Some("c"), Millis(0));
+
+    let other = tab("other", tile("b", &[], None));
+    sim.outside_write(bytes_of(&tabbed(vec![first, other.clone()])), Millis(10));
+    let first = tab("main", tile("a", &["p9"], Some("p9")));
+    assert_eq!(sim.current("main"), tabbed(vec![first, other]));
+}
+
+/// Forgetting a placement costs the tab's other pending changes nothing.
+#[test]
+fn a_change_beside_a_forgotten_placement_survives() {
+    let main = space("main");
+    let mut sim = Sim::open(&two_tiles());
+    sim.layouts.place_in(&main, p("new"), t("b"), Millis(0));
+    sim.mutate(vec![set_active("a", "p3")], Millis(0)).unwrap();
+
+    let closed = layout(tile("a", &["p1", "p2", "p3"], Some("p2")));
+    sim.outside_write(bytes_of(&closed), Millis(10));
+    assert_eq!(sim.current("main"), with_active(&closed, "a", "p3"));
+    assert_eq!(sim.layouts.status(&main).unwrap().dropped, None);
 }

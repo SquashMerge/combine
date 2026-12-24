@@ -1157,7 +1157,7 @@ fn add_panel(
     Ok(())
 }
 
-fn find_tile<'a>(node: &'a SplitNode, id: &TileId) -> Option<&'a Tile> {
+pub(crate) fn find_tile<'a>(node: &'a SplitNode, id: &TileId) -> Option<&'a Tile> {
     match node {
         SplitNode::Tile(tile) => (&tile.id == id).then_some(tile),
         SplitNode::Split(split) => find_tile(&split.a, id).or_else(|| find_tile(&split.b, id)),
