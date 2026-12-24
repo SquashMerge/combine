@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! An in-memory [`FileStore`] with one revision counter per space.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -23,6 +23,8 @@ struct SpaceFiles {
     fallback: BTreeMap<String, Vec<u8>>,
     read_only: bool,
     watched: bool,
+    /// The paths changed since the space was unwatched; none before its first watch.
+    unreported: Option<BTreeSet<String>>,
     write_counts: BTreeMap<String, u64>,
     remove_counts: BTreeMap<String, u64>,
     read_counts: BTreeMap<String, u64>,
@@ -39,10 +41,16 @@ struct State {
 }
 
 impl State {
-    /// Queues a change for a watched space. Called with the state's lock held, so a change is
-    /// in the stream before the call that caused it returns.
-    fn notify(&self, space: &SpaceId, path: &str) {
-        if self.spaces.get(space).is_some_and(|entry| entry.watched) {
+    /// Queues a change for a watched space, or keeps it for the next watch of one that was
+    /// unwatched. Called with the state's lock held, so a change is in the stream before the
+    /// call that caused it returns.
+    fn notify(&mut self, space: &SpaceId, path: &str) {
+        let Some(entry) = self.spaces.get_mut(space) else {
+            return;
+        };
+        if let Some(unreported) = &mut entry.unreported {
+            unreported.insert(path.to_string());
+        } else if entry.watched {
             let _ = self.changes.send(FileChange {
                 space: space.clone(),
                 path: path.to_string(),
@@ -423,7 +431,18 @@ impl FileStore for MemoryFileStore {
             return Err(error.clone());
         }
         entry.watched = true;
+        for path in entry.unreported.take().unwrap_or_default() {
+            state.notify(space, &path);
+        }
         Ok(())
+    }
+
+    async fn unwatch(&self, space: &SpaceId) {
+        if let Some(entry) = self.state().spaces.get_mut(space) {
+            if std::mem::take(&mut entry.watched) {
+                entry.unreported = Some(BTreeSet::new());
+            }
+        }
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {

@@ -68,9 +68,6 @@ struct WatchedSpace {
     armed: Option<FolderId>,
     /// Why the last attempt to watch an existing `.workspace/` failed, until one succeeds.
     arm_error: Option<String>,
-    /// What [`SpaceWatcher::watch`] found on disk when it added the space, until [`poll`] takes
-    /// it as the first state to compare with.
-    baseline: Option<Seen>,
 }
 
 /// A folder's device and inode, which tell a replaced `.workspace/` from the one that was armed.
@@ -113,6 +110,9 @@ fn workspace_spellings(space: &SpaceId) -> Vec<PathBuf> {
 #[derive(Default)]
 pub struct WatchRoots {
     spaces: Vec<WatchedSpace>,
+    /// What [`SpaceWatcher::watch`] found on disk when it added each space, until [`poll`] takes
+    /// it. It stays when the space is no longer watched, since nothing has compared with it yet.
+    baselines: BTreeMap<SpaceId, Seen>,
 }
 
 impl WatchRoots {
@@ -142,13 +142,18 @@ impl WatchRoots {
             workspaces,
             armed: None,
             arm_error: None,
-            baseline,
         });
+        if let Some(baseline) = baseline {
+            self.baselines.entry(space.clone()).or_insert(baseline);
+        }
         true
     }
 
-    fn remove(&mut self, space: &SpaceId) {
+    /// Removes a space. False when it wasn't there.
+    fn remove(&mut self, space: &SpaceId) -> bool {
+        let before = self.spaces.len();
         self.spaces.retain(|watched| &watched.space != space);
+        self.spaces.len() < before
     }
 }
 
@@ -548,7 +553,8 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
 /// Checks every watched space's `.workspace/` against the check before, and sends what changed.
 /// `seen` is the re-arm thread's own record of the last check of each space; a space seen for
 /// the first time is compared with what [`SpaceWatcher::watch`] found when it added it. The
-/// roots' lock is held only to read the spaces, never across a stat.
+/// record of a space no longer watched is kept, so a space watched again is compared with what
+/// was there when its checks stopped, and only a change in between is reported, once. The roots' lock is held only to read the spaces, never across a stat.
 ///
 /// Another `.workspace/`, or one that came or went, is settled first ([`settle_and_report`]):
 /// nothing else reports one created where none was watched. So is one whose watch doesn't match
@@ -557,17 +563,20 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
 /// waits for the check every [`ARM_RETRY`]. Settling reports everything once the watch is in
 /// place or gone, so the differences are sent only when it changed nothing.
 fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>) {
-    let spaces: Vec<(SpaceId, Option<Seen>)> = shared
-        .roots()
-        .spaces
-        .iter_mut()
-        .map(|watched| (watched.space.clone(), watched.baseline.take()))
-        .collect();
-    seen.retain(|space, _| spaces.iter().any(|(watched, _)| watched == space));
-    for (space, baseline) in spaces {
-        if let Some(baseline) = baseline {
-            seen.insert(space.clone(), baseline);
-        }
+    let (spaces, baselines) = {
+        let mut roots = shared.roots();
+        let spaces: Vec<SpaceId> = roots
+            .spaces
+            .iter()
+            .map(|watched| watched.space.clone())
+            .collect();
+        (spaces, std::mem::take(&mut roots.baselines))
+    };
+    for (space, baseline) in baselines {
+        // An older record is of the checks before the space was watched again.
+        seen.entry(space).or_insert(baseline);
+    }
+    for space in spaces {
         let served = shared.served.of(&space);
         let before = seen.get(&space);
         let now = look(&space, before, &served);
@@ -671,8 +680,19 @@ impl Shared {
         let gone = registered.remove(index);
         if !cfg!(target_os = "macos") {
             let _ = watcher.unwatch(&gone.path);
-        } else if registered.iter().all(|known| known.real != gone.real) {
-            let _ = watcher.unwatch(&gone.real);
+            return;
+        }
+        match registered.iter().find(|known| known.real == gone.real) {
+            // Its events name the path it was last watched by, so it is watched by one that
+            // stays, unless that leads elsewhere by now: then its own settle moves it.
+            Some(kept) => {
+                if std::fs::canonicalize(&kept.path).is_ok_and(|real| real == kept.real) {
+                    let _ = watcher.watch(&kept.path, RecursiveMode::Recursive);
+                }
+            }
+            None => {
+                let _ = watcher.unwatch(&gone.real);
+            }
         }
     }
 
@@ -848,8 +868,9 @@ impl Settled {
 /// ([`still_watched`]), is disarmed and armed again, and [`arm`] watches one that exists and
 /// isn't watched.
 ///
-/// Only the re-arm thread calls this, and nothing else disarms, so a watched space has one
-/// owner. [`SpaceWatcher::watch`], on other threads, only ever arms one that isn't watched.
+/// Only the re-arm thread calls this, and nothing else disarms a space that stays in the roots,
+/// so such a space has one owner. On other threads [`SpaceWatcher::watch`] only ever arms one
+/// that isn't watched, and [`unwatch`] takes the space out of the roots altogether.
 ///
 /// The folder is looked up without `roots` held. If the space changed meanwhile, the lookup is
 /// stale: it is dropped and the space read again.
@@ -902,6 +923,24 @@ fn disarm(shared: &Shared, cell: &WatcherCell, space: &SpaceId, armed: FolderId)
         shared.unregister(watcher, &workspace);
     }
     true
+}
+
+/// Stops watching `space`: takes it out of the roots, so no event or check of it is reported, and
+/// has notify stop watching its `.workspace/`. Nothing is done for a space that isn't watched,
+/// and a folder that is gone is no failure.
+///
+/// It holds the watcher's cell throughout, as [`arm`] does, so an arm that is under way ends
+/// first and its watch is dropped here, and a later one finds no space. It doesn't hold the
+/// roots across the call into notify: on macOS that waits for the thread that runs the event
+/// handler, which takes them.
+fn unwatch(shared: &Shared, cell: &WatcherCell, space: &SpaceId) {
+    let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    if !shared.roots().remove(space) {
+        return;
+    }
+    if let Some(watcher) = guard.as_mut() {
+        shared.unregister(watcher, &Path::new(&space.0).join(WORKSPACE));
+    }
 }
 
 /// Whether the notify watcher still watches `workspace`. The folder's identity alone can't
@@ -1033,7 +1072,8 @@ impl SpaceWatcher {
     /// never been added, so a later call tries again, and the error is returned. A call for a
     /// space whose `.workspace/` failed to arm after it appeared tries that arm again. What is on
     /// disk when the space is added is what the first check compares with, so a change made once
-    /// this returns is reported.
+    /// this returns is reported. A space watched again after [`SpaceWatcher::unwatch`] is compared
+    /// with the last check before that instead, so the first check reports what changed since.
     pub fn watch(&self, space: &SpaceId) -> notify::Result<()> {
         let spellings = workspace_spellings(space);
         let baseline = self
@@ -1051,9 +1091,16 @@ impl SpaceWatcher {
         let ready = project_folder(space)
             .and_then(|()| arm(&self.shared, &self.watcher, space).map(|_| ()));
         if ready.is_err() {
-            self.shared.roots().remove(space);
+            self.unwatch(space);
         }
         ready
+    }
+
+    /// Stops watching and checking `space`, until [`SpaceWatcher::watch`] adds it again. A change
+    /// noticed just before may still be reported. On macOS it waits for an event that is being
+    /// handled.
+    pub fn unwatch(&self, space: &SpaceId) {
+        unwatch(&self.shared, &self.watcher, space);
     }
 
     /// True while `space`'s `.workspace/` is being watched.
@@ -1182,11 +1229,7 @@ fn settle_and_report(
         let now = look(space, seen.get(space), &shared.served.of(space));
         seen.insert(space.clone(), now);
         // Older than what was just seen.
-        for watched in &mut shared.roots().spaces {
-            if &watched.space == space {
-                watched.baseline = None;
-            }
-        }
+        shared.roots().baselines.remove(space);
         send_space_changes(shared, space);
     }
     settled
@@ -1792,7 +1835,10 @@ mod tests {
         assert!(polled(&mut rig, &mut seen).is_empty(), "removed");
 
         make(&rig);
-        roots_within(&rig.shared).spaces[0].baseline = Some(look(&rig.space, None, &[]));
+        let baseline = look(&rig.space, None, &[]);
+        roots_within(&rig.shared)
+            .baselines
+            .insert(rig.space.clone(), baseline);
         assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
         std::fs::remove_dir_all(&rig.workspace).unwrap();
         let mut seen = BTreeMap::new();
@@ -2038,10 +2084,10 @@ mod tests {
         let mut seen = BTreeMap::new();
         assert_eq!(polled(&mut rig, &mut seen), ["layout.json"]);
 
-        // A space no longer watched is forgotten.
+        // A space no longer watched isn't checked.
         roots_within(&rig.shared).remove(&rig.space);
+        std::fs::write(rig.workspace.join("layout.json"), "{ }").unwrap();
         assert!(polled(&mut rig, &mut seen).is_empty());
-        assert!(seen.is_empty());
     }
 
     #[test]
@@ -2525,6 +2571,226 @@ mod tests {
         assert!(rig.shared.armed_state(&rig.space).is_none());
         assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 1);
         assert!(sent(&mut rig.changes).is_empty());
+    }
+
+    /// A [`SpaceWatcher`] with no re-arm thread, so a test runs each check itself, and a
+    /// `.workspace/` that holds `layout.json` and the panel `p`, not watched yet.
+    struct Idle {
+        watcher: SpaceWatcher,
+        changes: UnboundedReceiver<FileChange>,
+        seen: BTreeMap<SpaceId, Seen>,
+        space: SpaceId,
+        workspace: PathBuf,
+        _scratch: Scratch,
+    }
+
+    /// `on_event` is run on notify's own thread for each event, with the watcher's roots.
+    fn idle(identify: Identify, on_event: impl Fn(&Shared) + Send + 'static) -> Idle {
+        let scratch = Scratch::new();
+        let space = SpaceId(scratch.0.to_str().unwrap().to_string());
+        let workspace = scratch.0.join(WORKSPACE);
+        std::fs::create_dir_all(workspace.join("panels/p")).unwrap();
+        std::fs::write(workspace.join("panels/p/panel.json"), "{}").unwrap();
+        std::fs::write(workspace.join(LAYOUT_FILE), "0").unwrap();
+        let (tx, changes) = unbounded_channel();
+        let shared = Arc::new(Shared {
+            roots: Mutex::new(WatchRoots::new()),
+            identify,
+            served: ServedPanels::default(),
+            changes: tx,
+            arms: AtomicU64::new(0),
+            registered: Mutex::new(Vec::new()),
+            on_register: None,
+        });
+        let handler = Arc::clone(&shared);
+        let notify = notify::recommended_watcher(move |_: notify::Result<Event>| {
+            on_event(&handler);
+        })
+        .unwrap();
+        Idle {
+            watcher: SpaceWatcher {
+                shared,
+                watcher: Arc::new(Mutex::new(Some(notify))),
+                check: true,
+            },
+            changes,
+            seen: BTreeMap::new(),
+            space,
+            workspace,
+            _scratch: scratch,
+        }
+    }
+
+    impl Idle {
+        fn polled(&mut self) -> Vec<String> {
+            poll(&self.watcher.shared, &self.watcher.watcher, &mut self.seen);
+            sent(&mut self.changes)
+        }
+
+        /// What the daemon thinks is registered, and what notify really watches.
+        fn registrations(&self) -> (usize, usize) {
+            let cell = self.watcher.watcher.lock().unwrap();
+            let watched = cell.as_ref().unwrap().watched_paths().unwrap();
+            (self.watcher.watched_paths().len(), watched.len())
+        }
+    }
+
+    #[test]
+    fn a_space_watched_again_reports_once_what_changed_in_between() {
+        type Edit = fn(&Path);
+        let cases: [(&str, Edit, &[&str]); 5] = [
+            ("nothing", |_| {}, &[]),
+            (
+                "a file, twice",
+                |at| {
+                    std::fs::write(at.join(LAYOUT_FILE), "one").unwrap();
+                    std::fs::write(at.join(LAYOUT_FILE), "three").unwrap();
+                },
+                &["layout.json"],
+            ),
+            (
+                "a panel",
+                |at| std::fs::remove_dir_all(at.join("panels/p")).unwrap(),
+                &["panels"],
+            ),
+            (
+                "another folder",
+                |at| {
+                    std::fs::rename(at, at.with_file_name("old")).unwrap();
+                    std::fs::create_dir(at).unwrap();
+                },
+                &EVERYTHING,
+            ),
+            (
+                "no folder",
+                |at| std::fs::remove_dir_all(at).unwrap(),
+                &EVERYTHING,
+            ),
+        ];
+        for (what, edit, expected) in cases {
+            // Unwatched after its first check, and before it.
+            for checked in [true, false] {
+                let mut idle = idle(Box::new(folder_id), |_| {});
+                let space = idle.space.clone();
+                idle.watcher.watch(&space).unwrap();
+                if checked {
+                    assert!(idle.polled().is_empty());
+                }
+                idle.watcher.unwatch(&space);
+                assert!(!idle.watcher.is_armed(&space));
+                assert_eq!(idle.registrations(), (0, 0), "{what}");
+                edit(&idle.workspace);
+                assert!(idle.polled().is_empty(), "{what}: checked while unwatched");
+
+                idle.watcher.watch(&space).unwrap();
+                assert_eq!(idle.watcher.is_armed(&space), idle.workspace.exists());
+                assert_eq!(idle.polled(), expected, "{what}, checked: {checked}");
+                assert!(idle.polled().is_empty(), "{what}: reported twice");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unwatch_during_an_arm_leaves_nothing_registered() {
+        let gate = Gate::default();
+        let mut idle = idle(gate.identify(), |_| {});
+        let space = idle.space.clone();
+        gate.close();
+        std::thread::scope(|scope| {
+            let _open = OpenOnDrop(&gate);
+            let watcher = &idle.watcher;
+            let arming = scope.spawn(|| watcher.watch(&space));
+            gate.wait_entered();
+            let (done, unwatched) = mpsc::channel();
+            let unwatching = &space;
+            scope.spawn(move || {
+                watcher.unwatch(unwatching);
+                done.send(()).unwrap();
+            });
+            assert!(
+                unwatched.recv_timeout(Duration::from_millis(100)).is_err(),
+                "the unwatch overtook the arm"
+            );
+            gate.open();
+            arming.join().unwrap().unwrap();
+            unwatched.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        assert_eq!(idle.watcher.arms(), 1);
+        assert!(!idle.watcher.is_armed(&space));
+        assert_eq!(idle.registrations(), (0, 0));
+        assert!(idle.polled().is_empty());
+    }
+
+    /// The re-arm thread looks a folder up with nothing held, so a space can go meanwhile.
+    #[test]
+    fn a_settle_of_a_space_unwatched_meanwhile_arms_nothing() {
+        let gate = Gate::default();
+        let idle = idle(gate.identify(), |_| {});
+        let space = idle.space.clone();
+        idle.watcher.watch(&space).unwrap();
+        gate.answer(Some(ELSEWHERE));
+        gate.close();
+        std::thread::scope(|scope| {
+            let _open = OpenOnDrop(&gate);
+            let watcher = &idle.watcher;
+            let settling = scope.spawn(|| settle(&watcher.shared, &watcher.watcher, &space));
+            gate.wait_entered();
+            watcher.unwatch(&space);
+            gate.open();
+            assert!(!settling.join().unwrap().changed());
+        });
+        assert_eq!(idle.watcher.arms(), 1);
+        assert_eq!(idle.registrations(), (0, 0));
+    }
+
+    /// On macOS notify's `unwatch` waits for the thread that runs the event handler, and the
+    /// handler takes the roots: an unwatch that held them would never return. The threads here
+    /// are left behind when it doesn't, so the test fails instead of hanging.
+    #[test]
+    fn an_unwatch_lets_a_running_event_handler_finish() {
+        let (entered_tx, entered) = mpsc::channel();
+        let (go, release) = mpsc::channel::<()>();
+        let (handled_tx, handled) = mpsc::channel();
+        let idle = idle(Box::new(folder_id), move |shared| {
+            let _ = entered_tx.send(());
+            // Later events, once the test let go of the first, find the sender gone.
+            let _ = release.recv();
+            drop(shared.roots());
+            let _ = handled_tx.send(());
+        });
+        idle.watcher.watch(&idle.space).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut round = 0;
+        while entered.recv_timeout(Duration::from_millis(200)).is_err() {
+            assert!(Instant::now() < deadline, "no event arrived");
+            round += 1;
+            std::fs::write(idle.workspace.join(LAYOUT_FILE), format!("{round}")).unwrap();
+        }
+        // The handler is in the middle of an event.
+        let idle = Arc::new(idle);
+        let (done, unwatched) = mpsc::channel();
+        let unwatching = Arc::clone(&idle);
+        std::thread::spawn(move || {
+            unwatching.watcher.unwatch(&unwatching.space);
+            let _ = done.send(());
+        });
+        while idle.watcher.watcher.try_lock().is_ok() && unwatched.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the unwatch never began");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        drop(go);
+        let finished = handled.recv_timeout(Duration::from_secs(10)).is_ok();
+        if !finished {
+            // Its watcher can't be dropped either: that waits for the same thread.
+            std::mem::forget(idle);
+            panic!("the event handler waited on the unwatch");
+        }
+        while idle.watcher.watcher.try_lock().is_err() {
+            assert!(Instant::now() < deadline, "the unwatch never returned");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(idle.registrations(), (0, 0));
     }
 
     #[test]

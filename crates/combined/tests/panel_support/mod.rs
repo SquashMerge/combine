@@ -183,6 +183,10 @@ impl FileStore for RacingStore {
         self.inner.watch(space).await
     }
 
+    async fn unwatch(&self, space: &SpaceId) {
+        self.inner.unwatch(space).await;
+    }
+
     fn changes(&self) -> BoxStream<'static, FileChange> {
         self.inner.changes()
     }
@@ -408,6 +412,10 @@ impl FileStore for StallingStore {
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError> {
         self.block_if_stalled(StallKind::Watch, space, "");
         self.inner.watch(space).await
+    }
+
+    async fn unwatch(&self, space: &SpaceId) {
+        self.inner.unwatch(space).await;
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {

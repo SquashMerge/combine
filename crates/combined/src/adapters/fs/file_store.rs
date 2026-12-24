@@ -567,6 +567,13 @@ impl FileStore for FsFileStore {
         }
     }
 
+    async fn unwatch(&self, space: &SpaceId) {
+        let slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(watcher) = slot.as_ref() {
+            watcher.unwatch(space);
+        }
+    }
+
     fn served_panels(&self, space: &SpaceId, ids: &[String]) {
         self.served.set(space, ids);
     }
