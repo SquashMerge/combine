@@ -13,5 +13,6 @@ mod spawn;
 mod state;
 mod terminal_actions;
 mod terminals;
+mod threads;
 
 pub use app::run;

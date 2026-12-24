@@ -28,6 +28,8 @@ import {
   type SelectionMutation,
   type SelectionReply,
 } from '../../src/model/panels';
+import type { NewPanelRequest, ThreadAction } from '../../src/model/panelThreads';
+import type { ActionSession } from '../../src/model/terminalActions';
 
 type Listener = (event: PanelsEvent) => void;
 
@@ -130,6 +132,24 @@ export interface SaveSend {
   reject: (error: PanelRequestError) => void;
 }
 
+export interface ThreadRequestSend {
+  hostId: HostId;
+  request: NewPanelRequest;
+  expected: ActionSession;
+  resolve: (id: DecimalU64) => void;
+  reject: (error: Error) => void;
+}
+
+export interface ThreadActionSend {
+  hostId: HostId;
+  space: string;
+  panel: string;
+  action: ThreadAction;
+  expected: ActionSession;
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
+
 /** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
 export class MemoryPanelPort implements PanelPort {
   beginDetail?: PanelPort['beginDetail'];
@@ -138,6 +158,27 @@ export class MemoryPanelPort implements PanelPort {
   readonly selections: SelectionMutation[] = [];
   onSelection: ((mutation: SelectionMutation) => void) | null = null;
   selectionError: Error | null = null;
+
+  readonly threadRequests: ThreadRequestSend[] = [];
+  readonly threadActions: ThreadActionSend[] = [];
+
+  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<DecimalU64> {
+    return new Promise((resolve, reject) => {
+      this.threadRequests.push({ hostId, request, expected, resolve, reject });
+    });
+  }
+
+  actOnPanelThread(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    action: ThreadAction,
+    expected: ActionSession,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.threadActions.push({ hostId, space, panel, action, expected, resolve, reject });
+    });
+  }
 
   setSelection(mutation: SelectionMutation): Promise<DecimalU64> {
     this.selections.push(mutation);

@@ -8,7 +8,7 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 use super::terminals::{self, TauriTerminalSink};
 use super::{
     clipboard, hosts, layout, look, open_url, panels, plugin_management, space_management, spawn,
-    state, terminal_actions,
+    state, terminal_actions, threads,
 };
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
@@ -68,6 +68,8 @@ macro_rules! with_commands {
             panels::request_panel_refresh,
             panels::emit_panel_event,
             panels::report_render,
+            threads::send_panel_request,
+            threads::act_on_panel_thread,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
             terminal_actions::send_prompt,
@@ -1155,6 +1157,109 @@ mod tests {
             "a retired native registration cannot enqueue"
         );
         assert!(rx.try_recv().is_err());
+        app.state::<HostsService>().stop();
+    }
+
+    #[test]
+    fn panel_thread_invokes_queue_what_the_webview_named() {
+        use combine_protocol::{PanelThreadAction, SendPanelRequest, TermId, ThreadAction};
+
+        let contract = ipc_contract();
+        // A host ID the handshake accepts, in place of the fixtures' short one.
+        let host = HostId("6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c".to_string());
+        let (service, mut peer, _data) =
+            connect_peer(&host, "herdr-core", Some("instance-1"), None, None);
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .expect("a mock app");
+        app.manage(service);
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("a mock window");
+        let mut queued = |command: &str, fixture: &str| {
+            let mut args = contract[fixture]["args"].clone();
+            args["hostId"] = json!(host.0);
+            let ack = get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: contract["commands"][command]
+                        .as_str()
+                        .expect("command name")
+                        .to_string(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().expect("a URL"),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .expect("the command is queued")
+            .deserialize::<Value>()
+            .expect("JSON ack");
+            let message = read_message::<ClientMessage, _>(&mut peer)
+                .expect("a readable message")
+                .expect("a queued message");
+            let request = match &message {
+                ClientMessage::SendPanelRequest(sent) => sent.request,
+                ClientMessage::PanelThreadAction(sent) => sent.request,
+                other => panic!("expected a thread message, got {other:?}"),
+            };
+            assert_eq!(ack, json!(request.0.to_string()), "{fixture}");
+            (request, message)
+        };
+        let (space, panel) = ("/work".to_string(), "issues".to_string());
+
+        let (request, message) = queued("sendPanelRequest", "sendPanelRequestInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SendPanelRequest(SendPanelRequest {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                text: "Rerun\nthe tests".to_string(),
+                terminal: Some(TermId("hc:t8".to_string())),
+                reply_to: None,
+            })
+        );
+        let (request, message) = queued("sendPanelRequest", "answerPanelRequestInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SendPanelRequest(SendPanelRequest {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                text: "All of them".to_string(),
+                terminal: None,
+                reply_to: Some(9_007_199_254_740_993),
+            })
+        );
+        let (request, message) = queued("actOnPanelThread", "sendPanelThreadInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::PanelThreadAction(PanelThreadAction {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                action: ThreadAction::Send {
+                    requests: vec![9_007_199_254_740_993],
+                    terminal: TermId("hc:t8".to_string()),
+                },
+            })
+        );
+        let (request, message) = queued("actOnPanelThread", "closePanelRequestInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::PanelThreadAction(PanelThreadAction {
+                request,
+                space,
+                panel,
+                action: ThreadAction::Close {
+                    id: 9_007_199_254_740_993
+                },
+            })
+        );
         app.state::<HostsService>().stop();
     }
 

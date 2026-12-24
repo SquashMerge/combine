@@ -3,6 +3,7 @@ import { noteRecordBytes } from './logRetention';
 import { type JsonObject, type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
 import type { MarkedText } from './markedText';
+import { type PanelThread, parsePanelThread } from './panelThreads';
 import { type PluginTarget, parsePluginTarget } from './pluginManagement';
 import type { SkippedPanel } from './spawn';
 
@@ -281,6 +282,8 @@ export type PanelsChanged =
   | { kind: 'disconnected'; hostId: string; nativeSession: DecimalU64 }
   | PageRequested
   | SelectionReply
+  | { kind: 'thread'; hostId: string; nativeSession: DecimalU64; space: string; panel: string; thread: PanelThread | null }
+  | { kind: 'thread_done'; hostId: string; request: DecimalU64; space: string; panel: string; id: DecimalU64 | null }
   | { kind: 'selection_cleared'; hostId: string; nativeSession: DecimalU64; space: string; key: string; reason: 'no_setter' | 'schema_changed' | 'schema_disagreement' };
 
 /** How the daemon answered a `request_page`. */
@@ -585,7 +588,7 @@ export function isRelatedSelectionKey(key: string): boolean {
   return key === 'selected_issue' || key === 'selected_pr';
 }
 
-export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' }>;
+export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' }>;
 
 /** What the host sends for a space whose panels it has not read yet. */
 export const PANELS_LOADING = "the space's panels are loading";
@@ -1193,6 +1196,24 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       return { kind: 'disconnected', hostId, nativeSession: parseDecimalU64(r['nativeSession']) };
     case 'page_requested':
       return parsePageRequested(r, hostId);
+    case 'thread':
+      return {
+        kind: 'thread',
+        hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+        thread: r['thread'] === null ? null : parsePanelThread(r['thread']),
+      };
+    case 'thread_done':
+      return {
+        kind: 'thread_done',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+        id: r['id'] === null ? null : parseDecimalU64(r['id']),
+      };
     case 'selection_reply': {
       const base = {
         kind: 'selection_reply' as const, hostId,
@@ -1296,7 +1317,7 @@ export const PANEL_FETCH_TIMEOUT_MS = 30_000;
 export const PAGE_REQUEST_TIMEOUT_MS = 120_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
-type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' }>;
+type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' }>;
 
 interface PendingWait {
   hostId: string;
@@ -1311,7 +1332,8 @@ function replyKey(hostId: string, request: DecimalU64): string {
 
 /**
  * Matches each reply to a `get_panel`, `get_panel_result`, `get_kind`, `get_execution_manifest`, `approve_panel`,
- * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting` or `request_page` request to the call that waits for it, whichever of the two comes first.
+ * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting`, `request_page`, `send_panel_request`
+ * or `act_on_panel_thread` request to the call that waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
   private readonly pending = new Map<string, PendingWait>();
@@ -1383,6 +1405,13 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
+  /** Resolves with the new request's ID, or `null`, when a panel request or thread action is stored. */
+  async waitThreadDone(hostId: HostId | string, request: DecimalU64): Promise<DecimalU64 | null> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind === 'thread_done') return event.id;
+    throw unexpectedReply();
+  }
+
   /** Resolves with how the host answered a `request_page`; rejects on an `error` reply, a disconnect or the timeout. */
   async waitPage(hostId: HostId | string, request: DecimalU64): Promise<PageOutcome> {
     const event = await this.waitEvent(hostId, request, PAGE_REQUEST_TIMEOUT_MS);
@@ -1426,7 +1455,7 @@ export class PanelReplies {
   }
 
   onEvent(event: PanelsChanged): void {
-    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'selection_reply' || event.kind === 'selection_cleared') return;
+    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'selection_reply' || event.kind === 'selection_cleared' || event.kind === 'thread') return;
     if (event.kind === 'disconnected') {
       for (const [key, wait] of [...this.pending]) {
         if (wait.hostId !== event.hostId) continue;

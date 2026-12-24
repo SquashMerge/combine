@@ -1,0 +1,222 @@
+import { describe, expect, it } from 'vitest';
+import { type DecimalU64, type TermId } from '../../src/model/ids';
+import {
+  type HoldReason,
+  type PanelRequest,
+  type PanelThread,
+  type RequestView,
+  type ThreadMessage,
+  type ThreadPhase,
+  type ThreadTerminal,
+  requestView,
+} from '../../src/model/panelThreads';
+
+const TERMINAL = 'hc:t8' as TermId;
+const AGENT = { terminal: TERMINAL, app: 'codex' };
+const NOW = 100_000;
+
+type Delivery = Extract<ThreadMessage, { from: 'user' }>['delivery'];
+
+const user = (delivery: Delivery, text = 'Rerun the tests'): ThreadMessage =>
+  ({ from: 'user', text, atMs: 1, queuedMs: 1, delivery });
+const agent = (kind: 'reply' | 'question' | 'done' | 'error', text: string, proven = true): ThreadMessage =>
+  ({ from: 'agent', text, atMs: 2, kind, by: proven ? AGENT : null });
+
+function request(phase: ThreadPhase, messages: ThreadMessage[], patch: Partial<PanelRequest> = {}): PanelRequest {
+  return { id: '1' as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages, createdMs: 1, updatedMs: 2, ...patch };
+}
+
+function thread(hold: HoldReason | null = null, bound: PanelThread['agent'] = AGENT): PanelThread {
+  return { agent: bound, hold, requests: [] };
+}
+
+type State = NonNullable<ThreadTerminal['agent']>['state'];
+
+function terminal(state: State | null, idleForMs?: number): ThreadTerminal {
+  return {
+    id: TERMINAL,
+    state: 'running',
+    agent: state === null ? null : { state, word: null, kind: null, progress: null, msg: null, turn: '1' as DecimalU64 },
+    ...(idleForMs === undefined ? {} : { idleSinceMs: NOW - idleForMs }),
+  };
+}
+
+/** A view as one line: label, note, then what can be pressed. */
+function line({ label, note, buttons, agentSelect, spinner, disabled }: RequestView) {
+  return {
+    label,
+    note,
+    buttons: buttons.map((button) => button.label),
+    agentSelect,
+    spinner,
+    disabled,
+  };
+}
+
+function shows(label: string, note: string | null, buttons: string[] = [], extra: { agentSelect?: boolean; spinner?: boolean } = {}) {
+  return { label, note, buttons, agentSelect: false, spinner: false, disabled: false, ...extra };
+}
+
+const view = (
+  of: PanelRequest,
+  on: PanelThread = thread(),
+  terminals: ThreadTerminal[] = [terminal('working')],
+) => line(requestView(of, on, terminals, NOW));
+
+describe('a finished request', () => {
+  it.each([
+    ['done', 'Done'],
+    ['error', 'Couldn\'t do it'],
+    ['closed', 'Closed'],
+  ] as const)('%s shows its last text and no button', (phase, label) => {
+    expect(view(request(phase, [user('sent'), agent('done', 'Reran them.')]))).toEqual(shows(label, 'Reran them.'));
+  });
+
+  it('says it was not sent when it never reached an agent or its answer is still queued', () => {
+    expect(view(request('closed', [user('queued')], { reached: false }))).toEqual(shows('Closed', 'Not sent'));
+    expect(view(request('closed', [user('sent'), agent('question', 'Which?'), user('queued', 'All')]))).toEqual(
+      shows('Closed', 'Not sent'),
+    );
+  });
+
+  it('wins over a last answer that is still unsure', () => {
+    expect(view(request('done', [user('unsure'), agent('done', 'Reran them.')]))).toEqual(shows('Done', 'Reran them.'));
+  });
+
+  it.each(['done', 'error'] as const)(
+    'shows the %s answer of a request queued again by Send again, not one whose answer waits',
+    (phase) => {
+      const label = phase === 'done' ? 'Done' : "Couldn't do it";
+      expect(view(request(phase, [user('queued'), agent(phase, 'Reran them.')]))).toEqual(shows(label, 'Reran them.'));
+      const answered = [user('sent'), agent('question', 'Which?'), user('queued', 'All'), agent(phase, 'Reran them.')];
+      expect(view(request(phase, answered))).toEqual(shows(label, 'Not sent'));
+    },
+  );
+});
+
+
+describe('a question', () => {
+  it('names the agent that asked only when it is proven', () => {
+    const asked = [user('sent'), agent('question', 'Which ones?')];
+    expect(view(request('waiting', asked))).toEqual(shows('codex asks', 'Which ones?', ['Answer', 'Close']));
+    const unproven = [user('sent'), agent('question', 'Which ones?', false)];
+    expect(view(request('waiting', unproven))).toEqual(shows('The agent asks', 'Which ones?', ['Answer', 'Close']));
+  });
+
+  it('wins over an answer that is still unsure, and over the terminal', () => {
+    const messages = [user('sent'), agent('question', 'Which ones?'), user('unsure', 'All')];
+    expect(view(request('waiting', messages), thread('gone'), [])).toEqual(
+      shows('codex asks', 'Which ones?', ['Answer', 'Close']),
+    );
+  });
+});
+
+describe('a queued message', () => {
+  const queued = request('open', [user('queued')], { reached: false });
+  const select = { agentSelect: true };
+
+  it.each<[HoldReason | null, ReturnType<typeof shows>]>([
+    ['no_agent', shows('Waiting for an agent', 'Choose one to send it', ['Send', 'Close'], select)],
+    ['panel_unavailable', shows('Waiting to send', 'Combine can\'t read this panel now', ['Close'])],
+    ['blocked', shows('Waiting to send', 'codex is waiting for an answer in its terminal', ['Close'])],
+    ['not_saved', shows('Waiting to send', 'Combine can\'t save this request. It keeps trying.', ['Close'])],
+    ['busy', shows('Sending…', null)],
+    [null, shows('Sending…', null)],
+    ['gone', shows('Not sent', 'The agent\'s terminal is gone. Choose another agent.', ['Send', 'Close'], select)],
+    ['other_program', shows('Not sent', 'Another program runs in that terminal now', ['Send', 'Close'], select)],
+    ['old', shows('Not sent', 'Written over a day ago', ['Send to codex', 'Close'])],
+  ])('held as %s', (hold, expected) => {
+    expect(view(queued, thread(hold))).toEqual(expected);
+  });
+
+  it('is what an answer to a working request shows too', () => {
+    const answered = request('working', [user('sent'), user('queued', 'All')]);
+    expect(view(answered, thread('blocked'))).toEqual(
+      shows('Waiting to send', 'codex is waiting for an answer in its terminal', ['Close']),
+    );
+  });
+});
+
+describe('a message on its way', () => {
+  it('that may not have arrived offers another agent when there is none, or it is gone', () => {
+    const of = request('open', [user('unsure')]);
+    const select = shows(
+      'May not have arrived',
+      'Check the agent\'s terminal first: it may have been typed',
+      ['Send again', 'Close'],
+      { agentSelect: true },
+    );
+    expect(view(of, thread(null, null))).toEqual(select);
+    expect(view(of, thread(null), [])).toEqual(select);
+    expect(view(of, thread(null), [{ ...terminal('working'), state: 'exited' }])).toEqual(select);
+    expect(view(of, thread('gone'))).toEqual(select);
+  });
+
+  it('is sending, or may not have arrived', () => {
+    expect(view(request('open', [user('sending')]))).toEqual(shows('Sending…', null));
+    expect(view(request('open', [user('unsure')]))).toEqual(
+      shows('May not have arrived', 'Check the agent\'s terminal first: it may have been typed', ['Send again', 'Close']),
+    );
+  });
+});
+
+describe.each([
+  ['sent', request('open', [user('sent')]), 'Sent to codex', null, false],
+  ['working', request('working', [user('sent')], { progress: 'Reading the log' }), 'Working', 'Reading the log', true],
+] as const)('a %s request', (_name, of, label, progress, spinner) => {
+  const on = (terminals: ThreadTerminal[]) => view(of, thread(), terminals);
+  const extra = { spinner };
+
+  it('says the agent is gone when its terminal is', () => {
+    const gone = shows('The agent is gone', null, ['Send again', 'Close'], { agentSelect: true });
+    expect(on([])).toEqual(gone);
+    expect(on([{ ...terminal('working'), state: 'exited' }])).toEqual(gone);
+    expect(view(of, thread(null, null))).toEqual(gone);
+  });
+
+  it('says what the agent\'s terminal needs', () => {
+    expect(on([terminal('blocked')])).toEqual(shows(label, 'codex is waiting in its terminal', ['Close'], extra));
+    expect(on([terminal('error')])).toEqual(
+      shows(label, 'codex reports an error in its terminal', ['Send again', 'Close'], extra),
+    );
+    const unknown = shows(label, 'codex\'s status is unknown: look at its terminal', ['Send again', 'Close'], extra);
+    expect(on([terminal('unknown')])).toEqual(unknown);
+    expect(on([terminal(null)])).toEqual(unknown);
+  });
+
+  it.each(['idle', 'done'] as const)('says there is no answer after 30 s %s', (state) => {
+    const plain = shows(label, progress, ['Close'], extra);
+    expect(on([terminal(state)])).toEqual(plain);
+    expect(on([terminal(state, 29_999)])).toEqual(plain);
+    expect(on([terminal(state, 30_000)])).toEqual(
+      shows(
+        'No answer yet',
+        'codex is idle. If its Combine tools stopped working, restart its Combine MCP server.',
+        ['Send again', 'Close'],
+      ),
+    );
+    const replied = { ...of, messages: [...of.messages, agent('reply', 'It was the cache.')] };
+    expect(view(replied, thread(), [terminal(state, 30_000)])).toEqual(shows('Answered', 'It was the cache.', ['Close']));
+  });
+
+  it('otherwise shows how far it got', () => {
+    expect(on([terminal('working', 60_000)])).toEqual(shows(label, progress, ['Close'], extra));
+  });
+});
+
+it('keeps the label and buttons offline, with the reason and everything off', () => {
+  const terminals = [terminal('working')];
+  const shown = requestView(request('open', [user('unsure')]), thread(), terminals, NOW, 'Host disconnected');
+  expect(line(shown)).toEqual({
+    ...shows('May not have arrived', 'Host disconnected', ['Send again', 'Close']),
+    disabled: true,
+  });
+});
+
+it('names each button\'s action', () => {
+  const actions = (of: PanelRequest, hold: HoldReason | null = null) =>
+    requestView(of, thread(hold), [], NOW).buttons.map((button) => button.action);
+  expect(actions(request('waiting', [user('sent'), agent('question', 'Which?')]))).toEqual(['answer', 'close']);
+  expect(actions(request('open', [user('queued')]), 'old')).toEqual(['send', 'close']);
+  expect(actions(request('open', [user('unsure')]))).toEqual(['send_again', 'close']);
+});

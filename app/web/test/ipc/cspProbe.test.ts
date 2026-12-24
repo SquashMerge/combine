@@ -182,6 +182,22 @@ describe('withCspProbe', () => {
     await expect(saved).resolves.toEqual({ approved: true });
   });
 
+  it('forwards_the_panel_thread_methods', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const expected = { connectionNumber: '1' as DecimalU64, instance: 'instance-1' };
+    const request = { space: '/work', panel: 'p', text: 'Why?' };
+    const action = { type: 'close' as const, id: '3' as DecimalU64 };
+    const stored = port.sendPanelRequest(host, request, expected);
+    const acted = port.actOnPanelThread(host, '/work', 'p', action, expected);
+    expect(inner.threadRequests).toMatchObject([{ hostId: host, request, expected }]);
+    expect(inner.threadActions).toMatchObject([{ hostId: host, space: '/work', panel: 'p', action, expected }]);
+    inner.threadRequests.forEach((send) => send.resolve('3' as DecimalU64));
+    inner.threadActions.forEach((send) => send.resolve());
+    await expect(stored).resolves.toBe('3');
+    await expect(acted).resolves.toBeUndefined();
+  });
+
   it('reports_timed_out_at_the_deadline', async () => {
     const probe: Probe = { panels: 2, violations: [], count: 0, notify: null };
     const port = withCspProbe(new MemoryPanelPort(), install(probe));
