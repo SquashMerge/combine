@@ -199,8 +199,12 @@ describe('App layout tabs: a drop on a label', () => {
     expect(sent).toEqual([[{ op: 'move_panel', panel: 'p1', fromTile: 't1', toTile: 'r2', index: 0 }]]);
     await reply(app, applyLayoutOps(TWO, sent.flat()));
     expect(drawnTiles()).toEqual(['t1', 't2']);
-    expect(written(app)).toMatchObject({ shownTab: 'main', tabFocus: { 'lt-1': 'r2' }, activeTabs: { r2: 'p1' } });
+    expect(written(app)).toMatchObject({ shownTab: 'main', tabFocus: { 'lt-1': 'r2' } });
     expect(document.querySelector('.layout-tab-mark')).toBeNull();
+    fireEvent.click(document.querySelector('[data-layout-tab="lt-1"]')!, { detail: 1 });
+    await act(async () => {});
+    expect(document.querySelector('[data-tile-id="r2"] [role="tab"][aria-selected="true"]')?.getAttribute('data-panel-id'))
+      .toBe('p1');
   });
 
   it('is no drop on the label of the tab the panel is in', async () => {
