@@ -6,6 +6,7 @@ import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
 import { ACTIVE_TERMINAL_TAB, terminalTabId } from '../../src/model/terminalTabs';
 import { App } from '../../src/shell/App';
+import { applyLayoutOps } from '../support/applyLayoutOps';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -206,6 +207,41 @@ describe('App layout tabs: a terminal pinned in two of them', () => {
     ]);
   });
 
+  it('show the active terminal here makes it the tile\'s shown tab, with nothing sent when the tile holds it', async () => {
+    const both: LayoutNode = { type: 'tile', id: 't1', panels: [ACTIVE_TERMINAL_TAB, pin('term-1')], active: pin('term-1') };
+    const app = await mountApp([main(both, tile('t2')), second(tile('r1'))]);
+    await runCommand('Show the active terminal here');
+    expect(mutations(app)).toEqual([]);
+    expect(written(app)).toMatchObject({ focusedTile: 't1', activeTabs: { t1: ACTIVE_TERMINAL_TAB } });
+    expect(document.querySelector('[data-tile-id="t1"] [role="tab"][aria-selected="true"]')?.getAttribute('data-panel-id'))
+      .toBe(ACTIVE_TERMINAL_TAB);
+  });
+
+  it('a second show before the first is answered takes the tab from where the first put it', async () => {
+    const tabs = [main(tile('t1'), split(tile('t2', [ACTIVE_TERMINAL_TAB]), tile('t3'))), second(tile('r1'))];
+    const app = await mountApp(tabs);
+    await runCommand('Show the active terminal here');
+    await click(document.querySelector('[data-tile-id="t3"] .tile-body') as Element);
+    await runCommand('Show the active terminal here');
+    const [first] = mutations(app);
+    expect(first).toEqual([{ op: 'move_panel', panel: ACTIVE_TERMINAL_TAB, fromTile: 't2', toTile: 't1', index: 0 }]);
+    const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+    act(() => app.layoutPort.push(HOST_A, layoutOf(applyLayoutOps(tabs, first!), '2'), String(request) as DecimalU64));
+    await act(async () => {});
+    expect(mutations(app)[1]).toEqual(
+      [{ op: 'move_panel', panel: ACTIVE_TERMINAL_TAB, fromTile: 't1', toTile: 't3', index: 0 }],
+    );
+  });
+
+  it('the chooser in the second layout tab calls open what that tab holds', async () => {
+    const app = await mountApp([main(tile('t1', [pin('term-1')]), tile('t2')), second(tile('r1', [pin('term-2')]))]);
+    await runCommand('Go to tab: Tab 2');
+    await openChooser('r1');
+    await click(option('herdr'));
+    expect(option('terminal:term-2').getAttribute('aria-disabled')).toBe('true');
+    expect(option('terminal:term-1').getAttribute('aria-disabled')).toBeNull();
+  });
+
   it('a started terminal listed after a switch is pinned in its own tab, silently', async () => {
     const app = await mountApp([main(tile('t1'), tile('t2')), second(tile('r1'))]);
     app.spawnPort.setSpawned('sh2' as TermId);
@@ -299,6 +335,17 @@ describe('App layout tabs: a chooser whose tile leaves the shown tab', () => {
     await push(app, tileClosed, '4');
     expect(chooser()).toBeNull();
     expect(actionError()).toBeNull();
+  });
+
+  it('gives the focus back to the opener when it closes because its tile left', async () => {
+    const app = await mountApp(start);
+    const opener = screen.getByRole('tab', { name: 'Tab 1' });
+    act(() => opener.focus());
+    await openChooser('t2');
+    expect(chooser()?.contains(document.activeElement)).toBe(true);
+    await push(app, tileClosed);
+    expect(chooser()).toBeNull();
+    expect(document.activeElement).toBe(opener);
   });
 
   it('closes at once with nothing out, and repeats no earlier failure', async () => {

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRules, srcRoot } from '../support/css';
 import type { LayoutTab } from '../../src/model/layout';
+import { SCROLL_REPEAT_MS } from '../../src/shell/useLayoutTabDrag';
 import { LayoutTabs, SHOWN_TAB_ID, TAB_PANEL_ID } from '../../src/shell/LayoutTabs';
 
 const tab = (id: string, name: string | null = null): LayoutTab => ({
@@ -270,6 +271,67 @@ describe('LayoutTabs: reordering', () => {
     expect(line()).toBeNull();
   });
 
+  it('a drag held over an arrow scrolls the strip and takes no drop there', () => {
+    const { onMove } = draw();
+    layOut();
+    const list = screen.getByRole('tablist');
+    Object.defineProperties(list, {
+      clientWidth: { configurable: true, value: 300 },
+      scrollWidth: { configurable: true, value: 600 },
+      // jsdom has no scrolling.
+      scrollLeft: { configurable: true, writable: true, value: 0 },
+    });
+    fireEvent.scroll(list);
+    const arrow = screen.getByRole('button', { name: 'Show later tabs' });
+    arrow.getBoundingClientRect = () => rect(300, 40);
+    vi.useFakeTimers();
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(320));
+    expect(line()).toBeNull();
+    act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS));
+    expect(list.scrollLeft).toBe(150);
+    fireEvent.pointerUp(label('Tab 1'), at(320, 0));
+    act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS * 3));
+    expect(list.scrollLeft).toBe(150);
+    expect(onMove).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ['later', 300, 'Tab 1', 50, 320, ['main', 2]],
+    ['earlier', 0, 'Tab 3', 250, 20, ['lt-2', 0]],
+  ] as const)(
+    'a drag held on the %s arrow until the strip\'s end drops there, the arrow being idle',
+    (side, end, name, press, point, moved) => {
+      const { onMove } = draw();
+      layOut();
+      const list = screen.getByRole('tablist');
+      Object.defineProperties(list, {
+        clientWidth: { configurable: true, value: 300 },
+        scrollWidth: { configurable: true, value: 600 },
+        // jsdom has no scrolling.
+        scrollLeft: { configurable: true, writable: true, value: 150 },
+      });
+      fireEvent.scroll(list);
+      const arrow = screen.getByRole('button', { name: `Show ${side} tabs` });
+      // Before the first tab's middle, or past the last one's.
+      arrow.getBoundingClientRect = () => rect(side === 'earlier' ? 0 : 300, 40);
+      vi.useFakeTimers();
+      fireEvent.pointerDown(label(name), at(press));
+      fireEvent.pointerMove(label(name), at(point));
+      expect(line()).toBeNull();
+      act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS));
+      expect(list.scrollLeft).toBe(end);
+      fireEvent.scroll(list);
+      expect(arrow.style.visibility).toBe('hidden');
+      act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS));
+      expect(line()).not.toBeNull();
+      fireEvent.pointerUp(label(name), at(point, 0));
+      expect(onMove.mock.calls).toEqual([[...moved, ['main', 'lt-1', 'lt-2']]]);
+      vi.useRealTimers();
+    },
+  );
+
   it('Escape, a drop outside the strip and a drop in place move nothing', () => {
     const { onMove } = draw();
     layOut();
@@ -404,6 +466,28 @@ describe('LayoutTabs: reordering', () => {
     fireEvent.pointerMove(label('Tab 1'), at(280));
     fireEvent.pointerUp(label('Tab 1'), at(280, 0));
     expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it('Escape over an arrow stops the scroll of a reorder drag', () => {
+    draw();
+    const list = screen.getByRole('tablist');
+    list.parentElement!.getBoundingClientRect = () => rect(0, 400);
+    Object.defineProperties(list, {
+      clientWidth: { configurable: true, value: 300 }, scrollWidth: { configurable: true, value: 1200 },
+      scrollLeft: { configurable: true, writable: true, value: 0 },
+    });
+    fireEvent.scroll(list);
+    screen.getByRole('button', { name: 'Show later tabs' }).getBoundingClientRect = () => rect(300, 40);
+    vi.useFakeTimers();
+    const at = (x: number) => ({ pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 16 });
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(320));
+    act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS));
+    expect(list.scrollLeft).toBe(150);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS * 3));
+    expect(list.scrollLeft).toBe(150);
+    vi.useRealTimers();
   });
 });
 

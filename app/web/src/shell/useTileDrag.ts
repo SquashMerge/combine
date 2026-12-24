@@ -10,6 +10,8 @@ import {
 import {
   type DragSource,
   type DropTarget,
+  HOLD_BAR_MS,
+  HOLD_SWITCH_MS,
   type MoveOutcome,
   type Rect,
   TILE_DRAG_THRESHOLD_PX,
@@ -18,6 +20,7 @@ import {
   zoneAt,
   zonePreview,
 } from '../model/tileDrop';
+import { type ArrowHold, holdOverArrows } from './useLayoutTabDrag';
 
 /** Keys that only modify another one, so pressing them leaves a drag going. */
 const MODIFIER_KEYS: ReadonlySet<string> = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock']);
@@ -43,14 +46,29 @@ interface Gesture {
   /** The drag was cancelled; the gesture lasts until its pointer goes up, so its click is still the drag's. */
   cancelled: boolean;
   captured: boolean;
+  /** The hidden layout tab whose label the drag is over, and how long it has been. */
+  hold: Hold | null;
+  arrows: ArrowHold;
   detach: () => void;
 }
 
-/** A drag in progress: what is dragged, and where it would land with the overlay drawn there. */
+interface Hold {
+  tab: string;
+  /** It has lasted long enough to show the bar. */
+  barred: boolean;
+  timers: ReturnType<typeof setTimeout>[];
+}
+
+/**
+ * A drag in progress: what is dragged, and where it would land with the overlay drawn there. A box on
+ * a layout tab's label has its ID in `tab`, and `holding` once the bar of a coming switch shows.
+ */
 export interface TileDragState {
   source: DragSource;
   target: DropTarget | null;
   preview: Rect | null;
+  tab: string | null;
+  holding: boolean;
 }
 
 interface PressHandlers {
@@ -77,11 +95,21 @@ interface Options {
   /** What dropping the source on the target would do. */
   kindOf: (source: DragSource, target: DropTarget) => MoveOutcome['kind'];
   onDrop: (source: DragSource, target: DropTarget) => void;
+  /** The space and the layout tab drawn, and every layout tab: a drag ends when its own go. */
+  space: string;
+  shown: string;
+  tabs: readonly string[];
+  /** The tile a drop on the layout tab's label lands in, or null when the label takes no drop. */
+  labelTile: (source: DragSource, tab: string) => string | null;
+  /** Shows a hidden layout tab the drag was held over; absent, holding switches nothing. */
+  onHold: ((tab: string) => void) | undefined;
 }
 
 interface Hit {
-  target: DropTarget;
+  /** Null on a label that takes no drop, which can still be held. */
+  target: DropTarget | null;
   preview: Rect;
+  tab: string | null;
 }
 
 function rectOf(element: Element): Rect {
@@ -94,8 +122,30 @@ function within(rect: Rect, x: number, y: number): boolean {
   return x >= rect.left && x <= rect.left + rect.width && y >= rect.top && y <= rect.top + rect.height;
 }
 
-/** The tab slot of a tile bar, or the zone of a tile body, under (x, y). */
-function hitAt(layout: HTMLElement, x: number, y: number): Hit | null {
+/** The layout tab label under (x, y), as far as the strip's scroller shows it. */
+function labelAt(layout: HTMLElement, x: number, y: number): { tab: string; rect: Rect } | null {
+  const list = layout.querySelector('.layout-tab-list');
+  if (list === null) return null;
+  const view = rectOf(list);
+  if (!within(view, x, y)) return null;
+  for (const label of list.querySelectorAll<HTMLElement>('[data-layout-tab]')) {
+    const box = rectOf(label);
+    if (!within(box, x, y)) continue;
+    const left = Math.max(box.left, view.left);
+    const width = Math.min(box.left + box.width, view.left + view.width) - left;
+    return { tab: label.dataset['layoutTab'] ?? '', rect: { ...box, left, width } };
+  }
+  return null;
+}
+
+/** The layout tab label, the tab slot of a tile bar, or the zone of a tile body, under (x, y). */
+function hitAt(layout: HTMLElement, x: number, y: number, labelTile: (tab: string) => string | null): Hit | null {
+  const label = labelAt(layout, x, y);
+  if (label !== null) {
+    const { tab, rect } = label;
+    const tile = labelTile(tab);
+    return { tab, preview: rect, target: tile === null ? null : { tile, zone: 'center', layoutTab: tab } };
+  }
   for (const element of layout.querySelectorAll<HTMLElement>('.tile[data-tile-id]')) {
     const tile = element.dataset['tileId'] ?? '';
     const bar = element.querySelector(':scope > .tile-bar');
@@ -107,11 +157,11 @@ function hitAt(layout: HTMLElement, x: number, y: number): Hit | null {
       const tabs = wraps.map(rectOf);
       const index = tabSlotAt(tabs, x, y);
       const order = wraps.map((wrap) => wrap.querySelector<HTMLElement>('[data-panel-id]')?.dataset['panelId'] ?? '');
-      return { target: { tile, zone: 'tab', index, order }, preview: slotPreview(barRect, tabs, index, y) };
+      return { tab: null, target: { tile, zone: 'tab', index, order }, preview: slotPreview(barRect, tabs, index, y) };
     }
     const bodyRect = rectOf(body);
     const zone = zoneAt(bodyRect, x, y);
-    if (zone !== null) return { target: { tile, zone }, preview: zonePreview(bodyRect, zone) };
+    if (zone !== null) return { tab: null, target: { tile, zone }, preview: zonePreview(bodyRect, zone) };
   }
   return null;
 }
@@ -121,6 +171,8 @@ function sameState(a: TileDragState, b: TileDragState): boolean {
     a.source === b.source &&
     a.target?.tile === b.target?.tile &&
     a.target?.zone === b.target?.zone &&
+    a.tab === b.tab &&
+    a.holding === b.holding &&
     a.preview?.left === b.preview?.left &&
     a.preview?.top === b.preview?.top &&
     a.preview?.width === b.preview?.width &&
@@ -134,27 +186,89 @@ function sameState(a: TileDragState, b: TileDragState): boolean {
  * swallowed, and the gesture is followed on the window from its pointer down. Escape, any other
  * key, a pointer cancel or the window losing the focus cancel the drag.
  */
-export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileDrag {
+export function useTileDrag(options: Options): TileDrag {
+  const { layout, enabled, space, shown } = options;
   const gesture = useRef<Gesture | null>(null);
   // Set while a drag's own release click may still come; cleared by the next press, or just after
   // the gesture ends.
   const swallow = useRef(false);
   const [drag, setDrag] = useState<TileDragState | null>(null);
-  const latest = useRef({ kindOf, onDrop });
-  latest.current = { kindOf, onDrop };
+  const latest = useRef(options);
+  latest.current = options;
+
+  const hitFor = (source: DragSource, x: number, y: number): Hit | null =>
+    layout.current === null
+      ? null
+      : hitAt(layout.current, x, y, (tab) => latest.current.labelTile(source, tab));
 
   const dropAt = (source: DragSource, x: number, y: number) => {
-    const hit = layout.current === null ? null : hitAt(layout.current, x, y);
-    if (hit === null) return null;
-    return { ...hit, kind: latest.current.kindOf(source, hit.target) };
+    const target = hitFor(source, x, y)?.target ?? null;
+    return target === null ? null : { target, kind: latest.current.kindOf(source, target) };
+  };
+
+  const endHold = (current: Gesture): void => {
+    for (const timer of current.hold?.timers ?? []) clearTimeout(timer);
+    current.hold = null;
+  };
+
+  /** Times the drag's stay over the hidden tab's label; leaving it starts the wait anew. */
+  const holdOver = (current: Gesture, tab: string | null): void => {
+    if ((current.hold?.tab ?? null) === tab) return;
+    endHold(current);
+    if (tab === null || latest.current.onHold === undefined) return;
+    const hold: Hold = { tab, barred: false, timers: [] };
+    current.hold = hold;
+    hold.timers.push(
+      setTimeout(() => {
+        hold.barred = true;
+        setDrag(stateAt(current));
+      }, HOLD_BAR_MS),
+      setTimeout(() => {
+        // The switch takes the pressed element away, and a capture on it with it.
+        if (current.captured && layout.current !== null) {
+          releaseCapture(current);
+          current.element = layout.current;
+          capture(current);
+        }
+        latest.current.onHold?.(tab);
+      }, HOLD_SWITCH_MS),
+    );
   };
 
   /** The drag as it shows with the pointer where it was last seen. */
-  const stateAt = ({ source, last }: Gesture): TileDragState => {
-    const drop = dropAt(source, last.x, last.y);
-    const shown = drop !== null && (drop.kind === 'move' || drop.kind === 'too-large') ? drop : null;
-    return { source, target: shown?.target ?? null, preview: shown?.preview ?? null };
+  const stateAt = (current: Gesture): TileDragState => {
+    const { source, last } = current;
+    current.arrows.over(layout.current, last.x, last.y);
+    const hit = hitFor(source, last.x, last.y);
+    const hidden = hit !== null && hit.tab !== latest.current.shown ? hit.tab : null;
+    holdOver(current, hidden);
+    const target = hit?.target ?? null;
+    const kind = target === null ? null : latest.current.kindOf(source, target);
+    const lands = kind === 'move' || kind === 'too-large';
+    // The label of the source's own tab, once hidden, takes the box though no drop: it can be held.
+    // A label whose tab would take the drop and move nothing shows none, though it can be held too.
+    const boxed = hit !== null && (lands || (hidden !== null && target === null)) ? hit : null;
+    return {
+      source,
+      target: lands ? target : null,
+      preview: boxed?.preview ?? null,
+      tab: boxed?.tab ?? null,
+      holding: current.hold?.barred === true,
+    };
   };
+
+  // Ahead of the hit test below, so a drag that ends here draws nothing more.
+  const drawn = useRef({ space, shown });
+  useLayoutEffect(() => {
+    const before = drawn.current;
+    drawn.current = { space, shown };
+    const current = gesture.current;
+    if (current === null) return;
+    // Another space, or the drawn tab closed under the drag: not a switch the drag made itself.
+    if (before.space !== space || (before.shown !== shown && !latest.current.tabs.includes(before.shown))) {
+      cancel(current);
+    }
+  }, [space, shown]);
 
   // What is drawn can change under a still pointer, so every render of an active drag hit-tests
   // again, and the preview stays where a release would land.
@@ -164,6 +278,16 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
     const next = stateAt(current);
     if (!sameState(drag, next)) setDrag(next);
   });
+
+  const capture = (current: Gesture): void => {
+    if (typeof current.element.setPointerCapture !== 'function') return;
+    try {
+      current.element.setPointerCapture(current.pointer);
+      current.captured = true;
+    } catch {
+      // No capture: the window still sees the gesture.
+    }
+  };
 
   const releaseCapture = (current: Gesture): void => {
     if (!current.captured) return;
@@ -180,6 +304,8 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
   const finish = (current: Gesture): void => {
     if (gesture.current !== current) return;
     gesture.current = null;
+    endHold(current);
+    current.arrows.stop();
     current.detach();
     releaseCapture(current);
     setDrag(null);
@@ -198,6 +324,8 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
     }
     if (current.cancelled) return;
     current.cancelled = true;
+    endHold(current);
+    current.arrows.stop();
     releaseCapture(current);
     setDrag(null);
   };
@@ -264,6 +392,10 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
       moved: false,
       cancelled: false,
       captured: false,
+      hold: null,
+      arrows: holdOverArrows(() => {
+        if (gesture.current === current) setDrag(stateAt(current));
+      }),
       detach: () => undefined,
     };
     /** The primary button was released here: drops if a drag is showing. */
@@ -290,14 +422,7 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
         if (!far) return;
         current.moved = true;
         swallow.current = true;
-        if (typeof current.element.setPointerCapture === 'function') {
-          try {
-            current.element.setPointerCapture(current.pointer);
-            current.captured = true;
-          } catch {
-            // No capture: the window still sees the gesture.
-          }
-        }
+        capture(current);
       }
       current.last = { x: move.clientX, y: move.clientY };
       const next = stateAt(current);

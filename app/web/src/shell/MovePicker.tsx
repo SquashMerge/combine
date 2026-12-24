@@ -145,8 +145,8 @@ export function MovePicker({
     >
       <div ref={dialog} className="panel-picker" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <h2 id={titleId}>{source.kind === 'tab' ? `Move ${nameOf(source.panel)} to` : 'Move this tile to'}</h2>
-        {groups.map((group) => {
-          const headingId = `${titleId}-${String(group.number)}`;
+        {groups.map((group, at) => {
+          const headingId = `${titleId}-${String(at)}`;
           return (
             <div
               key={group.tile}

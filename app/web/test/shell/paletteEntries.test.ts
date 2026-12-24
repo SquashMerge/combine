@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { oneTab } from '../support/memoryLayoutPort';
 import { plainText } from '../../src/model/markedText';
 import type { HostView } from '../../src/model/hosts';
 import type { HostId } from '../../src/model/ids';
@@ -355,8 +356,8 @@ describe('paletteEntries', () => {
     it('offers no move entry with nowhere to move', () => {
       const lone: LayoutNode = { type: 'tile', id: 'tile-1', panels: ['wip'], active: 'wip' };
       const canMove = {
-        tab: hasMoveTarget(lone, { kind: 'tab', tile: 'tile-1', panel: 'wip' }),
-        tile: hasMoveTarget(lone, { kind: 'tile', tile: 'tile-1', shown: 'wip' }),
+        tab: hasMoveTarget(oneTab(lone), { kind: 'tab', tile: 'tile-1', panel: 'wip' }),
+        tile: hasMoveTarget(oneTab(lone), { kind: 'tile', tile: 'tile-1', shown: 'wip' }),
       };
       expect(moveEntries(panels({ canMove }))).toEqual([]);
     });

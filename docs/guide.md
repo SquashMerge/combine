@@ -58,6 +58,7 @@ A space can hold up to 16 layout tabs, each with its own split layout of tiles. 
 - **Add:** the **+** after the tabs (**+ New tab** while there is one), or **New tab** in the command palette.
 - **Switch:** click a tab, or press `Enter` or `Space` on it. As a click on a space does, this puts the keyboard in the tab's focused terminal and takes its input. **Go to tab** in the command palette switches without doing either. `Cmd+Shift+[` and `Cmd+Shift+]` step to the previous and next tab; a step never takes a terminal from another viewer.
 - **Reorder:** drag a tab along the strip, or press `Alt+←` or `Alt+→` on it.
+- **Move a panel or a tile to another tab:** drag it onto the tab's label to put it in that tab's focused tile. Hold it over the label to switch to the tab and drop it exactly; `Escape` cancels and leaves you on the new tab. **Move panel to…** and **Move tile to…** in the palette list every tab. A terminal isn't moved to a tab that already shows it.
 - **Rename:** double-click a tab, press `F2` on it, or choose **Rename tab…** in the palette. An empty name returns it to **Tab N**.
 - **Close:** the tab's **×**, `Delete` on it, or **Close tab…** in the palette. Combine asks first if the tab holds a panel or a pinned terminal. Panels can be shown again from the palette and terminals keep running. The tab goes away in every window that shows the space.
 

@@ -1114,6 +1114,22 @@ li[data-dimmed="true"] > .terminal-entry .name {
   border-radius: 4px;
 }
 
+/* Held over a layout tab's label: the bar says a switch is coming. */
+.tile-drop-preview[data-holding="true"]::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 4px;
+  background: var(--lavender);
+}
+
+/* Over a layout tab's label only the outline, so the tab's name stays readable. */
+.tile-drop-preview[data-zone="label"] {
+  background: transparent;
+}
+
 .tile-drop-preview[data-zone="tab"] {
   background: var(--lavender);
   border: 0;

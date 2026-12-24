@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
+import { oneTab } from '../support/memoryLayoutPort';
 import { describe, expect, it, vi } from 'vitest';
 import type { LayoutNode } from '../../src/model/layout';
 import { type DragSource, type DropTarget, MOVE_TOO_LARGE_NOTICE, moveTargets } from '../../src/model/tileDrop';
@@ -26,7 +27,7 @@ function mount({ root = ROOT, source = TAB, keyHeld = false, accept = true }: Se
   const element = (next: LayoutNode) => (
     <MovePicker
       source={source}
-      groups={moveTargets(next, source)}
+      groups={moveTargets(oneTab(next), source)}
       nameOf={(panel) => panel.toUpperCase()}
       keyHeld={keyHeld}
       onPick={onPick}
@@ -161,7 +162,7 @@ describe('MovePicker after a press on its own text', () => {
     opener.focus();
     const onClose = vi.fn();
     render(
-      <MovePicker source={TAB} groups={moveTargets(ROOT, TAB)} nameOf={(panel) => panel} onPick={() => true} onClose={onClose} />,
+      <MovePicker source={TAB} groups={moveTargets(oneTab(ROOT), TAB)} nameOf={(panel) => panel} onPick={() => true} onClose={onClose} />,
     );
     const dialog = screen.getByRole('dialog');
     // As the app's shell is: a focusable ancestor, which a press lands on if the dialog can't take it.

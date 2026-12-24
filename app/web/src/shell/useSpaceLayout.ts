@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
-import { type LayoutEvent, type LayoutSnapshot, type SplitDirection, tabOfTile } from '../model/layout';
+import { type LayoutEvent, type LayoutSnapshot, type SplitDirection } from '../model/layout';
 import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE, type TabOutcome } from '../model/layoutQueue';
 import {
   type PanelList,
@@ -620,11 +620,8 @@ export function useSpaceLayout(
         return 'none';
       }
       const newTile = current.nextTileId();
-      // The layout tab that holds the source tile, shown or not: the user may have switched since.
-      const planIn = (held: LayoutSnapshot): MoveOutcome => {
-        const root = tabOfTile(held.tabs, source.tile)?.root;
-        return root === undefined ? { kind: 'stale' } : planMove(root, source, target, newTile);
-      };
+      // Planned over every layout tab: the user may have switched since the drag or the pick began.
+      const planIn = (held: LayoutSnapshot): MoveOutcome => planMove(held.tabs, source, target, newTile);
       const plan = planIn(snapshot);
       if (plan.kind === 'move') {
         const { shows } = plan;

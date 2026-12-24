@@ -4,10 +4,10 @@ import { useTileDrag, type TileDrag } from './useTileDrag';
 import { type DragSource, type DropTarget, moveKind } from '../model/tileDrop';
 import type { Dict } from '../model/dict';
 import type { TermId } from '../model/ids';
-import { type LayoutNode, type LayoutSnapshot, type LayoutTab, type SplitDirection, layoutTiles, shownTab } from '../model/layout';
+import { type LayoutNode, type LayoutSnapshot, type LayoutTab, type SplitDirection, firstTileId, layoutTiles, shownTab } from '../model/layout';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
-import { type SpaceKey } from '../model/space';
+import { type SpaceKey, spaceKeyId } from '../model/space';
 import type { JsonObject } from '../model/records';
 import { type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
 import type { TerminalFocusTarget } from '../model/terminalFocus';
@@ -103,6 +103,10 @@ interface TileTreeProps {
   onClose: (tile: string) => void;
   /** Moves a dragged tab or tile; without it nothing can be dragged. */
   onMove?: (source: DragSource, target: DropTarget) => void;
+  /** The tile a drop on a layout tab's label lands in; the tab's first without it. */
+  tabTile?: (tab: LayoutTab) => string;
+  /** Shows a layout tab a drag was held over. */
+  onHoldTab?: (tab: string) => void;
   /** Sends a split's new ratio; the dividers are drawn without it, but do nothing. */
   onSetRatio?: SetRatio;
   terminalPort: TerminalPort;
@@ -147,7 +151,7 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabNotice' | 'tabPanel' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabNotice' | 'tabPanel' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove' | 'tabTile' | 'onHoldTab'> & {
   node: LayoutNode;
   drag: TileDrag;
   closable: boolean;
@@ -618,14 +622,24 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   );
 }
 
-export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, tabPanel = null, tabNotice = null, onMove, ...rest }: TileTreeProps) {
+export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, tabPanel = null, tabNotice = null, onMove, tabTile, onHoldTab, ...rest }: TileTreeProps) {
   const main = useRef<HTMLElement>(null);
   const { root } = tab;
   const drag = useTileDrag({
     layout: main,
     enabled: onMove !== undefined && (rest.offline ?? null) === null && !layout.readOnly,
-    kindOf: (source, target) => moveKind(root, source, target),
+    kindOf: (source, target) => moveKind(layout.tabs, source, target),
     onDrop: (source, target) => onMove?.(source, target),
+    space: rest.space == null ? '' : spaceKeyId(rest.space),
+    shown: tab.id,
+    tabs: layout.tabs.map((candidate) => candidate.id),
+    labelTile: (source, id) => {
+      const target = layout.tabs.find((candidate) => candidate.id === id);
+      // The label of the tab the source is in takes no drop.
+      if (target === undefined || layoutTiles(target.root).has(source.tile)) return null;
+      return tabTile?.(target) ?? firstTileId(target.root);
+    },
+    onHold: onHoldTab,
   });
   const preview = drag.drag?.preview ?? null;
   const dropped = layout.dropped?.message ?? null;
@@ -698,10 +712,16 @@ export function TileTree({ layout, tab, strip, notice, relatedNotice, error, act
         />
       </div>
       {drag.drag !== null && (
-        <div className="tile-drop-layer" aria-hidden="true">
+        // Marked as a drag, which the tab shortcuts wait out: the dragged tab may not be drawn.
+        <div className="tile-drop-layer" aria-hidden="true" data-dragging="true">
           <div className="tile-drop-shield" />
           {preview !== null && (
-            <div className="tile-drop-preview" data-zone={drag.drag.target?.zone} style={preview} />
+            <div
+              className="tile-drop-preview"
+              data-zone={drag.drag.tab === null ? drag.drag.target?.zone : 'label'}
+              data-holding={drag.drag.holding ? 'true' : undefined}
+              style={preview}
+            />
           )}
         </div>
       )}
