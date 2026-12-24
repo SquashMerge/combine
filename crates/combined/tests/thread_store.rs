@@ -150,3 +150,36 @@ async fn a_failed_write_is_tried_again_until_it_lands() {
     drop(store);
     assert_eq!(FsThreadStore::new(root).load(), vec![kept]);
 }
+
+/// A later write that lands drops the one that failed, which would otherwise come back with
+/// the next retry.
+#[tokio::test]
+async fn a_later_write_replaces_a_failed_one() {
+    let scratch = ShortTempDir::new();
+    let root = scratch.path().join("threads");
+    let mut kept = thread("kept");
+    let folder = root.join(kept.space.sha256_hex());
+    let writable = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    let past_a_retry = || tokio::time::sleep(Duration::from_millis(1_500));
+    let store = FsThreadStore::new(root.clone());
+    store.put(&kept);
+    assert!(store.stored(&kept.space, "kept").await);
+
+    writable(0o500);
+    kept.requests[0].updated_ms = 2;
+    store.put(&kept);
+    assert!(!store.stored(&kept.space, "kept").await);
+    writable(0o700);
+    kept.requests[0].updated_ms = 3;
+    store.put(&kept);
+    past_a_retry().await;
+    assert_eq!(FsThreadStore::new(root.clone()).load(), vec![kept.clone()]);
+
+    writable(0o500);
+    store.put(&kept);
+    assert!(!store.stored(&kept.space, "kept").await);
+    writable(0o700);
+    store.remove(&kept.space, "kept");
+    past_a_retry().await;
+    assert!(!file(&root, &kept).exists());
+}

@@ -36,6 +36,7 @@ mod space_management;
 mod spawn;
 mod stream;
 mod terminals;
+mod threads;
 
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
@@ -113,4 +114,9 @@ pub use stream::{read_message, write_message};
 pub use terminals::{
     AgentInfo, AgentKind, AgentState, BackendInfo, SessionInfo, SpaceInfo, SpaceKind,
     SubscriptionDelivery, TerminalInfo, TerminalState,
+};
+pub use threads::{
+    PanelThread, PanelThreadAction, PanelThreadDone, PanelThreadPush, SendPanelRequest,
+    ThreadAction, ThreadAgent, ThreadDelivery, ThreadHold, ThreadMessage, ThreadOrigin,
+    ThreadPhase, ThreadReplyKind, ThreadRequest,
 };

@@ -1,0 +1,721 @@
+//! The request threads of panels: the client's sends, the typing of queued messages, their
+//! outcomes and the pushes. What a thread may do is `core::threads`; a send takes the
+//! terminal's send slot, as `send_prompt` does.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use combine_protocol::{
+    self as wire, DaemonMessage, ErrorCode, ErrorMessage, PanelThreadAction, PanelThreadDone,
+    PanelThreadPush, RequestId, SendPanelRequest, TermId, ThreadAction,
+};
+use futures::future::{Aborted, BoxFuture, FutureExt};
+use futures::stream::FuturesUnordered;
+
+use super::{ConnectionId, Server};
+use crate::core::{
+    add_request, answer_question, close_request, finish_send, hold, oldest_queued, release,
+    restore_thread, take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts, PromptStart,
+    SendOutcome, SendTicket, ThreadRefusal,
+};
+use crate::model::{
+    AgentStatus, Delivery, PanelPresence, PanelRequest, ReplyKind, RequestOrigin, RequestPhase,
+    SpaceId, TermState, Thread, ThreadAgent, ThreadMessage,
+};
+use crate::ports::{BackendError, BackendResult, NoThreadStore, PromptOutcome, ThreadStore};
+
+/// A thread's space and panel ID.
+pub(super) type ThreadKey = (SpaceId, String);
+
+/// Why a client's send or action is refused.
+type Refusal = (ErrorCode, String);
+
+/// One prompt of a thread whose send is running.
+struct ThreadSend {
+    key: ThreadKey,
+    terminal: TermId,
+    /// What the agent reported when the send started.
+    started: AgentStatus,
+    messages: Vec<(u64, usize)>,
+    /// Resolves once the messages are on disk as being sent; `None` once the send took it.
+    stored: Option<BoxFuture<'static, bool>>,
+    /// Set as the backend is asked to type: before that, nothing was.
+    typing: Arc<AtomicBool>,
+}
+
+/// What a thread's send waits on before it types, and tells.
+pub(super) struct SendGate {
+    pub(super) stored: BoxFuture<'static, bool>,
+    pub(super) typing: Arc<AtomicBool>,
+}
+
+pub(super) struct Threads {
+    store: Arc<dyn ThreadStore>,
+    threads: BTreeMap<ThreadKey, Thread>,
+    sends: BTreeMap<SendTicket, ThreadSend>,
+    /// The terminals whose last send typed nothing, with what the agent reported then: nothing
+    /// more goes to one until that changes.
+    held: HashMap<TermId, AgentStatus>,
+    /// Why each thread's queued messages waited at the last pass, for those that did.
+    holds: BTreeMap<ThreadKey, Hold>,
+    /// The threads whose messages couldn't be stored as being sent, until the store recovers.
+    unsaved: BTreeSet<ThreadKey>,
+    pub(super) recoveries: FuturesUnordered<BoxFuture<'static, ThreadKey>>,
+}
+
+impl Threads {
+    pub(super) fn load(store: Arc<dyn ThreadStore>) -> Threads {
+        let threads = store
+            .load()
+            .into_iter()
+            .map(|mut thread| {
+                restore_thread(&mut thread);
+                ((thread.space.clone(), thread.panel.clone()), thread)
+            })
+            .collect();
+        Threads {
+            store,
+            threads,
+            sends: BTreeMap::new(),
+            held: HashMap::new(),
+            holds: BTreeMap::new(),
+            unsaved: BTreeSet::new(),
+            recoveries: FuturesUnordered::new(),
+        }
+    }
+
+    /// The gate of a send that is starting, when it is a thread's.
+    pub(super) fn gate(&mut self, ticket: SendTicket) -> Option<SendGate> {
+        let send = self.sends.get_mut(&ticket)?;
+        Some(SendGate {
+            stored: send.stored.take()?,
+            typing: Arc::clone(&send.typing),
+        })
+    }
+
+    /// Lets the store go, which waits for the writes still queued.
+    pub(super) fn close(&mut self) {
+        self.store = Arc::new(NoThreadStore);
+    }
+}
+
+impl Server {
+    /// Drops the threads of panels that are gone, then types what may go. Runs once in each
+    /// settle pass, before the sends start.
+    pub(super) fn pump_threads(&mut self) {
+        // First: a workspace panel may already hold the ID of an ended scratch panel.
+        for key in self.panels.take_ended_scratch() {
+            self.drop_thread(&key);
+        }
+        let idle = self.panel_lane_idle();
+        if idle {
+            let gone: Vec<ThreadKey> = self
+                .threads
+                .threads
+                .keys()
+                .filter(|(space, panel)| self.panels.presence(space, panel) == PanelPresence::Gone)
+                .cloned()
+                .collect();
+            for key in gone {
+                self.drop_thread(&key);
+            }
+        }
+        if self.threads.threads.is_empty() {
+            return;
+        }
+        let mut order: Vec<(u64, ThreadKey)> = self
+            .threads
+            .threads
+            .iter()
+            .filter_map(|(key, thread)| Some((oldest_queued(thread)?, key.clone())))
+            .collect();
+        order.sort_unstable();
+        // A hold goes with the thread's last queued message.
+        let over: Vec<ThreadKey> = self
+            .threads
+            .holds
+            .keys()
+            .filter(|key| {
+                let thread = self.threads.threads.get(*key);
+                thread.and_then(oldest_queued).is_none()
+            })
+            .cloned()
+            .collect();
+        for key in over {
+            self.threads.holds.remove(&key);
+            self.thread_changed(&key);
+        }
+        let mut view = self.delivery.view();
+        for (_, key) in order {
+            let now_held = self.thread_hold(&key, &view);
+            let before = match now_held {
+                Some(hold) => self.threads.holds.insert(key.clone(), hold),
+                None => self.threads.holds.remove(&key),
+            };
+            if before != now_held {
+                self.thread_changed(&key);
+            }
+            if idle && now_held.is_none() {
+                self.send_thread(&key);
+                view = self.delivery.view();
+            }
+        }
+    }
+
+    /// A space nothing has used for a while isn't watched: what is held of it may be old.
+    fn at_rest(&self, space: &SpaceId) -> bool {
+        !self.ever_watched.contains(space) && !self.unwatched.contains_key(space)
+    }
+
+    fn thread_hold(&self, key: &ThreadKey, view: &DeliveryView) -> Option<Hold> {
+        let thread = self.threads.threads.get(key)?;
+        let (space, panel) = key;
+        let presence = match self.panels.presence(space, panel) {
+            PanelPresence::Shown if self.at_rest(space) => PanelPresence::Away,
+            presence => presence,
+        };
+        let terminal = thread.agent.as_ref().map(|agent| &agent.terminal);
+        let status = terminal
+            .filter(|terminal| {
+                self.terminals.space_of_terminal(terminal).as_ref() == Some(space)
+                    && self.terminals.terminal_state(terminal) == Some(TermState::Running)
+            })
+            .and_then(|terminal| self.terminals.terminal_agent(terminal));
+        let capabilities = self.driver.backend().capabilities();
+        let instance = self.backend_instance();
+        let facts = HoldFacts {
+            presence,
+            instance: &instance,
+            terminal: status,
+            typable: capabilities.agent_state
+                && capabilities.prompt_delivery
+                && status.is_some_and(|status| {
+                    self.delivery
+                        .prompt_refusal(status.app.as_deref())
+                        .is_none()
+                }),
+            held: terminal.is_some_and(|terminal| {
+                self.threads.held.get(terminal) == status && status.is_some()
+            }),
+            busy: view
+                .slots
+                .iter()
+                .any(|slot| slot.terminal.as_ref() == terminal),
+            unsaved: self.threads.unsaved.contains(key),
+        };
+        hold(thread, facts, self.wall.now_unix_ms())
+    }
+
+    fn backend_instance(&self) -> String {
+        self.driver.backend().instance().unwrap_or_default()
+    }
+
+    /// Types the oldest queued messages of a thread that fit one prompt. They are stored as
+    /// being sent before the send starts.
+    fn send_thread(&mut self, key: &ThreadKey) {
+        let Some(mut next) = self.threads.threads.get(key).cloned() else {
+            return;
+        };
+        let Some(terminal) = next.agent.as_ref().map(|agent| agent.terminal.clone()) else {
+            return;
+        };
+        let Some(status) = self.terminals.terminal_agent(&terminal).cloned() else {
+            return;
+        };
+        let title = self
+            .panels
+            .get(&key.0, &key.1)
+            .ok()
+            .and_then(|(view, _)| view.file.title)
+            .unwrap_or_else(|| key.1.clone());
+        let limit = self.delivery.limits().prompt_max_bytes;
+        let Some(batch) = take_prompt(&mut next, &title, limit) else {
+            return;
+        };
+        let facts = DeliveryFacts {
+            terminals: &self.terminals,
+            capabilities: self.driver.backend().capabilities(),
+        };
+        let at = self.append_time();
+        // A refusal changes nothing: the next pass says why the messages wait.
+        let Ok(PromptStart::Started(ticket)) =
+            self.delivery
+                .start_prompt(&terminal, batch.prompt, facts, at)
+        else {
+            return;
+        };
+        self.keep_thread(next);
+        self.threads.sends.insert(
+            ticket,
+            ThreadSend {
+                key: key.clone(),
+                terminal,
+                started: status,
+                messages: batch.sends,
+                stored: Some(self.threads.store.stored(&key.0, &key.1)),
+                typing: Arc::default(),
+            },
+        );
+    }
+
+    /// Takes the outcome of a send, when it was a thread's.
+    pub(super) fn thread_outcome(
+        &mut self,
+        ticket: SendTicket,
+        result: Result<&BackendResult<PromptOutcome>, Aborted>,
+    ) {
+        let Some(send) = self.threads.sends.remove(&ticket) else {
+            return;
+        };
+        let typing = send.typing.load(Ordering::SeqCst);
+        let outcome = match result {
+            _ if !typing => SendOutcome::NotTyped,
+            Ok(Ok(PromptOutcome::Sent { .. })) => SendOutcome::Sent,
+            Ok(Ok(PromptOutcome::Held(_))) => SendOutcome::NotTyped,
+            Ok(Ok(PromptOutcome::Unsubmitted)) => SendOutcome::Unsure,
+            Ok(Err(
+                BackendError::UnknownTerminal(_)
+                | BackendError::RemoteTerminal(_)
+                | BackendError::InvalidRequest(_),
+            )) => SendOutcome::NotTyped,
+            Ok(Err(_)) | Err(Aborted) => SendOutcome::Unsure,
+        };
+        match outcome {
+            _ if !typing => {}
+            SendOutcome::NotTyped => {
+                self.threads.held.insert(send.terminal, send.started);
+            }
+            _ => {
+                self.threads.held.remove(&send.terminal);
+            }
+        }
+        let Some(mut thread) = self.threads.threads.get(&send.key).cloned() else {
+            return;
+        };
+        let mut changed = false;
+        for (id, index) in send.messages {
+            changed |= finish_send(&mut thread, id, index, outcome);
+        }
+        if changed {
+            self.keep_thread(thread);
+        }
+        if !typing {
+            self.threads.unsaved.insert(send.key.clone());
+            let recovered = self.threads.store.recovered(&send.key.0, &send.key.1);
+            self.threads
+                .recoveries
+                .push(recovered.map(|()| send.key).boxed());
+        }
+    }
+
+    /// The store has written what it couldn't: the thread's messages may go.
+    pub(super) fn thread_recovered(&mut self, key: &ThreadKey) {
+        self.threads.unsaved.remove(key);
+    }
+
+    /// Stores a thread that changed and has it pushed.
+    fn keep_thread(&mut self, thread: Thread) {
+        let key = (thread.space.clone(), thread.panel.clone());
+        self.threads.store.put(&thread);
+        self.threads.threads.insert(key.clone(), thread);
+        self.thread_changed(&key);
+    }
+
+    fn drop_thread(&mut self, key: &ThreadKey) {
+        if self.threads.threads.remove(key).is_none() {
+            return;
+        }
+        self.threads.holds.remove(key);
+        self.threads.unsaved.remove(key);
+        self.threads.store.remove(&key.0, &key.1);
+        self.thread_changed(key);
+    }
+
+    fn thread_changed(&mut self, key: &ThreadKey) {
+        let layouts = &self.layouts;
+        for (conn, state) in &mut self.conns {
+            if layouts.watched(*conn) == Some(&key.0) {
+                state.threads_out.insert(key.clone());
+            }
+        }
+    }
+
+    /// A new watch is sent every thread of its space.
+    pub(super) fn offer_threads(&mut self, conn: ConnectionId, space: &SpaceId) {
+        let keys: Vec<ThreadKey> = self
+            .threads
+            .threads
+            .keys()
+            .filter(|key| key.0 == *space)
+            .cloned()
+            .collect();
+        if let Some(state) = self.conns.get_mut(&conn) {
+            state.threads_out.extend(keys);
+        }
+    }
+
+    /// The messages of the threads any connection is owed, as they are now.
+    pub(super) fn thread_messages(&self) -> BTreeMap<ThreadKey, DaemonMessage> {
+        let owed: BTreeSet<&ThreadKey> = self
+            .conns
+            .values()
+            .flat_map(|state| &state.threads_out)
+            .collect();
+        if owed.is_empty() {
+            return BTreeMap::new();
+        }
+        let view = self.delivery.view();
+        let instance = self.backend_instance();
+        owed.into_iter()
+            .map(|key| {
+                let thread = self
+                    .threads
+                    .threads
+                    .get(key)
+                    .map(|thread| wire_thread(thread, self.thread_hold(key, &view), &instance));
+                let push = PanelThreadPush {
+                    space: key.0 .0.clone(),
+                    panel: key.1.clone(),
+                    thread,
+                };
+                (key.clone(), DaemonMessage::PanelThread(push))
+            })
+            .collect()
+    }
+
+    pub(super) fn send_panel_request(&mut self, conn: ConnectionId, message: SendPanelRequest) {
+        let SendPanelRequest {
+            request,
+            space,
+            panel,
+            text,
+            terminal,
+            reply_to,
+        } = message;
+        let key = (SpaceId(space), panel);
+        let taken = self.take_request(conn, &key, &text, terminal, reply_to);
+        self.answer_thread_call(conn, request, key, taken);
+    }
+
+    pub(super) fn panel_thread_action(&mut self, conn: ConnectionId, message: PanelThreadAction) {
+        let PanelThreadAction {
+            request,
+            space,
+            panel,
+            action,
+        } = message;
+        let key = (SpaceId(space), panel);
+        let taken = self.take_action(conn, &key, action).map(|()| None);
+        self.answer_thread_call(conn, request, key, taken);
+    }
+
+    fn take_request(
+        &mut self,
+        conn: ConnectionId,
+        key: &ThreadKey,
+        text: &str,
+        terminal: Option<TermId>,
+        reply_to: Option<u64>,
+    ) -> Result<Option<u64>, Refusal> {
+        self.check_watched(conn, &key.0)?;
+        self.check_shown(key)?;
+        let agent = terminal
+            .map(|terminal| self.thread_agent(&key.0, terminal))
+            .transpose()?;
+        let mut thread = self.thread_or_new(key);
+        let now = self.wall.now_unix_ms();
+        let id = match reply_to {
+            Some(id) => {
+                answer_question(&mut thread, id, text, agent, now).map_err(refused)?;
+                None
+            }
+            None => {
+                let id = self.driver.core_mut().take_id();
+                add_request(&mut thread, id, text, agent, now).map_err(refused)?;
+                Some(id)
+            }
+        };
+        self.keep_thread(thread);
+        Ok(id)
+    }
+
+    fn take_action(
+        &mut self,
+        conn: ConnectionId,
+        key: &ThreadKey,
+        action: ThreadAction,
+    ) -> Result<(), Refusal> {
+        self.check_watched(conn, &key.0)?;
+        let now = self.wall.now_unix_ms();
+        let thread = match action {
+            ThreadAction::Send { requests, terminal } => {
+                self.check_shown(key)?;
+                let agent = self.thread_agent(&key.0, terminal)?;
+                let mut thread = self.thread_or_new(key);
+                release(&mut thread, &requests, agent, now).map_err(refused)?;
+                thread
+            }
+            ThreadAction::Close { id } => {
+                let mut thread = self.thread_or_new(key);
+                close_request(&mut thread, id, now).map_err(refused)?;
+                thread
+            }
+        };
+        self.keep_thread(thread);
+        Ok(())
+    }
+
+    fn thread_or_new(&self, key: &ThreadKey) -> Thread {
+        self.threads
+            .threads
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| Thread::new(key.0.clone(), key.1.clone()))
+    }
+
+    fn check_watched(&self, conn: ConnectionId, space: &SpaceId) -> Result<(), Refusal> {
+        if self.layouts.watched(conn) == Some(space) {
+            return Ok(());
+        }
+        Err((
+            ErrorCode::InvalidRequest,
+            "the connection doesn't watch that space".to_owned(),
+        ))
+    }
+
+    /// A send needs its panel in sight. Whether the space is at rest doesn't matter: the
+    /// sender's watch has just brought it back.
+    fn check_shown(&self, key: &ThreadKey) -> Result<(), Refusal> {
+        let why = match self.panels.presence(&key.0, &key.1) {
+            PanelPresence::Shown => return Ok(()),
+            PanelPresence::Away => format!("the panel {} can't be read now", key.1),
+            PanelPresence::Gone => format!("the space has no panel {}", key.1),
+        };
+        Err((ErrorCode::UnknownPanel, why))
+    }
+
+    /// The agent of a terminal a send names, which must take a typed prompt.
+    fn thread_agent(&self, space: &SpaceId, terminal: TermId) -> Result<ThreadAgent, Refusal> {
+        if self.terminals.space_of_terminal(&terminal).as_ref() != Some(space) {
+            return Err((
+                ErrorCode::UnknownTerminal,
+                "the space lists no such terminal".to_owned(),
+            ));
+        }
+        if self.terminals.terminal_state(&terminal) != Some(TermState::Running) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "the terminal has exited".to_owned(),
+            ));
+        }
+        let capabilities = self.driver.backend().capabilities();
+        if !(capabilities.agent_state && capabilities.prompt_delivery) {
+            return Err((
+                ErrorCode::NotSupported,
+                "this host's terminal backend can't type a prompt into a terminal".to_owned(),
+            ));
+        }
+        let Some(status) = self.terminals.terminal_agent(&terminal) else {
+            return Err((
+                ErrorCode::NoAgentStatus,
+                "the terminal reports no agent status".to_owned(),
+            ));
+        };
+        let app = status.app.as_deref();
+        if let Some(why) = self.delivery.prompt_refusal(app) {
+            return Err((ErrorCode::NotSupported, why));
+        }
+        Ok(ThreadAgent {
+            instance: self.backend_instance(),
+            app: app.unwrap_or_default().to_owned(),
+            terminal,
+        })
+    }
+
+    fn answer_thread_call(
+        &mut self,
+        conn: ConnectionId,
+        request: RequestId,
+        (space, panel): ThreadKey,
+        taken: Result<Option<u64>, Refusal>,
+    ) {
+        let message = match taken {
+            Ok(id) => DaemonMessage::PanelThreadDone(PanelThreadDone {
+                request,
+                space: space.0,
+                panel,
+                id,
+            }),
+            Err((code, message)) => DaemonMessage::Error(ErrorMessage {
+                code,
+                message,
+                request: Some(request),
+                attachment: None,
+            }),
+        };
+        self.queue_terminal_out(conn, message);
+    }
+}
+
+fn refused(refusal: ThreadRefusal) -> Refusal {
+    (ErrorCode::InvalidRequest, refusal.to_string())
+}
+
+/// The thread as clients see it: an agent of another backend instance isn't named.
+fn wire_thread(thread: &Thread, hold: Option<Hold>, instance: &str) -> wire::PanelThread {
+    wire::PanelThread {
+        agent: wire_agent(thread.agent.as_ref(), instance),
+        hold: hold.map(wire_hold),
+        requests: thread
+            .requests
+            .iter()
+            .map(|request| wire_request(request, instance))
+            .collect(),
+    }
+}
+
+fn wire_agent(agent: Option<&ThreadAgent>, instance: &str) -> Option<wire::ThreadAgent> {
+    agent
+        .filter(|agent| agent.instance == instance)
+        .map(|agent| wire::ThreadAgent {
+            terminal: agent.terminal.clone(),
+            app: agent.app.clone(),
+        })
+}
+
+fn wire_hold(hold: Hold) -> wire::ThreadHold {
+    match hold {
+        Hold::PanelUnavailable => wire::ThreadHold::PanelUnavailable,
+        Hold::NoAgent => wire::ThreadHold::NoAgent,
+        Hold::Gone => wire::ThreadHold::Gone,
+        Hold::OtherProgram => wire::ThreadHold::OtherProgram,
+        Hold::Old => wire::ThreadHold::Old,
+        Hold::Blocked => wire::ThreadHold::Blocked,
+        Hold::Busy => wire::ThreadHold::Busy,
+        Hold::NotSaved => wire::ThreadHold::NotSaved,
+    }
+}
+
+fn wire_request(request: &PanelRequest, instance: &str) -> wire::ThreadRequest {
+    wire::ThreadRequest {
+        id: request.id,
+        origin: match request.origin {
+            RequestOrigin::User => wire::ThreadOrigin::User,
+            RequestOrigin::Panel => wire::ThreadOrigin::Panel,
+        },
+        reached: request.reached,
+        phase: match request.phase {
+            RequestPhase::Open => wire::ThreadPhase::Open,
+            RequestPhase::Working => wire::ThreadPhase::Working,
+            RequestPhase::Waiting => wire::ThreadPhase::Waiting,
+            RequestPhase::Done => wire::ThreadPhase::Done,
+            RequestPhase::Error => wire::ThreadPhase::Error,
+            RequestPhase::Closed => wire::ThreadPhase::Closed,
+        },
+        progress: request.progress.clone(),
+        messages: request
+            .messages
+            .iter()
+            .map(|message| wire_message(message, instance))
+            .collect(),
+        created_ms: request.created_ms,
+        updated_ms: request.updated_ms,
+    }
+}
+
+fn wire_message(message: &ThreadMessage, instance: &str) -> wire::ThreadMessage {
+    match message {
+        ThreadMessage::User {
+            text,
+            at_ms,
+            queued_ms,
+            delivery,
+        } => wire::ThreadMessage::User {
+            text: text.clone(),
+            at_ms: *at_ms,
+            queued_ms: *queued_ms,
+            delivery: match delivery {
+                Delivery::Queued => wire::ThreadDelivery::Queued,
+                Delivery::Sending => wire::ThreadDelivery::Sending,
+                Delivery::Sent => wire::ThreadDelivery::Sent,
+                Delivery::Unsure => wire::ThreadDelivery::Unsure,
+            },
+        },
+        ThreadMessage::Agent {
+            text,
+            at_ms,
+            kind,
+            by,
+        } => wire::ThreadMessage::Agent {
+            text: text.clone(),
+            at_ms: *at_ms,
+            kind: match kind {
+                ReplyKind::Reply => wire::ThreadReplyKind::Reply,
+                ReplyKind::Question => wire::ThreadReplyKind::Question,
+                ReplyKind::Done => wire::ThreadReplyKind::Done,
+                ReplyKind::Error => wire::ThreadReplyKind::Error,
+            },
+            by: wire_agent(by.as_ref(), instance),
+        },
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::model::AgentState;
+    use crate::rpc::server::tests::acceptance::Rig;
+
+    fn key(rig: &Rig, panel: &str) -> ThreadKey {
+        (rig.space.clone(), panel.to_owned())
+    }
+
+    #[tokio::test]
+    async fn only_a_thread_with_a_queued_message_is_held() {
+        let mut rig = Rig::new().await;
+        // Nothing has read this space, so its panels aren't taken for gone.
+        let unread = SpaceId(format!("{}-unread", rig.space.0));
+        let (quiet, waiting) = (
+            (unread.clone(), "quiet".to_owned()),
+            (unread, "waiting".to_owned()),
+        );
+        let mut queued = Thread::new(waiting.0.clone(), waiting.1.clone());
+        add_request(&mut queued, 1, "why?", None, 0).unwrap();
+        let threads = &mut rig.server.threads.threads;
+        threads.insert(quiet.clone(), Thread::new(quiet.0, quiet.1));
+        threads.insert(waiting.clone(), queued);
+
+        rig.server.pump_threads();
+        assert_eq!(
+            rig.server.threads.holds.keys().collect::<Vec<_>>(),
+            [&waiting]
+        );
+
+        let thread = rig.server.threads.threads.get_mut(&waiting).unwrap();
+        close_request(thread, 1, 0).unwrap();
+        rig.server.pump_threads();
+        assert!(rig.server.threads.holds.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_of_a_dropped_thread_leaves_nothing_to_its_id() {
+        let mut rig = Rig::new().await;
+        let ticket = SendTicket(1);
+        let send = ThreadSend {
+            key: key(&rig, "dropped"),
+            terminal: TermId("fake:t1".to_owned()),
+            started: AgentStatus::new(AgentState::Idle),
+            messages: vec![(1, 0)],
+            stored: None,
+            typing: Arc::default(),
+        };
+        rig.server.threads.sends.insert(ticket, send);
+
+        // Dropped while its send waited for the store: nothing was typed.
+        rig.server.thread_outcome(ticket, Err(Aborted));
+
+        assert!(rig.server.threads.unsaved.is_empty());
+        assert!(rig.server.threads.recoveries.is_empty());
+    }
+}

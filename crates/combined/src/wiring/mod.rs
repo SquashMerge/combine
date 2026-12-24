@@ -18,6 +18,7 @@ use crate::adapters::fs::host_id;
 use crate::adapters::fs::host_trust::FsHostTrust;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::scratch_store::FsScratchStore;
+use crate::adapters::fs::thread_store::FsThreadStore;
 use crate::adapters::loader::{DiagramLimits, LoaderLimits};
 use crate::core::{
     Core, CoreConfig, Driver, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
@@ -26,7 +27,7 @@ use crate::core::{
 use crate::mcp_server::StderrAudit;
 use crate::ports::{
     AgentInbox, FileStore, McpProcessSpawner, NoAgentInbox, NoHostTrust, NoPluginHost,
-    TerminalBackend, ViewCheck, WallClock,
+    NoThreadStore, TerminalBackend, ViewCheck, WallClock,
 };
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
@@ -251,6 +252,7 @@ pub fn server_parts_with_panels(
         unused_clock: Arc::new(clock),
         file_store,
         layout_timing,
+        threads: Arc::new(NoThreadStore),
         project_dirs: Box::new(FsProjectDirs),
         host_directories: Arc::new(FsHostDirectories),
         diagram_check: panels.diagram_check,
@@ -587,6 +589,7 @@ impl Startup {
             )?;
             parts.caller_identity = backend::caller_identity(&resolved.backend);
             parts.plugin_host = plugin_host;
+            parts.threads = Arc::new(FsThreadStore::new(data_dir.threads()));
             parts.agent_inbox = agent_inbox;
             parts.streams = Some(StreamParts {
                 runner: wiring.streams,

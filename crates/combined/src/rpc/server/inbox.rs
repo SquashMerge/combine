@@ -2,6 +2,7 @@
 //! typed or handed to an agent's inbox, and the check of a session's inbox before its
 //! subscription is made. What each result does is `core::event_delivery`'s.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use combine_protocol::TermId;
@@ -14,7 +15,9 @@ use crate::core::{
     SubscribeRequest, Subscribed,
 };
 use crate::model::{AgentSession, InboxTarget};
-use crate::ports::{AgentInbox, InboxOutcome, NoInbox, SessionFacts, TerminalBackend};
+use crate::ports::{
+    AgentInbox, BackendError, InboxOutcome, NoInbox, SessionFacts, TerminalBackend,
+};
 
 type SubscribeReply = oneshot::Sender<Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>>;
 
@@ -86,9 +89,18 @@ impl Server {
     pub(super) fn start_delivery(&mut self, ticket: SendTicket, to: SendTo, text: String) {
         let backend = Arc::clone(self.driver.backend());
         let inbox = Arc::clone(&self.agent_inbox);
+        let gate = self.threads.gate(ticket);
         let (send, abort) = abortable(async move {
             match to {
                 SendTo::Terminal(terminal) => {
+                    if let Some(gate) = gate {
+                        if !gate.stored.await {
+                            return DeliveryResult::Typed(Err(BackendError::InvalidRequest(
+                                "the request couldn't be stored".to_owned(),
+                            )));
+                        }
+                        gate.typing.store(true, Ordering::SeqCst);
+                    }
                     DeliveryResult::Typed(backend.send_prompt(&terminal, &text).await)
                 }
                 SendTo::Inbox { session, terminal } => {
@@ -127,6 +139,7 @@ impl Server {
         if let Some(call) = self.prompt_calls.remove(&ticket) {
             self.prompt_outcome(call, typed.as_ref().map_err(|_| Aborted));
         }
+        self.thread_outcome(ticket, typed.as_ref().map_err(|_| Aborted));
         if let Ok(result) = typed {
             let at = self.append_time();
             self.delivery.outcome(ticket, result, at);

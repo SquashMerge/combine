@@ -31,7 +31,8 @@ use crate::core::records::RecordTypeRegistry;
 use crate::core::records_panel::check_records_file;
 use crate::core::spawn::PanelRead;
 use crate::model::{
-    ContentHash, Lifetime, Millis, PanelBody, PluginPanelFile, PluginRef, SpaceId, ViewPanelFile,
+    ContentHash, Lifetime, Millis, PanelBody, PanelPresence, PluginPanelFile, PluginRef, SpaceId,
+    ViewPanelFile,
 };
 use crate::ports::{
     DiagramCheckError, DiagramVerdict, DirListing, EntryKind, FileMark, ScratchDir, ScratchListing,
@@ -504,6 +505,8 @@ struct ScratchGlobal {
     stamped: BTreeMap<ScratchDir, Stamp>,
     /// Closes whose delete failed, until the server answers them.
     failures: Vec<DeleteFailure>,
+    /// The scratch panels that ended for good since the server last asked.
+    ended: Vec<(SpaceId, String)>,
 }
 
 impl ScratchGlobal {
@@ -3374,6 +3377,43 @@ impl PanelStore {
     /// The closes and removes whose scratch folder couldn't be deleted since the last call.
     pub fn take_delete_failures(&mut self) -> Vec<DeleteFailure> {
         std::mem::take(&mut self.out.scratch.failures)
+    }
+
+    /// The scratch panels whose end became final since the last call: a close or remove whose
+    /// delete is done, an expiry, and a close during a pin that didn't work. A workspace panel
+    /// may hold the ID of one.
+    pub fn take_ended_scratch(&mut self) -> Vec<(SpaceId, String)> {
+        std::mem::take(&mut self.out.scratch.ended)
+    }
+
+    /// Whether the panel can be seen now, is out of sight for a while, or is gone. A panel is
+    /// gone only once nothing that is out could still show it.
+    pub fn presence(&self, space: &SpaceId, id: &str) -> PanelPresence {
+        let Some(state) = self.spaces.get(space).filter(|state| state.loaded) else {
+            return PanelPresence::Away;
+        };
+        if let Some(record) = state.records.get(id) {
+            return if record.live() && record.unread.is_none() {
+                PanelPresence::Shown
+            } else {
+                PanelPresence::Away
+            };
+        }
+        let unsettled = state.skipped.contains_key(id)
+            || state.reading.contains_key(id)
+            || state.reads_out.contains_key(id)
+            || state.folders.get(id) == Some(&FolderState::Reading)
+            || state.scratch_loading(&self.out.scratch, Some(id))
+            || self.close_pending(space, id);
+        if unsettled {
+            return PanelPresence::Away;
+        }
+        let cut_short = state.list_error().is_some() || self.out.scratch.list_failed.is_some();
+        if state.remembered(id).is_none() && cut_short {
+            PanelPresence::Away
+        } else {
+            PanelPresence::Gone
+        }
     }
 
     /// A close or remove of this scratch panel waits for its folder's delete to end.
