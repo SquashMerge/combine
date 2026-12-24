@@ -1,4 +1,5 @@
 import { type MouseEvent, useMemo, useRef } from 'react';
+import { listenForShortcut } from './useGlobalShortcut';
 import { useSplitResize, type SetRatio } from './useSplitResize';
 import { useTileDrag, type TileDrag } from './useTileDrag';
 import { type DragSource, type DropTarget, moveKind } from '../model/tileDrop';
@@ -601,7 +602,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                   : { onPanelView: (value: JsonObject | null) => onPanelView(space, active, value) })}
               />
             ) : (
-              <ViewPanel key={key} {...common} />
+              <ViewPanel key={key} {...common} listenForShortcut={listenForShortcut} />
             );
           })()
         )}

@@ -137,6 +137,18 @@ describe('a changed Markdown block', () => {
   });
 });
 
+describe('the find bar', () => {
+  it('stays at the top of the view and takes no height', () => {
+    expect(declarations('.view-panel-find')).toMatchObject({ position: 'sticky', top: '0', flex: 'none', height: '0' });
+    expect(declarations('.view-panel-find-bar').position).toBe('absolute');
+  });
+
+  it('marks each match, and the current one apart', () => {
+    expect(declarations('::highlight(combine-find)')).toEqual({ 'background-color': 'var(--selection)', color: 'var(--text)' });
+    expect(declarations('::highlight(combine-find-current)')).toEqual({ 'background-color': 'var(--purple)', color: 'var(--ink)' });
+  });
+});
+
 describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {
