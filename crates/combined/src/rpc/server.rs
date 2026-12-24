@@ -12355,6 +12355,48 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn row_detail_held_by_a_reread_ends_with_an_automatic_clear() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            let kind = json!({
+                "version":1, "title":"Title setter", "record":"combine/issue@1", "view":{},
+                "selection":{"sets":"selected_issue","value":"/title","schema":{"type":"string"}}
+            })
+            .to_string();
+            rig.trust.install(Scope::Host, &[
+                ("plugin.json", r#"{"version":1,"name":"titles","release":"1.0.0","kinds":["setter"],"panels":{
+                    "list":{"title":"Titles","kind":"titles@1/setter","loader":"l.js"}}}"#),
+                ("kinds/setter.json", &kind),
+                ("l.js", "export default () => [];"),
+            ]);
+            rig.server.reread_host_trust();
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            // A setter with another schema comes and goes during the wait. It clears the
+            // selection, and leaves the clicked row as provable as it was.
+            read_plugin(&mut rig, "other-setter", "titles@1/list");
+            assert!(related_held(&rig, owner).state.is_empty());
+            rig.server.settle().await.unwrap();
+            let mut messages = drain_writer(&mut writer);
+            rig.store
+                .remove_outside(&rig.space, "panels/other-setter/panel.json");
+            rig.read("other-setter", PanelRead::Missing);
+            finish_writer_reread(&mut rig).await;
+            assert!(rig
+                .server
+                .selections
+                .agrees_on_starter_ref(&rig.space, crate::core::RefKey::Issue));
+            messages.extend(drain_writer(&mut writer));
+            assert!(openings(&messages).is_empty(), "{messages:?}");
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+            let place = |found: &dyn Fn(&DaemonMessage) -> bool| {
+                messages.iter().position(found).expect("sent")
+            };
+            assert!(
+                place(&|message| answers_related(message, 3))
+                    < place(&|message| matches!(message, DaemonMessage::SelectionCleared(_)))
+            );
+        }
+
+        #[tokio::test]
         async fn row_detail_held_by_a_reread_ends_with_its_connection() {
             let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
             click_during_reread(&mut rig, owner, &mut writer, result).await;
