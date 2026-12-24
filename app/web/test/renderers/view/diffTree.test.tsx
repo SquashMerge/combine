@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { DiffView } from '../../../src/model/panelView';
 import { forgetPanelView } from '../../../src/panels/panelViewMemory';
+import { DiffTree } from '../../../src/renderers/view/DiffTree';
 import { writeUnstoredMarks } from '../../../src/renderers/view/diffList';
 import type { HostId } from '../../../src/model/ids';
 import {
@@ -248,6 +249,30 @@ it('36: leaves the diff alone as the tree is scrolled, and the focus as the diff
 
 const NESTED = ['a.md', 'src/lib/one.ts', 'src/lib/two.ts', 'src/main.ts']
   .map((path, i) => ({ path, status: 'Modified', additions: i + 10, deletions: 3, patch: patch(100, `a1a1a1${i}..b1b1b1b`) }));
+
+it('36: shows the file being read once a hidden tree is seen again', () => {
+  layout = layOut();
+  const list = files(100, 4);
+  const props = {
+    files: list.map((each) => ({ node: 'diff' as const, ...each })), viewed: new Set<string>(), collapsed: new Set<string>(),
+    held: { current: false }, onCollapse: vi.fn(), onShow: vi.fn(), onView: vi.fn(),
+  };
+  const drawn = render(<DiffTree {...props} current={0} />);
+  settle(layout);
+  layout.dimensions.height = 0;
+  settle(layout);
+  drawn.rerender(<DiffTree {...props} current={80} />);
+  expect(tree()!.scrollTop).toBe(0);
+  layout.dimensions.height = HEIGHT;
+  settle(layout);
+  // Its folder is the first row.
+  expect(tree()!.scrollTop).toBe(82 * 24 - HEIGHT);
+  expect(current()).toEqual(['file-80.ts']);
+  // Once: it doesn't pull the tree back later.
+  scrollTree(0);
+  settle(layout);
+  expect(tree()!.scrollTop).toBe(0);
+});
 
 it('37: marks a collapsed folder that holds the file being read, and leaves it collapsed', () => {
   draw(NESTED);

@@ -105,6 +105,7 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
 
   /** The rows drawn: those in view and the tab stop, so a thousand files cost no more than a few. */
   const [drawn, setDrawn] = useState({ from: 0, to: 2 * STEP });
+  const showOwed = useRef(() => {});
   const readView = useCallback(() => {
     const host = tree.current;
     if (host === null || host.clientHeight === 0) return;
@@ -115,7 +116,10 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
   useLayoutEffect(() => {
     readView();
     if (tree.current === null || typeof ResizeObserver === 'undefined') return;
-    const resize = new ResizeObserver(readView);
+    const resize = new ResizeObserver(() => {
+      readView();
+      showOwed.current();
+    });
     resize.observe(tree.current);
     return () => resize.disconnect();
   }, [readView]);
@@ -129,7 +133,19 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
     host.scrollTop = top;
     readView();
   }, [readView]);
-  useLayoutEffect(() => reveal(currentRow), [current, reveal]);
+  /** The current row changed while the tree was hidden, so it is shown once the tree has a height. */
+  const owed = useRef(false);
+  useLayoutEffect(() => {
+    showOwed.current = () => {
+      if (!owed.current || !tree.current?.clientHeight) return;
+      owed.current = false;
+      reveal(currentRow);
+    };
+  });
+  useLayoutEffect(() => {
+    owed.current = true;
+    showOwed.current();
+  }, [current, reveal]);
 
   /** A row to focus at the next draw, since it wasn't drawn. */
   const wanted = useRef<string | null>(null);

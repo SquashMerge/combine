@@ -920,6 +920,21 @@ async function namesFirst(): Promise<Check> {
   };
 }
 
+/** A very narrow header cuts its counts before the Viewed button. */
+async function narrowHeader(): Promise<Check> {
+  const stage = await show(NAMED, [{ ...NESTED[0]!, additions: 12_345, deletions: 6_789, truncated: true }, NESTED[1]!], false, 240);
+  const header = one(fileRow(stage, 0), 'h3');
+  const viewed = one(header, '.combine-view__diff-viewed').getBoundingClientRect();
+  const toggle = one(header, 'button');
+  const past = all(toggle, 'span').filter((each) => each.getBoundingClientRect().right > viewed.left + 0.5).length;
+  return {
+    name: 'a header 240px wide paints nothing over its Viewed button',
+    pass: past > 0 && getComputedStyle(toggle).overflowX === 'hidden'
+      && toggle.getBoundingClientRect().right <= viewed.left + 0.5,
+    measured: { past, toggle: toggle.getBoundingClientRect(), viewed },
+  };
+}
+
 /** The popup is as tall as its content up to its limit, and at most 960px wide. */
 async function treeInModal(records: readonly unknown[], name: string): Promise<Check> {
   const stage = await show(NAMED, records, true, 960);
@@ -1196,7 +1211,7 @@ async function run() {
     () => colourHeights(WIDE, false), () => colourHeights(WIDE, true),
     lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), () => shiftClick(NARROW), () => shiftClick(WIDE),
     () => treeAt(1_200, true, 'two'), () => treeAt(800, false, 'one'), () => treeAt(600, null, 'one'),
-    follows, chosen, treeKeepsLine, ticksClear, namesFirst, copyFar, () => treeInModal(NESTED, 'with many files'),
+    follows, chosen, treeKeepsLine, ticksClear, namesFirst, narrowHeader, copyFar, () => treeInModal(NESTED, 'with many files'),
     () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
   ]) {
     try {
