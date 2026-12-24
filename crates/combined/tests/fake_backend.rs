@@ -1435,6 +1435,7 @@ fn testing_files_start_with_the_feature_gate() {
             "caller_identity.rs",
             "control.rs",
             "diagram_check.rs",
+            "fake_agent_inbox.rs",
             "fake_attachment.rs",
             "fake_backend.rs",
             "file_store.rs",

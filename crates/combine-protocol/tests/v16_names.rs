@@ -2,8 +2,8 @@
 
 use combine_protocol::*;
 
-const EXAMPLE: &str = r#"{"type":"terminals","request":7,"terminals":[{"id":"hc:t8","cwd":"/Users/me/src/trellis","argv":["sh","-c","exec opencode"],"state":"running","exit_code":null,"labels":{"herdr.space":"sp1","where":"trellis / OpenCode"},"cols":120,"rows":40,"title":null,"agent":null,"subscribed":null,"name":"OpenCode"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["hc:t8"],"name":"trellis"}],"backend":{"id":"herdr-core","instance":"4bcff4a58f4d97d505396e5a43a807e6"}}"#;
-const ENTRY: &str = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":null,"subscribed":null"#;
+const EXAMPLE: &str = r#"{"type":"terminals","request":7,"terminals":[{"id":"hc:t8","cwd":"/Users/me/src/trellis","argv":["sh","-c","exec opencode"],"state":"running","exit_code":null,"labels":{"herdr.space":"sp1","where":"trellis / OpenCode"},"cols":120,"rows":40,"title":null,"agent":null,"subscribed":null,"prompt_refusal":null,"name":"OpenCode"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["hc:t8"],"name":"trellis","sessions":[]}],"backend":{"id":"herdr-core","instance":"4bcff4a58f4d97d505396e5a43a807e6"}}"#;
+const ENTRY: &str = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":null,"subscribed":null,"prompt_refusal":null"#;
 
 fn framed(json: &str) -> Vec<u8> {
     let mut bytes = ((json.len() + 1) as u32).to_be_bytes().to_vec();
@@ -14,7 +14,7 @@ fn framed(json: &str) -> Vec<u8> {
 
 fn terminals_json(entry_tail: &str, space_tail: &str) -> Vec<u8> {
     framed(&format!(
-        r#"{{"type":"terminals","request":null,"terminals":[{ENTRY}{entry_tail}}}],"spaces":[{{"id":"/w","kind":"folder","terminals":["t"]{space_tail}}}],"backend":{{"id":"b","instance":null}}}}"#
+        r#"{{"type":"terminals","request":null,"terminals":[{ENTRY}{entry_tail}}}],"spaces":[{{"id":"/w","kind":"folder","terminals":["t"],"sessions":[]{space_tail}}}],"backend":{{"id":"b","instance":null}}}}"#
     ))
 }
 
@@ -42,6 +42,7 @@ fn the_example_round_trips_with_both_names() {
             title: None,
             agent: None,
             subscribed: None,
+            prompt_refusal: None,
             name: "OpenCode".into(),
         }],
         spaces: vec![SpaceInfo {
@@ -49,6 +50,7 @@ fn the_example_round_trips_with_both_names() {
             kind: SpaceKind::Repository,
             terminals: vec![TermId("hc:t8".into())],
             name: "trellis".into(),
+            sessions: Vec::new(),
         }],
         backend: BackendInfo {
             id: "herdr-core".into(),

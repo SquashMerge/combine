@@ -72,12 +72,14 @@ fn list_then_snapshot_reports_terminals_and_spaces_in_list_order() {
                 kind: SpaceKind::Folder,
                 terminals: vec![id("fake:c")],
                 name: "scratch".to_string(),
+                sessions: Vec::new(),
             },
             SpaceInfo {
                 id: "/work/repo".to_string(),
                 kind: SpaceKind::Repository,
                 terminals: vec![id("fake:b"), id("fake:a")],
                 name: "repo".to_string(),
+                sessions: Vec::new(),
             },
         ]
     );

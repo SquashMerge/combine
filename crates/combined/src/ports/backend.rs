@@ -14,7 +14,7 @@ use combine_protocol::{
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
-use crate::model::{SpawnSpec, TermEvent, TermInfo};
+use crate::model::{Foreground, SpawnSpec, TermEvent, TermInfo};
 
 pub type BackendResult<T> = Result<T, BackendError>;
 
@@ -278,6 +278,10 @@ pub trait TerminalBackend: Send + Sync {
     /// Pastes text into the program and submits it, as a person sending a message would. Never
     /// forces past a blocked program. `Err(InvalidRequest)` without `prompt_delivery`.
     async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome>;
+    /// The program in the foreground of `id` now, or `None` when the backend can't name it.
+    async fn foreground(&self, _id: &TermId) -> BackendResult<Option<Foreground>> {
+        Ok(None)
+    }
     /// Writes a new file called `name` beside the live terminal `id`, on the terminal's machine,
     /// in a folder the backend owns and removes with the terminal. It types nothing. The backend
     /// may change `name` when it is taken; the answer holds the path. `Err(InvalidRequest)`

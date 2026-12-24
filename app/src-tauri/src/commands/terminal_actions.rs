@@ -55,7 +55,9 @@ pub enum IpcTerminalActionEvent {
         host_id: String,
         request: DecimalU64,
         space: String,
-        terminal: String,
+        /// The terminal or the session the request named; the other is `null`.
+        terminal: Option<String>,
+        session: Option<String>,
         ended: bool,
     },
     Error {
@@ -99,7 +101,8 @@ pub fn reply_event(host_id: &HostId, reply: TerminalActionReply) -> IpcTerminalA
                 host_id,
                 request: ended.request.into(),
                 space: ended.space,
-                terminal: ended.terminal.0,
+                terminal: ended.terminal.map(|terminal| terminal.0),
+                session: ended.session,
                 ended: ended.ended,
             }
         }
@@ -155,13 +158,15 @@ fn prompt_message(terminal: String, text: String) -> impl FnOnce(RequestId) -> C
 
 fn end_subscription_message(
     space: String,
-    terminal: String,
+    terminal: Option<String>,
+    session: Option<String>,
 ) -> impl FnOnce(RequestId) -> ClientMessage {
     move |request| {
         ClientMessage::EndSubscription(EndSubscription {
             request,
             space,
-            terminal: TermId(terminal),
+            terminal: terminal.map(TermId),
+            session,
         })
     }
 }
@@ -229,22 +234,24 @@ pub fn send_prompt(
     act(&service, host_id, &expected, prompt_message(terminal, text))
 }
 
-/// Asks a host to end a terminal's event subscription, on the same terms as `end_terminal`. The
-/// answer arrives as a `terminal-actions` event: `subscription_ended`, whose `ended` is false
-/// when the terminal had no subscription, or a refusal.
+/// Asks a host to end the event subscription of a terminal, or of a session with no terminal, on
+/// the same terms as `end_terminal`: the webview names one of the two. The answer arrives as a
+/// `terminal-actions` event: `subscription_ended`, whose `ended` is false when there was no
+/// subscription, or a refusal.
 #[tauri::command]
 pub fn end_subscription(
     service: State<'_, HostsService>,
     host_id: String,
     space: String,
-    terminal: String,
+    terminal: Option<String>,
+    session: Option<String>,
     expected: ExpectedSession,
 ) -> Result<DecimalU64, String> {
     act(
         &service,
         host_id,
         &expected,
-        end_subscription_message(space, terminal),
+        end_subscription_message(space, terminal, session),
     )
 }
 
@@ -343,7 +350,8 @@ mod tests {
                     TerminalActionReply::SubscriptionEnded(SubscriptionEnded {
                         request: RequestId(9_007_199_254_740_999),
                         space: "/work".to_string(),
-                        terminal: TermId("hc:t12".to_string()),
+                        terminal: Some(TermId("hc:t12".to_string())),
+                        session: None,
                         ended: true,
                     }),
                 ),
@@ -460,7 +468,7 @@ mod tests {
             .send(
                 &host,
                 RequestKind::TerminalAction,
-                end_subscription_message("/work".to_string(), "hc:t1".to_string()),
+                end_subscription_message("/work".to_string(), Some("hc:t1".to_string()), None),
             )
             .expect("sent");
         assert_eq!(
@@ -469,7 +477,8 @@ mod tests {
                 EndSubscription {
                     request: sent,
                     space: "/work".to_string(),
-                    terminal: TermId("hc:t1".to_string()),
+                    terminal: Some(TermId("hc:t1".to_string())),
+                    session: None,
                 }
             )))
         );

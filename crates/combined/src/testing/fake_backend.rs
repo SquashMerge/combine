@@ -13,7 +13,7 @@ use futures::stream::{BoxStream, Stream, StreamExt};
 use super::fake_attachment::FakeAttachment;
 use super::world::{address_of, is_remote, lock, Shared, World, ID_PREFIX};
 use super::{FakeConfig, FakeControl, FakePromptEnd, FakePutAnswer, FakeSendAnswer};
-use crate::model::{SpawnSpec, TermEvent, TermInfo};
+use crate::model::{Foreground, SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
     AttachOptions, Attachment, BackendError, BackendResult, Blocked, Capabilities, PromptOutcome,
     PutResult, TerminalBackend,
@@ -196,6 +196,18 @@ impl TerminalBackend for FakeBackend {
         end.answered = true;
         lock(&self.world).end_prompt(index, FakePromptEnd::Answered);
         result
+    }
+
+    async fn foreground(&self, id: &TermId) -> BackendResult<Option<Foreground>> {
+        let address = self.resolve(id)?;
+        let (answer, hold) = lock(&self.world).foreground(&address);
+        if let Some(mut released) = hold {
+            // `Err` means the hold was dropped, which releases the call too.
+            match released.wait_for(|released| *released).await {
+                Ok(_) | Err(_) => {}
+            }
+        }
+        answer
     }
 
     async fn put_file(&self, id: &TermId, name: &str, bytes: &[u8]) -> BackendResult<PutResult> {

@@ -193,6 +193,7 @@ mod tests {
             },
             terminals,
             name: "work".to_string(),
+            sessions: Vec::new(),
         }
     }
 
@@ -204,6 +205,7 @@ mod tests {
             state: TerminalState::Running,
             agent: None,
             subscribed: None,
+            prompt_refusal: None,
         }
     }
 

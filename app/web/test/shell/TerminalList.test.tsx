@@ -9,7 +9,7 @@ import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
-import { HOST_A, HOST_B, agent, host, snapshot, space, terminal } from '../support/snapshots';
+import { HOST_A, HOST_B, agent, host, session, snapshot, space, terminal } from '../support/snapshots';
 
 const connected = { kind: 'connected' } as const;
 
@@ -444,7 +444,8 @@ describe('a terminal row’s action', () => {
 
 describe('a terminal row’s events mark', () => {
   const MARK = 'Combine types events here';
-  const marked = (delivery: 'prompt' | 'stream' | null) =>
+  const INBOX_MARK = "Combine sends events to this agent's inbox";
+  const marked = (delivery: 'prompt' | 'stream' | 'inbox' | null) =>
     space(HOST_A, '/src/alpha', [
       terminal('t1', 'agent', 'claude', 'running', null, delivery),
       terminal('t2', 'plain', 'zsh', 'running'),
@@ -472,15 +473,19 @@ describe('a terminal row’s events mark', () => {
     document.querySelector(`li[data-term-id="${id}"] button.terminal-entry`) as HTMLButtonElement;
   const markOf = (id: string) => document.querySelector(`li[data-term-id="${id}"] [data-events-mark]`);
 
-  it.each(['prompt', 'stream'] as const)('a_subscribed_terminal_is_marked (%s)', (delivery) => {
+  it.each([
+    ['prompt', MARK],
+    ['stream', MARK],
+    ['inbox', INBOX_MARK],
+  ] as const)('a_subscribed_terminal_is_marked (%s)', (delivery, words) => {
     list(marked(delivery));
     const button = entry('t1');
     const mark = document.getElementById(button.getAttribute('aria-describedby') ?? '');
     expect(mark).not.toBeNull();
     expect(mark?.getAttribute('data-events-mark')).toBe(delivery);
     expect(mark?.getAttribute('role')).toBe('img');
-    expect(mark?.getAttribute('aria-label')).toBe(MARK);
-    expect(mark?.getAttribute('title')).toBe(MARK);
+    expect(mark?.getAttribute('aria-label')).toBe(words);
+    expect(mark?.getAttribute('title')).toBe(words);
     expect(mark?.parentElement).toBe(button.parentElement);
     expect(button.contains(mark)).toBe(false);
     expect(button.getAttribute('aria-label')).toBe('agent, claude, running');
@@ -519,5 +524,53 @@ describe('a terminal row’s events mark', () => {
     show(marked(null));
     expect(markOf('t1')).toBeNull();
     expect(document.activeElement).toBe(entry('t1'));
+  });
+
+  const unlinked = (terminals = marked(null).terminals) =>
+    space(HOST_A, '/src/alpha', terminals, 'alpha', [session('s12', 'Fix the build'), session('s13')]);
+  const sessionRows = () => [...document.querySelectorAll<HTMLElement>('li.session-row')];
+
+  it('an_unlinked_session_has_a_row_under_the_terminals', () => {
+    list(unlinked());
+    const rows = sessionRows();
+    expect(rows.map((row) => row.querySelector('.name')?.textContent)).toEqual([
+      'OpenCode: Fix the build',
+      'OpenCode session',
+    ]);
+    expect([...(rows[0]?.parentElement?.children ?? [])].slice(-2)).toEqual(rows);
+    for (const row of rows) {
+      expect(row.getAttribute('title')).toBe(
+        "Gets this space's events in its inbox; not matched to a terminal. Stop it from the command palette.",
+      );
+      expect(within(row).getByRole('img', { name: INBOX_MARK }).getAttribute('data-events-mark')).toBe('inbox');
+      expect(row.querySelector('button, [tabindex]')).toBeNull();
+    }
+    expect(document.body.textContent).not.toMatch(/s1[23]/);
+  });
+
+  it('a_space_with_sessions_and_no_terminals_still_shows_them', () => {
+    list(unlinked([]));
+    expect(sessionRows()).toHaveLength(2);
+    expect(screen.queryByText('No terminals in this space.')).toBeNull();
+  });
+
+  it('marks_and_session_rows_come_from_the_first_listing_after_a_reconnect', () => {
+    const shown = unlinked(marked('inbox').terminals);
+    const element = (spacesLive: boolean) => (
+      <TerminalList
+        host={{ ...host('mac', HOST_A, connected, [shown]), spacesLive }}
+        space={shown}
+        active={new Map()}
+        seen={new Map()}
+        onSelectTerminal={() => undefined}
+      />
+    );
+    const view = render(element(false));
+    expect(markOf('t1')).toBeNull();
+    expect(sessionRows()).toEqual([]);
+    view.rerender(element(true));
+    expect(markOf('t1')?.getAttribute('aria-label')).toBe(INBOX_MARK);
+    expect(sessionRows()).toHaveLength(2);
+    expect(document.activeElement).toBe(document.body);
   });
 });

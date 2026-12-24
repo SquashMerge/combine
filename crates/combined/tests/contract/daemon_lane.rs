@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
@@ -16,6 +17,7 @@ use combine_protocol::{
     SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpawnSource,
     SpawnTerminal, TermId, Terminals, WatchLayout, WatchTerminals, MAX_IMAGE_CHUNK,
 };
+use combined::model::Foreground;
 use combined::ports::{Blocked, PromptOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -1525,6 +1527,8 @@ pub fn delivery_skips_blocked(
             terminal_id: Some(address),
             terminal_socket: Some(target.lane_socket().display().to_string()),
             cwd: Some(cwd.clone()),
+            agent_socket: None,
+            agent_program: None,
         },
     )?;
     let (failed, answer) = mcp_tool(
@@ -1545,6 +1549,8 @@ pub fn delivery_skips_blocked(
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(cwd),
+            agent_socket: None,
+            agent_program: None,
         },
     )?;
     let (failed, answer) = mcp_tool(
@@ -1629,6 +1635,216 @@ pub fn delivery_skips_blocked(
     }
     HerdrCoreTarget::block_on(backend.kill(&term)).map_err(|error| format!("kill: {error}"))?;
     drop((watch, subscriber, emitter));
+    daemon.terminate();
+    require_clean_exit("the daemon", daemon.wait_exit())
+}
+
+/// A running stand-in (`agent_inbox_standin.py`).
+struct StandIn {
+    term: TermId,
+    pid: u32,
+    argv: Vec<String>,
+    /// What the core lists as its terminal's foreground program.
+    foreground: Foreground,
+    /// Its control directory.
+    ctl: PathBuf,
+}
+
+/// Starts the stand-in in a terminal at `cwd`, with a session and an inbox under `home` when
+/// one is given. It waits until the stand-in listens and the core lists it as the terminal's
+/// foreground program, which the core does a moment after the program starts.
+fn spawn_stand_in(
+    target: &mut HerdrCoreTarget,
+    cwd: &str,
+    home: Option<&str>,
+) -> Result<StandIn, String> {
+    let mut spec = target.spawn_spec(cwd, 80, 24);
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/contract/agent_inbox_standin.py"
+    );
+    *spec.argv.last_mut().ok_or("the spec has no program")? = script.to_string();
+    if let Some(home) = home {
+        spec.env
+            .insert("COMBINE_STANDIN_HOME".to_string(), home.to_string());
+    }
+    let ctl = PathBuf::from(&spec.env["COMBINE_HC_CTL"]);
+    let argv = spec.argv.clone();
+    let backend = target.backend();
+    let term = HerdrCoreTarget::block_on(backend.spawn(spec))
+        .map_err(|error| format!("spawn: {error}"))?;
+    let mut pid = None;
+    let mut foreground = Ok(None);
+    if !wait_until(MESSAGE_WAIT, || {
+        pid = std::fs::read_to_string(ctl.join("pid"))
+            .ok()
+            .and_then(|text| text.parse().ok());
+        foreground = HerdrCoreTarget::block_on(backend.foreground(&term));
+        pid.is_some() && matches!(foreground, Ok(Some(_)))
+    }) {
+        return Err(format!(
+            "the stand-in's pid is {pid:?}, its terminal's foreground {foreground:?}"
+        ));
+    }
+    Ok(StandIn {
+        term,
+        pid: pid.ok_or("the stand-in has no pid")?,
+        argv,
+        foreground: foreground
+            .ok()
+            .flatten()
+            .ok_or("the terminal has no foreground program")?,
+        ctl,
+    })
+}
+
+/// The adapter's `foreground` names the program a terminal runs, by its pid and arguments.
+pub fn foreground_names_the_program(
+    target: &mut HerdrCoreTarget,
+    _scratch: &ShortTempDir,
+) -> Result<(), String> {
+    let cwd = target.scratch_dir("foreground");
+    let stand_in = spawn_stand_in(target, &cwd, None)?;
+    let foreground = &stand_in.foreground;
+    if foreground.pid != stand_in.pid {
+        return Err(format!(
+            "the foreground pid is {}, the program's is {}",
+            foreground.pid, stand_in.pid
+        ));
+    }
+    // A Python launcher may exec another binary under another name; the arguments stay.
+    if foreground.argv.get(1..) != stand_in.argv.get(1..) {
+        return Err(format!(
+            "the foreground argv is {:?}, the program's {:?}",
+            foreground.argv, stand_in.argv
+        ));
+    }
+    HerdrCoreTarget::block_on(target.backend().kill(&stand_in.term))
+        .map_err(|error| format!("kill: {error}"))
+}
+
+/// Events for a `claude-code` subscriber go to its session's socket as one line, after the
+/// daemon has proven the session by the core's foreground process, and nothing is typed.
+pub fn events_reach_an_inbox(
+    target: &mut HerdrCoreTarget,
+    scratch: &ShortTempDir,
+) -> Result<(), String> {
+    let home = target.scratch_dir("inbox");
+    let stand_in = spawn_stand_in(target, &home, Some(&home))?;
+    let backend = target.backend();
+    let term = stand_in.term;
+    if !wait_until(MESSAGE_WAIT, || {
+        HerdrCoreTarget::block_on(backend.list()).is_ok_and(|listed| {
+            listed.iter().any(|info| {
+                info.id == term
+                    && info
+                        .agent
+                        .as_ref()
+                        .is_some_and(|agent| agent.app.as_deref() == Some("claude-code"))
+            })
+        })
+    }) {
+        return Err("the core never listed the stand-in's status".to_string());
+    }
+
+    let paths = DaemonPaths::in_scratch(scratch, "d")
+        .with_lane_herdr_core_socket(target.lane_socket().to_path_buf());
+    let mut daemon =
+        DaemonProcess::spawn_with_agent_home(scratch, &paths, "herdr-core", Path::new(&home));
+    daemon.wait_ready();
+
+    let address = term
+        .0
+        .strip_prefix("hc:")
+        .ok_or("the terminal's id is not an hc: id")?
+        .to_string();
+    let (mut subscriber, _welcome) = BridgeClient::open(scratch, daemon.socket());
+    mcp_open(
+        &mut subscriber,
+        1,
+        McpCaller {
+            terminal_id: Some(address),
+            terminal_socket: Some(target.lane_socket().display().to_string()),
+            cwd: Some(home.clone()),
+            agent_socket: Some(format!("{home}/inbox.sock")),
+            agent_program: None,
+        },
+    )?;
+    let (failed, answer) = mcp_tool(
+        &mut subscriber,
+        1,
+        "subscribe_events",
+        json!({"topics": ["agent/*"]}),
+    )?;
+    if failed || answer["delivery"] != "inbox" {
+        return Err(format!(
+            "subscribe_events answered {answer}\n{}",
+            daemon.log()
+        ));
+    }
+
+    let (mut emitter, _welcome) = BridgeClient::open(scratch, daemon.socket());
+    mcp_open(
+        &mut emitter,
+        1,
+        McpCaller {
+            terminal_id: None,
+            terminal_socket: None,
+            cwd: Some(home.clone()),
+            agent_socket: None,
+            agent_program: None,
+        },
+    )?;
+    let (failed, answer) = mcp_tool(
+        &mut emitter,
+        1,
+        "emit_event",
+        json!({"topic": "agent/lane-ping", "payload": {"n": 1}}),
+    )?;
+    if failed {
+        return Err(format!("emit_event answered {answer}"));
+    }
+
+    if !wait_until(Duration::from_secs(60), || {
+        delivery_lines(&daemon.log())
+            .iter()
+            .any(|line| line.ends_with(" route=inbox result=written"))
+    }) {
+        return Err(format!("no inbox delivery line:\n{}", daemon.log()));
+    }
+    let received = stand_in.ctl.join("received");
+    let mut bytes = Vec::new();
+    if !wait_until(MESSAGE_WAIT, || {
+        bytes = std::fs::read(&received).unwrap_or_default();
+        bytes.ends_with(b"\n")
+    }) {
+        return Err("the stand-in never received a line".to_string());
+    }
+    if bytes.iter().filter(|byte| **byte == b'\n').count() != 1 {
+        return Err("the stand-in received more than one line".to_string());
+    }
+    let line: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let text = line["message"]["content"].as_str().unwrap_or_default();
+    if line["type"] != "user"
+        || line["message"]["role"] != "user"
+        || !text.starts_with("[combine events] 1 event in \"")
+        || !text.contains(" agent/lane-ping from agent (no terminal), provenance agent: {\"n\":1}")
+    {
+        return Err(format!("the stand-in received {line}"));
+    }
+    let typed = target
+        .typed_input(&term)
+        .map_err(|error| format!("typed input: {}", error.0))?;
+    if !std::fs::read(stand_in.ctl.join("typed"))
+        .map_err(|error| error.to_string())?
+        .is_empty()
+        || !typed.is_empty()
+    {
+        return Err("something was typed into the stand-in".to_string());
+    }
+
+    HerdrCoreTarget::block_on(backend.kill(&term)).map_err(|error| format!("kill: {error}"))?;
+    drop((subscriber, emitter));
     daemon.terminate();
     require_clean_exit("the daemon", daemon.wait_exit())
 }

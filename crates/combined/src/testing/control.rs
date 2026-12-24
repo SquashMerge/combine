@@ -3,8 +3,8 @@
 
 use combine_protocol::{Display, Fidelity, TermId};
 
-use crate::model::{AgentStatus, SpawnSpec};
-use crate::ports::{BackendError, Half};
+use crate::model::{AgentStatus, Foreground, SpawnSpec};
+use crate::ports::{BackendError, BackendResult, Half};
 
 use super::world::{lock, Shared};
 use super::{
@@ -179,6 +179,16 @@ impl FakeControl {
     /// Every later `send_prompt` waits until the hold is released or dropped.
     pub fn hold_sends(&self) -> FakeHold {
         lock(&self.world).hold_sends()
+    }
+
+    /// From now on `foreground` answers `answer` for the terminal.
+    pub fn set_foreground(&self, term: &TermId, answer: BackendResult<Option<Foreground>>) {
+        lock(&self.world).script_foreground(term, answer);
+    }
+
+    /// Every later `foreground` call waits until the hold is released or dropped.
+    pub fn hold_foreground(&self) -> FakeHold {
+        lock(&self.world).hold_foreground()
     }
 
     /// The next `put_file` that has no earlier script answers `answer`.

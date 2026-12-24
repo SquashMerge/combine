@@ -9,17 +9,20 @@ mod mcp_support;
 mod panel_support;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{
-    DaemonMessage, ErrorCode, RequestId, SubscriptionDelivery, TermId, Terminals, WatchLayout,
-    WatchTerminals,
+    ClientMessage, DaemonMessage, EndSubscription, ErrorCode, McpCaller, RequestId, SessionInfo,
+    SubscriptionDelivery, TermId, Terminals, WatchLayout, WatchTerminals,
 };
-use combined::core::DeliveryLimits;
+use combined::core::{describe_refusal, DeliveryLimits};
 use combined::model::{AgentState, AgentStatus};
+use combined::ports::{InboxOutcome, NoInbox, SessionFacts};
 use combined::rpc::ServeOptions;
 use combined::testing::{
-    FakeConfig, FakePromptEnd, FakeSendAnswer, ShortTempDir, WireClient, ANSWER_WAIT,
+    FakeAgentInbox, FakeConfig, FakePromptEnd, FakeSendAnswer, ShortTempDir, WireClient,
+    ANSWER_WAIT,
 };
 use daemon_support::wait_until;
 use mcp_era::Era;
@@ -40,6 +43,10 @@ fn start() -> PanelServer {
 
 /// [`start`] with the server flushing at most every `flush_interval`.
 fn start_flushing(flush_interval: Duration) -> PanelServer {
+    start_with(flush_interval, None)
+}
+
+fn start_with(flush_interval: Duration, inbox: Option<Arc<FakeAgentInbox>>) -> PanelServer {
     let mut config = FakeConfig::default();
     config.capabilities.agent_state = true;
     config.capabilities.prompt_delivery = true;
@@ -55,6 +62,7 @@ fn start_flushing(flush_interval: Duration) -> PanelServer {
                 flush_interval,
                 ..wire_options()
             },
+            agent_inbox: inbox.map(|inbox| inbox as _),
             ..PanelServerConfig::default()
         },
         config,
@@ -185,7 +193,8 @@ fn expect_ended(client: &WireClient, request: u64, space: &str, term: &TermId, e
         if let DaemonMessage::SubscriptionEnded(reply) = client.recv() {
             if reply.request == RequestId(request) {
                 assert_eq!(reply.space, space);
-                assert_eq!(reply.terminal, *term);
+                assert_eq!(reply.terminal.as_ref(), Some(term));
+                assert_eq!(reply.session, None);
                 assert_eq!(reply.ended, ended);
                 return;
             }
@@ -331,6 +340,101 @@ fn end_subscription_without_one_answers_ended_false() {
             "ended false sends no error and no push: {message:?}"
         );
     }
+}
+
+/// A session row nothing holds ends nothing; the terminal's subscription stays.
+#[test]
+fn end_subscription_of_a_session_answers_ended_false() {
+    let server = start();
+    let term = agent(&server, AgentState::Working);
+    let mut client = watcher(&server);
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub);
+    push_with(&client, &term, Some(SubscriptionDelivery::Prompt));
+
+    client.send(&stop(63, &server.space.0, None, Some("s1")));
+    loop {
+        if let DaemonMessage::SubscriptionEnded(reply) = client.recv() {
+            assert_eq!(reply.request, RequestId(63));
+            assert_eq!(reply.terminal, None);
+            assert_eq!(reply.session.as_deref(), Some("s1"));
+            assert!(!reply.ended);
+            break;
+        }
+    }
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+}
+
+#[test]
+fn end_subscription_names_exactly_one_of_terminal_and_session() {
+    let server = start();
+    let term = agent(&server, AgentState::Working);
+    let mut client = watcher(&server);
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub);
+    let both = stop(64, &server.space.0, Some(&term), Some("s1"));
+    let neither = stop(65, &server.space.0, None, None);
+    for (request, message) in [(64, both), (65, neither)] {
+        client.send(&message);
+        expect_error(
+            &client,
+            request,
+            ErrorCode::InvalidRequest,
+            "name one terminal or one session",
+        );
+    }
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+}
+
+/// Every terminal with an agent status Describe can't reach says why, and no other does.
+#[test]
+fn the_listing_carries_describes_refusal() {
+    let server = start();
+    let apps = ["claude-code", "opencode", "antigravity", "codex", APP];
+    let terms: Vec<TermId> = apps
+        .into_iter()
+        .map(|app| {
+            let term = agent(&server, AgentState::Idle);
+            server.control.set_agent(
+                &term,
+                Some(AgentStatus {
+                    app: Some(app.to_owned()),
+                    ..AgentStatus::new(AgentState::Working)
+                }),
+            );
+            term
+        })
+        .collect();
+    let shell = server.spawn_terminal();
+    server.wait_listed(Path::new(&server.space.0));
+    server.wait_events(&server.space, |events| {
+        terms.iter().all(|term| {
+            events.iter().any(|event| {
+                event.payload.contains(&term.0) && event.payload.contains(r#""state":"working""#)
+            })
+        })
+    });
+
+    let mut client = WireClient::open(&server.socket).0;
+    let listed = watch_terminals(&mut client);
+    let refusal_of = |term: &TermId| {
+        let info = listed.terminals.iter().find(|info| info.id == *term);
+        info.unwrap().prompt_refusal.clone()
+    };
+    for (term, app) in terms.iter().zip(apps) {
+        let want = (app == "codex").then(|| describe_refusal(Some("codex")));
+        assert_eq!(refusal_of(term), want, "{app}");
+    }
+    assert_eq!(refusal_of(&shell), None);
+}
+
+fn stop(request: u64, space: &str, term: Option<&TermId>, session: Option<&str>) -> ClientMessage {
+    ClientMessage::EndSubscription(EndSubscription {
+        request: RequestId(request),
+        space: space.to_owned(),
+        terminal: term.cloned(),
+        session: session.map(str::to_owned),
+    })
 }
 
 #[test]
@@ -524,4 +628,249 @@ fn watch_terminals_answer_carries_subscribed() {
         Some(SubscriptionDelivery::Prompt)
     );
     assert_eq!(delivery_of(&answer, &shell), None);
+}
+
+/// The session OpenCode stamps and the title it gives it.
+const SESSION: &str = "ses_WIRE-377";
+const TITLE: &str = "Fix the build";
+
+/// A server whose OpenCode terminal shows `shown`, if any, and a channel of OpenCode's shared
+/// service working in the project folder.
+fn sessions() -> (PanelServer, Arc<FakeAgentInbox>, McpWire) {
+    let inbox = Arc::new(FakeAgentInbox::new());
+    let server = start_with(
+        ServeOptions::default().flush_interval,
+        Some(Arc::clone(&inbox)),
+    );
+    server.spawn_terminal();
+    server.wait_listed(Path::new(&server.space.0));
+    let caller = McpCaller {
+        agent_program: Some("opencode".to_owned()),
+        ..cwd_caller(&server)
+    };
+    let wire = McpWire::open(&server, caller, Era::Legacy);
+    (server, inbox, wire)
+}
+
+fn opencode(server: &PanelServer, shown: &str) -> TermId {
+    let term = agent(server, AgentState::Working);
+    server.control.set_title(&term, Some(shown.to_owned()));
+    server.control.set_agent(
+        &term,
+        Some(AgentStatus {
+            app: Some("opencode".to_owned()),
+            ..AgentStatus::new(AgentState::Working)
+        }),
+    );
+    server.wait_events(&server.space, |events| {
+        events
+            .iter()
+            .any(|event| event.topic == "agent.status" && event.payload.contains("opencode"))
+    });
+    term
+}
+
+fn subscribe_session(wire: &mut McpWire, inbox: &FakeAgentInbox, session: &str, title: &str) {
+    inbox.answer_checks(Ok(SessionFacts {
+        title: Some(title.to_owned()),
+    }));
+    let params = json!({
+        "name": "subscribe_events",
+        "arguments": {"topics": ["agent/*"]},
+        "_meta": {"ai.opencode/sessionID": session},
+    });
+    wire.send(&json!({"jsonrpc": "2.0", "id": "s-1", "method": "tools/call", "params": params}));
+    let reply = wire.recv();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+}
+
+fn rows(terminals: &Terminals) -> Vec<SessionInfo> {
+    terminals
+        .spaces
+        .iter()
+        .flat_map(|space| space.sessions.clone())
+        .collect()
+}
+
+/// Reads until a `terminals` push whose session rows satisfy `until`.
+fn push_of_rows(client: &WireClient, until: impl Fn(&[SessionInfo]) -> bool) -> Terminals {
+    loop {
+        if let DaemonMessage::Terminals(push) = client.recv() {
+            if push.request.is_none() && until(&rows(&push)) {
+                return push;
+            }
+        }
+    }
+}
+
+fn send_stop(
+    client: &mut WireClient,
+    space: &str,
+    terminal: Option<&TermId>,
+    session: Option<&str>,
+) {
+    client.send(&ClientMessage::EndSubscription(EndSubscription {
+        request: RequestId(9),
+        space: space.to_owned(),
+        terminal: terminal.cloned(),
+        session: session.map(str::to_owned),
+    }));
+}
+
+/// The `ended` of the reply to [`send_stop`], and the last listing before it.
+fn stopped(client: &WireClient) -> (bool, Option<Terminals>) {
+    let mut listing = None;
+    loop {
+        match client.recv() {
+            DaemonMessage::Terminals(push) => listing = Some(push),
+            DaemonMessage::SubscriptionEnded(reply) if reply.request == RequestId(9) => {
+                return (reply.ended, listing)
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn stops_a_session() {
+    let (server, inbox, mut wire) = sessions();
+    let mut client = watcher(&server);
+    subscribe_session(&mut wire, &inbox, SESSION, TITLE);
+    let row = rows(&push_of_rows(&client, |rows| rows.len() == 1)).remove(0);
+    assert_eq!(row.agent, "OpenCode");
+    assert_eq!(row.title.as_deref(), Some(TITLE));
+    assert!(!row.id.contains(SESSION));
+
+    send_stop(&mut client, &server.space.0, None, Some(&row.id));
+    let (ended, listing) = stopped(&client);
+    assert!(ended);
+    assert_eq!(rows(&listing.expect("no listing before the reply")), []);
+    assert!(server.delivery().subscriptions.is_empty());
+
+    // Linked to a terminal, the session has a mark there and no row, and stops by it.
+    let term = opencode(&server, &format!("OC | {TITLE}"));
+    subscribe_session(&mut wire, &inbox, SESSION, TITLE);
+    push_with(&client, &term, Some(SubscriptionDelivery::Inbox));
+    send_stop(&mut client, &server.space.0, Some(&term), None);
+    let (ended, listing) = stopped(&client);
+    assert!(ended);
+    let listing = listing.expect("no listing before the reply");
+    assert_eq!(delivery_of(&listing, &term), None);
+    assert!(server.delivery().subscriptions.is_empty());
+}
+
+#[test]
+fn stop_names_exactly_one() {
+    let (server, inbox, mut wire) = sessions();
+    let term = agent(&server, AgentState::Working);
+    let mut client = watcher(&server);
+    subscribe_session(&mut wire, &inbox, SESSION, TITLE);
+    let row = rows(&push_of_rows(&client, |rows| rows.len() == 1)).remove(0);
+    for (terminal, session) in [(Some(&term), Some(row.id.as_str())), (None, None)] {
+        send_stop(&mut client, &server.space.0, terminal, session);
+        expect_error(
+            &client,
+            9,
+            ErrorCode::InvalidRequest,
+            "name one terminal or one session",
+        );
+    }
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+}
+
+#[test]
+fn another_spaces_session_stays() {
+    let (server, inbox, mut wire) = sessions();
+    let other = ShortTempDir::new();
+    std::fs::create_dir_all(other.path().join(".git")).unwrap();
+    let elsewhere = server.spawn_terminal_in(other.path());
+    server.wait_listed(other.path());
+    subscribe_session(&mut wire, &inbox, SESSION, TITLE);
+    let id = {
+        let mut client = WireClient::open(&server.socket).0;
+        rows(&watch_terminals(&mut client)).remove(0).id
+    };
+
+    let space = other.path().to_str().unwrap().to_owned();
+    let mut client = WireClient::open(&server.socket).0;
+    client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(2),
+        space: space.clone(),
+    }));
+    loop {
+        if let DaemonMessage::Layout(layout) = client.recv() {
+            if layout.request == Some(RequestId(2)) {
+                break;
+            }
+        }
+    }
+    for id in [id.as_str(), "s999999"] {
+        send_stop(&mut client, &space, None, Some(id));
+        assert!(!stopped(&client).0, "{id}");
+    }
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+    drop(elsewhere);
+}
+
+#[test]
+fn session_rows_mark_the_list_stale() {
+    let (server, inbox, mut wire) = sessions();
+    let client = watcher(&server);
+    subscribe_session(&mut wire, &inbox, SESSION, "first title");
+    let first = rows(&push_of_rows(&client, |rows| rows.len() == 1)).remove(0);
+
+    // Only the title changes.
+    subscribe_session(&mut wire, &inbox, SESSION, TITLE);
+    let second = rows(&push_of_rows(&client, |rows| {
+        rows.iter().any(|row| row.title.as_deref() == Some(TITLE))
+    }))
+    .remove(0);
+    assert_eq!(second.id, first.id);
+
+    // Only the link changes: the row becomes a mark, and back.
+    let term = opencode(&server, &format!("OC | {TITLE}"));
+    let linked = push_of_rows(&client, |rows| rows.is_empty());
+    assert_eq!(
+        delivery_of(&linked, &term),
+        Some(SubscriptionDelivery::Inbox)
+    );
+    server
+        .control
+        .set_title(&term, Some("OC | another".to_owned()));
+    let unlinked = push_of_rows(&client, |rows| rows.len() == 1);
+    assert_eq!(delivery_of(&unlinked, &term), None);
+}
+
+#[test]
+fn route_change_is_pushed() {
+    let inbox = Arc::new(FakeAgentInbox::new());
+    let server = start_with(
+        ServeOptions::default().flush_interval,
+        Some(Arc::clone(&inbox)),
+    );
+    let term = agent(&server, AgentState::Working);
+    server.control.set_agent(
+        &term,
+        Some(AgentStatus {
+            app: Some("claude-code".to_owned()),
+            ..AgentStatus::new(AgentState::Working)
+        }),
+    );
+    let client = watcher(&server);
+    let caller = McpCaller {
+        agent_socket: Some("/scratch/claude.sock".to_owned()),
+        ..terminal_caller(&server, &term)
+    };
+    let mut sub = McpWire::open(&server, caller, Era::Legacy);
+    subscribe(&mut sub);
+    push_with(&client, &term, Some(SubscriptionDelivery::Inbox));
+
+    inbox.answer_deliveries(InboxOutcome::NotDelivered(NoInbox::Unavailable("connect")));
+    let mut emit_wire = emitter(&server);
+    emit(&mut emit_wire, "agent/one");
+    push_with(&client, &term, Some(SubscriptionDelivery::Prompt));
+
+    inbox.answer_deliveries(InboxOutcome::Written);
+    emit(&mut emit_wire, "agent/two");
+    push_with(&client, &term, Some(SubscriptionDelivery::Inbox));
 }

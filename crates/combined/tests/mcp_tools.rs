@@ -553,6 +553,8 @@ fn list_panels_lists_only_the_callers_space(era: Era) {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(other.to_str().unwrap().to_string()),
+            agent_socket: None,
+            agent_program: None,
         },
         era,
     );

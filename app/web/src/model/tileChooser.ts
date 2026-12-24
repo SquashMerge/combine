@@ -26,8 +26,8 @@ export function herdrOption(hasSpawnPort: boolean): ChooserOption {
 
 /**
  * The Describe option. Its reasons apply in order: no way to send a prompt, no live agent terminal
- * in the space, no remembered agent. The label is the terminal's name, with the host's when
- * more than one host is configured.
+ * in the space, no remembered agent, the daemon's refusal of that agent. The label is the
+ * terminal's name, with the host's when more than one host is configured.
  */
 export function describeOption(
   hasPromptPort: boolean,
@@ -42,6 +42,7 @@ export function describeOption(
   }
   if (lastAgent === null) return { enabled: false, reason: NO_FOCUSED_AGENT };
   const { terminal, session } = lastAgent;
+  if (terminal.promptRefusal !== null) return { enabled: false, reason: terminal.promptRefusal };
   const label = hostCount > 1 ? `${terminal.name} on ${hostName}` : terminal.name;
   return { enabled: true, agent: terminal, session, label };
 }

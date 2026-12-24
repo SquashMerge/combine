@@ -89,6 +89,11 @@ describe('parseHostsSnapshot', () => {
       (j: any) => (j.hosts[0].spaces[0].terminals[0].subscribed = 'push'),
     ],
     ['a boolean subscribed', (j: any) => (j.hosts[0].spaces[0].terminals[0].subscribed = true)],
+    ['missing promptRefusal', (j: any) => delete j.hosts[0].spaces[0].terminals[0].promptRefusal],
+    ['a numeric promptRefusal', (j: any) => (j.hosts[0].spaces[0].terminals[0].promptRefusal = 1)],
+    ['missing sessions', (j: any) => delete j.hosts[0].spaces[0].sessions],
+    ['a session without its id', (j: any) => delete j.hosts[1].spaces[0].sessions[0].id],
+    ['a session without its title', (j: any) => delete j.hosts[1].spaces[0].sessions[0].title],
     ['missing spacesLive', (j: any) => delete j.hosts[0].spacesLive],
     ['non-boolean spacesLive', (j: any) => (j.hosts[0].spacesLive = 'yes')],
     ['missing connectionNumber', (j: any) => delete j.hosts[0].connectionNumber],
@@ -141,8 +146,21 @@ describe('parseHostsSnapshot', () => {
     expect(parseHostsSnapshot(json).hosts[0]?.spaces[0]?.terminals[1]?.subscribed).toBe('stream');
     json.hosts[0].spaces[0].terminals[1].subscribed = 'push';
     expect(() => parseHostsSnapshot(json)).toThrow(
-      'snapshot.hosts[0].spaces[0].terminals[1].subscribed must be null, "prompt" or "stream"',
+      'snapshot.hosts[0].spaces[0].terminals[1].subscribed must be null, "prompt", "stream" or "inbox"',
     );
+  });
+
+  it('reads an inbox delivery, a prompt refusal and the sessions', () => {
+    const json = clone();
+    json.hosts[0].spaces[0].terminals[0].subscribed = 'inbox';
+    json.hosts[0].spaces[0].terminals[0].promptRefusal = 'why not';
+    const [mac, mini] = parseHostsSnapshot(json).hosts;
+    expect(mac?.spaces[0]?.terminals[0]).toMatchObject({ subscribed: 'inbox', promptRefusal: 'why not' });
+    expect(mac?.spaces[0]?.sessions).toEqual([]);
+    expect(mini?.spaces[0]?.sessions).toEqual([
+      { id: 's12', agent: 'OpenCode', title: 'Fix the build' },
+      { id: 's13', agent: 'OpenCode', title: null },
+    ]);
   });
 
   it("reads each space's name, which is required", () => {

@@ -158,6 +158,34 @@ fn a_multi_line_prompt_is_one_send_prompt_call() {
 }
 
 #[test]
+fn each_verified_program_is_typed_once() {
+    let server = start();
+    let terms: Vec<TermId> = ["claude-code", "opencode", "antigravity"]
+        .into_iter()
+        .map(|app| {
+            let term = server.spawn_terminal();
+            server.wait_listed(std::path::Path::new(&server.space.0));
+            server
+                .control
+                .set_agent(&term, status(Some(app), AgentState::Idle));
+            wait_agent(&server, &term);
+            term
+        })
+        .collect();
+    let mut client = WireClient::open(&server.socket).0;
+    let text = "line one\nline two\n\tindented line three";
+    for (request, term) in (1..).zip(&terms) {
+        client.send_prompt(RequestId(request), term.clone(), text);
+        expect_sent(reply(&client, request), PromptOutcome::Sent);
+    }
+    let prompts = server.control.prompts();
+    assert_eq!(prompts.len(), terms.len());
+    for (prompt, term) in prompts.iter().zip(&terms) {
+        assert_eq!((&prompt.term, prompt.text.as_str()), (term, text));
+    }
+}
+
+#[test]
 fn send_prompt_and_event_delivery_share_the_terminal_slot() {
     let server = start();
     let term = agent(&server, AgentState::Working);
@@ -234,7 +262,7 @@ fn refusals_type_nothing() {
     expect_error(
         reply(&client, 3),
         ErrorCode::NotSupported,
-        &combined::core::prompt_unverified_message(),
+        &combined::core::describe_refusal(Some("other-agent")),
     );
     client.send_prompt(RequestId(4), idle.clone(), "");
     expect_error(
@@ -410,7 +438,7 @@ fn a_closed_connection_leaves_the_prompt_running() {
     assert!(
         view.slots
             .iter()
-            .any(|slot| slot.terminal == term && !slot.cancelled),
+            .any(|slot| slot.terminal.as_ref() == Some(&term) && !slot.cancelled),
         "{view:?}"
     );
     drop(hold);

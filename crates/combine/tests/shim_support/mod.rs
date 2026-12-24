@@ -3,8 +3,10 @@
 //! in-process daemon `combined::testing::PanelServer` that `combined`'s own tests use.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -104,6 +106,32 @@ fn read_stderr(stderr: impl Read + Send + 'static, text: Arc<Mutex<String>>) -> 
     })
 }
 
+/// The command line that runs `command` as the child of a new `#!/bin/sh` script at `name`, so
+/// that `ps` shows the script with `args`. The script doesn't `exec`, so it stays the parent, and
+/// exits with the command's status.
+fn under_script(
+    server: &PanelServer,
+    name: &str,
+    args: &[&str],
+    command: Vec<String>,
+) -> Vec<String> {
+    static SCRIPTS: AtomicUsize = AtomicUsize::new(0);
+    let number = SCRIPTS.fetch_add(1, Ordering::Relaxed);
+    let script = server
+        .dir
+        .path()
+        .join(format!("ancestors/{number}"))
+        .join(name);
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    let words: Vec<String> = command.iter().map(|word| format!("'{word}'")).collect();
+    let body = format!("#!/bin/sh\n{}\nexit $?\n", words.join(" "));
+    std::fs::write(&script, body).unwrap();
+    // Run through `/bin/sh`: executing a file just written can fail while another test forks.
+    let mut line = vec!["/bin/sh".to_string(), script.to_str().unwrap().to_string()];
+    line.extend(args.iter().map(|arg| arg.to_string()));
+    line
+}
+
 /// A running `combine mcp`.
 pub struct Shim {
     child: Child,
@@ -119,21 +147,50 @@ pub struct Shim {
 impl Shim {
     /// Starts the binary with a cleared environment and only the values `env` names. Every path
     /// it is given must be inside the server's scratch dir.
+    ///
+    /// Its parent is a script named `hc`, where the shim stops looking for a shared service: a
+    /// test run from an agent's shell would otherwise find that agent's service above it.
     pub fn spawn(server: &PanelServer, env: ShimEnv) -> Shim {
+        Shim::spawn_under(server, env, &[])
+    }
+
+    /// [`Shim::spawn`] with more scripts between `hc` and the shim, outermost first, each a path
+    /// below the scratch dir and the arguments `ps` shows after it.
+    pub fn spawn_under(server: &PanelServer, env: ShimEnv, under: &[(&str, &[&str])]) -> Shim {
+        Shim::spawn_with(server, env, under, &[])
+    }
+
+    /// [`Shim::spawn_under`] with `vars` added to the cleared environment, as an agent's harness
+    /// sets them for its MCP server.
+    pub fn spawn_with(
+        server: &PanelServer,
+        env: ShimEnv,
+        under: &[(&str, &[&str])],
+        vars: &[(&str, &str)],
+    ) -> Shim {
         std::fs::create_dir_all(&env.home).unwrap();
         std::fs::create_dir_all(&env.cwd).unwrap();
         check_in_scratch(&env.home, &server.dir);
         check_in_scratch(&env.cwd, &server.dir);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_combine"));
-        command.arg("mcp");
+        let mut line = vec![env!("CARGO_BIN_EXE_combine").to_string(), "mcp".to_string()];
         if let Some(socket) = &env.socket {
             check_in_scratch(socket, &server.dir);
-            command.arg("--socket").arg(socket);
+            line.push("--socket".to_string());
+            line.push(socket.to_str().unwrap().to_string());
         }
+        for (name, args) in under.iter().rev() {
+            line = under_script(server, name, args, line);
+        }
+        line = under_script(server, "hc", &[], line);
+        let mut command = Command::new(&line[0]);
         command
+            .args(&line[1..])
+            // Its own group, so the scripts and the shim end together.
+            .process_group(0)
             .env_clear()
             .env("HOME", &env.home)
             .env("PWD", &env.cwd)
+            .envs(vars.iter().copied())
             .current_dir(&env.cwd);
         if let Some(id) = &env.terminal_id {
             command.env("HC_TERMINAL_ID", id);
@@ -357,8 +414,7 @@ impl Shim {
                 break status;
             }
             if Instant::now() >= deadline {
-                self.child.kill().unwrap();
-                self.child.wait().unwrap();
+                self.kill();
                 panic!(
                     "the shim was still running after {timeout:?}; stderr: {}",
                     self.stderr()
@@ -388,10 +444,26 @@ impl Shim {
     }
 }
 
+impl Shim {
+    /// Ends the shim and its scripts. Ending the outer script alone would leave the shim running.
+    fn kill(&mut self) {
+        // Once reaped, the group's number may be another's.
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        // SAFETY: the group is the child's own, and the child isn't reaped yet.
+        unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
+        let _ = self.child.wait();
+        // They end once the shim has closed its output.
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
 impl Drop for Shim {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill();
     }
 }
 

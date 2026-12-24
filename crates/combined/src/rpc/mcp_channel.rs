@@ -19,11 +19,11 @@ use tokio::sync::mpsc::Sender;
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
-    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind,
-    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics,
-    PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed,
-    TokenBucket, TopicList,
+    sample_lines_json, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
+    EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType,
+    Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
+    SubscribeRefusal, Subscribed, TokenBucket, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId};
@@ -237,6 +237,11 @@ impl McpLink {
     ) -> Option<SpaceId> {
         space_of(self.follows.as_ref()?)
             .filter(|now| now.0.starts_with('/') && *now != self.space())
+    }
+
+    /// The folder a stamped call of the channel has acted in instead of its space.
+    pub(super) fn visited(&self) -> Option<SpaceId> {
+        self.space.visited()
     }
 
     pub(super) fn move_to(&self, space: SpaceId) {
@@ -465,15 +470,10 @@ impl PanelApi for SpacePanels {
         &self,
         topic: &str,
         payload: &str,
-        terminal: Option<&TermId>,
+        source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
-        self.handle.emit_from_mcp(
-            self.conn,
-            self.space.get(),
-            topic,
-            payload,
-            terminal.cloned(),
-        )
+        self.handle
+            .emit_from_mcp(self.conn, self.space.get(), topic, payload, source.clone())
     }
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
@@ -525,19 +525,19 @@ impl PanelApi for SpacePanels {
 
     fn subscribe(
         &self,
-        terminal: &TermId,
+        source: &CallSource,
         patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.handle.subscribe(
             &self.space.get(),
             self.conn,
-            terminal.clone(),
+            source.clone(),
             patterns.to_vec(),
         )
     }
 
-    fn unsubscribe(&self, terminal: &TermId) -> Result<bool, PanelApiError> {
-        self.handle.unsubscribe(terminal.clone())
+    fn unsubscribe(&self, source: &CallSource) -> Result<bool, PanelApiError> {
+        self.handle.unsubscribe(source.clone())
     }
 
     fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
@@ -648,6 +648,9 @@ mod tests {
                 slot: None,
                 by: CallerMatch::Cwd,
                 terminal: None,
+                folder: None,
+                agent_socket: None,
+                agent_program: None,
             },
             McpOptions {
                 wait: Duration::from_millis(50),
@@ -702,7 +705,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: Option<&TermId>,
+            _: &CallSource,
         ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
             self.note(Ok(Ok(EventCursor { epoch: 7, seq: 1 })))
         }
@@ -729,6 +732,9 @@ mod tests {
                 slot: None,
                 by: CallerMatch::Terminal,
                 terminal: Some(TermId("hc:t1".to_string())),
+                folder: None,
+                agent_socket: None,
+                agent_program: None,
             },
             McpOptions {
                 wait: Duration::from_millis(50),

@@ -487,9 +487,10 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
             path: (*name).to_string(),
         })
         .collect();
-    // `panels/`'s own times change with a temp or dot folder too, which isn't reported. A panel
-    // folder or symlink the listing finds created or removed is, as the daemon lists it, and so
-    // are a listing that read all of `panels/` after one that didn't, or the other way, and a
+    // `panels/`'s own times change with a temp or dot folder too, so such a change alone doesn't
+    // report `panels`, only `panels/` (`PANELS_ENTRIES`). `panels` is reported for a panel
+    // folder or symlink the listing finds created or removed, as the daemon lists it, for a
+    // listing that read all of `panels/` after one that didn't, or the other way, and for a
     // folder checked both times that was removed or replaced.
     let both = || {
         now.folders.iter().filter_map(|now| {

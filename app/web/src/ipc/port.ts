@@ -29,7 +29,7 @@ import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
-import type { ActionSession, PromptOutcome } from '../model/terminalActions';
+import type { ActionSession, SubscriptionTarget, PromptOutcome } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
 
@@ -110,14 +110,14 @@ export interface TerminalActionPort {
     expected: ActionSession,
   ): Promise<void>;
   /**
-   * Ends the event subscription that types into a terminal; resolves `ended`, false when it had
-   * none, and rejects with TerminalActionError. `expected` binds the call to a session as it does
-   * for `endTerminal`.
+   * Ends the event subscription of a terminal, or of a session with no terminal; resolves
+   * `ended`, false when there was none, and rejects with TerminalActionError. `expected` binds
+   * the call to a session as it does for `endTerminal`.
    */
   endSubscription(
     hostId: HostId,
     space: string,
-    terminal: TermId,
+    target: SubscriptionTarget,
     expected: ActionSession,
   ): Promise<boolean>;
 }

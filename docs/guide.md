@@ -44,8 +44,8 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 ### Starting, ending and pasting
 
 - **Add a terminal to the space:** click `+` on the selected space in the rail (or run **Add terminal** from the command palette) to start a plain shell or a project terminal template from `.workspace/panels/<id>/panel.json`. The menu shows the exact `env`, `argv` and `cwd`; picking an entry approves and runs that exact definition.
-- **Ask an agent from a tile:** click a tile's `+` (or split) and pick **Describe…** to send a panel request directly to the last-focused running agent in that space.
-- **End or remove terminals:** open the command palette (`Cmd+K` on macOS, `Ctrl+K` on Linux) to run **End terminal…** on a running terminal, **Remove terminal** on an exited one, or **Stop events** on a terminal subscribed to space events.
+- **Ask an agent from a tile:** click a tile's `+` (or split) and pick **Describe…** to send a panel request directly to the last-focused running agent in that space. Combine types it into the terminal of Claude Code, OpenCode (`--standalone` too) or Antigravity; not Codex yet. For an agent it can't reach, **Describe…** is disabled and says why.
+- **End or remove terminals:** open the command palette (`Cmd+K` on macOS, `Ctrl+K` on Linux) to run **End terminal…** on a running terminal, **Remove terminal** on an exited one, or **Stop events** on a terminal or agent session subscribed to space events in the selected space.
 - **Image paste (macOS):** pasting an image with no plain text (`Cmd+V`, or `Ctrl+V` when the clipboard holds only an image) uploads it to that terminal's host folder and types the path into the terminal. On Linux there is no image paste and `Ctrl+V` always sends `^V`.
 - **Modified keys:** while a TUI enables kitty keyboard protocol flag 1, modified `Enter` (`Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`), modified `Tab`/`Backspace`, and `Escape` are sent in disambiguated form so agent TUIs can tell them apart from plain keys.
 
@@ -65,10 +65,14 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | Type | How it's created | What it draws |
 | --- | --- | --- |
 | **Mermaid diagram** | Agent (`show_diagram` or `create_panel`) or `.workspace/panels/` | Mermaid 12.1.0 diagrams rendered with Pele, checked headless by the daemon before display |
-| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with syntax-highlighted fenced code blocks |
+| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with tables, read-only task lists (`- [x]`), clickable `http(s)` URLs and syntax-highlighted fenced code blocks |
 | **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
+
+When an agent updates a Markdown note, the block you are reading stays where it is, and the blocks that changed get a bar on their left for 2 seconds. A note you left at the top stays at the top. Switch tabs or spaces and come back, and the note is where you left it, until you quit the app.
+
+To find text in a Markdown note, click the note and press `Cmd+F` (macOS) or `Ctrl+F` (Linux). Every match is marked, and the search starts from the part you are reading. Press `Enter` for the next match, `Shift+Enter` for the previous one, and `Escape` to close. The search ignores case. If the note changes while you search, the matches are updated and the note doesn't move.
 
 ### Working with tables
 
@@ -290,14 +294,33 @@ Register `combine mcp` per project (never user-global) as shown in [install.md](
 | **Panels** | `show_diagram`, `create_panel`, `update_panel`, `panel_status`, `list_panels`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, pop up scratch records tables/logs/charts, place or refresh plugin panels, and remove panels |
 | **Loaders & sources** | `run_loader`, `list_sources` | Test a loader in the sandbox against approved CLI sources and inspect which CLI and MCP sources exist on the host |
 | **Kinds** | `list_kinds`, `get_kind` | Discover built-in and installed kinds available in the space and read their definitions |
-| **Space events** | `emit_event`, `list_event_topics`, `subscribe_events`, `unsubscribe_events` | Coordinate across agents and panels on `agent/<name>` or plugin topics, and opt in to receiving matching events as terminal prompts |
+| **Space events** | `emit_event`, `list_event_topics`, `subscribe_events`, `unsubscribe_events` | Coordinate across agents and panels on `agent/<name>` or plugin topics, and opt in to receiving matching events (see [Events sent to agents](#events-sent-to-agents)) |
 
 Modern MCP clients (protocol `2026-07-28`) also receive:
 
 - **Built-in skills:** `skill://combine/panels/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/space-events/SKILL.md` and `skill://combine/plugins/SKILL.md` (with `references/view-language.md` and the record JSON schemas).
 - **Events extension:** `events/list`, `events/poll` and `events/stream` for polling or streaming space events without typing prompts into the terminal.
 
+A shared OpenCode or Codex service runs the agents of many terminals, so `combine mcp` doesn't trust the terminal ID it inherits from one, and matches that agent by its folder instead. An MCP server inside a Claude Code, Antigravity or `opencode --standalone` terminal is matched to the terminal.
+
 No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo panels, or space settings, or uninstall a plugin.
+
+### Events sent to agents
+
+An agent asks for a space's events with `subscribe_events`. What happens depends on the agent:
+
+| Agent | Events |
+| --- | --- |
+| Claude Code | Go to its session's inbox (macOS). When Combine can't use the inbox, or the session bypasses permission prompts, they are typed into its terminal. |
+| OpenCode | Queued in its session's inbox, when it runs OpenCode's shared service. Never typed. |
+| `opencode --standalone`, Antigravity | Refused. |
+| Codex | Refused for now. |
+
+You have nothing to set up for Claude Code, or for an OpenCode that runs its shared service. Combine adds no hook or plugin to either. For OpenCode, Combine reads OpenCode's own local service file and sends its password only to that service on the same machine.
+
+Claude Code doesn't answer when Combine writes to its inbox, so Combine can't tell that the agent read the events; Claude Code may hold them for your approval. It shows them as a message from another Claude session, labelled `[combine events]`. The agent doesn't need to reply to them.
+
+A terminal with a subscription has a mark in the rail that says which way events go. An OpenCode session that Combine can't match to a terminal has its own row under the space's terminals. To stop events, select the space and run **Stop events** from the command palette, or have the agent call `unsubscribe_events`. Subscriptions don't survive a daemon restart.
 
 ## Keyboard basics
 
@@ -305,6 +328,7 @@ No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo
 | --- | --- | --- |
 | **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions such as **Move panel to…** and **Move tile to…**, retry hosts, settings) |
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
+| **Markdown notes** | `Cmd+F` (macOS) / `Ctrl+F` (Linux) | Find text in the focused note (`Enter` / `Shift+Enter` for the next or previous match, `Escape` to close) |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
 | **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables, type-ahead also matches the first visible text column; in View lists, the first text in each item) |

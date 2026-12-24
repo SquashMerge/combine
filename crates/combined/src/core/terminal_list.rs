@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use combine_protocol::{
-    AgentInfo, AgentKind as WireKind, AgentState as WireState, BackendInfo, RequestId, SpaceInfo,
-    SpaceKind, SubscriptionDelivery, TermId, TerminalInfo, TerminalState, Terminals,
+    AgentInfo, AgentKind as WireKind, AgentState as WireState, BackendInfo, RequestId, SessionInfo,
+    SpaceInfo, SpaceKind, SubscriptionDelivery, TermId, TerminalInfo, TerminalState, Terminals,
 };
 
 use super::event_bus::{BuiltIn, BuiltInNote, StatusChange};
@@ -348,6 +348,17 @@ impl TerminalList {
             .and_then(|known| known.agent.as_ref())
     }
 
+    /// The running terminals whose agent reports `app`, each with its title.
+    pub fn titled<'a>(&'a self, app: &'a str) -> impl Iterator<Item = (&'a TermId, &'a str)> {
+        self.terminals
+            .iter()
+            .filter(move |info| {
+                info.state == TermState::Running
+                    && info.agent.as_ref().and_then(|agent| agent.app.as_deref()) == Some(app)
+            })
+            .filter_map(|info| Some((&info.id, info.title.as_deref()?)))
+    }
+
     /// The nearest listed space that is `cwd` or an ancestor of it, compared by path components.
     /// `None` for a relative `cwd`, one with a `..` component, or one under no listed space.
     pub fn space_for_cwd(&self, cwd: &str) -> Option<SpaceId> {
@@ -364,28 +375,43 @@ impl TerminalList {
             .max_by_key(|space| Path::new(&space.0).components().count())
     }
 
-    /// A full snapshot with no terminal subscribed: terminals in the backend's list order, and
-    /// the spaces that hold them sorted by ID. It is for reading spaces and for tests; what the
-    /// server sends goes through [`snapshot_subscribed`](Self::snapshot_subscribed).
+    /// A full snapshot with no terminal subscribed and no prompt refused: terminals in the
+    /// backend's list order, and the spaces that hold them sorted by ID. It is for reading
+    /// spaces and for tests; what the server sends goes through
+    /// [`snapshot_subscribed`](Self::snapshot_subscribed).
     pub fn snapshot(&self, request: Option<RequestId>) -> Terminals {
-        self.snapshot_subscribed(request, |_| None)
+        self.snapshot_subscribed(request, |_| None, |_| None, |_| Vec::new())
     }
 
     /// A full snapshot like [`snapshot`](Self::snapshot), each terminal carrying the delivery
-    /// `subscribed` names for it.
+    /// `subscribed` names for it, and one with an agent status the refusal `prompt_refusal` gives
+    /// for the `app` it reports. Each space carries the rows `sessions` names for it.
     pub fn snapshot_subscribed(
         &self,
         request: Option<RequestId>,
         subscribed: impl Fn(&TermId) -> Option<SubscriptionDelivery>,
+        prompt_refusal: impl Fn(Option<&str>) -> Option<String>,
+        sessions: impl Fn(&SpaceId) -> Vec<SessionInfo>,
     ) -> Terminals {
         Terminals {
             request,
             terminals: self
                 .terminals
                 .iter()
-                .map(|info| terminal_info(info, subscribed(&info.id)))
+                .map(|info| {
+                    let refusal = info
+                        .agent
+                        .as_ref()
+                        .and_then(|agent| prompt_refusal(agent.app.as_deref()));
+                    terminal_info(info, subscribed(&info.id), refusal)
+                })
                 .collect(),
-            spaces: self.spaces.spaces().iter().map(space_info).collect(),
+            spaces: self
+                .spaces
+                .spaces()
+                .iter()
+                .map(|space| space_info(space, sessions(&space.id)))
+                .collect(),
             backend: self.backend.clone(),
         }
     }
@@ -398,7 +424,11 @@ fn event_terminal(event: &TermEvent) -> &TermId {
     }
 }
 
-fn terminal_info(info: &TermInfo, subscribed: Option<SubscriptionDelivery>) -> TerminalInfo {
+fn terminal_info(
+    info: &TermInfo,
+    subscribed: Option<SubscriptionDelivery>,
+    prompt_refusal: Option<String>,
+) -> TerminalInfo {
     let (state, exit_code) = match info.state {
         TermState::Running => (TerminalState::Running, None),
         TermState::Exited { exit_code } => (TerminalState::Exited, exit_code),
@@ -415,6 +445,7 @@ fn terminal_info(info: &TermInfo, subscribed: Option<SubscriptionDelivery>) -> T
         title: info.title.clone(),
         agent: info.agent.as_ref().map(agent_info),
         subscribed,
+        prompt_refusal,
         name: terminal_name(info),
     }
 }
@@ -478,7 +509,7 @@ fn foreground_only(old: &TermInfo, new: &TermInfo) -> bool {
         && old.agent == new.agent
 }
 
-fn space_info(space: &Space) -> SpaceInfo {
+fn space_info(space: &Space, sessions: Vec<SessionInfo>) -> SpaceInfo {
     SpaceInfo {
         id: space.id.0.clone(),
         kind: match space.kind {
@@ -488,5 +519,6 @@ fn space_info(space: &Space) -> SpaceInfo {
         },
         terminals: space.terminals.clone(),
         name: space.name.clone(),
+        sessions,
     }
 }

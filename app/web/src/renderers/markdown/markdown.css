@@ -24,6 +24,25 @@
   color: var(--text-muted);
 }
 
+.combine-markdown ul > .combine-task-item {
+  list-style: none;
+}
+
+.combine-markdown ul > .combine-task-item > .combine-task,
+.combine-markdown ul > .combine-task-item > p:first-child > .combine-task {
+  display: inline-block;
+  width: 20px;
+  margin-left: -24px;
+}
+
+.combine-markdown .combine-task {
+  color: var(--text-muted);
+}
+
+.combine-markdown .combine-task--done {
+  color: var(--success);
+}
+
 .combine-markdown table {
   border-collapse: collapse;
 }
@@ -36,6 +55,29 @@
 
 .combine-markdown img {
   max-width: 100%;
+}
+
+/* A block a newer revision changed, for a moment. A bar and no more: it moves nothing and fades nothing. */
+.combine-markdown .combine-changed {
+  box-shadow: -3px 0 0 var(--surface), -6px 0 0 var(--purple);
+}
+
+/* Closer in, clear of the item's number. */
+.combine-markdown li.combine-changed {
+  box-shadow: -2px 0 0 var(--surface), -4px 0 0 var(--purple);
+}
+
+/* The item is marked for its own text, so its nested items cover the bar beside them. */
+.combine-markdown li.combine-changed > :is(ul, ol) {
+  box-shadow: -4px 0 0 var(--surface);
+}
+
+.combine-markdown tr.combine-changed {
+  box-shadow: none;
+}
+
+.combine-markdown tr.combine-changed > :first-child {
+  box-shadow: inset 3px 0 0 var(--purple);
 }
 
 .combine-markdown [data-combine-open-url] {
@@ -61,6 +103,8 @@
 .combine-markdown .hljs-type,
 .combine-markdown .hljs-literal,
 .combine-markdown .hljs-selector-tag,
+.combine-markdown .hljs-name,
+.combine-markdown .hljs-strong,
 .combine-markdown .hljs-section {
   font-weight: 600;
 }
@@ -71,8 +115,16 @@
 .combine-markdown .hljs-symbol,
 .combine-markdown .hljs-attr,
 .combine-markdown .hljs-attribute,
+.combine-markdown .hljs-selector-class,
+.combine-markdown .hljs-selector-id,
+.combine-markdown .hljs-code,
+.combine-markdown .hljs-link,
 .combine-markdown .hljs-title {
   color: var(--lavender);
+}
+
+.combine-markdown .hljs-emphasis {
+  font-style: italic;
 }
 
 .combine-markdown .hljs-addition {

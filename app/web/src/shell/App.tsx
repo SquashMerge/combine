@@ -44,6 +44,7 @@ import { FocusRequest } from '../panels/focusRequest';
 import type { RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
 import { fenceTerminalRefocus } from '../panels/terminalController';
 import { TerminalLookContext } from '../panels/terminalLookContext';
+import { keepMarkdownPlaces } from '../panels/markdownReader';
 import { keepPanelViews } from '../panels/panelViewMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
@@ -64,7 +65,13 @@ import { findViewRows, focusViewRowsControl, restoreViewRow, viewElementIsLive, 
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
-import { type ActionSession, type TerminalActionKind, actionSessionOf, sameSession } from '../model/terminalActions';
+import {
+  type ActionSession,
+  type SubscriptionTarget,
+  type TerminalActionKind,
+  actionSessionOf,
+  sameSession,
+} from '../model/terminalActions';
 import type { PluginPreview, PluginTarget } from '../model/pluginManagement';
 import { managementTarget, managementTargetIsCurrent } from '../model/spaceManagement';
 import {
@@ -102,7 +109,7 @@ import {
 import { addButtonOf, giveFocusTo } from './dialogFocus';
 import { MovePicker } from './MovePicker';
 import { offlineReason } from './offlineLayout';
-import type { PalettePanels } from './paletteEntries';
+import { type PalettePanels, sessionName } from './paletteEntries';
 import { Notices } from './Notices';
 import { PanelPicker } from './PanelPicker';
 import { SettingsDialog } from './SettingsDialog';
@@ -159,6 +166,32 @@ function errorText(cause: unknown): string {
 
 function findHostName(snapshot: HostsSnapshot | null, hostId: HostId): string {
   return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.name ?? hostId;
+}
+
+/**
+ * The subscription `target` names, as `space`'s live list has it now, with what to call it; null
+ * when the list no longer has one.
+ */
+function listedSubscription(
+  snapshot: HostsSnapshot | null,
+  space: SpaceKey,
+  target: SubscriptionTarget,
+): { name: string; session: ActionSession } | null {
+  if (typeof target === 'string') {
+    const listed = listedTerminal(snapshot, space, target);
+    if (listed === null || listed.terminal.subscribed === null) return null;
+    return { name: listed.terminal.name, session: listed.session };
+  }
+  for (const host of snapshot?.hosts ?? []) {
+    const session = actionSessionOf(host);
+    if (session === null) continue;
+    for (const listed of host.spaces) {
+      if (!sameSpace(listed.key, space)) continue;
+      const found = listed.sessions.find((candidate) => candidate.id === target.session);
+      if (found !== undefined) return { name: sessionName(found), session };
+    }
+  }
+  return null;
 }
 
 /** The host's connection number, which goes up with each new connection; null when it isn't listed. */
@@ -1054,11 +1087,12 @@ export function App({
     [patchSpace, persist],
   );
 
-  // A removed panel loses what its tables and lists kept, in memory and stored: a panel that takes
-  // its ID must not start from it.
+  // A removed panel loses what its tables and lists kept, in memory and stored, and where its Markdown
+  // was left: a panel that takes its ID must not start from it.
   useEffect(() => {
     if (viewStateKeep === null || selected === null || viewStateKeep.space !== spaceKeyId(selected)) return;
     keepPanelViews(selected.hostId, selected.path, viewStateKeep.ids);
+    keepMarkdownPlaces(selected.hostId, selected.path, viewStateKeep.ids);
     changeSpaceState(selected, (state) => Object.keys(state.viewState ?? {}).reduce(
       (next, panel) => viewStateKeep.ids.has(panel) ? next : withPanelView(next, panel, PANEL_VIEW_KEY, null),
       state,
@@ -2071,17 +2105,17 @@ export function App({
   // Sends the request and changes nothing: the mark and the entry go when the push reports
   // `subscribed: null`. No busy state, no focus move.
   const stopEvents = useCallback(
-    (space: SpaceKey, id: TermId, origin: ActionSession) => {
+    (space: SpaceKey, target: SubscriptionTarget, origin: ActionSession) => {
       if (terminalActionPort === undefined) return;
       if (terminalActionSpace === null || !sameSpace(terminalActionSpace, space)) return;
-      const listed = listedTerminal(snapshotRef.current, space, id);
-      if (listed === null || listed.terminal.subscribed === null) return;
+      const listed = listedSubscription(snapshotRef.current, space, target);
+      if (listed === null) return;
       if (!sameSession(listed.session, origin)) return;
       const spaceId = spaceKeyId(space);
       setPanelActionError(null);
-      terminalActionPort.endSubscription(space.hostId, space.path, id, listed.session).catch((cause: unknown) => {
+      terminalActionPort.endSubscription(space.hostId, space.path, target, listed.session).catch((cause: unknown) => {
         if (!mounted.current || selectedIdRef.current !== spaceId) return;
-        setPanelActionError(`Couldn't stop events for ${listed.terminal.name}: ${errorText(cause)}`);
+        setPanelActionError(`Couldn't stop events for ${listed.name}: ${errorText(cause)}`);
       });
     },
     [terminalActionPort, terminalActionSpace],

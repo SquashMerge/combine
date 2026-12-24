@@ -26,8 +26,9 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
 use crate::ports::{
-    CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoHostTrust, NoPluginHost,
-    NoSettings, PluginHost, ScratchStore, SettingsWatch, StreamRunner, TerminalBackend,
+    AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoAgentInbox,
+    NoHostTrust, NoPluginHost, NoSettings, PluginHost, ScratchStore, SettingsWatch, StreamRunner,
+    TerminalBackend,
 };
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
 use crate::wiring::ids::IdReservation;
@@ -89,6 +90,8 @@ pub struct PanelServerConfig {
     pub stream_limits: Option<StreamLimits>,
     /// The plugin helper; `None` manages nothing.
     pub plugin_host: Option<Arc<dyn PluginHost>>,
+    /// The agents' inboxes; `None` has none.
+    pub agent_inbox: Option<Arc<dyn AgentInbox>>,
 }
 
 impl Default for PanelServerConfig {
@@ -109,6 +112,7 @@ impl Default for PanelServerConfig {
             stream_lane: None,
             stream_limits: None,
             plugin_host: None,
+            agent_inbox: None,
         }
     }
 }
@@ -344,6 +348,8 @@ impl PanelServer {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(cwd.to_str().unwrap().to_string()),
+            agent_socket: None,
+            agent_program: None,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -456,6 +462,7 @@ fn launch_server(
     let stream_lane = config.stream_lane.clone();
     let stream_limits = config.stream_limits.clone();
     let plugin_host = config.plugin_host.clone();
+    let agent_inbox = config.agent_inbox.clone();
     let wall = fixtures.wall.clone();
     let scratch = fixtures.scratch.clone();
     let timing = config.timing;
@@ -502,6 +509,7 @@ fn launch_server(
             parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
             parts.scheduler = scheduler.unwrap_or_else(SchedulerSettings::production);
             parts.plugin_host = plugin_host.unwrap_or_else(|| Arc::new(NoPluginHost));
+            parts.agent_inbox = agent_inbox.unwrap_or_else(|| Arc::new(NoAgentInbox));
             parts.streams = Some(StreamParts {
                 runner: stream_runner.unwrap_or_else(|| Arc::new(FakeStreamRunner::new())),
                 lane: stream_lane.unwrap_or_else(|| Arc::new(ScriptedLinesEngine::new())),
