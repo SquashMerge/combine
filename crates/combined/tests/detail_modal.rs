@@ -5226,25 +5226,22 @@ fn place_in_later_tab(draw: &mut Draw, panel: &str, plugin: &str, request: u64) 
     });
 }
 
-/// A list with a checks panel in the later tab. Both tabs are on disk before
-/// the daemon starts, so no write of its own is being read back at a gesture.
-fn draw_with_a_later_follower(source: &str, pr: bool) -> Draw {
+/// A pull request list with a checks panel in the later tab. Both tabs are on
+/// disk before the daemon starts, so no write of its own is being read back at
+/// a gesture.
+fn draw_beside_a_later_follower() -> Draw {
     let trust = Arc::new(FixedHostTrust::new());
     install(&trust, "github");
     Draw::with_tabs(
         trust,
-        source,
+        "github@2/pull-requests",
         json!({}),
         json!({}),
         &[github_ref(7)],
-        pr,
+        true,
         None,
         Some(("checks", "github@2/checks")),
     )
-}
-
-fn draw_beside_a_later_follower() -> Draw {
-    draw_with_a_later_follower("github@2/pull-requests", true)
 }
 
 fn diff_page(path: &str, cursor: Option<&str>) -> Value {
@@ -5311,11 +5308,13 @@ fn a_hidden_tabs_detail_panel_lets_a_row_open_and_page_the_popup() {
 
 #[test]
 fn a_hidden_tabs_detail_panel_lets_a_related_link_open_and_page_the_popup() {
-    let mut draw = draw_with_a_later_follower("github@2/issues", false);
+    // A pull request link: the checks panel in the later tab is its follower, and
+    // the list is what makes the space agree on `selected_pr`.
+    let mut draw = draw_beside_a_later_follower();
     draw.tab = Some("main");
     let body = linked_record(
         &draw.value,
-        false,
+        true,
         json!([link("pull_request", github_ref(9))]),
         json!([]),
     );
