@@ -64,9 +64,9 @@ use crate::core::{
     ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
     PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
     PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
-    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
-    ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
-    ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
+    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, Responded,
+    ResultOutcome, ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport,
+    RunTicket, ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
     SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
     SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
     StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
@@ -75,7 +75,9 @@ use crate::core::{
     MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
 };
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
-use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
+use crate::mcp_server::{
+    id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan, RespondError,
+};
 use crate::model::{
     parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, HostSettings,
     LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId,
@@ -1524,6 +1526,10 @@ struct ClientAnswer {
 enum PanelAnswer {
     /// The answer to a close or remove, which becomes an error when the panel's scratch folder
     /// couldn't be deleted.
+    Responded(
+        oneshot::Sender<Result<Result<Responded, RespondError>, PanelApiError>>,
+        Result<Result<Responded, RespondError>, PanelApiError>,
+    ),
     Ended(
         SpaceId,
         oneshot::Sender<Result<PanelView, PanelApiError>>,
@@ -1598,6 +1604,7 @@ impl PanelAnswer {
             PanelAnswer::Unsubscribed(reply, result) => drop(reply.send(result)),
             PanelAnswer::PluginPanels(reply, result) => drop(reply.send(result)),
             PanelAnswer::Refreshed(reply, result) => drop(reply.send(result)),
+            PanelAnswer::Responded(reply, result) => drop(reply.send(result)),
         }
     }
 }
@@ -7142,6 +7149,7 @@ impl Server {
                 space,
                 create,
                 needs_placement,
+                creator,
                 reply,
             } => {
                 self.panels.add_space(&space, now);
@@ -7152,11 +7160,15 @@ impl Server {
                         space,
                         create,
                         needs_placement,
+                        creator,
                         reply,
                     });
                     return;
                 }
-                self.create_panel(space, create, needs_placement, reply)
+                self.create_panel(space, create, needs_placement, creator, reply)
+            }
+            PanelCall::Respond { space, args, reply } => {
+                PanelAnswer::Responded(reply, Ok(self.answer_requests(space, args)))
             }
             PanelCall::Update {
                 space,
@@ -7404,6 +7416,7 @@ impl Server {
         space: SpaceId,
         create: PanelCreate,
         needs_placement: bool,
+        creator: Option<TermId>,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
     ) -> PanelAnswer {
         let now = self.clock.now();
@@ -7446,6 +7459,7 @@ impl Server {
         if let Ok(outcome) = &result {
             if outcome.created {
                 self.place(&space, &outcome.view, needs_placement, now);
+                self.start_thread((space.clone(), outcome.view.id.clone()), creator);
                 if matches!(outcome.view.file.body, PanelBody::Plugin(_)) {
                     self.pending_creates.insert(
                         (space.clone(), outcome.view.id.clone()),
@@ -7746,12 +7760,13 @@ impl Server {
             space,
             create,
             needs_placement,
+            creator,
             reply,
         } = call
         else {
             return;
         };
-        let answer = self.create_panel(space, create, needs_placement, reply);
+        let answer = self.create_panel(space, create, needs_placement, creator, reply);
         self.panel_answers.push(answer);
         self.pump_panels();
     }
@@ -10298,6 +10313,7 @@ mod tests {
                                 content: String::new(),
                             },
                             false,
+                            None,
                             reply,
                         ) else {
                             unreachable!()
@@ -16930,6 +16946,7 @@ mod tests {
                             content: "# Static".to_owned(),
                         },
                         false,
+                        None,
                         reply,
                     );
                     assert!(matches!(answer, PanelAnswer::View(_, Ok(_))));
@@ -17015,6 +17032,7 @@ mod tests {
                         content: String::new(),
                     },
                     false,
+                    None,
                     reply,
                 );
                 let PanelAnswer::View(_, Err(error)) = answer else {
@@ -17355,6 +17373,7 @@ mod tests {
                     content: "x".to_owned(),
                 },
                 needs_placement: true,
+                creator: None,
                 reply,
             });
             assert!(rig.server.parked_create.is_some());
@@ -17443,6 +17462,7 @@ mod tests {
                     content: "# Temporary".to_owned(),
                 },
                 needs_placement: false,
+                creator: None,
                 reply,
             });
             rig.drain_panels().await;

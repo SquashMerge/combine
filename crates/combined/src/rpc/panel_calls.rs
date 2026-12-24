@@ -11,12 +11,12 @@ use crate::core::{
     CallSource, ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened,
     EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
     PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
-    Refreshed, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
+    Refreshed, Responded, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
     SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
-use crate::mcp_server::CancelKey;
+use crate::mcp_server::{CancelKey, RespondArgs, RespondError};
 use crate::model::{EventCursor, KindRef, SpaceId, SpaceLayout};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
@@ -28,7 +28,14 @@ pub enum PanelCall {
         /// An agent's create of a panel that goes in a tile: refused unless its placement
         /// names one.
         needs_placement: bool,
+        /// The proven terminal of the agent that asks.
+        creator: Option<TermId>,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
+    },
+    Respond {
+        space: SpaceId,
+        args: RespondArgs,
+        reply: oneshot::Sender<Result<Result<Responded, RespondError>, PanelApiError>>,
     },
     Layout {
         space: SpaceId,
@@ -266,6 +273,7 @@ impl PanelHandle {
             space: space.clone(),
             create,
             needs_placement: false,
+            creator: None,
             reply,
         })
     }
@@ -276,14 +284,25 @@ impl PanelHandle {
         &self,
         space: &SpaceId,
         create: PanelCreate,
+        creator: Option<TermId>,
     ) -> Result<PanelView, PanelApiError> {
         let needs_placement = create.body.renderer() != Some(Renderer::Records);
         self.call(|reply| PanelCall::Create {
             space: space.clone(),
             create,
             needs_placement,
+            creator,
             reply,
         })
+    }
+
+    pub fn respond(&self, space: &SpaceId, args: RespondArgs) -> Result<Responded, RespondError> {
+        self.call(|reply| PanelCall::Respond {
+            space: space.clone(),
+            args,
+            reply,
+        })
+        .map_err(RespondError::Panel)?
     }
 
     pub fn layout(&self, space: &SpaceId) -> Result<SpaceLayout, PanelApiError> {
@@ -654,6 +673,7 @@ impl PanelHandle {
             space: space.clone(),
             create,
             needs_placement: false,
+            creator: None,
             reply,
         })
         .await

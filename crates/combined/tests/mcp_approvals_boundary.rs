@@ -178,7 +178,7 @@ fn exercise_registry(
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 16, "live registry: {names:?}");
+    assert_eq!(tools.len(), 17, "live registry: {names:?}");
     approvals.unchanged("tools/list");
     wire.wait_kinds_loaded();
     approvals.unchanged("list_kinds poll");
@@ -319,6 +319,14 @@ fn exercise_registry(
     assert_eq!(kind["kind_hash"], issue_list["kind_hash"]);
 
     call("list_tiles", json!({}));
+    // No request was made on the panel, so there is nothing to answer.
+    let answered = wire.tool(
+        "respond",
+        json!({"panel": "d1", "requests": [1], "phase": "done"}),
+    );
+    assert_eq!(answered.code(), "unknown_request");
+    approvals.unchanged("respond");
+    covered.insert("respond");
 
     assert_eq!(covered, names);
     assert_no_approval_routes(wire, approvals);

@@ -2,22 +2,56 @@
 
 use std::sync::Arc;
 
-use combine_protocol::DroppedNotice;
+use combine_protocol::{DroppedNotice, TermId};
 
 use super::CancelKey;
 use crate::core::{
     CallSource, ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
     EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList,
     PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed,
-    SelectedPanelStatus, SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal,
-    StatusSelector, SubscribeRefusal, Subscribed, TopicList,
+    Responded, ResponsePhase, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
+    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::model::{EventCursor, KindRef, SpaceLayout};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
+/// One `respond` call, as the panel API takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RespondArgs {
+    pub panel: String,
+    pub requests: Vec<u64>,
+    pub phase: ResponsePhase,
+    pub text: Option<String>,
+    /// The caller's terminal, only when proven.
+    pub by: Option<TermId>,
+}
+
+/// Why a `respond` call changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RespondError {
+    Panel(PanelApiError),
+    UnknownRequest(u64),
+    RequestClosed(u64),
+    NotSent(u64),
+    ThreadFull,
+}
+
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
 pub trait PanelApi {
     fn create(&self, create: PanelCreate) -> Result<PanelView, PanelApiError>;
+    /// [`PanelApi::create`], naming the terminal that asks when that is proven: the new panel's
+    /// requests go to it.
+    fn create_by(
+        &self,
+        create: PanelCreate,
+        _creator: Option<TermId>,
+    ) -> Result<PanelView, PanelApiError> {
+        self.create(create)
+    }
+    /// Answers requests of a panel's thread.
+    fn respond(&self, _args: RespondArgs) -> Result<Responded, RespondError> {
+        Err(RespondError::Panel(PanelApiError::Stopped))
+    }
     /// The space's layout.
     fn layout(&self) -> Result<SpaceLayout, PanelApiError> {
         Err(PanelApiError::Stopped)
