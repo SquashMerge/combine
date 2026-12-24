@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { View } from '../../../src/renderers/view/View';
+import { COPY_CHARACTERS } from '../../../src/renderers/view/diffCopy';
 import { parseDiff } from '../../../src/renderers/view/diffModel';
 import type { ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 import { geometry } from '../../support/viewGeometry';
@@ -520,6 +521,109 @@ it('30: keeps the rows and chunks at a selection\'s ends mounted, and lets the b
   send.mockClear();
   fireEvent.click(lineRows()[0]!);
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+const numbered = (from: number, to: number, name = 'line') =>
+  Array.from({ length: to - from + 1 }, (_, i) => `${name} ${from + i}`);
+
+it('30: copies the lines between the ends that are no longer mounted, in one file', () => {
+  sizes();
+  render(show([file(0, 450)]));
+  const first = code(lineAt(0, 1)!);
+  select(first, code(lineAt(0, 3)!), 2);
+  scroll(28 + 435 * 18);
+  select(first, code(lineAt(0, 443)!), 2, 6);
+  expect(lineAt(0, 150)).toBeNull();
+  expect(copied(first)!.split('\n')).toEqual(['ne 1', ...numbered(2, 442), 'line 4']);
+  // Backwards, as a drag or Shift and an arrow key up make it.
+  select(code(lineAt(0, 443)!), first, 6, 2);
+  expect(copied(first)!.split('\n')).toEqual(['ne 1', ...numbered(2, 442), 'line 4']);
+});
+
+/** Selects from line 1 of the first file to line 5 of the last, with none between them mounted. */
+function acrossFiles(last: number) {
+  const first = code(lineAt(0, 1)!);
+  select(first, code(lineAt(0, 3)!));
+  scroll(top(row(last)) || 1e6);
+  scroll(top(row(last)));
+  select(first, code(lineAt(last, 5)!));
+  return copied(first)!.split('\n');
+}
+
+it('30: copies the files between the ends that are no longer mounted', () => {
+  sizes();
+  render(show(Array.from({ length: 8 }, (_, i) => file(i, 100, { patch: added(100, `file ${i} line`) }))));
+  scroll(7 * fileHeight);
+  scroll(0);
+  const text = acrossFiles(7);
+  expect(row(3)).toBeUndefined();
+  expect(text).toEqual([
+    ...Array.from({ length: 7 }, (_, i) => numbered(1, 100, `file ${i} line`)).flat(), ...numbered(1, 5, 'file 7 line'),
+  ]);
+});
+
+it('30: copies a folded file and steps not opened too, and marks lines the patch leaves out', () => {
+  sizes();
+  const hunks = ['@@ -1,2 +1,2 @@', ' a', '-b', '+c', '\\ No newline at end of file',
+    '@@ -20 +20 @@ total()', ' \td', '@@ -22 +22 @@', ' e', ''].join('\n');
+  render(show([
+    file(0, 3), file(1, 600, { patch: added(600, 'folded') }), file(2, 1, { patch: hunks, truncated: true }), file(3, 5),
+  ]));
+  expect(header(1).getAttribute('aria-expanded')).toBe('false');
+  const between = ['a', 'b', 'c', '⋯ 17 unchanged lines not shown', '\td', '⋯ 1 unchanged line not shown', 'e',
+    "⋯ Patch cut here. The rest of this file wasn't loaded."];
+  const expected = [...numbered(1, 3), ...numbered(1, 600, 'folded'), ...between, ...numbered(1, 5)];
+  select(code(lineAt(0, 1)!), code(lineAt(3, 5)!));
+  expect(copied(viewport())!.split('\n')).toEqual(expected);
+  // One step of two open: the rest is passed over too.
+  fireEvent.click(header(1));
+  expect(more(1)).not.toBeNull();
+  const first = code(lineAt(0, 1)!);
+  select(first, first);
+  scroll(top(row(3)));
+  scroll(top(row(3)));
+  select(first, code(lineAt(3, 5)!));
+  expect(copied(viewport())!.split('\n')).toEqual(expected);
+  // Nothing is missing within one line, or at either end.
+  select(code(lineAt(2, 20)!), code(lineAt(2, 20)!));
+  expect(copied(viewport())).toBe('\td');
+});
+
+it('30: copies the side the selection began on through files that are not mounted', () => {
+  geometry({ height: HEIGHT, width: 1_000, size: (_index, element) => laidOut(element) });
+  const pairs = (name: string) => ['@@ -1,40 +1,41 @@',
+    ...Array.from({ length: 40 }, (_, i) => [`-${name} old ${i + 1}`]).flat(),
+    ...Array.from({ length: 41 }, (_, i) => [`+${name} new ${i + 1}`]).flat(), ''].join('\n');
+  render(show(Array.from({ length: 8 }, (_, i) => file(i, 81, { patch: pairs(`f${i}`) }))));
+  const cell = (index: number, side: string, n: number) => row(index).querySelector(
+    `[data-${side}-line="${n}"] > .combine-view__diff-code[data-side="${side}"] > .combine-view__diff-text`)!;
+  for (const [side, count] of [['old', 40], ['new', 41]] as const) {
+    scroll(0);
+    const first = cell(0, side, 1);
+    select(first, first, 0, 1);
+    for (let pass = 0; pass < 3; pass += 1) scroll(row(7) === undefined ? 1e5 : top(row(7)));
+    act(() => {
+      document.getSelection()!.setBaseAndExtent(first, 0, cell(7, side, 2), cell(7, side, 2).childNodes.length);
+    });
+    expect(row(3)).toBeUndefined();
+    expect(copied(first)!.split('\n')).toEqual([
+      ...Array.from({ length: 7 }, (_, i) => numbered(1, count, `f${i} ${side}`)).flat(), ...numbered(1, 2, `f7 ${side}`),
+    ]);
+    act(() => {
+      document.getSelection()!.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+  }
+});
+
+it('30: stops a very long copy at the end of a file, and says so in it', () => {
+  sizes();
+  const wide = 'x'.repeat(COPY_CHARACTERS / 4);
+  render(show(Array.from({ length: 8 }, (_, i) => file(i, 1, { patch: `@@ -0,0 +1 @@\n+${wide}\n` }))));
+  select(code(lineAt(0, 1)!), code(lineAt(7, 1)!));
+  const text = copied(viewport())!.split('\n');
+  expect(text.slice(0, -1)).toEqual(Array(4).fill(wide));
+  expect(text.at(-1)).toBe('⋯ The selection is too long to copy whole. The rest was left out.');
 });
 
 it('30: keeps a control\'s click and keys from the row, but not Escape', () => {

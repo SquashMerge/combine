@@ -113,7 +113,7 @@ Each file has a header with its path, status and line counts. It stays at the to
 - **Long lines:** scroll them sideways, or turn on **Wrap long lines** in the toolbar.
 - **Changed files:** a wide panel lists the files as a tree beside the diff, and marks the one you are reading. Click a file to go to it. In a narrower panel, open the tree with the **Changed files** button at the left of the toolbar; a very narrow one has no room for it.
 - **Viewed:** press the dot at the right of a file's header or in the tree, or `V` on the file, once you have read it. The file folds and the dot becomes a tick. When the file changes, the tick goes and the file opens again. That includes a rebase onto a `main` that changed the same file. In a popup the ticks last until you quit Combine.
-- **Copying:** select code and copy it. Line numbers and signs are left out, and in two columns you get the side you started on. Select-all also picks up headers and notes, and only the lines near the screen.
+- **Copying:** select code and copy it. Line numbers and signs are left out, and in two columns you get the side you started on. A long selection holds every line between its ends, folded files too. A line starting with `⋯` stands for lines the diff doesn't have. Select-all also picks up headers and notes, and only the lines near the screen.
 - **Colour:** code is coloured by the file's type. It is added as you reach each part; extremely long lines stay plain, and code that begins partway through a comment or a string can be coloured wrongly.
 - **Coming back:** a panel showing a list of files remembers your place, what you folded or marked viewed, the wrap setting and whether the tree is open.
 

@@ -168,7 +168,8 @@ describe('the parser model', () => {
   });
 
   it.each([
-    ['an empty line in a hunk', ['@@ -1,2 +1,2 @@', ' a', '', ' b'], ['context 1:a | 1:a', 'plain ', 'plain  b']],
+    ['an empty line that is no context line', ['@@ -1,2 +1 @@', '-a', '+b', '', '-c'],
+      ['changed 1:a | _', 'changed _ | 1:b', 'plain ', 'plain -c']],
     ['an overrun on one side', ['@@ -1,1 +1,2 @@', '-a', '-b'], ['removed 1:a | _', 'plain -b']],
     ['a line after the counts', ['@@ -1 +1 @@', ' a', ' b', '--- c'], ['context 1:a | 1:a', 'plain  b', 'plain --- c']],
     ['a marker with no line', ['@@ -1 +1 @@', '\\ No newline at end of file'], ['plain \\ No newline at end of file']],
@@ -178,6 +179,13 @@ describe('the parser model', () => {
     ['a repeated header', ['diff --git a/x b/x', '--- a/x', '+++ b/x', '--- a/y'], ['plain --- a/y']],
   ])('19a: never drops %s', (_name, lines, expected) => {
     expect(rows(parse(...lines))).toEqual(expected);
+  });
+
+  it('19a: reads an empty line in a hunk as a blank context line, as diff.suppressBlankEmpty writes it', () => {
+    expect(rows(parse('@@ -1,5 +1,5 @@', ' a', '', '-b', '+c', ' d', '', '', 'index 1'))).toEqual([
+      'context 1:a | 1:a', 'context 2: | 2:', 'changed 3:b | _', 'changed _ | 3:c', 'context 4:d | 4:d', 'context 5: | 5:',
+      'plain ', 'plain index 1',
+    ]);
   });
 
   it('19a: starts the next section inside an unfinished hunk', () => {

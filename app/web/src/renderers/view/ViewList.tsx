@@ -5,6 +5,7 @@ import type { DiffView, LinePlace, RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
 import type { BoundDiff, BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
+import { useCopiedList } from './diffCopy';
 import {
   columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, isViewed, lastLine,
   lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openSteps, parsedFile, readUnstoredMarks, stepsFor, useSelectionEnds,
@@ -332,6 +333,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const mounted = Array.from({ length: to - from }, (_, index) => from + index);
   // Rows outside the window that stay mounted: the active one, and those holding a selection's ends.
   const held = useSelectionEnds(viewport, 'data-view-index', drawsDiffs);
+  useCopiedList(viewport, items);
   for (const index of [activeIndex, ...held]) {
     if (index < items.length && (index < from || index >= to) && !mounted.includes(index)) mounted.push(index);
   }
@@ -906,7 +908,9 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     line.offset -= scrolled;
     line.rowOffset -= scrolled;
     line.at = host.scrollTop;
-    const index = diffs.findIndex((found) => found.some((diff) => diffKey(diff) === line.key));
+    // Its own row first: a custom View can list one path twice.
+    const drawsIt = (found: typeof diffs[number] | undefined) => found?.some((diff) => diffKey(diff) === line.key) === true;
+    const index = drawsIt(diffs[line.index]) ? line.index : diffs.findIndex(drawsIt);
     const gone = () => {
       reading.current = null;
       hold.current = null;

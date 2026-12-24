@@ -181,6 +181,37 @@ async function copy(): Promise<Check> {
   };
 }
 
+/** From the first line to one far below in another file, through what is no longer mounted. */
+async function copyFar(): Promise<Check> {
+  const stage = await show(BARE, CROWD, false, NARROW);
+  const list = scroller(stage);
+  const text = () => all(stage, '.combine-view__diff-text');
+  const first = text()[0]!;
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(first, 0, first, first.childNodes.length);
+  await settle();
+  list.scrollTop = list.scrollHeight;
+  await settleLayout();
+  const last = text().at(-1)!;
+  selection.extend(last, last.childNodes.length);
+  await settle();
+  let written = '';
+  const event = new Event('copy', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clipboardData', { value: { setData: (_type: string, data: string) => { written = data; } } });
+  const from = performance.now();
+  first.dispatchEvent(event);
+  const ms = performance.now() - from;
+  selection.removeAllRanges();
+  const mounted = text().length;
+  const lines = written.split('\n').length;
+  return {
+    name: 'a selection through every file copies the lines that are not mounted',
+    pass: event.defaultPrevented && first.isConnected && written.startsWith(first.textContent!)
+      && written.endsWith(last.textContent!) && lines > 5 * mounted && ms < 1_000,
+    measured: { files: CROWD.length, mounted, lines, characters: written.length, ms },
+  };
+}
+
 async function sideways(): Promise<Check> {
   const stage = await show(BARE, RECORDS);
   const row = fileRow(stage, 0);
@@ -1165,7 +1196,7 @@ async function run() {
     () => colourHeights(WIDE, false), () => colourHeights(WIDE, true),
     lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), () => shiftClick(NARROW), () => shiftClick(WIDE),
     () => treeAt(1_200, true, 'two'), () => treeAt(800, false, 'one'), () => treeAt(600, null, 'one'),
-    follows, chosen, treeKeepsLine, ticksClear, namesFirst, () => treeInModal(NESTED, 'with many files'),
+    follows, chosen, treeKeepsLine, ticksClear, namesFirst, copyFar, () => treeInModal(NESTED, 'with many files'),
     () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
   ]) {
     try {

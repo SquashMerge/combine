@@ -7,9 +7,10 @@ import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { loadDiffColour } from '../lazy';
 import type { Colourer, Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
+import { useDiffCopy } from './diffCopy';
 import {
-  CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, countsOf, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
-  offsetWithin, openSteps, parsedFile, sizeOf, useDiffCopy, useLineKeys, useSelectionEnds, ViewedIcon,
+  BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, countsOf, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
+  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useLineKeys, useSelectionEnds, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
 import { CHUNK_ROWS, displayRows, parseDiff, STEP_ROWS } from './diffModel';
@@ -22,7 +23,6 @@ const FOLD_HEIGHT = 24;
 /** The advance of the 12px mono face, for what is sized before it is laid out. */
 const CHARACTER = 7.2;
 const LABEL_LENGTH = 300;
-const BINARY_NOTE = 'Binary file, contents not shown.';
 const WIDE_CHARACTER =
   /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]/u;
 
@@ -346,14 +346,6 @@ function useColours(
   return shown;
 }
 
-function rowsOf(file: DiffFile, binary: boolean, columns: Columns): DisplayRow[] {
-  const rows = displayRows(file, columns);
-  if (binary && !file.sections.some((section) => section.binary)) {
-    rows.unshift({ type: 'note', section: 0, side: null, text: BINARY_NOTE });
-  }
-  return rows;
-}
-
 export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: BoundDiff; path: string }) {
   const listed = useContext(DiffRowContext);
   const root = useRef<HTMLDivElement>(null);
@@ -436,7 +428,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     if (next !== undefined) setSizes({ of: rows, width, heights: next });
   });
   const held = useSelectionEnds(lines, 'data-chunk', !folded);
-  useDiffCopy();
+  useDiffCopy(root, node, count);
   // Filled in below, once the mounted chunks are known.
   const mounts: Chunk[] = [];
   const colours = useColours(folded ? null : file, node.path, node.old_path, lines, () => {

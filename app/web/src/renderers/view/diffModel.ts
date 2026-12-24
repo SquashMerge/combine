@@ -359,7 +359,9 @@ export function parseDiff(patch: string, truncated: boolean): DiffFile {
 
   /** Takes a line of the open hunk, or returns false for a line that doesn't fit its ranges. */
   const readBody = (current: OpenHunk, text: string, eol: Eol): boolean => {
-    const prefix = text[0];
+    // Git's diff.suppressBlankEmpty leaves out the space before a blank context line.
+    const blank = text === '' && current.old.remaining > 0 && current.new.remaining > 0;
+    const prefix = blank ? ' ' : text[0];
     const takesOld = prefix === ' ' || prefix === '-';
     const takesNew = prefix === ' ' || prefix === '+';
     if (!takesOld && !takesNew) return false;
