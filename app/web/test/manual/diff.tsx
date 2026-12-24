@@ -922,7 +922,8 @@ async function namesFirst(): Promise<Check> {
 
 /** A very narrow header cuts its counts before the Viewed button. */
 async function narrowHeader(): Promise<Check> {
-  const stage = await show(NAMED, [{ ...NESTED[0]!, additions: 12_345, deletions: 6_789, truncated: true }, NESTED[1]!], false, 240);
+  const view = { node: 'list', item: { ...FILE, truncated: '/truncated' } };
+  const stage = await show(view, [{ ...NESTED[0]!, additions: 12_345, deletions: 6_789, truncated: true }, NESTED[1]!], false, 240);
   const header = one(fileRow(stage, 0), 'h3');
   const viewed = one(header, '.combine-view__diff-viewed').getBoundingClientRect();
   const toggle = one(header, 'button');
