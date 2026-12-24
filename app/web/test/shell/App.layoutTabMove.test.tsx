@@ -194,6 +194,7 @@ describe('App layout tabs: a drop on a label', () => {
     const app = await mountApp();
     drag('p1', onLabel(1));
     expect(preview()?.style.width).toBe('80px');
+    expect(preview()?.getAttribute('data-zone')).toBe('label');
     await release(onLabel(1));
     const sent = mutations(app);
     expect(sent).toEqual([[{ op: 'move_panel', panel: 'p1', fromTile: 't1', toTile: 'r2', index: 0 }]]);

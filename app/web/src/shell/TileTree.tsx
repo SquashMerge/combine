@@ -718,7 +718,7 @@ export function TileTree({ layout, tab, strip, notice, relatedNotice, error, act
           {preview !== null && (
             <div
               className="tile-drop-preview"
-              data-zone={drag.drag.target?.zone}
+              data-zone={drag.drag.tab === null ? drag.drag.target?.zone : 'label'}
               data-holding={drag.drag.holding ? 'true' : undefined}
               style={preview}
             />

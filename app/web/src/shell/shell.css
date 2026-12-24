@@ -1125,6 +1125,11 @@ li[data-dimmed="true"] > .terminal-entry .name {
   background: var(--lavender);
 }
 
+/* Over a layout tab's label only the outline, so the tab's name stays readable. */
+.tile-drop-preview[data-zone="label"] {
+  background: transparent;
+}
+
 .tile-drop-preview[data-zone="tab"] {
   background: var(--lavender);
   border: 0;
