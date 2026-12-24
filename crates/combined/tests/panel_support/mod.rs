@@ -54,6 +54,16 @@ struct Hook {
 /// Writes a file as someone outside the daemon would.
 type OutsideWrite = Box<dyn Fn(&SpaceId, &str, Vec<u8>) + Send + Sync>;
 
+/// Whether `pattern`, in which one `*` stands for any text, names `path`.
+fn names(pattern: &str, path: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((before, after)) => path
+            .strip_prefix(before)
+            .is_some_and(|rest| rest.ends_with(after)),
+        None => pattern == path,
+    }
+}
+
 /// A file store with a one-shot hook: on the next read of a path it writes outside, as someone
 /// else would, either just before or just after the read. It wraps a [`MemoryFileStore`]
 /// ([`RacingStore::new`]) or the real [`FsFileStore`] ([`RacingStore::on_disk`]).
@@ -87,7 +97,7 @@ impl RacingStore {
     }
 
     /// The next read of `path` in `space` writes `bytes` outside, `when` told. The hook then
-    /// goes.
+    /// goes. One `*` in `path` stands for any name, such as the ID the daemon gives a panel.
     pub fn arm(&self, space: &SpaceId, path: &str, when: Race, bytes: Vec<u8>) {
         *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(Hook {
             space: space.clone(),
@@ -109,7 +119,7 @@ impl RacingStore {
         let mut hook = self.hook.lock().unwrap_or_else(PoisonError::into_inner);
         if hook
             .as_ref()
-            .is_some_and(|hook| &hook.space == space && hook.path == path)
+            .is_some_and(|hook| &hook.space == space && names(&hook.path, path))
         {
             hook.take()
         } else {
@@ -253,7 +263,7 @@ impl StallingStore {
     }
 
     /// The next `read` of `path` in `space` blocks in `recv`, not awaiting, until the returned
-    /// guard is released or dropped.
+    /// guard is released or dropped. One `*` in `path` stands for any name, here and below.
     pub fn stall(&self, space: &SpaceId, path: &str) -> Stall {
         self.arm_stall(StallKind::Read, space, path)
     }
@@ -342,9 +352,9 @@ impl StallingStore {
     fn block_if_stalled(&self, kind: StallKind, space: &SpaceId, path: &str) {
         let slot = {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            let at = slots
-                .iter()
-                .position(|slot| slot.kind == kind && &slot.space == space && slot.path == path);
+            let at = slots.iter().position(|slot| {
+                slot.kind == kind && &slot.space == space && names(&slot.path, path)
+            });
             at.map(|at| slots.remove(at))
         };
         if let Some(slot) = slot {
