@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { View } from '../../../src/renderers/view/View';
@@ -716,4 +718,24 @@ it('38: keeps the focus on its line, not its row number, across the change of co
   expect(label()).toContain('old line 2: old');
   wide(700);
   expect(label()).toBe(removed);
+});
+
+it('34: shows a file row\'s focus on its header, which covers the row, and on the diff without one', () => {
+  laid();
+  const css = readFileSync(resolve(import.meta.dirname, '../../../src/renderers/view/diff.css'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  // jsdom has no :focus-visible of its own, so an attribute stands for it.
+  const outlined = (element: Element) => [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+    .filter(([, , body]) => /outline:\s*2px solid var\(--lavender\)/.test(body!))
+    .some(([, selectors]) => selectors!.split(',').some((selector) => (
+      element.matches(selector.trim().replace(':focus-visible', '[data-focused]')))));
+  render(show([file(0), file(1)]));
+  row(0).dataset.focused = '';
+  const head = (index: number) => row(index).querySelector('h3')!;
+  expect([outlined(head(0)), outlined(head(1))]).toEqual([true, false]);
+  fireEvent.click(header(0));
+  expect(header(0).getAttribute('aria-expanded')).toBe('false');
+  expect(outlined(head(0))).toBe(true);
+  // One outline, not two: the row's own is taken off.
+  expect(css).toMatch(/\.combine-view__list-item\[data-file\]:focus-visible \{\s*outline-color: transparent;/);
 });

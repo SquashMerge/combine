@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { KindDraw } from '../../../src/panels/dataPanelMachine';
@@ -266,4 +268,41 @@ it('1: draws file names and patch text only as text, and the empty fallback when
   rerender(<View view={view} records={[]} nowMs={0} zone={0} />);
   expect(container.firstElementChild?.textContent).toBe('<b title="none">No files.</b>');
   expect(container.querySelector('.combine-view__diff')).toBeNull();
+});
+
+/** What `property` the stylesheet gives an element: by the selectors' weight, then their order. */
+function styled(element: Element, property: string): string | undefined {
+  const css = readFileSync(resolve(import.meta.dirname, '../../../src/renderers/view/diff.css'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  const weight = (selector: string) => (selector.replace(/:is\(([^,)]*)[^)]*\)/g, '$1')
+    .match(/\.[\w-]+|\[[^\]]*\]|:[\w-]+/g) ?? []).length;
+  let best = { weight: -1, value: undefined as string | undefined };
+  for (const [, selectors, body] of css.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+    const value = new RegExp(`(?:^|;)\\s*${property}:\\s*([^;]+)`).exec(body!)?.[1];
+    if (value === undefined) continue;
+    for (const selector of selectors!.split(/,(?![^(]*\))/).map((each) => each.trim())) {
+      if (element.matches(selector) && weight(selector) >= best.weight) best = { weight: weight(selector), value };
+    }
+  }
+  return best.value;
+}
+
+it.each([
+  ['a short line', 'same', 'line ending: CRLF → LF', '-same\r\n+same'],
+  ['a long line', 'long', 'line ending: CRLF → LF', `-${'long '.repeat(60)}\r\n+${'long '.repeat(60)}`],
+  ['a marked line', 'ab', 'invisible characters changed', '-ab\n+a\u200bb'],
+])('20b: keeps the new side of a chip row in its own column, with %s', (_name, _text, chip, pair) => {
+  const { container } = draw({ path: 'x', patch: `@@ -1 +1 @@\n${pair}\n` }, { width: 1_000 });
+  const row = container.querySelector<HTMLElement>('.combine-view__diff-row')!;
+  const code = row.querySelector('.combine-view__diff-code[data-side="new"]')!;
+  expect(row.querySelector('.combine-view__diff-chip')!.textContent).toBe(chip);
+  // Both are in the sixth column, so nothing is left for a seventh.
+  expect([styled(row.querySelector('.combine-view__diff-chip')!, 'grid-column'), styled(code, 'grid-column')])
+    .toEqual(['6', '6']);
+  // The code ends where the chip starts, wrapped or scrolled.
+  expect(row.style.getPropertyValue('--chip')).toBe(`calc(${chip.length}ch + 16px)`);
+  expect([styled(code, 'padding-inline-end'), styled(code, 'clip-path')])
+    .toEqual(['var(--chip)', 'inset(0 var(--chip) 0 0)']);
+  const old = row.querySelector('.combine-view__diff-code[data-side="old"]')!;
+  expect(styled(old, 'padding-inline-end')).toBeUndefined();
 });
