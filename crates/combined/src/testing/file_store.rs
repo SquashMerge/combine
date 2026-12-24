@@ -30,9 +30,12 @@ struct SpaceFiles {
     read_counts: BTreeMap<String, u64>,
     list_counts: BTreeMap<String, u64>,
     fail_next_write: Option<StoreError>,
+    /// Every write to the space fails with this until it is cleared.
+    write_error: Option<StoreError>,
     /// Every watch of the space fails with this until it is cleared.
     watch_error: Option<StoreError>,
     watch_count: u64,
+    unwatch_count: u64,
 }
 
 struct State {
@@ -121,6 +124,15 @@ impl MemoryFileStore {
             .fail_next_write = Some(error);
     }
 
+    /// While `error` is set, every write to `space` fails with it.
+    pub fn fail_writes(&self, space: &SpaceId, error: Option<StoreError>) {
+        self.state()
+            .spaces
+            .entry(space.clone())
+            .or_default()
+            .write_error = error;
+    }
+
     /// While `error` is set, every watch of `space` fails with it and the space is not watched.
     pub fn fail_watch(&self, space: &SpaceId, error: Option<StoreError>) {
         self.state()
@@ -136,6 +148,22 @@ impl MemoryFileStore {
             .spaces
             .get(space)
             .map_or(0, |entry| entry.watch_count)
+    }
+
+    /// How many times the space was asked to be unwatched.
+    pub fn unwatch_count(&self, space: &SpaceId) -> u64 {
+        self.state()
+            .spaces
+            .get(space)
+            .map_or(0, |entry| entry.unwatch_count)
+    }
+
+    /// Whether the space's changes are reported now.
+    pub fn is_watched(&self, space: &SpaceId) -> bool {
+        self.state()
+            .spaces
+            .get(space)
+            .is_some_and(|entry| entry.watched)
     }
 
     /// Replaces a file as someone else would, without the store's own bookkeeping, and queues a
@@ -299,7 +327,7 @@ impl FileStore for MemoryFileStore {
         }
         let mut state = self.state();
         let entry = state.spaces.entry(space.clone()).or_default();
-        if let Some(error) = entry.fail_next_write.take() {
+        if let Some(error) = entry.fail_next_write.take().or(entry.write_error.clone()) {
             return Err(error);
         }
         if entry.read_only && !self.fallback {
@@ -337,7 +365,7 @@ impl FileStore for MemoryFileStore {
         if entry.read_only {
             return Err(StoreError::ReadOnly(format!("{} is read-only", space.0)));
         }
-        if let Some(error) = entry.fail_next_write.take() {
+        if let Some(error) = entry.fail_next_write.take().or(entry.write_error.clone()) {
             return Err(error);
         }
         let hash = content_hash(&bytes);
@@ -438,10 +466,11 @@ impl FileStore for MemoryFileStore {
     }
 
     async fn unwatch(&self, space: &SpaceId) {
-        if let Some(entry) = self.state().spaces.get_mut(space) {
-            if std::mem::take(&mut entry.watched) {
-                entry.unreported = Some(BTreeSet::new());
-            }
+        let mut state = self.state();
+        let entry = state.spaces.entry(space.clone()).or_default();
+        entry.unwatch_count += 1;
+        if std::mem::take(&mut entry.watched) {
+            entry.unreported = Some(BTreeSet::new());
         }
     }
 

@@ -2392,6 +2392,20 @@ impl SpaceState {
         bump(&mut self.debounce, id, now);
     }
 
+    /// Asks for the panel folder and every known panel now, where a change waits to settle.
+    fn reread(&mut self, out: &mut Out, now: Millis) {
+        self.on_change(PANELS_DIR, now);
+        self.relist_debounce = None;
+        self.relist_at = None;
+        out.effects.push(PanelEffect::ListWorkspace {
+            space: self.id.clone(),
+        });
+        for id in std::mem::take(&mut self.debounce).into_keys() {
+            self.reread_at.remove(&id);
+            self.request_read(out, &id);
+        }
+    }
+
     fn on_listing(
         &mut self,
         out: &mut Out,
@@ -3211,6 +3225,12 @@ impl PanelStore {
         if let Some(state) = self.spaces.get_mut(space) {
             state.on_change(path, now);
         }
+    }
+
+    /// Reads the space's panels again at once: nothing reported its changes for a while.
+    pub fn reread(&mut self, space: &SpaceId, now: Millis) {
+        self.in_space(space, |state, out| state.reread(out, now));
+        self.finish();
     }
 
     pub fn apply_listing(

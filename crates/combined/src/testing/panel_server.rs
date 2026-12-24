@@ -26,9 +26,9 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
 use crate::ports::{
-    AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoAgentInbox,
-    NoHostTrust, NoPluginHost, NoSettings, PluginHost, ScratchStore, SettingsWatch, StreamRunner,
-    TerminalBackend,
+    AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, Monotonic,
+    NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PluginHost, ScratchStore, SettingsWatch,
+    StreamRunner, TerminalBackend,
 };
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
 use crate::wiring::ids::IdReservation;
@@ -92,6 +92,8 @@ pub struct PanelServerConfig {
     pub plugin_host: Option<Arc<dyn PluginHost>>,
     /// The agents' inboxes; `None` has none.
     pub agent_inbox: Option<Arc<dyn AgentInbox>>,
+    /// Times how long a space has been unused; `None` is the server's own clock.
+    pub unused_clock: Option<Arc<dyn Monotonic>>,
 }
 
 impl Default for PanelServerConfig {
@@ -113,6 +115,7 @@ impl Default for PanelServerConfig {
             stream_limits: None,
             plugin_host: None,
             agent_inbox: None,
+            unused_clock: None,
         }
     }
 }
@@ -463,6 +466,7 @@ fn launch_server(
     let stream_limits = config.stream_limits.clone();
     let plugin_host = config.plugin_host.clone();
     let agent_inbox = config.agent_inbox.clone();
+    let unused_clock = config.unused_clock.clone();
     let wall = fixtures.wall.clone();
     let scratch = fixtures.scratch.clone();
     let timing = config.timing;
@@ -506,6 +510,9 @@ fn launch_server(
             .unwrap();
             parts.caller_identity = Some(callers);
             parts.mcp_audit = audit;
+            if let Some(clock) = unused_clock {
+                parts.unused_clock = clock;
+            }
             parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
             parts.scheduler = scheduler.unwrap_or_else(SchedulerSettings::production);
             parts.plugin_host = plugin_host.unwrap_or_else(|| Arc::new(NoPluginHost));

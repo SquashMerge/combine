@@ -208,6 +208,7 @@ enum StallKind {
     Write,
     Landed,
     Watch,
+    Unwatch,
 }
 
 struct StallSlot {
@@ -283,6 +284,11 @@ impl StallingStore {
     /// the memory store, so its watch count doesn't move until it is released.
     pub fn stall_watch(&self, space: &SpaceId) -> Stall {
         self.arm_stall(StallKind::Watch, space, "")
+    }
+
+    /// As [`StallingStore::stall_watch`], for the next `unwatch` of `space`.
+    pub fn stall_unwatch(&self, space: &SpaceId) -> Stall {
+        self.arm_stall(StallKind::Unwatch, space, "")
     }
 
     fn arm_stall(&self, kind: StallKind, space: &SpaceId, path: &str) -> Stall {
@@ -415,6 +421,7 @@ impl FileStore for StallingStore {
     }
 
     async fn unwatch(&self, space: &SpaceId) {
+        self.block_if_stalled(StallKind::Unwatch, space, "");
         self.inner.unwatch(space).await;
     }
 
