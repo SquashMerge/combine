@@ -2896,6 +2896,25 @@ mod tests {
         }
     }
 
+    /// Each check drops the notes of every space, watched or not: a `.workspace/` read while its
+    /// space wasn't watched and gone since causes no report when the space is watched again, as
+    /// its caller reads it then.
+    #[test]
+    fn a_check_drops_the_notes_of_a_space_that_is_not_watched() {
+        let mut idle = idle(Box::new(folder_id), |_| {});
+        let space = idle.space.clone();
+        idle.watcher.watch(&space).unwrap();
+        assert!(idle.polled().is_empty());
+        idle.watcher.unwatch(&space);
+        drop(idle.watcher.shared.used.start(&space));
+        std::fs::remove_dir_all(&idle.workspace).unwrap();
+        assert!(idle.polled().is_empty(), "checked while unwatched");
+        assert!(idle.watcher.shared.used.lock().is_empty());
+
+        idle.watcher.watch(&space).unwrap();
+        assert!(idle.polled().is_empty(), "reported on the return");
+    }
+
     /// notify refuses a missing folder, and the folder appears before the refusal is looked
     /// into: it is there to be watched, so that is no failure.
     #[test]
