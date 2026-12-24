@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/r
 import { ACTIVE_TERMINAL_TAB, terminalTabId } from '../../src/model/terminalTabs';
 import '../../src/renderers/records/render';
 import { App } from '../../src/shell/App';
+import { shortcutLabel } from '../../src/shell/platform';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -172,6 +173,48 @@ function tabEntries(): string[] {
   fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
   return labels;
 }
+
+const strip = () => screen.getByRole('tablist', { name: 'Tabs of this space' });
+const stripTab = (name: string) => within(strip()).getByRole('tab', { name });
+const closeTabButton = (name: string) => screen.getByRole('button', { name: `Close tab ${name}` }) as HTMLButtonElement;
+const newTabButton = () => screen.getByRole('button', { name: 'New tab' }) as HTMLButtonElement;
+const question = () => screen.queryByRole('alertdialog');
+const notices = () => [...document.querySelectorAll('.layout-notice')].map((node) => node.textContent);
+
+async function press(element: Element, detail = 1) {
+  fireEvent.click(element, { detail });
+  await act(async () => {});
+}
+
+/** The daemon's reply to the last change sent: the layout that holds it. */
+async function reply(app: Mounted, tabs: LayoutTab[], revision = '2') {
+  // Watches and changes take request IDs in turn.
+  const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+  act(() => app.layoutPort.push(HOST_A, layoutOf(tabs, revision), String(request) as DecimalU64));
+  await act(async () => {});
+}
+
+/** The tab an `add_tab` sent makes, as the daemon makes it. */
+function added(app: Mounted): LayoutTab {
+  const op = mutations(app).flat().find((candidate) => candidate.op === 'add_tab');
+  if (op?.op !== 'add_tab') throw new Error('no add_tab sent');
+  return layoutTab(op.newTab, tile(op.newTile, [ACTIVE_TERMINAL_TAB]));
+}
+
+async function goOffline(app: Mounted) {
+  act(() => app.hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 }));
+  act(() => app.layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+  await act(async () => {});
+}
+
+function fieldOutsideTiles(): HTMLInputElement {
+  const input = document.createElement('input');
+  document.body.append(input);
+  act(() => input.focus());
+  return input;
+}
+
+const renameField = () => screen.queryByRole('textbox', { name: 'Tab name' }) as HTMLInputElement | null;
 
 const drawnTiles = () => [...document.querySelectorAll('[data-tile-id]')].map((node) => node.getAttribute('data-tile-id'));
 const focusedTile = () =>
@@ -539,7 +582,17 @@ describe('App layout tabs: work that finishes after a switch', () => {
     expect(mutations(app)).toEqual([]);
   });
 
-  it('the palette\'s add panel entry and close entry act on the shown tab', async () => {
+  it('the palette\'s add panel entry acts on the shown tab', async () => {
+    const app = await mountApp({ state: stored({ shownTab: 'lt-1', focusedTile: 'r2' }) });
+    openPalette();
+    await choose('Add panel…');
+    const chooser = screen.getByRole('dialog', { name: 'Add to this tile' });
+    fireEvent.click(chooser.querySelector('[data-chooser-option="terminal:term-2"]') as HTMLElement, { detail: 1 });
+    await act(async () => {});
+    expect(mutations(app)).toEqual([[{ op: 'add_panel', panel: pin('term-2'), tile: 'r2' }]]);
+  });
+
+  it('the palette\'s close entry acts on the shown tab', async () => {
     const app = await mountApp({
       tabs: [layoutTab('main', tile('t1', [pin('term-1')])), layoutTab('lt-1', tile('r1', [pin('term-1')]))],
       state: stored({ shownTab: 'lt-1' }),
@@ -634,11 +687,321 @@ describe('App layout tabs: a detail popup still pending', () => {
     expect(screen.queryByTestId('detail-modal')).toBeNull();
   });
 
+  it('never opens after a click on another tab', async () => {
+    const { app, owner } = await clickRow();
+    fireEvent.click(stripTab('Tab 2'), { detail: 1 });
+    await act(async () => {});
+    await answer(app, owner);
+    expect(screen.queryByTestId('detail-modal')).toBeNull();
+  });
+
   it('never opens after the shown tab is closed elsewhere', async () => {
     const { app, owner } = await clickRow();
     // The panel moved to the tab left, so only the closed tab ends the popup.
     await push(app, [layoutTab('lt-1', tile('r1', ['a']))]);
     await answer(app, owner);
     expect(screen.queryByTestId('detail-modal')).toBeNull();
+  });
+});
+
+describe('App layout tabs: the strip', () => {
+  /** A terminal in `main`, another in `Review`. */
+  const TERMS = [layoutTab('main', tile('t1', [pin('term-1')])), layoutTab('lt-1', tile('r1', [pin('term-2')]), 'Review')];
+
+  it('a click on a tab takes the focus and the input of the terminal another viewer holds, as a space click', async () => {
+    for (const detail of [1, 0]) {
+      const app = await mountApp({ tabs: TERMS });
+      await goLive(await streams(app, 1), 7);
+      await press(stripTab('Review'), detail);
+      expect(drawnTiles()).toEqual(['r1']);
+      const second = await streams(app, 2);
+      await goLive(second, 8, 99);
+      expect(app.fake.instances.at(-1)?.focused).toBe(true);
+      expect(second.sent.filter((command) => command.op === 'requestOwnership')).toHaveLength(1);
+      cleanup();
+    }
+  });
+
+  it('a click on the shown tab takes the input too', async () => {
+    const app = await mountApp({ tabs: TERMS });
+    const stream = await streams(app, 1);
+    await goLive(stream, 8, 99);
+    expect(stream.sent.filter((command) => command.op === 'requestOwnership')).toEqual([]);
+    await press(stripTab('Tab 1'));
+    expect(app.fake.instances.at(-1)?.focused).toBe(true);
+    expect(stream.sent.filter((command) => command.op === 'requestOwnership')).toHaveLength(1);
+  });
+
+  it('a click on a tab that shows no terminal leaves the focus on its label', async () => {
+    await mountApp();
+    await press(stripTab('Review'));
+    expect(document.activeElement).toBe(stripTab('Review'));
+    expect(stripTab('Review').getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('.layout-tab-panel')?.getAttribute('aria-labelledby')).toBe(stripTab('Review').id);
+  });
+
+  it('a palette switch whose focus went with the old tab puts it on the shown label', async () => {
+    await mountApp();
+    act(() => inTile('t1').getByRole('tab', { name: 'p1' }).focus());
+    await goToTab('Review');
+    expect(document.activeElement).toBe(stripTab('Review'));
+  });
+
+  it('another window closing the shown tab shows the neighbour with a notice and takes no focus', async () => {
+    const app = await mountApp({ tabs: TERMS });
+    await goLive(await streams(app, 1), 7);
+    act(() => inTile('t1').getAllByRole('button')[0]!.focus());
+    await push(app, [TERMS[1]!]);
+    expect(drawnTiles()).toEqual(['r1']);
+    expect(notices()).toEqual(['Tab 1 was closed in another window or by a file change. Showing Review.']);
+    expect(document.activeElement).toBe(document.body);
+    await goLive(await streams(app, 2), 8);
+    expect(app.fake.instances.map((instance) => instance.focused)).not.toContain(true);
+  });
+
+  it('a field outside the tiles keeps the focus when the shown tab goes', async () => {
+    const app = await mountApp();
+    const input = fieldOutsideTiles();
+    await push(app, [REVIEW]);
+    expect(drawnTiles()).toEqual(['r1', 'r2']);
+    expect(document.activeElement).toBe(input);
+    input.remove();
+  });
+
+  it('a rename and a close question end, with nothing sent, when their tab is closed elsewhere', async () => {
+    const app = await mountApp();
+    fireEvent.doubleClick(stripTab('Tab 1'));
+    expect(renameField()).not.toBeNull();
+    await push(app, [REVIEW]);
+    expect(renameField()).toBeNull();
+    await push(app, TWO, '3');
+    await press(closeTabButton('Review'));
+    expect(question()).not.toBeNull();
+    await push(app, [MAIN], '4');
+    expect(question()).toBeNull();
+    expect(mutations(app)).toEqual([]);
+  });
+
+  it('offline, tabs switch and the choice is stored, and nothing changes them', async () => {
+    const app = await mountApp();
+    await goOffline(app);
+    await press(stripTab('Review'));
+    expect(drawnTiles()).toEqual(['r1', 'r2']);
+    expect(written(app)?.shownTab).toBe('lt-1');
+    expect(newTabButton().disabled).toBe(true);
+    expect(newTabButton().title).toBe('Reconnecting');
+    expect(closeTabButton('Review').disabled).toBe(true);
+    fireEvent.keyDown(stripTab('Review'), { key: 'F2' });
+    fireEvent.keyDown(stripTab('Review'), { key: 'Delete' });
+    expect(renameField()).toBeNull();
+    expect(question()).toBeNull();
+    openPalette();
+    expect(optionNamed('Go to tab: Tab 1')).toBeDefined();
+    for (const name of ['New tab', 'Rename tab…', 'Close tab…']) expect(optionNamed(name)).toBeUndefined();
+  });
+
+  it('a reconnect after an offline switch to a tab since closed shows that tab\'s neighbour', async () => {
+    const third = layoutTab('lt-2', tile('n1'));
+    const app = await mountApp({ tabs: [MAIN, REVIEW, third] });
+    await goOffline(app);
+    await press(stripTab('Review'));
+    act(() => app.hostsPort.setConnection('mac', { kind: 'connected' }));
+    await waitFor(() => expect(app.layoutPort.calls.filter((call) => call.kind === 'watch')).toHaveLength(2));
+    await push(app, [MAIN, third]);
+    expect(drawnTiles()).toEqual(['n1']);
+  });
+
+  it('a rename and a question close, with nothing sent, when the layout goes offline', async () => {
+    const app = await mountApp();
+    fireEvent.doubleClick(stripTab('Tab 1'));
+    fireEvent.change(renameField()!, { target: { value: 'Work' } });
+    await goOffline(app);
+    expect(renameField()).toBeNull();
+    act(() => app.hostsPort.setConnection('mac', { kind: 'connected' }));
+    await waitFor(() => expect(app.layoutPort.calls.filter((call) => call.kind === 'watch')).toHaveLength(2));
+    await push(app, TWO);
+    await press(closeTabButton('Tab 1'));
+    expect(question()).not.toBeNull();
+    await goOffline(app);
+    expect(question()).toBeNull();
+    expect(mutations(app)).toEqual([]);
+  });
+
+  it('closing asks for a data panel or a pinned terminal, and closes anything else at once', async () => {
+    const follow = layoutTab('lt-2', tile('f1', [ACTIVE_TERMINAL_TAB]), 'Follow');
+    const pinned = layoutTab('lt-3', tile('q1', [pin('term-1')]), 'Pinned');
+    const app = await mountApp({ tabs: [MAIN, follow, pinned] });
+    await press(closeTabButton('Follow'));
+    expect(question()).toBeNull();
+    expect(mutations(app)).toEqual([[{ op: 'close_tab', tab: 'lt-2' }]]);
+    await reply(app, [MAIN, pinned]);
+    await press(closeTabButton('Pinned'));
+    expect(question()?.textContent).toContain(
+      'Its terminal keeps running. The tab goes away in every window that shows this space.');
+    await press(screen.getByRole('button', { name: 'Cancel' }));
+    await press(closeTabButton('Tab 1'));
+    expect(screen.getByRole('alertdialog').textContent).toContain('Close Tab 1?');
+    expect(question()?.textContent).toContain(
+      `Closing it takes 2 panels off the screen. You can show them again from ${shortcutLabel('K')}.`);
+    expect(mutations(app)).toHaveLength(1);
+    await press(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Close tab' }));
+    expect(mutations(app).at(-1)).toEqual([{ op: 'close_tab', tab: 'main' }]);
+  });
+
+  it('the question goes when a panel joins its tab', async () => {
+    const app = await mountApp();
+    await press(closeTabButton('Review'));
+    expect(screen.getByRole('alertdialog').textContent).toContain('Close tab "Review"?');
+    const grown = layoutTab('lt-1', split(tile('r1', ['p3']), tile('r2', ['p4']), 0.75), 'Review');
+    await push(app, [MAIN, grown]);
+    expect(question()).toBeNull();
+    expect(mutations(app)).toEqual([]);
+  });
+
+  it('after a close, the neighbour\'s label takes the focus only from the closed tab or from nowhere', async () => {
+    const empty = layoutTab('lt-2', tile('n1'), 'Empty');
+    const other = layoutTab('lt-5', tile('n5'), 'Other');
+    const app = await mountApp({ tabs: [MAIN, empty, other] });
+    act(() => stripTab('Empty').focus());
+    fireEvent.keyDown(stripTab('Empty'), { key: 'Delete' });
+    await reply(app, [MAIN, other]);
+    expect(document.activeElement).toBe(stripTab('Other'));
+    expect(notices()).toEqual([]);
+    const input = fieldOutsideTiles();
+    await press(closeTabButton('Other'));
+    await reply(app, [MAIN], '3');
+    expect(document.activeElement).toBe(input);
+    input.remove();
+  });
+
+  it('a refused tab change says which, in the action error', async () => {
+    const app = await mountApp({ tabs: [MAIN, layoutTab('lt-2', tile('n1'))] });
+    await press(closeTabButton('Tab 2'));
+    const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+    act(() => app.layoutPort.emit({
+      kind: 'error', hostId: HOST_A, request: String(request) as DecimalU64, code: 'invalid_request', message: 'no',
+    }));
+    await act(async () => {});
+    expect(document.querySelector('.panel-action-error')?.textContent).toBe("Couldn't close Tab 2: no");
+    expect(notices()).toEqual([]);
+  });
+
+  it('closing a tab with a scratch records panel leaves the modal closed, and the palette lists it', async () => {
+    const scratch: PanelSummary = { ...summary('s1'), renderer: 'records', lifetime: 'scratch' };
+    const app = await mountApp({
+      tabs: [MAIN, layoutTab('lt-1', tile('r1', ['s1']), 'Review')], summaries: [...PANELS, scratch],
+    });
+    await press(closeTabButton('Review'));
+    await press(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Close tab' }));
+    await reply(app, [MAIN]);
+    expect(document.getElementById('records-modal-title')).toBeNull();
+    openPalette();
+    expect(optionNamed('s1')).toBeDefined();
+  });
+
+  it('a scratch records panel a hidden tab holds opens no modal', async () => {
+    const scratch: PanelSummary = { ...summary('s1'), renderer: 'records', lifetime: 'scratch' };
+    await mountApp({ tabs: [MAIN, layoutTab('lt-1', tile('r1', ['s1']))], summaries: [...PANELS, scratch] });
+    expect(document.getElementById('records-modal-title')).toBeNull();
+  });
+
+  it('the modal\'s pin adds no copy of a panel another tab came to hold', async () => {
+    const scratch: PanelSummary = { ...summary('s1'), renderer: 'records', lifetime: 'scratch' };
+    const app = await mountApp({ summaries: [...PANELS, scratch] });
+    expect(document.getElementById('records-modal-title')).not.toBeNull();
+    await press(screen.getByRole('button', { name: 'Pin' }));
+    await push(app, [MAIN, layoutTab('lt-1', tile('r1', ['s1']), 'Review')]);
+    await act(async () => app.panels.actions[0]!.resolve());
+    expect(mutations(app)).toEqual([]);
+  });
+
+  it('a panel the daemon puts in front in a hidden tab replaces the tab chosen there', async () => {
+    const hidden = (panels: string[], active: string) => layoutTab('lt-1', tile('r1', panels, active), 'Review');
+    const app = await mountApp({
+      tabs: [MAIN, hidden(['p3', 'p4'], 'p3')], state: stored({ activeTabs: { r1: 'p3' } }),
+    });
+    await push(app, [MAIN, hidden(['p3', 'p4'], 'p4')]);
+    await press(stripTab('Review'));
+    expect(selectedPanel('r1')).toContain('p4');
+  });
+
+  it('a new tab is shown and takes the focus as a click, when the user did nothing else', async () => {
+    const app = await mountApp({ tabs: [MAIN] });
+    await press(newTabButton());
+    expect(mutations(app)[0]?.[0]?.op).toBe('add_tab');
+    expect(screen.queryByRole('tablist', { name: 'Tabs of this space' })).toBeNull();
+    const tab = added(app);
+    await reply(app, [MAIN, tab]);
+    expect(stripTab('Tab 2').getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(stripTab('Tab 2'));
+    const stream = await streams(app, 1);
+    await goLive(stream, 8, 99);
+    expect(app.fake.instances.at(-1)?.focused).toBe(true);
+    expect(stream.sent.filter((command) => command.op === 'requestOwnership')).toHaveLength(1);
+  });
+
+  it('New tab in the palette shows the new tab and focuses no terminal', async () => {
+    const app = await mountApp({ tabs: [MAIN] });
+    openPalette();
+    await choose('New tab');
+    await reply(app, [MAIN, added(app)]);
+    expect(drawnTiles()).toEqual(['t-new']);
+    await goLive(await streams(app, 1), 8, 99);
+    expect(app.fake.instances.at(-1)?.focused).toBe(false);
+  });
+
+  it.each(['another tab', 'another space'])('a new tab only appears when the user went to %s', async (where) => {
+    const app = await mountApp();
+    await press(newTabButton());
+    const tab = added(app);
+    if (where === 'another tab') await press(stripTab('Review'));
+    else await press(screen.getByRole('button', { name: 'beta' }));
+    const before = drawnTiles();
+    await reply(app, [...TWO, tab]);
+    expect(drawnTiles()).toEqual(before);
+    if (where === 'another tab') {
+      expect(stripTab('Tab 3').getAttribute('aria-selected')).toBe('false');
+      expect(written(app)?.shownTab).toBe('lt-1');
+    }
+  });
+
+  it('a new tab is shown but takes no focus the user moved elsewhere', async () => {
+    const app = await mountApp();
+    await press(newTabButton());
+    const input = fieldOutsideTiles();
+    await reply(app, [...TWO, added(app)]);
+    expect(stripTab('Tab 3').getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(input);
+    input.remove();
+  });
+
+  it('a rename is sent once, keeps the focus on the label, and unchanged or cancelled sends nothing', async () => {
+    const app = await mountApp();
+    fireEvent.doubleClick(stripTab('Review'));
+    fireEvent.keyDown(renameField()!, { key: 'Enter' });
+    await act(async () => {});
+    expect(mutations(app)).toEqual([]);
+    expect(document.activeElement).toBe(stripTab('Review'));
+    openPalette();
+    await choose('Rename tab…');
+    expect(document.activeElement).toBe(renameField());
+    fireEvent.change(renameField()!, { target: { value: 'x' } });
+    fireEvent.keyDown(renameField()!, { key: 'Escape' });
+    await act(async () => {});
+    expect(mutations(app)).toEqual([]);
+    fireEvent.doubleClick(stripTab('Tab 1'));
+    fireEvent.change(renameField()!, { target: { value: '  Work  ' } });
+    fireEvent.keyDown(renameField()!, { key: 'Enter' });
+    await act(async () => {});
+    expect(mutations(app)).toEqual([[{ op: 'rename_tab', tab: 'main', name: 'Work' }]]);
+  });
+
+  it('an emptied name goes back to Tab N', async () => {
+    const app = await mountApp();
+    fireEvent.doubleClick(stripTab('Review'));
+    fireEvent.change(renameField()!, { target: { value: '   ' } });
+    fireEvent.keyDown(renameField()!, { key: 'Enter' });
+    await act(async () => {});
+    expect(mutations(app)).toEqual([[{ op: 'rename_tab', tab: 'lt-1', name: null }]]);
   });
 });

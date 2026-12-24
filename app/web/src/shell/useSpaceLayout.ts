@@ -3,7 +3,7 @@ import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
 import { type LayoutEvent, type LayoutSnapshot, type SplitDirection, tabOfTile } from '../model/layout';
-import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE } from '../model/layoutQueue';
+import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE, type TabOutcome } from '../model/layoutQueue';
 import {
   type PanelList,
   type PanelsEvent,
@@ -61,6 +61,16 @@ export interface SpaceLayoutView {
    */
   split: (tile: string, dir: SplitDirection, onRefused?: () => void) => string | null;
   close: (tile: string) => void;
+  /**
+   * Appends a layout tab and returns its ID, or null when there is no watch to send it on. This and
+   * the next three report their refusal through `outcome`, with no notice.
+   */
+  addTab: (outcome: TabOutcome) => string | null;
+  renameTab: (tab: string, name: string | null, outcome: TabOutcome) => void;
+  /** Closes the layout tab while it holds exactly the panels in `holds`. */
+  closeTab: (tab: string, holds: readonly string[], outcome: TabOutcome) => void;
+  /** Moves the layout tab to the index while the tabs are in `order`. */
+  moveTab: (tab: string, index: number, order: readonly string[], outcome: TabOutcome) => void;
   /** Takes the panel out of the named tile only. */
   removePanel: (panel: string, tile: string) => void;
   /**
@@ -559,6 +569,27 @@ export function useSpaceLayout(
     [],
   );
   const close = useCallback((tile: string) => queue.current?.close(tile), []);
+  const addTab = useCallback((outcome: TabOutcome): string | null => {
+    const current = queue.current;
+    if (current !== null) return current.addTab(outcome);
+    outcome.onRefused?.(null);
+    return null;
+  }, []);
+  const renameTab = useCallback((tab: string, name: string | null, outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.renameTab(tab, name, outcome);
+  }, []);
+  const closeTab = useCallback((tab: string, holds: readonly string[], outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.closeTab(tab, holds, outcome);
+  }, []);
+  const moveTab = useCallback((tab: string, index: number, order: readonly string[], outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.moveTab(tab, index, order, outcome);
+  }, []);
   const removePanel = useCallback((panel: string, tile: string) => queue.current?.removePanel(panel, tile), []);
   const addPanelTo = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
     const current = queue.current;
@@ -702,6 +733,10 @@ export function useSpaceLayout(
       capturePanelWatch,
       split,
       close,
+      addTab,
+      renameTab,
+      closeTab,
+      moveTab,
       removePanel,
       addPanelTo,
       openBeside,
@@ -726,6 +761,10 @@ export function useSpaceLayout(
       capturePanelWatch,
       split,
       close,
+      addTab,
+      renameTab,
+      closeTab,
+      moveTab,
       removePanel,
       addPanelTo,
       openBeside,

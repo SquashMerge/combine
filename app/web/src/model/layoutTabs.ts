@@ -1,7 +1,7 @@
 import type { ClientSpaceState } from './clientState';
 import { dictGet, dictWith, emptyDict } from './dict';
 import { type LayoutTab, firstTileId, layoutTiles, tabOfTile, tileHolding } from './layout';
-import { isTerminalTab } from './terminalTabs';
+import { ACTIVE_TERMINAL_TAB, isTerminalTab } from './terminalTabs';
 
 /** The layout tab a space showed last in this run of the app, and the order the tabs were in then. */
 export interface LastShownTab {
@@ -123,4 +123,40 @@ export function panelHolder(tabs: readonly LayoutTab[], tab: string, panel: stri
     if (tile !== null) return tile;
   }
   return null;
+}
+
+const MAX_TAB_NAME_BYTES = 64;
+const CONTROL = /\p{Cc}/gu;
+
+/** The longest start of `text` that fits a tab name, never splitting a character. */
+export function clipTabName(text: string): string {
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let end = 0;
+  for (const character of text) {
+    bytes += encoder.encode(character).length;
+    if (bytes > MAX_TAB_NAME_BYTES) break;
+    end += character.length;
+  }
+  return text.slice(0, end);
+}
+
+/** The name typed text gives a tab: null, so `Tab N`, when nothing is left of it. */
+export function cleanTabName(text: string): string | null {
+  const name = clipTabName(text.replace(CONTROL, '').trim()).trimEnd();
+  return name === '' ? null : name;
+}
+
+/** Every panel ID the tab's tiles hold, each once. */
+export function tabPanels(tab: LayoutTab): string[] {
+  return [...new Set([...layoutTiles(tab.root).values()].flatMap((tile) => tile.panels))];
+}
+
+/**
+ * What closing a tab takes off the screen that the user is asked about: its data panels, and its
+ * pinned terminals. The follow-active terminal counts as neither.
+ */
+export function closingLoses(panels: readonly string[]): { panels: number; terminals: number } {
+  const terminals = panels.filter((panel) => isTerminalTab(panel) && panel !== ACTIVE_TERMINAL_TAB).length;
+  return { panels: panels.filter((panel) => !isTerminalTab(panel)).length, terminals };
 }

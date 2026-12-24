@@ -49,6 +49,19 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 - **Image paste (macOS):** pasting an image with no plain text (`Cmd+V`, or `Ctrl+V` when the clipboard holds only an image) uploads it to that terminal's host folder and types the path into the terminal. On Linux there is no image paste and `Ctrl+V` always sends `^V`.
 - **Modified keys:** while a TUI enables kitty keyboard protocol flag 1, modified `Enter` (`Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`), modified `Tab`/`Backspace`, and `Escape` are sent in disambiguated form so agent TUIs can tell them apart from plain keys.
 
+## Layout tabs
+
+*Layout tabs come with the release after 0.1.0.*
+
+A space can hold up to 16 layout tabs, each with its own split layout of tiles. They sit above the tiles.
+
+- **Add:** the **+** after the tabs (**+ New tab** while there is one), or **New tab** in the command palette.
+- **Switch:** click a tab, or press `Enter` or `Space` on it. As a click on a space does, this puts the keyboard in the tab's focused terminal and takes its input. **Go to tab** in the command palette switches without doing either.
+- **Rename:** double-click a tab, press `F2` on it, or choose **Rename tab…** in the palette. An empty name returns it to **Tab N**.
+- **Close:** the tab's **×**, `Delete` on it, or **Close tab…** in the palette. Combine asks first if the tab holds a panel or a pinned terminal. Panels can be shown again from the palette and terminals keep running. The tab goes away in every window that shows the space.
+
+The tabs are shared by every window on the space; which one a window shows is its own.
+
 ## Panels
 
 Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar's icon buttons to add a panel (`+`), split right, split down or close a tile (hover one for its name). A tab's × appears when you point at the tab or give it keyboard focus. Drag split dividers to resize (double-click resets to 50/50).
@@ -313,6 +326,8 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions such as **Move panel to…** and **Move tile to…**, retry hosts, settings) |
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
+| **Layout tabs** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Move along the tabs, then show one |
+| **Layout tabs** | `F2`, `Delete` or `Backspace` | Rename or close the focused tab |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
 | **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables, type-ahead also matches the first visible text column; in View lists, the first text in each item) |
 | **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |
@@ -335,7 +350,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | --- | --- |
 | `hosts.json` | Configured hosts, SSH destinations or local socket path, rail order, and recorded `host_id`s |
 | `settings.json` | App-wide theme and font settings, including **Follow herdr** (enabled by default; reads `$HERDR_APP_HOME` or `~/.config/herdr-app/`) |
-| `hosts/<host-id>.json` | Per-client UI state: last space, space order, collapsed state, active tabs, active terminal, selection state and table view state |
+| `hosts/<host-id>.json` | Per-client UI state: last space, space order, collapsed state, active tabs, active terminal, selection state, table view state, and the shown layout tab with each tab's focused tile |
 
 ### Agent host (daemon and CLI)
 
@@ -359,7 +374,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 
 | File | Commit to git? | Purpose |
 | --- | --- | --- |
-| `layout.json` | No (host-specific) | Split tree and tile tabs for this space |
+| `layout.json` | No (host-specific) | This space's layout tabs, their split trees and tile tabs (version 2 once there is more than one tab or a named one, which 0.1.0 can't read) |
 | `panels/<id>/` | Optional | Persistent panel files (`panel.json`, `diagram.mmd`, `content.md`, `records.json`) |
 | `settings.json` | Yes | Space settings (for example `github.repo`, `jira.site`, `linear.team`) |
 | `plugins.lock.json` | Yes | Pinned plugin `release` and `hash` expected by this project |

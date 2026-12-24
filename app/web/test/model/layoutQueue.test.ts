@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
 import type { LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
 import { loadLayoutEventFixture, oneTab } from '../support/memoryLayoutPort';
-import { LayoutQueue, STALE_NOTICE } from '../../src/model/layoutQueue';
+import { LayoutQueue, STALE_NOTICE, TABS_CHANGED, TAB_CHANGED } from '../../src/model/layoutQueue';
 
 function snap(revision: string, tiles: string[] = ['t1', 't2']): LayoutSnapshot {
   const [first = 't1', ...rest] = tiles;
@@ -726,5 +726,85 @@ describe('LayoutQueue', () => {
       await flush();
       expect(sent).toHaveLength(1);
     });
+  });
+});
+
+describe('LayoutQueue layout tab changes', () => {
+  const tab = (id: string, panels: string[] = []): LayoutTab => ({
+    id, name: null, root: { type: 'tile', id: `tile-${id}`, panels, active: panels[0] ?? null },
+  });
+  const tabbed = (revision: string, ...tabs: LayoutTab[]): LayoutSnapshot => ({ ...snap(revision), tabs });
+
+  function refusals() {
+    const heard: (string | null)[] = [];
+    return { heard, outcome: { onRefused: (message: string | null) => heard.push(message) } };
+  }
+
+  it('add_tab names a new tab and tile', async () => {
+    const { queue, sent } = setup(() => 't-new');
+    queue.onSnapshot(null, snap('5'));
+    const added = queue.addTab();
+    await flush();
+    expect(added).toMatch(/^lt-[0-9a-f-]{36}$/);
+    expect(sent[0]?.ops).toEqual([{ op: 'add_tab', newTab: added, newTile: 't-new' }]);
+  });
+
+  it('a close is sent while the tab holds the same panels in any order, else refused to its caller only', async () => {
+    const { queue, sent, notices } = setup();
+    queue.onSnapshot(null, tabbed('5', tab('main'), tab('lt-1', ['a', 'b'])));
+    queue.closeTab('lt-1', ['b', 'a']);
+    await flush();
+    expect(sent[0]?.ops).toEqual([{ op: 'close_tab', tab: 'lt-1' }]);
+    queue.onSnapshot(rid(1), tabbed('6', tab('main'), tab('lt-2', ['a', 'b'])));
+    const { heard, outcome } = refusals();
+    queue.closeTab('lt-2', ['a'], outcome);
+    queue.renameTab('lt-9', 'x', outcome);
+    await flush();
+    expect(heard).toEqual([TAB_CHANGED, TAB_CHANGED]);
+    expect(sent).toHaveLength(1);
+    expect(notices).toEqual([]);
+  });
+
+  it('a move resent after another window reordered is not sent, and says so', async () => {
+    const { queue, sent, notices } = setup();
+    queue.onSnapshot(null, tabbed('5', tab('a'), tab('b'), tab('c')));
+    const { heard, outcome } = refusals();
+    queue.moveTab('a', 2, ['a', 'b', 'c'], outcome);
+    await flush();
+    queue.onError(rid(1), 'stale_layout', 'stale');
+    queue.onSnapshot(null, tabbed('6', tab('b'), tab('a'), tab('c')));
+    await flush();
+    expect(sent).toHaveLength(1);
+    expect(heard).toEqual([TABS_CHANGED]);
+    expect(notices).toEqual([]);
+  });
+
+  it.each([
+    ['add', (queue: LayoutQueue, o: { onRefused: (m: string | null) => void }) => queue.addTab(o)],
+    ['close', (queue: LayoutQueue, o: { onRefused: (m: string | null) => void }) => queue.closeTab('b', [], o)],
+    ['rename', (queue: LayoutQueue, o: { onRefused: (m: string | null) => void }) => queue.renameTab('b', 'x', o)],
+  ])('a disconnect gives up an %s in flight with no error, and resends nothing', async (_name, send) => {
+    const { queue, sent, notices } = setup();
+    queue.onSnapshot(null, tabbed('5', tab('a'), tab('b')));
+    const { heard, outcome } = refusals();
+    send(queue, outcome);
+    await flush();
+    queue.onDisconnected();
+    queue.onSnapshot(null, tabbed('6', tab('a'), tab('b')));
+    await flush();
+    expect(heard).toEqual([null]);
+    expect(sent).toHaveLength(1);
+    expect(notices).toEqual([]);
+  });
+
+  it('the daemon\'s refusal of a tab change goes to its caller, with no notice', async () => {
+    const { queue, notices } = setup();
+    queue.onSnapshot(null, snap('5'));
+    const { heard, outcome } = refusals();
+    queue.addTab(outcome);
+    await flush();
+    queue.onError(rid(1), 'invalid_request', 'too many tabs');
+    expect(heard).toEqual(['too many tabs']);
+    expect(notices).toEqual([]);
   });
 });

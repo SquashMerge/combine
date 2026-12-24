@@ -1,0 +1,176 @@
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { LayoutTab } from '../../src/model/layout';
+import { LayoutTabs, SHOWN_TAB_ID, TAB_PANEL_ID } from '../../src/shell/LayoutTabs';
+
+const tab = (id: string, name: string | null = null): LayoutTab => ({
+  id,
+  name,
+  root: { type: 'tile', id: `tile-${id}`, panels: [], active: null },
+});
+const THREE = [tab('main'), tab('lt-1', 'Review'), tab('lt-2')];
+
+function draw(over: Partial<Parameters<typeof LayoutTabs>[0]> = {}) {
+  const calls = {
+    onChoose: vi.fn(), onAdd: vi.fn(), onRename: vi.fn(), onRenamed: vi.fn(), onClose: vi.fn(),
+  };
+  const view = render(<LayoutTabs tabs={THREE} shown="lt-1" renaming={null} {...calls} {...over} />);
+  return { ...calls, view };
+}
+
+const label = (name: string) => screen.getByRole('tab', { name });
+const add = () => screen.getByRole('button', { name: 'New tab' }) as HTMLButtonElement;
+const closeOf = (name: string) => screen.getByRole('button', { name: `Close tab ${name}` }) as HTMLButtonElement;
+const field = () => screen.getByRole('textbox', { name: 'Tab name' }) as HTMLInputElement;
+
+afterEach(() => cleanup());
+
+describe('LayoutTabs: the strip', () => {
+  it('one unnamed tab is only a New tab button, with no tab roles', () => {
+    const { onAdd } = draw({ tabs: [tab('main')], shown: 'main' });
+    expect(screen.queryByRole('tablist')).toBeNull();
+    expect(screen.queryByRole('tab')).toBeNull();
+    expect(add().textContent).toBe('+ New tab');
+    expect(add().title).toBe('New tab');
+    fireEvent.click(add());
+    expect(onAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it('one named tab has the full strip and no close button', () => {
+    draw({ tabs: [tab('main', 'Work')], shown: 'main' });
+    expect(screen.getByRole('tablist', { name: 'Tabs of this space' })).not.toBeNull();
+    expect(label('Work').getAttribute('aria-selected')).toBe('true');
+    expect(screen.queryByRole('button', { name: 'Close tab Work' })).toBeNull();
+  });
+
+  it('labels tabs by name or place, and only the shown one controls the tree', () => {
+    draw();
+    expect(screen.getAllByRole('tab').map((t) => t.textContent)).toEqual(['Tab 1', 'Review', 'Tab 3']);
+    expect(label('Review').id).toBe(SHOWN_TAB_ID);
+    expect(label('Review').getAttribute('aria-controls')).toBe(TAB_PANEL_ID);
+    expect(label('Tab 1').hasAttribute('aria-controls')).toBe(false);
+    expect(label('Tab 1').getAttribute('aria-selected')).toBe('false');
+    expect(label('Review').title).toBe('Review. Double-click to rename');
+    expect(closeOf('Review').title).toBe('Close tab');
+    expect(closeOf('Review').closest('[role="presentation"]')).not.toBeNull();
+  });
+
+  it('has one Tab stop, on the shown tab and its close button', () => {
+    draw();
+    expect(screen.getAllByRole('tab').map((t) => t.tabIndex)).toEqual([-1, 0, -1]);
+    expect([closeOf('Tab 1'), closeOf('Review'), closeOf('Tab 3')].map((b) => b.tabIndex)).toEqual([-1, 0, -1]);
+  });
+
+  it('Left, Right, Home and End move the focus, and the Tab stop, without switching', () => {
+    const { onChoose } = draw();
+    const press = (key: string) => fireEvent.keyDown(document.activeElement as Element, { key });
+    act(() => label('Review').focus());
+    press('ArrowRight');
+    expect(document.activeElement).toBe(label('Tab 3'));
+    expect(label('Tab 3').tabIndex).toBe(0);
+    expect(closeOf('Tab 3').tabIndex).toBe(0);
+    press('ArrowRight');
+    expect(document.activeElement).toBe(label('Tab 1'));
+    press('ArrowLeft');
+    expect(document.activeElement).toBe(label('Tab 3'));
+    press('Home');
+    expect(document.activeElement).toBe(label('Tab 1'));
+    press('End');
+    expect(document.activeElement).toBe(label('Tab 3'));
+    expect(onChoose).not.toHaveBeenCalled();
+    act(() => (document.activeElement as HTMLElement).blur());
+    expect(label('Review').tabIndex).toBe(0);
+  });
+
+  it('a click chooses, a double-click and F2 rename, Delete and Backspace close', () => {
+    const calls = draw();
+    fireEvent.click(label('Tab 3'));
+    expect(calls.onChoose).toHaveBeenCalledWith('lt-2');
+    fireEvent.doubleClick(label('Tab 1'));
+    fireEvent.keyDown(label('Tab 3'), { key: 'F2' });
+    expect(calls.onRename.mock.calls).toEqual([['main'], ['lt-2']]);
+    fireEvent.keyDown(label('Review'), { key: 'Delete' });
+    fireEvent.keyDown(label('Tab 3'), { key: 'Backspace' });
+    fireEvent.click(closeOf('Tab 1'), { detail: 1 });
+    expect(calls.onClose.mock.calls).toEqual([['lt-1', 'key'], ['lt-2', 'key'], ['main', 'pointer']]);
+  });
+
+  it.each(['Host disconnected', 'This layout is read-only'])(
+    'locked (%s): tabs switch, and nothing changes them', (title) => {
+      const calls = draw({ lockedTitle: title });
+      expect(add().disabled).toBe(true);
+      expect(add().title).toBe(title);
+      expect(closeOf('Review').disabled).toBe(true);
+      expect(closeOf('Review').title).toBe(title);
+      expect(label('Review').title).toBe('Review');
+      fireEvent.doubleClick(label('Review'));
+      fireEvent.keyDown(label('Review'), { key: 'F2' });
+      fireEvent.keyDown(label('Review'), { key: 'Delete' });
+      expect(calls.onRename).not.toHaveBeenCalled();
+      expect(calls.onClose).not.toHaveBeenCalled();
+      fireEvent.click(label('Tab 1'));
+      expect(calls.onChoose).toHaveBeenCalledWith('main');
+    });
+
+  it('at 16 tabs New tab is disabled and says why', () => {
+    const tabs = Array.from({ length: 16 }, (_, i) => tab(`t${i}`));
+    draw({ tabs, shown: 't0' });
+    expect(add().disabled).toBe(true);
+    expect(add().title).toBe('A space can have at most 16 tabs');
+    cleanup();
+    draw({ tabs: tabs.slice(1), shown: 't1' });
+    expect(add().disabled).toBe(false);
+  });
+});
+
+describe('LayoutTabs: rename', () => {
+  it('opens with the name selected, and says what an empty one does', () => {
+    draw({ renaming: 'lt-1' });
+    expect(field().value).toBe('Review');
+    expect(document.activeElement).toBe(field());
+    expect([field().selectionStart, field().selectionEnd]).toEqual([0, 6]);
+    expect(field().title).toBe('Enter keeps the name and Escape cancels. An empty name goes back to Tab 2.');
+    expect(screen.queryByRole('button', { name: 'Close tab Review' })).toBeNull();
+  });
+
+  it('Enter keeps and Escape cancels, once', () => {
+    const kept = draw({ renaming: 'lt-1' });
+    fireEvent.change(field(), { target: { value: 'Notes' } });
+    fireEvent.keyDown(field(), { key: 'Enter' });
+    fireEvent.blur(field());
+    expect(kept.onRenamed.mock.calls).toEqual([['lt-1', 'Notes', 'key']]);
+    cleanup();
+    const cancelled = draw({ renaming: 'lt-1' });
+    fireEvent.change(field(), { target: { value: 'Notes' } });
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    expect(cancelled.onRenamed.mock.calls).toEqual([['lt-1', null, 'key']]);
+  });
+
+  it('leaving the field keeps the name, a window blur goes on editing', () => {
+    const { onRenamed } = draw({ renaming: 'lt-1' });
+    fireEvent.change(field(), { target: { value: 'Notes' } });
+    // The window loses the focus: the field stays the active element.
+    fireEvent.blur(field());
+    expect(onRenamed).not.toHaveBeenCalled();
+    act(() => add().focus());
+    expect(onRenamed.mock.calls).toEqual([['lt-1', 'Notes', 'leave']]);
+  });
+
+  it('keys used while composing belong to the input method', () => {
+    const { onRenamed } = draw({ renaming: 'lt-1' });
+    fireEvent.keyDown(field(), { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(field(), { key: 'Escape', keyCode: 229 });
+    fireEvent.keyDown(field(), { key: 'Enter', repeat: true });
+    expect(onRenamed).not.toHaveBeenCalled();
+  });
+
+  it('holds at most 64 bytes and never splits a character', () => {
+    draw({ renaming: 'lt-1' });
+    fireEvent.change(field(), { target: { value: `${'a'.repeat(62)}é` } });
+    expect(field().value).toBe(`${'a'.repeat(62)}é`);
+    fireEvent.change(field(), { target: { value: `${'a'.repeat(63)}é` } });
+    expect(field().value).toBe('a'.repeat(63));
+    fireEvent.change(field(), { target: { value: `${'a'.repeat(61)}😀` } });
+    expect(field().value).toBe('a'.repeat(61));
+  });
+});

@@ -563,6 +563,114 @@ button[aria-current="true"] .read-only {
   min-height: 0;
 }
 
+/* The layout tabs, on the canvas above the tiles. With one unnamed tab the row holds only New tab. */
+.layout-tabs {
+  min-width: 0;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  margin: -8px 0 0;
+}
+
+.layout-tabs[data-single] {
+  height: 24px;
+  margin: -8px 0;
+}
+
+/* The padding keeps the focus ring from being cut off where the tabs scroll. */
+.layout-tab-list {
+  display: flex;
+  flex: 0 1 auto;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+  overflow-x: auto;
+}
+
+.layout-tab-wrap {
+  flex: 0 1 auto;
+  box-sizing: border-box;
+  min-width: 72px;
+  max-width: 200px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.layout-tab-wrap:hover {
+  background: var(--raised);
+}
+
+.layout-tab-wrap:has(> [role="tab"][aria-selected="true"]) {
+  background: var(--raised);
+  border-color: var(--lavender);
+}
+
+.layout-tab {
+  flex: 1 1 auto;
+  justify-content: flex-start;
+  min-width: 0;
+  min-height: 0;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.layout-tab-wrap:hover > .layout-tab {
+  color: var(--text);
+}
+
+.layout-tab[aria-selected="true"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.layout-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.layout-tab-wrap > .tab-close {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+}
+
+.layout-tab-name {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  width: 160px;
+  min-width: 0;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--ink);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.layout-tab-add {
+  flex: none;
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+  font-size: 16px;
+}
+
+.layout-tab-new {
+  min-height: 24px;
+  height: 24px;
+  border: 0;
+  color: var(--text-muted);
+}
+
 .layout > .split,
 .layout > .tile,
 .layout-tab-panel > .split,
