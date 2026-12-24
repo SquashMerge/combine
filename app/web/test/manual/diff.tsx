@@ -350,6 +350,23 @@ async function chips(wrapped: boolean): Promise<Check> {
   };
 }
 
+/** In one column a wrapped line's chip is one line high, at the line's top. */
+async function chipHeight(): Promise<Check> {
+  const stage = await show(BARE, [CHIPS], false, NARROW);
+  await toggleWrap(stage);
+  const rows = all(stage, '.combine-view__diff-chip').map((chip) => {
+    const row = chip.closest('.combine-view__diff-row')!.getBoundingClientRect();
+    const box = chip.getBoundingClientRect();
+    return { row: row.height, chip: box.height, down: box.top - row.top };
+  });
+  return {
+    name: 'a chip on a wrapped line in one column is one line high',
+    pass: layouts(stage).join() === 'one' && rows.some((each) => each.row > 30)
+      && rows.every((each) => each.chip <= 18.5 && near(each.down, 0)),
+    measured: { layouts: layouts(stage), rows: rows.length, tallest: rows.sort((a, b) => b.chip - a.chip)[0] },
+  };
+}
+
 async function kept(wrapped: boolean): Promise<Check> {
   const stage = await show(BARE, PAIRS, false, NARROW);
   if (wrapped) await toggleWrap(stage);
@@ -1139,7 +1156,7 @@ async function run() {
     ancestors, columns, heights, copy, sideways, fold, modal,
     () => foldAllFromHeader('fold one file from under its header, then all: the file stays at the top', true),
     () => foldAllFromHeader('fold all with a header exactly at the top: the file stays at the top', false),
-    () => level(false), () => chips(false), () => level(true), () => chips(true), () => kept(false), () => kept(true),
+    () => level(false), () => chips(false), () => level(true), () => chips(true), chipHeight, () => kept(false), () => kept(true),
     () => together(WIDE), () => together(NARROW), stripFocus, windowWidth,
     () => openAbove(4, 0, 'press'), () => openAbove(2, 36, 'press'),
     () => openAbove(4, 0, 'Right'), () => openAbove(2, 36, 'Right'), moreAtTheButton, pixels,

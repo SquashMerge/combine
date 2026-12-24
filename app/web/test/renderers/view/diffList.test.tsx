@@ -738,7 +738,7 @@ it('38: keeps the focus on its line, not its row number, across the change of co
   expect(label()).toBe(removed);
 });
 
-it('34: shows a file row\'s focus on its header, which covers the row, and on the diff without one', () => {
+it('34: shows a file row\'s focus on its header, which covers the row', () => {
   laid();
   const css = readFileSync(resolve(import.meta.dirname, '../../../src/renderers/view/diff.css'), 'utf8')
     .replace(/\/\*[\s\S]*?\*\//g, '');

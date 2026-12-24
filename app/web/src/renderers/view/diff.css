@@ -245,6 +245,7 @@
 }
 
 .combine-view__diff-chip {
+  align-self: start;
   margin-inline: 4px;
   padding-inline: 4px;
   border-radius: 4px;
@@ -298,7 +299,6 @@
 .combine-view__diff[data-layout="two"] .combine-view__diff-row > .combine-view__diff-chip {
   grid-column: 6;
   justify-self: end;
-  align-self: start;
   /* The lines' font, so the room left for it can be counted in its own characters. */
   font-family: var(--font-mono);
 }
@@ -632,8 +632,7 @@
   outline-color: transparent;
 }
 
-.combine-view__list-item[data-file]:focus-visible .combine-view__diff-header,
-.combine-view__list-item[data-file]:focus-visible .combine-view__diff:not([data-path]) {
+.combine-view__list-item[data-file]:focus-visible .combine-view__diff-header {
   outline: 2px solid var(--lavender);
   outline-offset: -2px;
 }
