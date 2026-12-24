@@ -10,9 +10,22 @@ export const SPLIT_RATIO = 0.5;
 /** The most ops the daemon accepts in one batch. */
 export const MAX_WIRE_OPS = 32;
 
+/** The most layout tabs a space holds. */
+export const MAX_LAYOUT_TABS = 16;
+
+/** The longest name of a layout tab, in bytes of UTF-8. */
+export const LAYOUT_TAB_NAME_MAX_BYTES = 64;
+
 export type LayoutNode =
   | { type: 'split'; dir: SplitDirection; ratio: number; a: LayoutNode; b: LayoutNode }
   | { type: 'tile'; id: string; panels: string[]; active: string | null };
+
+/** One tab of a space's layout: a tile tree, with a name or null. */
+export interface LayoutTab {
+  id: string;
+  name: string | null;
+  root: LayoutNode;
+}
 
 export interface DroppedNotice {
   opCount: number;
@@ -22,7 +35,8 @@ export interface DroppedNotice {
 export interface LayoutSnapshot {
   space: string;
   layoutRevision: DecimalU64;
-  root: LayoutNode;
+  /** In the order they are shown; never empty. */
+  tabs: LayoutTab[];
   readOnly: boolean;
   error: string | null;
   dropped: DroppedNotice | null;
@@ -31,7 +45,7 @@ export interface LayoutSnapshot {
 export type LayoutOp =
   | { op: 'set_active'; tile: string; panel: string }
   | { op: 'set_ratio'; leaves: string[]; ratio: number }
-  | { op: 'move_panel'; panel: string; toTile: string; index: number }
+  | { op: 'move_panel'; panel: string; fromTile: string; toTile: string; index: number }
   | {
       op: 'split_tile';
       tile: string;
@@ -43,7 +57,11 @@ export type LayoutOp =
     }
   | { op: 'close_tile'; tile: string }
   | { op: 'add_panel'; panel: string; tile: string | null }
-  | { op: 'remove_panel'; panel: string };
+  | { op: 'remove_panel'; panel: string; tile: string }
+  | { op: 'add_tab'; newTab: string; newTile: string }
+  | { op: 'rename_tab'; tab: string; name: string | null }
+  | { op: 'close_tab'; tab: string }
+  | { op: 'move_tab'; tab: string; index: number };
 
 export type LayoutEvent =
   | { kind: 'snapshot'; hostId: string; request: DecimalU64 | null; snapshot: LayoutSnapshot }
@@ -111,6 +129,20 @@ export function parseLayoutNode(value: unknown, what = 'layout node'): LayoutNod
   throw new ModelError(`${what}.type must be "split" or "tile"`);
 }
 
+function parseLayoutTab(value: unknown, what: string): LayoutTab {
+  const r = asRecord(value, what);
+  return {
+    id: str(r['id'], `${what}.id`),
+    name: nullableStr(r['name'], `${what}.name`),
+    root: parseLayoutNode(r['root'], `${what}.root`),
+  };
+}
+
+function parseLayoutTabs(value: unknown, what: string): LayoutTab[] {
+  if (!Array.isArray(value) || value.length === 0) throw new ModelError(`${what} must be a non-empty array`);
+  return value.map((tab, i) => parseLayoutTab(tab, `${what}[${i}]`));
+}
+
 export function parseLayoutSnapshot(value: unknown): LayoutSnapshot {
   const r = asRecord(value, 'layout snapshot');
   const droppedValue = r['dropped'];
@@ -125,7 +157,7 @@ export function parseLayoutSnapshot(value: unknown): LayoutSnapshot {
   return {
     space: str(r['space'], 'layout snapshot.space'),
     layoutRevision: parseDecimalU64(r['layoutRevision']),
-    root: parseLayoutNode(r['root'], 'layout snapshot.root'),
+    tabs: parseLayoutTabs(r['tabs'], 'layout snapshot.tabs'),
     readOnly: bool(r['readOnly'], 'layout snapshot.readOnly'),
     error: nullableStr(r['error'], 'layout snapshot.error'),
     dropped,
@@ -172,6 +204,23 @@ export function layoutTiles(root: LayoutNode): LayoutTiles {
   return tiles;
 }
 
+/** The tiles of every tab. Tile IDs are unique across the space. */
+export function allTiles(tabs: readonly LayoutTab[]): LayoutTiles {
+  return new Map(tabs.flatMap((tab) => [...layoutTiles(tab.root)]));
+}
+
+/** The tab whose tree holds the tile, or null when none does. */
+export function tabOfTile(tabs: readonly LayoutTab[], tile: string): LayoutTab | null {
+  return tabs.find((tab) => layoutTiles(tab.root).has(tile)) ?? null;
+}
+
+/** The tree of the first tab, the one the app draws. */
+export function firstRoot(tabs: readonly LayoutTab[]): LayoutNode {
+  const [first] = tabs;
+  if (first === undefined) throw new ModelError('a layout has no tabs');
+  return first.root;
+}
+
 export function firstTileId(root: LayoutNode): string {
   return root.type === 'tile' ? root.id : firstTileId(root.a);
 }
@@ -181,26 +230,36 @@ export function opTiles(op: LayoutOp): string[] {
     case 'set_active':
     case 'split_tile':
     case 'close_tile':
+    case 'remove_panel':
       return [op.tile];
     case 'set_ratio':
       return op.leaves;
     case 'move_panel':
-      return [op.toTile];
+      return [op.fromTile, op.toTile];
     case 'add_panel':
-    case 'remove_panel':
+    case 'add_tab':
+    case 'rename_tab':
+    case 'close_tab':
+    case 'move_tab':
       return [];
   }
 }
 
 /**
- * Whether every tile the ops name exists in `tiles`, or is the `newTile` of a `split_tile` earlier
- * in the same batch. An op's tiles are checked before its own `newTile` is added.
+ * Whether every tile and layout tab the ops name is in `tabs`, or is created earlier in the same
+ * batch by a `split_tile` or an `add_tab`. An op's names are checked before what it creates is added.
  */
-export function opsTilesHeld(ops: readonly LayoutOp[], tiles: { has(tile: string): boolean }): boolean {
-  const created = new Set<string>();
+export function opsTilesHeld(ops: readonly LayoutOp[], tabs: readonly LayoutTab[]): boolean {
+  const tiles = new Set(allTiles(tabs).keys());
+  const ids = new Set(tabs.map((tab) => tab.id));
   for (const op of ops) {
-    if (!opTiles(op).every((tile) => tiles.has(tile) || created.has(tile))) return false;
-    if (op.op === 'split_tile') created.add(op.newTile);
+    if (!opTiles(op).every((tile) => tiles.has(tile))) return false;
+    if ((op.op === 'rename_tab' || op.op === 'close_tab' || op.op === 'move_tab') && !ids.has(op.tab)) return false;
+    if (op.op === 'split_tile') tiles.add(op.newTile);
+    if (op.op === 'add_tab') {
+      tiles.add(op.newTile);
+      ids.add(op.newTab);
+    }
   }
   return true;
 }
@@ -220,13 +279,14 @@ export function tileHolding(root: LayoutNode, panel: string): string | null {
 }
 
 /**
- * The tiles present in both trees whose active panel is not one the tile held before: a panel
- * the daemon put in front of the tile, as opposed to one the user chose from what was there.
+ * The tiles present in both layouts, in any tab, whose active panel is not one the tile held
+ * before: a panel the daemon put in front of the tile, as opposed to one the user chose from what
+ * was there.
  */
-export function newlyActiveTiles(prev: LayoutNode, next: LayoutNode): string[] {
-  const before = layoutTiles(prev);
+export function newlyActiveTiles(prev: readonly LayoutTab[], next: readonly LayoutTab[]): string[] {
+  const before = allTiles(prev);
   const named: string[] = [];
-  for (const [id, tile] of layoutTiles(next)) {
+  for (const [id, tile] of allTiles(next)) {
     const old = before.get(id);
     if (old !== undefined && tile.active !== null && !old.panels.includes(tile.active)) {
       named.push(id);

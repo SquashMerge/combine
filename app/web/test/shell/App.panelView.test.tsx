@@ -18,7 +18,7 @@ import { App } from '../../src/shell/App';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -192,7 +192,7 @@ async function mount({ drawing, port, root = tile('t1', ['rec']), others = [], r
       layout = next;
       revision += 1;
       act(() => layouts.push(HOST_A, {
-        space: PATH, layoutRevision: String(revision) as DecimalU64, root: next, readOnly: false, error: null,
+        space: PATH, layoutRevision: String(revision) as DecimalU64, tabs: oneTab(next), readOnly: false, error: null,
         dropped: null,
       }));
       await flush();

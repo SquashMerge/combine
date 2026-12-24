@@ -7,7 +7,7 @@ import { STALE_NOTICE } from '../../src/model/layoutQueue';
 import type { SpaceKey } from '../../src/model/space';
 import { MOVE_TOO_LARGE_NOTICE } from '../../src/model/tileDrop';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { HOST_A, HOST_B, host, snapshot, space } from '../support/snapshots';
 
 const connected = { kind: 'connected' } as const;
@@ -29,7 +29,7 @@ function layout(path: string, revision = '1', readOnly = false): LayoutSnapshot 
   return {
     space: path,
     layoutRevision: revision as DecimalU64,
-    root: { type: 'tile', id: 't1', panels: [], active: null },
+    tabs: oneTab({ type: 'tile', id: 't1', panels: [], active: null }),
     readOnly,
     error: null,
     dropped: null,
@@ -330,12 +330,12 @@ describe('useSpaceLayout panel ops', () => {
     act(() => view.result.current.addPanel('notes'));
     await waitFor(() => expect(port.calls.filter((c) => c.kind === 'mutate')).toHaveLength(1));
     act(() => port.push(HOST_A, layout('/src/one', '6'), '2' as DecimalU64));
-    act(() => view.result.current.removePanel('notes'));
+    act(() => view.result.current.removePanel('notes', 't1'));
     await waitFor(() => expect(port.calls.filter((c) => c.kind === 'mutate')).toHaveLength(2));
     const ops = port.calls.flatMap((c) => (c.kind === 'mutate' ? [c.ops] : []));
     expect(ops).toEqual([
       [{ op: 'add_panel', panel: 'notes', tile: null }],
-      [{ op: 'remove_panel', panel: 'notes' }],
+      [{ op: 'remove_panel', panel: 'notes', tile: 't1' }],
     ]);
   });
 });
@@ -343,13 +343,13 @@ describe('useSpaceLayout panel ops', () => {
 describe('useSpaceLayout move', () => {
   const two = (revision = '1', tabs: string[] = ['a', 'b']): LayoutSnapshot => ({
     ...layout('/src/one', revision),
-    root: {
+    tabs: oneTab({
       type: 'split',
       dir: 'h',
       ratio: 0.5,
       a: { type: 'tile', id: 'S', panels: tabs, active: tabs[0] ?? null },
       b: { type: 'tile', id: 'T', panels: ['x'], active: 'x' },
-    },
+    }),
   });
   const toT = [
     { kind: 'tab', tile: 'S', panel: 'b' },
@@ -370,7 +370,7 @@ describe('useSpaceLayout move', () => {
     const { port, view } = await watching();
     const onApplied = vi.fn();
     act(() => expect(view.result.current.move(...toT, { onApplied })).toBe('move'));
-    expect(mutations(port)).toEqual([[{ op: 'move_panel', panel: 'b', toTile: 'T', index: 1 }]]);
+    expect(mutations(port)).toEqual([[{ op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'T', index: 1 }]]);
     expect(onApplied).not.toHaveBeenCalled();
     await settle();
     act(() => port.push(HOST_A, two('2', ['a']), '2' as DecimalU64));

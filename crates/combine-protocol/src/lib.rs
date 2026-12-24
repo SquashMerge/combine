@@ -77,7 +77,9 @@ pub use ids::{
     AttachmentId, BackendGeneration, Cursor, Epoch, HostId, OwnershipGeneration, RequestId, Seq,
     TermId,
 };
-pub use layout::{DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, Ratio, SplitDirection};
+pub use layout::{
+    DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab, Ratio, SplitDirection,
+};
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
 pub use panels::{detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX};
 pub use panels::{

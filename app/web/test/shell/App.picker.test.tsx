@@ -7,7 +7,7 @@ import type { PanelSummary, PanelsEvent, SettingsListing, SpacePlugins } from '.
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -43,7 +43,7 @@ const twoTiles: LayoutNode = {
 };
 
 function layoutOf(readOnly = false, root: LayoutNode = twoTiles): LayoutSnapshot {
-  return { space: PATH, layoutRevision: '1' as DecimalU64, root, readOnly, error: null, dropped: null };
+  return { space: PATH, layoutRevision: '1' as DecimalU64, tabs: oneTab(root), readOnly, error: null, dropped: null };
 }
 
 function summary(id: string): PanelSummary {

@@ -247,14 +247,14 @@ function planTab(
       if (k === at || k === at + 1) return NONE;
       return checked({
         kind: 'move',
-        ops: [{ op: 'move_panel', panel, toTile: s, index: k > at ? k - 1 : k }],
+        ops: [{ op: 'move_panel', panel, fromTile: s, toTile: s, index: k > at ? k - 1 : k }],
         requires: [{ tile: s, exactly: from.panels }],
         shows: { tile: s, panel },
       });
     }
     return checked({
       kind: 'move',
-      ops: [{ op: 'move_panel', panel, toTile: t, index: k }, ...close],
+      ops: [{ op: 'move_panel', panel, fromTile: s, toTile: t, index: k }, ...close],
       requires: [sourceRequirement, { tile: t, exactly: to.panels }],
       shows: { tile: t, panel },
     });
@@ -264,7 +264,7 @@ function planTab(
     if (t === s) return NONE;
     return checked({
       kind: 'move',
-      ops: [{ op: 'move_panel', panel, toTile: t, index: to.panels.length }, ...close],
+      ops: [{ op: 'move_panel', panel, fromTile: s, toTile: t, index: to.panels.length }, ...close],
       requires: [sourceRequirement],
       shows: { tile: t, panel },
     });
@@ -283,7 +283,7 @@ function planTab(
     kind: 'move',
     ops: [
       splitOp(t, target.zone, newTile, null),
-      { op: 'move_panel', panel, toTile: newTile, index: 0 },
+      { op: 'move_panel', panel, fromTile: s, toTile: newTile, index: 0 },
       ...close,
     ],
     requires: [sourceRequirement],
@@ -320,7 +320,7 @@ function planTile(
     ops.push(splitOp(t, target.zone, newTile, null));
   }
   from.panels.forEach((panel, i) => {
-    ops.push({ op: 'move_panel', panel, toTile: destination, index: base + i });
+    ops.push({ op: 'move_panel', panel, fromTile: s, toTile: destination, index: base + i });
   });
   if (shown !== last) ops.push({ op: 'set_active', tile: destination, panel: shown });
   ops.push({ op: 'close_tile', tile: s });

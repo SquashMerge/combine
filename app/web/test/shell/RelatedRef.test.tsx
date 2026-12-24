@@ -11,7 +11,7 @@ import type { ViewEvent } from '../../src/renderers/view/viewEvents';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { holdDetailActivations, MemoryPanelPort, type HeldDetail } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -123,11 +123,11 @@ async function mount(source: PanelSummary, other: readonly PanelSummary[] = [], 
   layout.onWatch = (_host, _path, current) => { request = current; };
   const layoutSnapshot: LayoutSnapshot = {
     space: PATH, layoutRevision: id('1'), readOnly: false, error: null, dropped: null,
-    root: otherTile ? {
+    tabs: oneTab(otherTile ? {
       type: 'split', dir: 'h', ratio: 0.5,
       a: { type: 'tile', id: 'main', panels: [source.id], active: source.id },
       b: { type: 'tile', id: 'other', panels: other.map(({ id }) => id), active: other[0]!.id },
-    } : { type: 'tile', id: 'main', panels: [source.id, ...other.map(({ id }) => id)], active: source.id },
+    } : { type: 'tile', id: 'main', panels: [source.id, ...other.map(({ id }) => id)], active: source.id }),
   };
   render(<App port={new MemoryHostsPort(snapshot([
     host('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH), space(HOST_A, '/src/beta')]),

@@ -7,7 +7,7 @@ import { terminalTabId } from '../../src/model/terminalTabs';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
@@ -182,12 +182,12 @@ describe('App never spawns on its own', () => {
     await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
     await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
     let revision = 1;
-    const push = (root: LayoutSnapshot['root'], request: string | null = null) => {
+    const push = (root: LayoutNode, request: string | null = null) => {
       revision += 1;
       act(() =>
         layoutPort.push(
           HOST_A,
-          { space: '/src/alpha', layoutRevision: String(revision) as DecimalU64, root, readOnly: false, error: null, dropped: null },
+          { space: '/src/alpha', layoutRevision: String(revision) as DecimalU64, tabs: oneTab(root), readOnly: false, error: null, dropped: null },
           request as DecimalU64 | null,
         ),
       );
@@ -209,7 +209,7 @@ describe('App never spawns on its own', () => {
     fireEvent.change(switchers[1] as Element, { target: { value: 't2' } });
     await act(async () => {});
     const a: LayoutNode = { type: 'tile', id: 'a', panels: ['.active-terminal'], active: '.active-terminal' };
-    const pair = (b: LayoutSnapshot['root']): LayoutSnapshot['root'] => ({ type: 'split', dir: 'h', ratio: 0.5, a, b });
+    const pair = (b: LayoutNode): LayoutNode => ({ type: 'split', dir: 'h', ratio: 0.5, a, b });
     push(pair({ type: 'tile', id: 'b', panels: [pinned('t2')], active: pinned('t2') }), '2');
     fireEvent.click(document.querySelector('[data-tile-id="b"]') as Element);
     // Navigator open-beside (request 3).

@@ -415,8 +415,12 @@ fn s1_layout_snapshot_omits_legacy_extras() {
     assert!(snapshot.get("groups").is_none());
     assert!(snapshot.get("future").is_none());
     assert_eq!(
-        snapshot["root"],
-        json!({ "type": "tile", "id": "a", "panels": ["p1"], "active": "p1" })
+        snapshot["tabs"],
+        json!([{
+            "id": "main",
+            "name": null,
+            "root": { "type": "tile", "id": "a", "panels": ["p1"], "active": "p1" }
+        }])
     );
 }
 
@@ -2600,11 +2604,21 @@ fn a_panel_in_a_later_tab_counts_as_placed_and_is_taken_out_of_it() {
 }
 
 #[test]
-fn a_snapshot_carries_the_first_tabs_tree() {
+fn a_snapshot_carries_every_tab_in_order_with_its_name() {
     let sim = Sim::open(&three_tabs());
     let status = sim.layouts.status(&space("main")).unwrap();
     let snapshot = layout_snapshot(&space("main"), &status).unwrap();
-    let snapshot = serde_json::to_value(snapshot).unwrap();
-    assert_eq!(snapshot["root"]["a"]["id"], "a");
-    assert_eq!(snapshot["root"]["b"]["id"], "b");
+    let tabs: Vec<(&str, Option<&str>)> = snapshot
+        .tabs
+        .iter()
+        .map(|tab| (tab.id.as_str(), tab.name.as_deref()))
+        .collect();
+    let stored: Vec<(&str, Option<&str>)> = status
+        .layout
+        .tabs
+        .iter()
+        .map(|tab| (tab.id.as_str(), tab.name.as_deref()))
+        .collect();
+    assert_eq!(tabs, stored);
+    assert_eq!(tabs.len(), 3);
 }

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use combine_protocol::{
     ClientMessage, DroppedNotice, ErrorCode, HostId, LayoutNode, LayoutOp, LayoutSnapshot,
-    MutateLayout, Ratio, RequestId, SpacePlugins, SplitDirection, UnwatchLayout, WatchLayout,
+    LayoutTab, MutateLayout, Ratio, RequestId, SpacePlugins, SplitDirection, UnwatchLayout,
+    WatchLayout,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State, Wry};
@@ -51,6 +52,23 @@ impl From<LayoutNode> for IpcLayoutNode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IpcLayoutTab {
+    pub id: String,
+    pub name: Option<String>,
+    pub root: IpcLayoutNode,
+}
+
+impl From<LayoutTab> for IpcLayoutTab {
+    fn from(tab: LayoutTab) -> Self {
+        IpcLayoutTab {
+            id: tab.id,
+            name: tab.name,
+            root: tab.root.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcDroppedNotice {
@@ -72,7 +90,7 @@ impl From<DroppedNotice> for IpcDroppedNotice {
 pub struct IpcLayoutSnapshot {
     pub space: String,
     pub layout_revision: DecimalU64,
-    pub root: IpcLayoutNode,
+    pub tabs: Vec<IpcLayoutTab>,
     pub read_only: bool,
     pub error: Option<String>,
     pub dropped: Option<IpcDroppedNotice>,
@@ -83,7 +101,7 @@ impl From<LayoutSnapshot> for IpcLayoutSnapshot {
         IpcLayoutSnapshot {
             space: snapshot.space,
             layout_revision: DecimalU64(snapshot.layout_revision),
-            root: snapshot.root.into(),
+            tabs: snapshot.tabs.into_iter().map(Into::into).collect(),
             read_only: snapshot.read_only,
             error: snapshot.error,
             dropped: snapshot.dropped.map(Into::into),
@@ -105,6 +123,7 @@ pub enum IpcLayoutOp {
     },
     MovePanel {
         panel: String,
+        from_tile: String,
         to_tile: String,
         index: u32,
     },
@@ -126,6 +145,22 @@ pub enum IpcLayoutOp {
     },
     RemovePanel {
         panel: String,
+        tile: String,
+    },
+    AddTab {
+        new_tab: String,
+        new_tile: String,
+    },
+    RenameTab {
+        tab: String,
+        name: Option<String>,
+    },
+    CloseTab {
+        tab: String,
+    },
+    MoveTab {
+        tab: String,
+        index: u32,
     },
 }
 
@@ -148,10 +183,12 @@ impl TryFrom<IpcLayoutOp> for LayoutOp {
             },
             IpcLayoutOp::MovePanel {
                 panel,
+                from_tile,
                 to_tile,
                 index,
             } => LayoutOp::MovePanel {
                 panel,
+                from_tile,
                 to_tile,
                 index,
             },
@@ -172,7 +209,11 @@ impl TryFrom<IpcLayoutOp> for LayoutOp {
             },
             IpcLayoutOp::CloseTile { tile } => LayoutOp::CloseTile { tile },
             IpcLayoutOp::AddPanel { panel, tile } => LayoutOp::AddPanel { panel, tile },
-            IpcLayoutOp::RemovePanel { panel } => LayoutOp::RemovePanel { panel },
+            IpcLayoutOp::RemovePanel { panel, tile } => LayoutOp::RemovePanel { panel, tile },
+            IpcLayoutOp::AddTab { new_tab, new_tile } => LayoutOp::AddTab { new_tab, new_tile },
+            IpcLayoutOp::RenameTab { tab, name } => LayoutOp::RenameTab { tab, name },
+            IpcLayoutOp::CloseTab { tab } => LayoutOp::CloseTab { tab },
+            IpcLayoutOp::MoveTab { tab, index } => LayoutOp::MoveTab { tab, index },
         })
     }
 }
@@ -807,12 +848,23 @@ mod tests {
         LayoutSnapshot {
             space: "/work".to_string(),
             layout_revision: 9_007_199_254_740_993,
-            root: LayoutNode::Split {
-                dir: SplitDirection::H,
-                ratio: Ratio::new(0.25).expect("finite"),
-                a: Box::new(tile("t1", &["p1", "p2"], Some("p2"))),
-                b: Box::new(tile("t2", &[], None)),
-            },
+            tabs: vec![
+                LayoutTab {
+                    id: "main".to_string(),
+                    name: None,
+                    root: LayoutNode::Split {
+                        dir: SplitDirection::H,
+                        ratio: Ratio::new(0.25).expect("finite"),
+                        a: Box::new(tile("t1", &["p1", "p2"], Some("p2"))),
+                        b: Box::new(tile("t2", &[], None)),
+                    },
+                },
+                LayoutTab {
+                    id: "lt-1".to_string(),
+                    name: Some("Review".to_string()),
+                    root: tile("t4", &[], None),
+                },
+            ],
             read_only: true,
             error: Some("layout.json is invalid".to_string()),
             dropped: Some(DroppedNotice {
@@ -856,7 +908,7 @@ mod tests {
     fn op_shapes_match_fixture() {
         let fixture = fixture("layout-event.json");
         let ops = fixture["ops"].as_array().expect("ops array");
-        assert_eq!(ops.len(), 7);
+        assert_eq!(ops.len(), 11);
         let wire: Vec<LayoutOp> = ops
             .iter()
             .map(|op| {
@@ -877,6 +929,7 @@ mod tests {
                 },
                 LayoutOp::MovePanel {
                     panel: "p1".to_string(),
+                    from_tile: "t1".to_string(),
                     to_tile: "t2".to_string(),
                     index: 1
                 },
@@ -896,7 +949,23 @@ mod tests {
                     tile: None
                 },
                 LayoutOp::RemovePanel {
-                    panel: "p3".to_string()
+                    panel: "p3".to_string(),
+                    tile: "t2".to_string()
+                },
+                LayoutOp::AddTab {
+                    new_tab: "lt-2".to_string(),
+                    new_tile: "t5".to_string()
+                },
+                LayoutOp::RenameTab {
+                    tab: "lt-2".to_string(),
+                    name: Some("Logs".to_string())
+                },
+                LayoutOp::CloseTab {
+                    tab: "lt-2".to_string()
+                },
+                LayoutOp::MoveTab {
+                    tab: "lt-1".to_string(),
+                    index: 0
                 },
             ]
         );
@@ -908,16 +977,22 @@ mod tests {
             serde_json::from_value::<IpcLayoutOp>(json!({"op": "explode", "tile": "t1"})).is_err()
         );
         assert!(serde_json::from_value::<IpcLayoutOp>(
-            json!({"op": "move_panel", "panel": "p1", "to_tile": "t2", "index": 1})
+            json!({"op": "move_panel", "panel": "p1", "fromTile": "t1", "to_tile": "t2", "index": 1})
         )
         .is_err());
+        for sourceless in [
+            json!({"op": "move_panel", "panel": "p1", "toTile": "t2", "index": 1}),
+            json!({"op": "remove_panel", "panel": "p1"}),
+        ] {
+            assert!(serde_json::from_value::<IpcLayoutOp>(sourceless).is_err());
+        }
         assert!(serde_json::from_value::<DecimalU64>(json!(5)).is_err());
     }
 
     #[test]
     fn ops_decode_from_camel_case_and_convert() {
         let ops: Vec<IpcLayoutOp> = serde_json::from_value(json!([
-            {"op": "move_panel", "panel": "p1", "toTile": "t2", "index": 1},
+            {"op": "move_panel", "panel": "p1", "fromTile": "t1", "toTile": "t2", "index": 1},
             {"op": "split_tile", "tile": "t1", "dir": "v", "newTile": "t3", "ratio": 0.5, "panel": null},
             {"op": "close_tile", "tile": "t3"},
             {"op": "split_tile", "tile": "t1", "dir": "h", "newTile": "t4", "ratio": 0.5, "panel": null, "newFirst": true}
@@ -931,6 +1006,7 @@ mod tests {
             wire[0],
             LayoutOp::MovePanel {
                 panel: "p1".to_string(),
+                from_tile: "t1".to_string(),
                 to_tile: "t2".to_string(),
                 index: 1
             }

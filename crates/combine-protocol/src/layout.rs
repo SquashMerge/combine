@@ -1,7 +1,7 @@
-//! A space's layout on the wire: the tile tree, the ops that change it and the
-//! snapshot the daemon sends.
+//! A space's layout on the wire: its tabs' tile trees, the ops that change them and
+//! the snapshot the daemon sends.
 //!
-//! Only the tile tree from the daemon's `layout.json` is sent. The daemon keeps
+//! Only the tabs and their tile trees from the daemon's `layout.json` are sent. The daemon keeps
 //! unknown keys, including legacy `groups`, on disk. IDs are opaque strings
 //! the daemon validates, not the codec.
 
@@ -117,16 +117,24 @@ pub struct DroppedNotice {
     pub message: String,
 }
 
+/// One tab of a space's layout. `name` is null for a tab that has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutTab {
+    pub id: String,
+    pub name: Option<String>,
+    pub root: LayoutNode,
+}
+
 /// What a client is told about a space's layout.
 ///
 /// `layout_revision` counts accepted changes; a `mutate_layout` carries the
 /// revision it was made against. `error` is set while `layout.json` can't be
-/// used, and `root` is then the last good layout.
+/// used, and `tabs` is then the last good layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutSnapshot {
     pub space: String,
     pub layout_revision: u64,
-    pub root: LayoutNode,
+    pub tabs: Vec<LayoutTab>,
     pub read_only: bool,
     pub error: Option<String>,
     pub dropped: Option<DroppedNotice>,
@@ -135,8 +143,10 @@ pub struct LayoutSnapshot {
 /// One change to a layout, tagged by `op`. A split is addressed by the set of
 /// tile IDs under it, in any order. `new_tile` is chosen by the client.
 ///
-/// `add_panel` and `remove_panel` put a panel ID into the tree and take one
-/// out; neither creates or closes a panel.
+/// `add_panel` and `remove_panel` put a panel ID into a tree and take one
+/// out; neither creates or closes a panel. A terminal tab may be in more than
+/// one layout tab, so `move_panel` and `remove_panel` name the tile they take
+/// it from.
 ///
 /// It decodes through a flat struct, like [`LayoutNode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +162,7 @@ pub enum LayoutOp {
     },
     MovePanel {
         panel: String,
+        from_tile: String,
         to_tile: String,
         index: u32,
     },
@@ -176,9 +187,28 @@ pub enum LayoutOp {
         panel: String,
         tile: Option<String>,
     },
-    /// Takes a panel ID out of the tree. The panel itself stays.
+    /// Takes a panel ID out of a tile. The panel itself stays.
     RemovePanel {
         panel: String,
+        tile: String,
+    },
+    /// Appends a tab holding one tile.
+    AddTab {
+        new_tab: String,
+        new_tile: String,
+    },
+    /// A missing or `null` `name` clears the tab's name.
+    RenameTab {
+        tab: String,
+        name: Option<String>,
+    },
+    CloseTab {
+        tab: String,
+    },
+    /// `index` counts the tabs without the moved one.
+    MoveTab {
+        tab: String,
+        index: u32,
     },
 }
 
@@ -193,11 +223,15 @@ struct RawOp {
     panel: Option<String>,
     leaves: Option<Vec<String>>,
     ratio: Option<Ratio>,
+    from_tile: Option<String>,
     to_tile: Option<String>,
     index: Option<u32>,
     dir: Option<SplitDirection>,
     new_tile: Option<String>,
     new_first: Option<bool>,
+    tab: Option<String>,
+    new_tab: Option<String>,
+    name: Option<String>,
 }
 
 impl TryFrom<RawOp> for LayoutOp {
@@ -217,6 +251,7 @@ impl TryFrom<RawOp> for LayoutOp {
             }),
             "move_panel" => Ok(LayoutOp::MovePanel {
                 panel: raw.panel.ok_or_else(|| need("panel"))?,
+                from_tile: raw.from_tile.ok_or_else(|| need("from_tile"))?,
                 to_tile: raw.to_tile.ok_or_else(|| need("to_tile"))?,
                 index: raw.index.ok_or_else(|| need("index"))?,
             }),
@@ -237,6 +272,22 @@ impl TryFrom<RawOp> for LayoutOp {
             }),
             "remove_panel" => Ok(LayoutOp::RemovePanel {
                 panel: raw.panel.ok_or_else(|| need("panel"))?,
+                tile: raw.tile.ok_or_else(|| need("tile"))?,
+            }),
+            "add_tab" => Ok(LayoutOp::AddTab {
+                new_tab: raw.new_tab.ok_or_else(|| need("new_tab"))?,
+                new_tile: raw.new_tile.ok_or_else(|| need("new_tile"))?,
+            }),
+            "rename_tab" => Ok(LayoutOp::RenameTab {
+                tab: raw.tab.ok_or_else(|| need("tab"))?,
+                name: raw.name,
+            }),
+            "close_tab" => Ok(LayoutOp::CloseTab {
+                tab: raw.tab.ok_or_else(|| need("tab"))?,
+            }),
+            "move_tab" => Ok(LayoutOp::MoveTab {
+                tab: raw.tab.ok_or_else(|| need("tab"))?,
+                index: raw.index.ok_or_else(|| need("index"))?,
             }),
             other => Err(format!("unknown op `{}`", crate::codec::clip(other))),
         }

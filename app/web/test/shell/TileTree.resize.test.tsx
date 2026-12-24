@@ -6,6 +6,7 @@ import { OFFLINE_TITLE } from '../../src/shell/offlineLayout';
 import { READ_ONLY_TITLE, TileTree } from '../../src/shell/TileTree';
 import { NUDGE_DEBOUNCE_MS } from '../../src/shell/useSplitResize';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { oneTab } from '../support/memoryLayoutPort';
 
 const split = (ratio: number, dir: 'h' | 'v' = 'h'): LayoutNode => ({
   type: 'split',
@@ -19,7 +20,7 @@ function snapshot(root: LayoutNode, readOnly = false): LayoutSnapshot {
   return {
     space: '/work',
     layoutRevision: '1' as DecimalU64,
-    root,
+    tabs: oneTab(root),
     readOnly,
     error: null,
     dropped: null,

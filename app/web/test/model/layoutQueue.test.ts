@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
-import type { LayoutOp, LayoutSnapshot } from '../../src/model/layout';
-import { loadLayoutEventFixture } from '../support/memoryLayoutPort';
+import type { LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
+import { loadLayoutEventFixture, oneTab } from '../support/memoryLayoutPort';
 import { LayoutQueue, STALE_NOTICE } from '../../src/model/layoutQueue';
+import { firstRoot } from '../../src/model/layout';
 
 function snap(revision: string, tiles: string[] = ['t1', 't2']): LayoutSnapshot {
   const [first = 't1', ...rest] = tiles;
-  let root: LayoutSnapshot['root'] = { type: 'tile', id: first, panels: [], active: null };
+  let root: LayoutNode = { type: 'tile', id: first, panels: [], active: null };
   for (const id of rest) {
     root = {
       type: 'split',
@@ -19,7 +20,7 @@ function snap(revision: string, tiles: string[] = ['t1', 't2']): LayoutSnapshot 
   return {
     space: '/work',
     layoutRevision: revision as DecimalU64,
-    root,
+    tabs: oneTab(root),
     readOnly: false,
     error: null,
     dropped: null,
@@ -319,11 +320,11 @@ describe('LayoutQueue', () => {
     queue.addPanel('notes');
     await flush();
     queue.onSnapshot(rid(1), snap('6'));
-    queue.removePanel('notes');
+    queue.removePanel('notes', 't2');
     await flush();
     expect(sent.map((s) => s.ops)).toEqual([
       [{ op: 'add_panel', panel: 'notes', tile: null }],
-      [{ op: 'remove_panel', panel: 'notes' }],
+      [{ op: 'remove_panel', panel: 'notes', tile: 't2' }],
     ]);
   });
 
@@ -361,7 +362,7 @@ describe('LayoutQueue', () => {
     expect(sent.map((s) => s.ops)).toEqual([
       [
         { op: 'add_panel', panel: 'new', tile: 't2' },
-        { op: 'remove_panel', panel: 'old' },
+        { op: 'remove_panel', panel: 'old', tile: 't2' },
       ],
     ]);
   });
@@ -369,13 +370,13 @@ describe('LayoutQueue', () => {
   /** Tiles `t1` and `t2`, with `panels` in `t2` (`t1` empty), at `revision`. */
   function withPanels(revision: string, t2: string[], tiles: string[] = ['t1', 't2']): LayoutSnapshot {
     const base = snap(revision, tiles);
-    const fill = (node: LayoutSnapshot['root']): LayoutSnapshot['root'] =>
+    const fill = (node: LayoutNode): LayoutNode =>
       node.type === 'tile'
         ? node.id === 't2'
           ? { ...node, panels: t2, active: t2[0] ?? null }
           : node
         : { ...node, a: fill(node.a), b: fill(node.b) };
-    return { ...base, root: fill(base.root) };
+    return { ...base, tabs: oneTab(fill(firstRoot(base.tabs))) };
   }
 
   it('replace_panel_is_not_sent_once_the_tile_no_longer_holds_the_old_pin', async () => {
@@ -396,7 +397,7 @@ describe('LayoutQueue', () => {
     // Revision 6: another client moved `old` into t1 and closed t2.
     const moved: LayoutSnapshot = {
       ...snap('6', ['t1']),
-      root: { type: 'tile', id: 't1', panels: ['old'], active: 'old' },
+      tabs: oneTab({ type: 'tile', id: 't1', panels: ['old'], active: 'old' }),
     };
     queue.onSnapshot(null, moved);
     queue.onError(rid(1), 'stale_layout', 'stale');
@@ -412,13 +413,13 @@ describe('LayoutQueue', () => {
     await flush();
     const moved: LayoutSnapshot = {
       ...withPanels('6', []),
-      root: {
+      tabs: oneTab({
         type: 'split',
         dir: 'h',
         ratio: 0.5,
         a: { type: 'tile', id: 't1', panels: ['old'], active: 'old' },
         b: { type: 'tile', id: 't2', panels: [], active: null },
-      },
+      }),
     };
     queue.onSnapshot(null, moved);
     queue.onError(rid(1), 'stale_layout', 'stale');
@@ -553,12 +554,51 @@ describe('LayoutQueue', () => {
     queue.addPanelTo('p', 't2');
     await flush();
     queue.onSnapshot(rid(1), snap('6'));
-    queue.movePanelTo('p', 't1', 3);
+    queue.movePanelTo('p', 't2', 't1', 3);
     await flush();
     expect(sent.map((s) => s.ops)).toEqual([
       [{ op: 'add_panel', panel: 'p', tile: 't2' }],
-      [{ op: 'move_panel', panel: 'p', toTile: 't1', index: 3 }],
+      [{ op: 'move_panel', panel: 'p', fromTile: 't2', toTile: 't1', index: 3 }],
     ]);
+  });
+
+  describe('layout tabs', () => {
+    const leaf = (id: string): LayoutNode => ({ type: 'tile', id, panels: [], active: null });
+    const tabbed = (revision: string): LayoutSnapshot => ({
+      ...snap(revision),
+      tabs: [
+        { id: 'main', name: null, root: leaf('t1') },
+        { id: 'lt-1', name: null, root: leaf('t2') },
+      ],
+    });
+
+    it('sends a change to a tile of a later tab', async () => {
+      const { queue, sent, notices } = setup();
+      queue.onSnapshot(null, tabbed('5'));
+      queue.removePanel('.terminal/core/term-2', 't2');
+      await flush();
+      expect(notices).toEqual([]);
+      expect(sent.map((s) => s.ops)).toEqual([[{ op: 'remove_panel', panel: '.terminal/core/term-2', tile: 't2' }]]);
+    });
+
+    it('drops a move or a remove whose source tile is gone', async () => {
+      const { queue, sent, notices } = setup();
+      queue.onSnapshot(null, tabbed('5'));
+      queue.removePanel('p', 'gone');
+      queue.movePanelTo('p', 'gone', 't1', 0);
+      await flush();
+      expect(sent).toEqual([]);
+      expect(notices).toEqual([STALE_NOTICE, STALE_NOTICE]);
+    });
+
+    it('drops a change to a tab that is gone', async () => {
+      const { queue, sent, notices } = setup();
+      queue.onSnapshot(null, tabbed('5'));
+      queue.enqueue([{ op: 'close_tab', tab: 'lt-9' }]);
+      await flush();
+      expect(sent).toEqual([]);
+      expect(notices).toEqual([STALE_NOTICE]);
+    });
   });
 
   it.each(INHERITED)('sends a split of tile %s', async (id) => {
@@ -588,7 +628,7 @@ describe('LayoutQueue', () => {
   describe('move batches', () => {
     function held(revision: string, tiles: Record<string, string[]>): LayoutSnapshot {
       const ids = Object.keys(tiles);
-      const leaf = (id: string): LayoutSnapshot['root'] => ({
+      const leaf = (id: string): LayoutNode => ({
         type: 'tile',
         id,
         panels: tiles[id] ?? [],
@@ -598,11 +638,11 @@ describe('LayoutQueue', () => {
       for (const id of ids.slice(1)) {
         root = { type: 'split', dir: 'h', ratio: 0.5, a: root, b: leaf(id) };
       }
-      return { ...snap(revision), root };
+      return { ...snap(revision), tabs: oneTab(root) };
     }
     const splitAndMove: LayoutOp[] = [
       { op: 'split_tile', tile: 't2', dir: 'h', newTile: 'n1', ratio: 0.5, panel: null },
-      { op: 'move_panel', panel: 'p', toTile: 'n1', index: 0 },
+      { op: 'move_panel', panel: 'p', fromTile: 't1', toTile: 'n1', index: 0 },
       { op: 'close_tile', tile: 't1' },
     ];
 
@@ -670,7 +710,7 @@ describe('LayoutQueue', () => {
     it('refuses an exactly requirement when the order differs', async () => {
       const { queue, sent, notices } = setup();
       queue.onSnapshot(null, held('5', { t1: ['b', 'a'], t2: [] }));
-      queue.enqueue([{ op: 'move_panel', panel: 'a', toTile: 't1', index: 0 }], [
+      queue.enqueue([{ op: 'move_panel', panel: 'a', fromTile: 't1', toTile: 't1', index: 0 }], [
         { tile: 't1', exactly: ['a', 'b'] },
       ]);
       await flush();
@@ -681,7 +721,7 @@ describe('LayoutQueue', () => {
     it('sends when exactly matches the held panels in order', async () => {
       const { queue, sent } = setup();
       queue.onSnapshot(null, held('5', { t1: ['a', 'b'], t2: [] }));
-      queue.enqueue([{ op: 'move_panel', panel: 'a', toTile: 't1', index: 1 }], [
+      queue.enqueue([{ op: 'move_panel', panel: 'a', fromTile: 't1', toTile: 't1', index: 1 }], [
         { tile: 't1', exactly: ['a', 'b'] },
       ]);
       await flush();

@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, LayoutNode, LayoutOp, LayoutSnapshot, MutateLayout,
-    Ratio, RequestId, SplitDirection, UnwatchLayout, WatchLayout, WatchTerminals,
+    self as wire, ClientMessage, DaemonMessage, ErrorCode, LayoutNode, LayoutOp, LayoutSnapshot,
+    MutateLayout, Ratio, RequestId, SplitDirection, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{encode_layout, parse_layout, LayoutTiming, LAYOUT_FILE};
@@ -27,7 +27,7 @@ use daemon_support::{
     ShortTempDir, WireClient,
 };
 use panel_support::settled_read_count;
-use serde_json::Map;
+use serde_json::{json, Map, Value};
 
 /// How long a test waits to be sure nothing more arrives.
 const QUIET: Duration = Duration::from_millis(300);
@@ -213,6 +213,7 @@ fn left_drop(close: &str) -> Vec<LayoutOp> {
         },
         LayoutOp::MovePanel {
             panel: ".active-terminal".to_string(),
+            from_tile: "main".to_string(),
             to_tile: "dropped".to_string(),
             index: 0,
         },
@@ -301,7 +302,7 @@ fn split_tile_new_first_batch_applies_atomically() {
 
     assert_eq!(reply.layout_revision, 2);
     assert_eq!(
-        reply.root,
+        reply.tabs[0].root,
         LayoutNode::Split {
             dir: SplitDirection::H,
             ratio: Ratio::new(0.5).unwrap(),
@@ -343,7 +344,7 @@ fn a_refused_drop_batch_changes_nothing() {
 
     let after = env.watch(&mut client, 4);
     assert_eq!(after.layout_revision, before.layout_revision);
-    assert_eq!(after.root, before.root);
+    assert_eq!(after.tabs, before.tabs);
 }
 
 #[test]
@@ -373,7 +374,7 @@ fn own_write_causes_no_reload_end_to_end() {
         .write_outside(&env.space, LAYOUT_FILE, outside_layout(0.3));
     let push = expect_layout(&client, None);
     assert_eq!(push.layout_revision, revision + 1);
-    assert_eq!(root_ratio(&push.root), 0.3);
+    assert_eq!(root_ratio(&push.tabs[0].root), 0.3);
 }
 
 #[test]
@@ -387,7 +388,7 @@ fn outside_edit_pushes_new_layout() {
 
     let push = expect_layout(&client, None);
     assert_eq!(push.layout_revision, 1);
-    assert_eq!(root_ratio(&push.root), 0.25);
+    assert_eq!(root_ratio(&push.tabs[0].root), 0.25);
     assert_eq!(push.error, None);
 }
 
@@ -498,7 +499,7 @@ fn daemon_restart_restores_identical_layout() {
     expect_layout(&client, Some(2));
     send_mutate(&mut client, &space, 3, 1, vec![set_ratio(0.3)]);
     let before = expect_layout(&client, Some(3));
-    assert_eq!(root_ratio(&before.root), 0.3);
+    assert_eq!(root_ratio(&before.tabs[0].root), 0.3);
     assert!(first.server.shutdown().is_none());
     drop(client);
 
@@ -506,8 +507,247 @@ fn daemon_restart_restores_identical_layout() {
     refuse_default_herdr_core(&second.socket, &scratch);
     let mut client = WireClient::open(&second.socket).0;
     let after = watch_space(&mut client, &space, 1);
-    assert_eq!(after.root, before.root);
+    assert_eq!(after.tabs, before.tabs);
     assert_eq!(after.error, None);
+}
+
+fn wire_tab(id: &str, name: Option<&str>, tile: &str, panels: &[&str]) -> wire::LayoutTab {
+    wire::LayoutTab {
+        id: id.to_string(),
+        name: name.map(str::to_string),
+        root: LayoutNode::Tile {
+            id: tile.to_string(),
+            panels: panels.iter().map(|panel| panel.to_string()).collect(),
+            active: panels.last().map(|panel| panel.to_string()),
+        },
+    }
+}
+
+/// Waits for the write that leaves `layout.json` holding `expected`.
+fn wait_file(env: &Env, expected: &Value) {
+    let file = || -> Option<Value> {
+        let bytes = env.store.bytes(&env.space, LAYOUT_FILE)?;
+        serde_json::from_slice(&bytes).ok()
+    };
+    assert!(
+        wait_until(ANSWER_WAIT, || file().as_ref() == Some(expected)),
+        "layout.json is {:?}, expected {expected}",
+        file()
+    );
+}
+
+fn file_tile(tile: &str, panels: &[&str]) -> Value {
+    json!({ "type": "tile", "id": tile, "panels": panels, "active": panels.last() })
+}
+
+#[test]
+fn tab_ops_reach_the_file_and_every_watcher() {
+    const FOLLOW: &str = ".active-terminal";
+    const PIN: &str = ".terminal/instance/7";
+    let env = Env::new(PROMPT);
+    let mut client = env.client();
+    let mut other = env.client();
+    env.watch(&mut client, 1);
+    env.watch(&mut other, 1);
+    let step = |client: &mut WireClient, request: u64, base: u64, ops, tabs: &[wire::LayoutTab]| {
+        let reply = env.mutate(client, request, base, ops);
+        assert_eq!(reply.tabs, tabs);
+        assert_eq!(expect_layout(&other, None).tabs, tabs);
+    };
+
+    step(
+        &mut client,
+        2,
+        0,
+        vec![
+            LayoutOp::AddTab {
+                new_tab: "lt-1".to_string(),
+                new_tile: "t-1".to_string(),
+            },
+            LayoutOp::RenameTab {
+                tab: "lt-1".to_string(),
+                name: Some("Review".to_string()),
+            },
+            LayoutOp::MoveTab {
+                tab: "lt-1".to_string(),
+                index: 0,
+            },
+        ],
+        &[
+            wire_tab("lt-1", Some("Review"), "t-1", &[FOLLOW]),
+            wire_tab("main", None, "main", &[FOLLOW]),
+        ],
+    );
+    wait_file(
+        &env,
+        &json!({ "version": 2, "tabs": [
+            { "id": "lt-1", "name": "Review", "root": file_tile("t-1", &[FOLLOW]) },
+            { "id": "main", "root": file_tile("main", &[FOLLOW]) },
+        ] }),
+    );
+
+    let pin = |tile: &str| LayoutOp::AddPanel {
+        panel: PIN.to_string(),
+        tile: Some(tile.to_string()),
+    };
+    step(
+        &mut client,
+        3,
+        1,
+        vec![pin("t-1"), pin("main")],
+        &[
+            wire_tab("lt-1", Some("Review"), "t-1", &[FOLLOW, PIN]),
+            wire_tab("main", None, "main", &[FOLLOW, PIN]),
+        ],
+    );
+    // The first tab holds a copy too: the named tile is the one that loses it.
+    step(
+        &mut client,
+        4,
+        2,
+        vec![LayoutOp::RemovePanel {
+            panel: PIN.to_string(),
+            tile: "main".to_string(),
+        }],
+        &[
+            wire_tab("lt-1", Some("Review"), "t-1", &[FOLLOW, PIN]),
+            wire_tab("main", None, "main", &[FOLLOW]),
+        ],
+    );
+    step(
+        &mut client,
+        5,
+        3,
+        vec![LayoutOp::MovePanel {
+            panel: PIN.to_string(),
+            from_tile: "t-1".to_string(),
+            to_tile: "main".to_string(),
+            index: 1,
+        }],
+        &[
+            wire_tab("lt-1", Some("Review"), "t-1", &[FOLLOW]),
+            wire_tab("main", None, "main", &[FOLLOW, PIN]),
+        ],
+    );
+    step(
+        &mut client,
+        6,
+        4,
+        vec![LayoutOp::CloseTab {
+            tab: "lt-1".to_string(),
+        }],
+        &[wire_tab("main", None, "main", &[FOLLOW, PIN])],
+    );
+    // Back to one unnamed tab `main`, so the file is version 1 again.
+    wait_file(
+        &env,
+        &json!({ "version": 1, "root": file_tile("main", &[FOLLOW, PIN]) }),
+    );
+
+    let refusals = [
+        (
+            LayoutOp::CloseTab {
+                tab: "main".to_string(),
+            },
+            "the only tab can't be closed",
+        ),
+        (
+            LayoutOp::RenameTab {
+                tab: "main".to_string(),
+                name: Some(" ".to_string()),
+            },
+            "a tab's name must be 1 to 64 bytes on one line",
+        ),
+        (
+            LayoutOp::CloseTab { tab: String::new() },
+            "invalid tab ID: ",
+        ),
+    ];
+    for (request, (op, text)) in (7..).zip(refusals) {
+        send_mutate(&mut client, &env.name(), request, 5, vec![op]);
+        let message = expect_error(&client, ErrorCode::InvalidRequest, request);
+        assert!(message.starts_with(text), "{message}");
+    }
+}
+
+#[test]
+fn tabs_names_and_order_come_back_after_a_daemon_restart() {
+    let scratch = ShortTempDir::new();
+    let fallback = scratch.path().join("spaces");
+    let store = || -> Arc<FsFileStore> { Arc::new(FsFileStore::with_fallback(&fallback)) };
+    refuse_default_herdr_core(&fallback, &scratch);
+    let seed = |_: &_, backend: &_| seed_project_terminal(backend, &scratch);
+
+    let mut first = layout_server(&scratch, "a", store(), HOUR, seed);
+    refuse_default_herdr_core(&first.socket, &scratch);
+    let space = first.work.to_str().unwrap().to_string();
+    let mut client = WireClient::open(&first.socket).0;
+    watch_space(&mut client, &space, 1);
+    let add = |tab: &str, tile: &str| LayoutOp::AddTab {
+        new_tab: tab.to_string(),
+        new_tile: tile.to_string(),
+    };
+    send_mutate(
+        &mut client,
+        &space,
+        2,
+        0,
+        vec![
+            add("lt-1", "t-1"),
+            add("lt-2", "t-2"),
+            LayoutOp::RenameTab {
+                tab: "lt-2".to_string(),
+                name: Some("Logs".to_string()),
+            },
+            LayoutOp::MoveTab {
+                tab: "lt-2".to_string(),
+                index: 0,
+            },
+        ],
+    );
+    let before = expect_layout(&client, Some(2));
+    assert!(first.server.shutdown().is_none());
+    drop(client);
+
+    let second = layout_server(&scratch, "b", store(), HOUR, seed);
+    refuse_default_herdr_core(&second.socket, &scratch);
+    let mut client = WireClient::open(&second.socket).0;
+    let after = watch_space(&mut client, &space, 1);
+    let tabs: Vec<(&str, Option<&str>)> = after
+        .tabs
+        .iter()
+        .map(|tab| (tab.id.as_str(), tab.name.as_deref()))
+        .collect();
+    assert_eq!(
+        tabs,
+        [("lt-2", Some("Logs")), ("main", None), ("lt-1", None)]
+    );
+    assert_eq!(after.tabs, before.tabs);
+    assert_eq!(after.error, None);
+}
+
+#[test]
+fn a_version_1_file_opened_and_left_alone_keeps_its_bytes() {
+    let mut env = Env::new(PROMPT);
+    // Not as the daemon encodes it, so any write would show.
+    let bytes = br#"{"root":{"type":"tile","id":"main","panels":[],"active":null},"version":1}"#;
+    env.store
+        .write_outside(&env.space, LAYOUT_FILE, bytes.to_vec());
+    let mut client = env.client();
+    let snapshot = env.watch(&mut client, 1);
+    assert_eq!(snapshot.error, None);
+    assert_eq!(snapshot.tabs, [wire_tab("main", None, "main", &[])]);
+
+    client.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    // A reply to a later request proves the unwatch was handled, including its flush.
+    env.watch(&mut client, 2);
+    assert!(env.server.server.shutdown().is_none());
+
+    assert_eq!(env.writes(), 0);
+    assert_eq!(
+        env.store.bytes(&env.space, LAYOUT_FILE),
+        Some(bytes.to_vec())
+    );
 }
 
 #[test]
@@ -518,7 +758,7 @@ fn a_fresh_space_starts_with_the_follow_active_tab() {
     assert_eq!(snapshot.layout_revision, 0);
     assert_eq!(snapshot.error, None);
     assert_eq!(
-        snapshot.root,
+        snapshot.tabs[0].root,
         LayoutNode::Tile {
             id: "main".to_string(),
             panels: vec![".active-terminal".to_string()],
@@ -551,7 +791,7 @@ fn terminal_tabs_survive_a_daemon_restart() {
     send_mutate(&mut client, &space, 2, 0, ops);
     let before = expect_layout(&client, Some(2));
     assert_eq!(
-        tile_panels(&before.root, "side"),
+        tile_panels(&before.tabs[0].root, "side"),
         Some(vec![pinned.to_string()])
     );
     assert!(first.server.shutdown().is_none());
@@ -561,14 +801,14 @@ fn terminal_tabs_survive_a_daemon_restart() {
     refuse_default_herdr_core(&second.socket, &scratch);
     let mut client = WireClient::open(&second.socket).0;
     let after = watch_space(&mut client, &space, 1);
-    assert_eq!(after.root, before.root);
+    assert_eq!(after.tabs, before.tabs);
     assert_eq!(after.error, None);
     assert_eq!(
-        tile_panels(&after.root, "main"),
+        tile_panels(&after.tabs[0].root, "main"),
         Some(vec![".active-terminal".to_string()])
     );
     assert_eq!(
-        tile_panels(&after.root, "side"),
+        tile_panels(&after.tabs[0].root, "side"),
         Some(vec![pinned.to_string()])
     );
 }
@@ -843,7 +1083,10 @@ fn a_client_add_panel_without_a_tile_uses_the_stored_placement() {
         .create(&env.space, create)
         .unwrap();
     let push = expect_layout(&client, None);
-    assert_eq!(tile_panels(&push.root, "side"), Some(vec!["p".to_string()]));
+    assert_eq!(
+        tile_panels(&push.tabs[0].root, "side"),
+        Some(vec!["p".to_string()])
+    );
 
     // The user takes the tab out; adding it again with no tile goes where the panel asked.
     let removed = env.mutate(
@@ -852,9 +1095,10 @@ fn a_client_add_panel_without_a_tile_uses_the_stored_placement() {
         push.layout_revision,
         vec![LayoutOp::RemovePanel {
             panel: "p".to_string(),
+            tile: "side".to_string(),
         }],
     );
-    assert_eq!(tile_panels(&removed.root, "side"), Some(Vec::new()));
+    assert_eq!(tile_panels(&removed.tabs[0].root, "side"), Some(Vec::new()));
     let added = env.mutate(
         &mut client,
         3,
@@ -865,8 +1109,8 @@ fn a_client_add_panel_without_a_tile_uses_the_stored_placement() {
         }],
     );
     assert_eq!(
-        tile_panels(&added.root, "side"),
+        tile_panels(&added.tabs[0].root, "side"),
         Some(vec!["p".to_string()])
     );
-    assert_eq!(tile_panels(&added.root, "main"), Some(Vec::new()));
+    assert_eq!(tile_panels(&added.tabs[0].root, "main"), Some(Vec::new()));
 }

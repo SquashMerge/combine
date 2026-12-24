@@ -13,7 +13,7 @@ import contract from '../fixtures/ipc-contract.json';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort, defaultLayoutSnapshot } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, defaultLayoutSnapshot, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
@@ -842,7 +842,7 @@ it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost
       const tab = { type: 'tile' as const, id: 'main', panels: ['.active-terminal'], active: '.active-terminal' };
       const empty = { type: 'tile' as const, id: 'side', panels: [], active: null };
       const root = { type: 'split' as const, dir: 'h' as const, ratio: 0.5, a: tab, b: empty };
-      act(() => layout.push(HOST_A, { ...defaultLayoutSnapshot('/now', '2' as DecimalU64), root }));
+      act(() => layout.push(HOST_A, { ...defaultLayoutSnapshot('/now', '2' as DecimalU64), tabs: oneTab(root) }));
       act(() => panelPort.emit({
         kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
         list: { space: '/now', panels: [], closedPanels: [], skipped: [], error: null },

@@ -7,7 +7,7 @@ import { PANELS_LOADING, type PanelList, type PanelsEvent, type SpacePlugins } f
 import type { SpaceKey } from '../../src/model/space';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
 import { pagedSummary, PANEL } from '../fixtures/paging';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
 
@@ -23,7 +23,7 @@ function layout(path: string): LayoutSnapshot {
   return {
     space: path,
     layoutRevision: '1' as DecimalU64,
-    root: { type: 'tile', id: 't1', panels: [], active: null },
+    tabs: oneTab({ type: 'tile', id: 't1', panels: [], active: null }),
     readOnly: false,
     error: null,
     dropped: null,

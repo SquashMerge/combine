@@ -7,8 +7,8 @@ use common::control_frame;
 
 const WATCH_JSON: &str = r#"{"type":"watch_layout","request":5,"space":"/Users/me/src/trellis"}"#;
 const UNWATCH_JSON: &str = r#"{"type":"unwatch_layout"}"#;
-const MUTATE_JSON: &str = r#"{"type":"mutate_layout","request":6,"space":"/Users/me/src/trellis","base_layout_revision":3,"ops":[{"op":"set_active","tile":"main","panel":"p1"},{"op":"set_ratio","leaves":["a","b"],"ratio":0.25},{"op":"move_panel","panel":"p1","to_tile":"b","index":0},{"op":"split_tile","tile":"a","dir":"h","new_tile":"c","ratio":0.5,"panel":null},{"op":"split_tile","tile":"a","dir":"v","new_tile":"d","ratio":0.5,"panel":"p2"},{"op":"close_tile","tile":"c"}]}"#;
-const LAYOUT_JSON: &str = r#"{"type":"layout","request":null,"layout":{"space":"/Users/me/src/trellis","layout_revision":4,"root":{"type":"split","dir":"h","ratio":0.5,"a":{"type":"tile","id":"a","panels":["p1","p2"],"active":"p2"},"b":{"type":"tile","id":"b","panels":[],"active":null}},"read_only":false,"error":null,"dropped":{"op_count":2,"message":"dropped"}}}"#;
+const MUTATE_JSON: &str = r#"{"type":"mutate_layout","request":6,"space":"/Users/me/src/trellis","base_layout_revision":3,"ops":[{"op":"set_active","tile":"main","panel":"p1"},{"op":"set_ratio","leaves":["a","b"],"ratio":0.25},{"op":"move_panel","panel":"p1","from_tile":"a","to_tile":"b","index":0},{"op":"split_tile","tile":"a","dir":"h","new_tile":"c","ratio":0.5,"panel":null},{"op":"split_tile","tile":"a","dir":"v","new_tile":"d","ratio":0.5,"panel":"p2"},{"op":"close_tile","tile":"c"}]}"#;
+const LAYOUT_JSON: &str = r#"{"type":"layout","request":null,"layout":{"space":"/Users/me/src/trellis","layout_revision":4,"tabs":[{"id":"main","name":null,"root":{"type":"split","dir":"h","ratio":0.5,"a":{"type":"tile","id":"a","panels":["p1","p2"],"active":"p2"},"b":{"type":"tile","id":"b","panels":[],"active":null}}}],"read_only":false,"error":null,"dropped":{"op_count":2,"message":"dropped"}}}"#;
 
 fn ratio(value: f64) -> Ratio {
     Ratio::new(value).unwrap()
@@ -30,6 +30,7 @@ fn ops() -> Vec<LayoutOp> {
         },
         LayoutOp::MovePanel {
             panel: s("p1"),
+            from_tile: s("a"),
             to_tile: s("b"),
             index: 0,
         },
@@ -57,20 +58,24 @@ fn snapshot() -> LayoutSnapshot {
     LayoutSnapshot {
         space: s("/Users/me/src/trellis"),
         layout_revision: 4,
-        root: LayoutNode::Split {
-            dir: SplitDirection::H,
-            ratio: ratio(0.5),
-            a: Box::new(LayoutNode::Tile {
-                id: s("a"),
-                panels: vec![s("p1"), s("p2")],
-                active: Some(s("p2")),
-            }),
-            b: Box::new(LayoutNode::Tile {
-                id: s("b"),
-                panels: vec![],
-                active: None,
-            }),
-        },
+        tabs: vec![LayoutTab {
+            id: s("main"),
+            name: None,
+            root: LayoutNode::Split {
+                dir: SplitDirection::H,
+                ratio: ratio(0.5),
+                a: Box::new(LayoutNode::Tile {
+                    id: s("a"),
+                    panels: vec![s("p1"), s("p2")],
+                    active: Some(s("p2")),
+                }),
+                b: Box::new(LayoutNode::Tile {
+                    id: s("b"),
+                    panels: vec![],
+                    active: None,
+                }),
+            },
+        }],
         read_only: false,
         error: None,
         dropped: Some(DroppedNotice {

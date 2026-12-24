@@ -9,7 +9,7 @@ import { App } from '../../src/shell/App';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { type ClientStateWrite, MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -20,7 +20,7 @@ const connected = { kind: 'connected' } as const;
 const layout: LayoutSnapshot = {
   space: PATH,
   layoutRevision: '1' as DecimalU64,
-  root: { type: 'tile', id: 't1', panels: ['rec'], active: 'rec' },
+  tabs: oneTab({ type: 'tile', id: 't1', panels: ['rec'], active: 'rec' }),
   readOnly: false,
   error: null,
   dropped: null,

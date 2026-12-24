@@ -509,7 +509,7 @@ pub fn layout_names(layout: &Layout) -> Vec<String> {
     }
     let mut found = Vec::new();
     walk(
-        &serde_json::to_value(&layout.layout.root).unwrap(),
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
         &mut found,
     );
     found
