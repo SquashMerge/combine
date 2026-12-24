@@ -1099,7 +1099,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     }
     if (treeFocus.current && !treeShown) {
       treeFocus.current = false;
-      if (host.ownerDocument.activeElement === host.ownerDocument.body) focusPending.current = true;
+      if (host.ownerDocument.activeElement === host.ownerDocument.body) focusRow(activeIndex);
     }
     if (focusPending.current && focusRow(activeIndex)) focusPending.current = false;
     finishRestore.current = () => {

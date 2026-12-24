@@ -64,7 +64,8 @@
   inline-size: 24px;
   block-size: 24px;
   min-height: 0;
-  margin-inline-end: 4px;
+  /* Overlay scrollbars cover the last 17px of a scroller, and take the clicks there. */
+  margin-inline-end: 18px;
   padding: 0;
   border: 0;
   border-radius: 4px;
@@ -541,23 +542,42 @@
   color: var(--text-muted);
 }
 
-.combine-view__diff-tree-name {
+/* The counts wrap out of sight where the whole name leaves them no room. */
+.combine-view__diff-tree-label {
+  display: flex;
   flex: 1 1 0;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  column-gap: 6px;
   min-inline-size: 0;
+  block-size: 24px;
+  overflow: hidden;
+  line-height: 24px;
+}
+
+.combine-view__diff-tree-name {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  max-inline-size: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   unicode-bidi: isolate;
+}
+
+.combine-view__diff-tree-counts {
+  display: flex;
+  flex: none;
+  gap: 6px;
 }
 
 .combine-view__diff-tree-row > .combine-view__diff-viewed {
   display: flex;
   align-items: center;
   justify-content: center;
-  margin: 0;
 }
 
 .combine-view__diff-tree-row[aria-current="true"] > .combine-view__diff-viewed,
-.combine-view__diff-tree-row[aria-current="true"] > span {
+.combine-view__diff-tree-row[aria-current="true"] span {
   color: var(--text);
 }
 

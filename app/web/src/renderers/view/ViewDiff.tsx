@@ -606,7 +606,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     node.deletions === undefined ? undefined : `−${node.deletions}`,
     node.truncated ? 'partly loaded' : undefined,
   ];
-  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 66 : 38);
+  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 80 : 38);
   const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && two ? 2 : 1)) : Infinity;
   const [status, additions, deletions, partly] = counted;
   const section = file?.sections[0];

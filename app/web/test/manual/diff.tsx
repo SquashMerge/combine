@@ -778,6 +778,58 @@ async function treeKeepsLine(): Promise<Check> {
   };
 }
 
+/** Overlay scrollbars take the clicks on a scroller's last 17px while they show, as after a scroll. */
+async function ticksClear(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 1_200);
+  await midFile(stage);
+  const seen: unknown[] = [];
+  let pass = true;
+  for (const host of [treeOf(stage)!, scroller(stage)]) {
+    host.scrollTop += 60;
+    await settleFrame();
+    await settleFrame();
+    const view = host.getBoundingClientRect();
+    const ticks = all(host, 'button.combine-view__diff-viewed').filter((each) => {
+      const box = each.getBoundingClientRect();
+      return box.top >= view.top && box.bottom <= view.bottom;
+    });
+    const covered = ticks.flatMap((tick) => {
+      const box = tick.getBoundingClientRect();
+      return Array.from({ length: Math.floor(box.width) }, (_, x) => Math.ceil(box.left) + x)
+        .flatMap((x) => {
+          const hit = document.elementFromPoint(x, Math.round(box.top + box.height / 2));
+          return tick.contains(hit) ? [] : [{ fromRight: box.right - x, hit: hit?.className }];
+        });
+    });
+    const gap = Math.min(...ticks.map((tick) => view.right - tick.getBoundingClientRect().right));
+    pass &&= ticks.length > 0 && covered.length === 0 && gap >= 18;
+    seen.push({ host: host.className, ticks: ticks.length, covered: covered.length, first: covered[0], gap,
+      scrollbar: host.offsetWidth - host.clientWidth });
+  }
+  return { name: 'no scrollbar covers a tick in the tree or in a header', pass, measured: seen };
+}
+
+/** In a narrow tree the counts go before any of the name does. */
+async function namesFirst(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 800);
+  treeButton(stage)!.click();
+  await settleLayout();
+  const rows = all(stage, '[role="treeitem"]').filter((row) => row.querySelector('.combine-view__diff-tree-counts') !== null)
+    .map((row) => {
+      const label = one(row, '.combine-view__diff-tree-label').getBoundingClientRect();
+      const name = one(row, '.combine-view__diff-tree-name');
+      const counts = one(row, '.combine-view__diff-tree-counts').getBoundingClientRect();
+      return { name: name.textContent, cut: name.scrollWidth > name.clientWidth, shown: counts.top < label.bottom,
+        whole: counts.right <= label.right + 0.6, nameWidth: name.getBoundingClientRect().width, label: label.width };
+    });
+  return {
+    name: 'a name in a narrow tree has the whole row before the counts show',
+    pass: rows.some((row) => row.shown) && rows.some((row) => row.cut)
+      && rows.every((row) => (row.shown ? !row.cut && row.whole : near(row.nameWidth, row.label))),
+    measured: { rows: rows.length, cut: rows.filter((row) => row.cut), hidden: rows.filter((row) => !row.shown).length },
+  };
+}
+
 /** The popup is as tall as its content up to its limit, and at most 960px wide. */
 async function treeInModal(records: readonly unknown[], name: string): Promise<Check> {
   const stage = await show(NAMED, records, true, 960);
@@ -1046,7 +1098,7 @@ async function run() {
     () => colourHeights(WIDE, false), () => colourHeights(WIDE, true),
     lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), () => shiftClick(NARROW), () => shiftClick(WIDE),
     () => treeAt(1_200, true, 'two'), () => treeAt(800, false, 'one'), () => treeAt(600, null, 'one'),
-    follows, chosen, treeKeepsLine, () => treeInModal(NESTED, 'with many files'),
+    follows, chosen, treeKeepsLine, ticksClear, namesFirst, () => treeInModal(NESTED, 'with many files'),
     () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
   ]) {
     try {

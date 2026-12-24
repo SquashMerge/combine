@@ -54,10 +54,16 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
       <span className="combine-view__diff-tree-fold">
         {folder !== null && <DiffIcon d={folder.collapsed ? CHEVRON_FOLDED : CHEVRON_OPEN} />}
       </span>
-      <span className="combine-view__diff-tree-name">{row.name}</span>
+      <span className="combine-view__diff-tree-label">
+        <span className="combine-view__diff-tree-name">{row.name}</span>
+        {(node?.additions !== undefined || node?.deletions !== undefined) && (
+          <span className="combine-view__diff-tree-counts">
+            {node.additions !== undefined && <span className="combine-view__diff-additions">{`+${node.additions}`}</span>}
+            {node.deletions !== undefined && <span className="combine-view__diff-deletions">{`−${node.deletions}`}</span>}
+          </span>
+        )}
+      </span>
       {node?.status && <span className="combine-view__diff-type">{node.status.slice(0, 1).toUpperCase()}</span>}
-      {node?.additions !== undefined && <span className="combine-view__diff-additions">{`+${node.additions}`}</span>}
-      {node?.deletions !== undefined && <span className="combine-view__diff-deletions">{`−${node.deletions}`}</span>}
       {folder === null ? (
         <button type="button" className="combine-view__diff-viewed" aria-label="Viewed" aria-pressed={viewed}
           title={viewed ? 'Mark as not viewed' : 'Mark as viewed'} tabIndex={-1}>
@@ -210,6 +216,8 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
       onBlur={(event) => {
         // A row removed while focused isn't a blur of anyone's.
         if (event.currentTarget.contains(event.relatedTarget) || !event.target.isConnected) return;
+        // Another window is in front: the row keeps the focus, so it must stay drawn.
+        if (document.activeElement === event.target) return;
         held.current = false;
         setFocused(null);
       }}>

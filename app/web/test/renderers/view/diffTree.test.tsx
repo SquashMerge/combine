@@ -139,6 +139,19 @@ it('28: goes under 720px, handing its focus to the file\'s row, and comes back w
   expect(document.activeElement).toBe(row(2));
 });
 
+it('28: takes no focus when files come back to a list that emptied while the tree had it', () => {
+  const next = draw(files(4));
+  act(() => node('file-2.ts').focus());
+  next([]);
+  expect(tree()).toBeNull();
+  const field = document.body.appendChild(document.createElement('input'));
+  act(() => field.focus());
+  next(files(4));
+  expect(tree()).not.toBeNull();
+  expect(document.activeElement).toBe(field);
+  field.remove();
+});
+
 it('30: shows the file chosen with its header at the top, opened if it was folded, and still viewed', () => {
   draw(files(8));
   for (const index of [2, 3]) click(control(`file-${index}.ts`));
@@ -374,6 +387,18 @@ it('41: draws the rows near the view, and moves by key to one far off', () => {
   key('Home');
   expect(document.activeElement).toBe(node('src'));
   expect(tree()!.scrollTop).toBe(0);
+});
+
+it('41: keeps a focused row drawn while another window is in front', () => {
+  draw(files(1_000, 4));
+  act(() => node('src').focus());
+  // The window loses the focus: the row gets a blur and is still the document's active element.
+  fireEvent.blur(node('src'));
+  for (const top of [6_000, 12_000]) {
+    scrollTree(top);
+    settle(layout);
+  }
+  expect(document.activeElement!.getAttribute('aria-label')).toBe('src');
 });
 
 it('42: has no button for one file, and adds the files of later pages', () => {
