@@ -116,7 +116,8 @@ pub use terminals::{
     SubscriptionDelivery, TerminalInfo, TerminalState,
 };
 pub use threads::{
-    PanelThread, PanelThreadAction, PanelThreadDone, PanelThreadPush, SendPanelRequest,
-    ThreadAction, ThreadAgent, ThreadDelivery, ThreadHold, ThreadMessage, ThreadOrigin,
-    ThreadPhase, ThreadReplyKind, ThreadRequest,
+    Anchor, DiffAnchor, DiffSide, DraftPlace, DraftSend, PanelThread, PanelThreadAction,
+    PanelThreadDone, PanelThreadPush, QuotedLine, SavePanelDraft, SendPanelRequest, Subject,
+    ThreadAction, ThreadAgent, ThreadDelivery, ThreadDraft, ThreadHold, ThreadMessage,
+    ThreadOrigin, ThreadPhase, ThreadReplyKind, ThreadRequest,
 };

@@ -662,6 +662,13 @@ impl Core {
                 Some(action.request),
                 None,
             ),
+            ClientMessage::SavePanelDraft(save) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL_THREAD,
+                Some(save.request),
+                None,
+            ),
             ClientMessage::PasteImage(paste) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

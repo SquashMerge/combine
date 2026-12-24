@@ -21,7 +21,7 @@ use combined::core::{
 };
 use combined::model::{
     ContentHash, EventCursor, EventSource, Millis, Origin, PluginPanelFile, PluginRef, Provenance,
-    RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, TrustFile, ValueApproval,
+    RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, Subject, TrustFile, ValueApproval,
 };
 use combined::ports::{
     DirListing, EntryKind, HostTrust, HostTrustSnapshot, ListedEntry, LoaderOutput, LoaderRun,
@@ -2457,6 +2457,79 @@ fn s2_two_followed_keys_and_last() {
         issue,
         "old orders own their input"
     );
+}
+
+/// The subject of what `id` is told the result of `panel` is.
+fn subject_of(s: &SelectionRig, space: &SpaceId, panel: &str, id: ConnectionId) -> Option<Subject> {
+    let announced = s
+        .rig
+        .sched
+        .client_announcements(space, id, Millis(s.rig.now));
+    announced[panel].result.as_ref().unwrap().subject.clone()
+}
+
+#[test]
+fn a_result_names_the_selection_it_was_loaded_for() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load(
+        "/work/a",
+        &[("prs", "prs"), ("plain", "plain"), ("detail", "primary")],
+    );
+    for run in s.rig.take_runs() {
+        s.finish(&run, "[]");
+    }
+    for run in s.rig.take_runs() {
+        s.finish(&run, "[]");
+    }
+    assert!(s.rig.sched.connect_selection(A));
+    let pick = |s: &mut SelectionRig, id: &str| {
+        s.turn(&space, vec![(A, "picked_pr", gesture(record_ref(id)))]);
+        for run in s.rig.take_runs() {
+            s.finish(&run, "[]");
+        }
+        subject_of(s, &space, "detail", A).unwrap()
+    };
+    let first = pick(&mut s, "12");
+    let second = pick(&mut s, "13");
+    let again = pick(&mut s, "12");
+    assert_eq!(first.label, "demo/example#12");
+    assert_eq!(first.id.len(), 16);
+    assert!(first.id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_ne!(first.id, second.id);
+    assert_eq!(first, again);
+    assert_eq!(subject_of(&s, &space, "plain", A), None);
+
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(123)))]);
+    let run = s.only_run();
+    s.finish(&run, "[]");
+    let unnamed = subject_of(&s, &space, "detail", A).unwrap();
+    assert_eq!(unnamed.label, "");
+    assert_ne!(unnamed.id, first.id);
+}
+
+#[test]
+fn a_private_result_names_its_selection() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("prs", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    for id in [A, B] {
+        assert!(s.rig.sched.connect_selection(id));
+    }
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", gesture(record_ref("12"))),
+            (B, "picked_pr", gesture(record_ref("13"))),
+        ],
+    );
+    for run in s.rig.take_runs() {
+        s.finish(&run, "[]");
+    }
+    for run in s.rig.take_runs() {
+        s.finish(&run, "[]");
+    }
+    let labels = [A, B].map(|id| subject_of(&s, &space, "detail", id).unwrap().label);
+    assert_eq!(labels, ["demo/example#12", "demo/example#13"]);
 }
 
 #[test]

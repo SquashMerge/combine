@@ -19,6 +19,91 @@ pub struct SendPanelRequest {
     pub reply_to: Option<u64>,
 }
 
+/// A new comment on lines of a diff, kept unsent, or with `id` new text for one. A new one
+/// names its `anchor`; an edit keeps the lines it has. Answered `panel_thread_done` with the
+/// draft's number, or `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavePanelDraft {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub id: Option<u64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub anchor: Option<Box<Anchor>>,
+    pub text: String,
+}
+
+/// What a comment is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Anchor {
+    Diff(DiffAnchor),
+}
+
+/// Lines of one side of one hunk of a diff, `start` to `end` inclusive. `lines` are their text
+/// from `start`, and may stop before `end`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAnchor {
+    pub path: String,
+    pub side: DiffSide,
+    pub section: u32,
+    pub start: u64,
+    pub end: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub blob: Option<String>,
+    pub lines: Vec<QuotedLine>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub subject: Option<Subject>,
+    /// The lines weren't found when the comment was sent. A client sends `false`.
+    pub lost: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffSide {
+    Old,
+    New,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotedLine {
+    pub text: String,
+    /// Removed on the old side, added on the new.
+    pub changed: bool,
+    pub cut: bool,
+}
+
+/// What a diff is of: the selection it was loaded for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    pub id: String,
+    pub label: String,
+}
+
+/// Where a draft's lines are when it is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DraftPlace {
+    At {
+        start: u64,
+        end: u64,
+        section: u32,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        blob: Option<String>,
+    },
+    /// Looked for and not found.
+    Lost,
+    /// Nobody looked.
+    Unchecked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftSend {
+    pub id: u64,
+    pub place: DraftPlace,
+}
+
 /// Something the user does to a panel's thread. Answered `panel_thread_done` or `error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelThreadAction {
@@ -40,10 +125,20 @@ pub enum ThreadAction {
     Close {
         id: u64,
     },
+    /// Turns drafts into requests, in this order, all or none. A `terminal` binds the thread.
+    SendDrafts {
+        drafts: Vec<DraftSend>,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        terminal: Option<TermId>,
+    },
+    /// Removes a draft or a finished request.
+    Remove {
+        id: u64,
+    },
 }
 
 /// The request or action was accepted and queued to be saved; nothing says it was delivered.
-/// `id` is the new request's, else `null`.
+/// `id` is the new request's or the saved draft's, else `null`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelThreadDone {
     pub request: RequestId,
@@ -77,6 +172,16 @@ pub struct PanelThread {
     /// agent or a terminal that is gone.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub other_app: Option<String>,
+    pub drafts: Vec<ThreadDraft>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDraft {
+    pub id: u64,
+    pub text: String,
+    pub anchor: Anchor,
+    pub created_ms: u64,
+    pub updated_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +214,9 @@ pub struct ThreadRequest {
     pub messages: Vec<ThreadMessage>,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// Set for a comment.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub anchor: Option<Anchor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -3892,6 +3892,7 @@ impl Server {
                     ),
                     ClientMessage::SendPrompt(prompt) => self.send_prompt(conn, prompt),
                     ClientMessage::SendPanelRequest(send) => self.send_panel_request(conn, send),
+                    ClientMessage::SavePanelDraft(save) => self.save_panel_draft(conn, save),
                     ClientMessage::PanelThreadAction(action) => {
                         self.panel_thread_action(conn, action)
                     }

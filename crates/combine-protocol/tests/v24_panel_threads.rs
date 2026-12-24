@@ -13,7 +13,7 @@ const CLOSE: &str = r#"{"type":"panel_thread_action","request":10,"space":"/work
 const DONE: &str =
     r#"{"type":"panel_thread_done","request":7,"space":"/work","panel":"checks","id":3}"#;
 const REMOVED: &str = r#"{"type":"panel_thread","space":"/work","panel":"checks","thread":null}"#;
-const THREAD: &str = r#"{"type":"panel_thread","space":"/work","panel":"checks","thread":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":"panel_unavailable","requests":[{"id":3,"origin":"user","reached":true,"phase":"waiting","progress":null,"messages":[{"from":"user","text":"Rerun","at_ms":1,"queued_ms":2,"delivery":"unsure"},{"from":"agent","text":"Which?","at_ms":3,"kind":"question","by":null}],"created_ms":1,"updated_ms":3}],"other_app":"claude-code"}}"#;
+const THREAD: &str = r#"{"type":"panel_thread","space":"/work","panel":"checks","thread":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":"panel_unavailable","requests":[{"id":3,"origin":"user","reached":true,"phase":"waiting","progress":null,"messages":[{"from":"user","text":"Rerun","at_ms":1,"queued_ms":2,"delivery":"unsure"},{"from":"agent","text":"Which?","at_ms":3,"kind":"question","by":null}],"created_ms":1,"updated_ms":3,"anchor":null}],"other_app":"claude-code","drafts":[]}}"#;
 
 fn thread() -> DaemonMessage {
     DaemonMessage::PanelThread(PanelThreadPush {
@@ -47,8 +47,10 @@ fn thread() -> DaemonMessage {
                 ],
                 created_ms: 1,
                 updated_ms: 3,
+                anchor: None,
             }],
             other_app: Some("claude-code".into()),
+            drafts: Vec::new(),
         }),
     })
 }
@@ -147,13 +149,13 @@ fn a_nullable_field_must_be_sent() {
 
 #[test]
 fn another_programs_name_is_a_string_or_null() {
-    let none = THREAD.replace(r#""claude-code"}}"#, "null}}");
+    let none = THREAD.replace(r#""claude-code""#, "null");
     let DaemonMessage::PanelThread(push) = decode_daemon(&none).unwrap() else {
         panic!("expected panel_thread");
     };
     assert_eq!(push.thread.unwrap().other_app, None);
     for wrong in ["7", r#"["codex"]"#, r#"{"app":"codex"}"#] {
-        let json = THREAD.replace(r#""claude-code"}}"#, &format!("{wrong}}}}}"));
+        let json = THREAD.replace(r#""claude-code""#, wrong);
         assert!(daemon_detail(&json).contains("string"), "{json}");
     }
 }

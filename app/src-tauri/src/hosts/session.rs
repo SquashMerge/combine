@@ -1835,6 +1835,7 @@ mod tests {
             mark: ResultMark::Current,
             fresh_publication: false,
             later_pages: vec![],
+            subject: None,
         });
         write_daemon(&mut rig, opened_detail(activation, "selected_issue"));
         let (

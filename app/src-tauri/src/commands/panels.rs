@@ -2060,6 +2060,7 @@ mod tests {
                             mark: ResultMark::Current,
                             fresh_publication: true,
                             later_pages: Vec::new(),
+                            subject: None,
                         }),
                         selection_empty: false,
                         failed_generation: None,

@@ -294,6 +294,7 @@ mod tests {
             agent: Some(agent()),
             hold: Some(ThreadHold::Blocked),
             other_app: None,
+            drafts: Vec::new(),
             requests: vec![ThreadRequest {
                 id: 9_007_199_254_740_993,
                 origin: ThreadOrigin::User,
@@ -316,6 +317,7 @@ mod tests {
                 ],
                 created_ms: 1,
                 updated_ms: 3,
+                anchor: None,
             }],
         }
     }
