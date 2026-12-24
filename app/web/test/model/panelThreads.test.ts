@@ -98,15 +98,15 @@ describe('a finished request', () => {
 describe('a question', () => {
   it('names the agent that asked only when it is proven', () => {
     const asked = [user('sent'), agent('question', 'Which ones?')];
-    expect(view(request('waiting', asked))).toEqual(shows('codex asks', 'Which ones?', ['Answer', 'Close']));
+    expect(view(request('waiting', asked))).toEqual(shows('codex asks', 'Which ones?', ['Answer', 'Drop request']));
     const unproven = [user('sent'), agent('question', 'Which ones?', false)];
-    expect(view(request('waiting', unproven))).toEqual(shows('The agent asks', 'Which ones?', ['Answer', 'Close']));
+    expect(view(request('waiting', unproven))).toEqual(shows('The agent asks', 'Which ones?', ['Answer', 'Drop request']));
   });
 
   it('wins over an answer that is still unsure, and over the terminal', () => {
     const messages = [user('sent'), agent('question', 'Which ones?'), user('unsure', 'All')];
     expect(view(request('waiting', messages), thread('gone'), [])).toEqual(
-      shows('codex asks', 'Which ones?', ['Answer', 'Close']),
+      shows('codex asks', 'Which ones?', ['Answer', 'Drop request']),
     );
   });
 });
@@ -116,15 +116,15 @@ describe('a queued message', () => {
   const select = { agentSelect: true };
 
   it.each<[HoldReason | null, ReturnType<typeof shows>]>([
-    ['no_agent', shows('Waiting for an agent', 'Choose one to send it', ['Send', 'Close'], select)],
-    ['panel_unavailable', shows('Waiting to send', 'Combine can\'t read this panel now', ['Close'])],
-    ['blocked', shows('Waiting to send', 'codex is waiting for an answer in its terminal', ['Close'])],
-    ['not_saved', shows('Waiting to send', 'Combine can\'t save this request. It keeps trying.', ['Close'])],
+    ['no_agent', shows('Choose an agent', null, ['Send', 'Drop request'], select)],
+    ['panel_unavailable', shows('Waiting to send', 'Combine can\'t read this panel now', ['Drop request'])],
+    ['blocked', shows('Waiting to send', 'codex is waiting for an answer in its terminal', ['Drop request'])],
+    ['not_saved', shows('Waiting to send', 'Combine can\'t save this request. It keeps trying.', ['Drop request'])],
     ['busy', shows('Sending…', null)],
     [null, shows('Sending…', null)],
-    ['gone', shows('Not sent', 'The agent\'s terminal is gone. Choose another agent.', ['Send', 'Close'], select)],
-    ['other_program', shows('Not sent', 'Another program runs in that terminal now', ['Send', 'Close'], select)],
-    ['old', shows('Not sent', 'Written over a day ago', ['Send to codex', 'Close'])],
+    ['gone', shows('Not sent', 'The agent\'s terminal is gone. Choose another agent.', ['Send', 'Drop request'], select)],
+    ['other_program', shows('Not sent', 'Another program runs in that terminal now', ['Send', 'Drop request'], select)],
+    ['old', shows('Not sent', 'Written over a day ago', ['Send to codex', 'Drop request'])],
   ])('held as %s', (hold, expected) => {
     expect(view(queued, thread(hold))).toEqual(expected);
   });
@@ -132,7 +132,7 @@ describe('a queued message', () => {
   it('is what an answer to a working request shows too', () => {
     const answered = request('working', [user('sent'), user('queued', 'All')]);
     expect(view(answered, thread('blocked'))).toEqual(
-      shows('Waiting to send', 'codex is waiting for an answer in its terminal', ['Close']),
+      shows('Waiting to send', 'codex is waiting for an answer in its terminal', ['Drop request']),
     );
   });
 });
@@ -143,7 +143,7 @@ describe('a message on its way', () => {
     const select = shows(
       'May not have arrived',
       'Check the agent\'s terminal first: it may have been typed',
-      ['Send again', 'Close'],
+      ['Send again', 'Drop request'],
       { agentSelect: true },
     );
     expect(view(of, thread(null, null))).toEqual(select);
@@ -155,7 +155,7 @@ describe('a message on its way', () => {
   it('is sending, or may not have arrived', () => {
     expect(view(request('open', [user('sending')]))).toEqual(shows('Sending…', null));
     expect(view(request('open', [user('unsure')]))).toEqual(
-      shows('May not have arrived', 'Check the agent\'s terminal first: it may have been typed', ['Send again', 'Close']),
+      shows('May not have arrived', 'Check the agent\'s terminal first: it may have been typed', ['Send again', 'Drop request']),
     );
   });
 });
@@ -168,39 +168,39 @@ describe.each([
   const extra = { spinner };
 
   it('says the agent is gone when its terminal is', () => {
-    const gone = shows('The agent is gone', null, ['Send again', 'Close'], { agentSelect: true });
+    const gone = shows('The agent is gone', null, ['Send again', 'Drop request'], { agentSelect: true });
     expect(on([])).toEqual(gone);
     expect(on([{ ...terminal('working'), state: 'exited' }])).toEqual(gone);
     expect(view(of, thread(null, null))).toEqual(gone);
   });
 
   it('says what the agent\'s terminal needs', () => {
-    expect(on([terminal('blocked')])).toEqual(shows(label, 'codex is waiting in its terminal', ['Close'], extra));
+    expect(on([terminal('blocked')])).toEqual(shows(label, 'codex is waiting in its terminal', ['Drop request'], extra));
     expect(on([terminal('error')])).toEqual(
-      shows(label, 'codex reports an error in its terminal', ['Send again', 'Close'], extra),
+      shows(label, 'codex reports an error in its terminal', ['Send again', 'Drop request'], extra),
     );
-    const unknown = shows(label, 'codex\'s status is unknown: look at its terminal', ['Send again', 'Close'], extra);
+    const unknown = shows(label, 'codex\'s status is unknown: look at its terminal', ['Send again', 'Drop request'], extra);
     expect(on([terminal('unknown')])).toEqual(unknown);
     expect(on([terminal(null)])).toEqual(unknown);
   });
 
   it.each(['idle', 'done'] as const)('says there is no answer after 30 s %s', (state) => {
-    const plain = shows(label, progress, ['Close'], extra);
+    const plain = shows(label, progress, ['Drop request'], extra);
     expect(on([terminal(state)])).toEqual(plain);
     expect(on([terminal(state, 29_999)])).toEqual(plain);
     expect(on([terminal(state, 30_000)])).toEqual(
       shows(
         'No answer yet',
-        'codex is idle. If its Combine tools stopped working, restart its Combine MCP server.',
-        ['Send again', 'Close'],
+        'codex is idle and hasn\'t answered. If this keeps happening, restart the agent.',
+        ['Send again', 'Drop request'],
       ),
     );
     const replied = { ...of, messages: [...of.messages, agent('reply', 'It was the cache.')] };
-    expect(view(replied, thread(), [terminal(state, 30_000)])).toEqual(shows('Answered', 'It was the cache.', ['Close']));
+    expect(view(replied, thread(), [terminal(state, 30_000)])).toEqual(shows('Replied', 'It was the cache.', ['Drop request']));
   });
 
   it('otherwise shows how far it got', () => {
-    expect(on([terminal('working', 60_000)])).toEqual(shows(label, progress, ['Close'], extra));
+    expect(on([terminal('working', 60_000)])).toEqual(shows(label, progress, ['Drop request'], extra));
   });
 });
 
@@ -208,7 +208,7 @@ it('keeps the label and buttons offline, with the reason and everything off', ()
   const terminals = [terminal('working')];
   const shown = requestView(request('open', [user('unsure')]), thread(), terminals, NOW, 'Host disconnected');
   expect(line(shown)).toEqual({
-    ...shows('May not have arrived', 'Host disconnected', ['Send again', 'Close']),
+    ...shows('May not have arrived', 'Host disconnected', ['Send again', 'Drop request']),
     disabled: true,
   });
 });

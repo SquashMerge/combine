@@ -108,7 +108,7 @@ async function mount(state: ClientState, panels: PanelList | null = list(['rec']
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   act(() => layoutPort.push(HOST_A, layout));
   if (panels !== null) emitList(panelPort, panels);
   return { panelPort, clientStatePort, layoutPort };
@@ -284,7 +284,7 @@ describe('App table view state', () => {
         />,
       );
       await waitFor(() => expect(clientStatePort.loads).toHaveLength(1));
-      await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+      await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
       fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
       await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
       act(() => layoutPort.push(HOST_A, layout));

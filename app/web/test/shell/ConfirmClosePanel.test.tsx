@@ -19,6 +19,22 @@ function mount(lifetime: 'persistent' | 'scratch' = 'persistent', keyHeld = true
 }
 
 describe('ConfirmClosePanel', () => {
+  const question = (lifetime: 'persistent' | 'scratch', unfinished: number) => {
+    const view = render(
+      <ConfirmClosePanel label="notes" lifetime={lifetime} unfinished={unfinished} onConfirm={vi.fn()} onCancel={vi.fn()} />,
+    );
+    const text = screen.getByRole('alertdialog').textContent ?? '';
+    view.unmount();
+    return text;
+  };
+
+  it('names the unfinished requests a scratch close drops, and only then', () => {
+    expect(question('scratch', 0)).not.toContain('request');
+    expect(question('scratch', 2)).toContain('keep it in the project. It also drops 2 unfinished requests.');
+    expect(question('scratch', 1)).toContain('It also drops 1 unfinished request.');
+    expect(question('persistent', 2)).toBe(question('persistent', 0));
+  });
+
   it('Cancel has the focus first', () => {
     const { cancel } = mount();
     expect(document.activeElement).toBe(cancel);

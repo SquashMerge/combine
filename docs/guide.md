@@ -107,6 +107,16 @@ When a plugin panel (placed or in a detail popup) shows **Failed** or **Last run
 
 While a retry is running, the status line shows `· retrying…` until a new result or failure arrives, or for about 15 seconds (an app estimate, because the wire doesn't report in-progress runs). On a **Failed** panel with no result yet, a repeat failure ends `· retrying…` immediately even if the message is the same. On **Last run failed**, a repeat failure with the same message waits out the 15 seconds before offering **Retry** again.
 
+### Asking about a panel
+
+Press the speech bubble on a tile (**Ask about this panel**), or **Ask** in a records popup, write what you want to know or change, pick the agent and press **Send** or `Cmd+Enter` (`Ctrl+Enter` on Linux). `Enter` alone starts a new line, and `Escape` closes the box and keeps what you wrote. Combine types the request into that agent's terminal. If it can't be typed yet, or no agent is chosen, the request waits and says why.
+
+Under the panel, one line says where the newest request stands, such as **Working**, **codex asks** or **Done**. **Show** lists the requests with their answers, and there you can **Answer**, **Drop request** or send one again. Dropping a request doesn't stop the agent. **May not have arrived** means it may already have been typed: look at the agent's terminal before pressing **Send again**. Nothing opens or takes the keyboard by itself when an answer arrives.
+
+In a records popup, the popup stays on its panel while the box is open. If the panel is removed while you are writing, the popup keeps your text for you to copy.
+
+Closing a scratch panel drops its unfinished requests, and Combine says how many before it does.
+
 ## Plugins and kinds
 
 A **kind** is a shared data contract and declarative View — for example, an issue list or a pull request diff. Several plugins can fill the same kind, so GitHub, Jira and Linear issues look and behave the same way.
@@ -347,6 +357,7 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions such as **Move panel to…** and **Move tile to…**, retry hosts, settings) |
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
 | **Markdown notes** | `Cmd+F` (macOS) / `Ctrl+F` (Linux) | Find text in the focused note (`Enter` / `Shift+Enter` for the next or previous match, `Escape` to close) |
+| **Request box** | `Cmd+Enter` (macOS) / `Ctrl+Enter` (Linux), `Escape` | Send the request; close the box and keep the draft |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Layout tabs** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Move along the tabs, then show one |
 | **Layout tabs** | `F2`, `Delete` or `Backspace` | Rename or close the focused tab |

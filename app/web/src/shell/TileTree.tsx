@@ -1,4 +1,4 @@
-import { type MouseEvent, useMemo, useRef, type ReactNode } from 'react';
+import { type MouseEvent, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import { listenForShortcut } from './useGlobalShortcut';
 import { useSplitResize, type SetRatio } from './useSplitResize';
 import { useTileDrag, type TileDrag } from './useTileDrag';
@@ -30,6 +30,8 @@ import { TerminalPanel } from '../panels/TerminalPanel';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
+import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
+import { type ShellThreads, sendHint } from './usePanelThreads';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
 
@@ -130,6 +132,8 @@ interface TileTreeProps {
   pageAttempts?: ReadonlyMap<string, PageAttempts> | null;
   panelPort?: PanelPort;
   openUrlPort?: OpenUrlPort;
+  /** The request threads of the space's panels, drawn under each. */
+  threads?: ShellThreads | undefined;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
   onPinPanel?: (panel: string) => void;
   /** Asked for by the Review and approve button of an untrusted plugin panel. */
@@ -338,7 +342,16 @@ function SplitView({
   );
 }
 
+const subscribeToNothing = (): (() => void) => () => undefined;
+
 function Node({ node, closable, openTabs, ...rest }: NodeProps) {
+  // A removed panel whose typed text this tile keeps.
+  const gonePanel = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () =>
+    node.type === 'tile' && rest.space != null ? (rest.threads?.store.goneIn(rest.space, node.id) ?? '') : '');
+  const shownBusy = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () => {
+    const panel = node.type === 'tile' && rest.space != null ? shownPanel(node, rest.activeTabs) : null;
+    return panel !== null && (rest.threads?.store.busy(rest.space!, panel) ?? false);
+  });
   if (node.type === 'split') {
     return <SplitView node={node} closable={closable} openTabs={openTabs} {...rest} />;
   }
@@ -363,6 +376,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     pageAttempts,
     panelPort,
     openUrlPort,
+    threads,
     onCloseTab,
     onPinPanel,
     onReviewApprove,
@@ -393,6 +407,18 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
         : null
       : terminalTabEntry(id, terminalTabs);
   const activeEntry = active === null ? null : terminalEntry(active);
+  // The thread hangs on the panel a tile shows, never on a terminal tab.
+  const threaded =
+    threads !== undefined && space !== null && active !== null && activeEntry === null
+      ? { threads, space, panel: active }
+      : null;
+  // The text of a removed panel stays in the tile until the user closes it, as a line above the
+  // shown panel's thread while that one is open.
+  const kept = gonePanel !== '' && threads !== undefined && space !== null
+    ? { threads, space, panel: gonePanel }
+    : null;
+  const aside = kept !== null && kept.panel !== active && shownBusy ? kept : null;
+  const drawn = aside === null ? (kept ?? threaded) : threaded;
   const source = drag.drag?.source;
   const tileDragged = source?.kind === 'tile' && source.tile === node.id;
   const tabDragged = (panel: string): true | undefined =>
@@ -401,6 +427,10 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     if (drag.swallowClick(event)) {
       event.stopPropagation();
       return;
+    }
+    // The thread under the panel goes with it; the tab takes what had the focus there.
+    if (event.currentTarget.closest('.tile')?.querySelector('.request-thread')?.contains(document.activeElement) === true) {
+      event.currentTarget.focus();
     }
     onSelectTab(node.id, panel);
   };
@@ -511,6 +541,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           })}
         </div>
         <div className="tile-actions">
+          {threaded !== null && panelEntry(list, threaded.panel).kind === 'listed' && (
+            <AskButton key={threaded.panel} {...threaded} disabledTitle={offlineTitle} />
+          )}
           {panelPort !== undefined && onAddPanel !== undefined && (
             <button
               type="button"
@@ -619,6 +652,17 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           })()
         )}
       </div>
+      {aside !== null && <RemovedText {...aside} />}
+      {drawn !== null && (
+        <RequestThread
+          key={`${spaceKeyId(drawn.space)}/${drawn.panel}`}
+          {...drawn}
+          tile={node.id}
+          title={tabLabel(list, drawn.panel)}
+          sendHint={sendHint()}
+          offline={offlineTitle ?? (panels?.connected === false ? 'Reconnecting' : null)}
+        />
+      )}
     </div>
   );
 }

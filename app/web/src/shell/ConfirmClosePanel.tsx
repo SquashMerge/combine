@@ -12,6 +12,8 @@ interface ConfirmClosePanelProps {
    * hold to end. A question opened by the pointer starts with no hold.
    */
   keyHeld?: boolean;
+  /** How many requests on a scratch panel its close would drop unfinished. */
+  unfinished?: number;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -38,14 +40,18 @@ export function ConfirmClosePanel({
   label,
   lifetime,
   keyHeld = false,
+  unfinished = 0,
   onConfirm,
   onCancel,
 }: ConfirmClosePanelProps) {
   const wording = WORDING[lifetime];
+  const drops = lifetime === 'scratch' && unfinished > 0
+    ? ` It also drops ${unfinished} unfinished ${unfinished === 1 ? 'request' : 'requests'}.`
+    : '';
   return (
     <ConfirmDialog
       title={wording.title}
-      text={wording.text(label)}
+      text={`${wording.text(label)}${drops}`}
       confirmLabel={wording.confirm}
       danger={wording.danger}
       keyHeld={keyHeld}

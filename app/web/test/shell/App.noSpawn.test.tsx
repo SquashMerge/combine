@@ -179,7 +179,7 @@ describe('App never spawns on its own', () => {
       />,
     );
     await waitFor(() => expect(layoutPort.listenerCount()).toBe(1));
-    await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+    await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
     await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
     let revision = 1;
     const push = (root: LayoutNode, request: string | null = null) => {
