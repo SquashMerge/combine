@@ -84,6 +84,10 @@ interface TileTreeProps {
   tab: LayoutTab;
   /** Drawn above the notices and the tab's tiles. */
   strip: ReactNode;
+  /** News about the layout tabs, beside any other notice. */
+  tabNotice?: string | null;
+  /** The tree is the tab panel of this tab, when the strip has tab roles. */
+  tabPanel?: { id: string; labelledBy: string } | null;
   notice: string | null;
   relatedNotice?: string | null;
   error: string | null;
@@ -143,7 +147,7 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabNotice' | 'tabPanel' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
   node: LayoutNode;
   drag: TileDrag;
   closable: boolean;
@@ -614,7 +618,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   );
 }
 
-export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, onMove, ...rest }: TileTreeProps) {
+export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, tabPanel = null, tabNotice = null, onMove, ...rest }: TileTreeProps) {
   const main = useRef<HTMLElement>(null);
   const { root } = tab;
   const drag = useTileDrag({
@@ -660,6 +664,11 @@ export function TileTree({ layout, tab, strip, notice, relatedNotice, error, act
           {actionError}
         </p>
       )}
+      {tabNotice !== null && (
+        <p className="layout-notice" role="status">
+          {tabNotice}
+        </p>
+      )}
       {dropped !== null && (
         <p className="layout-notice" role="status">
           {dropped}
@@ -674,7 +683,11 @@ export function TileTree({ layout, tab, strip, notice, relatedNotice, error, act
         <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
       )}
       {/* Keyed by the tab, so a switch mounts its tiles anew: a terminal attaches again. */}
-      <div className="layout-tab-panel" key={tab.id}>
+      <div
+        className="layout-tab-panel"
+        key={tab.id}
+        {...(tabPanel === null ? {} : { id: tabPanel.id, role: 'tabpanel', 'aria-labelledby': tabPanel.labelledBy })}
+      >
         <Node
           node={root}
           closable={root.type === 'split'}

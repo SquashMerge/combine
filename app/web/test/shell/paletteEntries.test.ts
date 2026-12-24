@@ -782,3 +782,17 @@ describe('layout tab entries', () => {
     expect(goTo(samplePanels())).toEqual([]);
   });
 });
+
+describe('the shown layout tab\'s entries', () => {
+  const entries = (tabActions: PalettePanels['tabActions']) =>
+    buildPaletteEntries(sample(), { ...samplePanels(), tabActions })
+      .filter((entry) => ['new-tab', 'rename-tab', 'close-tab'].includes(entry.action.kind));
+
+  it('offers New tab, Rename tab and Close tab, each only when it can be done', () => {
+    expect(entries({ shown: 'lt-1', add: true, close: true }).map((e) => [e.label, e.detail])).toEqual([
+      ['New tab', 'in alpha'], ['Rename tab…', 'in alpha'], ['Close tab…', 'in alpha'],
+    ]);
+    expect(entries({ shown: 'main', add: false, close: false }).map((e) => e.label)).toEqual(['Rename tab…']);
+    expect(entries(undefined)).toEqual([]);
+  });
+});

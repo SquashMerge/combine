@@ -3,6 +3,9 @@ import { type ClientSpaceState, emptySpaceState } from '../../src/model/clientSt
 import { dictWith, emptyDict } from '../../src/model/dict';
 import type { LayoutNode, LayoutTab } from '../../src/model/layout';
 import {
+  cleanTabName,
+  clipTabName,
+  closingLoses,
   focusedTileOf,
   layoutTabLabel,
   panelHolder,
@@ -121,5 +124,23 @@ describe('layoutTabLabel', () => {
   it('is the name, else the tab\'s place', () => {
     expect(layoutTabLabel(REVIEW, 1)).toBe('Review');
     expect(layoutTabLabel(NOTES, 2)).toBe('Tab 3');
+  });
+});
+
+describe('tab names and what closing loses', () => {
+  it('clips a name to 64 bytes without splitting a character', () => {
+    expect(clipTabName('a'.repeat(70))).toBe('a'.repeat(64));
+    expect(clipTabName(`${'a'.repeat(63)}é`)).toBe('a'.repeat(63));
+    expect(clipTabName(`${'a'.repeat(62)}é`)).toBe(`${'a'.repeat(62)}é`);
+  });
+
+  it('cleans control characters and space, and gives null for nothing', () => {
+    expect(cleanTabName(' Re\u0007view ')).toBe('Review');
+    expect(cleanTabName('  \n ')).toBeNull();
+  });
+
+  it('counts data panels and pinned terminals, not the follow-active one', () => {
+    expect(closingLoses(['.active-terminal'])).toEqual({ panels: 0, terminals: 0 });
+    expect(closingLoses(['a', 'b', '.terminal/core/t1', '.active-terminal'])).toEqual({ panels: 2, terminals: 1 });
   });
 });
