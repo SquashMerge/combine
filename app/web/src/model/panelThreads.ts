@@ -205,8 +205,11 @@ function finishedNote(request: PanelRequest): string | null {
   return request.messages.at(-1)?.text ?? null;
 }
 
+/** A terminal that reports no program leaves the app's name empty. */
+export const appName = (agent: ThreadAgent | null, unnamed = 'The agent'): string => agent?.app || unnamed;
+
 function queuedView(thread: PanelThread): RequestView {
-  const agent = thread.agent?.app ?? 'The agent';
+  const agent = appName(thread.agent);
   switch (thread.hold) {
     case 'no_agent':
       return view('Choose an agent', null, [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
@@ -228,7 +231,7 @@ function queuedView(thread: PanelThread): RequestView {
       return view('Not sent', 'Another program runs in that terminal now', [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
     case 'old':
       return view('Not sent', 'Written over a day ago', [
-        { action: 'send', label: thread.agent === null ? 'Send' : `Send to ${thread.agent.app}` },
+        { action: 'send', label: thread.agent === null ? 'Send' : `Send to ${appName(thread.agent, 'the agent')}` },
         CLOSE,
       ], PROBLEM);
   }
@@ -250,17 +253,17 @@ function sentView(
     return view('The agent is gone', null, [SEND_AGAIN, CLOSE], { agentSelect: true, ...PROBLEM });
   }
   const working = request.phase === 'working';
-  const label = working ? 'Working' : `Sent to ${agent.app}`;
+  const label = working ? 'Working' : `Sent to ${appName(agent, 'the agent')}`;
   const spinner = { spinner: working, urgency: working ? URGENCY.working : URGENCY.quiet };
   const problem = { spinner: working, ...PROBLEM };
   const status = terminal.agent?.state ?? 'unknown';
   switch (status) {
     case 'blocked':
-      return view(label, `${agent.app} is waiting in its terminal`, [CLOSE], problem);
+      return view(label, `${appName(agent)} is waiting in its terminal`, [CLOSE], problem);
     case 'error':
-      return view(label, `${agent.app} reports an error in its terminal`, [SEND_AGAIN, CLOSE], problem);
+      return view(label, `${appName(agent)} reports an error in its terminal`, [SEND_AGAIN, CLOSE], problem);
     case 'unknown':
-      return view(label, `${agent.app}'s status is unknown: look at its terminal`, [SEND_AGAIN, CLOSE], problem);
+      return view(label, `${appName(agent)}'s status is unknown: look at its terminal`, [SEND_AGAIN, CLOSE], problem);
     case 'idle':
     case 'done': {
       if (terminal.idleSinceMs === undefined || nowMs - terminal.idleSinceMs < IDLE_UNANSWERED_MS) break;
@@ -268,7 +271,7 @@ function sentView(
       if (last?.from === 'agent' && last.kind === 'reply') return view('Replied', last.text, [CLOSE]);
       return view(
         'No answer yet',
-        `${agent.app} is idle and hasn't answered. If this keeps happening, restart the agent.`,
+        `${appName(agent)} is idle and hasn't answered. If this keeps happening, restart the agent.`,
         [SEND_AGAIN, CLOSE],
         PROBLEM,
       );
@@ -302,7 +305,7 @@ function onlineView(
       .reverse()
       .find((message) => message.from === 'agent' && message.kind === 'question');
     const by = question?.from === 'agent' ? question.by : null;
-    return view(`${by?.app ?? 'The agent'} asks`, question?.text ?? null, [ANSWER, CLOSE], { urgency: URGENCY.question });
+    return view(`${appName(by)} asks`, question?.text ?? null, [ANSWER, CLOSE], { urgency: URGENCY.question });
   }
   const asked = lastAsked(request);
   switch (asked?.delivery) {

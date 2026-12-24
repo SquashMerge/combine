@@ -973,6 +973,79 @@ describe('the click guard', () => {
     expect(app.port.threadActions).toHaveLength(1);
   });
 
+  /** The list opens newest first, so a row grows above the one that is then pressed. */
+  const replied = (id: string, ...replies: string[]) =>
+    of(id, 'open', [user('sent', id === '2' ? 'two' : 'three'), ...replies.map((text) => agent('reply', text))]);
+
+  it('holds back after a refused drop', async () => {
+    const app = start();
+    const [first] = sent();
+    app.push(thread(sent()));
+    show();
+    press(0);
+    await act(async () => app.port.threadActions[0]?.reject(new Error('no')));
+    app.push(thread([first!, replied('2', 'x')]));
+    press(1);
+    expect(app.port.threadActions).toHaveLength(1);
+  });
+
+  it('holds back the change after one’s own send that was drawn before its reply', async () => {
+    const app = start();
+    app.push(thread(sent()));
+    show();
+    ask();
+    type('three');
+    cmdEnter();
+    const fourth = of('4', 'open', [user('sent', 'four')]);
+    app.push(thread([...sent(), replied('3')]));
+    await act(async () => app.port.threadRequests[0]?.resolve('3' as DecimalU64));
+    app.push(thread([...sent(), replied('3'), fourth]));
+    act(() => vi.advanceTimersByTime(500));
+    app.push(thread([...sent(), replied('3', 'x'), fourth]));
+    press(3);
+    expect(app.port.threadActions).toHaveLength(0);
+  });
+
+  it('holds back another request’s change while an action is out', async () => {
+    const app = start();
+    app.push(thread([...sent(), replied('3')]));
+    show();
+    press(2);
+    app.push(thread([...sent(), replied('3', 'x')]));
+    await act(async () => app.port.threadActions[0]?.resolve());
+    press(1);
+    expect(app.port.threadActions).toHaveLength(1);
+  });
+
+  it('stops expecting one’s own change a second after the reply', async () => {
+    const app = start();
+    const [first] = sent();
+    app.push(thread(sent()));
+    show();
+    press(0);
+    await act(async () => app.port.threadActions[0]?.resolve());
+    act(() => vi.advanceTimersByTime(1_001));
+    app.push(thread([first!, replied('2', 'x')]));
+    press(1);
+    expect(app.port.threadActions).toHaveLength(1);
+  });
+
+  it('takes a quick click after one’s own answer, pushed before its reply', async () => {
+    const app = start();
+    const [first] = sent();
+    const question = [user('sent', 'two'), agent('question', 'Which?')];
+    app.push(thread([first!, of('2', 'waiting', question)]));
+    show();
+    fireEvent.click(inRow(0, 'Answer'));
+    type('that');
+    cmdEnter();
+    app.push(thread([first!, of('2', 'open', [...question, user('sent', 'that')])]));
+    // Every row's buttons are off until the call is back, well within the 500 ms of that push.
+    await act(async () => app.port.threadRequests[0]?.resolve('2' as DecimalU64));
+    press(1);
+    expect(app.port.threadActions).toHaveLength(1);
+  });
+
   it('presses nothing on a double-click’s second click', () => {
     const app = start();
     app.push(thread(sent()));
@@ -980,6 +1053,41 @@ describe('the click guard', () => {
     press(0, 2);
     expect(app.port.threadActions).toHaveLength(0);
   });
+});
+
+it('says the agent where its app has no name', () => {
+  const unnamed = { terminal: T8, app: '' };
+  const app = mount();
+  const said = () => summary().textContent;
+  app.push(thread([request('waiting', [user('sent'), { from: 'agent', text: 'Which?', atMs: 2, kind: 'question', by: unnamed }])], null, unnamed));
+  expect(said()).toBe('The agent asksWhich?');
+  show();
+  expect(row().querySelectorAll('.request-author')[1]?.textContent).toBe('The agent');
+  fireEvent.click(screen.getByRole('button', { name: 'Hide requests' }));
+  app.push(thread([request('open', [user('sent')])], null, unnamed));
+  expect(said()).toBe('Sent to the agent');
+  app.push(thread([request('open', [user('queued')])], 'old', unnamed));
+  show();
+  expect(rowButtons()).toContain('Send to the agent');
+  app.push(thread([request('open', [user('queued')])], 'blocked', unnamed));
+  expect(row().textContent).toContain('The agent is waiting for an answer in its terminal');
+  for (const [state, note] of [
+    ['blocked', 'The agent is waiting in its terminal'],
+    ['error', 'The agent reports an error in its terminal'],
+    ['unknown', "The agent's status is unknown: look at its terminal"],
+  ] as const) {
+    app.offered.terminals = [terminal(T8, state)];
+    app.push(thread([request('open', [user('sent')])], null, unnamed));
+    expect(row().textContent).toContain(note);
+  }
+  vi.useFakeTimers({ now: 1_000_000 });
+  app.offered.terminals = [terminal(T8, 'idle', 0)];
+  app.push(thread([request('open', [user('sent', 'Again')])], null, unnamed));
+  act(() => vi.advanceTimersByTime(30_000));
+  expect(row().textContent).toContain("The agent is idle and hasn't answered.");
+  app.offered.agents = [];
+  ask();
+  expect(chosen()).toBe('The agent (gone)');
 });
 
 it('keeps the text again once a closed panel is back', () => {

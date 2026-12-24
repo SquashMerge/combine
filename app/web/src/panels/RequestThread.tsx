@@ -13,6 +13,7 @@ import {
   type RequestView,
   type ThreadButton,
   type ThreadTerminal,
+  appName,
   isUnfinished,
   requestView,
   waitingRequests,
@@ -201,6 +202,8 @@ interface RowProps extends Shown {
 
 /** A click this soon after a push moved its button was meant for what was there before. */
 const SETTLE_MS = 500;
+/** How long after the user's own call settles the change it made to a request may still be drawn. */
+const OWN_MS = 1_000;
 
 /** Where each row button is on screen, by request and action. */
 function placesOf(list: Element): Map<string, string> {
@@ -244,7 +247,7 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
     <li ref={row} className="request-row" data-request={request.id} data-testid="thread-request">
       {request.messages.map((message, index) => (
         <p key={index} className="request-message" data-author={message.from}>
-          <span className="request-author">{message.from === 'user' ? 'You' : (message.by?.app ?? 'Agent')}</span>
+          <span className="request-author">{message.from === 'user' ? 'You' : appName(message.by, message.by === null ? 'Agent' : 'The agent')}</span>
           {message.text}
         </p>
       ))}
@@ -311,13 +314,15 @@ interface BoxProps extends AskProps {
   entry: ThreadEntry;
   offered: ThreadSpace;
   offline: string | null;
+  /** An answer to `request` is out. */
+  onAnswerSent: (request: string, call: Promise<boolean>) => void;
   /** The focus was in the box as it went. */
   onLeftFocused: () => void;
   /** For a removed panel: closes what is left of it, where no modal footer does. */
   onDiscard: (() => void) | undefined;
 }
 
-function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocused, onDiscard }: BoxProps) {
+function Box({ threads, space, panel, title, entry, offered, offline, onAnswerSent, onLeftFocused, onDiscard }: BoxProps) {
   const { store } = threads;
   const field = useRef<HTMLTextAreaElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -345,7 +350,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocu
   const bound = thread?.agent ?? null;
   const none = bound === null
     ? 'No agent yet'
-    : offered.agents.some((agent) => agent.id === bound.terminal) ? null : `${bound.app} (gone)`;
+    : offered.agents.some((agent) => agent.id === bound.terminal) ? null : `${appName(bound)} (gone)`;
   const chosen = terminal !== undefined && (terminal !== null || none !== null);
   const question = replyTo === null ? undefined : thread?.requests.find((request) => request.id === replyTo);
   const answered = replyTo !== null && question?.phase !== 'waiting';
@@ -356,7 +361,8 @@ function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocu
 
   const send = (): void => {
     if (blocked || offered.session === null || terminal === undefined) return;
-    store.send(space, panel, terminal, offered.session);
+    const call = store.send(space, panel, terminal, offered.session);
+    if (replyTo !== null) onAnswerSent(replyTo, call);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || composing(event)) return;
@@ -522,13 +528,27 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
   ]));
   const drawnRows = useRef(rowsNow);
   /** The requests the user acted on whose next change hasn't been drawn: that one is the user's doing. */
-  const own = useRef(new Set<string>());
+  const own = useRef(new Map<string, { until: number }>());
   const places = useRef<Map<string, string> | null>(null);
   const movedAt = useRef(new Map<string, number>());
-  if (entry.scrollTo !== null) own.current.add(entry.scrollTo);
+  // The user's new request, where the reply beats the push that draws it.
+  const sentId = entry.scrollTo;
+  if (sentId !== null && !drawnRows.current.has(sentId) && !own.current.has(sentId)) {
+    own.current.set(sentId, { until: Date.now() + OWN_MS });
+  }
+  /** Marks the request before its call settles, since its push may come first. A refusal changed nothing. */
+  const expectChange = (id: string, call: Promise<boolean>): void => {
+    const mark = { until: Infinity };
+    own.current.set(id, mark);
+    void call.then((taken) => {
+      if (own.current.get(id) !== mark) return;
+      if (taken) mark.until = Date.now() + OWN_MS;
+      else own.current.delete(id);
+    });
+  };
   const changed = [...new Set([...rowsNow.keys(), ...drawnRows.current.keys()])]
     .filter((id) => rowsNow.get(id) !== drawnRows.current.get(id));
-  const asked = entry.out || changed.every((id) => own.current.has(id));
+  const asked = changed.every((id) => (own.current.get(id)?.until ?? 0) >= Date.now());
   if (changed.length > 0 && !asked && list.current !== null) places.current = placesOf(list.current);
   useLayoutEffect(() => {
     drawnRows.current = rowsNow;
@@ -622,12 +642,11 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
               onChoose={(choice) => store.chooseRow(space, panel, request.id, choice)}
               onAct={(button, terminal) => {
                 if (offered.session === null) return;
-                own.current.add(request.id);
                 if (button.action === 'close') {
-                  store.act(space, panel, { type: 'close', id: request.id }, offered.session);
+                  expectChange(request.id, store.act(space, panel, { type: 'close', id: request.id }, offered.session));
                 } else if (terminal !== undefined) {
                   const requests = button.action === 'send_again' ? [request.id] : [];
-                  store.act(space, panel, { type: 'send', requests, terminal }, offered.session);
+                  expectChange(request.id, store.act(space, panel, { type: 'send', requests, terminal }, offered.session));
                 }
               }}
             />
@@ -649,6 +668,7 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
           entry={entry}
           offered={offered}
           offline={offline}
+          onAnswerSent={expectChange}
           onDiscard={asks ? undefined : () => {
             const owner = section.current === null ? null : ownerOf(section.current);
             store.discard(space, panel);

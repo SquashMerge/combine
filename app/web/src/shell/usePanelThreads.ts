@@ -286,14 +286,14 @@ export class ThreadStore {
     this.change(space, panel, (entry) => ({ rows: { ...entry.rows, [request]: choice } }));
   }
 
-  /** Sends the draft; it is cleared only once the host has stored it. */
-  send(space: SpaceKey, panel: string, terminal: TermId | null, expected: ActionSession): void {
+  /** Sends the draft; it is cleared only once the host has stored it. Resolves whether it was taken. */
+  send(space: SpaceKey, panel: string, terminal: TermId | null, expected: ActionSession): Promise<boolean> {
     const port = this.port;
-    if (port === undefined) return;
+    if (port === undefined) return Promise.resolve(false);
     const entry = this.entry(space, panel);
     const { replyTo } = entry;
     const target = draftTarget(entry);
-    this.run(
+    return this.run(
       space,
       panel,
       () => port.sendPanelRequest(
@@ -318,10 +318,10 @@ export class ThreadStore {
     );
   }
 
-  act(space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession): void {
+  act(space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession): Promise<boolean> {
     const port = this.port;
-    if (port === undefined) return;
-    this.run(space, panel, () => port.actOnPanelThread(space.hostId, space.path, panel, action, expected), () => ({}));
+    if (port === undefined) return Promise.resolve(false);
+    return this.run(space, panel, () => port.actOnPanelThread(space.hostId, space.path, panel, action, expected), () => ({}));
   }
 
   /** One call at a time for a panel: a second press while it is out does nothing. */
@@ -330,13 +330,18 @@ export class ThreadStore {
     panel: string,
     call: () => Promise<unknown>,
     accepted: (entry: ThreadEntry, stored: unknown) => Partial<ThreadEntry>,
-  ): void {
-    if (this.entry(space, panel).out) return;
+  ): Promise<boolean> {
+    if (this.entry(space, panel).out) return Promise.resolve(false);
     this.change(space, panel, () => ({ out: true, error: null }));
-    call().then(
-      (stored) => this.change(space, panel, (entry) => ({ ...accepted(entry, stored), out: false })),
-      (cause: unknown) =>
-        this.change(space, panel, () => ({ out: false, error: cause instanceof Error ? cause.message : String(cause) })),
+    return call().then(
+      (stored) => {
+        this.change(space, panel, (entry) => ({ ...accepted(entry, stored), out: false }));
+        return true;
+      },
+      (cause: unknown) => {
+        this.change(space, panel, () => ({ out: false, error: cause instanceof Error ? cause.message : String(cause) }));
+        return false;
+      },
     );
   }
 
