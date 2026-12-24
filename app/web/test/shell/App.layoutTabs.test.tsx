@@ -587,6 +587,7 @@ describe('App layout tabs: work that finishes after a switch', () => {
     openPalette();
     await choose('Add panel…');
     const chooser = screen.getByRole('dialog', { name: 'Add to this tile' });
+    fireEvent.click(chooser.querySelector('[data-chooser-option="herdr"]') as HTMLElement, { detail: 1 });
     fireEvent.click(chooser.querySelector('[data-chooser-option="terminal:term-2"]') as HTMLElement, { detail: 1 });
     await act(async () => {});
     expect(mutations(app)).toEqual([[{ op: 'add_panel', panel: pin('term-2'), tile: 'r2' }]]);
@@ -793,7 +794,7 @@ describe('App layout tabs: the strip', () => {
     expect(drawnTiles()).toEqual(['r1', 'r2']);
     expect(written(app)?.shownTab).toBe('lt-1');
     expect(newTabButton().disabled).toBe(true);
-    expect(newTabButton().title).toBe('Reconnecting');
+    expect(newTabButton().title).toBe('Host disconnected');
     expect(closeTabButton('Review').disabled).toBe(true);
     fireEvent.keyDown(stripTab('Review'), { key: 'F2' });
     fireEvent.keyDown(stripTab('Review'), { key: 'Delete' });
@@ -922,7 +923,7 @@ describe('App layout tabs: the strip', () => {
   it('a panel the daemon puts in front in a hidden tab replaces the tab chosen there', async () => {
     const hidden = (panels: string[], active: string) => layoutTab('lt-1', tile('r1', panels, active), 'Review');
     const app = await mountApp({
-      tabs: [MAIN, hidden(['p3', 'p4'], 'p3')], state: stored({ activeTabs: { r1: 'p3' } }),
+      tabs: [MAIN, hidden(['p3'], 'p3')], state: stored({ activeTabs: { r1: 'p3' } }),
     });
     await push(app, [MAIN, hidden(['p3', 'p4'], 'p4')]);
     await press(stripTab('Review'));

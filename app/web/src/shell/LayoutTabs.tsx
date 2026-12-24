@@ -88,6 +88,7 @@ function RenameField({ name, place, onDone }: RenameFieldProps) {
         setValue(composing ? event.target.value : clipTabName(event.target.value));
       }}
       onCompositionEnd={(event) => setValue(clipTabName(event.currentTarget.value))}
+      onKeyDown={onKeyDown}
       onBlur={(event) => {
         // A field that still has the focus lost only the window: keep editing.
         if (document.activeElement !== event.currentTarget) end(event.currentTarget.value, 'leave');
