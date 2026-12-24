@@ -891,7 +891,7 @@ impl HeldGesture {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct DetailSource {
+struct EvaluatedSource {
     incarnation: u64,
     revision: u64,
     manifest: String,
@@ -917,7 +917,7 @@ struct ActiveDetail {
 enum DetailAnchor {
     Row {
         row: SelectDetailRow,
-        source: DetailSource,
+        source: EvaluatedSource,
     },
     Related(RelatedDetailRoute),
 }
@@ -975,7 +975,7 @@ impl DetailWorld<'_> {
         }
     }
 
-    fn source(&self, space: &SpaceId, row: &SelectDetailRow) -> Option<DetailSource> {
+    fn source(&self, space: &SpaceId, row: &SelectDetailRow) -> Option<EvaluatedSource> {
         self.layouts.authoritative(space)?;
         if !self
             .layouts
@@ -987,7 +987,7 @@ impl DetailWorld<'_> {
         let (revision, manifest, kind) =
             self.scheduler
                 .detail_source_identity(space, row, self.selections)?;
-        (live_revision == revision).then_some(DetailSource {
+        (live_revision == revision).then_some(EvaluatedSource {
             incarnation: member.number(),
             revision,
             manifest,
