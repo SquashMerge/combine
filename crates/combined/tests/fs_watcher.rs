@@ -4,7 +4,6 @@
 mod daemon_support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,8 +24,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 /// measured on a loaded machine, where the old 10 s bound failed (#81).
 const BOUND: Duration = Duration::from_secs(30);
 const SLICE: Duration = Duration::from_millis(200);
-/// The real watchers' interval for comparing their watches with the disk: longer than any
-/// test, so a change they report came from an event, never from that check.
+/// The interval at which [`start`]'s watchers compare their watches with the disk: longer than
+/// any test. They don't check the files either, so a change they report came from an event.
 const NO_CHECK: Duration = Duration::from_secs(3600);
 
 fn roots(space: &SpaceId) -> WatchRoots {
@@ -281,20 +280,57 @@ fn change_after(
     false
 }
 
-/// Changes `workspace`'s mode, an event that names the folder itself, as its creation does.
-/// Called each slice while a test waits for a re-arm, it keeps the test from resting on one
-/// creation event, which FSEvents can hold back, or report without the removal of the folder it
-/// replaced, under load (#81). The watcher settles the space on any event naming its
-/// `.workspace/`, and [`start`]'s watcher never runs its periodic check, so a broken re-arm
-/// still fails.
-fn nudge(workspace: &Path, round: &mut u32) {
-    *round += 1;
-    let mode = if round.is_multiple_of(2) {
-        0o755
-    } else {
-        0o700
-    };
-    let _ = fs::set_permissions(workspace, fs::Permissions::from_mode(mode));
+/// How long a change to `.workspace/` itself may take to be seen and followed: well under the
+/// 30 s check of the watches, so only the check every second passes it.
+const SOON: Duration = Duration::from_secs(12);
+
+/// A watcher whose notify watch is armed but never reports an event, so only the check every
+/// second sees a change.
+fn start_without_events(space: &SpaceId) -> (SpaceWatcher, UnboundedReceiver<FileChange>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let watcher = SpaceWatcher::without_events(tx).unwrap();
+    watcher.watch(space).unwrap();
+    (watcher, rx)
+}
+
+/// Waits until every top-level change of `space` was reported and its `.workspace/` is watched,
+/// or not, as `armed` says; then drops what else arrived.
+fn followed(
+    watcher: &SpaceWatcher,
+    rx: &mut UnboundedReceiver<FileChange>,
+    space: &SpaceId,
+    armed: bool,
+    what: &str,
+) {
+    let deadline = Instant::now() + SOON;
+    let mut missing = vec![
+        "layout.json",
+        "panels",
+        "settings.json",
+        "plugins.lock.json",
+    ];
+    while !missing.is_empty() || watcher.is_armed(space) != armed {
+        while let Ok(change) = rx.try_recv() {
+            missing.retain(|path| *path != change.path);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: not reported: {missing:?}, watched: {}",
+            watcher.is_armed(space)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    while rx.try_recv().is_ok() {}
+}
+
+/// Writes `layout.json` in `folder` until it is reported.
+fn assert_reported(rx: &mut UnboundedReceiver<FileChange>, space: &SpaceId, folder: &Path) {
+    let mut round = 0;
+    let seen = change_after(rx, space, "layout.json", || {
+        round += 1;
+        fs::write(folder.join("layout.json"), format!("edit {round}")).unwrap();
+    });
+    assert!(seen, "an edit was not reported");
 }
 
 fn scratch_space() -> (ShortTempDir, SpaceId) {
@@ -306,73 +342,144 @@ fn scratch_space() -> (ShortTempDir, SpaceId) {
 }
 
 #[test]
-fn workspace_creation_rearms_watch() {
+fn only_the_workspace_is_watched() {
     let (_scratch, space) = scratch_space();
-    let (watcher, mut rx) = start(&space);
     let workspace = Path::new(&space.0).join(".workspace");
+    let (watcher, mut rx) = start_without_events(&space);
     assert!(!watcher.is_armed(&space));
+    assert!(watcher.watched_paths().is_empty());
     fs::create_dir(&workspace).unwrap();
-    let mut nudges = 0;
-    assert!(
-        change_after(&mut rx, &space, "layout.json", || nudge(
-            &workspace,
-            &mut nudges
-        )),
-        "creating .workspace reported no layout change"
-    );
-    assert!(watcher.is_armed(&space));
-    std::thread::sleep(SLICE);
-    while rx.try_recv().is_ok() {}
-    let armed = watcher.arms();
-    let mut round = 0;
-    let seen = change_after(&mut rx, &space, "layout.json", || {
-        round += 1;
-        fs::write(workspace.join("layout.json"), format!("{round}")).unwrap();
-    });
-    assert!(seen, "no change from the re-armed watch");
-    assert_eq!(watcher.arms(), armed, "the change was a new re-arm's");
+    followed(&watcher, &mut rx, &space, true, "created");
+    assert_eq!(watcher.watched_paths(), [workspace]);
+}
 
-    fs::remove_dir_all(&workspace).unwrap();
-    while rx.try_recv().is_ok() {}
+/// Made, removed, made again, and replaced by a rename: each is seen by the check alone, and the
+/// watch follows.
+#[test]
+fn a_workspace_made_removed_or_replaced_is_followed_with_no_event() {
+    let (scratch, space) = scratch_space();
+    let workspace = Path::new(&space.0).join(".workspace");
+    let (watcher, mut rx) = start_without_events(&space);
+    for cycle in 1..=2 {
+        fs::create_dir(&workspace).unwrap();
+        followed(&watcher, &mut rx, &space, true, "created");
+        fs::write(workspace.join("layout.json"), format!("{cycle}")).unwrap();
+        fs::remove_dir_all(&workspace).unwrap();
+        followed(&watcher, &mut rx, &space, false, "removed");
+    }
     fs::create_dir(&workspace).unwrap();
-    assert!(
-        change_after(&mut rx, &space, "layout.json", || nudge(
-            &workspace,
-            &mut nudges
-        )),
-        "re-creating .workspace reported no layout change"
-    );
+    followed(&watcher, &mut rx, &space, true, "created again");
+    assert_eq!(watcher.arms(), 3);
+
+    let next = scratch.path().join("next");
+    fs::create_dir(&next).unwrap();
+    fs::rename(&workspace, scratch.path().join("old")).unwrap();
+    fs::rename(&next, &workspace).unwrap();
+    let deadline = Instant::now() + SOON;
+    while watcher.arms() < 4 {
+        assert!(Instant::now() < deadline, "the new folder was never armed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    followed(&watcher, &mut rx, &space, true, "replaced");
+    assert_eq!(watcher.watched_paths(), std::slice::from_ref(&workspace));
+    assert_reported(&mut rx, &space, &workspace);
+}
+
+/// A symlinked `.workspace` is watched like any other, though the check stamps only the link and
+/// the store refuses to read through it.
+#[test]
+fn a_symlinked_workspace_is_seen_and_watched() {
+    let (scratch, space) = scratch_space();
+    let workspace = Path::new(&space.0).join(".workspace");
+    let target = scratch.path().join("elsewhere");
+    fs::create_dir(&target).unwrap();
+    let (watcher, mut rx) = start_without_events(&space);
+    std::os::unix::fs::symlink(&target, &workspace).unwrap();
+    followed(&watcher, &mut rx, &space, true, "linked");
+    fs::remove_file(&workspace).unwrap();
+    followed(&watcher, &mut rx, &space, false, "unlinked");
+    fs::create_dir(&workspace).unwrap();
+    followed(&watcher, &mut rx, &space, true, "a real folder");
+    assert_reported(&mut rx, &space, &workspace);
 }
 
 #[test]
+fn a_replaced_project_folder_is_followed() {
+    let (scratch, space) = scratch_space();
+    let project = Path::new(&space.0);
+    let workspace = project.join(".workspace");
+    fs::create_dir(&workspace).unwrap();
+    let (watcher, mut rx) = start_without_events(&space);
+    assert!(watcher.is_armed(&space));
+
+    fs::rename(project, scratch.path().join("moved")).unwrap();
+    followed(&watcher, &mut rx, &space, false, "moved away");
+    let next = scratch.path().join("next");
+    fs::create_dir_all(next.join(".workspace")).unwrap();
+    fs::rename(&next, project).unwrap();
+    followed(&watcher, &mut rx, &space, true, "another project");
+    assert_reported(&mut rx, &space, &workspace);
+}
+
+/// The production watcher, with real events and the check: a folder made again and again is
+/// followed each time and registered once.
+#[test]
 fn rearm_never_registers_a_path_twice() {
     let (_scratch, space) = scratch_space();
-    let (watcher, mut rx) = start(&space);
     let workspace = Path::new(&space.0).join(".workspace");
-    for cycle in 1..=3 {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let watcher = SpaceWatcher::new(tx).unwrap();
+    watcher.watch(&space).unwrap();
+    for _ in 0..3 {
         fs::create_dir(&workspace).unwrap();
-        let mut nudges = 0;
-        assert!(
-            change_after(&mut rx, &space, "layout.json", || nudge(
-                &workspace,
-                &mut nudges
-            )),
-            "cycle {cycle}: creating .workspace reported no layout change"
-        );
-        let paths = watcher.watched_paths();
-        assert_eq!(
-            paths.iter().filter(|path| **path == workspace).count(),
-            1,
-            "cycle {cycle}: {paths:?}"
-        );
-        let mut round = 0;
-        let seen = change_after(&mut rx, &space, "layout.json", || {
-            round += 1;
-            fs::write(workspace.join("layout.json"), format!("{cycle} {round}")).unwrap();
-        });
-        assert!(seen, "cycle {cycle}: a write was not reported");
+        followed(&watcher, &mut rx, &space, true, "created");
+        assert_eq!(watcher.watched_paths(), std::slice::from_ref(&workspace));
+        assert_reported(&mut rx, &space, &workspace);
         fs::remove_dir_all(&workspace).unwrap();
-        while rx.try_recv().is_ok() {}
+        followed(&watcher, &mut rx, &space, false, "removed");
+        assert!(watcher.watched_paths().is_empty());
+    }
+}
+
+/// The production watcher again, with cycles quicker than the check and of many lengths, so a
+/// folder comes and goes at any point of a check or of an event's delivery.
+#[test]
+fn quick_cycles_end_watched_as_the_disk_is() {
+    let (_scratch, space) = scratch_space();
+    let workspace = Path::new(&space.0).join(".workspace");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let watcher = SpaceWatcher::new(tx).unwrap();
+    watcher.watch(&space).unwrap();
+    for present in [false, true] {
+        for cycle in 0..40u64 {
+            fs::create_dir(&workspace).unwrap();
+            std::thread::sleep(Duration::from_millis(cycle * 7 % 60));
+            fs::remove_dir_all(&workspace).unwrap();
+            std::thread::sleep(Duration::from_millis(cycle * 11 % 40));
+        }
+        // Seen, whatever became of the cycles, and then gone if it should be.
+        fs::create_dir(&workspace).unwrap();
+        followed_state(&watcher, &space, true, "present");
+        assert_reported(&mut rx, &space, &workspace);
+        if present {
+            assert_eq!(watcher.watched_paths(), std::slice::from_ref(&workspace));
+        } else {
+            // The arm's own report has gone out by now, so only the removal's is left to see.
+            std::thread::sleep(Duration::from_millis(100));
+            while rx.try_recv().is_ok() {}
+            fs::remove_dir_all(&workspace).unwrap();
+            followed(&watcher, &mut rx, &space, false, "removed");
+            assert!(watcher.watched_paths().is_empty());
+        }
+    }
+}
+
+/// Waits until `space`'s `.workspace/` is watched, or not, as `armed` says.
+fn followed_state(watcher: &SpaceWatcher, space: &SpaceId, armed: bool, what: &str) {
+    let deadline = Instant::now() + SOON;
+    while watcher.is_armed(space) != armed {
+        assert!(Instant::now() < deadline, "{what}: not followed");
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -384,6 +491,13 @@ fn failed_watch_is_not_registered() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let watcher = SpaceWatcher::with_arm_retry(tx, NO_CHECK).unwrap();
     assert!(watcher.watch(&space).is_err());
+    fs::write(&folder, "").unwrap();
+    assert!(
+        watcher.watch(&space).is_err(),
+        "a file is no project folder"
+    );
+    fs::remove_file(&folder).unwrap();
+    assert!(watcher.watched_paths().is_empty());
     fs::create_dir_all(folder.join(".workspace")).unwrap();
     watcher.watch(&space).unwrap();
     let mut round = 0;
