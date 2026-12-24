@@ -180,6 +180,17 @@ it('23: keeps the line when a refresh brings the same diff', () => {
   expect(offsetOf(lineAt(3, 50))).toBe(at);
 });
 
+it('4: stays in the second of two files with one path as the width changes', () => {
+  const sized = sizes(NARROW);
+  render(show([file(1), file(1), file(2)]));
+  settle(sized);
+  const at = read(sized, 1, 50);
+  for (const width of [NARROW + 60, WIDE]) {
+    widen(sized, width);
+    expect(offsetOf(lineAt(1, 50))).toBe(at);
+  }
+});
+
 it('24: goes to the top of the file when a refresh changes its diff', () => {
   const sized = sizes();
   const drawn = render(show(files(4)));
@@ -295,14 +306,12 @@ it('4: keeps a scroll that arrives with a new measurement', () => {
 });
 
 /** A list with a panel's memory, as a panel draws it. */
-function remembered(records: readonly { path: string }[]) {
-  const sites = new PanelSites('host' as HostId, '/work', 'panel', () => undefined);
+function remembered(records: readonly { path: string }[], saved?: unknown) {
+  const sites = new PanelSites('host' as HostId, '/work', 'panel', () => undefined, saved);
   const site = () => sites.site('kind', '');
   const kept: ViewSites = { site, keyAt: (at) => records[Number(at.slice(1))]!.path };
-  return {
-    site,
-    draw: () => render(<View view={LIST} records={records} nowMs={0} zone={0} sites={kept} />),
-  };
+  const view = <View view={LIST} records={records} nowMs={0} zone={0} sites={kept} />;
+  return { site, view, draw: () => render(view) };
 }
 
 /** jsdom keeps no sideways scroll. */
@@ -355,6 +364,60 @@ it('13: raises the steps to a stored line in step 3, and shows it', () => {
   draw();
   settle(sized);
   expect(offsetOf(lineAt(0, 1_100))).toBe(at);
+});
+
+it.each([
+  // The first file, so no height above it settles and has the place stored again. The files share one
+  // diff ID, so a line kept from the dropped one would be looked for in the next.
+  ['dropped', files(5).slice(1), undefined, 'src/file-1.ts'],
+  ['changed', [file(0, 100, 'a1a1a1a..c2c2c2c'), ...files(5).slice(1)], undefined, 'src/file-0.ts'],
+  ['folded', files(5), { folds: [['src/file-0.ts', 0]] as const }, 'src/file-0.ts'],
+])('13: stores the top of the file shown when the one read was %s, and comes back to it', (_name, after, diff, key) => {
+  const sized = sizes();
+  const first = remembered(files(5));
+  const drawn = first.draw();
+  settle(sized);
+  read(sized, 0, 62);
+  const left = first.site().read()!;
+  expect(left.place).toMatchObject({ key: 'src/file-0.ts', line: { n: 62 } });
+  drawn.unmount();
+  if (diff !== undefined) first.site().write({ ...left, diff }, null);
+  for (let visit = 0; visit < 2; visit += 1) {
+    const again = remembered(after);
+    const shown = again.draw();
+    // The place is stored at once: nothing has to settle or be scrolled for it to be right.
+    const { place } = again.site().read()!;
+    expect(place).toMatchObject({ key, index: 0, offset: 0, left: 0 });
+    expect(place!.line).toBeUndefined();
+    settle(sized);
+    expect(offsetOf(header(0))).toBe(0);
+    shown.unmount();
+  }
+});
+
+it('13: opens a large file at its line when the stored state arrives with new records', () => {
+  const sized = sizes();
+  const large = () => [file(0, 1_200), ...files(4).slice(1)];
+  const before = remembered(large());
+  const drawn = before.draw();
+  settle(sized);
+  act(() => { header(0).querySelector('button')!.click(); });
+  settle(sized);
+  const at = read(sized, 0, 300);
+  const stored = before.site().read()!;
+  drawn.unmount();
+  forgetPanelView('host' as HostId, '/work', 'panel');
+
+  const unknown = remembered(large());
+  const list = unknown.draw();
+  settle(sized);
+  expect(header(0).querySelector('button')!.getAttribute('aria-expanded')).toBe('false');
+  // The client state and a refresh come in one draw.
+  const known = remembered(large(), { version: 1, kind: 'kind', sites: { '': stored } });
+  list.rerender(known.view);
+  settle(sized);
+  expect(header(0).querySelector('button')!.getAttribute('aria-expanded')).toBe('true');
+  expect(offsetOf(lineAt(0, 300))).toBe(at);
 });
 
 /** One long line in three, so a file's height unwrapped says little of it wrapped. */

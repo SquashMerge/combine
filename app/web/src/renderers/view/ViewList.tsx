@@ -5,6 +5,7 @@ import type { DiffView, LinePlace, RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
 import type { BoundDiff, BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
+import { useCopiedList } from './diffCopy';
 import {
   columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, lastLine,
   lineOnScreen, nearWindow, offsetWithin, openSteps, parsedFile, stepsFor, useSelectionEnds,
@@ -299,6 +300,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const mounted = Array.from({ length: to - from }, (_, index) => from + index);
   // Rows outside the window that stay mounted: the active one, and those holding a selection's ends.
   const held = useSelectionEnds(viewport, 'data-view-index', drawsDiffs);
+  useCopiedList(viewport, items);
   for (const index of [activeIndex, ...held]) {
     if (index < items.length && (index < from || index >= to) && !mounted.includes(index)) mounted.push(index);
   }
@@ -744,17 +746,20 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     }
   });
 
-  /** A stored line is looked for in the diff it was read in; any other starts at its top. */
-  function restoreLine(index: number, own: boolean, place: RowPlace, restored: DiffFolds): void {
+  /**
+   * A stored line is looked for in the diff it was read in; any other starts at its top. False when
+   * the file is shown from its top instead of where the place says.
+   */
+  function restoreLine(index: number, own: boolean, place: RowPlace, restored: DiffFolds): boolean {
     const file = files[index]!;
     const key = diffKey(diffs[index]![0]!);
     const { line } = place;
     const steps = openSteps(restored, key, file);
-    if (own && line === undefined) return;
+    if (own && line === undefined) return true;
     if (!own || line === undefined || steps === 0 || parsedFile(file).id !== line.id) {
       reading.current = null;
       hold.current!.offset = 0;
-      return;
+      return false;
     }
     reading.current = { ...line, key, index, rowOffset: place.offset, at: viewport.current!.scrollTop };
     hold.current = { ...hold.current!, line, left: place.left };
@@ -764,13 +769,15 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       `:scope > ul > li[data-view-index="${index}"] .combine-view__diff-scroll`,
     );
     if (strip !== null) strip.scrollLeft = place.left;
+    return true;
   }
 
   /**
    * The scroll that puts the line being read back where it was, less what was scrolled since it
-   * was read. A file whose diff changed, or that is gone, is shown from its top.
+   * was read. A file whose diff changed, or that is gone, is shown from its top. `restored` are the
+   * folds as this draw leaves them.
    */
-  function holdLine(host: HTMLElement, top: number, refreshed: boolean): number {
+  function holdLine(host: HTMLElement, top: number, refreshed: boolean, restored: DiffFolds): number {
     const line = reading.current;
     owed.current = false;
     if (line === null || geometry.height === 0 || items.length === 0) return top;
@@ -780,7 +787,9 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     line.offset -= scrolled;
     line.rowOffset -= scrolled;
     line.at = host.scrollTop;
-    const index = diffs.findIndex((found) => found.some((diff) => diffKey(diff) === line.key));
+    // Its own row first: a custom View can list one path twice.
+    const drawsIt = (found: typeof diffs[number] | undefined) => found?.some((diff) => diffKey(diff) === line.key) === true;
+    const index = drawsIt(diffs[line.index]) ? line.index : diffs.findIndex(drawsIt);
     const gone = () => {
       reading.current = null;
       hold.current = null;
@@ -788,14 +797,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     };
     if (index === -1) return refreshed ? gone() : top;
     const node = diffs[index]!.find((diff) => diffKey(diff) === line.key)!.node;
-    const steps = openSteps(folds, line.key, node);
+    const steps = openSteps(restored, line.key, node);
     if (refreshed && (steps === 0 || parsedFile(node).id !== line.id)) return gone();
     if (steps === 0) return top;
     line.index = index;
     const row = host.querySelector(`:scope > ul > li[data-view-index="${index}"]`);
     const width = fill ? geometry.frame : row?.querySelector<HTMLElement>('.combine-view__diff')?.offsetWidth ?? 0;
     const needed = stepsFor(node, line, columnsAt(width));
-    if (needed > steps) setFolds({ ...folds, files: new Map(folds.files).set(line.key, needed) });
+    if (needed > steps) setFolds({ ...restored, files: new Map(restored.files).set(line.key, needed) });
     const element = row === null ? null : findLine(row, line.key, line);
     owed.current = element === null;
     if (element === null) return refreshed ? offsets[index]! - line.rowOffset : top;
@@ -873,6 +882,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     let readRow: number | undefined;
     /** A stored line was just taken up. */
     let restored = false;
+    /** The file arrived at is shown from its top: the stored place isn't what is on screen. */
+    let fromTop = false;
     /** The row a returning list is back at, once no more rows are arriving. */
     let arrived: ReturnType<typeof resolvePlace> = null;
     if (laidOut && items.length > 0 && !seek && position.spot !== null && (returning || !position.placed)) {
@@ -886,7 +897,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
         hold.current = { at: items[found.index]!.at, offset: found.by === 'top' ? 0 : position.spot.offset };
         if (files[found.index] != null && found.by !== 'top') {
           readRow = found.index;
-          restoreLine(found.index, found.by === 'key', position.spot, drawnFolds);
+          fromTop = !restoreLine(found.index, found.by === 'key', position.spot, drawnFolds);
           restored = true;
         }
         if (returning && pending !== 'arriving') arrived = found;
@@ -927,7 +938,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (pin !== null || revealHeld || destination !== undefined) reading.current = null;
     // Held only when something moved under it: a scroll the list didn't make is never undone.
     const holding = changed || loose || restored || owed.current || hold.current?.line !== undefined;
-    if (holding) nextTop = holdLine(host, nextTop, refreshed);
+    if (holding) nextTop = holdLine(host, nextTop, refreshed, drawnFolds);
     const pinnedIndex = pin === null ? undefined : positions.get(pin.at);
     if (pin !== null && pinnedIndex !== undefined) nextTop = offsets[pinnedIndex]! + pin.delta;
     const scrollHeight = pageEnd == null ? total : Math.max(total, host.scrollHeight);
@@ -952,6 +963,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
         memory.back();
         // A row returned to keeps its own offset, which this height may not have let it reach.
         record(arrived.by === 'top' || position.spot === null ? onScreen()
+          : fromTop ? heldPlace()
           : { ...position.spot, key: rowKeys[arrived.index] ?? null, index: arrived.index, order: rowKeys });
       } else if (!returning && position.dirty && !loose) {
         // A new selection shown is where the user now reads.

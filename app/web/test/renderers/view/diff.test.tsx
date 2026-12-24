@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { KindDraw } from '../../../src/panels/dataPanelMachine';
 import { KindResultView } from '../../../src/panels/KindResultView';
@@ -214,6 +214,20 @@ it('22a: notes a missing final newline under its line in one column', () => {
   expect(lines(container)).toEqual(['1 _ ~− a', 'note: No newline at end of file', '_ 1 ~+ b']);
 });
 
+it('33: takes the first line in sight by its keys where a diff has no header', () => {
+  draw({ patch: patch('@@ -0,0 +1,30 @@', ...Array.from({ length: 30 }, (_, i) => `+line ${i + 1}`)) }, { view: DIFF });
+  const region = screen.getByRole('region', { name: 'Patch' });
+  // The panel starts 200px down the window, and is scrolled by five lines.
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this === region) return new DOMRect(0, 200, 640, 360);
+    const n = Number(this.dataset.newLine);
+    return n ? new DOMRect(0, 200 + (n - 6) * 18, 640, 18) : new DOMRect();
+  });
+  act(() => region.focus());
+  fireEvent.keyDown(region, { key: 'ArrowDown' });
+  expect((document.activeElement as HTMLElement).dataset.newLine).toBe('6');
+});
+
 it('33: gives a diff outside a list without a path no header or toolbar, and a capped region of its own', () => {
   const lineCount = 3_000;
   const long = patch(`@@ -0,0 +1,${lineCount} @@`, ...Array.from({ length: lineCount }, (_, i) => `+line ${i + 1}`));
@@ -299,7 +313,7 @@ it.each([
   // Both are in the sixth column, so nothing is left for a seventh.
   expect([styled(row.querySelector('.combine-view__diff-chip')!, 'grid-column'), styled(code, 'grid-column')])
     .toEqual(['6', '6']);
-  // The code ends where the chip starts, wrapped or scrolled.
+  // The code ends where the chip starts. The manual page checks this row wrapped too.
   expect(row.style.getPropertyValue('--chip')).toBe(`calc(${chip.length}ch + 16px)`);
   expect([styled(code, 'padding-inline-end'), styled(code, 'clip-path')])
     .toEqual(['var(--chip)', 'inset(0 var(--chip) 0 0)']);
