@@ -251,7 +251,7 @@ describe('LayoutTabs: reordering', () => {
     });
   }
 
-  const at = (x: number, buttons = 1) => ({ pointerId: 1, button: 0, buttons, clientX: x, clientY: 16 });
+  const at = (x: number, buttons = 1, pointerId = 1) => ({ pointerId, button: 0, buttons, clientX: x, clientY: 16 });
   const line = () => document.querySelector<HTMLElement>('.tile-drop-preview');
 
   it('a drag shows where the tab would land, drops it there and chooses nothing', () => {
@@ -259,7 +259,7 @@ describe('LayoutTabs: reordering', () => {
     layOut();
     fireEvent.pointerDown(label('Tab 1'), at(50));
     fireEvent.pointerMove(label('Tab 1'), at(53));
-    expect(line()).toBeNull();
+    expect(label('Tab 1').hasAttribute('data-dragging')).toBe(false);
     fireEvent.pointerMove(label('Tab 1'), at(280));
     expect(label('Tab 1').getAttribute('data-dragging')).toBe('true');
     expect(line()?.style.width).toBe('2px');
@@ -297,6 +297,104 @@ describe('LayoutTabs: reordering', () => {
     expect(document.querySelector('.tile-drop-layer')).toBeNull();
     fireEvent.pointerUp(window, at(280, 0));
     expect(onMove).not.toHaveBeenCalled();
+  });
+
+  /** Tab 1 pressed at its middle and dragged past the last tab. */
+  const lift = () => {
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(280));
+  };
+  const dragging = () => document.querySelector('[data-dragging]') !== null;
+
+  it('a press that moves under the threshold is a click', () => {
+    const { onMove, onChoose } = draw();
+    layOut();
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(53));
+    expect(dragging()).toBe(false);
+    fireEvent.pointerUp(label('Tab 1'), at(53, 0));
+    fireEvent.click(label('Tab 1'), { detail: 1 });
+    expect(onChoose).toHaveBeenCalledWith('main');
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it('a click after a drag that ended elsewhere chooses again', async () => {
+    const { onChoose } = draw();
+    layOut();
+    lift();
+    fireEvent.pointerUp(window, { ...at(280, 0), clientY: 200 });
+    await new Promise((done) => setTimeout(done, 5));
+    fireEvent.click(label('Tab 1'), { detail: 1 });
+    expect(onChoose).toHaveBeenCalledWith('main');
+  });
+
+  it('the Escape that cancels a drag is heard by nothing else, and the drag stays ended', () => {
+    const { onMove } = draw();
+    layOut();
+    lift();
+    const heard = vi.fn();
+    document.addEventListener('keydown', heard);
+    fireEvent.keyDown(label('Tab 1'), { key: 'Escape' });
+    document.removeEventListener('keydown', heard);
+    expect(heard).not.toHaveBeenCalled();
+    fireEvent.pointerMove(window, at(290));
+    expect(dragging()).toBe(false);
+    fireEvent.pointerUp(window, at(290, 0));
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the window losing focus', () => fireEvent.blur(window)],
+    ['a cancelled pointer', () => fireEvent.pointerCancel(window, at(280, 0))],
+    ['a move with no button held', () => fireEvent.pointerMove(window, at(200, 0))],
+  ])('%s ends the drag, and a later release moves nothing', (_what, end) => {
+    const { onMove } = draw();
+    layOut();
+    lift();
+    end();
+    expect(dragging()).toBe(false);
+    fireEvent.pointerUp(window, at(280, 0));
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it("another pointer's release is not the drop", () => {
+    const { onMove } = draw();
+    layOut();
+    lift();
+    fireEvent.pointerUp(window, at(280, 0, 2));
+    expect(onMove).not.toHaveBeenCalled();
+    fireEvent.pointerUp(window, at(280, 0));
+    expect(onMove).toHaveBeenCalledTimes(1);
+  });
+
+  it('the right button starts no drag', () => {
+    draw();
+    layOut();
+    fireEvent.pointerDown(label('Tab 1'), { ...at(50, 2), button: 2 });
+    fireEvent.pointerMove(label('Tab 1'), at(280, 2));
+    expect(dragging()).toBe(false);
+  });
+
+  it('ends the drag, moving nothing, once the tabs are locked', () => {
+    const { view, onChoose, onAdd, onRename, onRenamed, onClose, onMove } = draw();
+    const calls = { onChoose, onAdd, onRename, onRenamed, onClose, onMove };
+    layOut();
+    lift();
+    view.rerender(<LayoutTabs tabs={THREE} shown="lt-1" renaming={null} lockedTitle="off" {...calls} />);
+    expect(dragging()).toBe(false);
+    fireEvent.pointerUp(window, at(280, 0));
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it('a drop names the order drawn at the release', () => {
+    const { view, onChoose, onAdd, onRename, onRenamed, onClose, onMove } = draw();
+    const calls = { onChoose, onAdd, onRename, onRenamed, onClose, onMove };
+    layOut();
+    lift();
+    view.rerender(<LayoutTabs tabs={[THREE[1]!, THREE[0]!, THREE[2]!]} shown="lt-1" renaming={null} {...calls} />);
+    layOut();
+    fireEvent.pointerUp(window, at(280, 0));
+    expect(onMove.mock.calls).toEqual([['main', 2, ['lt-1', 'main', 'lt-2']]]);
   });
 
   it('starts no drag while the tabs are locked', () => {
@@ -373,6 +471,20 @@ describe('LayoutTabs: tabs out of view and marks', () => {
     overflow();
     const arrows = [...view.container.querySelectorAll('.layout-tab-arrow')];
     expect(arrows.map((arrow) => arrow.textContent)).toEqual(['‹', 'new›']);
+  });
+
+  it('the earlier arrow says new for a marked tab out of view before the others', () => {
+    const { view } = draw({ marked: new Set(['main']) });
+    const list = screen.getByRole('tablist');
+    list.getBoundingClientRect = () => ({ left: 0, right: 100 }) as DOMRect;
+    screen.getByRole('tab', { name: /Tab 1/ }).parentElement!.getBoundingClientRect = () =>
+      ({ left: -200, right: -100 }) as DOMRect;
+    Object.defineProperty(list, 'clientWidth', { configurable: true, value: 100 });
+    Object.defineProperty(list, 'scrollWidth', { configurable: true, value: 300 });
+    list.scrollLeft = 200;
+    fireEvent.scroll(list);
+    const arrows = [...view.container.querySelectorAll('.layout-tab-arrow')];
+    expect(arrows.map((arrow) => arrow.textContent)).toEqual(['‹new', '›']);
   });
 
   it('keeps the arrows one width and a tab wide enough for its number', () => {
