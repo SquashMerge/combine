@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { BoundDiff } from '../../../src/renderers/view/binder';
 import { anchorOf, placeOf, QUOTE_BYTES, QUOTE_LINE_BYTES } from '../../../src/renderers/view/diffComments';
-import type { DiffAnchor, DiffSubject } from '../../../src/renderers/view/diffComments';
+import type { DiffAnchor, DiffSubject } from '../../../src/model/panelThreads';
 import { parsedFile } from '../../../src/renderers/view/diffList';
 import { displayRows } from '../../../src/renderers/view/diffModel';
 import type { Columns, DiffLine, Side } from '../../../src/renderers/view/diffModel';

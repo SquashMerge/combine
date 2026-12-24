@@ -30,7 +30,7 @@ import {
   parsePanelsChanged,
 } from '../model/panels';
 import {
-  ACT_ON_PANEL_THREAD_COMMAND,
+  ACT_ON_PANEL_THREAD_COMMAND, SAVE_PANEL_DRAFT_COMMAND,
   APPROVE_PANEL_COMMAND,
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
@@ -382,6 +382,14 @@ export function createTauriPanelPort(): PanelPort {
       });
       // An answer makes no new request: it stays the one it answers.
       const stored = (await replies.waitThreadDone(hostId, id)) ?? replyTo;
+      if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+      return stored;
+    },
+    async savePanelDraft(hostId, { space, panel, id, anchor, text }, expected) {
+      const request = await send(SAVE_PANEL_DRAFT_COMMAND, hostId, {
+        hostId, space, panel, id: id ?? null, anchor: anchor ?? null, text, expected,
+      });
+      const stored = (await replies.waitThreadDone(hostId, request)) ?? id;
       if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
       return stored;
     },

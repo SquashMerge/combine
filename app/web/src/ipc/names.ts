@@ -48,6 +48,7 @@ export const REQUEST_PANEL_REFRESH_COMMAND = 'request_panel_refresh';
 export const EMIT_PANEL_EVENT_COMMAND = 'emit_panel_event';
 export const SEND_PANEL_REQUEST_COMMAND = 'send_panel_request';
 export const ACT_ON_PANEL_THREAD_COMMAND = 'act_on_panel_thread';
+export const SAVE_PANEL_DRAFT_COMMAND = 'save_panel_draft';
 export const TERMINAL_ACTIONS_EVENT = 'terminal-actions';
 export const END_TERMINAL_COMMAND = 'end_terminal';
 export const REMOVE_TERMINAL_COMMAND = 'remove_terminal';

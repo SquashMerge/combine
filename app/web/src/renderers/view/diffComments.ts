@@ -1,39 +1,11 @@
 /** Where a comment on lines of a diff points, and where those lines are in the diff drawn now. */
 import { createContext } from 'react';
+import type { DiffAnchor, DiffSubject, QuotedLine } from '../../model/panelThreads';
 import type { BoundDiff } from './binder';
 import { parsedFile } from './diffList';
 import type { DiffFile, DiffLine, Hunk, Side } from './diffModel';
 
-/** A line of the code a comment is about, as it was when the comment was made. */
-export interface QuotedLine {
-  text: string;
-  changed: boolean;
-  /** The text is only the line's start. */
-  cut: boolean;
-}
-
-/** What a diff is of, such as a pull request. */
-export interface DiffSubject {
-  id: string;
-  label: string;
-}
-
-export interface DiffAnchor {
-  type: 'diff';
-  path: string;
-  side: Side;
-  section: number;
-  /** Line numbers on that side, both included. */
-  start: number;
-  end: number;
-  /** That side's blob ID. Line numbers belong to it. */
-  blob: string | null;
-  /** From `start`; the limits may end it before `end`. */
-  lines: QuotedLine[];
-  subject: DiffSubject | null;
-  /** Set at the send: the lines were looked for and not found. */
-  lost: boolean;
-}
+export type { DiffAnchor, DiffSubject, QuotedLine };
 
 export const QUOTE_LINES = 20;
 export const QUOTE_BYTES = 2_000;

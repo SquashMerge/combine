@@ -336,6 +336,7 @@ fn public_panel(message: &ClientMessage) -> Result<(), SendError> {
         ClientMessage::EmitEvent(m) => &m.panel,
         ClientMessage::SendPanelRequest(m) => &m.panel,
         ClientMessage::PanelThreadAction(m) => &m.panel,
+        ClientMessage::SavePanelDraft(m) => &m.panel,
         _ => return Ok(()),
     };
     if panel.starts_with(DETAIL_HANDLE_PREFIX) {

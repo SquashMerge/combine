@@ -42,11 +42,11 @@ const summary = (id: string, lifetime: PanelSummary['lifetime'] = 'persistent'):
 const request = (id: string, over: Partial<PanelRequest> = {}): PanelRequest => ({
   id: id as DecimalU64, origin: 'user', reached: true, phase: 'open', progress: null,
   messages: [{ from: 'user', text: `request ${id}`, atMs: 1, queuedMs: 1, delivery: 'sent' }],
-  createdMs: Number(id), updatedMs: Number(id), ...over,
+  createdMs: Number(id), updatedMs: Number(id), anchor: null, ...over,
 });
 
 const bound = { terminal: 'term-1' as TermId, app: 'codex' };
-const thread = (requests: PanelRequest[] = [request('1')]): PanelThread => ({ agent: bound, hold: null, otherApp: null, requests });
+const thread = (requests: PanelRequest[] = [request('1')]): PanelThread => ({ agent: bound, hold: null, otherApp: null, requests, drafts: [] });
 
 async function mountApp({ terminals = AGENTS, lifetime = 'persistent' as PanelSummary['lifetime'] } = {}) {
   const panels = new MemoryPanelPort();

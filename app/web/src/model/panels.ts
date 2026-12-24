@@ -3,7 +3,7 @@ import { noteRecordBytes } from './logRetention';
 import { type JsonObject, type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
 import type { MarkedText } from './markedText';
-import { type PanelThread, parsePanelThread } from './panelThreads';
+import { type DiffSubject, type PanelThread, parseDiffSubject, parsePanelThread } from './panelThreads';
 import { type PluginTarget, parsePluginTarget } from './pluginManagement';
 import type { SkippedPanel } from './spawn';
 
@@ -59,6 +59,8 @@ export interface ResultAnnouncement {
    * the daemon holds none: the parser never produces an empty list.
    */
   laterPages?: readonly DecimalU64[];
+  /** What the result is of, when it was loaded for a selection. */
+  subject?: DiffSubject;
 }
 
 /** The most later pages the daemon announces for a result. */
@@ -724,6 +726,7 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
   }
   const targetGeneration = r['targetGeneration'];
   const laterPages = r['laterPages'];
+  const subject = r['subject'];
   return {
     resultId: parseDecimalU64(r['resultId']),
     generation: parseDecimalU64(r['generation']),
@@ -739,6 +742,7 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
     mark,
     freshPublication: omittedFalse(r['freshPublication'], `${what}.freshPublication`),
     ...(laterPages === undefined ? {} : { laterPages: parseLaterPages(laterPages, `${what}.laterPages`) }),
+    ...(subject === undefined ? {} : { subject: parseDiffSubject(subject, `${what}.subject`) }),
   };
 }
 
@@ -1332,8 +1336,8 @@ function replyKey(hostId: string, request: DecimalU64): string {
 
 /**
  * Matches each reply to a `get_panel`, `get_panel_result`, `get_kind`, `get_execution_manifest`, `approve_panel`,
- * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting`, `request_page`, `send_panel_request`
- * or `act_on_panel_thread` request to the call that waits for it, whichever of the two comes first.
+ * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting`, `request_page`, `send_panel_request`,
+ * `save_panel_draft` or `act_on_panel_thread` request to the call that waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
   private readonly pending = new Map<string, PendingWait>();

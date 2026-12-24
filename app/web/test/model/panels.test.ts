@@ -146,6 +146,19 @@ describe('parsePanelsChanged', () => {
     }
   });
 
+  it('reads what an announcement is of, absent when it follows nothing', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const parse = (patch: Record<string, unknown>) => {
+      const list = parsePanelsChanged(withPlugin({ ...plugin, announcement: { ...plugin.announcement, ...patch } }));
+      if (list.kind !== 'list') throw new Error('a list');
+      return list.list.panels[0]?.plugin?.announcement;
+    };
+    const subject = { id: '0123456789abcdef', label: 'acme/widgets#12' };
+    expect(parse({})).not.toHaveProperty('subject');
+    expect(parse({ subject })?.subject).toEqual(subject);
+    for (const bad of [null, 'x', { id: 'a' }, { id: 1, label: '' }]) expect(() => parse({ subject: bad })).toThrow('subject');
+  });
+
   it('rejects malformed selection and publication metadata', () => {
     const { plugin, withPlugin } = pluginEvent();
     const withAnnouncement = (patch: Record<string, unknown>) =>

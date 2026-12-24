@@ -69,6 +69,7 @@ macro_rules! with_commands {
             panels::emit_panel_event,
             panels::report_render,
             threads::send_panel_request,
+            threads::save_panel_draft,
             threads::act_on_panel_thread,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
@@ -1162,7 +1163,9 @@ mod tests {
 
     #[test]
     fn panel_thread_invokes_queue_what_the_webview_named() {
-        use combine_protocol::{PanelThreadAction, SendPanelRequest, TermId, ThreadAction};
+        use combine_protocol::{
+            PanelThreadAction, SavePanelDraft, SendPanelRequest, TermId, ThreadAction,
+        };
 
         let contract = ipc_contract();
         // A host ID the handshake accepts, in place of the fixtures' short one.
@@ -1204,6 +1207,7 @@ mod tests {
             let request = match &message {
                 ClientMessage::SendPanelRequest(sent) => sent.request,
                 ClientMessage::PanelThreadAction(sent) => sent.request,
+                ClientMessage::SavePanelDraft(sent) => sent.request,
                 other => panic!("expected a thread message, got {other:?}"),
             };
             assert_eq!(ack, json!(request.0.to_string()), "{fixture}");
@@ -1246,6 +1250,33 @@ mod tests {
                     requests: vec![9_007_199_254_740_993],
                     terminal: TermId("hc:t8".to_string()),
                 },
+            })
+        );
+        let anchor = |fixture: &str| {
+            serde_json::from_value(contract[fixture]["args"]["anchor"].clone()).expect("an anchor")
+        };
+        let (request, message) = queued("savePanelDraft", "savePanelDraftInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                id: None,
+                anchor: anchor("savePanelDraftInvoke"),
+                text: "Return early\nonly when max is set.".to_string(),
+            })
+        );
+        let (request, message) = queued("savePanelDraft", "editPanelDraftInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                id: Some(9_007_199_254_740_995),
+                anchor: None,
+                text: "Return early.".to_string(),
             })
         );
         let (request, message) = queued("actOnPanelThread", "closePanelRequestInvoke");

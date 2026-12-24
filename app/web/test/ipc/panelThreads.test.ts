@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import { type DecimalU64, type HostId, type TermId } from '../../src/model/ids';
-import { type NewPanelRequest, type ThreadAction, parsePanelThread } from '../../src/model/panelThreads';
+import { type DiffAnchor, type NewPanelDraft, type NewPanelRequest, type ThreadAction, parsePanelThread } from '../../src/model/panelThreads';
 import { type PanelsEvent, PanelRequestError, parsePanelsChanged } from '../../src/model/panels';
 import type { ActionSession } from '../../src/model/terminalActions';
 
@@ -15,9 +15,16 @@ interface Sample<Args> { args: Args; ack: string }
 type SendArgs = NewPanelRequest & { hostId: HostId; terminal: TermId | null; replyTo: DecimalU64 | null; expected: ActionSession };
 type ActArgs = { hostId: HostId; space: string; panel: string; action: ThreadAction; expected: ActionSession };
 
+type DraftArgs = { hostId: HostId; space: string; panel: string; id: DecimalU64 | null; anchor: DiffAnchor | null; text: string; expected: ActionSession };
+
 // The app backend's tests hold its events and commands to the same file.
 const contract = JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures/ipc-contract.json'), 'utf8')) as {
-  commands: { sendPanelRequest: string; actOnPanelThread: string };
+  commands: { sendPanelRequest: string; actOnPanelThread: string; savePanelDraft: string };
+  panelThreadComments: { thread: { requests: Record<string, unknown>[]; drafts: Record<string, unknown>[] } & Record<string, unknown> };
+  savePanelDraftInvoke: Sample<DraftArgs>;
+  editPanelDraftInvoke: Sample<DraftArgs>;
+  sendDraftsInvoke: Sample<ActArgs>;
+  removePanelEntryInvoke: Sample<ActArgs>;
   panelThread: { hostId: string; thread: { requests: Record<string, unknown>[] } & Record<string, unknown> };
   panelThreadRemoved: object;
   panelThreadDone: Record<string, unknown>;
@@ -112,7 +119,10 @@ it('sends a request and an answer and resolves with the request they belong to',
 
 it('sends each thread action and resolves once it is stored', async () => {
   const port = createTauriPanelPort();
-  for (const sample of [contract.sendPanelThreadInvoke, contract.closePanelRequestInvoke]) {
+  for (const sample of [
+    contract.sendPanelThreadInvoke, contract.closePanelRequestInvoke,
+    contract.sendDraftsInvoke, contract.removePanelEntryInvoke,
+  ]) {
     invoke.mockReset().mockResolvedValue(sample.ack);
     const { hostId, space, panel, action, expected } = sample.args;
     const acting = port.actOnPanelThread(hostId, space, panel, action, expected);
@@ -145,4 +155,55 @@ it('rejects a send and an action the host refuses, or never enqueued', async () 
   invoke.mockRejectedValue('the connection changed; nothing was sent');
   await expect(port.sendPanelRequest(hostId, { space, panel, text }, expected)).rejects.toThrow('nothing was sent');
   await expect(port.actOnPanelThread(hostId, space, panel, close.args.action, expected)).rejects.toThrow('nothing was sent');
+});
+
+it('reads the drafts of a thread and the lines a comment is about', () => {
+  const { thread } = contract.panelThreadComments;
+  const parsed = parsePanelThread(thread);
+  expect(parsed).toEqual(thread);
+  expect(parsed.drafts[0]?.anchor.subject?.label).toBe('acme/widgets#12');
+  expect(parsed.requests[0]?.anchor).toMatchObject({ side: 'old', blob: null, subject: null, lost: true });
+
+  const [draft] = thread.drafts;
+  const [request] = thread.requests;
+  const anchor = draft?.['anchor'] as Record<string, unknown>;
+  const parse = (patch: Record<string, unknown>) =>
+    parsePanelThread({ ...thread, drafts: [{ ...draft, anchor: { ...anchor, ...patch } }] });
+  for (const [patch, name] of [
+    [{ type: 'passage' }, 'type'], [{ side: 'both' }, 'side'], [{ start: '12' }, 'start'], [{ end: 1.5 }, 'end'],
+    [{ section: -1 }, 'section'], [{ blob: 7 }, 'blob'], [{ lines: null }, 'lines'], [{ subject: {} }, 'subject'],
+    [{ lost: undefined }, 'lost'], [{ lines: [{ text: 'x', changed: true }] }, 'quoted line.cut'],
+  ] as const) expect(() => parse(patch)).toThrow(name);
+  expect(() => parsePanelThread({ ...thread, drafts: undefined })).toThrow('panel thread.drafts');
+  expect(() => parsePanelThread({ ...thread, requests: [{ ...request, anchor: undefined }] })).toThrow('thread request.anchor');
+});
+
+it('saves a new draft and an edit and resolves with the draft', async () => {
+  const port = createTauriPanelPort();
+  for (const [sample, answered] of [
+    [contract.savePanelDraftInvoke, '9007199254740995'],
+    [contract.editPanelDraftInvoke, '9007199254740995'],
+  ] as const) {
+    invoke.mockReset().mockResolvedValue(sample.ack);
+    const { hostId, space, panel, id, anchor, text, expected } = sample.args;
+    const draft: NewPanelDraft = id === null
+      ? { space, panel, text, anchor: anchor! }
+      : { space, panel, text, id };
+    const settled = vi.fn();
+    const saving = port.savePanelDraft(hostId, draft, expected).then(settled);
+    await flush();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(contract.commands.savePanelDraft, sample.args);
+    expect(settled).not.toHaveBeenCalled();
+    done(sample, answered);
+    await saving;
+    expect(settled).toHaveBeenCalledExactlyOnceWith(answered);
+  }
+
+  const sample = contract.editPanelDraftInvoke;
+  const { hostId, space, panel, id, text, expected } = sample.args;
+  invoke.mockReset().mockResolvedValue(sample.ack);
+  const saving = expect(port.savePanelDraft(hostId, { space, panel, text, id: id! }, expected)).rejects.toThrow('No such request.');
+  await flush();
+  refused(sample);
+  await saving;
 });

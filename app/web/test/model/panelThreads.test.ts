@@ -24,11 +24,11 @@ const agent = (kind: 'reply' | 'question' | 'done' | 'error', text: string, prov
   ({ from: 'agent', text, atMs: 2, kind, by: proven ? AGENT : null });
 
 function request(phase: ThreadPhase, messages: ThreadMessage[], patch: Partial<PanelRequest> = {}): PanelRequest {
-  return { id: '1' as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages, createdMs: 1, updatedMs: 2, ...patch };
+  return { id: '1' as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages, createdMs: 1, updatedMs: 2, anchor: null, ...patch };
 }
 
 function thread(hold: HoldReason | null = null, bound: PanelThread['agent'] = AGENT): PanelThread {
-  return { agent: bound, hold, otherApp: null, requests: [] };
+  return { agent: bound, hold, otherApp: null, requests: [], drafts: [] };
 }
 
 type State = NonNullable<ThreadTerminal['agent']>['state'];

@@ -28,7 +28,7 @@ import {
   type SelectionMutation,
   type SelectionReply,
 } from '../../src/model/panels';
-import type { NewPanelRequest, ThreadAction } from '../../src/model/panelThreads';
+import type { NewPanelDraft, NewPanelRequest, ThreadAction } from '../../src/model/panelThreads';
 import type { ActionSession } from '../../src/model/terminalActions';
 
 type Listener = (event: PanelsEvent) => void;
@@ -140,6 +140,14 @@ export interface ThreadRequestSend {
   reject: (error: Error) => void;
 }
 
+export interface ThreadDraftSend {
+  hostId: HostId;
+  draft: NewPanelDraft;
+  expected: ActionSession;
+  resolve: (id: DecimalU64) => void;
+  reject: (error: Error) => void;
+}
+
 export interface ThreadActionSend {
   hostId: HostId;
   space: string;
@@ -160,7 +168,14 @@ export class MemoryPanelPort implements PanelPort {
   selectionError: Error | null = null;
 
   readonly threadRequests: ThreadRequestSend[] = [];
+  readonly threadDrafts: ThreadDraftSend[] = [];
   readonly threadActions: ThreadActionSend[] = [];
+
+  savePanelDraft(hostId: HostId, draft: NewPanelDraft, expected: ActionSession): Promise<DecimalU64> {
+    return new Promise((resolve, reject) => {
+      this.threadDrafts.push({ hostId, draft, expected, resolve, reject });
+    });
+  }
 
   sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<DecimalU64> {
     return new Promise((resolve, reject) => {

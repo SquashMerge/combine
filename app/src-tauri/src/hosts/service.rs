@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use combine_protocol::{
-    ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, PanelThreadAction, Panels,
-    PluginOp, RequestId, SendPanelRequest, SpaceManagementOp, SpacePlugins, TermId, ThreadAction,
+    Anchor, ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, PanelThreadAction,
+    Panels, PluginOp, RequestId, SavePanelDraft, SendPanelRequest, SpaceManagementOp, SpacePlugins,
+    TermId, ThreadAction,
 };
 
 use super::attachments::{Attachments, TerminalSink};
@@ -409,6 +410,30 @@ impl HostsService {
                 text,
                 terminal,
                 reply_to,
+            })
+        })
+    }
+
+    /// Saves a comment's draft on a panel, on the same terms as `send_panel_request`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_panel_draft(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        space: String,
+        panel: String,
+        id: Option<u64>,
+        anchor: Option<Anchor>,
+        text: String,
+    ) -> Result<RequestId, SessionSendError> {
+        self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space,
+                panel,
+                id,
+                anchor: anchor.map(Box::new),
+                text,
             })
         })
     }

@@ -34,6 +34,65 @@ export type ThreadMessage =
   | { from: 'user'; text: string; atMs: number; queuedMs: number; delivery: (typeof DELIVERIES)[number] }
   | { from: 'agent'; text: string; atMs: number; kind: (typeof REPLY_KINDS)[number]; by: ThreadAgent | null };
 
+const DIFF_SIDES = ['old', 'new'] as const;
+export type DiffSide = (typeof DIFF_SIDES)[number];
+
+/** A line of the code a comment is about, as it was when the comment was made. */
+export interface QuotedLine {
+  text: string;
+  changed: boolean;
+  /** The text is only the line's start. */
+  cut: boolean;
+}
+
+/** What a diff is of, such as a pull request. */
+export interface DiffSubject {
+  id: string;
+  label: string;
+}
+
+/** Where a comment on lines of a diff points. */
+export interface DiffAnchor {
+  type: 'diff';
+  path: string;
+  side: DiffSide;
+  section: number;
+  /** Line numbers on that side, both included. */
+  start: number;
+  end: number;
+  /** That side's blob ID. Line numbers belong to it. */
+  blob: string | null;
+  /** From `start`; the limits may end it before `end`. */
+  lines: QuotedLine[];
+  subject: DiffSubject | null;
+  /** Set at the send: the lines were looked for and not found. */
+  lost: boolean;
+}
+
+/** A comment kept unsent. */
+export interface PanelDraft {
+  id: DecimalU64;
+  text: string;
+  anchor: DiffAnchor;
+  createdMs: number;
+  updatedMs: number;
+}
+
+/**
+ * Where a draft's lines are as it is sent: found at these numbers, looked for and not found, or
+ * not looked for.
+ */
+export type DraftPlace =
+  | { type: 'at'; start: number; end: number; section: number; blob: string | null }
+  | { type: 'lost' }
+  | { type: 'unchecked' };
+
+/** A new comment on `anchor`, or with `id` new text for that draft, which keeps its lines. */
+export type NewPanelDraft = { space: string; panel: string; text: string } & (
+  | { anchor: DiffAnchor; id?: never }
+  | { id: DecimalU64; anchor?: never }
+);
+
 export interface PanelRequest {
   id: DecimalU64;
   origin: (typeof ORIGINS)[number];
@@ -44,6 +103,8 @@ export interface PanelRequest {
   messages: ThreadMessage[];
   createdMs: number;
   updatedMs: number;
+  /** Set for a comment. */
+  anchor: DiffAnchor | null;
 }
 
 export interface PanelThread {
@@ -53,6 +114,7 @@ export interface PanelThread {
   /** The program now in the bound terminal where it is another one (`""` if unnamed), else `null`. */
   otherApp: string | null;
   requests: PanelRequest[];
+  drafts: PanelDraft[];
 }
 
 /** The most UTF-8 bytes a request or an answer holds. */
@@ -67,10 +129,15 @@ export interface NewPanelRequest {
   replyTo?: DecimalU64;
 }
 
-/** `send` picks the agent and queues again each listed request's last message. */
+/**
+ * `send` picks the agent and queues again each listed request's last message. `send_drafts` turns
+ * drafts into requests, in this order, all or none. `remove` takes away a draft or a finished request.
+ */
 export type ThreadAction =
   | { type: 'send'; requests: DecimalU64[]; terminal: TermId }
-  | { type: 'close'; id: DecimalU64 };
+  | { type: 'close'; id: DecimalU64 }
+  | { type: 'send_drafts'; drafts: { id: DecimalU64; place: DraftPlace }[]; terminal?: TermId }
+  | { type: 'remove'; id: DecimalU64 };
 
 function str(value: unknown, what: string): string {
   if (typeof value !== 'string') throw new ModelError(`${what} must be a string`);
@@ -93,6 +160,60 @@ function word<T extends string>(words: readonly T[], value: unknown, what: strin
 function array(value: unknown, what: string): unknown[] {
   if (!Array.isArray(value)) throw new ModelError(`${what} must be an array`);
   return value;
+}
+
+function flag(value: unknown, what: string): boolean {
+  if (typeof value !== 'boolean') throw new ModelError(`${what} must be a boolean`);
+  return value;
+}
+
+/** A line or section number. They cross as numbers, far below 2^53. */
+function whole(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ModelError(`${what} must be a whole number`);
+  }
+  return value;
+}
+
+export function parseDiffSubject(value: unknown, what: string): DiffSubject {
+  const r = asRecord(value, what);
+  return { id: str(r['id'], `${what}.id`), label: str(r['label'], `${what}.label`) };
+}
+
+function parseQuotedLine(value: unknown): QuotedLine {
+  const r = asRecord(value, 'quoted line');
+  return {
+    text: str(r['text'], 'quoted line.text'),
+    changed: flag(r['changed'], 'quoted line.changed'),
+    cut: flag(r['cut'], 'quoted line.cut'),
+  };
+}
+
+function parseAnchor(value: unknown, what: string): DiffAnchor {
+  const r = asRecord(value, what);
+  return {
+    type: word(['diff'], r['type'], `${what}.type`),
+    path: str(r['path'], `${what}.path`),
+    side: word(DIFF_SIDES, r['side'], `${what}.side`),
+    section: whole(r['section'], `${what}.section`),
+    start: whole(r['start'], `${what}.start`),
+    end: whole(r['end'], `${what}.end`),
+    blob: r['blob'] === null ? null : str(r['blob'], `${what}.blob`),
+    lines: array(r['lines'], `${what}.lines`).map(parseQuotedLine),
+    subject: r['subject'] === null ? null : parseDiffSubject(r['subject'], `${what}.subject`),
+    lost: flag(r['lost'], `${what}.lost`),
+  };
+}
+
+function parseDraft(value: unknown): PanelDraft {
+  const r = asRecord(value, 'thread draft');
+  return {
+    id: parseDecimalU64(r['id']),
+    text: str(r['text'], 'thread draft.text'),
+    anchor: parseAnchor(r['anchor'], 'thread draft.anchor'),
+    createdMs: time(r['createdMs'], 'thread draft.createdMs'),
+    updatedMs: time(r['updatedMs'], 'thread draft.updatedMs'),
+  };
 }
 
 function parseAgent(value: unknown, what: string): ThreadAgent | null {
@@ -129,17 +250,16 @@ function parseMessage(value: unknown): ThreadMessage {
 
 function parseRequest(value: unknown): PanelRequest {
   const r = asRecord(value, 'thread request');
-  const reached = r['reached'];
-  if (typeof reached !== 'boolean') throw new ModelError('thread request.reached must be a boolean');
   return {
     id: parseDecimalU64(r['id']),
     origin: word(ORIGINS, r['origin'], 'thread request.origin'),
-    reached,
+    reached: flag(r['reached'], 'thread request.reached'),
     phase: word(PHASES, r['phase'], 'thread request.phase'),
     progress: r['progress'] === null ? null : str(r['progress'], 'thread request.progress'),
     messages: array(r['messages'], 'thread request.messages').map(parseMessage),
     createdMs: time(r['createdMs'], 'thread request.createdMs'),
     updatedMs: time(r['updatedMs'], 'thread request.updatedMs'),
+    anchor: r['anchor'] === null ? null : parseAnchor(r['anchor'], 'thread request.anchor'),
   };
 }
 
@@ -150,6 +270,7 @@ export function parsePanelThread(value: unknown): PanelThread {
     hold: r['hold'] === null ? null : word(HOLDS, r['hold'], 'panel thread.hold'),
     otherApp: r['otherApp'] === null ? null : str(r['otherApp'], 'panel thread.otherApp'),
     requests: array(r['requests'], 'panel thread.requests').map(parseRequest),
+    drafts: array(r['drafts'], 'panel thread.drafts').map(parseDraft),
   };
 }
 
