@@ -43,7 +43,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use super::git_exclude::exclude_workspace;
 use super::safe_write::write_atomic;
-use super::watcher::{ServedPanels, SpaceWatcher};
+use super::watcher::{FoldersUsed, ServedPanels, SpaceWatcher};
 use crate::model::{ContentHash, SpaceId};
 use crate::ports::{
     valid_store_path, DirListing, EntryKind, FileChange, FileStore, ListedEntry, StoreError,
@@ -66,6 +66,8 @@ pub struct FsFileStore {
     /// The panels the daemon serves, by space, shared with the watcher once it starts, so
     /// [`FileStore::served_panels`] never waits on a watch setup.
     served: ServedPanels,
+    /// Which `.workspace/` each call found, shared with the watcher in the same way.
+    used: FoldersUsed,
     /// The watcher's notify events are dropped, so only its check of the disk reports a change.
     #[cfg(feature = "test-support")]
     without_events: bool,
@@ -83,6 +85,7 @@ impl Default for FsFileStore {
             fallback: None,
             watcher: Mutex::new(None),
             served: ServedPanels::default(),
+            used: FoldersUsed::default(),
             #[cfg(feature = "test-support")]
             without_events: false,
             changes_tx,
@@ -380,6 +383,7 @@ impl FileStore for FsFileStore {
         path: &str,
         max_bytes: usize,
     ) -> Result<Option<StoredFile>, StoreError> {
+        let _used = self.used.reading(space);
         let revision = self.revision_of(space);
         #[cfg(feature = "test-support")]
         {
@@ -421,6 +425,7 @@ impl FileStore for FsFileStore {
         path: &str,
         bytes: Vec<u8>,
     ) -> Result<WriteOutcome, StoreError> {
+        let _used = self.used.writing(space);
         file_path(space, path)?;
         let copy = self.fallback_file(space, path);
         let mut aside = copy
@@ -465,6 +470,7 @@ impl FileStore for FsFileStore {
         path: &str,
         bytes: Vec<u8>,
     ) -> Result<WriteOutcome, StoreError> {
+        let _used = self.used.writing(space);
         file_path(space, path)?;
         match checked_file(space, path, true) {
             Ok(Some(file)) => match write_atomic(&file, &bytes, 0o644) {
@@ -535,6 +541,7 @@ impl FileStore for FsFileStore {
         path: &str,
         max_entries: usize,
     ) -> Result<Option<DirListing>, StoreError> {
+        let _used = self.used.reading(space);
         file_path(space, path)?;
         let folders: Vec<&str> = path.split('/').collect();
         let Some(dir) = checked_folder(space, &folders, false).map_err(Checked::into_store)? else {
@@ -554,8 +561,12 @@ impl FileStore for FsFileStore {
             let events = !self.without_events;
             #[cfg(not(feature = "test-support"))]
             let events = true;
-            let started =
-                SpaceWatcher::serving(self.changes_tx.clone(), self.served.clone(), events);
+            let started = SpaceWatcher::serving(
+                self.changes_tx.clone(),
+                self.served.clone(),
+                self.used.clone(),
+                events,
+            );
             let watcher = started.map_err(|error| StoreError::Unavailable(error.to_string()))?;
             *slot = Some(watcher);
         }

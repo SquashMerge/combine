@@ -7,10 +7,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use combined::adapters::fs::file_store::FsFileStore;
 use combined::adapters::fs::watcher::{classify, SpaceWatcher, WatchRoots};
 use combined::model::SpaceId;
-use combined::ports::FileChange;
+use combined::ports::{FileChange, FileStore};
 use daemon_support::ShortTempDir;
+use futures::StreamExt;
 use notify::event::Flag;
 use notify::event::{
     AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
@@ -421,6 +423,58 @@ fn a_replaced_project_folder_is_followed() {
     fs::rename(&next, project).unwrap();
     followed(&watcher, &mut rx, &space, true, "another project");
     assert_reported(&mut rx, &space, &workspace);
+}
+
+/// Each call of the file store that used a `.workspace/` no check sees, since it came after one
+/// and went before the next, has everything reported, so the daemon reads again (#483).
+#[test]
+fn every_store_call_on_a_workspace_no_check_sees_is_reported() {
+    let calls = [
+        "layout.json",
+        "settings.json",
+        "plugins.lock.json",
+        "panels/p/panel.json",
+        "list",
+        "write",
+        "write_project",
+    ];
+    for call in calls {
+        let (_dir, space) = scratch_space();
+        let workspace = Path::new(&space.0).join(".workspace");
+        let store = FsFileStore::without_events();
+        runtime().block_on(async {
+            let mut changes = store.changes();
+            store.watch(&space).await.unwrap();
+            if !call.starts_with("write") {
+                fs::create_dir_all(workspace.join("panels/p")).unwrap();
+                for file in &calls[..4] {
+                    fs::write(workspace.join(file), "{}").unwrap();
+                }
+            }
+            let found = match call {
+                "list" => store.list_dir(&space, "panels", 9).await.unwrap().is_some(),
+                "write" => store.write(&space, "layout.json", vec![1]).await.is_ok(),
+                "write_project" => {
+                    let written = store.write_project(&space, "layout.json", vec![1]).await;
+                    written.is_ok()
+                }
+                file => store.read(&space, file, 9).await.unwrap().is_some(),
+            };
+            assert!(found, "{call}");
+            fs::remove_dir_all(&workspace).unwrap();
+
+            for path in [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json",
+            ] {
+                let change = tokio::time::timeout(Duration::from_secs(10), changes.next()).await;
+                let change = change.unwrap_or_else(|_| panic!("{call}: {path} not reported"));
+                assert_eq!(change.unwrap().path, path, "{call}");
+            }
+        });
+    }
 }
 
 /// The production watcher, with real events and the check: a folder made again and again is

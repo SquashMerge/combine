@@ -68,12 +68,6 @@ struct WatchedSpace {
     armed: Option<FolderId>,
     /// Why the last attempt to watch an existing `.workspace/` failed, until one succeeds.
     arm_error: Option<String>,
-    /// An event reported a change while this `.workspace/` wasn't watched, so the next [`poll`]
-    /// reports everything once more. One folder open under two names has the events of either
-    /// name's watch, so one can come before its other name is armed. The daemon then reads a
-    /// `.workspace/` that can be gone again before that check: neither check would have seen it,
-    /// and it would stay served (#477).
-    owed: bool,
 }
 
 /// A folder's device and inode, which tell a replaced `.workspace/` from the one that was armed.
@@ -148,7 +142,6 @@ impl WatchRoots {
             workspaces,
             armed: None,
             arm_error: None,
-            owed: false,
         });
         if let Some(baseline) = baseline {
             self.baselines.insert(space.clone(), baseline);
@@ -308,6 +301,62 @@ impl ServedPanels {
             .cloned()
             .unwrap_or_default()
     }
+}
+
+/// Which `.workspace/` the file store's calls since the last check found, by space, shared as
+/// [`ServedPanels`] is. The daemon reads some time after a report, so it can read a `.workspace/`
+/// that came after one check and goes before the next. Neither check sees that one, so
+/// [`poll`] compares what the calls found with what is there (#483).
+#[derive(Clone, Default)]
+pub(super) struct FoldersUsed(Arc<Mutex<BTreeMap<SpaceId, Vec<Stamp>>>>);
+
+impl FoldersUsed {
+    /// Notes the `.workspace/` there now and the one there when the guard is dropped: the call
+    /// read one of them, or a third that came between, and then the two differ.
+    pub(super) fn reading(&self, space: &SpaceId) -> FolderUse {
+        let mut reading = self.writing(space);
+        reading.before = Some(workspace_identity(space));
+        reading
+    }
+
+    /// Notes only the `.workspace/` there when the guard is dropped: a write may have made it.
+    pub(super) fn writing(&self, space: &SpaceId) -> FolderUse {
+        FolderUse {
+            used: self.clone(),
+            space: space.clone(),
+            before: None,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<SpaceId, Vec<Stamp>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A call of the file store under way. Its folders are noted as it ends, before the daemon has
+/// the outcome, so a report they cause always follows the read it corrects.
+pub(super) struct FolderUse {
+    used: FoldersUsed,
+    space: SpaceId,
+    before: Option<Stamp>,
+}
+
+impl Drop for FolderUse {
+    fn drop(&mut self) {
+        let after = workspace_identity(&self.space);
+        let mut used = self.used.lock();
+        let found = used.entry(self.space.clone()).or_default();
+        for folder in self.before.take().into_iter().chain([after]) {
+            if !found.contains(&folder) {
+                found.push(folder);
+            }
+        }
+    }
+}
+
+/// Which `.workspace/` is there, if any, as [`Seen::workspace`] is compared.
+fn workspace_identity(space: &SpaceId) -> Stamp {
+    Stamp::lstat(&Path::new(&space.0).join(WORKSPACE)).identity()
 }
 
 /// The files at the top of `.workspace/` whose changes are reported, in [`Seen::files`] order.
@@ -568,9 +617,15 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
 /// what is there, though the check before found the same: one watched but gone was made and
 /// removed since, and one there but not watched was gone for a moment. One that failed to arm
 /// waits for the check every [`ARM_RETRY`]. Settling reports everything once the watch is in
-/// place or gone, so the differences are sent only when it changed nothing. A space that was
-/// reported to while it wasn't watched has everything reported once more ([`WatchedSpace::owed`]).
+/// place or gone, so the differences are sent only when it changed nothing.
+///
+/// Everything is reported too when the daemon used another `.workspace/` since the check before
+/// than the one there now ([`FoldersUsed`]), though both checks found the same. The daemon then
+/// reads again, so a `.workspace/` that keeps coming and going costs one report a check.
 fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>) {
+    // Taken before the spaces are, so a space missing below was read before it was watched, and
+    // its caller reads it again.
+    let mut used = std::mem::take(&mut *shared.used.lock());
     let (spaces, baselines) = {
         let mut roots = shared.roots();
         let spaces: Vec<SpaceId> = roots
@@ -585,7 +640,7 @@ fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>)
     // the space since, so a change back to that record must be reported too.
     seen.extend(baselines);
     for space in spaces {
-        let owed = shared.take_owed(&space);
+        let used = used.remove(&space).unwrap_or_default();
         let served = shared.served.of(&space);
         let before = seen.get(&space);
         let now = look(&space, before, &served);
@@ -598,7 +653,8 @@ fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>)
             {
                 continue;
             }
-            if owed {
+            let there = now.workspace.identity();
+            if used.iter().any(|folder| *folder != there) {
                 send_space_changes(shared, &space);
             } else {
                 for change in changes {
@@ -640,6 +696,8 @@ struct Shared {
     identify: Identify,
     /// The panels the daemon serves, which [`poll`] checks whatever the listing leaves out.
     served: ServedPanels,
+    /// Which `.workspace/` the daemon used since the last check.
+    used: FoldersUsed,
     changes: UnboundedSender<FileChange>,
     /// The number of successful [`arm`] calls.
     arms: AtomicU64,
@@ -740,13 +798,6 @@ impl Shared {
                 && watched.armed.is_some() != found
                 && watched.arm_error.is_none()
         })
-    }
-
-    /// Whether `space` is owed one more report, which the caller now makes.
-    fn take_owed(&self, space: &SpaceId) -> bool {
-        let mut roots = self.roots();
-        let watched = roots.spaces.iter_mut().find(|w| &w.space == space);
-        watched.is_some_and(|watched| std::mem::take(&mut watched.owed))
     }
 
     /// The spaces whose watch doesn't match the disk, each with whether an event about its
@@ -863,7 +914,6 @@ fn arm(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Result<b
             Ok(found) => {
                 watched.armed = Some(found);
                 watched.arm_error = None;
-                watched.owed = false;
                 drop(roots);
                 shared.arms.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
@@ -1031,6 +1081,7 @@ impl SpaceWatcher {
             Some(CHECK),
             true,
             ServedPanels::default(),
+            FoldersUsed::default(),
         )
     }
 
@@ -1047,7 +1098,14 @@ impl SpaceWatcher {
         changes: UnboundedSender<FileChange>,
         arm_retry: Duration,
     ) -> notify::Result<SpaceWatcher> {
-        Self::start(changes, arm_retry, None, true, ServedPanels::default())
+        Self::start(
+            changes,
+            arm_retry,
+            None,
+            true,
+            ServedPanels::default(),
+            FoldersUsed::default(),
+        )
     }
 
     /// [`SpaceWatcher::new`] with a notify watch that is armed but never reports an event, as
@@ -1060,17 +1118,20 @@ impl SpaceWatcher {
             Some(CHECK),
             false,
             ServedPanels::default(),
+            FoldersUsed::default(),
         )
     }
 
     /// [`SpaceWatcher::new`] whose check also covers the panels `served` names for each space,
-    /// as the file store is told them. With `events` unset, as [`SpaceWatcher::without_events`].
+    /// as the file store is told them, and compares the `.workspace/` each call of the store
+    /// used, from `used`. With `events` unset, as [`SpaceWatcher::without_events`].
     pub(super) fn serving(
         changes: UnboundedSender<FileChange>,
         served: ServedPanels,
+        used: FoldersUsed,
         events: bool,
     ) -> notify::Result<SpaceWatcher> {
-        Self::start(changes, ARM_RETRY, Some(CHECK), events, served)
+        Self::start(changes, ARM_RETRY, Some(CHECK), events, served, used)
     }
 
     /// A watcher whose watches are compared with the disk every `arm_retry`, whose files are
@@ -1082,11 +1143,13 @@ impl SpaceWatcher {
         check: Option<Duration>,
         events: bool,
         served: ServedPanels,
+        used: FoldersUsed,
     ) -> notify::Result<SpaceWatcher> {
         let shared = Arc::new(Shared {
             roots: Mutex::new(WatchRoots::new()),
             identify: Box::new(folder_id),
             served,
+            used,
             changes,
             arms: AtomicU64::new(0),
             registered: Mutex::new(Vec::new()),
@@ -1287,7 +1350,9 @@ fn settle_and_report(
     settled
 }
 
+/// Reports everything of `space`. What the daemon used of it before is then of no account.
 fn send_space_changes(shared: &Shared, space: &SpaceId) {
+    shared.used.lock().remove(space);
     for change in space_changes(space) {
         let _ = shared.changes.send(change);
     }
@@ -1300,8 +1365,8 @@ fn send_space_changes(shared: &Shared, space: &SpaceId) {
 /// unreported, asks about every space.
 fn handle(shared: &Shared, rearm: &mpsc::Sender<SpaceId>, result: notify::Result<Event>) {
     let (changes, wanted) = {
-        let mut roots = shared.roots();
-        let (changes, wanted) = match &result {
+        let roots = shared.roots();
+        match &result {
             Ok(event) if !event.need_rescan() => {
                 let wanted: Vec<SpaceId> = roots
                     .spaces
@@ -1319,12 +1384,7 @@ fn handle(shared: &Shared, rearm: &mpsc::Sender<SpaceId>, result: notify::Result
                     .collect();
                 (all_changes(&roots), wanted)
             }
-        };
-        for watched in &mut roots.spaces {
-            watched.owed |= watched.armed.is_none()
-                && changes.iter().any(|change| change.space == watched.space);
         }
-        (changes, wanted)
     };
     for change in changes {
         let _ = shared.changes.send(change);
@@ -1404,6 +1464,7 @@ mod tests {
             roots: Mutex::new(WatchRoots::new()),
             identify,
             served: ServedPanels::default(),
+            used: FoldersUsed::default(),
             changes: tx,
             arms: AtomicU64::new(0),
             registered: Mutex::new(Vec::new()),
@@ -1668,41 +1729,74 @@ mod tests {
         assert!(armed(&rig));
     }
 
-    /// One folder open under two names: its events come from either name's registration, so one
-    /// reports a file while the other name isn't armed. The `.workspace/` it was read from can be
-    /// gone before the next check, which must say so though it finds what the last one did.
+    /// Two checks find the same, and the daemon read another `.workspace/` between them: one that
+    /// came and went, one that took the place of the one watched for a moment, or none while
+    /// that one was away. Each is reported once.
     #[test]
-    fn a_report_to_a_name_that_is_not_armed_is_made_once_more() {
+    fn a_read_of_another_workspace_than_the_checks_found_is_reported_once() {
         let mut rig = rig();
-        let link = rig.workspace.with_file_name("link");
-        std::os::unix::fs::symlink(rig.workspace.parent().unwrap(), &link).unwrap();
-        let other = SpaceId(link.to_str().unwrap().to_string());
-        assert!(roots_within(&rig.shared).add(&other));
         let mut seen = BTreeMap::new();
-        polled(&mut rig, &mut seen);
-        let (tx, _requests) = mpsc::channel();
-        let reported = |rig: &mut Rig| {
-            let mut changes = Vec::new();
-            while let Ok(change) = rig.changes.try_recv() {
-                if change.space == other {
-                    changes.push(change.path);
-                }
-            }
-            changes
-        };
-        std::fs::create_dir(&rig.workspace).unwrap();
-        std::fs::write(rig.workspace.join(LAYOUT_FILE), "{}").unwrap();
-        assert!(settled(&rig, &mut seen));
-        let written = Event::new(EventKind::Create(CreateKind::File))
-            .add_path(rig.workspace.canonicalize().unwrap().join(LAYOUT_FILE));
-        handle(&rig.shared, &tx, Ok(written));
-        assert_eq!(reported(&mut rig), [LAYOUT_FILE]);
-
+        assert!(polled(&mut rig, &mut seen).is_empty());
+        make(&rig);
+        drop(rig.shared.used.reading(&rig.space));
         std::fs::remove_dir_all(&rig.workspace).unwrap();
-        poll(&rig.shared, &rig.cell, &mut seen);
-        assert_eq!(reported(&mut rig), EVERYTHING);
-        poll(&rig.shared, &rig.cell, &mut seen);
-        assert_eq!(reported(&mut rig), Vec::<String>::new());
+        assert_eq!(polled(&mut rig, &mut seen), EVERYTHING, "came and went");
+        assert!(polled(&mut rig, &mut seen).is_empty(), "came and went");
+
+        for replaced in [true, false] {
+            let (mut rig, mut seen) = checked_rig();
+            let aside = rig.workspace.with_file_name("aside");
+            std::fs::rename(&rig.workspace, &aside).unwrap();
+            if replaced {
+                make(&rig);
+            }
+            drop(rig.shared.used.reading(&rig.space));
+            if replaced {
+                std::fs::remove_dir_all(&rig.workspace).unwrap();
+            }
+            std::fs::rename(&aside, &rig.workspace).unwrap();
+            assert_eq!(polled(&mut rig, &mut seen), EVERYTHING, "{replaced}");
+            assert!(polled(&mut rig, &mut seen).is_empty(), "{replaced}");
+        }
+    }
+
+    /// The call may have used the `.workspace/` there as it began, or the one there as it ended.
+    #[test]
+    fn a_workspace_that_goes_or_comes_during_a_read_is_reported() {
+        for goes in [true, false] {
+            let mut rig = rig();
+            let mut seen = BTreeMap::new();
+            assert!(polled(&mut rig, &mut seen).is_empty());
+            if goes {
+                make(&rig);
+            }
+            let read = rig.shared.used.reading(&rig.space);
+            if goes {
+                std::fs::remove_dir_all(&rig.workspace).unwrap();
+                drop(read);
+            } else {
+                make(&rig);
+                drop(read);
+                std::fs::remove_dir_all(&rig.workspace).unwrap();
+            }
+            assert_eq!(polled(&mut rig, &mut seen), EVERYTHING, "{goes}");
+            assert!(polled(&mut rig, &mut seen).is_empty(), "{goes}");
+        }
+    }
+
+    /// The daemon reads again whatever it read before a report of everything, so that read
+    /// causes no second report. Neither does a read of the `.workspace/` that is there.
+    #[test]
+    fn a_read_that_was_reported_or_is_right_reports_nothing() {
+        let (mut rig, mut seen) = checked_rig();
+        drop(rig.shared.used.reading(&rig.space));
+        assert!(polled(&mut rig, &mut seen).is_empty());
+
+        drop(rig.shared.used.reading(&rig.space));
+        std::fs::remove_dir_all(&rig.workspace).unwrap();
+        assert_eq!(evented(&mut rig, &mut seen), EVERYTHING);
+        drop(rig.shared.used.reading(&rig.space));
+        assert!(polled(&mut rig, &mut seen).is_empty());
     }
 
     /// Settles the space as an event naming its `.workspace/` asks. True when that armed or
@@ -2692,6 +2786,7 @@ mod tests {
             roots: Mutex::new(WatchRoots::new()),
             identify,
             served: ServedPanels::default(),
+            used: FoldersUsed::default(),
             changes: tx,
             arms: AtomicU64::new(0),
             registered: Mutex::new(Vec::new()),
