@@ -17,8 +17,8 @@ use combine_protocol::{
     SkippedPanel, WireMessage,
 };
 use combined::core::{
-    default_layout, CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate,
-    PanelView, ResolvedCaller,
+    default_layout, parse_layout, CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList,
+    PanelUpdate, PanelView, ResolvedCaller,
 };
 use combined::mcp_server::{
     tool_error_code, McpAudit, McpOptions, McpServer, PanelApi, MCP_MAX_DEPTH, MODERN_VERSIONS,
@@ -26,7 +26,7 @@ use combined::mcp_server::{
 };
 use combined::model::{Lifetime, PanelBody, SpaceId, SpaceLayout, ViewPanelFile};
 use mcp_era::{assert_era, params_in, Era};
-use serde_json::Value;
+use serde_json::{json as value, Value};
 
 type Status = Box<dyn Fn() -> Result<PanelView, PanelApiError>>;
 
@@ -1975,4 +1975,41 @@ fn list_tiles_over_an_unusable_layout_says_why_and_is_not_audited() {
     assert_eq!(result["error"]["code"], "layout_unavailable");
     assert_eq!(result["error"]["message"], "layout.json is invalid");
     assert!(audit.lines().is_empty());
+}
+
+#[test]
+fn list_tiles_cuts_tiles_from_the_end_to_fit() {
+    let (server, _) = server();
+    let tile = |id: usize| value!({"type": "tile", "id": format!("t{id}"), "panels": ["p"], "active": "p"});
+    let row = (0..7).rev().fold(
+        tile(7),
+        |rest, id| value!({"type": "split", "dir": "h", "ratio": 0.5, "a": tile(id), "b": rest}),
+    );
+    let mut long = view("p", 1, PanelState::Validated, Lifetime::Persistent);
+    long.file.title = Some("x".repeat(200_000));
+    let mut api = Fake::new();
+    api.layout = Ok(parse_layout(&value!({"version": 2, "tabs": [
+        {"id": "main", "root": row},
+        {"id": "later", "root": tile(8)},
+    ]}))
+    .unwrap());
+    api.list = Ok(PanelList {
+        panels: vec![long],
+        closed: Vec::new(),
+        skipped: Vec::new(),
+        error: None,
+    });
+
+    let (result, is_error) = tool(Era::Legacy, &server, &api, "list_tiles", "{}");
+
+    assert!(!is_error);
+    assert_eq!(result["truncated"], true);
+    let kept: Vec<&str> = result["tabs"][0]["tiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tile| tile["tile"].as_str().unwrap())
+        .collect();
+    assert_eq!(kept, ["t0", "t1", "t2"]);
+    assert_eq!(result["tabs"][1]["tiles"], value!([]));
 }

@@ -1064,3 +1064,17 @@ fn list_tiles_gives_each_tabs_tiles_in_reading_order(era: Era) {
 }
 
 both_eras!(list_tiles_gives_each_tabs_tiles_in_reading_order);
+
+fn list_tiles_waits_for_the_first_layout_read(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, TWO_TABS.as_bytes().to_vec());
+    assert_eq!(rig.store.read_count(&rig.space, LAYOUT_FILE), 0);
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    assert_eq!(listed.body["tabs"][1]["tab"], "lt-77");
+}
+
+both_eras!(list_tiles_waits_for_the_first_layout_read);
