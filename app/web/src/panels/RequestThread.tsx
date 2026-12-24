@@ -195,6 +195,19 @@ interface RowProps extends Shown {
   onAnswer: () => void;
   onAct: (button: ThreadButton, terminal: TermId | undefined) => void;
   onChoose: (choice: RowChoice) => void;
+  /** Whether a push moved the button under the pointer a moment ago. */
+  justMoved: (button: string) => boolean;
+}
+
+/** A click this soon after a push moved its button was meant for what was there before. */
+const SETTLE_MS = 500;
+
+/** Where each row button is on screen, by request and action. */
+function placesOf(list: Element): Map<string, string> {
+  return new Map([...list.querySelectorAll<HTMLElement>('[data-button]')].map((button) => {
+    const { top, left } = button.getBoundingClientRect();
+    return [button.dataset.button!, `${Math.round(top)},${Math.round(left)}`];
+  }));
 }
 
 /**
@@ -204,18 +217,21 @@ interface RowProps extends Shown {
 const needsPick = (view: RequestView, thread: PanelThread): boolean =>
   thread.hold === 'other_program' || !view.buttons.some((button) => button.action === 'send');
 
-/** Before the row's button goes, the focus moves to the next row's, else to the box or past it. */
-function moveOn(row: Element | null): void {
+/**
+ * Before the row's buttons go or change, the focus leaves them: after a drop to the next row's Drop,
+ * never to a button that sends, else to the box or past it.
+ */
+function moveOn(row: Element | null, dropped: boolean): void {
   if (row === null || !row.contains(document.activeElement)) return;
-  let next = row.nextElementSibling;
-  while (next !== null && next.querySelector('button') === null) next = next.nextElementSibling;
-  const target = next?.querySelector<HTMLElement>('button')
+  let next = dropped ? row.nextElementSibling : null;
+  while (next !== null && next.querySelector('.request-close') === null) next = next.nextElementSibling;
+  const target = next?.querySelector<HTMLElement>('.request-close')
     ?? row.closest('.request-thread')?.querySelector<HTMLElement>('textarea');
   if (target !== undefined && target !== null) target.focus();
   else focusFallback(ownerOf(row));
 }
 
-function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose }: RowProps) {
+function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, justMoved }: RowProps) {
   const row = useRef<HTMLLIElement>(null);
   const bound = thread.agent?.terminal;
   const choice = entry.rows[request.id];
@@ -225,7 +241,7 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose }:
   const off = view.disabled || entry.out;
   const last = request.messages.at(-1)?.text;
   return (
-    <li ref={row} className="request-row" data-testid="thread-request">
+    <li ref={row} className="request-row" data-request={request.id} data-testid="thread-request">
       {request.messages.map((message, index) => (
         <p key={index} className="request-message" data-author={message.from}>
           <span className="request-author">{message.from === 'user' ? 'You' : (message.by?.app ?? 'Agent')}</span>
@@ -255,16 +271,22 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose }:
               <button
                 key={button.action}
                 type="button"
+                data-button={`${request.id}:${button.action}`}
                 className={button.action === 'close' ? 'request-close' : undefined}
                 aria-disabled={blocked ? 'true' : undefined}
                 title={view.disabled ? (view.note ?? undefined) : button.action === 'close' ? "The agent isn't stopped" : undefined}
-                onClick={() => {
-                  if (blocked) return;
+                onKeyDown={(event) => {
+                  // A held key presses once.
+                  if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                }}
+                onClick={(event) => {
+                  // A keyboard's click has no count, and stays where the focus is.
+                  if (blocked || (event.detail > 0 && justMoved(`${request.id}:${button.action}`))) return;
                   if (button.action === 'answer') {
                     onAnswer();
                     return;
                   }
-                  moveOn(row.current);
+                  moveOn(row.current, button.action === 'close');
                   onAct(button, terminal);
                 }}
               >
@@ -285,9 +307,11 @@ interface BoxProps extends AskProps {
   offline: string | null;
   /** The focus was in the box as it went. */
   onLeftFocused: () => void;
+  /** For a removed panel: closes what is left of it, where no modal footer does. */
+  onDiscard: (() => void) | undefined;
 }
 
-function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocused }: BoxProps) {
+function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocused, onDiscard }: BoxProps) {
   const { store } = threads;
   const field = useRef<HTMLTextAreaElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -357,6 +381,11 @@ function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocu
           <button type="button" onClick={() => void navigator.clipboard?.writeText(draft).catch(() => undefined)}>
             Copy text
           </button>
+          {onDiscard !== undefined && (
+            <button type="button" onClick={onDiscard}>
+              Close
+            </button>
+          )}
         </div>
       ) : (
         <>
@@ -373,7 +402,11 @@ function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocu
               data-testid="thread-send"
               aria-disabled={blocked ? 'true' : undefined}
               title={offline ?? undefined}
-              onClick={send}
+              onClick={(event) => {
+                send();
+                // WebKit focuses no clicked button, and takes the focus from the field.
+                if (event.detail > 0) field.current?.focus();
+              }}
             >
               Send
             </button>
@@ -400,9 +433,11 @@ interface RequestThreadProps extends AskProps {
   offline: string | null;
   /** The line carries its own Ask button and is always drawn, where there is no tile bar. */
   asks?: boolean;
+  /** The tile it is drawn in. */
+  tile?: string | undefined;
 }
 
-export function RequestThread({ threads, space, panel, title, offline, asks = false }: RequestThreadProps) {
+export function RequestThread({ threads, space, panel, title, offline, asks = false, tile }: RequestThreadProps) {
   const { store } = threads;
   const entry = useThreadEntry(threads, space, panel);
   const offered = threads.space(space);
@@ -433,6 +468,35 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
       if (start.terminal !== null) store.chooseRow(space, panel, request.id, { ...start, byUser: false });
     }
   });
+
+  const list = useRef<HTMLUListElement>(null);
+  useEffect(() => store.drawn(space, panel, tile), [panel, space, store, tile]);
+
+  // The user's own send brings its request into view, once the list has it.
+  useLayoutEffect(() => {
+    if (entry.scrollTo === null) return;
+    const rows = list.current;
+    const row = rows?.querySelector(`[data-request="${entry.scrollTo}"]`);
+    if (rows !== null && (row === null || row === undefined)) return;
+    if (rows !== null && row) rows.scrollTop += row.getBoundingClientRect().top - rows.getBoundingClientRect().top;
+    store.scrolled(space, panel);
+  });
+
+  // While a push is being drawn the page still shows where the buttons were.
+  const drawnThread = useRef(thread);
+  const places = useRef<Map<string, string> | null>(null);
+  const movedAt = useRef(new Map<string, number>());
+  if (thread !== drawnThread.current && list.current !== null) places.current = placesOf(list.current);
+  useLayoutEffect(() => {
+    drawnThread.current = thread;
+    const before = places.current;
+    places.current = null;
+    if (before === null || list.current === null) return;
+    for (const [button, place] of placesOf(list.current)) {
+      if (before.get(button) !== place) movedAt.current.set(button, Date.now());
+    }
+  });
+  const justMoved = (button: string): boolean => Date.now() - (movedAt.current.get(button) ?? -SETTLE_MS) < SETTLE_MS;
 
   // What had the focus in the box left with it: the user closed it, or sent the answer.
   const leftFocused = useRef<Element | null>(null);
@@ -467,18 +531,21 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
     >
       {!gone && (
         <div className="request-line">
-          <p className="request-summary" data-testid="thread-summary">
-            {first?.view.spinner === true && <span className="request-spinner" aria-hidden="true" />}
-            {/* Only the state is announced: what an agent wrote is read when the user goes to it. */}
-            <span role="status" data-testid="thread-state">
-              <strong>{first?.view.label}</strong>
-            </span>
-            {/* The open list says the rest right below. */}
-            {!expanded && first !== undefined && first.view.note !== null && (
-              <span className="request-note">{first.view.note}</span>
-            )}
-            {more > 0 && <span className="request-note">+{more} more</span>}
-          </p>
+          <div className="request-summary" data-testid="thread-summary">
+            <p className="request-state">
+              {first?.view.spinner === true && <span className="request-spinner" aria-hidden="true" />}
+              {/* Only the state is announced: what an agent wrote is read when the user goes to it. */}
+              <span role="status" data-testid="thread-state">
+                <strong>{first?.view.label}</strong>
+              </span>
+              {/* The open list says the rest right below. */}
+              {!expanded && first !== undefined && first.view.note !== null && (
+                <span className="request-note">{first.view.note}</span>
+              )}
+            </p>
+            {/* Beside the two lines, so that they never cut it off. */}
+            {more > 0 && <span className="request-note request-more">+{more} more</span>}
+          </div>
           {shown.length > 0 && (
             <button
               type="button"
@@ -497,12 +564,13 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
         </div>
       )}
       {expanded && thread !== null && (
-        <ul className="request-list" aria-label="Requests">
+        <ul ref={list} className="request-list" aria-label="Requests">
           {rows.map(({ request, view }) => (
             <Row
               key={request.id}
               request={request}
               view={view}
+              justMoved={justMoved}
               thread={thread}
               entry={entry}
               space={offered}
@@ -521,6 +589,7 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
           ))}
         </ul>
       )}
+      {gone && !asks && <p role="status">This panel is gone.</p>}
       {entry.error !== null && (
         <p className="request-error" role="alert">
           {entry.error}
@@ -535,6 +604,11 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
           entry={entry}
           offered={offered}
           offline={offline}
+          onDiscard={asks ? undefined : () => {
+            const owner = section.current === null ? null : ownerOf(section.current);
+            store.discard(space, panel);
+            focusFallback(owner);
+          }}
           onLeftFocused={() => {
             leftFocused.current = section.current === null ? null : ownerOf(section.current);
           }}

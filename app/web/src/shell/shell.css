@@ -1415,16 +1415,28 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 /* The closed thread is at most two lines of the newest request. */
 .request-summary {
-  display: -webkit-box;
+  display: flex;
   flex: 1 1 auto;
   min-width: 0;
+  align-items: flex-end;
   align-self: center;
+  gap: 8px;
+}
+
+.request-state {
+  display: -webkit-box;
+  min-width: 0;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
 
-.request-summary > * + *,
+.request-more {
+  flex: none;
+  white-space: nowrap;
+}
+
+.request-state > * + *,
 .request-status > * + * {
   margin-left: 8px;
 }
@@ -1537,11 +1549,34 @@ li[data-dimmed="true"] > .terminal-entry .name {
   }
 }
 
+/*
+ * In a short window the panel's body gives way first, then the list, so that the box and the
+ * footer's buttons stay in sight.
+ */
+.records-modal-backdrop > .records-modal:has(.request-box) {
+  box-sizing: border-box;
+  max-height: max(80vh + 42px, min(480px, 100vh - 16px));
+}
+
+.records-modal-backdrop:has(.request-box) {
+  padding-top: clamp(8px, 100vh - 460px, 8vh);
+}
+
+.records-modal:has(.request-box) > .records-modal-body {
+  flex-shrink: 1000;
+  /* A tall window keeps some of the panel in sight; a short one none. */
+  min-height: clamp(0px, 100vh - 520px, 192px);
+}
+
+.records-modal > .request-thread .request-list {
+  min-height: 0;
+  max-height: 24vh;
+}
+
 /* Shrinks with a short window, so that Pin and Close stay inside the modal. */
 .records-modal > .request-thread {
   flex: 0 1 auto;
   min-height: 0;
-  max-height: 45vh;
   padding: 8px 0 0;
 }
 

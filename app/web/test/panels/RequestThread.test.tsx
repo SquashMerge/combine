@@ -611,12 +611,12 @@ describe('what is typed and picked', () => {
     expect(app.port.threadRequests).toHaveLength(0);
   });
 
-  it('forgets a removed panel, so another under its ID starts empty', () => {
+  it('forgets a removed panel with nothing typed, so another under its ID starts empty', () => {
     const app = mount();
     listedPanels(app, ['p']);
     app.push(thread([of('1', 'open', [user('sent')])]));
     ask();
-    type('old words');
+    app.push(null);
     listedPanels(app, []);
     listedPanels(app, ['p']);
     expect(screen.queryByTestId('request-thread')).toBeNull();
@@ -633,6 +633,179 @@ describe('what is typed and picked', () => {
     ask();
     expect(sendButton().nextElementSibling?.textContent).toBe(hint);
     platform.mockRestore();
+  });
+});
+
+describe('a removed panel in a tile', () => {
+  it.each([
+    ['open', () => undefined],
+    ['closed', () => fireEvent.keyDown(field(), { key: 'Escape' })],
+  ])('keeps the text of the %s box, to copy or close', (_name, leave) => {
+    const app = mount();
+    listedPanels(app, ['p']);
+    app.push(thread([of('1', 'open', [user('sent')])]));
+    ask();
+    type('old words');
+    leave();
+    listedPanels(app, []);
+    expect(screen.getByRole('status').textContent).toBe('This panel is gone.');
+    expect(field().value).toBe('old words');
+    expect(field().readOnly).toBe(true);
+    expect(screen.queryByTestId('thread-send')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Copy text' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByTestId('request-thread')).toBeNull();
+    ask();
+    expect(field().value).toBe('');
+  });
+
+  it('keeps nothing of a panel the user closed', () => {
+    const app = mount();
+    listedPanels(app, ['p']);
+    ask();
+    type('old words');
+    act(() => app.store.dismiss(SPACE, 'p'));
+    listedPanels(app, []);
+    expect(screen.queryByTestId('request-thread')).toBeNull();
+  });
+});
+
+describe('row buttons', () => {
+  const held = () => {
+    const app = mount();
+    app.push(thread([
+      of('1', 'open', [user('queued', 'held')]),
+      of('2', 'open', [user('sent', 'two')]),
+      of('3', 'open', [user('sent', 'three')]),
+    ], 'old'));
+    show();
+    return app;
+  };
+
+  it('moves a drop to the next Drop only, never to a button that sends', () => {
+    held();
+    // Newest first: three, two, then the held one, whose first button sends.
+    const button = inRow(1, 'Drop request');
+    button.focus();
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(inRow(2, 'Drop request'));
+  });
+
+  it('leaves a sent row for the bubble, not for another row’s Drop', () => {
+    const app = mount();
+    app.push(thread([of('1', 'open', [user('sent', 'one')]), of('2', 'open', [user('queued')])], 'old'));
+    show();
+    const send = inRow(0, 'Send to codex');
+    send.focus();
+    fireEvent.click(send);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Ask about this panel' }));
+  });
+
+  it.each(['Enter', ' '])('presses once for a held %j', (key) => {
+    held();
+    for (const button of within(screen.getByRole('list')).getAllByRole('button')) {
+      expect(fireEvent.keyDown(button, { key, repeat: true })).toBe(false);
+      expect(fireEvent.keyDown(button, { key })).toBe(true);
+    }
+  });
+
+  it('ignores a pointer click on a button a push has just moved', () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    // Each row is as tall as its messages, so a reply pushes the rows below it down.
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const row = this.closest('.request-row');
+      let top = 0;
+      for (let before = row?.previousElementSibling; before; before = before.previousElementSibling) {
+        top += 40 * before.querySelectorAll('.request-message').length;
+      }
+      return { top, left: 0 } as DOMRect;
+    });
+    const app = mount();
+    const first = of('1', 'open', [user('sent', 'one')]);
+    const second = of('2', 'open', [user('sent', 'two')]);
+    app.push(thread([first, second]));
+    show();
+    const click = (at: number, detail: number) => fireEvent.click(inRow(at, 'Drop request'), { detail });
+    app.push(thread([first, of('2', 'working', [user('sent', 'two'), agent('reply', 'Reading.')])]));
+    click(1, 1);
+    expect(app.port.threadActions).toHaveLength(0);
+    // The row above didn't move.
+    click(0, 1);
+    expect(app.port.threadActions).toHaveLength(1);
+    cleanup();
+    const later = mount();
+    later.push(thread([first, second]));
+    show();
+    later.push(thread([first, of('2', 'working', [user('sent', 'two'), agent('reply', 'Reading.')])]));
+    // The keyboard isn't held back.
+    click(1, 0);
+    expect(later.port.threadActions).toHaveLength(1);
+    cleanup();
+    const settled = mount();
+    settled.push(thread([first, second]));
+    show();
+    settled.push(thread([first, of('2', 'working', [user('sent', 'two'), agent('reply', 'Reading.')])]));
+    act(() => vi.advanceTimersByTime(500));
+    click(1, 1);
+    expect(settled.port.threadActions).toHaveLength(1);
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['another program runs there', 'other_program', 'queued', 'Send'],
+    ['it may have been typed', null, 'unsure', 'Send again'],
+  ] as const)('doesn’t take a held row’s default for a pick once %s', (_name, hold, delivery, button) => {
+    const app = mount();
+    app.push(thread([of('1', 'open', [user('queued')])], 'gone'));
+    show();
+    expect(chosen()).toBe('codex');
+    app.offered.terminals = [terminal(T9, 'working')];
+    app.push(thread([of('1', 'open', [user(delivery)])], hold, delivery === 'unsure' ? null : AGENT));
+    expect(chosen()).toBe('Choose an agent');
+    expect(off(inRow(0, button))).toBe(true);
+  });
+});
+
+describe('a send of one’s own', () => {
+  it('scrolls the open list to the request, once it is there', async () => {
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      return { top: this.matches('[data-request="2"]') ? 300 : 0, left: 0 } as DOMRect;
+    });
+    const app = mount();
+    const first = of('1', 'open', [user('sent', 'one')]);
+    app.push(thread([first]));
+    show();
+    ask();
+    type('two');
+    cmdEnter();
+    await act(async () => app.port.threadRequests[0]?.resolve('2' as DecimalU64));
+    const list = screen.getByRole('list', { name: 'Requests' });
+    expect(list.scrollTop).toBe(0);
+    app.push(thread([first, of('2', 'open', [user('sent', 'two')])]));
+    expect(list.scrollTop).toBe(300);
+    list.scrollTop = 7;
+    app.push(thread([first, of('2', 'working', [user('sent', 'two')])]));
+    expect(list.scrollTop).toBe(7);
+    vi.restoreAllMocks();
+  });
+
+  it('leaves the focus in the thread after a mouse click on Send', async () => {
+    const app = mount();
+    app.push(thread([of('1', 'waiting', [user('sent'), agent('question', 'Which?')])]));
+    ask();
+    type('Why?');
+    // WebKit takes the focus from the field and gives it to no button.
+    act(() => field().blur());
+    fireEvent.click(sendButton(), { detail: 1 });
+    expect(document.activeElement).toBe(field());
+    await act(async () => app.port.threadRequests[0]?.resolve('2' as DecimalU64));
+    show();
+    fireEvent.click(inRow(0, 'Answer'));
+    type('All');
+    act(() => field().blur());
+    fireEvent.click(sendButton(), { detail: 1 });
+    await act(async () => app.port.threadRequests[1]?.resolve('1' as DecimalU64));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Ask about this panel' }));
   });
 });
 

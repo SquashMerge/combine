@@ -411,3 +411,54 @@ describe('the focus, when a thread leaves the screen', () => {
     geometry.mockRestore();
   });
 });
+
+describe('a tile whose panel is removed while its box holds text', () => {
+  /** The daemon removes `p1`: it leaves the list and the layout. */
+  async function removeP1(app: Awaited<ReturnType<typeof mountApp>>, main: LayoutNode | null) {
+    act(() => app.panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+      list: { space: ALPHA, panels: [summary('p2'), summary('p3')], closedPanels: [], skipped: [], error: null },
+    }));
+    await act(async () => {});
+    await app.layout(main === null ? [REVIEW] : [layoutTab('main', main), REVIEW]);
+  }
+
+  it('keeps the text in the tile, over the panel it now shows', async () => {
+    const app = await mountApp();
+    ask();
+    type('Half a sen');
+    const box = field();
+    await removeP1(app, tile('t1', ['p2']));
+    expect(field()).toBe(box);
+    expect(box.value).toBe('Half a sen');
+    expect(document.activeElement).toBe(box);
+    expect(screen.getByTestId('request-thread').textContent).toContain('This panel is gone.');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByTestId('request-thread')).toBeNull();
+  });
+
+  it('keeps it in the modal once no tile is left for it', async () => {
+    const app = await mountApp();
+    ask();
+    type('Half a sen');
+    await removeP1(app, null);
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toContain('This panel is gone.');
+    expect(within(dialog).getByTestId('thread-text')).toHaveProperty('value', 'Half a sen');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+    await act(async () => {});
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('keeps nothing when the user closed it', async () => {
+    const app = await mountApp({ lifetime: 'scratch' });
+    ask();
+    type('Half a sen');
+    fireEvent.click(screen.getByRole('button', { name: 'Close panel p1' }), { detail: 1 });
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Close and delete' }));
+    await removeP1(app, tile('t1', ['p2']));
+    expect(screen.queryByTestId('request-thread')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});

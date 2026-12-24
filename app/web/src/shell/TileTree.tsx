@@ -1,4 +1,4 @@
-import { type MouseEvent, useMemo, useRef, type ReactNode } from 'react';
+import { type MouseEvent, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import { listenForShortcut } from './useGlobalShortcut';
 import { useSplitResize, type SetRatio } from './useSplitResize';
 import { useTileDrag, type TileDrag } from './useTileDrag';
@@ -342,7 +342,12 @@ function SplitView({
   );
 }
 
+const subscribeToNothing = (): (() => void) => () => undefined;
+
 function Node({ node, closable, openTabs, ...rest }: NodeProps) {
+  // A removed panel whose typed text this tile keeps.
+  const gonePanel = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () =>
+    node.type === 'tile' && rest.space != null ? (rest.threads?.store.goneIn(rest.space, node.id) ?? '') : '');
   if (node.type === 'split') {
     return <SplitView node={node} closable={closable} openTabs={openTabs} {...rest} />;
   }
@@ -403,6 +408,10 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     threads !== undefined && space !== null && active !== null && activeEntry === null
       ? { threads, space, panel: active }
       : null;
+  // The text of a removed panel stays in the tile until the user closes it.
+  const drawn = gonePanel !== '' && threads !== undefined && space !== null
+    ? { threads, space, panel: gonePanel }
+    : threaded;
   const source = drag.drag?.source;
   const tileDragged = source?.kind === 'tile' && source.tile === node.id;
   const tabDragged = (panel: string): true | undefined =>
@@ -636,11 +645,12 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           })()
         )}
       </div>
-      {threaded !== null && (
+      {drawn !== null && (
         <RequestThread
-          key={`${spaceKeyId(threaded.space)}/${threaded.panel}`}
-          {...threaded}
-          title={tabLabel(list, threaded.panel)}
+          key={`${spaceKeyId(drawn.space)}/${drawn.panel}`}
+          {...drawn}
+          tile={node.id}
+          title={tabLabel(list, drawn.panel)}
           offline={offlineTitle ?? (panels?.connected === false ? 'Reconnecting' : null)}
         />
       )}

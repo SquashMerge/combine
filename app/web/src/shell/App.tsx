@@ -331,6 +331,12 @@ interface CloseTabQuestion {
 
 const subscribeToNoThreads = (): (() => void) => () => undefined;
 
+/** Stands for a removed panel in the modal that keeps its text. */
+const goneStub = (id: string): PanelSummary => ({
+  id, title: null, renderer: 'records', revision: '1' as DecimalU64, state: 'removed', error: null, createdBy: null,
+  lifetime: 'scratch',
+});
+
 function focusIsNowhere(): boolean {
   return document.activeElement === null || document.activeElement === document.body;
 }
@@ -1833,6 +1839,8 @@ export function App({
       // A caller that shows the error itself, such as the records modal, which covers the tiles.
       onFailed?: (message: string) => void,
     ) => {
+      // The user's own close takes what was typed about the panel with it.
+      if (action.kind === 'close') threads?.store.dismiss(space, panel);
       if (panelPort === undefined) return;
       const spaceId = spaceKeyId(space);
       const key = busyKey(spaceId, panel);
@@ -1865,7 +1873,7 @@ export function App({
           });
         });
     },
-    [panelPort],
+    [panelPort, threads?.store],
   );
 
   const closePanel = useCallback(
@@ -2691,13 +2699,19 @@ export function App({
     && (held === 'true:true' || (layout.panels?.authoritative === true && panelList !== null
       && !panelList.panels.some((panel) => panel.id === heldPanel.id && panel.state !== 'removed')
       && !panelList.closedPanels.some((panel) => panel.id === heldPanel.id)));
+  // Text kept for a removed panel that no tile can show any more gets the modal too.
+  const tileIds = new Set(shownLayout === null ? [] : [...allTiles(shownLayout.tabs).keys()]);
+  const homeless = useSyncExternalStore(threads?.store.subscribe ?? subscribeToNoThreads, () =>
+    selected === null ? '' : (threads?.store.goneHomeless(selected, tileIds) ?? ''));
+  const goneSummary = modalGone ? heldPanel : homeless === '' ? undefined : (
+    heldPanel?.id === homeless ? heldPanel : goneStub(homeless));
   const modalFree = panelPort !== undefined && selected !== null && modalLive
     && managementView === null && pluginsView === null && shownEndQuestion?.recovery === undefined;
-  const recordsCandidate = modalFree ? (heldQueued ?? (modalGone ? heldPanel : modalQueue[0]) ?? null) : null;
+  const recordsCandidate = modalFree ? (heldQueued ?? goneSummary ?? modalQueue[0] ?? null) : null;
   const modalPanel = detail?.claimed === true ? null : recordsCandidate;
-  if (selected !== null && selectedId !== null && modalPanel !== null) {
+  const goneShown = modalPanel !== null && modalPanel === goneSummary;
+  if (selected !== null && selectedId !== null && modalPanel !== null && !goneShown) {
     modalHeld.current.set(selectedId, modalPanel);
-    threads?.store.hold(selected, modalPanel.id);
   }
 
   const modalOpen =
@@ -3194,11 +3208,11 @@ export function App({
       {modalPanel !== null && selected !== null && panelPort !== undefined && (
         <RecordsModal
           key={`${spaceKeyId(selected)}/${modalPanel.id}`}
-          gone={modalGone}
+          gone={goneShown}
           hostId={selected.hostId}
           space={selected.path}
           panel={modalPanel}
-          waiting={modalQueue.length - (modalGone ? 0 : 1)}
+          waiting={modalQueue.length - (goneShown ? 0 : 1)}
           session={layout.panels?.session ?? 0}
           connected={layout.panels?.connected ?? false}
           port={panelPort}
@@ -3218,12 +3232,11 @@ export function App({
           storedView={storedView(modalPanel.id)}
           onPanelView={(value) => savePanelView(selected, modalPanel.id, value)}
           onClose={(revision) => {
-            if (!modalGone) {
+            if (!goneShown) {
               closeFromModal(selected, modalPanel.id, revision);
               return;
             }
             modalHeld.current.delete(spaceKeyId(selected));
-            threads?.store.hold(selected, null);
             threads?.store.discard(selected, modalPanel.id);
           }}
           onPin={() => pinFromModal(selected, modalPanel.id)}

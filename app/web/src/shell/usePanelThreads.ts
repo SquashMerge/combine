@@ -57,6 +57,8 @@ export interface ThreadEntry {
   error: string | null;
   /** The user asked for the box and it hasn't taken the focus yet. */
   wantsFocus: boolean;
+  /** The request the user's own send stored, until the open list has scrolled to it. */
+  scrollTo: DecimalU64 | null;
 }
 
 const EMPTY: ThreadEntry = {
@@ -74,6 +76,7 @@ const EMPTY: ThreadEntry = {
   out: false,
   error: null,
   wantsFocus: false,
+  scrollTo: null,
 };
 
 /** What the box is writing: the answer to a question, or a new request. */
@@ -91,8 +94,10 @@ export class ThreadStore {
   private arrivals = 0;
   /** By space, the panels its newest full list named. */
   private readonly listed = new Map<string, ReadonlySet<string>>();
-  /** By space, the panel a modal is open on, whose text outlives its removal. */
-  private readonly held = new Map<string, string>();
+  /** The tile each thread was last drawn in; a thread drawn in the modal has none. */
+  private readonly tiles = new Map<string, string>();
+  /** Panels the user closed: their text goes with them. */
+  private readonly dismissed = new Set<string>();
 
   constructor(private readonly port: PanelPort | undefined) {}
 
@@ -145,27 +150,63 @@ export class ThreadStore {
     for (const panel of before ?? []) if (!named.has(panel)) this.remove(space, panel);
   }
 
+  /** A removed panel's entry goes, unless it holds text the user didn't throw away. */
   private remove(space: SpaceKey, panel: string): void {
     const key = keyOf(space, panel);
     const entry = this.entries.get(key);
     if (entry === undefined || entry.gone) return;
-    if (this.held.get(spacePrefix(space)) === key && entry.open && draftOf(entry) !== '') {
-      const { open, replyTo, drafts } = entry;
-      this.write(key, { ...EMPTY, open, replyTo, drafts, gone: true });
-    } else {
+    const target = draftOf(entry) !== ''
+      ? draftTarget(entry)
+      : Object.keys(entry.drafts).find((other) => entry.drafts[other] !== '');
+    const text = target === undefined ? '' : (entry.drafts[target] ?? '');
+    if (this.dismissed.has(key) || target === undefined || text === '') {
       this.discard(space, panel);
+      return;
     }
+    const replyTo = target === '' ? null : (target as DecimalU64);
+    this.write(key, { ...EMPTY, open: true, replyTo, drafts: { [target]: text }, gone: true });
   }
 
-  /** Says which panel of the space a modal shows with its box open, or `null`. */
-  hold(space: SpaceKey, panel: string | null): void {
-    if (panel === null) this.held.delete(spacePrefix(space));
-    else this.held.set(spacePrefix(space), keyOf(space, panel));
+  drawn(space: SpaceKey, panel: string, tile: string | undefined): void {
+    if (tile === undefined) this.tiles.delete(keyOf(space, panel));
+    else this.tiles.set(keyOf(space, panel), tile);
+  }
+
+  /** The user is closing the panel. */
+  dismiss(space: SpaceKey, panel: string): void {
+    this.dismissed.add(keyOf(space, panel));
+  }
+
+  /** The removed panel whose text is kept in `tile`, if any. */
+  goneIn(space: SpaceKey, tile: string): string | null {
+    return this.gone(space, (drawn) => drawn === tile);
+  }
+
+  /** A removed panel whose text has no tile among `tiles` to stay in. */
+  goneHomeless(space: SpaceKey, tiles: ReadonlySet<string>): string | null {
+    return this.gone(space, (drawn) => drawn === undefined || !tiles.has(drawn));
+  }
+
+  private gone(space: SpaceKey, where: (tile: string | undefined) => boolean): string | null {
+    const prefix = spacePrefix(space);
+    for (const [key, entry] of this.entries) {
+      if (entry.gone && key.startsWith(prefix) && where(this.tiles.get(key))) {
+        return (JSON.parse(key) as string[])[2] ?? null;
+      }
+    }
+    return null;
   }
 
   discard(space: SpaceKey, panel: string): void {
-    if (!this.entries.delete(keyOf(space, panel))) return;
+    const key = keyOf(space, panel);
+    this.dismissed.delete(key);
+    this.tiles.delete(key);
+    if (!this.entries.delete(key)) return;
     for (const listener of [...this.listeners]) listener();
+  }
+
+  scrolled(space: SpaceKey, panel: string): void {
+    this.change(space, panel, () => ({ scrollTo: null }));
   }
 
   /**
@@ -216,6 +257,7 @@ export class ThreadStore {
   }
 
   setDraft(space: SpaceKey, panel: string, draft: string): void {
+    this.dismissed.delete(keyOf(space, panel));
     this.change(space, panel, (entry) => ({ drafts: { ...entry.drafts, [draftTarget(entry)]: draft }, error: null }));
   }
 
@@ -249,9 +291,12 @@ export class ThreadStore {
         expected,
       ),
       // A sent answer closes the box; a box since turned to something else stays open.
-      (now) => {
+      (now, stored) => {
         const { [target]: _sent, ...drafts } = now.drafts;
-        return replyTo !== null && now.replyTo === replyTo ? { drafts, open: false, replyTo: null } : { drafts };
+        const scrollTo = now.expanded ? (stored as DecimalU64) : null;
+        return replyTo !== null && now.replyTo === replyTo
+          ? { drafts, scrollTo, open: false, replyTo: null }
+          : { drafts, scrollTo };
       },
     );
   }
@@ -267,12 +312,12 @@ export class ThreadStore {
     space: SpaceKey,
     panel: string,
     call: () => Promise<unknown>,
-    accepted: (entry: ThreadEntry) => Partial<ThreadEntry>,
+    accepted: (entry: ThreadEntry, stored: unknown) => Partial<ThreadEntry>,
   ): void {
     if (this.entry(space, panel).out) return;
     this.change(space, panel, () => ({ out: true, error: null }));
     call().then(
-      () => this.change(space, panel, (entry) => ({ ...accepted(entry), out: false })),
+      (stored) => this.change(space, panel, (entry) => ({ ...accepted(entry, stored), out: false })),
       (cause: unknown) =>
         this.change(space, panel, () => ({ out: false, error: cause instanceof Error ? cause.message : String(cause) })),
     );
