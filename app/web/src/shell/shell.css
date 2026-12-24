@@ -592,7 +592,8 @@ button[aria-current="true"] .read-only {
 .layout-tab-wrap {
   flex: 0 1 auto;
   box-sizing: border-box;
-  min-width: 72px;
+  /* "Tab 16" in the shown tab's bold, beside its close button. */
+  min-width: 80px;
   max-width: 200px;
   height: 24px;
   border: 1px solid transparent;
@@ -663,12 +664,13 @@ button[aria-current="true"] .read-only {
   line-height: 18px;
 }
 
+/* One width with and without "new", so that a mark never narrows the list. */
 .layout-tab-arrow {
   flex: none;
   gap: 4px;
-  min-width: 24px;
+  width: 44px;
   min-height: 24px;
-  padding: 0 4px;
+  padding: 0;
 }
 
 /* Read out and not seen. */

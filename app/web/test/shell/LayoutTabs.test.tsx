@@ -1,5 +1,8 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parseRules, srcRoot } from '../support/css';
 import type { LayoutTab } from '../../src/model/layout';
 import { LayoutTabs, SHOWN_TAB_ID, TAB_PANEL_ID } from '../../src/shell/LayoutTabs';
 
@@ -327,7 +330,7 @@ describe('LayoutTabs: tabs out of view and marks', () => {
     expect(arrow('later')!.tabIndex).toBe(-1);
     expect(fireEvent.mouseDown(arrow('later')!)).toBe(false);
     fireEvent.click(arrow('later')!);
-    expect(list.scrollLeft).toBe(72);
+    expect(list.scrollLeft).toBe(80);
     fireEvent.scroll(list);
     expect(arrow('earlier')).not.toBeNull();
     fireEvent.click(arrow('earlier')!);
@@ -368,10 +371,15 @@ describe('LayoutTabs: tabs out of view and marks', () => {
     list.getBoundingClientRect = () => ({ left: 0, right: 100 }) as DOMRect;
     marked.parentElement!.getBoundingClientRect = () => ({ left: 200, right: 300 }) as DOMRect;
     overflow();
-    const newOn = () => [...view.container.querySelectorAll<HTMLElement>('.layout-tab-arrow > .layout-tab-mark')]
-      .map((mark) => mark.style.visibility);
-    // Both arrows hold the word, unseen on the side with nothing marked, so neither changes width.
-    expect(newOn()).toEqual(['hidden', '']);
+    const arrows = [...view.container.querySelectorAll('.layout-tab-arrow')];
+    expect(arrows.map((arrow) => arrow.textContent)).toEqual(['‹', 'new›']);
+  });
+
+  it('keeps the arrows one width and a tab wide enough for its number', () => {
+    const rules = parseRules(readFileSync(resolve(srcRoot, 'shell/shell.css'), 'utf8'));
+    const declared = (selector: string) => rules.find((rule) => rule.selector === selector)?.declarations;
+    expect(declared('.layout-tab-arrow')).toMatchObject({ flex: 'none', width: '44px' });
+    expect(declared('.layout-tab-wrap')).toMatchObject({ 'min-width': '80px' });
   });
 
   it('says what it is given in a polite live region', () => {

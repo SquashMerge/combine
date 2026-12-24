@@ -99,7 +99,7 @@ function RenameField({ name, place, onDone }: RenameFieldProps) {
 }
 
 /** How far an arrow scrolls at least: the narrowest tab. */
-const MIN_SCROLL_PX = 72;
+const MIN_SCROLL_PX = 80;
 
 /** The tabs out of view on each side of the list, and whether a marked one is among them. */
 interface Hidden {
@@ -171,9 +171,9 @@ function Arrow({ side, idle, marked, list }: ArrowProps) {
         element.scrollLeft += side === 'earlier' ? -step : step;
       }}
     >
-      {side === 'earlier' ? '‹' : '›'}
-      {/* Always there, so that a mark doesn't widen the arrow and narrow the list. */}
-      <span className="layout-tab-mark" style={marked ? undefined : { visibility: 'hidden' }}>new</span>
+      {side === 'earlier' && '‹'}
+      {marked && <span className="layout-tab-mark">new</span>}
+      {side === 'later' && '›'}
     </button>
   );
 }
