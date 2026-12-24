@@ -44,6 +44,7 @@ import { FocusRequest } from '../panels/focusRequest';
 import type { RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
 import { fenceTerminalRefocus } from '../panels/terminalController';
 import { TerminalLookContext } from '../panels/terminalLookContext';
+import { keepMarkdownPlaces } from '../panels/markdownReader';
 import { keepPanelViews } from '../panels/panelViewMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
@@ -76,7 +77,7 @@ import {
 import { type LayoutTabMarks, NO_TAB_MARKS, markedTabs, nextTabMarks, withoutTabMarks } from '../model/layoutTabMarks';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
-import { findViewRows, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
+import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
@@ -693,11 +694,14 @@ export function App({
       canvasAtGesture.current = canvasAtPointer.current || focusIntentRef.current?.request.pending === true;
       canvasAtPointer.current = false;
     }
+    function onFocusIn() {
+      if (focusGivenBack() === null) competeWithDetail();
+    }
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('keyup', onKeyUp, true);
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('click', onClick, true);
-    document.addEventListener('focusin', competeWithDetail, true);
+    document.addEventListener('focusin', onFocusIn, true);
     document.addEventListener('wheel', competeWithDetail, { capture: true, passive: true });
     window.addEventListener('blur', onBlur);
     return () => {
@@ -705,7 +709,7 @@ export function App({
       document.removeEventListener('keyup', onKeyUp, true);
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('click', onClick, true);
-      document.removeEventListener('focusin', competeWithDetail, true);
+      document.removeEventListener('focusin', onFocusIn, true);
       document.removeEventListener('wheel', competeWithDetail, true);
       window.removeEventListener('blur', onBlur);
     };
@@ -1186,11 +1190,12 @@ export function App({
     [patchSpace, persist],
   );
 
-  // A removed panel loses what its tables and lists kept, in memory and stored: a panel that takes
-  // its ID must not start from it.
+  // A removed panel loses what its tables and lists kept, in memory and stored, and where its Markdown
+  // was left: a panel that takes its ID must not start from it.
   useEffect(() => {
     if (viewStateKeep === null || selected === null || viewStateKeep.space !== spaceKeyId(selected)) return;
     keepPanelViews(selected.hostId, selected.path, viewStateKeep.ids);
+    keepMarkdownPlaces(selected.hostId, selected.path, viewStateKeep.ids);
     changeSpaceState(selected, (state) => Object.keys(state.viewState ?? {}).reduce(
       (next, panel) => viewStateKeep.ids.has(panel) ? next : withPanelView(next, panel, PANEL_VIEW_KEY, null),
       state,

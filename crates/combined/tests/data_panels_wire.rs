@@ -4174,6 +4174,71 @@ fn a_settled_dependent_panel_pushes_panels_only_when_what_it_shows_changes() {
     assert_eq!(announced.records, 2);
 }
 
+#[test]
+fn a_change_to_a_panel_trimmed_from_the_frame_pushes_nothing() {
+    // #345: a dependent panel left out of an oversized `panels` still took part in the
+    // comparison, so a change nobody could see pushed the same list again.
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    world
+        .rig
+        .check
+        .answer_all(Ok(DiagramVerdict::Failed(DiagramFailure {
+            code: FailureCode::Syntax,
+            message: "\u{1}".repeat(1_024),
+            line: Some(u32::MAX),
+            column: Some(u32::MAX),
+            snippet: Some("\u{1}".repeat(1_024)),
+        })));
+    // Unwatched while the diagrams are checked, so no frame of them is built for each verdict.
+    world
+        .client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    let title = "\\\"".repeat(1_024);
+    for index in 0..90 {
+        let id = format!("{index:a>255}");
+        world.write(
+            &format!("panels/{id}/panel.json"),
+            &format!(r#"{{"version":1,"renderer":"mermaid","title":"{title}"}}"#),
+        );
+        world.write(&format!("panels/{id}/content.md"), "x");
+    }
+    // Every verdict is a push of its own, so a quiet spell can end with some still to come.
+    assert!(
+        wait_until(ANSWER_WAIT, || {
+            world.rig.panels.list(&world.space).is_ok_and(|list| {
+                let failed = list.panels.iter().filter(|p| p.state == PanelState::Failed);
+                failed.count() == 90
+            })
+        }),
+        "the 90 diagrams never all failed"
+    );
+    let (_, panels) = world.rewatch();
+    assert!(panels
+        .skipped
+        .iter()
+        .any(|p| p.panel == "detail" && p.reason == TRIMMED_REASON));
+
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            820,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    assert!(
+        world.quiet_panels().is_none(),
+        "a change nobody could see was pushed"
+    );
+}
+
 /// Asks `client` to watch a space the host doesn't list, and waits for the refusal.
 fn refused_watch(client: &mut WireClient, request: u64) {
     let request = RequestId(request);

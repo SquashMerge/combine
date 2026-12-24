@@ -8,10 +8,15 @@
     "node": "list",
     "paging": "button",
     "item": {
-      "node": "section",
-      "title": "/path",
-      "collapsible": false,
-      "children": [{ "node": "diff", "patch": "/patch", "truncated": "/truncated" }]
+      "node": "diff",
+      "patch": "/patch",
+      "truncated": "/truncated",
+      "path": "/path",
+      "old_path": "/old_path",
+      "status": "/status",
+      "additions": "/additions",
+      "deletions": "/deletions",
+      "binary": "/binary"
     },
     "empty": { "node": "empty", "text": "No changed files." }
   }

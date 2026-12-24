@@ -7,7 +7,7 @@ import {
   parsePanelView,
   resolvePlace,
   scrollCause,
-  serializePanelView,
+  serializePanelView, withoutFolds,
 } from '../../src/model/panelView';
 import type { JsonObject } from '../../src/model/records';
 
@@ -171,5 +171,116 @@ describe('a place read at the very top', () => {
     const stored = serializePanelView(null, new Map([['', { site, table: null }]]));
     expect(stored).toMatchObject({ sites: { '': { place: { top: true } } } });
     expect(parsePanelView(stored)!.sites.get('')!.site.place).toEqual(place);
+  });
+});
+
+describe('a diff list\'s stored state (row 28)', () => {
+  const line = { id: 'a1b2..c3d4', side: 'new' as const, n: 40, section: 0, offset: 12 };
+  const folds: [string, number][] = [['src/a.ts', 0], ['src/b.ts', 2]];
+  const full = site({ diff: { wrap: true, all: 'folded', folds }, ...moved({ ...place, line }) });
+
+  it('28: round trips wrap, folds and the line', () => {
+    const entry = serializePanelView('k', new Map([['', full]]));
+    const read = parsePanelView(entry)!.sites.get('')!.site;
+    expect(read.diff).toEqual({ wrap: true, all: 'folded', folds });
+    expect(read.place!.line).toEqual(line);
+  });
+
+  it.each([
+    { name: 'a line without its diff', line: { ...line, id: '' } },
+    { name: 'a line on no side', line: { ...line, side: 'both' } },
+    { name: 'a line before the first', line: { ...line, n: -1 } },
+    { name: 'a line that is not one', line: 'forty' },
+  ])('28: drops $name alone, keeping the place', ({ line: bad }) => {
+    const read = parsePanelView({
+      version: 1, kind: 'k', sites: { '': { place: { key: 'c', index: 2, offset: 0, left: 0, line: bad } } },
+    })!.sites.get('')!.site;
+    expect(read.place).toEqual({ key: 'c', index: 2, offset: 0, left: 0 });
+  });
+
+  it('28: drops what is bad in a diff alone', () => {
+    const read = (diff: unknown) =>
+      parsePanelView({ version: 1, kind: 'k', sites: { '': { query: 'q', diff } } })!.sites.get('')!.site;
+    expect(read('wrap').diff).toBeUndefined();
+    expect(read({ wrap: 'yes', all: 'half', folds: 3 }).diff).toBeUndefined();
+    expect(read({ wrap: true, folds: [['a', -1], ['', 0], [2, 0], ['b'], ['c', 1]] }).diff)
+      .toEqual({ wrap: true, folds: [['c', 1]] });
+    expect(read('wrap').query).toBe('q');
+  });
+
+  it('28: keeps the newest folds within the caps', () => {
+    const stored = (entries: [string, number][]) => (serializePanelView(
+      'k', new Map([['', site({ diff: { folds: entries } })]]),
+    )!.sites as Record<string, { diff: { folds: [string, number][] } }>)['']!.diff.folds;
+    const many = Array.from({ length: 250 }, (_, i): [string, number] => [`f${i}`, 0]);
+    expect(stored(many)).toEqual(many.slice(50));
+    const long = many.map(([path]): [string, number] => [`${path}/${'x'.repeat(200)}`, 0]);
+    const kept = stored(long);
+    expect(JSON.stringify(kept).length).toBeLessThanOrEqual(6_144);
+    expect(JSON.stringify(long.slice(-kept.length - 1)).length).toBeGreaterThan(6_144);
+    expect(kept.at(-1)).toEqual(long.at(-1));
+  });
+
+  it('28: drops folds before any place from an entry too long', () => {
+    const entries = Array.from({ length: 190 }, (_, i): [string, number] => [`src/some/long/path/${i}`, 0]);
+    const sites = new Map(['a', 'b', 'c', 'd'].map((path) => [path, site({
+      diff: { wrap: true, folds: entries }, ...moved({ ...place, line }),
+    })]));
+    const entry = serializePanelView('k', sites)!;
+    for (const part of Object.values(entry.sites as Record<string, Record<string, unknown>>)) {
+      expect(part.diff).toEqual({ wrap: true });
+      expect(part.place).toBeDefined();
+    }
+  });
+
+  it('28: takes the folds out of an entry, and leaves one without folds as it is', () => {
+    const entry = serializePanelView('k', new Map([['', full]]))!;
+    const shorter = withoutFolds(entry)!;
+    expect(parsePanelView(shorter)!.sites.get('')!.site.diff).toEqual({ wrap: true, all: 'folded' });
+    expect(withoutFolds(shorter)).toBe(shorter);
+    expect(withoutFolds({ version: 1, kind: 'k', sites: { '': { diff: { folds } } } })).toBeNull();
+  });
+});
+
+describe('viewed marks', () => {
+  const mark = (i: number) => i.toString(16).padStart(8, '0');
+  const marks = (count: number) => Array.from({ length: count }, (_, i) => mark(i));
+  const stored = (entry: JsonObject | null) => entry!.sites as Record<string, { diff?: unknown; place?: unknown }>;
+
+  it('15: stores the newest 500, and drops what is not one', () => {
+    const entry = serializePanelView('k', new Map([['', site({ diff: { viewed: marks(501) } })]]));
+    const kept = marks(501).slice(1);
+    expect(stored(entry)['']!.diff).toEqual({ viewed: kept });
+    expect(JSON.stringify(kept)).toHaveLength(5_501);
+    expect(parsePanelView(entry)!.sites.get('')!.site.diff).toEqual({ viewed: kept });
+    const read = (viewed: unknown) => parsePanelView({ version: 1, kind: 'k', sites: { '': { query: 'q', diff: { viewed } } } })!
+      .sites.get('')!.site.diff;
+    expect(read([1, 'x', mark(7).toUpperCase().replace('7', 'G'), mark(3)])).toEqual({ viewed: [mark(3)] });
+    expect(read('00000003')).toBeUndefined();
+  });
+
+  it('16: drops folds and marks before any place from an entry over its limit', () => {
+    const sites = new Map(['a', 'b', 'c', 'd'].map((path) => [path, site({
+      diff: { wrap: true, folds: [['src/a.ts', 0]], viewed: marks(500) }, ...moved(place),
+    })]));
+    for (const part of Object.values(stored(serializePanelView('k', sites)))) {
+      expect(part.diff).toEqual({ wrap: true });
+      expect(part.place).toBeDefined();
+    }
+  });
+
+  it('29: stores whether the tree was shown or hidden, which goes with no fold or mark', () => {
+    for (const tree of ['shown', 'hidden'] as const) {
+      const entry = serializePanelView('k', new Map([['', site({ diff: { tree, viewed: marks(1) } })]]))!;
+      expect(parsePanelView(entry)!.sites.get('')!.site.diff).toEqual({ tree, viewed: marks(1) });
+      expect(stored(withoutFolds(entry))['']!.diff).toEqual({ tree });
+    }
+    const junk = { version: 1, kind: 'k', sites: { '': { query: 'q', diff: { tree: 'open' } } } };
+    expect(parsePanelView(junk)!.sites.get('')!.site.diff).toBeUndefined();
+  });
+
+  it('17: takes the marks out of an entry that has no folds', () => {
+    const entry = serializePanelView('k', new Map([['', site({ diff: { viewed: marks(3) }, ...moved(place) })]]))!;
+    expect(stored(withoutFolds(entry))).toEqual({ '': { place: { key: 'c', index: 2, offset: -10, left: 4 } } });
   });
 });

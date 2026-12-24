@@ -101,10 +101,15 @@ pub struct McpOptions {
 /// pinned space, however the latest one changes meanwhile. A request still waiting in the
 /// channel's queue takes the latest space when it starts. Nothing locks across a call, since
 /// the server loop that answers the call is the one that moves the space.
+///
+/// A stamped call that ignores the channel's terminal acts in the caller's folder instead. The
+/// server loop counts that folder as in use only once such a call has acted there: until then,
+/// and always on the channel of an agent whose calls carry no stamp, nothing acts there.
 #[derive(Debug, Clone)]
 pub struct ChannelSpace {
     latest: Arc<RwLock<SpaceId>>,
     pinned: Arc<RwLock<SpaceId>>,
+    visited: Arc<RwLock<Option<SpaceId>>>,
 }
 
 impl ChannelSpace {
@@ -112,6 +117,7 @@ impl ChannelSpace {
         ChannelSpace {
             latest: Arc::new(RwLock::new(space.clone())),
             pinned: Arc::new(RwLock::new(space)),
+            visited: Arc::default(),
         }
     }
 
@@ -143,8 +149,22 @@ impl ChannelSpace {
         latest
     }
 
-    /// Pins `space` for the request running now, wherever the channel is.
-    pub fn pin_to(&self, space: SpaceId) {
+    /// Pins `space`, the caller's folder, for the stamped call running now, wherever the channel
+    /// is.
+    fn visit(&self, space: SpaceId) {
+        *self.visited.write().unwrap_or_else(PoisonError::into_inner) = Some(space.clone());
+        self.pin_to(space);
+    }
+
+    /// The folder's space, once a stamped call has acted there instead of in the channel's.
+    pub fn visited(&self) -> Option<SpaceId> {
+        self.visited
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn pin_to(&self, space: SpaceId) {
         *self.pinned.write().unwrap_or_else(PoisonError::into_inner) = space;
     }
 }
@@ -462,7 +482,7 @@ impl McpServer {
         let Some(folder) = self.caller.folder.clone() else {
             return Err(Box::new(server));
         };
-        server.space.pin_to(folder.clone());
+        server.space.visit(folder.clone());
         server.caller.space = folder;
         server.caller.by = CallerMatch::Cwd;
         server.caller.terminal = None;

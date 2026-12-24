@@ -11,6 +11,7 @@ import {
   type SelectionMutation,
 } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
+import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import { forgetPanelView, keepPanelViews } from '../../src/panels/panelViewMemory';
 // Loaded up front: under fake timers a test can't wait for the renderer's first import.
 import '../../src/renderers/records/render';
@@ -23,6 +24,8 @@ import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
 import { geometry, ROW } from '../support/viewGeometry';
+
+vi.mock('../../src/panels/markdownReader', { spy: true });
 
 const PATH = '/src/alpha';
 const BETA = '/src/beta';
@@ -622,14 +625,18 @@ describe('what a panel stores', () => {
     ['a list with an error', { error: 'cannot list the scratch panels: denied' }],
   ] as const)('an_unreliable_list_prunes_nothing (%s)', async (_name, extra) => {
     const clients = starting({ gone, rec: gone });
+    vi.mocked(keepMarkdownPlaces).mockClear();
     const app = await mount({ drawing: 'view', port: clients, listed: false });
     await app.list(extra, extra.error === PANELS_LOADING ? [] : ['rec']);
     if (panel()?.querySelector('.records-scroller') != null) await scroll(5 * ROW + 10);
     await save();
     expect(stored(app).viewState?.gone).toEqual(gone);
-    // A complete list is authoritative: the removed panel's entry goes.
+    expect(keepMarkdownPlaces).not.toHaveBeenCalled();
+    // A complete list is authoritative: the removed panel's entry goes, and where its Markdown was left.
     await app.list({}, ['rec']);
     expect(stored(app).viewState?.gone).toBeUndefined();
+    const [host, path, keep] = vi.mocked(keepMarkdownPlaces).mock.lastCall!;
+    expect([host, path, keep.has('rec'), keep.has('gone')]).toEqual([HOST_A, PATH, true, false]);
     app.unmount();
   });
 

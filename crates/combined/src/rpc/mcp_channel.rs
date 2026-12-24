@@ -19,9 +19,9 @@ use tokio::sync::mpsc::Sender;
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    ignores_claim, sample_lines_json, CallSource, CallerMatch, ClientRender, ConnectionId,
-    EmitRefusal, EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
-    EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    sample_lines_json, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
+    EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType,
+    Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
     PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
     SubscribeRefusal, Subscribed, TokenBucket, TopicList,
 };
@@ -40,8 +40,6 @@ pub(super) struct McpLink {
     /// For a channel opened for a verified terminal: the terminal, whose space the server loop
     /// moves the channel's with. `None` for a channel that keeps its space.
     follows: Option<TermId>,
-    /// The caller's folder, when the calls its harness stamps act there instead.
-    stamped_folder: Option<SpaceId>,
     /// Debited only by the server loop. A new binding is still the same channel.
     pub(super) emit_bucket: TokenBucket,
     /// `None` until enrollment; an enrolled channel can have an empty catalogue (`Some(None)`).
@@ -241,9 +239,9 @@ impl McpLink {
             .filter(|now| now.0.starts_with('/') && *now != self.space())
     }
 
-    /// The folder the channel's stamped calls act in, when they ignore its terminal.
-    pub(super) fn stamped_folder(&self) -> Option<SpaceId> {
-        self.stamped_folder.clone()
+    /// The folder a stamped call of the channel has acted in instead of its space.
+    pub(super) fn visited(&self) -> Option<SpaceId> {
+        self.space.visited()
     }
 
     pub(super) fn move_to(&self, space: SpaceId) {
@@ -313,7 +311,6 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         (CallerMatch::Terminal, Some(terminal)) => Some(terminal.clone()),
         _ => None,
     };
-    let stamped_folder = caller.folder.clone().filter(|_| ignores_claim(&caller));
     let link_space = space.clone();
     let closed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&closed);
@@ -348,7 +345,6 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         closed,
         space: link_space,
         follows,
-        stamped_folder,
         emit_bucket: TokenBucket::full(events.emit_per_sec, events.emit_burst, now),
         events_baseline: None,
     })

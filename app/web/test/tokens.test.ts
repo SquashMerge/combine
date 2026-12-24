@@ -23,6 +23,10 @@ describe('tokens', () => {
       danger: '#ff8a80',
       selection: '#aba5ff4d',
       scrim: '#0b0c1099',
+      diffAdded: '#233c37',
+      diffRemoved: '#35363f',
+      diffChanged: '#32324a',
+      diffMark: '#504f77',
     });
     for (const value of Object.values(COLOR)) expect(value).toBe(value.toLowerCase());
   });
@@ -56,6 +60,7 @@ describe('tokens', () => {
       '--series-3': 'var(--danger)',
       '--series-4': 'var(--lavender)',
       '--series-5': 'var(--text-muted)',
+      '--diff-muted': 'var(--text-muted)',
     };
     for (const [key, value] of Object.entries(COLOR)) expected[`--${kebab(key)}`] = value;
     for (const [key, value] of Object.entries(FONT_FAMILY)) expected[`--font-${key}`] = value;

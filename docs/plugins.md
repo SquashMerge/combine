@@ -230,7 +230,7 @@ A kind's `view` is a declarative JSON tree rendered by the app. It runs no scrip
 ### Nodes
 
 - **Layout:** `stack` (`children`), `row` (`children`), `section` (`title`, `children`, optional `collapsible`), `empty` (`text`, allowed only inside another node's `empty` member).
-- **Data:** `table` (`columns`, optional `items`, `paging`, `on`, `empty`), `list` (`item`, optional `items`, `paging`, `on`, `empty`), `fields` (`fields`), `markdown` (`value`), `diff` (`patch`, optional `truncated`).
+- **Data:** `table` (`columns`, optional `items`, `paging`, `on`, `empty`), `list` (`item`, optional `items`, `paging`, `on`, `empty`), `fields` (`fields`), `markdown` (`value`), `diff` (`patch`, optional `truncated`, `path`, `old_path`, `status`, `additions`, `deletions`, `binary`).
 - **Pieces** (used in table cells, field values or layout children): `text` (`value`, optional `tone`), `badge` (`value`, optional `tones`, `tone`), `chips` (`value` pointer), `time` (`value` pointer, optional `format`: `relative` | `datetime` | `date`), `link` (`label`, plus either `url` pointer with optional `optional: true`, or `related_ref: true` for detail link lists).
 
 Every node except `empty` and `link` also accepts `on` and `empty`; every node accepts `tooltip`, a pointer or template binding whose result is shown as plain text. Tones are `neutral`, `info`, `success`, `warning`, `danger` and `muted`.

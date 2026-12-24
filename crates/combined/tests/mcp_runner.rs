@@ -1421,36 +1421,45 @@ async fn stdio_reaps_healthy_session_at_ten_seconds_idle() {
     let approved = approve(&mut grants, &stdio_settings(["local".into()]), "local");
     let pipes = Arc::new(Pipes::new(Stdio::Normal));
     let runner = ManagedMcpRunner::new(None, pipes.clone());
+    // The session idles from its last answer, so no earlier than just before that call.
+    let mut idle_from = Instant::now();
     for _ in 0..2 {
+        idle_from = Instant::now();
         let (_cancel, call) = execution(approved.clone(), json!({}), WAIT);
         assert_eq!(
             runner.execute(call).await.unwrap().value["structuredContent"]["identity"],
             0
         );
     }
-    let idle_from = Instant::now();
+    *pipes.pause.0.lock().unwrap() = true;
     tokio::time::timeout(Duration::from_secs(14), async {
-        while pipes.reaped.load(Ordering::SeqCst) == 0 {
+        while pipes.closing.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     })
     .await
     .unwrap();
-    assert!(idle_from.elapsed() >= Duration::from_millis(9_900));
+    assert!(idle_from.elapsed() >= Duration::from_secs(10));
     assert_eq!(pipes.starts.load(Ordering::SeqCst), 1);
-    // The group counts as reaped just before the runner frees its slot, and a call in between
-    // is refused.
-    let next = tokio::time::timeout(WAIT, async {
-        loop {
-            let (_cancel, call) = execution(approved.clone(), json!({}), WAIT);
-            match runner.execute(call).await {
-                Err(McpFailure::Failed) => tokio::time::sleep(Duration::from_millis(5)).await,
-                answer => break answer.unwrap(),
-            }
+
+    // The label is taken until the old group is gone, and a bare call for it is refused. The
+    // broker reserves the label first, and waits for this signal while it can't.
+    let mut changed = runner.stdio_readiness().unwrap();
+    assert!(runner.reserve_stdio(approved.server()).is_none());
+    let (_cancel, call) = execution(approved.clone(), json!({}), WAIT);
+    assert_eq!(runner.execute(call).await.err(), Some(McpFailure::Failed));
+    *pipes.pause.0.lock().unwrap() = false;
+    pipes.pause.1.notify_all();
+    tokio::time::timeout(WAIT, async {
+        while runner.reserve_stdio(approved.server()).is_none() {
+            changed.changed().await;
         }
     })
     .await
     .unwrap();
+    assert_eq!(pipes.reaped.load(Ordering::SeqCst), 1);
+    let (_cancel, call) = execution(approved, json!({}), WAIT);
+    let next = runner.execute(call).await.unwrap();
     assert_eq!(next.value["structuredContent"]["identity"], 1);
     assert_eq!(pipes.starts.load(Ordering::SeqCst), 2);
     runner.shutdown().await;

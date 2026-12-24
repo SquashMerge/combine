@@ -1,0 +1,1331 @@
+/**
+ * Draws the real View in a real layout engine and prints what jsdom can't show: that a file's header
+ * sticks, that columns line up, that copied text is only code and that the modal has one scroller;
+ * in two columns that pairs are level, that the line being read stays put across the layout's width
+ * and wrap, and that both sides scroll sideways together; that syntax colour arriving changes no
+ * height, that marks show and that a focused line stays clear of the header; and that the tree of
+ * files sits beside the diff, follows it and leaves its headers stuck.
+ *
+ * `diff.html?timing` runs the timing instead: how long the parts take, on large made-up patches.
+ * Run it on a quiet machine. `diff.html?tree` and `diff.html?tree=light` draw one panel with the tree
+ * across the window, to look at. The patches are made up.
+ */
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import '../../src/shell/fonts';
+import '../../src/shell/tokens.css';
+import '../../src/shell/shell.css';
+import '../../src/panels/dataPanel.css';
+import { colourLines } from '../../src/renderers/markdown/diffColour';
+import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
+import { resolveLook } from '../../src/model/look';
+import { applyLookToRoot } from '../../src/shell/applyLook';
+import { View } from '../../src/renderers/view/View';
+import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
+
+interface Check {
+  name: string;
+  pass: boolean;
+  measured: unknown;
+}
+
+const FILE = {
+  node: 'diff', patch: '/patch', path: '/path', status: '/status', additions: '/additions', deletions: '/deletions',
+};
+const BARE = { node: 'list', item: FILE };
+const SECTIONS = { node: 'list', item: { node: 'section', title: '/path', collapsible: false, children: [FILE] } };
+
+const code = (file: number, line: number) =>
+  `  const total_${file}_${line} = add(items) + ${line}; // ${'round the figure '.repeat(line % 7 === 0 ? 12 : 1)}`;
+
+function record(file: number, lines: number) {
+  const body: string[] = [];
+  for (let line = 1; line <= lines; line += 1) {
+    if (line % 10 === 3) body.push(`-\tconst old_${file}_${line} = 0;`, `+${code(file, line)}`);
+    else body.push(` ${code(file, line)}`);
+  }
+  return {
+    path: `src/example/cart/totals/file-${file}.ts`, status: 'Modified', additions: lines, deletions: 3,
+    patch: [`@@ -${file * 100},${lines} +${file * 100},${lines} @@ function total(items)`, ...body, ''].join('\n'),
+  };
+}
+
+const RECORDS = Array.from({ length: 8 }, (_, file) => record(file + 1, 150));
+
+const settle = () => new Promise<void>((done) => {
+  requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 150)));
+});
+const near = (a: number, b: number) => Math.abs(a - b) < 0.6;
+const all = (root: ParentNode, selector: string) => [...root.querySelectorAll<HTMLElement>(selector)];
+const one = (root: ParentNode, selector: string) => root.querySelector<HTMLElement>(selector)!;
+
+const host = document.getElementById('root')!;
+const root = createRoot(host);
+let drawn = 0;
+
+/** A panel of a fixed height, as a tile or the detail modal lays it out. */
+async function show(
+  view: unknown, records: readonly unknown[], modal = false, width: number | string = 760,
+): Promise<HTMLElement> {
+  const panel = (
+    <section className="data-panel" data-fill="true">
+      {modal && <p className="data-panel-error">A made-up alert above the files.</p>}
+      <div className="data-panel-content" data-fill="true">
+        <View view={view} records={records} nowMs={0} zone={0} />
+      </div>
+    </section>
+  );
+  drawn += 1;
+  flushSync(() => root.render(
+    <div key={drawn} style={{ width, height: 520, display: 'flex', flexDirection: 'column' }}>
+      {modal ? (
+        <div className="detail-modal" style={{ height: '100%' }}>
+          <div className="detail-modal-body">{panel}</div>
+        </div>
+      ) : panel}
+    </div>,
+  ));
+  await settle();
+  return host.firstElementChild as HTMLElement;
+}
+
+const scroller = (stage: ParentNode) => one(stage, '.combine-view__list-scroll');
+const fileRow = (stage: ParentNode, index: number) => one(stage, `li[data-view-index="${index}"]`);
+
+async function scrollTo(element: HTMLElement, top: number) {
+  element.scrollTop = top;
+  await settle();
+}
+
+/** Puts the reader in the middle of the second file. */
+async function midFile(stage: ParentNode): Promise<HTMLElement> {
+  const list = scroller(stage);
+  // Twice: the first move mounts the rows whose heights place the second file.
+  for (let pass = 0; pass < 2; pass += 1) await scrollTo(list, parseFloat(fileRow(stage, 1).style.top) + 1_200);
+  return list;
+}
+
+async function sticky(name: string, view: unknown): Promise<Check> {
+  const stage = await show(view, RECORDS);
+  const list = await midFile(stage);
+  const header = one(fileRow(stage, 1), 'h3').getBoundingClientRect();
+  const box = list.getBoundingClientRect();
+  const under = document.elementFromPoint(box.left + 40, box.top + 10);
+  return {
+    name,
+    pass: near(header.top, box.top) && under?.closest('h3') !== null,
+    measured: { headerTop: header.top, scrollerTop: box.top, scrollTop: list.scrollTop, headerHeight: header.height },
+  };
+}
+
+async function ancestors(): Promise<Check> {
+  const stage = await show(SECTIONS, RECORDS);
+  const found: string[] = [];
+  for (let at = one(stage, 'h3').parentElement!; !at.classList.contains('combine-view__list-scroll'); at = at.parentElement!) {
+    const style = getComputedStyle(at);
+    if (style.overflowX !== 'visible' || style.overflowY !== 'visible' || style.transform !== 'none'
+      || style.contain !== 'none') found.push(at.className);
+  }
+  return { name: 'nothing between the list and a header clips or transforms', pass: found.length === 0, measured: found };
+}
+
+async function columns(): Promise<Check> {
+  const stage = await show(BARE, RECORDS);
+  const seen = new Set<string>();
+  const rows = all(fileRow(stage, 0), '.combine-view__diff-row');
+  for (const row of rows) {
+    const [old, next, sign, text] = [...row.children].map((cell) => cell.getBoundingClientRect());
+    seen.add(JSON.stringify([old!.left, old!.width, next!.left, next!.width, sign!.left, text!.left].map(Math.round)));
+  }
+  return {
+    name: 'columns are equal across rows',
+    pass: rows.length > 10 && seen.size === 1,
+    measured: { rows: rows.length, layouts: [...seen] },
+  };
+}
+
+async function heights(): Promise<Check> {
+  const stage = await show(SECTIONS, RECORDS);
+  const rows = new Set(all(stage, '.combine-view__diff-row').map((row) => row.getBoundingClientRect().height));
+  const folds = new Set(all(stage, '.combine-view__diff-fold').map((row) => row.getBoundingClientRect().height));
+  const headers = new Set(all(stage, 'h3').map((header) => header.getBoundingClientRect().height));
+  const gaps = all(stage, 'li').slice(1).map((li, index) => {
+    const before = all(stage, 'li')[index]!;
+    return li.getBoundingClientRect().top - before.getBoundingClientRect().bottom;
+  });
+  return {
+    name: 'rows are 18px, fold lines 24px, headers 28px, and files neither overlap nor gap',
+    pass: [...rows].join() === '18' && [...folds].join() === '24' && [...headers].join() === '28'
+      && gaps.every((gap) => near(gap, 0)),
+    measured: { rows: [...rows], folds: [...folds], headers: [...headers], gaps },
+  };
+}
+
+async function copy(): Promise<Check> {
+  const stage = await show(BARE, RECORDS);
+  const texts = all(fileRow(stage, 0), '.combine-view__diff-text').slice(0, 4);
+  const selection = document.getSelection()!;
+  // By child, not by character: colour splits a line into spans.
+  selection.setBaseAndExtent(texts[0]!, 0, texts[3]!, texts[3]!.childNodes.length);
+  let written = '';
+  const event = new Event('copy', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clipboardData', { value: { setData: (_type: string, data: string) => { written = data; } } });
+  texts[0]!.dispatchEvent(event);
+  const native = selection.toString();
+  selection.removeAllRanges();
+  const expected = texts.map((text) => text.textContent).join('\n');
+  return {
+    name: 'copied text is only code',
+    pass: written === expected && !/[−~]|(^|\n)\s*\d+\s/.test(native),
+    measured: { written, nativeSelection: native },
+  };
+}
+
+/** From the first line to one far below in another file, through what is no longer mounted. */
+async function copyFar(): Promise<Check> {
+  const stage = await show(BARE, CROWD, false, NARROW);
+  const list = scroller(stage);
+  const text = () => all(stage, '.combine-view__diff-text');
+  const first = text()[0]!;
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(first, 0, first, first.childNodes.length);
+  await settle();
+  list.scrollTop = list.scrollHeight;
+  await settleLayout();
+  const last = text().at(-1)!;
+  selection.extend(last, last.childNodes.length);
+  await settle();
+  let written = '';
+  const event = new Event('copy', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clipboardData', { value: { setData: (_type: string, data: string) => { written = data; } } });
+  const from = performance.now();
+  first.dispatchEvent(event);
+  const ms = performance.now() - from;
+  selection.removeAllRanges();
+  const mounted = text().length;
+  const lines = written.split('\n').length;
+  return {
+    name: 'a selection through every file copies the lines that are not mounted',
+    pass: event.defaultPrevented && first.isConnected && written.startsWith(first.textContent!)
+      && written.endsWith(last.textContent!) && lines > 5 * mounted && ms < 1_000,
+    measured: { files: CROWD.length, mounted, lines, characters: written.length, ms },
+  };
+}
+
+async function sideways(): Promise<Check> {
+  const stage = await show(BARE, RECORDS);
+  const row = fileRow(stage, 0);
+  const strip = one(row, '.combine-view__diff-scroll');
+  const text = one(row, '.combine-view__diff-text');
+  const number = one(row, '.combine-view__diff-num');
+  const before = [text.getBoundingClientRect().left, number.getBoundingClientRect().left];
+  strip.scrollLeft = 120;
+  await settle();
+  const after = [text.getBoundingClientRect().left, number.getBoundingClientRect().left];
+  const box = strip.getBoundingClientRect();
+  const list = scroller(stage).getBoundingClientRect();
+  return {
+    name: 'the strip moves the code and not the numbers, and stays at the bottom of the panel',
+    pass: near(before[0]! - after[0]!, 120) && near(before[1]!, after[1]!) && near(box.bottom, list.bottom),
+    measured: { before, after, stripBottom: box.bottom, scrollerBottom: list.bottom, stripHeight: box.height },
+  };
+}
+
+async function fold(): Promise<Check> {
+  const stage = await show(BARE, RECORDS);
+  const list = await midFile(stage);
+  one(fileRow(stage, 1), 'h3 > button').click();
+  await settle();
+  const header = one(fileRow(stage, 1), 'h3').getBoundingClientRect();
+  return {
+    name: 'a file folded from under its header keeps the header at the top',
+    pass: near(header.top, list.getBoundingClientRect().top),
+    measured: { headerTop: header.top, scrollerTop: list.getBoundingClientRect().top },
+  };
+}
+
+/** Enough files that the folded list is still taller than the panel. */
+const MANY = Array.from({ length: 60 }, (_, file) => record(file + 1, 150));
+
+async function foldAllFromHeader(name: string, foldOne: boolean): Promise<Check> {
+  const stage = await show(BARE, MANY);
+  const list = scroller(stage);
+  const at = 10;
+  // The first moves mount the rows whose heights place the file.
+  for (let pass = 0; pass < 2; pass += 1) await scrollTo(list, at * 2_900);
+  for (let pass = 0; pass < 6 && !stage.querySelector(`li[data-view-index="${at}"]`); pass += 1) {
+    await scrollTo(list, at * (2_900 - pass * 50));
+  }
+  for (let pass = 0; pass < 2; pass += 1) await scrollTo(list, parseFloat(fileRow(stage, at).style.top));
+  if (foldOne) {
+    await scrollTo(list, list.scrollTop + 900);
+    one(fileRow(stage, at), 'h3 > button').click();
+    await settle();
+  }
+  one(stage, '[aria-label="Fold all files"], [aria-label="Unfold all files"]').click();
+  await settle();
+  const row = stage.querySelector<HTMLElement>(`li[data-view-index="${at}"]`);
+  const headerTop = row === null ? null : one(row, 'h3').getBoundingClientRect().top;
+  const scrollerTop = list.getBoundingClientRect().top;
+  return {
+    name,
+    pass: headerTop !== null && near(headerTop, scrollerTop),
+    measured: { headerTop, scrollerTop, scrollTop: list.scrollTop },
+  };
+}
+
+async function modal(): Promise<Check> {
+  const stage = await show(BARE, RECORDS, true);
+  const scrollers = all(stage, '*').filter((element) =>
+    element.scrollHeight > element.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(element).overflowY))
+    .map((element) => element.className);
+  const list = await midFile(stage);
+  const header = one(fileRow(stage, 1), 'h3').getBoundingClientRect();
+  return {
+    name: 'the modal has one scroller, and a header sticks in it',
+    pass: scrollers.join() === 'combine-view__list-scroll' && near(header.top, list.getBoundingClientRect().top),
+    measured: { scrollers, headerTop: header.top, scrollerTop: list.getBoundingClientRect().top },
+  };
+}
+
+const WIDE = 1_000;
+const NARROW = 760;
+
+/** Pairs, lines added and removed alone, and long lines on each side in turn. */
+function paired(file: number) {
+  const body: string[] = [];
+  const long = (at: number) => (at % 3 === 0 ? ' // a longer note on this line'.repeat(8) : '');
+  for (let line = 1; line <= 120; line += 1) {
+    if (line % 10 === 3) body.push(`-const before_${line} = ${line};${long(line)}`, `+const after_${line} = ${line};${long(line + 1)}`);
+    else if (line % 10 === 6) body.push(`+const added_${line} = ${line};${long(line)}`);
+    else if (line % 10 === 8) body.push(`-const removed_${line} = ${line};${long(line)}`);
+    else body.push(` ${code(file, line)}`);
+  }
+  return { path: `src/example/pairs/file-${file}.ts`, patch: ['@@ -1,120 +1,120 @@', ...body, ''].join('\n') };
+}
+
+/** A file whose endings changed: every row is a pair with a chip, short and long ones. */
+const CHIPS = {
+  path: 'docs/endings.txt',
+  patch: ['@@ -1,30 +1,30 @@', ...Array.from({ length: 30 }, (_, at) => {
+    const text = at % 3 === 1 ? Array.from({ length: 60 }, (__, word) => `word${word}`).join(' ') : `line ${at + 1}`;
+    return `-${text}\r\n+${text}`;
+  }), ''].join('\n'),
+};
+
+const PAIRS = [paired(1), paired(2), paired(3)];
+
+const layouts = (stage: ParentNode) => [...new Set(all(stage, '.combine-view__diff').map((file) => file.dataset.layout))];
+
+/** Waits for a new width or wrap to be measured and drawn. */
+async function settleLayout() {
+  for (let pass = 0; pass < 3; pass += 1) await settle();
+}
+
+async function toggleWrap(stage: ParentNode) {
+  one(stage, '[aria-label="Wrap long lines"]').click();
+  await settleLayout();
+}
+
+async function level(wrapped: boolean): Promise<Check> {
+  const stage = await show(BARE, PAIRS, false, WIDE);
+  if (wrapped) await toggleWrap(stage);
+  const rows = all(fileRow(stage, 0), '.combine-view__diff-row');
+  const uneven: unknown[] = [];
+  let tall = 0;
+  for (const row of rows) {
+    const [old, next] = (['old', 'new'] as const)
+      .map((side) => one(row, `.combine-view__diff-code[data-side="${side}"]`).getBoundingClientRect());
+    if (row.getBoundingClientRect().height > 18.5) tall += 1;
+    if (!near(old!.top, next!.top) || !near(old!.height, next!.height) || !near(old!.width, next!.width)) {
+      uneven.push({ old, next });
+    }
+  }
+  return {
+    name: `both sides of a pair are level, wrap ${wrapped ? 'on' : 'off'}`,
+    pass: rows.length > 20 && uneven.length === 0 && (wrapped ? tall > 0 : tall === 0),
+    measured: { layouts: layouts(stage), rows: rows.length, tallRows: tall, uneven: uneven.slice(0, 3) },
+  };
+}
+
+/** A row with a chip has the columns of any other, and its code ends where the chip starts. */
+async function chips(wrapped: boolean): Promise<Check> {
+  const stage = await show(BARE, [CHIPS], false, WIDE);
+  if (wrapped) await toggleWrap(stage);
+  const box = (row: HTMLElement, part: string) => one(row, part).getBoundingClientRect();
+  const side = (row: HTMLElement, name: string) => box(row, `.combine-view__diff-code[data-side="${name}"]`);
+  const bad: unknown[] = [];
+  const rows = all(fileRow(stage, 0), '.combine-view__diff-row');
+  for (const row of rows) {
+    const [old, next, chip] = [side(row, 'old'), side(row, 'new'), box(row, '.combine-view__diff-chip')];
+    const height = row.getBoundingClientRect().height;
+    const code = one(row, '.combine-view__diff-code[data-side="new"]');
+    const end = next.right - parseFloat(getComputedStyle(code).paddingRight);
+    // Wrapped, the chip holds a place on the first line only; unwrapped, the code is cut before it.
+    const textOf = (name: string) => one(row, `.combine-view__diff-code[data-side="${name}"] > .combine-view__diff-text`);
+    const range = document.createRange();
+    range.selectNodeContents(textOf('new'));
+    const covered = wrapped && [...range.getClientRects()]
+      .some((text) => text.top < chip.bottom - 0.5 && text.right > chip.left + 0.5);
+    const room = wrapped ? 0 : chip.left - end;
+    if (!near(next.right, row.getBoundingClientRect().right) || !near(next.width, old.width) || !near(old.top, next.top)
+      || covered || room < 0 || chip.right > next.right + 0.5 || chip.height > 18.5
+      || (wrapped ? height > textOf('old').getBoundingClientRect().height + 18.5 : height > 18.5)) {
+      bad.push({ old, next, chip, height, room });
+    }
+  }
+  return {
+    name: `rows with a chip keep their columns, wrap ${wrapped ? 'on' : 'off'}`,
+    pass: rows.length > 20 && bad.length === 0,
+    measured: { layouts: layouts(stage), rows: rows.length, bad: bad.slice(0, 3) },
+  };
+}
+
+/** In one column a wrapped line's chip is one line high, at the line's top. */
+async function chipHeight(): Promise<Check> {
+  const stage = await show(BARE, [CHIPS], false, NARROW);
+  await toggleWrap(stage);
+  const rows = all(stage, '.combine-view__diff-chip').map((chip) => {
+    const row = chip.closest('.combine-view__diff-row')!.getBoundingClientRect();
+    const box = chip.getBoundingClientRect();
+    return { row: row.height, chip: box.height, down: box.top - row.top };
+  });
+  return {
+    name: 'a chip on a wrapped line in one column is one line high',
+    pass: layouts(stage).join() === 'one' && rows.some((each) => each.row > 30)
+      && rows.every((each) => each.chip <= 18.5 && near(each.down, 0)),
+    measured: { layouts: layouts(stage), rows: rows.length, tallest: rows.sort((a, b) => b.chip - a.chip)[0] },
+  };
+}
+
+async function kept(wrapped: boolean): Promise<Check> {
+  const stage = await show(BARE, PAIRS, false, NARROW);
+  if (wrapped) await toggleWrap(stage);
+  const list = scroller(stage);
+  const line = () => one(fileRow(stage, 1), '.combine-view__diff-row[data-new-line="62"]');
+  const offset = () => line().getBoundingClientRect().top - list.getBoundingClientRect().top;
+  // The first moves mount the rows whose heights place the line.
+  for (let pass = 0; pass < 2; pass += 1) await scrollTo(list, parseFloat(fileRow(stage, 1).style.top) + 1_100);
+  for (let pass = 0; pass < 2; pass += 1) await scrollTo(list, list.scrollTop + offset() - 28);
+  const seen = [{ layout: layouts(stage), offset: offset() }];
+  for (const width of [WIDE, NARROW]) {
+    stage.style.width = `${width}px`;
+    await settleLayout();
+    seen.push({ layout: layouts(stage), offset: offset() });
+  }
+  if (!wrapped) {
+    for (let toggle = 0; toggle < 2; toggle += 1) {
+      await toggleWrap(stage);
+      seen.push({ layout: layouts(stage), offset: offset() });
+    }
+  }
+  return {
+    name: wrapped ? 'the line being read is kept across 896px both ways, wrapped'
+      : 'the line being read is kept across 896px both ways, and as wrap is toggled',
+    pass: seen[1]!.layout.join() === 'two' && seen[2]!.layout.join() === 'one'
+      && seen.every((each) => Math.abs(each.offset - seen[0]!.offset) < 1.5),
+    measured: seen,
+  };
+}
+
+async function together(width: number): Promise<Check> {
+  const stage = await show(BARE, PAIRS, false, width);
+  const texts = (index: number) => all(fileRow(stage, index), '.combine-view__diff-row')[0]!;
+  const lefts = () => [
+    ...all(texts(0), '.combine-view__diff-text'), ...all(texts(0), '.combine-view__diff-num'),
+  ].map((element) => element.getBoundingClientRect().left);
+  const strip = one(fileRow(stage, 0), '.combine-view__diff-scroll');
+  const before = lefts();
+  strip.scrollLeft = 80;
+  await settle();
+  const after = lefts();
+  const count = all(texts(0), '.combine-view__diff-text').length;
+  const other = one(fileRow(stage, 1), '.combine-view__diff').style.getPropertyValue('--diff-x');
+  return {
+    name: `one strip moves the code of both sides together, and no other file, at ${width}px`,
+    pass: before.every((left, at) => near(left - after[at]!, at < count ? 80 : 0)) && (other === '' || other === '0px'),
+    measured: { layout: layouts(stage), strips: all(fileRow(stage, 0), '.combine-view__diff-scroll').length, before, after, other },
+  };
+}
+
+/** A script can't press a scrollbar; focusing the strip is what the press does. */
+async function stripFocus(): Promise<Check> {
+  const stage = await show(BARE, PAIRS, false, WIDE);
+  const row = fileRow(stage, 0);
+  one(row, '.combine-view__diff-scroll').focus();
+  await settle();
+  const active = document.activeElement;
+  return {
+    name: 'focus given to the strip goes on to its file row',
+    pass: active === row,
+    // Without the page's focus an engine sends no focus event, so this can't pass.
+    measured: { active: active?.className, pageHasFocus: document.hasFocus() },
+  };
+}
+
+async function windowWidth(): Promise<Check> {
+  const stage = await show(BARE, PAIRS, false, '100%');
+  const width = scroller(stage).offsetWidth;
+  const expected = width >= 896 ? 'two' : 'one';
+  return {
+    name: 'the layout follows the width the window gives',
+    pass: layouts(stage).join() === expected,
+    measured: { window: window.innerWidth, scroller: width, layouts: layouts(stage) },
+  };
+}
+
+const SHORT = Array.from({ length: 20 }, (_, file) => record(file + 1, 60));
+
+/** Folds all, opens file 5, then opens a folded file above it with its header `down` px from the top. */
+async function openAbove(index: number, down: number, by: 'press' | 'Right'): Promise<Check> {
+  const stage = await show(BARE, SHORT);
+  const list = scroller(stage);
+  one(stage, '[aria-label="Fold all files"]').click();
+  await settleLayout();
+  await scrollTo(list, parseFloat(fileRow(stage, 5).style.top));
+  one(fileRow(stage, 5), 'h3 > button').click();
+  await settleLayout();
+  await scrollTo(list, parseFloat(fileRow(stage, index).style.top) - down);
+  const offset = () => one(fileRow(stage, index), 'h3').getBoundingClientRect().top - list.getBoundingClientRect().top;
+  const before = offset();
+  if (by === 'press') one(fileRow(stage, index), 'h3 > button').click();
+  else fileRow(stage, index).dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+  await settleLayout();
+  const after = offset();
+  return {
+    name: `file ${index}, opened by ${by} ${down}px down above the line read, stays`,
+    pass: near(before, down) && near(after, down)
+      && one(fileRow(stage, index), 'h3 > button').getAttribute('aria-expanded') === 'true',
+    measured: { before, after },
+  };
+}
+
+async function moreAtTheButton(): Promise<Check> {
+  const stage = await show(BARE, [record(1, 600), record(2, 60), record(3, 60)]);
+  const list = scroller(stage);
+  one(fileRow(stage, 0), 'h3 > button').click();
+  await settleLayout();
+  for (let pass = 0; pass < 3; pass += 1) await scrollTo(list, parseFloat(fileRow(stage, 1).style.top) - 36);
+  const drawnLines = () => all(fileRow(stage, 0), '.combine-view__diff-row[data-new-line]');
+  const last = drawnLines().at(-1)!;
+  const number = last.dataset.newLine;
+  const top = () => one(fileRow(stage, 0), `.combine-view__diff-row[data-new-line="${number}"]`)
+    .getBoundingClientRect().top;
+  const before = top();
+  one(fileRow(stage, 0), '.combine-view__diff-more').click();
+  await settleLayout();
+  const after = top();
+  return {
+    name: 'more lines, asked for with only the button in sight, appear where it was',
+    pass: near(before, after) && Number(drawnLines().at(-1)!.dataset.newLine) > Number(number),
+    measured: { line: number, before, after },
+  };
+}
+
+/** A slow scroll, a pixel at a time, is never pulled back. */
+async function pixels(): Promise<Check> {
+  const stage = await show(BARE, SHORT);
+  const list = scroller(stage);
+  await scrollTo(list, 300);
+  const frame = () => new Promise<void>((done) => { requestAnimationFrame(() => setTimeout(done, 20)); });
+  for (let step = 0; step < 30; step += 1) { list.scrollTop += 1; await frame(); }
+  await settle();
+  const down = list.scrollTop;
+  for (let step = 0; step < 30; step += 1) { list.scrollTop -= 1; await frame(); }
+  await settle();
+  return {
+    name: '30 scrolls of 1px from 300 end at 330, and back at 300',
+    pass: near(down, 330) && near(list.scrollTop, 300),
+    measured: { down, back: list.scrollTop },
+  };
+}
+
+/** One long line in three, so a file's height unwrapped says little of it wrapped. */
+const UNEVEN = Array.from({ length: 20 }, (_, file) => ({
+  path: `src/example/uneven/file-${file}.ts`,
+  patch: ['@@ -1,60 +1,60 @@', ...Array.from({ length: 60 }, (_, at) => (at % 3 === 0
+    ? ` const long_${at + 1} = add(items); // ${'round the figure '.repeat(12)}`
+    : ` const short_${at + 1} = ${at};`)), ''].join('\n'),
+}));
+
+/** Scrolls up into files not yet measured: what is in sight moves by the step and no more. */
+async function upWrapped(width: number): Promise<Check> {
+  const stage = await show(BARE, UNEVEN, false, width);
+  await toggleWrap(stage);
+  const list = scroller(stage);
+  await scrollTo(list, list.scrollHeight / 2);
+  await settleLayout();
+  const inSight = () => {
+    const box = list.getBoundingClientRect();
+    return all(stage, '.combine-view__diff-row')
+      .map((row) => ({
+        row, top: row.getBoundingClientRect().top - box.top,
+        file: row.closest('li')!.dataset.viewIndex!, line: row.dataset.newLine!,
+      }))
+      .filter(({ top }) => top >= 28 && top < box.height - 80)
+      .sort((a, b) => a.top - b.top)[0]!;
+  };
+  const files = new Set<string>();
+  const off: unknown[] = [];
+  for (let step = 0; step < 120; step += 1) {
+    const seen = inSight();
+    files.add(seen.file);
+    list.scrollTop -= 40;
+    await settle();
+    const now = one(fileRow(stage, Number(seen.file)), `.combine-view__diff-row[data-new-line="${seen.line}"]`);
+    const moved = now === null ? null : now.getBoundingClientRect().top - list.getBoundingClientRect().top - seen.top;
+    if (moved === null || Math.abs(moved - 40) > 1.5) off.push({ step, at: `${seen.file}:${seen.line}`, moved });
+  }
+  return {
+    name: `up through unmeasured wrapped files at ${width}px, each step moves what is in sight by itself`,
+    pass: off.length === 0 && files.size > 2,
+    measured: { layout: layouts(stage), files: [...files], off: off.slice(0, 4) },
+  };
+}
+
+/** Source with every kind of colour, long enough in places to wrap. `salt` makes it new. */
+function source(salt: string, count: number) {
+  const body = Array.from({ length: count }, (_, at) => {
+    const tail = at % 4 === 0 ? ' and a long trailing remark that goes on'.repeat(4) : '';
+    if (at % 10 === 3) {
+      return `-const before_${salt}_${at}: number = ${at}; // was${tail}\n+const after_${salt}_${at}: number = ${at + 1}; // now${tail}`;
+    }
+    return ` export function ${salt}_${at}(value: string) { return value + "text ${at}"; } /* note${tail} */`;
+  });
+  return {
+    path: `src/example/colour/${salt}.ts`,
+    patch: [`@@ -1,${count} +1,${count} @@`, ...body, ''].join('\n'),
+  };
+}
+
+const textNode = (element: Node): Node => (element.firstChild === null ? element : textNode(element.firstChild));
+const coloured = (stage: ParentNode) => all(stage, '.combine-view__diff-text [class*="hljs-"]').length;
+const boxes = (stage: ParentNode) => all(stage, '.combine-view__diff-row')
+  .map((row) => { const box = row.getBoundingClientRect(); return `${Math.round(box.top * 10)}:${box.height}`; });
+
+/** Colour puts spans in the lines: the rows are measured with them and with the same text in one. */
+async function colourHeights(width: number, wrapped: boolean): Promise<Check> {
+  const stage = await show(BARE, [source(`h${width}${wrapped ? 'w' : ''}`, 80)], false, width);
+  if (wrapped) await toggleWrap(stage);
+  await settleLayout();
+  const spans = coloured(stage);
+  const marks = all(stage, '.combine-view__diff-mark').length;
+  const before = boxes(stage);
+  for (const text of all(stage, '.combine-view__diff-text')) text.textContent = text.textContent;
+  const after = boxes(stage);
+  const differ = before.flatMap((box, at) => (box === after[at] ? [] : [{ at, coloured: box, plain: after[at] }]));
+  return {
+    name: `colour and marks change no row's height at ${width}px, wrap ${wrapped ? 'on' : 'off'}`,
+    pass: spans > 0 && marks > 0 && differ.length === 0,
+    measured: { layout: layouts(stage), rows: before.length, spans, marks, differ: differ.slice(0, 3) },
+  };
+}
+
+/** The colour of a file not coloured before arrives after its first draw, under a selection too. */
+async function lateColour(): Promise<Check> {
+  const stage = await show(BARE, [source('first', 30)]);
+  const next = [source('late', 100)];
+  const panel = (records: readonly unknown[]) => (
+    <div key={drawn} style={{ width: NARROW, height: 520, display: 'flex', flexDirection: 'column' }}>
+      <section className="data-panel" data-fill="true">
+        <div className="data-panel-content" data-fill="true">
+          <View view={BARE} records={records} nowMs={0} zone={0} />
+        </div>
+      </section>
+    </div>
+  );
+  drawn += 1;
+  flushSync(() => root.render(panel(next)));
+  const list = () => one(host, '.combine-view__list-scroll');
+  const text = textNode(one(host, '.combine-view__diff-text'));
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(text, 0, text, 6);
+  const held = selection.toString();
+  const before = { spans: coloured(host), top: list().scrollTop, height: list().scrollHeight };
+  await settleLayout();
+  const during = { spans: coloured(host), selected: selection.toString() };
+  selection.removeAllRanges();
+  await settleLayout();
+  const after = { spans: coloured(host), top: list().scrollTop, height: list().scrollHeight };
+  return {
+    name: 'late colour waits for a selection, and moves and resizes nothing',
+    pass: before.spans === 0 && during.spans === 0 && during.selected === held && after.spans > 0
+      && after.top === before.top && after.height === before.height,
+    measured: { before, during, held, after },
+  };
+}
+
+async function markStyle(): Promise<Check> {
+  const stage = await show(BARE, [source('mark', 20)]);
+  await settleLayout();
+  const mark = one(stage, '.combine-view__diff-mark');
+  // A changed word inside a comment, which a tinted row otherwise quietens.
+  const quiet = all(stage, '.combine-view__diff-mark.hljs-comment');
+  const style = getComputedStyle(mark);
+  const measured = {
+    background: style.backgroundColor, shadow: style.boxShadow, color: style.color,
+    text: getComputedStyle(one(stage, '.combine-view__diff')).color,
+    inComments: [...new Set(quiet.map((each) => getComputedStyle(each).color))],
+  };
+  return {
+    name: 'a mark has its own background and underline, and the text colour',
+    pass: measured.background !== 'rgba(0, 0, 0, 0)' && measured.shadow.includes('inset') && measured.color === measured.text
+      && measured.inComments.join() === measured.text,
+    measured,
+  };
+}
+
+const press = (name: string) => {
+  document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }));
+};
+
+/** Arrows over the lines, down past the panel and back up under the header. */
+async function lineFocus(width: number): Promise<Check> {
+  const stage = await show(BARE, RECORDS, false, width);
+  const list = await midFile(stage);
+  const file = fileRow(stage, 1);
+  one(file, '[role="region"]').focus();
+  const hidden: unknown[] = [];
+  const moved = new Set<string>();
+  for (const [name, times] of [['ArrowDown', 40], ['ArrowUp', 60]] as const) {
+    for (let step = 0; step < times; step += 1) {
+      press(name);
+      await new Promise<void>((done) => { requestAnimationFrame(() => setTimeout(done, 10)); });
+      const line = document.activeElement as HTMLElement;
+      moved.add(line.getAttribute('aria-label') ?? line.className);
+      const box = line.getBoundingClientRect();
+      const top = one(file, 'h3').getBoundingClientRect().bottom;
+      const bottom = list.getBoundingClientRect().bottom;
+      if (box.top < top - 0.6 || box.bottom > bottom + 0.6) hidden.push({ name, step, box: [box.top, box.bottom], top, bottom });
+    }
+  }
+  press('Escape');
+  return {
+    name: `a line focused by the arrows stays clear of the header, at ${width}px; Escape returns to the file`,
+    pass: hidden.length === 0 && moved.size > 30 && document.activeElement === file,
+    measured: { lines: moved.size, hidden: hidden.slice(0, 3), active: document.activeElement?.className },
+  };
+}
+
+/**
+ * A press as near to a real one as a page can make: the events in order, and what the engine does
+ * on a press it was not stopped from, which is to focus the nearest thing that can be.
+ */
+function pressAt(target: HTMLElement, clientX: number, clientY: number, shiftKey: boolean) {
+  const init = { bubbles: true, cancelable: true, shiftKey, button: 0, clientX, clientY, detail: 1 };
+  const kept = target.dispatchEvent(new MouseEvent('mousedown', init));
+  if (kept) {
+    target.closest<HTMLElement>('[tabindex]')?.focus();
+    const caret = document.caretRangeFromPoint(clientX, clientY)!;
+    if (!shiftKey) document.getSelection()!.collapse(caret.startContainer, caret.startOffset);
+  }
+  target.dispatchEvent(new MouseEvent('mouseup', init));
+  target.dispatchEvent(new MouseEvent('click', init));
+}
+
+/** Click a line, Shift-click another: down, up, and into another file, in one and two columns. */
+async function shiftClick(width: number): Promise<Check> {
+  const stage = await show(BARE, [record(1, 8), record(2, 8)], false, width);
+  await settleLayout();
+  const text = (index: number, line: number) => all(fileRow(stage, index),
+    '.combine-view__diff-code:not([data-side="old"]) > .combine-view__diff-text')[line]!;
+  const press = (element: HTMLElement, shift: boolean) => {
+    const box = element.getBoundingClientRect();
+    pressAt(element, box.left + 40, box.top + 9, shift);
+  };
+  const selection = document.getSelection()!;
+  const seen: unknown[] = [];
+  let pass = true;
+  for (const [name, from, to] of [['down', [0, 0], [0, 3]], ['up', [0, 3], [0, 0]], ['across', [0, 1], [1, 2]]] as const) {
+    selection.removeAllRanges();
+    press(text(from[0], from[1]), false);
+    press(text(to[0], to[1]), true);
+    const characters = selection.toString().length;
+    const ends = [fileRow(stage, from[0]).contains(selection.anchorNode), fileRow(stage, to[0]).contains(selection.focusNode),
+      text(to[0], to[1]).parentElement!.parentElement!.contains(selection.focusNode)];
+    pass &&= characters > 40 && ends.every(Boolean);
+    seen.push({ name, characters, ends });
+  }
+  selection.removeAllRanges();
+  return {
+    name: `Shift-click extends a selection down, up and into another file, at ${width}px`,
+    pass, measured: { layout: layouts(stage), seen },
+  };
+}
+
+/** A change across a few folders, with files enough that the tree scrolls too. */
+const PLACES = [
+  ['README.md', 'Modified'], ['app/cart/README.md', 'Added'], ['app/cart/src/items/item-list.ts', 'Modified'],
+  ['app/cart/src/items/item-list-with-a-rather-long-name.test.ts', 'Added'], ['app/cart/src/items/totals.ts', 'Modified'],
+  ['app/cart/src/main.ts', 'Modified'], ['app/cart/src/old-totals.ts', 'Deleted'], ['docs/cart.md', 'Renamed'],
+  ...Array.from({ length: 24 }, (_, at) => [`lib/round/step-${at + 1}.ts`, 'Modified']),
+] as const;
+const NESTED = PLACES.map(([path, status], at) => ({
+  ...record(at + 1, 40 + (at % 5) * 30), path, status, additions: 12 + at, deletions: at % 4,
+  ...(status === 'Renamed' ? { old_path: 'docs/basket.md' } : {}),
+}));
+const NAMED = { node: 'list', item: { ...FILE, old_path: '/old_path' } };
+
+const treeOf = (stage: ParentNode) => stage.querySelector<HTMLElement>('[role="tree"]');
+const currentRow = (stage: ParentNode) => stage.querySelector<HTMLElement>('[role="treeitem"][aria-current]');
+const treeButton = (stage: ParentNode) => stage.querySelector<HTMLElement>('[aria-label="Changed files"][aria-pressed]');
+
+/** The tree beside the diff, or none, at a panel's width, and what it leaves the diff. */
+async function treeAt(width: number, opened: boolean | null, layout: string): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, width);
+  const byItself = treeOf(stage) !== null;
+  if (!byItself) treeButton(stage)?.click();
+  await settleLayout();
+  const tree = treeOf(stage)?.getBoundingClientRect();
+  const list = await midFile(stage);
+  const box = list.getBoundingClientRect();
+  const header = one(fileRow(stage, 1), 'h3').getBoundingClientRect();
+  const rows = all(stage, '[role="treeitem"]').map((row) => row.getBoundingClientRect().height);
+  const beside = tree === undefined ? opened === null && treeButton(stage) === null && near(box.width, width)
+    : byItself === opened && near(tree.right, box.left) && near(tree.top, box.top) && near(tree.height, box.height)
+      && near(tree.width + box.width, width) && new Set(rows).size === 1 && rows[0] === 24;
+  return {
+    name: opened === null ? `no tree and no button at ${width}px`
+      : `the tree is beside the diff at ${width}px, ${opened ? 'by itself' : 'once opened'}, and headers stick`,
+    pass: beside && near(header.top, box.top) && layouts(stage).join() === layout,
+    measured: { byItself, tree: tree?.width, list: box.width, layout: layouts(stage), headerTop: header.top, top: box.top,
+      rowHeights: [...new Set(rows)] },
+  };
+}
+
+/** Scrolls the diff through every file: the tree marks the one at the top, in view, and nothing else scrolls. */
+async function follows(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 1_200);
+  const list = scroller(stage);
+  const tree = treeOf(stage)!;
+  const wrong: unknown[] = [];
+  const seen = new Set<string>();
+  for (let step = 0; step < 400 && list.scrollTop + list.clientHeight < list.scrollHeight - 1; step += 1) {
+    list.scrollTop += 300;
+    await settleFrame();
+    await settleFrame();
+    const top = list.getBoundingClientRect().top;
+    const read = all(list, 'li').find((row) => {
+      const box = row.getBoundingClientRect();
+      return box.top <= top + 0.5 && box.bottom > top + 0.5;
+    });
+    const row = currentRow(stage);
+    const name = read?.getAttribute('aria-label')?.split(',')[0];
+    const box = row?.getBoundingClientRect();
+    const view = tree.getBoundingClientRect();
+    seen.add(name ?? '');
+    if (row?.title.split('\n')[0] !== name || box === undefined || box.top < view.top - 0.6 || box.bottom > view.bottom + 0.6) {
+      wrong.push({ step, name, marked: row?.title, box, view });
+    }
+  }
+  return {
+    name: 'the tree marks the file at the top, in view, as the diff scrolls through them all',
+    pass: wrong.length === 0 && seen.size > 25 && tree.scrollTop > 0 && window.scrollY === 0,
+    measured: { files: seen.size, treeScroll: tree.scrollTop, wrong: wrong.slice(0, 3) },
+  };
+}
+
+/** A press on a file far down, and on the short last one. */
+async function chosen(): Promise<Check> {
+  const stage = await show(NAMED, [...NESTED, { ...record(99, 3), path: 'z/last.ts' }], false, 1_200);
+  const list = scroller(stage);
+  const seen: unknown[] = [];
+  let pass = true;
+  for (const name of ['step-15.ts', 'item-list.ts', 'last.ts', 'main.ts']) {
+    all(stage, '[role="treeitem"]').find((row) => row.getAttribute('aria-label')!.startsWith(name))!.click();
+    await settleLayout();
+    const row = all(list, 'li').find((each) => each.getAttribute('aria-label')!.includes(`/${name}`));
+    const down = row === undefined ? null : one(row, 'h3').getBoundingClientRect().top - list.getBoundingClientRect().top;
+    const marked = currentRow(stage)?.getAttribute('aria-label');
+    const atEnd = near(list.scrollTop + list.clientHeight, list.scrollHeight);
+    pass &&= down !== null && (near(down, 0) || (name === 'last.ts' && atEnd)) && marked?.startsWith(name) === true;
+    seen.push({ name, down, marked, atEnd });
+  }
+  return { name: 'a file chosen in the tree has its header at the top, and is the one marked', pass, measured: seen };
+}
+
+async function treeKeepsLine(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 1_000);
+  const list = await midFile(stage);
+  const middle = () => all(list, '.combine-view__diff-row[data-new-line]')
+    .filter((row) => row.getBoundingClientRect().top >= list.getBoundingClientRect().top + 28);
+  const row = middle()[0]!;
+  const file = row.closest('li')!.dataset.viewIndex;
+  const line = row.dataset.newLine;
+  const down = () => one(list, `li[data-view-index="${file}"] .combine-view__diff-row[data-new-line="${line}"]`)
+    .getBoundingClientRect().top - list.getBoundingClientRect().top;
+  const seen = [{ layout: layouts(stage), down: down() }];
+  for (let toggle = 0; toggle < 2; toggle += 1) {
+    treeButton(stage)!.click();
+    await settleLayout();
+    seen.push({ layout: layouts(stage), down: down() });
+  }
+  return {
+    name: 'the line being read is kept as the tree opens and closes at 1,000px',
+    pass: seen.map((each) => each.layout.join()).join() === 'two,one,two'
+      && seen.every((each) => Math.abs(each.down - seen[0]!.down) < 1.5),
+    measured: seen,
+  };
+}
+
+/** Overlay scrollbars take the clicks on a scroller's last 17px while they show, as after a scroll. */
+async function ticksClear(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 1_200);
+  await midFile(stage);
+  const seen: unknown[] = [];
+  let pass = true;
+  for (const host of [treeOf(stage)!, scroller(stage)]) {
+    host.scrollTop += 60;
+    await settleFrame();
+    await settleFrame();
+    const view = host.getBoundingClientRect();
+    const ticks = all(host, 'button.combine-view__diff-viewed').filter((each) => {
+      const box = each.getBoundingClientRect();
+      return box.top >= view.top && box.bottom <= view.bottom;
+    });
+    const covered = ticks.flatMap((tick) => {
+      const box = tick.getBoundingClientRect();
+      return Array.from({ length: Math.floor(box.width) }, (_, x) => Math.ceil(box.left) + x)
+        .flatMap((x) => {
+          const hit = document.elementFromPoint(x, Math.round(box.top + box.height / 2));
+          return tick.contains(hit) ? [] : [{ fromRight: box.right - x, hit: hit?.className }];
+        });
+    });
+    const gap = Math.min(...ticks.map((tick) => view.right - tick.getBoundingClientRect().right));
+    pass &&= ticks.length > 0 && covered.length === 0 && gap >= 18;
+    seen.push({ host: host.className, ticks: ticks.length, covered: covered.length, first: covered[0], gap,
+      scrollbar: host.offsetWidth - host.clientWidth });
+  }
+  return { name: 'no scrollbar covers a tick in the tree or in a header', pass, measured: seen };
+}
+
+/** In a narrow tree the counts go before any of the name does. */
+async function namesFirst(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 800);
+  treeButton(stage)!.click();
+  await settleLayout();
+  const rows = all(stage, '[role="treeitem"]').filter((row) => row.querySelector('.combine-view__diff-tree-counts') !== null)
+    .map((row) => {
+      const label = one(row, '.combine-view__diff-tree-label').getBoundingClientRect();
+      const name = one(row, '.combine-view__diff-tree-name');
+      const counts = one(row, '.combine-view__diff-tree-counts').getBoundingClientRect();
+      return { name: name.textContent, cut: name.scrollWidth > name.clientWidth, shown: counts.top < label.bottom,
+        whole: counts.right <= label.right + 0.6, nameWidth: name.getBoundingClientRect().width, label: label.width };
+    });
+  return {
+    name: 'a name in a narrow tree has the whole row before the counts show',
+    pass: rows.some((row) => row.shown) && rows.some((row) => row.cut)
+      && rows.every((row) => (row.shown ? !row.cut && row.whole : near(row.nameWidth, row.label))),
+    measured: { rows: rows.length, cut: rows.filter((row) => row.cut), hidden: rows.filter((row) => !row.shown).length },
+  };
+}
+
+/** A very narrow header cuts its counts before the Viewed button. */
+async function narrowHeader(): Promise<Check> {
+  const view = { node: 'list', item: { ...FILE, truncated: '/truncated' } };
+  const stage = await show(view, [{ ...NESTED[0]!, additions: 12_345, deletions: 6_789, truncated: true }, NESTED[1]!], false, 240);
+  const header = one(fileRow(stage, 0), 'h3');
+  const viewed = one(header, '.combine-view__diff-viewed').getBoundingClientRect();
+  const toggle = one(header, 'button');
+  const past = all(toggle, 'span').filter((each) => each.getBoundingClientRect().right > viewed.left + 0.5).length;
+  return {
+    name: 'a header 240px wide paints nothing over its Viewed button',
+    pass: past > 0 && getComputedStyle(toggle).overflowX === 'hidden'
+      && toggle.getBoundingClientRect().right <= viewed.left + 0.5,
+    measured: { past, toggle: toggle.getBoundingClientRect(), viewed },
+  };
+}
+
+/** Tab goes from a file's row into its lines, and Shift+Tab back, without moving the reader. */
+async function tabStays(): Promise<Check> {
+  const stage = await show(BARE, [record(1, 150), record(2, 8), record(3, 150)]);
+  await settleLayout();
+  const list = scroller(stage);
+  const seen: { at: string; into: number; back: number }[] = [];
+  /** Presses Tab as a page can: where nothing stops the key, the engine focuses `next` and scrolls to it. */
+  const tab = async (next: HTMLElement, shiftKey: boolean) => {
+    const from = list.scrollTop;
+    const init = { key: 'Tab', shiftKey, bubbles: true, cancelable: true };
+    if (document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', init))) next.focus();
+    await settle();
+    return document.activeElement === next ? list.scrollTop - from : NaN;
+  };
+  const second = () => parseFloat(fileRow(stage, 1).style.top);
+  for (const [at, index, top] of [['the top', 0, () => 0], ['a short file above', 1, () => second() + 100],
+    ['a short file below', 1, () => second() - 450], ['mid-file', 0, () => 700]] as const) {
+    await scrollTo(list, top());
+    const row = fileRow(stage, index);
+    row.focus({ preventScroll: true });
+    await settle();
+    await scrollTo(list, top());
+    const region = one(row, '[role="region"]');
+    seen.push({ at, into: await tab(region, false), back: await tab(row, true) });
+  }
+  return {
+    name: "Tab from a file's row into its lines, and Shift+Tab back, scroll nothing",
+    pass: seen.every(({ into, back }) => into === 0 && back === 0),
+    measured: seen,
+  };
+}
+
+/** A press with Shift that goes on as a drag extends the selection until the button is let go. */
+async function shiftDrag(width: number): Promise<Check> {
+  const stage = await show(BARE, [record(1, 8), record(2, 8)], false, width);
+  await settleLayout();
+  const text = (index: number, line: number) => all(fileRow(stage, index),
+    '.combine-view__diff-code:not([data-side="old"]) > .combine-view__diff-text')[line]!;
+  const point = (element: HTMLElement) => {
+    const box = element.getBoundingClientRect();
+    return [box.left + 40, box.top + 9] as const;
+  };
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  pressAt(text(0, 0), ...point(text(0, 0)), false);
+  const send = (type: string, element: HTMLElement, buttons: number) => {
+    const [clientX, clientY] = point(element);
+    return element.dispatchEvent(new MouseEvent(type, {
+      bubbles: true, cancelable: true, shiftKey: true, button: 0, buttons, clientX, clientY, detail: 1,
+    }));
+  };
+  send('mousedown', text(0, 2), 1);
+  const seen = [];
+  for (const [index, line] of [[0, 4], [1, 3], [0, 1]] as const) {
+    send('mousemove', text(index, line), 1);
+    seen.push(text(index, line).contains(selection.focusNode));
+  }
+  send('mouseup', text(0, 1), 0);
+  send('mousemove', text(1, 5), 0);
+  const after = text(0, 1).contains(selection.focusNode);
+  const from = text(0, 0).contains(selection.anchorNode);
+  selection.removeAllRanges();
+  return {
+    name: `a Shift-press that goes on as a drag extends the selection until it ends, at ${width}px`,
+    pass: seen.every(Boolean) && after && from,
+    measured: { layout: layouts(stage), seen, after, from },
+  };
+}
+
+/** Code scrolled sideways ends short of the signs, and each side of a change has its bar, clear of the sign. */
+async function edges(width: number): Promise<Check> {
+  const stage = await show(BARE, PAIRS, false, width);
+  await settleLayout();
+  one(fileRow(stage, 0), '.combine-view__diff-scroll').scrollLeft = 200;
+  await settle();
+  const gaps: number[] = [];
+  const bars = new Set<string>();
+  const signs = new Set<string>();
+  for (const row of all(fileRow(stage, 0), '.combine-view__diff-row:not([data-kind="context"])')) {
+    for (const sign of all(row, '.combine-view__diff-sign:not([data-filler])')) {
+      const { side } = sign.dataset;
+      const code = one(row, side === undefined ? '.combine-view__diff-code' : `.combine-view__diff-code[data-side="${side}"]`);
+      const [a, b] = [sign.getBoundingClientRect(), code.getBoundingClientRect()];
+      // Code is cut at its cell's edge.
+      gaps.push(side === 'old' ? a.left - (b.left + code.clientLeft + code.clientWidth) : b.left + code.clientLeft - a.right);
+      const number = side === undefined ? one(row, '.combine-view__diff-num') : one(row, `.combine-view__diff-num[data-side="${side}"]`);
+      bars.add(`${row.dataset.kind} ${side ?? '-'}: ${/3px 0px 0px 0px inset/.test(getComputedStyle(number).boxShadow)}`);
+      if (side !== undefined) signs.add(getComputedStyle(sign).textAlign);
+    }
+  }
+  return {
+    name: `code scrolled sideways stays clear of the signs, which have a bar on each changed side, at ${width}px`,
+    pass: gaps.length > 5 && Math.min(...gaps) >= 3.5 && [...bars].every((bar) => bar.endsWith('true'))
+      && [...signs].every((align) => align === 'center'),
+    measured: { layout: layouts(stage), rows: gaps.length, least: Math.min(...gaps), bars: [...bars], signs: [...signs] },
+  };
+}
+
+/** The popup is as tall as its content up to its limit, and at most 960px wide. */
+async function treeInModal(records: readonly unknown[], name: string): Promise<Check> {
+  const stage = await show(NAMED, records, true, 960);
+  // As tall as its content, as the app lays it out.
+  Object.assign(one(stage, '.detail-modal').style, { height: 'auto', maxHeight: '100%' });
+  await settleLayout();
+  const closed = one(stage, '.combine-view__diff-frame').getBoundingClientRect().height;
+  treeButton(stage)!.click();
+  await settleLayout();
+  const scrollers = all(stage, '*').filter((element) =>
+    element.scrollHeight > element.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(element).overflowY))
+    .map((element) => element.className);
+  const list = scroller(stage).getBoundingClientRect();
+  const tree = treeOf(stage)!.getBoundingClientRect();
+  const modal = one(stage, '.detail-modal').getBoundingClientRect();
+  return {
+    name: `the popup scrolls only its diff and its tree, ${name}`,
+    pass: scrollers.every((each) => /list-scroll|diff-tree$/.test(each)) && near(tree.height, list.height)
+      && list.height > 40 && list.bottom <= modal.bottom,
+    measured: { scrollers, closed, list: list.height, tree: tree.height, modal: modal.height },
+  };
+}
+
+const frame = () => new Promise<void>((done) => { requestAnimationFrame(() => setTimeout(done, 0)); });
+const round = (ms: number) => Math.round(ms * 10) / 10;
+
+/** Runs after the frame now being drawn has been painted. */
+const afterPaint = () => new Promise<void>((done) => {
+  const channel = new MessageChannel();
+  channel.port1.onmessage = () => done();
+  channel.port2.postMessage(null);
+});
+const nextFrame = () => new Promise<void>((done) => { requestAnimationFrame(() => done()); });
+/** Lets what the last step left to do be done before the next is timed. */
+const settleFrame = () => nextFrame().then(afterPaint);
+
+/**
+ * From an act at the start of a frame, through React's render and the layout, to that frame's
+ * paint, or to the paint of the first frame that has what the act asked for. No wait for the first
+ * frame is counted.
+ */
+async function painted(act: () => void, there: () => boolean): Promise<{ ms: number; frames: number }> {
+  await nextFrame();
+  const from = performance.now();
+  flushSync(act);
+  await afterPaint();
+  let frames = 1;
+  for (; !there() && frames < 30; frames += 1) {
+    await nextFrame();
+    await afterPaint();
+  }
+  return { ms: there() ? round(performance.now() - from) : Infinity, frames };
+}
+
+/** One file at about the loader's cap, one character to a line. */
+const CAPPED = {
+  path: 'src/example/capped.ts',
+  patch: ['@@ -0,0 +1,28000 @@', ...Array.from({ length: 28_000 }, () => '+x'), ''].join('\n'),
+};
+const CROWD = Array.from({ length: 300 }, (_, file) => ({
+  path: `src/example/crowd/file-${file}.ts`,
+  patch: ['@@ -0,0 +1,100 @@', ...Array.from({ length: 100 }, (_, at) => `+let a${at} = ${file};`), ''].join('\n'),
+}));
+const LONG = {
+  path: 'src/example/long.ts',
+  patch: ['@@ -0,0 +1,450 @@', ...Array.from({ length: 450 }, (_, at) => `+const s${at} = "${'long '.repeat(36)}";`), '']
+    .join('\n'),
+};
+
+const lineNumbers = () => all(host, '.combine-view__diff-row[data-new-line]');
+const chunkIds = () => all(host, '.combine-view__diff-chunk').map((chunk) => chunk.dataset.chunk!);
+
+function draw(records: readonly unknown[], width = WIDE) {
+  drawn += 1;
+  flushSync(() => root.render(null));
+  return painted(() => root.render(
+    <div key={drawn} style={{ width, height: 520, display: 'flex', flexDirection: 'column' }}>
+      <section className="data-panel" data-fill="true">
+        <div className="data-panel-content" data-fill="true">
+          <View view={BARE} records={records} nowMs={0} zone={0} />
+        </div>
+      </section>
+    </div>,
+  ), () => host.querySelector('h3') !== null);
+}
+
+/**
+ * Scrolls an opened file through by its scroll position, timing each step that mounts a chunk. React
+ * renders a scroll in a task of its own, not at once, so the work is timed to that task and the
+ * layout after it, and the next frame's paint is added: all of the work and none of the waiting.
+ */
+async function mounts(times: number[], step: number, steps: number) {
+  const list = one(host, '.combine-view__list-scroll');
+  for (let at = 0; at < steps; at += 1) {
+    const before = new Set(chunkIds());
+    await nextFrame();
+    const from = performance.now();
+    list.scrollTop += step;
+    list.dispatchEvent(new Event('scroll'));
+    // Task by task until the chunk is there; a step that mounts none gives up.
+    let added = 0;
+    while (added === 0 && performance.now() - from < 50) {
+      await afterPaint();
+      added = chunkIds().filter((id) => !before.has(id)).length;
+    }
+    void host.offsetHeight;
+    const rendered = performance.now() - from;
+    await nextFrame();
+    const painting = performance.now();
+    await afterPaint();
+    // A step that mounts more than one counts each as its share.
+    for (let chunk = 0; chunk < added; chunk += 1) times.push(round((rendered + performance.now() - painting) / added));
+    await settleFrame();
+  }
+}
+
+async function timing() {
+  const checks: Check[] = [];
+  const add = (name: string, ms: number, target: number, more: object = {}) => {
+    checks.push({ name, pass: ms <= target, measured: { ms, target, ...more } });
+  };
+  for (const [name, records] of [['the capped file', [CAPPED]], ['300 files', CROWD], ['long lines', [LONG]]] as const) {
+    const from = performance.now();
+    for (const each of records) parseDiff(each.patch, false);
+    add(`parse: ${name}`, round(performance.now() - from), 100);
+  }
+  const crowd = await draw(CROWD);
+  add('first draw: 300 files', crowd.ms, 100, { frames: crowd.frames, lines: lineNumbers().length });
+  await settleLayout();
+  const chunkTimes: number[] = [];
+  for (const [name, each] of [['the capped file', CAPPED], ['long lines', LONG]] as const) {
+    const first = await draw([each]);
+    add(`first draw: ${name}`, first.ms, 100, { frames: first.frames });
+    await settleLayout();
+    const header = one(host, 'h3 > button');
+    if (header.getAttribute('aria-expanded') === 'false') {
+      const open = await painted(() => header.click(), () => lineNumbers().length > 0);
+      add(`opening a file: ${name}`, open.ms, 100, { frames: open.frames, lines: lineNumbers().length });
+      await settleLayout();
+    }
+    const more = host.querySelector<HTMLElement>('.combine-view__diff-more');
+    if (more) {
+      const height = () => one(host, '.combine-view__diff-lines').getBoundingClientRect().height;
+      const before = height();
+      const next = await painted(() => more.click(), () => height() > before);
+      add(`opening a step: ${name}`, next.ms, 100, { frames: next.frames, height: [before, height()] });
+      // Every step the file has, up to ten, so the scroll goes through a large opened file.
+      for (let step = 0; step < 8; step += 1) {
+        flushSync(() => host.querySelector<HTMLElement>('.combine-view__diff-more')?.click());
+        await settle();
+      }
+    }
+    await settleLayout();
+    one(host, '.combine-view__list-scroll').scrollTop = 0;
+    await settleLayout();
+    await mounts(chunkTimes, 900, 100);
+  }
+  const sorted = [...chunkTimes].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)] ?? Infinity;
+  add('mounting a chunk, median', median, 16, { mounts: sorted.length });
+  add('mounting a chunk, worst', sorted.at(-1) ?? Infinity, 50, { mounts: sorted.length });
+
+  for (const count of [300, 1_000]) {
+    const files = Array.from({ length: count }, (_, at) => ({
+      path: `src/area-${Math.floor(at / 30)}/part-${Math.floor(at / 10) % 3}/file-${at}.ts`, status: 'Modified',
+      additions: at, deletions: 3, patch: CROWD[at % CROWD.length]!.patch,
+    }));
+    // Without the tree first, so that opening it is timed apart from drawing the files.
+    const first = await draw(files, WIDE);
+    await settleLayout();
+    const opening: number[] = [];
+    for (let pass = 0; pass < 5; pass += 1) {
+      const open = await painted(() => treeButton(host)!.click(), () => treeOf(host) !== null);
+      opening.push(open.ms);
+      await settleLayout();
+      if (pass < 4) {
+        treeButton(host)!.click();
+        await settleLayout();
+      }
+    }
+    add(`opening the tree: ${count} files, median`, [...opening].sort((a, b) => a - b)[2]!, 50,
+      { all: opening, drawn: all(host, '[role="treeitem"]').length, firstDraw: first.ms });
+    const list = one(host, '.combine-view__list-scroll');
+    const moves: number[] = [];
+    for (let step = 0; step < 40; step += 1) {
+      const before = currentRow(host);
+      await nextFrame();
+      const from = performance.now();
+      list.scrollTop += 1_900;
+      list.dispatchEvent(new Event('scroll'));
+      while (currentRow(host) === before && performance.now() - from < 200) await afterPaint();
+      void host.offsetHeight;
+      const rendered = performance.now() - from;
+      await nextFrame();
+      const painting = performance.now();
+      await afterPaint();
+      moves.push(round(rendered + performance.now() - painting));
+      await settleFrame();
+    }
+    moves.sort((a, b) => a - b);
+    add(`a scroll into another file beside the tree: ${count} files, worst`, moves.at(-1)!, 50, { median: moves[20] });
+    one(host, '[role="tree"]').scrollTop = 0;
+    await settleLayout();
+    const button = all(host, '[role="treeitem"] button')[5]!;
+    const marked = await painted(() => button.click(), () => button.getAttribute('aria-pressed') === 'true');
+    add(`marking a file in the tree: ${count} files`, marked.ms, 50);
+    button.click();
+    await settleLayout();
+  }
+
+  // One task colours one piece: the densest sources of the size it may have.
+  const full = (line: string) => line.repeat(Math.ceil(COLOUR_PIECE_CHARACTERS / line.length))
+    .slice(0, COLOUR_PIECE_CHARACTERS - 1);
+  const dense: [string, string][] = [
+    ['typescript', 'const a = f("b", 1); // c\n'], ['typescript', 'x\n'], ['rust', 'let a: u8 = f("b", 1); // c\n'],
+    ['json', '{"a": [1, true, "b"]},\n'], ['bash', 'a="$b" && echo ${c} # d\n'], ['python', 'def a(b="c"): return 1\n'],
+    ['yaml', 'a: [1, "b"] # c\n'], ['javascript', 'const a = `b ${c}`;\n'], ['toml', 'a = "b" # c\n'],
+    ['c', 'int a = f("b", 1); // c\n'], ['css', '.a #b { color: #fff; }\n'], ['go', 'a := f("b", 1) // c\n'],
+    ['markdown', '- **a** `b` [c](d)\n'], ['sql', "select a from b where c = 'd';\n"], ['swift', 'let a = f("b", 1) // c\n'],
+    ['dockerfile', 'RUN a "b" # c\n'], ['markdown', `${'['.repeat(COLOUR_LINE_CHARACTERS)}\n`],
+    ['dockerfile', `#${' '.repeat(COLOUR_LINE_CHARACTERS - 1)}\n`],
+    // Unbroken runs, as long as a coloured line may be.
+    ['toml', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`], ['typescript', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`],
+    // A word that is matched again from each letter to the end of the blank lines after it.
+    ...['typescript', 'c'].map((language): [string, string] => (
+      [language, 'a'.repeat(COLOUR_LINE_CHARACTERS).padEnd(COLOUR_PIECE_CHARACTERS, '\n')])),
+    // Spaces in a comment, searched again from each one to the end of the line: the slowest found.
+    ...['typescript', 'javascript', 'json', 'rust', 'c', 'css', 'go', 'sql', 'swift'].map((language): [string, string] => (
+      [language, `/*${' '.repeat(COLOUR_LINE_CHARACTERS - 2)}\n`])),
+  ];
+  const tasks = dense.map(([language, line], at) => {
+    const source = `${full(line)}${at % 10}`;
+    const from = performance.now();
+    colourLines(source, language);
+    return { language, line: line.trim().slice(0, 40), ms: round(performance.now() - from) };
+  });
+  add('one highlight task', Math.max(...tasks.map((task) => task.ms)), 50, { characters: COLOUR_PIECE_CHARACTERS, tasks });
+  flushSync(() => root.render(null));
+  return checks;
+}
+
+async function run() {
+  await document.fonts.load('12px "JetBrains Mono"');
+  if (location.search === '?timing') {
+    report(await timing().catch((error: unknown) => [{ name: 'the timing threw', pass: false, measured: String(error) }]));
+    return;
+  }
+  if (location.search.startsWith('?tree')) {
+    const theme = location.search === '?tree=light' ? 'paper' : 'graphite';
+    applyLookToRoot(document.documentElement, resolveLook({
+      settings: { ...SETTINGS_DEFAULTS, version: 1, theme }, herdr: null, systemDark: theme !== 'paper', isFontAvailable: () => true,
+    }));
+    const stage = await show(NAMED, NESTED, false, '100%');
+    stage.style.height = '100vh';
+    await settleLayout();
+    for (const at of [0, 3]) all(stage, '[role="treeitem"] button')[at]?.click();
+    await settleLayout();
+    all(stage, '[role="treeitem"]').find((row) => row.getAttribute('aria-label')!.startsWith('totals.ts'))?.click();
+    return;
+  }
+  const checks: Check[] = [];
+  for (const check of [
+    () => sticky('the header is at the top of the scroller mid-file', BARE),
+    () => sticky('the header is at the top of the scroller mid-file, with a section', SECTIONS),
+    ancestors, columns, heights, copy, sideways, fold, modal,
+    () => foldAllFromHeader('fold one file from under its header, then all: the file stays at the top', true),
+    () => foldAllFromHeader('fold all with a header exactly at the top: the file stays at the top', false),
+    () => level(false), () => chips(false), () => level(true), () => chips(true), chipHeight, () => kept(false), () => kept(true),
+    () => together(WIDE), () => together(NARROW), stripFocus, windowWidth,
+    () => openAbove(4, 0, 'press'), () => openAbove(2, 36, 'press'),
+    () => openAbove(4, 0, 'Right'), () => openAbove(2, 36, 'Right'), moreAtTheButton, pixels,
+    () => upWrapped(NARROW), () => upWrapped(WIDE),
+    () => colourHeights(NARROW, false), () => colourHeights(NARROW, true),
+    () => colourHeights(WIDE, false), () => colourHeights(WIDE, true),
+    lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), () => shiftClick(NARROW), () => shiftClick(WIDE),
+    () => treeAt(1_200, true, 'two'), () => treeAt(800, false, 'one'), () => treeAt(600, null, 'one'),
+    follows, chosen, treeKeepsLine, ticksClear, namesFirst, narrowHeader, copyFar, tabStays,
+    () => shiftDrag(NARROW), () => shiftDrag(WIDE), () => edges(NARROW), () => edges(WIDE), () => treeInModal(NESTED, 'with many files'),
+    () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
+  ]) {
+    try {
+      checks.push(await check());
+    } catch (error) {
+      checks.push({ name: 'a check threw', pass: false, measured: String(error) });
+    }
+  }
+  report(checks);
+}
+
+function report(checks: Check[]) {
+  const result = { pass: checks.every((check) => check.pass), userAgent: navigator.userAgent, checks };
+  document.getElementById('result')!.textContent = JSON.stringify(result, null, 2);
+}
+
+void run();

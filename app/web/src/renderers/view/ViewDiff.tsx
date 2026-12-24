@@ -1,136 +1,708 @@
-import { useLayoutEffect, useRef } from 'react';
-import { projectDiffPage } from './diffPatch';
-import type { DiffPage, DiffRow } from './diffPatch';
+/**
+ * One file of a diff: a header, and the lines near the viewport. Numbers and signs are drawn by
+ * CSS from attributes, so the text of a diff is only its code.
+ */
+import { memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, ReactElement, ReactNode } from 'react';
+import { loadDiffColour } from '../lazy';
+import type { Colourer, Colours, Run } from '../markdown/diffColour';
+import type { BoundDiff } from './binder';
+import { useDiffCopy } from './diffCopy';
+import {
+  BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, countsOf, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
+  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useLineKeys, useSelectionEnds, ViewedIcon,
+} from './diffList';
+import type { DiffFolds } from './diffList';
+import { CHUNK_ROWS, displayRows, parseDiff, STEP_ROWS } from './diffModel';
+import type { Columns, DiffFile, DiffLine, DisplayRow, LineRow, Side } from './diffModel';
+import { wordMarks } from './diffWords';
+import type { Mark, WordMarks } from './diffWords';
+import './diff.css';
 
-const rowClasses: Record<DiffRow['kind'], string> = {
-  hunk: 'combine-view__diff-hunk',
-  context: 'combine-view__diff-context',
-  addition: 'combine-view__diff-addition',
-  deletion: 'combine-view__diff-deletion',
-  literal: 'combine-view__diff-literal',
-};
+const FOLD_HEIGHT = 24;
+/** The advance of the 12px mono face, for what is sized before it is laid out. */
+const CHARACTER = 7.2;
+const LABEL_LENGTH = 300;
+const WIDE_CHARACTER =
+  /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]/u;
 
-function textElement<K extends 'span' | 'p' | 'code' | 'summary' | 'button'>(
-  tag: K, className: string, text: string,
-): HTMLElementTagNameMap[K] {
-  const element = document.createElement(tag);
-  element.className = className;
-  element.textContent = text;
-  return element;
+/** The columns a line takes: a tab up to four, a wide character two. */
+function columnsOf(text: string): number {
+  let columns = 0;
+  for (const character of text) {
+    if (character === '\t') columns += 4 - (columns % 4);
+    else columns += WIDE_CHARACTER.test(character) ? 2 : 1;
+  }
+  return columns;
 }
 
-function isolateControl(control: HTMLElement, signal: AbortSignal): void {
-  for (const type of ['click', 'dblclick', 'contextmenu']) {
-    control.addEventListener(type, (event) => event.stopPropagation(), { signal });
+/** Drops whole middle directories until the path fits, and never cuts the file's name. */
+function shortPath(path: string, columns: number): string {
+  if (columnsOf(path) <= columns) return path;
+  const parts = path.split('/');
+  if (parts.length < 3) return path;
+  const [first, ...rest] = parts;
+  for (let from = 1; from < rest.length; from += 1) {
+    const short = `${first}/…/${rest.slice(from).join('/')}`;
+    if (columnsOf(short) <= columns) return short;
   }
-  control.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape') event.stopPropagation();
-  }, { signal });
+  return `…/${parts[parts.length - 1]}`;
 }
 
-function drawRow(row: DiffRow): HTMLDivElement {
-  const line = document.createElement('div');
-  line.classList.add('combine-view__diff-row', rowClasses[row.kind]);
-  line.append(
-    textElement('span', 'combine-view__diff-gutter', row.oldLine === null ? '' : String(row.oldLine)),
-    textElement('span', 'combine-view__diff-gutter', row.newLine === null ? '' : String(row.newLine)),
-    textElement('code', 'combine-view__diff-code', row.text),
-  );
-  return line;
+const rowHeight = (row: DisplayRow): number => (row.type === 'fold' ? FOLD_HEIGHT : LINE_HEIGHT);
+
+/** What a row's code cells hold: both sides of a pair in two columns. */
+const rowTexts = (row: DisplayRow): string[] =>
+  row.type === 'line' ? [row.old?.text ?? '', row.new?.text ?? ''] : row.type === 'plain' ? [row.text] : [];
+
+function lineLabel(row: LineRow): string {
+  const line = row.new ?? row.old;
+  const chip = row.chip === null ? '' : `, ${row.chip}`;
+  const room = LABEL_LENGTH - chip.length;
+  if (row.kind === 'changed' && row.old && row.new) {
+    const half = Math.floor(room / 2);
+    const before = `Changed, old line ${row.old.n}: ${row.old.text}`.slice(0, half);
+    return `${before}, ${`new line ${row.new.n}: ${row.new.text}`.slice(0, half - 2)}${chip}`;
+  }
+  const side = row.old && row.new ? '' : row.old ? 'old ' : 'new ';
+  const what = row.kind === 'added' ? 'Added, line'
+    : row.kind === 'removed' ? 'Removed, line'
+    : row.kind === 'changed' ? `Changed, ${side}line`
+    : 'Line';
+  return `${`${what} ${line?.n}: ${line?.text}`.slice(0, room)}${chip}`;
 }
 
-function drawPage(body: HTMLDivElement, page: DiffPage, signal: AbortSignal): void {
-  const content = document.createDocumentFragment();
-  for (const block of page.blocks) {
-    if (block.kind !== 'unchanged') {
-      content.append(drawRow(block));
-    } else {
-      const details = document.createElement('details');
-      details.className = 'combine-view__diff-unchanged';
-      const count = block.rows.length;
-      const summary = textElement('summary', 'combine-view__diff-summary',
-        count === 1 ? '1 unchanged line' : `${count} unchanged lines`);
-      isolateControl(summary, signal);
-      details.append(summary);
-      for (const row of block.rows) details.append(drawRow(row));
-      content.append(details);
-    }
-  }
-  body.replaceChildren(content);
+function sign(row: LineRow): string | undefined {
+  if (row.kind === 'added') return '+';
+  if (row.kind === 'removed') return '−';
+  if (row.kind === 'changed') return row.old ? '~−' : '~+';
+  return undefined;
 }
 
-function drawDiff(host: HTMLDivElement, patch: string, truncated?: true): () => void {
-  if (truncated === true) {
-    host.append(textElement('p', 'combine-view__diff-truncated', 'Patch truncated'));
-  }
-  if (patch === '') {
-    host.append(textElement('p', 'combine-view__empty', 'No patch text.'));
-    return () => host.replaceChildren();
-  }
-
-  const headings = document.createElement('div');
-  headings.className = 'combine-view__diff-headings';
-  headings.append(
-    textElement('span', 'combine-view__diff-gutter', 'Old'),
-    textElement('span', 'combine-view__diff-gutter', 'New'),
-    textElement('span', 'combine-view__diff-heading', 'Patch'),
-  );
-  const body = document.createElement('div');
-  body.className = 'combine-view__diff-body';
-  host.append(headings, body);
-
-  let pageIndex = 0;
-  let pageEvents = new AbortController();
-  const first = projectDiffPage(patch, pageIndex);
-  const { pageCount } = first;
-  drawPage(body, first, pageEvents.signal);
-
-  const pagingEvents = new AbortController();
-  if (pageCount > 1) {
-    const pager = document.createElement('div');
-    pager.className = 'combine-view__diff-pager';
-    const previous = textElement('button', 'combine-view__diff-button', 'Previous');
-    const next = textElement('button', 'combine-view__diff-button', 'Next');
-    const status = textElement('span', 'combine-view__diff-status', '');
-    status.setAttribute('role', 'status');
-
-    function updatePager(): void {
-      previous.setAttribute('aria-disabled', String(pageIndex === 0));
-      next.setAttribute('aria-disabled', String(pageIndex === pageCount - 1));
-      status.textContent = `Page ${pageIndex + 1} of ${pageCount}`;
-    }
-
-    function move(delta: number): void {
-      const target = pageIndex + delta;
-      if (target < 0 || target >= pageCount) return;
-      pageIndex = target;
-      pageEvents.abort();
-      pageEvents = new AbortController();
-      drawPage(body, projectDiffPage(patch, pageIndex), pageEvents.signal);
-      updatePager();
-    }
-
-    for (const [button, delta] of [[previous, -1], [next, 1]] as const) {
-      button.type = 'button';
-      isolateControl(button, pagingEvents.signal);
-      button.addEventListener('click', () => move(delta), { signal: pagingEvents.signal });
-    }
-    updatePager();
-    pager.append(previous, status, next);
-    host.append(pager);
-  }
-
-  return () => {
-    pageEvents.abort();
-    pagingEvents.abort();
-    host.replaceChildren();
+function foldText(skipped: number | null, heading: string): { label: string; name: string } {
+  const lines = skipped === null ? null : `${skipped.toLocaleString('en-US')} unchanged ${skipped === 1 ? 'line' : 'lines'}`;
+  return {
+    label: [lines, heading].filter(Boolean).join(' · '),
+    name: [`${lines ?? 'Unchanged lines'} not shown`, heading && `in ${heading}`].filter(Boolean).join(', ')
+      .slice(0, LABEL_LENGTH),
   };
 }
 
-export function ViewDiff({ patch, truncated }: { patch: string; truncated?: true }) {
-  const host = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (host.current !== null) return drawDiff(host.current, patch, truncated);
-  }, [patch, truncated]);
-  return <div className="combine-view__diff" ref={host} />;
+/** By the old line, which every row of a pair shares. */
+const marked = new WeakMap<DiffLine, WordMarks>();
+const NO_MARKS: readonly Mark[] = [];
+
+function marksOf(row: LineRow, side: Side): readonly Mark[] {
+  if (row.pair === null) return NO_MARKS;
+  let marks = marked.get(row.pair.old);
+  if (marks === undefined) {
+    marks = wordMarks(row.pair.old.text, row.pair.new.text);
+    marked.set(row.pair.old, marks);
+  }
+  return marks[side];
 }
+
+/** A line's text, cut where its colour or its marks change. Plain text stays one string. */
+function code(line: DiffLine, marks: readonly Mark[], runs: readonly Run[] | undefined): ReactNode {
+  if (marks.length === 0 && (runs === undefined || runs.every((run) => run.classes === ''))) return line.text;
+  const parts: ReactElement[] = [];
+  let from = 0;
+  let mark = 0;
+  for (const run of runs ?? [{ text: line.text, classes: '' }]) {
+    const end = from + run.text.length;
+    for (let at = from; at < end;) {
+      while (mark < marks.length && marks[mark]!.end <= at) mark += 1;
+      const next = marks[mark];
+      const inside = next !== undefined && next.start <= at;
+      const to = next === undefined ? end : Math.min(end, inside ? next.end : next.start);
+      const classes = [inside ? 'combine-view__diff-mark' : '', run.classes].filter(Boolean).join(' ');
+      parts.push(<span key={at} className={classes || undefined}>{line.text.slice(at, to)}</span>);
+      at = to;
+    }
+    from = end;
+  }
+  return parts;
+}
+
+/** One side of a two-column line, or its filler: code, sign and number, outward from the code. */
+function cells(row: LineRow, side: Side, colours: Colours | undefined): ReactElement[] {
+  const line = row[side];
+  const filler = line === null ? true : undefined;
+  const cell = (
+    <span key={`${side}-code`} className="combine-view__diff-code" data-side={side} data-filler={filler}>
+      <span className="combine-view__diff-text">{line && code(line, marksOf(row, side), colours?.get(line))}</span>
+    </span>
+  );
+  const mark = !line || row.kind === 'context' ? undefined
+    : row.kind === 'changed' ? '~' : side === 'old' ? '−' : '+';
+  const signCell = <span key={`${side}-sign`} className="combine-view__diff-sign" data-side={side}
+    data-filler={filler} data-s={mark} aria-hidden="true" />;
+  const number = <span key={`${side}-num`} className="combine-view__diff-num" data-side={side} data-filler={filler}
+    data-n={line?.n ?? undefined} aria-hidden="true" />;
+  return side === 'old' ? [cell, signCell, number] : [number, signCell, cell];
+}
+
+function Row({ row, columns, first, colours }: {
+  row: DisplayRow;
+  columns: Columns;
+  first: boolean;
+  colours?: Colours | undefined;
+}): ReactElement {
+  switch (row.type) {
+    case 'line':
+    case 'plain': {
+      const line = row.type === 'line' ? row : null;
+      const drawn = line === null ? null : line.new ?? line.old;
+      return (
+        <div
+          className="combine-view__diff-row"
+          role={line ? 'group' : undefined}
+          tabIndex={line ? -1 : undefined}
+          aria-label={line ? lineLabel(line) : undefined}
+          data-kind={line ? line.kind : 'plain'}
+          data-old-line={line?.old?.n ?? undefined}
+          data-new-line={line?.new?.n ?? undefined}
+          data-section={row.section === 0 ? undefined : row.section}
+          data-first={first ? 'true' : undefined}
+          // The room the chip takes: its text in the lines' font, and 16px of padding and margin.
+          style={line?.chip == null ? undefined : { '--chip': `calc(${line.chip.length}ch + 16px)` } as CSSProperties}
+        >
+          {columns === 'two' ? (line ? [...cells(line, 'old', colours), ...cells(line, 'new', colours)] : (
+            <span className="combine-view__diff-code"><span className="combine-view__diff-text">{rowTexts(row)[0]}</span></span>
+          )) : (
+          <>
+          <span className="combine-view__diff-num" data-n={line?.old?.n ?? undefined} aria-hidden="true" />
+          <span className="combine-view__diff-num" data-n={line?.new?.n ?? undefined} aria-hidden="true" />
+          <span className="combine-view__diff-sign" data-s={line ? sign(line) : undefined} aria-hidden="true" />
+          <span className="combine-view__diff-code">
+            <span className="combine-view__diff-text">
+              {line && drawn ? code(drawn, marksOf(line, line.new ? 'new' : 'old'), colours?.get(drawn)) : rowTexts(row)[0]}
+            </span>
+          </span>
+          </>
+          )}
+          {line?.chip != null && <span className="combine-view__diff-chip" aria-hidden="true">{line.chip}</span>}
+        </div>
+      );
+    }
+    case 'fold': {
+      const { label, name } = foldText(row.skipped, row.heading);
+      return (
+        <div className="combine-view__diff-fold" role="group" aria-label={name}>
+          <span className="combine-view__diff-fold-label">{label}</span>
+        </div>
+      );
+    }
+    case 'note':
+      return (
+        <div className="combine-view__diff-note">
+          <span data-side={columns === 'two' ? row.side ?? undefined : undefined}>{row.text}</span>
+          {columns === 'two' && row.side !== null && (
+            <span className="combine-view__diff-filler" data-side={row.side === 'old' ? 'new' : 'old'} aria-hidden="true" />
+          )}
+        </div>
+      );
+    case 'cut':
+      return <div className="combine-view__diff-cut"><span>{row.text}</span></div>;
+  }
+}
+
+/** A button of a diff: its pointer and keys reach neither the row nor the View, except Escape. */
+function useControl(press: () => void) {
+  const latest = useRef(press);
+  useLayoutEffect(() => { latest.current = press; });
+  return useCallback((button: HTMLButtonElement | null) => {
+    if (button === null) return;
+    const events = new AbortController();
+    const { signal } = events;
+    for (const type of ['click', 'dblclick', 'contextmenu']) {
+      button.addEventListener(type, (event) => event.stopPropagation(), { signal });
+    }
+    button.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') event.stopPropagation();
+    }, { signal });
+    button.addEventListener('click', () => latest.current(), { signal });
+    return () => events.abort();
+  }, []);
+}
+
+interface Chunk {
+  rows: DisplayRow[];
+  top: number;
+  height: number;
+}
+
+function chunksOf(rows: DisplayRow[]): Chunk[] {
+  const chunks: Chunk[] = [];
+  let top = 0;
+  for (let from = 0; from < rows.length; from += CHUNK_ROWS) {
+    const part = rows.slice(from, from + CHUNK_ROWS);
+    const height = part.reduce((sum, row) => sum + rowHeight(row), 0);
+    chunks.push({ rows: part, top, height });
+    top += height;
+  }
+  return chunks;
+}
+
+const kindOf = (row: DisplayRow | undefined): string | undefined => (row?.type === 'line' ? row.kind : undefined);
+
+interface ChunkProps {
+  rows: DisplayRow[];
+  index: number;
+  columns: Columns;
+  /** The kind of the row above the chunk, which says whether a run starts at its first. */
+  before: string | undefined;
+  colours: Colours | undefined;
+}
+
+/** Colour arrives a side at a time, so only a chunk whose own lines got some is drawn again. */
+function sameChunk(before: ChunkProps, after: ChunkProps): boolean {
+  const same = (line: DiffLine | null) => line === null || before.colours?.get(line) === after.colours?.get(line);
+  return before.rows === after.rows && before.index === after.index && before.columns === after.columns
+    && before.before === after.before && (before.colours === after.colours
+      || after.rows.every((row) => row.type !== 'line' || (same(row.old) && same(row.new))));
+}
+
+const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colours }: ChunkProps) {
+  return (
+    <div className="combine-view__diff-chunk" data-chunk={index}>
+      {/* By position: a custom record's patch can repeat an address. */}
+      {rows.map((row, at) => (
+        <Row key={at} row={row} columns={columns} colours={colours}
+          first={kindOf(row) !== (at === 0 ? before : kindOf(rows[at - 1]))} />
+      ))}
+    </div>
+  );
+}, sameChunk);
+
+/** Kept once loaded, so a refreshed file's remembered colours are on its first paint. */
+let colouring: typeof import('../markdown/diffColour').colourFile | undefined;
+
+/**
+ * The colours of a file's lines, as they arrive, for the lines `wanted` gives after each draw. None
+ * is put on while the lines are pressed or hold a selection, which new text nodes would drop.
+ */
+function useColours(
+  file: DiffFile | null, path: string | undefined, oldPath: string | undefined,
+  lines: { current: HTMLDivElement | null }, wanted: () => DiffLine[],
+): Colours | undefined {
+  // Keyed by line, so what a replaced file left here matches none of the new one's.
+  const [shown, setShown] = useState<Colours>();
+  const colourer = useRef<Colourer | undefined>(undefined);
+  const latest = useRef(wanted);
+  useLayoutEffect(() => {
+    latest.current = wanted;
+    colourer.current?.near(wanted());
+  });
+  useLayoutEffect(() => {
+    if (file === null || !path) return;
+    let stopped = false;
+    let waiting: Colours | undefined;
+    let pressed = false;
+    const put = () => {
+      const element = lines.current;
+      const selection = document.getSelection();
+      if (waiting === undefined || pressed || (element !== null && selection !== null && !selection.isCollapsed
+        && selection.rangeCount > 0 && selection.getRangeAt(0).intersectsNode(element))) return;
+      setShown(waiting);
+      waiting = undefined;
+    };
+    const press = (event: Event) => {
+      pressed = event.target instanceof Node && lines.current?.contains(event.target) === true;
+    };
+    const release = () => {
+      pressed = false;
+      put();
+    };
+    document.addEventListener('mousedown', press, true);
+    document.addEventListener('mouseup', release, true);
+    document.addEventListener('selectionchange', put);
+    const start = (colourFile: NonNullable<typeof colouring>) => {
+      const started = colourFile(file, { old: oldPath || path, new: path }, (colours) => {
+        waiting = colours;
+        put();
+      });
+      colourer.current = started;
+      started.near(latest.current());
+    };
+    if (colouring !== undefined) start(colouring);
+    else {
+      loadDiffColour().then(({ colourFile }) => {
+        colouring = colourFile;
+        if (!stopped) start(colourFile);
+      }, () => {
+        // Without the highlighter the diff stays plain.
+      });
+    }
+    return () => {
+      stopped = true;
+      colourer.current?.stop();
+      colourer.current = undefined;
+      document.removeEventListener('mousedown', press, true);
+      document.removeEventListener('mouseup', release, true);
+      document.removeEventListener('selectionchange', put);
+    };
+  }, [file, path, oldPath, lines]);
+  return shown;
+}
+
+export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: BoundDiff; path: string }) {
+  const listed = useContext(DiffRowContext);
+  const root = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const lines = useRef<HTMLDivElement | null>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  const [own, setOwn] = useState<DiffFolds>(NO_FOLDS);
+  const key = node.path || at;
+  const steps = openSteps(listed?.folds ?? own, key, node);
+  const folded = steps === 0;
+
+  /** Where the body starts in its row, the region a diff outside a list scrolls, and its own width. */
+  const [box, setBox] = useState({ bodyTop: 0, width: 0, top: 0, height: 0 });
+  const alone = listed === undefined;
+  const width = listed?.width ?? box.width;
+  const columns = columnsAt(width);
+  const two = columns === 'two';
+  const wrap = listed?.wrap === true;
+  const reading = listed?.reading.current;
+  const read = reading?.key === key ? reading : null;
+  const measure = useCallback(() => {
+    const element = root.current;
+    if (element === null) return;
+    const region = body.current;
+    const row = element.closest('li.combine-view__list-item');
+    setBox((old) => {
+      const next = {
+        bodyTop: row !== null && region !== null ? offsetWithin(region, row) : old.bodyTop,
+        width: element.offsetWidth || element.clientWidth,
+        top: alone ? region?.scrollTop ?? 0 : 0,
+        height: alone ? region?.clientHeight ?? 0 : 0,
+      };
+      return next.bodyTop === old.bodyTop && next.width === old.width && next.top === old.top
+        && next.height === old.height ? old : next;
+    });
+  }, [alone]);
+  useLayoutEffect(measure);
+  useLayoutEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const resize = new ResizeObserver(measure);
+    if (root.current !== null) resize.observe(root.current);
+    if (alone && body.current !== null) resize.observe(body.current);
+    return () => resize.disconnect();
+  }, [measure, folded, alone]);
+
+  const bodyTop = listed === undefined ? 0 : box.bodyTop;
+  const near = listed === undefined ? nearWindow(box.top, box.height, 0, Infinity) : listed.near;
+  const estimate = LINE_HEIGHT * Math.max(1, Math.min(sizeOf(node).lines, steps * STEP_ROWS));
+  // Nothing is parsed until the file first comes near the viewport.
+  const entered = useRef(false);
+  if (!folded && near !== null && near.to > near.from && near.to > bodyTop) entered.current ||= near.from < bodyTop + estimate;
+  const wanted = listed?.refocus?.file === key ? listed.refocus.line : undefined;
+  if (!folded && (read !== null || wanted !== undefined)) entered.current = true;
+  const parse = entered.current && !folded && node.patch !== '';
+  const file = useMemo(() => (parse ? parsedFile(node) : null), [parse, node]);
+  const rows = useMemo(
+    () => (file === null ? null : rowsOf(file, node.binary === true, columns)), [file, node.binary, columns],
+  );
+  const count = rows === null ? 0 : Math.min(rows.length, steps * STEP_ROWS);
+  const shown = useMemo(() => rows?.slice(0, count) ?? null, [rows, count]);
+  const parts = useMemo(() => (shown === null ? [] : chunksOf(shown)), [shown]);
+  // Wrapped lines take what they take: a mounted chunk is measured, any other counts one line a row.
+  const [sizes, setSizes] = useState<{ of: unknown; width: number; heights: ReadonlyMap<number, number> }>(
+    { of: null, width: 0, heights: new Map() },
+  );
+  const heights = wrap && sizes.of === rows && sizes.width === width ? sizes.heights : undefined;
+  let below = 0;
+  const chunks = heights === undefined ? parts : parts.map((part, index) => {
+    const chunk = { ...part, top: below, height: heights.get(index) ?? part.height };
+    below += chunk.height;
+    return chunk;
+  });
+  useLayoutEffect(() => {
+    if (!wrap) return;
+    let next: Map<number, number> | undefined;
+    for (const element of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-chunk') ?? []) {
+      const index = Number(element.dataset.chunk);
+      const height = element.getBoundingClientRect().height;
+      if (height > 0 && heights?.get(index) !== height) (next ??= new Map(heights)).set(index, height);
+    }
+    if (next !== undefined) setSizes({ of: rows, width, heights: next });
+  });
+  const held = useSelectionEnds(lines, 'data-chunk', !folded);
+  useDiffCopy(root, node, count);
+  // Filled in below, once the mounted chunks are known.
+  const mounts: Chunk[] = [];
+  const colours = useColours(folded ? null : file, node.path, node.old_path, lines, () => {
+    const middle = near === null ? 0 : (near.from + near.to) / 2 - bodyTop;
+    const away = (chunk: Chunk) => Math.abs(chunk.top + chunk.height / 2 - middle);
+    return [...mounts].sort((a, b) => away(a) - away(b)).flatMap((chunk) => chunk.rows)
+      .flatMap((row) => (row.type === 'line' ? [row.old, row.new].filter((line) => line !== null) : []));
+  });
+  const keys = useLineKeys({
+    lines, strip, shown: shown ?? [],
+    // Outside a list the diff has no row, so its own box takes the focus back.
+    toRow: () => (alone ? body.current?.focus({ preventScroll: true }) : focusRow()),
+  });
+  const readAt = read !== null && shown !== null ? lineIndex(shown, read) : -1;
+  const wantedAt = wanted !== undefined && shown !== null && file?.id === wanted.id ? lineIndex(shown, wanted) : -1;
+  const wantedChunk = wantedAt < 0 ? -1 : Math.floor(wantedAt / CHUNK_ROWS);
+  const readChunk = readAt < 0 ? -1 : Math.floor(readAt / CHUNK_ROWS);
+
+  const content: ReactElement[] = [];
+  let gap = 0;
+  chunks.forEach((chunk, index) => {
+    const mounted = index === readChunk || index === wantedChunk || keys.chunks.includes(index) || held.includes(index) || (near !== null && near.to > near.from
+      && chunk.top < near.to - bodyTop && chunk.top + chunk.height > near.from - bodyTop);
+    if (!mounted) {
+      gap += chunk.height;
+      return;
+    }
+    mounts.push(chunk);
+    if (gap > 0) content.push(<div key={`gap-${index}`} style={{ height: gap }} />);
+    gap = 0;
+    content.push(<ChunkRows key={index} index={index} rows={chunk.rows} columns={columns} colours={colours}
+      before={kindOf(shown?.[index * CHUNK_ROWS - 1])} />);
+  });
+  if (gap > 0) content.push(<div key="gap-end" style={{ height: gap }} />);
+  const left = rows === null ? 0 : rows.length - count;
+
+  // The longest line by its columns, raised by what has been measured of the mounted ones.
+  // A chip takes room from the line that draws it, about three columns more than its text.
+  const longest = useMemo(() => shown?.reduce((most, row) => {
+    const chip = row.type === 'line' && row.chip !== null ? row.chip.length + 3 : 0;
+    // Its line is the new one.
+    return rowTexts(row).reduce((longer, text) => Math.max(longer, columnsOf(text)),
+      Math.max(most, chip === 0 || row.type !== 'line' ? 0 : columnsOf(row.new?.text ?? '') + chip));
+  }, 0) ?? 0, [shown]);
+  // The widest mounted line seen of these rows.
+  const [measured, setMeasured] = useState<{ rows: DisplayRow[] | null; width: number }>({ rows: null, width: 0 });
+  const widest = measured.rows === rows ? measured.width : 0;
+  const digits = file?.digits ?? 1;
+  // The list's width counts its scrollbar; the lines have the file's own.
+  const room1 = (box.width || width) - 2 * (digits * CHARACTER + 8);
+  const visible = two ? (room1 - 4 * CHARACTER) / 2 - 8 : room1 - 2 * CHARACTER - 8;
+  const range = !wrap && width > 0 && shown !== null
+    ? Math.max(0, Math.ceil(Math.max(longest * CHARACTER, widest) + 8 - visible)) : 0;
+
+  const scrolled = useCallback(() => {
+    const offset = strip.current?.scrollLeft ?? 0;
+    root.current?.style.setProperty('--diff-x', `${-offset}px`);
+    listed?.sideways.set(key, offset);
+  }, [listed?.sideways, key]);
+  useLayoutEffect(() => {
+    let seen = 0;
+    for (const text of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-text') ?? []) {
+      seen = Math.max(seen, text.scrollWidth);
+    }
+    for (const chip of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-chip') ?? []) {
+      const text = chip.parentElement?.querySelector<HTMLElement>(
+        '.combine-view__diff-code:not([data-side="old"]) > .combine-view__diff-text');
+      if (text) seen = Math.max(seen, text.scrollWidth + chip.offsetWidth + 8);
+    }
+    if (measured.rows !== rows || seen > widest) setMeasured({ rows, width: Math.max(seen, widest) });
+  });
+  const stripScrolled = () => {
+    const moved = listed !== undefined && (strip.current?.scrollLeft ?? 0) !== (listed.sideways.get(key) ?? 0);
+    scrolled();
+    if (moved) listed.movedSideways();
+  };
+  useLayoutEffect(() => {
+    if (strip.current === null) {
+      root.current?.style.removeProperty('--diff-x');
+      return;
+    }
+    strip.current.scrollLeft = listed?.sideways.get(key) ?? strip.current.scrollLeft;
+    scrolled();
+  }, [range > 0, key]);
+
+  // A click that ends a selection of code is not a click on the row. A drag from a line to the
+  // header clicks the file itself, so the file listens.
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (element === null) return;
+    const events = new AbortController();
+    element.addEventListener('click', (event) => {
+      const selection = document.getSelection();
+      if (lines.current !== null && selection !== null && !selection.isCollapsed && selection.rangeCount > 0
+        && selection.getRangeAt(0).intersectsNode(lines.current)) event.stopPropagation();
+    }, { signal: events.signal });
+    return () => events.abort();
+  }, []);
+
+  const listen = useCallback((element: HTMLDivElement | null) => {
+    lines.current = element;
+    if (element === null) return;
+    const events = new AbortController();
+    const { signal } = events;
+    element.addEventListener('wheel', (event) => {
+      if (strip.current === null || Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
+      strip.current.scrollLeft += event.deltaX;
+      event.preventDefault();
+    }, { signal, passive: false });
+    return () => {
+      lines.current = null;
+      events.abort();
+    };
+  }, []);
+
+  const fileRow = listed?.fileRow === true;
+  const rowElement = () => root.current?.closest<HTMLElement>('li.combine-view__list-item');
+  const focusRow = () => rowElement()?.focus({ preventScroll: true });
+
+  // A press on the strip's scrollbar focuses it and sends no click, and it is hidden from readers.
+  const stripFocused = () => {
+    if (rowElement()) focusRow();
+    else strip.current?.blur();
+  };
+
+  // A drag out of the lines ends in no click here, and leaves the focus on the region.
+  const pressedRegion = () => {
+    if (!fileRow) return;
+    document.addEventListener('mouseup', () => {
+      const element = rowElement();
+      const selection = document.getSelection();
+      // Focusing the row would drop a selection that starts outside it.
+      const outside = selection !== null && !selection.isCollapsed && selection.rangeCount > 0
+        && element?.contains(selection.getRangeAt(0).startContainer) === false;
+      if (!outside && body.current?.contains(document.activeElement)) focusRow();
+    }, { once: true });
+  };
+  // A press focuses what has a tabindex, where a file row's keys don't work, so the row takes it.
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (element === null || !fileRow) return;
+    const events = new AbortController();
+    // In capture, as the buttons stop their clicks. A click made by keys counts no presses.
+    element.addEventListener('click', (event) => {
+      if (event.detail > 0 && element.contains(document.activeElement)) focusRow();
+    }, { capture: true, signal: events.signal });
+    return () => events.abort();
+  }, [fileRow]);
+
+  const toggle = useControl(() => {
+    const next = folded ? 1 : 0;
+    if (listed !== undefined && root.current !== null) {
+      // Elsewhere the focus stays on a button that has it, or WebKit would have none after a click.
+      if (fileRow || document.activeElement !== root.current.querySelector('h3 > button')) focusRow();
+      listed.setSteps(key, next, root.current);
+    } else setOwn({ ...own, files: new Map([[key, next]]) });
+  });
+  const showMore = useControl(() => {
+    if (listed !== undefined && root.current !== null) {
+      // The last step takes the button away, and the focus with it.
+      if (fileRow && left <= STEP_ROWS) focusRow();
+      listed.setSteps(key, steps + 1, root.current);
+    } else setOwn({ ...own, files: new Map([[key, steps + 1]]) });
+  });
+  const markable = listed?.toggleViewed !== undefined;
+  const viewed = markable && isViewed(listed.folds.viewed, node);
+  const mark = useControl(() => {
+    if (root.current === null) return;
+    focusRow();
+    listed?.toggleViewed?.(root.current);
+  });
+  const tabIndex = listed === undefined || listed.active ? undefined : -1;
+  // A file row is folded by its own keys; elsewhere in a list only the button can do it.
+  const headerTabIndex = listed?.fileRow ? -1 : tabIndex;
+
+  const rename = isRename(node);
+  const changed = countsOf(node);
+  const counted = [
+    node.status,
+    changed.additions === undefined ? undefined : `+${changed.additions}`,
+    changed.deletions === undefined ? undefined : `−${changed.deletions}`,
+    node.truncated ? 'partly loaded' : undefined,
+  ];
+  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 80 : 38);
+  const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && two ? 2 : 1)) : Infinity;
+  const [status, additions, deletions, partly] = counted;
+  const section = file?.sections[0];
+
+  return (
+    <div
+      className="combine-view__diff"
+      ref={root}
+      data-layout={columns}
+      data-wrap={wrap ? 'true' : undefined}
+      data-key={key}
+      data-id={file?.id}
+      data-path={node.path || undefined}
+      data-old-id={section?.oldId ?? undefined}
+      data-new-id={section?.newId ?? undefined}
+    >
+      {node.path && (
+        <h3 className="combine-view__diff-header" data-tall={rename && !two ? 'true' : undefined}>
+          <button ref={toggle} type="button" aria-expanded={!folded} aria-label={fileLabel(node, false)}
+            tabIndex={headerTabIndex}>
+            <DiffIcon d={folded ? CHEVRON_FOLDED : CHEVRON_OPEN} />
+            <span className="combine-view__diff-names">
+              <span className="combine-view__diff-name">
+                {rename && two && (
+                  <>
+                    <span className="combine-view__diff-path" title={node.old_path}>
+                      {shortPath(node.old_path!, room)}
+                    </span>
+                    <span className="combine-view__diff-arrow">→</span>
+                  </>
+                )}
+                <span className="combine-view__diff-path" title={node.path}>{shortPath(node.path, room)}</span>
+              </span>
+              {rename && !two && <span className="combine-view__diff-renamed" title={node.old_path}>{`from ${node.old_path}`}</span>}
+            </span>
+            {status && <span className="combine-view__diff-type">{status}</span>}
+            {additions && <span className="combine-view__diff-additions">{additions}</span>}
+            {deletions && <span className="combine-view__diff-deletions">{deletions}</span>}
+            {partly && <span className="combine-view__diff-type">{partly}</span>}
+          </button>
+          {markable && (
+            <button ref={mark} type="button" className="combine-view__diff-viewed" aria-label="Viewed"
+              aria-pressed={viewed} title={viewed ? 'Mark as not viewed' : 'Mark as viewed'} tabIndex={-1}>
+              <ViewedIcon viewed={viewed} />
+            </button>
+          )}
+        </h3>
+      )}
+      {!folded && (
+        <div
+          ref={body}
+          className="combine-view__diff-body"
+          role="region"
+          aria-label={patchLabel(node)}
+          tabIndex={listed === undefined || listed.active ? 0 : -1}
+          data-own={listed === undefined ? 'true' : undefined}
+          onScroll={listed === undefined ? measure : undefined}
+          onMouseDown={pressedRegion}
+          onKeyDown={keys.onKeyDown}
+          onFocus={keys.onFocus}
+          onBlur={keys.onBlur}
+        >
+          {node.patch === '' ? (
+            <>
+              {node.binary ? <div className="combine-view__diff-note"><span>{BINARY_NOTE}</span></div>
+                : <p className="combine-view__empty">No patch text.</p>}
+              {node.truncated && displayRows(parseDiff('', true), columns).map((row, i) => (
+                <Row key={i} row={row} columns={columns} first={false} />
+              ))}
+            </>
+          ) : (
+            <div className="combine-view__diff-lines" ref={listen} style={{ '--diff-digits': digits } as CSSProperties}>
+              {shown === null ? <div style={{ height: estimate }} /> : content}
+            </div>
+          )}
+          {left > 0 && (
+            <button ref={showMore} type="button" tabIndex={tabIndex}
+              className="combine-view__load-more combine-view__diff-more">
+              {`Show ${Math.min(STEP_ROWS, left).toLocaleString('en-US')} more ${left === 1 ? 'line' : 'lines'} (${left.toLocaleString('en-US')} left)`}
+            </button>
+          )}
+        </div>
+      )}
+      {!folded && range > 0 && (
+        <div className="combine-view__diff-scroll" ref={strip} tabIndex={-1} aria-hidden="true" onScroll={stripScrolled}
+          onFocus={stripFocused}>
+          <div style={{ width: `calc(100% + ${range}px)` }} />
+        </div>
+      )}
+    </div>
+  );
+});

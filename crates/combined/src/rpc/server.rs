@@ -122,6 +122,9 @@ const RESULT_REQUESTS_MAX: usize = 4;
 const APPROVALS_MAX: usize = 4;
 /// The time from manifest intake allowed for a known settings or lockfile reread.
 const MANIFEST_HOLD_MAX: Millis = Millis(5_000);
+/// How long a related link, or a clicked row's detail, waits for its space's layout to be read
+/// again.
+const DETAIL_HOLD_MAX: Millis = Millis(5_000);
 /// How long a private approval waits for its space's panel input to settle before it is
 /// withdrawn: a stream of panel changes can't hold it forever.
 const DETAIL_APPROVAL_HOLD_MAX: Millis = Millis(10_000);
@@ -237,6 +240,11 @@ struct ConnState {
     plugins_sent: Option<SpacePlugins>,
     /// The panels of the watched space changed since the connection's last `panels` message.
     panels_stale: bool,
+    /// Why `panels_stale` is set: only the connection's own view of the space changed.
+    panels_view_only: bool,
+    /// The connection's last `panels`, without its request, so a push for its view alone that
+    /// says the same is not sent.
+    panels_sent: Option<Panels>,
     /// The connection's last `panels` message was the loading form, so it is owed another once
     /// the space has loaded.
     panels_loading_sent: bool,
@@ -852,7 +860,10 @@ const DETAIL_HANDLES_MAX: usize = 64;
 
 /// Panel control replies a connection is owed, whether ordered or parked for readiness.
 fn panel_replies(state: &ConnState) -> usize {
-    state.panel_out.len() + state.detail.kinds.len() + state.held_manifests.len()
+    state.panel_out.len()
+        + state.detail.kinds.len()
+        + state.held_manifests.len()
+        + state.detail.held.len()
 }
 
 /// Admitted `request_page` asks, ordinary and private. [`PAGE_REQUESTS_MAX`] bounds them together.
@@ -872,10 +883,48 @@ struct DetailConnection {
     /// the page ask limit with the ordinary lanes; only their order is separate.
     kinds: VecDeque<DetailKindAsk>,
     pages: Vec<DetailPageAsk>,
+    /// Row and related gestures made while the watched space's layout was being read again,
+    /// oldest first. They count against the panel control reply limit.
+    held: VecDeque<HeldDetail>,
+}
+
+struct HeldDetail {
+    gesture: HeldGesture,
+    deadline: Millis,
+}
+
+enum HeldGesture {
+    /// A row already selected: only its detail, and so the receipt, waits.
+    Row {
+        row: SelectDetailRow,
+        receipt: Box<DaemonMessage>,
+    },
+    /// A related link, whose Ref isn't known until it is proved.
+    Related(SelectRelatedDetail),
+}
+
+impl HeldGesture {
+    fn activation(&self) -> (RequestId, &str) {
+        match self {
+            Self::Row { row, .. } => (row.request, &row.space),
+            Self::Related(related) => (related.request, &related.space),
+        }
+    }
+
+    /// The answer to a gesture that opens nothing.
+    fn refusal(self, outcome: DetailOutcome) -> DaemonMessage {
+        match self {
+            Self::Row { row, mut receipt } => {
+                set_detail_outcome(&mut receipt, row.request, outcome);
+                *receipt
+            }
+            Self::Related(related) => related_refusal(related.request),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct DetailSource {
+struct EvaluatedSource {
     incarnation: u64,
     revision: u64,
     manifest: String,
@@ -904,7 +953,7 @@ struct ActiveDetail {
 enum DetailAnchor {
     Row {
         row: SelectDetailRow,
-        source: DetailSource,
+        source: EvaluatedSource,
     },
     Related(RelatedDetailRoute),
 }
@@ -965,7 +1014,7 @@ impl DetailWorld<'_> {
         }
     }
 
-    fn source(&self, space: &SpaceId, row: &SelectDetailRow) -> Option<DetailSource> {
+    fn source(&self, space: &SpaceId, row: &SelectDetailRow) -> Option<EvaluatedSource> {
         self.layouts.authoritative(space)?;
         if !self
             .layouts
@@ -977,7 +1026,7 @@ impl DetailWorld<'_> {
         let (revision, manifest, kind) =
             self.scheduler
                 .detail_source_identity(space, row, self.selections)?;
-        (live_revision == revision).then_some(DetailSource {
+        (live_revision == revision).then_some(EvaluatedSource {
             incarnation: member.number(),
             revision,
             manifest,
@@ -1038,6 +1087,39 @@ fn displace_detail(state: &mut ConnState) {
             );
         }
     }
+}
+
+/// Answers the matching gestures still waiting for a layout reread, before whatever overtook
+/// them: a newer gesture, a change to the selection or the end of the watch.
+fn displace_held(state: &mut ConnState, overtaken: impl Fn(&HeldGesture) -> bool) {
+    for held in std::mem::take(&mut state.detail.held) {
+        if overtaken(&held.gesture) {
+            let answer = held.gesture.refusal(DetailOutcome::Superseded);
+            state.selection_out.push_back(answer);
+        } else {
+            state.detail.held.push_back(held);
+        }
+    }
+}
+
+/// The ordinary Gesture a clicked row makes.
+fn row_selection(row: &SelectDetailRow) -> SetSelection {
+    SetSelection {
+        request: row.request,
+        space: row.space.clone(),
+        key: row.key.clone(),
+        value: row.value.clone(),
+        reason: combine_protocol::SelectionReason::Gesture,
+        expected: None,
+    }
+}
+
+fn related_refusal(request: RequestId) -> DaemonMessage {
+    detail_error(
+        request,
+        ErrorCode::InvalidRequest,
+        "the related link is not a supported Ref in the current detail draw",
+    )
 }
 
 fn same_selection(
@@ -2433,6 +2515,9 @@ impl Server {
     }
 
     fn selection_clear(&mut self, report: AutomaticClear) {
+        if let Some(state) = self.conns.get_mut(&report.connection) {
+            displace_held(state, |held| matches!(held, HeldGesture::Row { .. }));
+        }
         self.mark_panel_watchers(&report.space);
         if let Some(selected) = report.selected_event() {
             self.publish_selected(selected);
@@ -2527,6 +2612,13 @@ impl Server {
     }
 
     fn set_selection(&mut self, conn: ConnectionId, set: SetSelection) {
+        let gesture = set.reason == combine_protocol::SelectionReason::Gesture;
+        if let Some(state) = self.conns.get_mut(&conn) {
+            // A waiting row is selected already, so its receipt goes before any later one.
+            displace_held(state, |held| {
+                gesture || matches!(held, HeldGesture::Row { .. })
+            });
+        }
         if let Some(reply) = self.apply_selection(conn, set) {
             self.queue_selection(conn, reply);
         }
@@ -2672,18 +2764,46 @@ impl Server {
             return;
         }
         if let Some(state) = self.conns.get_mut(&conn) {
+            displace_held(state, |_| true);
             displace_detail(state);
         }
-        let set = SetSelection {
-            request: row.request,
-            space: row.space.clone(),
-            key: row.key.clone(),
-            value: row.value.clone(),
-            reason: combine_protocol::SelectionReason::Gesture,
-            expected: None,
-        };
-        let proof = self.detail_proposal(conn, &space, row, &set);
-        self.apply_detail_selection(conn, set, proof);
+        let set = row_selection(&row);
+        if !self.holds_detail(conn, &space) {
+            let proof = self.detail_proposal(conn, &space, row, &set);
+            let receipt = self.apply_detail_selection(conn, set, proof);
+            return self.queue_selection(conn, receipt);
+        }
+        let deadline = self.clock.now().saturating_add(DETAIL_HOLD_MAX);
+        let receipt = self.apply_detail_selection(conn, set, Err(DetailOutcome::NotReady));
+        let selected = matches!(
+            &receipt,
+            DaemonMessage::DetailRowSelected(DetailRowSelected {
+                outcome: DetailRowSelectedOutcome::Applied { value, .. }
+                    | DetailRowSelectedOutcome::Ignored { value, .. },
+                ..
+            }) if same_selection(&row.value, value)
+        );
+        match self.conns.get_mut(&conn) {
+            Some(state) if selected => state.detail.held.push_back(HeldDetail {
+                gesture: HeldGesture::Row {
+                    row,
+                    receipt: Box::new(receipt),
+                },
+                deadline,
+            }),
+            _ => self.queue_selection(conn, receipt),
+        }
+    }
+
+    /// Whether a detail gesture made now waits. The daemon's own layout write comes back as a
+    /// change to read again, so a good row or link chosen just after any layout change would
+    /// fail its proof.
+    fn holds_detail(&self, conn: ConnectionId, space: &SpaceId) -> bool {
+        self.conns.get(&conn).is_some_and(|state| {
+            state.watch_unanswered.is_none()
+                && state.mcp.is_none()
+                && (self.layouts.rereading(space) || !state.detail.held.is_empty())
+        })
     }
 
     fn select_related_detail(&mut self, conn: ConnectionId, request: SelectRelatedDetail) {
@@ -2691,15 +2811,89 @@ impl Server {
         if !self.begin_detail_selection(conn, request.request, &space) {
             return;
         }
+        if self.holds_detail(conn, &space) {
+            let deadline = self.clock.now().saturating_add(DETAIL_HOLD_MAX);
+            let state = self.conns.get_mut(&conn).expect("holding connection");
+            return state.detail.held.push_back(HeldDetail {
+                gesture: HeldGesture::Related(request),
+                deadline,
+            });
+        }
+        self.apply_related_detail(conn, request);
+    }
+
+    /// Settles, in order, the gestures whose layout has been read again, each against the
+    /// watch, draw and row or link of now, and refuses those that waited too long. Whether it
+    /// answered any.
+    fn settle_held_details(&mut self, now: Millis) -> bool {
+        let mut answered = false;
+        let waiting: Vec<ConnectionId> = self
+            .conns
+            .iter()
+            .filter(|(_, state)| !state.detail.held.is_empty())
+            .map(|(conn, _)| *conn)
+            .collect();
+        for conn in waiting {
+            while let Some(held) = self
+                .conns
+                .get_mut(&conn)
+                .and_then(|state| state.detail.held.pop_front())
+            {
+                let (request, space) = held.gesture.activation();
+                let space = SpaceId(space.to_owned());
+                if now >= held.deadline {
+                    self.queue_selection(conn, held.gesture.refusal(DetailOutcome::NotReady));
+                } else if self.layouts.rereading(&space) {
+                    let state = self.conns.get_mut(&conn).expect("holding connection");
+                    state.detail.held.push_front(held);
+                    break;
+                } else {
+                    match held.gesture {
+                        HeldGesture::Row { row, receipt } => {
+                            self.open_held_row(conn, &space, row, *receipt)
+                        }
+                        HeldGesture::Related(related) => {
+                            match self.selection_refusal(conn, &space) {
+                                Some((code, message)) => {
+                                    self.queue_selection(conn, detail_error(request, code, message))
+                                }
+                                None => self.apply_related_detail(conn, related),
+                            }
+                        }
+                    }
+                }
+                answered = true;
+            }
+        }
+        answered
+    }
+
+    /// Proves a selected row's detail once its wait is over, and answers the gesture.
+    fn open_held_row(
+        &mut self,
+        conn: ConnectionId,
+        space: &SpaceId,
+        row: SelectDetailRow,
+        mut receipt: DaemonMessage,
+    ) {
+        let request = row.request;
+        let set = row_selection(&row);
+        let outcome = match self.detail_proposal(conn, space, row, &set) {
+            Ok(proposal) => {
+                let state = self.conns.get_mut(&conn).expect("checked connection");
+                state.detail.proposal = Some(proposal);
+                DetailOutcome::Opened
+            }
+            Err(outcome) => outcome,
+        };
+        set_detail_outcome(&mut receipt, request, outcome);
+        self.queue_selection(conn, receipt);
+    }
+
+    fn apply_related_detail(&mut self, conn: ConnectionId, request: SelectRelatedDetail) {
+        let space = SpaceId(request.space.clone());
         let Some(destination) = self.prove_related_detail(conn, &space, &request) else {
-            return self.queue_selection(
-                conn,
-                detail_error(
-                    request.request,
-                    ErrorCode::InvalidRequest,
-                    "the related link is not a supported Ref in the current detail draw",
-                ),
-            );
+            return self.queue_selection(conn, related_refusal(request.request));
         };
         // A refused source must not displace even an opening still waiting for the writer.
         displace_detail(self.conns.get_mut(&conn).expect("checked connection"));
@@ -2726,7 +2920,8 @@ impl Server {
             let slots = route.slots();
             self.detail_capacity(conn, &set, DetailAnchor::Related(route), layout_tab, slots)
         })();
-        self.apply_detail_selection(conn, set, proof);
+        let receipt = self.apply_detail_selection(conn, set, proof);
+        self.queue_selection(conn, receipt);
     }
 
     fn prove_related_detail(
@@ -2782,26 +2977,24 @@ impl Server {
         )
     }
 
+    /// Applies the Gesture and proposes the detail it proved. Returns the gesture's answer.
     fn apply_detail_selection(
         &mut self,
         conn: ConnectionId,
         set: SetSelection,
         proof: Result<DetailProposal, DetailOutcome>,
-    ) {
+    ) -> DaemonMessage {
         use combine_protocol::SelectionSetOutcome;
         let request = set.request;
         let requested_value = set.value.clone();
         let reply = match self.apply_selection(conn, set) {
             Some(DaemonMessage::SelectionSet(reply)) => reply,
-            Some(other) => return self.queue_selection(conn, other),
+            Some(other) => return other,
             None => {
-                return self.queue_selection(
-                    conn,
-                    detail_error(
-                        request,
-                        ErrorCode::InvalidRequest,
-                        "selection is not available",
-                    ),
+                return detail_error(
+                    request,
+                    ErrorCode::InvalidRequest,
+                    "selection is not available",
                 )
             }
         };
@@ -2841,15 +3034,12 @@ impl Server {
                 }
             }
         };
-        self.queue_selection(
-            conn,
-            DaemonMessage::DetailRowSelected(DetailRowSelected {
-                request: reply.request,
-                space: reply.space,
-                key: reply.key,
-                outcome,
-            }),
-        );
+        DaemonMessage::DetailRowSelected(DetailRowSelected {
+            request: reply.request,
+            space: reply.space,
+            key: reply.key,
+            outcome,
+        })
     }
 
     fn detail_proposal(
@@ -2923,6 +3113,9 @@ impl Server {
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
+        displace_held(state, |held| {
+            held.activation() == (retire.activation, retire.space.as_str())
+        });
         if state.detail.proposal.as_ref().is_some_and(|proposal| {
             proposal.selection.request == retire.activation
                 && proposal.selection.space == retire.space
@@ -2960,6 +3153,7 @@ impl Server {
     fn end_detail_watch(&mut self, conn: ConnectionId) {
         self.withdraw_detail(conn, false);
         if let Some(state) = self.conns.get_mut(&conn) {
+            displace_held(state, |_| true);
             displace_detail(state);
             state.detail.retired = None;
             if let Some(next) = state.detail.epoch.checked_add(1) {
@@ -3499,6 +3693,8 @@ impl Server {
                 plugins_stale: false,
                 plugins_sent: None,
                 panels_stale: false,
+                panels_view_only: false,
+                panels_sent: None,
                 panels_loading_sent: false,
                 result_offers: BTreeMap::new(),
                 view_emits: BTreeMap::new(),
@@ -3552,6 +3748,7 @@ impl Server {
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
                             state.result_offers.clear();
+                            state.panels_sent = None;
                             state.view_emits.clear();
                         }
                     }
@@ -3716,6 +3913,7 @@ impl Server {
                 state.selection_out.clear();
                 state.detail.kinds.clear();
                 state.detail.pages.clear();
+                state.detail.held.clear();
                 state.page_asks.clear();
                 state.page_asks_due = false;
                 state.result_out.clear();
@@ -3723,6 +3921,7 @@ impl Server {
                 state.plugins_stale = false;
                 state.plugins_sent = None;
                 state.panels_stale = false;
+                state.panels_sent = None;
                 state.panels_loading_sent = false;
                 state.watch_unanswered = None;
                 state.mcp_out.clear();
@@ -4113,6 +4312,7 @@ impl Server {
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
+        displace_held(state, |_| true);
         displace_detail(state);
         state.mcp = Some(link);
         state.management.close();
@@ -5234,13 +5434,15 @@ impl Server {
     }
 
     /// Brings the scheduler's timer forward to the earliest deadline of a parked manifest
-    /// read, which no I/O may ever wake.
+    /// read or detail gesture, which no I/O may ever wake.
     fn arm_manifest_expiry(&mut self) {
         let Some(deadline) = self
             .conns
             .values()
-            .flat_map(|state| &state.held_manifests)
-            .map(|ask| ask.deadline)
+            .flat_map(|state| {
+                let manifests = state.held_manifests.iter().map(|ask| ask.deadline);
+                manifests.chain(state.detail.held.iter().map(|held| held.deadline))
+            })
             .min()
         else {
             return;
@@ -5850,11 +6052,10 @@ impl Server {
 
     /// Appends the built-in events core derived, each to its own space.
     /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
-    /// panels), the space of an open MCP channel and the folder its stamped calls act in, the
-    /// space of an event subscription, or the
-    /// space an open event stream was opened in (which it keeps when its channel follows its
-    /// terminal elsewhere). Every other space's interval and event-triggered runs wait until it
-    /// is used again.
+    /// panels), the space of an open MCP channel and the folder a stamped call of it acted in,
+    /// the space of an event subscription, or the space an open event stream was opened in
+    /// (which it keeps when its channel follows its terminal elsewhere). Every other space's
+    /// interval and event-triggered runs wait until it is used again.
     fn mark_active_spaces(&mut self) {
         let mut active: BTreeSet<SpaceId> = self.terminals.space_ids().into_iter().collect();
         active.extend(self.layouts.watched_spaces().cloned());
@@ -5868,7 +6069,7 @@ impl Server {
             self.conns
                 .values()
                 .filter_map(|state| state.mcp.as_ref())
-                .filter_map(McpLink::stamped_folder),
+                .filter_map(McpLink::visited),
         );
         active.extend(self.delivery.subscribed_spaces().cloned());
         active.extend(self.event_streams.spaces());
@@ -6591,7 +6792,7 @@ impl Server {
         // A space whose announcements changed is pushed its panels: only a change in what a
         // client is shown, never a clock.
         for space in self.scheduler.take_wire_changes() {
-            self.mark_panel_watchers(&space);
+            self.mark_announced(&space);
             self.mark_page_asks(&space);
         }
         for space in self.scheduler.take_page_ends() {
@@ -7680,6 +7881,22 @@ impl Server {
         for conn in self.layouts.subscribers(space) {
             if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
                 state.panels_stale = true;
+                state.panels_view_only = false;
+            }
+        }
+    }
+
+    /// Marks who a space from `take_wire_changes` is owed to: every watcher, or only the
+    /// connections whose own view changed (#345).
+    fn mark_announced(&mut self, space: &SpaceId) {
+        let Some(conns) = self.scheduler.take_client_changes(space) else {
+            return self.mark_panel_watchers(space);
+        };
+        for conn in conns {
+            if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
+                if !std::mem::replace(&mut state.panels_stale, true) {
+                    state.panels_view_only = true;
+                }
             }
         }
     }
@@ -7706,6 +7923,7 @@ impl Server {
                         Err(PanelApiError::SpaceLoading | PanelApiError::UnknownSpace)
                     ) {
                         state.panels_stale = true;
+                        state.panels_view_only = false;
                     }
                 }
                 None => state.panels_loading_sent = false,
@@ -7774,6 +7992,10 @@ impl Server {
                 self.pump_scheduler();
             }
             self.arm_streams();
+            // A held gesture's selection has to be released and its runs dispatched in this pass too.
+            if self.settle_held_details(self.clock.now()) {
+                continue;
+            }
             // Panel calls and answers place and unplace panels, and an unwatch flushes. Run that
             // layout work in this pass, so it is read and written without waiting for another
             // wake.
@@ -7946,7 +8168,8 @@ impl Server {
                 watched.is_some(),
             ) {
                 if let Some(space) = watched {
-                    batch.push(DaemonMessage::Panels(panels_for(
+                    let last = state.panels_sent.take();
+                    let push = panels_for(
                         panel_world,
                         &mut bodies,
                         &mut offered,
@@ -7954,7 +8177,13 @@ impl Server {
                         state,
                         space,
                         None,
-                    )));
+                    );
+                    // The view may have changed only in a panel trimmed from the frame (#345).
+                    // Every other push goes out even unchanged: the app retries a selection
+                    // refused while the space's bindings load on the next `panels`.
+                    if !state.panels_view_only || last.as_ref() != Some(&push) {
+                        batch.push(DaemonMessage::Panels(push));
+                    }
                 }
             }
             if state.plugins_stale && state.watch_unanswered.is_none() && !plugins_answered {
@@ -9092,6 +9321,7 @@ fn panels_for(
         .or_insert_with(|| panels_body(panels, scheduler, settings, space, conn, now));
     offered.push((conn, space.clone(), announced.clone()));
     state.panels_loading_sent = *loading;
+    state.panels_sent = Some(body.clone());
     state.result_offers = body
         .panels
         .iter()
@@ -10350,6 +10580,70 @@ mod tests {
             rig.server.reread_host_trust();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+        }
+
+        /// #345: while a watcher's writer is full it keeps an older offer, so it differs on
+        /// every pass. The other watchers are sent nothing for it.
+        #[tokio::test]
+        async fn a_slow_watcher_pushes_no_unchanged_panels_to_the_others() {
+            fn pass(rig: &mut Rig) -> bool {
+                let marked = rig.server.scheduler.take_wire_changes();
+                for space in &marked {
+                    rig.server.mark_announced(space);
+                }
+                rig.server.flush(rig.server.clock.now());
+                !marked.is_empty()
+            }
+            fn panels(writer: &mut HeldWriter) -> usize {
+                let mut count = 0;
+                while let Ok(command) = writer.queue.try_recv() {
+                    if let WriterCmd::Batch { messages, .. } = command {
+                        count += messages
+                            .iter()
+                            .filter(|message| matches!(message, DaemonMessage::Panels(_)))
+                            .count();
+                    }
+                }
+                count
+            }
+
+            let (mut rig, slow, mut slow_writer, _) = detail_writer_draw().await;
+            let other = rig.connect();
+            let mut other_writer = HeldWriter::attach(&mut rig, other);
+            rig.watch(other, 1);
+            rig.server.queue_layouts();
+            rig.server.flush(rig.server.clock.now());
+            for _ in 0..8 {
+                panels(&mut slow_writer);
+                panels(&mut other_writer);
+                if !pass(&mut rig) {
+                    break;
+                }
+            }
+            panels(&mut slow_writer);
+            panels(&mut other_writer);
+
+            hold_writer(&mut rig, slow, 30);
+            // The selection itself sends every watcher its panels once.
+            rig.select(slow, "7", combine_protocol::SelectionReason::Gesture);
+            pass(&mut rig);
+            panels(&mut other_writer);
+            for _ in 0..3 {
+                // A turn that changes nothing compares the views again.
+                rig.server.scheduler_dirty.insert(rig.space.clone());
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                assert!(pass(&mut rig), "the slow watcher's view differs");
+                assert_eq!(panels(&mut other_writer), 0, "an unchanged list was pushed");
+            }
+
+            // Drained, the slow watcher is sent what it missed, once.
+            assert_eq!(panels(&mut slow_writer), 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(panels(&mut slow_writer), 1);
+            pass(&mut rig);
+            assert_eq!(panels(&mut slow_writer), 0);
+            assert_eq!(panels(&mut other_writer), 0);
         }
 
         fn hold_writer(rig: &mut Rig, owner: ConnectionId, id: u64) {
@@ -11842,6 +12136,506 @@ mod tests {
             assert_eq!(related_held(&rig, owner), accepted);
         }
 
+        /// Starts a layout reread, as the daemon's own layout write does when it comes back
+        /// through the watcher, then chooses `source` as request 3: it waits, unanswered.
+        async fn hold_related(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            writer: &mut HeldWriter,
+            source: &SelectRelatedDetail,
+        ) {
+            settle_writer_idle(rig, writer).await;
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: LAYOUT_FILE.to_owned(),
+            });
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            let before = related_held(rig, owner);
+            writer_related(rig, owner, source, 3);
+            rig.server.settle().await.unwrap();
+            assert_eq!(related_held(rig, owner), before);
+            assert_eq!(rig.server.conns[&owner].detail.held.len(), 1);
+            let answers = drain_writer(writer);
+            assert!(
+                answers.iter().all(|message| !answers_related(message, 3)),
+                "{answers:?}"
+            );
+        }
+
+        fn answers_related(message: &DaemonMessage, request: u64) -> bool {
+            match message {
+                DaemonMessage::DetailRowSelected(reply) => reply.request == RequestId(request),
+                DaemonMessage::Error(error) => error.request == Some(RequestId(request)),
+                _ => false,
+            }
+        }
+
+        #[tokio::test]
+        async fn related_link_waits_for_a_layout_reread() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            hold_related(&mut rig, owner, &mut writer, &source).await;
+            // A second link, wrong whatever the layout says, keeps its place behind the first.
+            let mut absent = source.clone();
+            absent.related.index = 1;
+            writer_related(&mut rig, owner, &absent, 4);
+            finish_writer_reread(&mut rig).await;
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Opened);
+            assert_writer_error(&messages, 4, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "8");
+            let detail = &rig.server.conns[&owner].detail;
+            assert_eq!(
+                detail.active.as_ref().unwrap().selection.request,
+                RequestId(3)
+            );
+            assert!(detail.held.is_empty());
+        }
+
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_is_checked_against_what_it_finds() {
+            for case in ["unplaced", "unreadable", "rewatched", "retired", "too long"] {
+                let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                hold_related(&mut rig, owner, &mut writer, &source).await;
+                let before = related_held(&rig, owner);
+                let now = rig.server.clock.now();
+                match case {
+                    "unplaced" => {
+                        let status = rig.server.layouts.status(&rig.space).unwrap();
+                        let panel = PanelId::new("linked").unwrap();
+                        rig.server
+                            .layouts
+                            .mutate(
+                                owner,
+                                &rig.space,
+                                9,
+                                status.layout_revision,
+                                vec![LayoutOp::RemovePanel { panel, tile: None }],
+                                now,
+                            )
+                            .unwrap();
+                        finish_writer_reread(&mut rig).await;
+                    }
+                    "unreadable" => {
+                        let failed = crate::core::LayoutRead::Failed("transient".to_owned());
+                        rig.server.layouts.apply_read(&rig.space, failed, now);
+                    }
+                    "rewatched" => rig.watch(owner, 9),
+                    "retired" => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::RetireDetailModal(RetireDetailModal {
+                            space: rig.space.0.clone(),
+                            activation: RequestId(3),
+                        }),
+                    )),
+                    _ => {
+                        let state = rig.server.conns.get_mut(&owner).unwrap();
+                        state.detail.held[0].deadline = now;
+                    }
+                }
+                rig.server.settle().await.unwrap();
+                let messages = drain_writer(&mut writer);
+                assert_writer_error(&messages, 3, ErrorCode::InvalidRequest);
+                assert_eq!(related_held(&rig, owner), before, "{case}");
+                let detail = &rig.server.conns[&owner].detail;
+                assert!(detail.held.is_empty(), "{case}");
+                assert!(detail.active.is_none(), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_gives_way_to_a_newer_gesture() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            hold_related(&mut rig, owner, &mut writer, &source).await;
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::SetSelection(SetSelection {
+                    request: RequestId(4),
+                    space: rig.space.0.clone(),
+                    key: "selected_issue".to_owned(),
+                    value: combine_protocol::SelectionJson::new(issue_row(9)["ref"].to_string())
+                        .unwrap(),
+                    reason: combine_protocol::SelectionReason::Gesture,
+                    expected: None,
+                }),
+            ));
+            finish_writer_reread(&mut rig).await;
+            assert_writer_error(&drain_writer(&mut writer), 3, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "9");
+        }
+
+        /// Starts a layout reread and clicks the first row as request 3: the row is selected at
+        /// once, and the answer that would open its detail waits.
+        async fn click_during_reread(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            writer: &mut HeldWriter,
+            result: u64,
+        ) {
+            settle_writer_idle(rig, writer).await;
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: LAYOUT_FILE.to_owned(),
+            });
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            writer_row(rig, owner, 3, result, 0);
+            rig.server.settle().await.unwrap();
+            assert_eq!(related_held(rig, owner).state["selected_issue"]["id"], "7");
+            let answers = drain_writer(writer);
+            assert!(
+                answers.iter().all(|message| !answers_related(message, 3)),
+                "{answers:?}"
+            );
+        }
+
+        /// The activations whose detail the messages open.
+        fn openings(messages: &[DaemonMessage]) -> Vec<RequestId> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    DaemonMessage::DetailModalState(state) if !state.views.is_empty() => {
+                        Some(state.activation)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn row_detail_waits_for_a_layout_reread() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            // Nothing else waits with it.
+            writer_pull(&mut rig, owner, 4, "issues", result);
+            rig.server.settle().await.unwrap();
+            assert!(drain_writer(&mut writer).iter().any(|message| matches!(
+                message, DaemonMessage::PanelResult(reply) if reply.request == RequestId(4)
+            )));
+            finish_writer_reread(&mut rig).await;
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Opened);
+            assert_eq!(openings(&messages), [RequestId(3)]);
+            assert!(rig.server.conns[&owner].detail.held.is_empty());
+        }
+
+        /// The tab named at the click is held to the layout the reread finds.
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_finds_the_detail_panel_in_the_named_tab_or_out_of_it()
+        {
+            let main = || TileId::new("main").unwrap();
+            let other = || TileId::new("t-1").unwrap();
+            for (case, from, to, expected) in [
+                ("moved in", other(), main(), DetailOutcome::Pinned),
+                ("moved out", main(), other(), DetailOutcome::Opened),
+            ] {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                install_inspector(&mut rig);
+                let panel = PanelId::new("inspector").unwrap();
+                let change = |rig: &mut Rig, request: u64, ops: Vec<LayoutOp>| {
+                    let now = rig.server.clock.now();
+                    let revision = rig
+                        .server
+                        .layouts
+                        .status(&rig.space)
+                        .unwrap()
+                        .layout_revision;
+                    rig.server
+                        .layouts
+                        .mutate(owner, &rig.space, request, revision, ops, now)
+                        .unwrap();
+                };
+                change(
+                    &mut rig,
+                    8,
+                    vec![
+                        LayoutOp::AddTab {
+                            new_tab: crate::model::LayoutTabId::new("lt-1").unwrap(),
+                            new_tile: other(),
+                        },
+                        LayoutOp::AddPanel {
+                            panel: panel.clone(),
+                            tile: Some(from.clone()),
+                            activate: true,
+                        },
+                    ],
+                );
+                rig.server.queue_layouts();
+                rig.store
+                    .write_outside(&rig.space, "panels/inspector/panel.json", b"{}".to_vec());
+                let listing = rig.store.list_dir(&rig.space, PANELS_DIR, 100).await;
+                rig.server.apply_lane_outcome(LaneOutcome::Listed {
+                    space: rig.space.clone(),
+                    listing,
+                });
+                read_plugin(&mut rig, "inspector", "inspect@1/detail");
+                settle_writer_idle(&mut rig, &mut writer).await;
+                rig.server.file_changed(FileChange {
+                    space: rig.space.clone(),
+                    path: LAYOUT_FILE.to_owned(),
+                });
+                assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+                let value = issue_row(7)["ref"].to_string();
+                let mut click = SelectDetailRow::new(
+                    RequestId(3),
+                    rig.space.0.clone(),
+                    "selected_issue".to_owned(),
+                    combine_protocol::SelectionJson::new(value).unwrap(),
+                    "issues".to_owned(),
+                    result,
+                    result,
+                    0,
+                    None,
+                );
+                click.layout_tab = Some("main".to_owned());
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::SelectDetailRow(click),
+                ));
+                rig.server.settle().await.unwrap();
+                assert_eq!(rig.server.conns[&owner].detail.held.len(), 1, "{case}");
+                // Left undrained, the writer stays busy and the zero schedule never settles.
+                drain_writer(&mut writer);
+                change(
+                    &mut rig,
+                    9,
+                    vec![LayoutOp::MovePanel {
+                        panel,
+                        from: Some(from),
+                        to_tile: to,
+                        index: 0,
+                    }],
+                );
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                assert_eq!(writer_receipt(&messages, 3).0, expected, "{case}");
+                let opened = expected == DetailOutcome::Opened;
+                assert_eq!(!openings(&messages).is_empty(), opened, "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_is_checked_against_what_it_finds() {
+            for (case, expected) in [
+                ("unplaced", DetailOutcome::StaleSource),
+                ("unreadable", DetailOutcome::NotReady),
+                ("rewatched", DetailOutcome::Superseded),
+                ("unwatched", DetailOutcome::Superseded),
+                ("retired", DetailOutcome::Superseded),
+                ("too long", DetailOutcome::NotReady),
+            ] {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                click_during_reread(&mut rig, owner, &mut writer, result).await;
+                let now = rig.server.clock.now();
+                match case {
+                    "unplaced" => {
+                        let status = rig.server.layouts.status(&rig.space).unwrap();
+                        let panel = PanelId::new("issues").unwrap();
+                        rig.server
+                            .layouts
+                            .mutate(
+                                owner,
+                                &rig.space,
+                                9,
+                                status.layout_revision,
+                                vec![LayoutOp::RemovePanel { panel, tile: None }],
+                                now,
+                            )
+                            .unwrap();
+                        finish_writer_reread(&mut rig).await;
+                    }
+                    "unreadable" => {
+                        let failed = crate::core::LayoutRead::Failed("transient".to_owned());
+                        rig.server.layouts.apply_read(&rig.space, failed, now);
+                    }
+                    "rewatched" => rig.watch(owner, 9),
+                    "unwatched" => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::UnwatchLayout(combine_protocol::UnwatchLayout {}),
+                    )),
+                    "retired" => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::RetireDetailModal(RetireDetailModal {
+                            space: rig.space.0.clone(),
+                            activation: RequestId(3),
+                        }),
+                    )),
+                    _ => {
+                        let state = rig.server.conns.get_mut(&owner).unwrap();
+                        state.detail.held[0].deadline = now;
+                    }
+                }
+                rig.server.settle().await.unwrap();
+                let messages = drain_writer(&mut writer);
+                let (outcome, value) = writer_receipt(&messages, 3);
+                assert_eq!(outcome, expected, "{case}");
+                assert_eq!(serde_json::from_str::<Value>(value).unwrap()["id"], "7");
+                assert!(openings(&messages).is_empty(), "{case}");
+                let detail = &rig.server.conns[&owner].detail;
+                assert!(detail.held.is_empty(), "{case}");
+                assert!(detail.active.is_none(), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_gives_way_to_a_newer_row() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            writer_row(&mut rig, owner, 4, result, 1);
+            rig.server.settle().await.unwrap();
+            // The older row is answered at once: the app sends one selection at a time.
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+            assert!(!messages.iter().any(|message| answers_related(message, 4)));
+            finish_writer_reread(&mut rig).await;
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 4).0, DetailOutcome::Opened);
+            assert_eq!(openings(&messages), [RequestId(4)]);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "8");
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_is_answered_before_a_later_selection() {
+            use combine_protocol::SelectionReason;
+            for (reason, held) in [
+                (SelectionReason::Gesture, "9"),
+                (SelectionReason::Cleared, ""),
+            ] {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                click_during_reread(&mut rig, owner, &mut writer, result).await;
+                let json = |value: String| combine_protocol::SelectionJson::new(value).unwrap();
+                let cleared = reason == SelectionReason::Cleared;
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::SetSelection(SetSelection {
+                        request: RequestId(4),
+                        space: rig.space.0.clone(),
+                        key: "selected_issue".to_owned(),
+                        value: json(if cleared {
+                            "null".to_owned()
+                        } else {
+                            issue_row(9)["ref"].to_string()
+                        }),
+                        reason,
+                        expected: cleared.then(|| json(issue_row(7)["ref"].to_string())),
+                    }),
+                ));
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+                let place = |found: &dyn Fn(&DaemonMessage) -> bool| {
+                    messages.iter().position(found).expect("answered")
+                };
+                assert!(
+                    place(&|message| answers_related(message, 3))
+                        < place(&|message| matches!(
+                            message, DaemonMessage::SelectionSet(reply) if reply.request == RequestId(4)
+                        ))
+                );
+                assert!(openings(&messages).is_empty());
+                let state = related_held(&rig, owner).state;
+                let id = state
+                    .get("selected_issue")
+                    .map_or("", |value| value["id"].as_str().unwrap());
+                assert_eq!(id, held);
+            }
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_ends_with_an_automatic_clear() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            let kind = json!({
+                "version":1, "title":"Title setter", "record":"combine/issue@1", "view":{},
+                "selection":{"sets":"selected_issue","value":"/title","schema":{"type":"string"}}
+            })
+            .to_string();
+            rig.trust.install(Scope::Host, &[
+                ("plugin.json", r#"{"version":1,"name":"titles","release":"1.0.0","kinds":["setter"],"panels":{
+                    "list":{"title":"Titles","kind":"titles@1/setter","loader":"l.js"}}}"#),
+                ("kinds/setter.json", &kind),
+                ("l.js", "export default () => [];"),
+            ]);
+            rig.server.reread_host_trust();
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            // A setter with another schema comes and goes during the wait. It clears the
+            // selection, and leaves the clicked row as provable as it was.
+            read_plugin(&mut rig, "other-setter", "titles@1/list");
+            assert!(related_held(&rig, owner).state.is_empty());
+            rig.server.settle().await.unwrap();
+            let mut messages = drain_writer(&mut writer);
+            rig.store
+                .remove_outside(&rig.space, "panels/other-setter/panel.json");
+            rig.read("other-setter", PanelRead::Missing);
+            finish_writer_reread(&mut rig).await;
+            assert!(rig
+                .server
+                .selections
+                .agrees_on_starter_ref(&rig.space, crate::core::RefKey::Issue));
+            messages.extend(drain_writer(&mut writer));
+            assert!(openings(&messages).is_empty(), "{messages:?}");
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+            let place = |found: &dyn Fn(&DaemonMessage) -> bool| {
+                messages.iter().position(found).expect("sent")
+            };
+            assert!(
+                place(&|message| answers_related(message, 3))
+                    < place(&|message| matches!(message, DaemonMessage::SelectionCleared(_)))
+            );
+        }
+
+        #[tokio::test]
+        async fn details_held_by_a_reread_are_answered_before_the_connection_turns_mcp() {
+            for linked in [false, true] {
+                let (mut rig, owner, mut writer) = if linked {
+                    let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                    hold_related(&mut rig, owner, &mut writer, &source).await;
+                    (rig, owner, writer)
+                } else {
+                    let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                    click_during_reread(&mut rig, owner, &mut writer, result).await;
+                    (rig, owner, writer)
+                };
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::McpOpen(McpOpen {
+                        request: RequestId(4),
+                        caller: combine_protocol::McpCaller {
+                            terminal_id: None,
+                            terminal_socket: None,
+                            cwd: Some(rig.space.0.clone()),
+                            agent_socket: None,
+                            agent_program: None,
+                        },
+                    }),
+                ));
+                assert!(rig.server.conns[&owner].mcp.is_some());
+                assert!(rig.server.conns[&owner].detail.held.is_empty());
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                let place = |found: &dyn Fn(&DaemonMessage) -> bool| {
+                    messages.iter().position(found).expect("answered")
+                };
+                assert!(
+                    place(&|message| answers_related(message, 3))
+                        < place(&|message| matches!(message, DaemonMessage::McpOpened(_)))
+                );
+                if linked {
+                    assert_writer_error(&messages, 3, ErrorCode::InvalidRequest);
+                } else {
+                    assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+                }
+                assert!(openings(&messages).is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_ends_with_its_connection() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            rig.server.handle_event(ConnEvent::Closed(owner));
+            assert!(!rig.server.conns.contains_key(&owner));
+            finish_writer_reread(&mut rig).await;
+            assert!(openings(&drain_writer(&mut writer)).is_empty());
+        }
+
         #[tokio::test]
         async fn related_ref_replacement_anchor_fences_lost_agreement() {
             use crate::core::RefKey;
@@ -11944,11 +12738,9 @@ mod tests {
             }
         }
 
-        #[tokio::test]
-        async fn detail_writer_placed_membership_distinguishes_pending_retained_and_excluded() {
-            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
-            let witness = rig.connect();
-            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+        /// Installs `inspect@1`, whose detail panel follows `selected_issue`, and the contract
+        /// kind it reads. Returns the contract.
+        fn install_inspector(rig: &mut Rig) -> String {
             let setter = json!({
                 "version":1, "title":"Issues", "record":"combine/issue@1", "view":{},
                 "selection":{"sets":"selected_issue","value":"/ref","schema":
@@ -11975,6 +12767,15 @@ mod tests {
             rig.server.reread_host_trust();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+            contract
+        }
+
+        #[tokio::test]
+        async fn detail_writer_placed_membership_distinguishes_pending_retained_and_excluded() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            let contract = install_inspector(&mut rig);
             let id = PanelId::new("inspector").unwrap();
             rig.server
                 .layouts

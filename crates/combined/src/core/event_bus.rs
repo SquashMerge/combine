@@ -730,8 +730,6 @@ struct StatusSlot {
     bucket: TokenBucket,
     /// The latest status not yet appended.
     pending: Option<Option<AgentStatus>>,
-    /// The program of the last status that named one.
-    program: Option<String>,
 }
 
 struct SpaceBus {
@@ -911,6 +909,9 @@ pub struct EventBus {
     host_bytes: usize,
     order: u64,
     layout_seen: BTreeMap<SpaceId, u64>,
+    /// The program of each terminal's last status that named one. It outlives a cleared status
+    /// and a move to another space, and goes with the terminal.
+    programs: BTreeMap<String, String>,
 }
 
 impl EventBus {
@@ -922,6 +923,7 @@ impl EventBus {
             host_bytes: 0,
             order: 0,
             layout_seen: BTreeMap::new(),
+            programs: BTreeMap::new(),
         }
     }
 
@@ -978,6 +980,7 @@ impl EventBus {
                 if let Some(bus) = self.spaces.get_mut(&space) {
                     bus.status.remove(&terminal.0);
                 }
+                self.programs.remove(&terminal.0);
             }
             other => {
                 self.append_built_in(&space, &other, at, ids);
@@ -1351,7 +1354,7 @@ impl EventBus {
     ) -> bool {
         let program = match event {
             BuiltIn::TerminalFinished { terminal, .. } | BuiltIn::TerminalLost { terminal } => {
-                self.program_of(space, terminal)
+                self.programs.get(&terminal.0).cloned()
             }
             _ => None,
         };
@@ -1455,11 +1458,6 @@ impl EventBus {
         }
     }
 
-    fn program_of(&self, space: &SpaceId, terminal: &TermId) -> Option<String> {
-        let slot = self.spaces.get(space)?.status.get(&terminal.0)?;
-        slot.program.clone()
-    }
-
     /// A terminal's `agent.status` changed, as core saw it.
     fn status_changed(
         &mut self,
@@ -1479,12 +1477,14 @@ impl EventBus {
             status,
             ending,
         } = change;
+        let app = |status: &Option<AgentStatus>| status.as_ref()?.app.clone();
+        if let Some(program) = app(&status).or_else(|| app(&previous)) {
+            self.programs.insert(terminal.0.clone(), program);
+        }
         let Some(bus) = self.spaces.get_mut(space) else {
             return;
         };
         let space_token = bus.bucket.available(at.now);
-        let app = |status: &Option<AgentStatus>| status.as_ref()?.app.clone();
-        let program = app(&status).or_else(|| app(&previous));
         let slot = bus
             .status
             .entry(terminal.0.clone())
@@ -1498,11 +1498,7 @@ impl EventBus {
                     at.now,
                 ),
                 pending: None,
-                program: None,
             });
-        if program.is_some() {
-            slot.program = program;
-        }
         if ending {
             slot.pending = None;
             if slot.recorded && slot.appended.is_some() {
@@ -1603,7 +1599,7 @@ impl EventBus {
             return;
         };
         let changed_state = state_change(&slot.appended, &status);
-        let program = slot.program.clone();
+        let program = self.programs.get(&terminal.0).cloned();
         let event = NewEvent {
             topic: "agent.status".to_owned(),
             source: EventSource::Daemon,

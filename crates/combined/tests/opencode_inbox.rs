@@ -22,7 +22,10 @@ use combine_protocol::McpCaller;
 use combined::adapters::inbox::AgentInboxes;
 use combined::model::{AgentSession, InboxTarget};
 use combined::ports::{AgentInbox, InboxOutcome, NoInbox, SessionFacts};
-use combined::testing::{FakeConfig, ShortTempDir};
+use combined::testing::{FakeConfig, ShortTempDir, WireClient, ANSWER_WAIT};
+use daemon_support::{
+    combined_command, wait_until, work_dir, write_daemon_config, DaemonPaths, DaemonProcess,
+};
 use mcp_era::Era;
 use mcp_support::{cwd_caller, tool_result, wire_options, McpWire};
 use panel_support::{PanelServer, PanelServerConfig};
@@ -742,5 +745,78 @@ fn the_password_reaches_only_the_service() {
                 assert!(!text.contains(secret), "{text}");
             }
         }
+    }
+}
+
+/// The real `combined serve`, which finds the service by its own means: from the agents' home it
+/// is given to the file that names it, and from there to the prompt it posts.
+#[test]
+fn the_daemon_process_delivers_to_the_service_its_file_names() {
+    let scratch = ShortTempDir::new();
+    let service = Service::start();
+    let home = scratch.path().join("agents");
+    let state = home.join(".local/state/opencode");
+    fs::create_dir_all(&state).unwrap();
+    write_private(
+        &state.join("service.json"),
+        &StandIn::file(&service.url(), PASSWORD),
+    );
+    let project = work_dir(&scratch);
+    let paths = DaemonPaths::in_scratch(&scratch, "d");
+    let config = write_daemon_config(&scratch, &paths, "fake");
+    let mut command = combined_command(&scratch);
+    command
+        .env("COMBINE_TEST_FAKE_PROJECT", &project)
+        .env("COMBINE_TEST_AGENT_HOME", &home);
+    let mut daemon =
+        DaemonProcess::spawn_command(&scratch, &paths, command, &["serve", "--config"], &config);
+    daemon.wait_ready();
+
+    let open = |program: Option<&str>| {
+        let caller = McpCaller {
+            terminal_id: None,
+            terminal_socket: None,
+            cwd: Some(project.to_str().unwrap().to_owned()),
+            agent_socket: None,
+            agent_program: program.map(str::to_owned),
+        };
+        let mut wire = McpWire::unopened(WireClient::open(daemon.socket()).0);
+        wire.try_open(caller).unwrap();
+        wire
+    };
+    let mut session = open(Some("opencode"));
+    session.send(
+        &json!({"jsonrpc": "2.0", "id": "s", "method": "tools/call", "params": {
+            "name": "subscribe_events",
+            "arguments": {"topics": ["agent/*"]},
+            "_meta": {"ai.opencode/sessionID": SESSION},
+        }}),
+    );
+    let subscribed = tool_result(&session.recv());
+    assert!(!subscribed.is_error, "{subscribed:?}\n{}", daemon.log());
+    assert_eq!(subscribed.body["delivery"], "inbox");
+
+    let ping = json!({"topic": "agent/ping", "payload": {}});
+    assert!(!open(None).tool("emit_event", ping).is_error);
+    assert!(
+        wait_until(ANSWER_WAIT, || daemon.log().lines().any(
+            |line| line.ends_with("route=inbox agent=opencode result=queued")
+        )),
+        "{}",
+        daemon.log()
+    );
+    assert_eq!(service.posts(), 1);
+    let requests = service.requests();
+    let posted = requests.last().unwrap();
+    assert_eq!(
+        posted.line(),
+        format!("POST /api/session/{SESSION}/prompt HTTP/1.1")
+    );
+    assert_eq!(posted.header("authorization"), Some(AUTHORIZATION));
+    let body: Value = serde_json::from_str(&posted.body).unwrap();
+    assert!(body["text"].as_str().unwrap().contains("agent/ping"));
+    let log = daemon.log();
+    for secret in ["SENTINEL", AUTHORIZATION, SESSION, TITLE] {
+        assert!(!log.contains(secret), "{secret}: {log}");
     }
 }

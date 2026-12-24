@@ -5,6 +5,16 @@
     "children": [
       { "node": "diff", "patch": "" },
       {
+        "node": "diff",
+        "patch": "/patch",
+        "path": "/path",
+        "old_path": "/old_path",
+        "status": "/status",
+        "additions": "/additions",
+        "deletions": "/deletions",
+        "binary": "/binary"
+      },
+      {
         "node": "list",
         "item": {
           "node": "diff",

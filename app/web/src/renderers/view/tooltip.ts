@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef } from 'react';
 import { truncateText } from './binder';
-import { viewElementIsLive } from './viewEvents';
+import { focusGivenBack, viewElementIsLive } from './viewEvents';
+import type { FocusTooltip } from './viewEvents';
 
 export const VIEW_TOOLTIP_DELAY_MS = 500;
 export const VIEW_TOOLTIP_MAX_LENGTH = 1000;
@@ -222,7 +223,18 @@ function onKeyDown(event: Event): void {
   clear();
 }
 
+/** What to keep of the focused element's tooltip when a newer draw gives the focus back. */
+export function focusTooltip(element: Element): FocusTooltip {
+  if (active?.trigger === 'focus' && active.element !== undefined) return 'shown';
+  return suppressed !== null && suppressed === resolve(element) ? 'dismissed' : undefined;
+}
+
 function onFocusIn(event: Event): void {
+  const back = focusGivenBack();
+  if (back !== null && back.tooltip !== 'shown') {
+    if (back.tooltip === 'dismissed') suppressed = resolve(event.target);
+    return;
+  }
   if (!keyboard) return;
   suppressed = null;
   const target = event.target;

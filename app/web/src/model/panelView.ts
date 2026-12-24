@@ -10,6 +10,13 @@ export const PANEL_VIEW_VERSION = 1;
 export const PANEL_VIEW_MAX_CHARS = 16_384;
 export const QUERY_MAX_CHARS = 1_024;
 export const ROW_KEY_MAX_CHARS = 512;
+/** A diff's stored folds; the oldest go first. */
+export const FOLDS_MAX_ENTRIES = 200;
+export const FOLDS_MAX_CHARS = 6_144;
+/** A diff's stored viewed marks; the oldest go first. */
+export const VIEWED_MAX_ENTRIES = 500;
+const VIEWED_MARK = /^[0-9a-f]{8}$/;
+const FILE_ID_MAX_CHARS = 300;
 /** The native records table's site; no View node path is this. */
 export const NATIVE_SITE = 'records';
 
@@ -25,8 +32,33 @@ export interface RowPlace {
   left: number;
   /** It was read with the scroll at the very top, which asks for whatever is newest there. */
   top?: true;
+  /** In a list of diffs, the line being read. */
+  line?: LinePlace;
   /** The keys of the rows as then shown. Kept in memory only, never stored. */
   order?: readonly (string | null)[];
+}
+
+/** A line of a diff, and where it sat in the viewport. */
+export interface LinePlace {
+  /** The diff it was read in; a line is never looked for in another. */
+  id: string;
+  side: 'old' | 'new';
+  n: number;
+  section: number;
+  offset: number;
+}
+
+/** What a list of diffs keeps besides its place. */
+export interface DiffView {
+  wrap?: true;
+  /** Set by fold-all: how a file with no entry of its own starts. */
+  all?: 'folded' | 'open';
+  /** The steps open, by path, of files that differ from that; 0 is folded. Oldest first. */
+  folds?: readonly (readonly [string, number])[];
+  /** The marks of the files viewed, which hold for one diff of a file each. Oldest first. */
+  viewed?: readonly string[];
+  /** Whether the tree of files was last shown or hidden by hand. */
+  tree?: 'shown' | 'hidden';
 }
 
 /** What one table or list of a panel keeps. */
@@ -37,6 +69,7 @@ export interface SiteView {
   place: RowPlace | null;
   /** The user has scrolled, pressed, clicked, sorted or filtered it. */
   moved: boolean;
+  diff?: DiffView;
 }
 
 /** Listed pages still coming or the session isn't live | unloaded pages exist | everything is loaded. */
@@ -74,13 +107,50 @@ function finite(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0;
 }
 
+const whole = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+function parseLine(value: unknown): LinePlace | undefined {
+  if (!isObject(value)) return undefined;
+  const { id, side, n, section, offset } = value;
+  if (typeof id !== 'string' || id === '' || id.length > FILE_ID_MAX_CHARS || (side !== 'old' && side !== 'new')
+    || !whole(n) || (section !== undefined && !whole(section))) return undefined;
+  return { id, side, n, section: section ?? 0, offset: finite(offset) };
+}
+
+/** The newest folds that fit. */
+function boundedFolds(folds: DiffView['folds'] & {}): [string, number][] {
+  const kept = folds.slice(-FOLDS_MAX_ENTRIES).map(([path, steps]): [string, number] => [path, steps]);
+  let length = JSON.stringify(kept).length;
+  while (length > FOLDS_MAX_CHARS) length -= JSON.stringify(kept.shift()).length + 1;
+  return kept;
+}
+
+function parseDiffView(value: unknown): DiffView | undefined {
+  if (!isObject(value)) return undefined;
+  const { wrap, all, folds, viewed, tree } = value;
+  const entries = Array.isArray(folds) ? folds.filter((entry): entry is [string, number] => Array.isArray(entry)
+    && entry.length === 2 && typeof entry[0] === 'string' && entry[0] !== '' && whole(entry[1])) : [];
+  const marks = Array.isArray(viewed)
+    ? viewed.filter((mark): mark is string => typeof mark === 'string' && VIEWED_MARK.test(mark)) : [];
+  const diff: DiffView = {
+    ...(wrap === true ? { wrap: true as const } : {}),
+    ...(all === 'folded' || all === 'open' ? { all } : {}),
+    ...(entries.length > 0 ? { folds: boundedFolds(entries) } : {}),
+    ...(marks.length > 0 ? { viewed: marks.slice(-VIEWED_MAX_ENTRIES) } : {}),
+    ...(tree === 'shown' || tree === 'hidden' ? { tree } : {}),
+  };
+  return Object.keys(diff).length === 0 ? undefined : diff;
+}
+
 function parsePlace(value: unknown): RowPlace | null {
   if (!isObject(value)) return null;
   const { key, index, offset, left } = value;
   if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return null;
+  const line = parseLine(value.line);
   return {
     key: typeof key === 'string' ? key : null, index, offset: finite(offset), left: finite(left),
     ...(value.top === true ? { top: true as const } : {}),
+    ...(line === undefined ? {} : { line }),
   };
 }
 
@@ -98,7 +168,9 @@ export function parsePanelView(stored: unknown): { kind: string | null; sites: M
     if (!isObject(raw)) continue;
     const table = isObject(raw.table) ? raw.table : null;
     const place = parsePlace(raw.place);
-    const site = {
+    const diff = parseDiffView(raw.diff);
+    const site: SiteView = {
+      ...(diff === undefined ? {} : { diff }),
       view: parseTableView(table),
       sort: parseSort(raw.sort),
       query: typeof raw.query === 'string' ? raw.query : '',
@@ -110,8 +182,11 @@ export function parsePanelView(stored: unknown): { kind: string | null; sites: M
   return { kind: typeof stored.kind === 'string' ? stored.kind : null, sites };
 }
 
-function storedPlace({ key, index, offset, left, top }: RowPlace): JsonObject {
+function storedPlace({ key, index, offset, left, top, line }: RowPlace): JsonObject {
   const place: JsonObject = { index, offset: Math.round(offset), left: Math.round(left), ...(top ? { top } : {}) };
+  if (line !== undefined && line.id.length <= FILE_ID_MAX_CHARS) {
+    place.line = { ...line, offset: Math.round(line.offset) };
+  }
   return key === null || key.length > ROW_KEY_MAX_CHARS ? place : { key, ...place };
 }
 
@@ -129,6 +204,8 @@ export function serializePanelView(kind: string | null, sites: ReadonlyMap<strin
     if (site.sort !== null) part.sort = { id: site.sort.id, descending: site.sort.descending };
     if (site.query !== '' && site.query.length <= QUERY_MAX_CHARS) part.query = site.query;
     if (site.moved && site.place !== null) part.place = storedPlace(site.place);
+    const diff = parseDiffView(site.diff);
+    if (diff !== undefined) part.diff = { ...diff };
     parts[path] = part;
   }
   const entry = (): JsonObject | null => {
@@ -140,6 +217,10 @@ export function serializePanelView(kind: string | null, sites: ReadonlyMap<strin
   const fits = (value: JsonObject | null): boolean =>
     value === null || JSON.stringify(value).length <= PANEL_VIEW_MAX_CHARS;
   let out = entry();
+  if (fits(out)) return out;
+  // Folds and viewed marks go first, so they never push out a place.
+  for (const part of Object.values(parts)) dropFolds(part);
+  out = entry();
   if (fits(out)) return out;
   for (const part of Object.values(parts)) delete part.place;
   out = entry();
@@ -153,7 +234,34 @@ export function serializePanelView(kind: string | null, sites: ReadonlyMap<strin
     else delete part.table;
   }
   out = entry();
+  if (fits(out)) return out;
+  for (const part of Object.values(parts)) delete part.diff;
+  out = entry();
   return fits(out) ? out : null;
+}
+
+/** Drops the folds and the viewed marks. */
+function dropFolds(part: JsonObject): void {
+  if (!isObject(part.diff)) return;
+  const { folds: _folds, viewed: _viewed, ...diff } = part.diff;
+  if (Object.keys(diff).length > 0) part.diff = diff;
+  else delete part.diff;
+}
+
+/** A stored entry with no diff's folds or viewed marks; null if nothing else was in it, the same object if it had none. */
+export function withoutFolds(entry: JsonObject): JsonObject | null {
+  if (!isObject(entry.sites)) return entry;
+  const sites = emptyDict<JsonObject>();
+  let changed = false;
+  for (const [path, raw] of Object.entries(entry.sites)) {
+    if (!isObject(raw)) continue;
+    const part = { ...raw };
+    changed ||= isObject(part.diff) && (part.diff.folds !== undefined || part.diff.viewed !== undefined);
+    dropFolds(part);
+    if (Object.keys(part).length > 0) sites[path] = part;
+  }
+  if (!changed) return entry;
+  return Object.keys(sites).length === 0 ? null : { ...entry, sites };
 }
 
 /**

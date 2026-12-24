@@ -10,6 +10,7 @@ import { DetailModal } from '../../src/shell/DetailModal';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_A } from '../support/snapshots';
 import { FakeResizeObserver } from '../support/terminalDom';
+import { diffBox, geometry } from '../support/viewGeometry';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -53,6 +54,39 @@ function result(source: DetailView, records: JsonObject[], extra: Record<string,
     result: parseResult({ schema: recordType, records, ...extra })!, appended: zero, linesDropped: zero,
   };
 }
+
+it('32b: keeps the line through wrap in the modal, and starts from the defaults when reopened', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const records = [{ path: 'src/config.ts', patch: widePatch, truncated: false }];
+  const lineHeight = (row: HTMLElement) => (row.closest('[data-wrap]') === null ? 18 : 36);
+  for (let opening = 0; opening < 2; opening += 1) {
+    const modal = renderModal([diff]);
+    const sized = geometry({
+      height: 160, width: 440, line: lineHeight, size: (_index, row) => {
+        const last = row.querySelector('.combine-view__diff-lines')?.lastElementChild as HTMLElement | null | undefined;
+        const box = last == null ? null : diffBox(last, lineHeight);
+        return box === null ? 28 : box.top + box.height;
+      },
+    });
+    await modal.draw(diff, 'diff', records);
+    const wrap = await screen.findByRole('button', { name: 'Wrap long lines' });
+    expect(wrap.getAttribute('aria-pressed')).toBe('false');
+    const list = screen.getByTestId<HTMLDivElement>('view-list');
+    const line = () => list.querySelector<HTMLElement>('.combine-view__diff-row[data-new-line="30"]')!;
+    const settle = () => { for (let pass = 0; pass < 3; pass += 1) sized.notify(); };
+    settle();
+    list.scrollTop = line().getBoundingClientRect().top - 28;
+    fireEvent.scroll(list);
+    settle();
+    expect(line().getBoundingClientRect().top).toBe(28);
+    fireEvent.click(wrap);
+    settle();
+    expect(wrap.getAttribute('aria-pressed')).toBe('true');
+    expect(line().getBoundingClientRect().top).toBe(28);
+    modal.unmount();
+    vi.restoreAllMocks();
+  }
+});
 
 function renderModal(views: readonly DetailView[]) {
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);
@@ -126,13 +160,13 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   fireEvent.keyDown(diffTab, { key: ' ' });
   await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: true }],
     { page: { next_cursor: 'page-2', truncated: false } });
-  expect(await screen.findByText('Patch truncated')).toBeTruthy();
+  expect(await screen.findByText('partly loaded')).toBeTruthy();
   expect(screen.queryByText('Mac checks')).toBeNull();
   expect(screen.getByRole('heading', { name: longTitle })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
   const body = screen.getByTestId('detail-body');
   expect(within(body).getByRole('alert').textContent).toContain(longError);
-  expect(within(body).getByRole('region', { name: 'Patch' }).tabIndex).toBe(0);
+  expect(within(body).getByRole('region', { name: 'Patch: src/config.ts' }).tabIndex).toBe(0);
 
   diff.plugin.announcement = { ...diff.plugin.announcement!, mark: 'current' };
   const currentDiff = { ...diff, state: 'validated', error: null } satisfies DetailView;
@@ -148,10 +182,10 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   await act(async () => modal.port.resultSends.at(-1)!.resolve(result(paged,
     [{ path: 'src/import.ts', patch: '', truncated: false }], { page: { next_cursor: null, truncated: true } }, later)));
   expect(await screen.findByText('src/import.ts')).toBeTruthy();
-  expect(screen.getByText('Patch truncated')).toBeTruthy();
+  expect(screen.getByText('partly loaded')).toBeTruthy();
   fireEvent.click(detailTab);
   await waitFor(() => expect(modal.port.resultSends.at(-1)?.panel).toBe(detail.panel));
-  expect(screen.queryByRole('region', { name: 'Patch' })).toBeNull();
+  expect(screen.queryByRole('region', { name: /^Patch/ })).toBeNull();
   fireEvent.click(diffTab);
   await modal.draw(paged, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: true }],
     { page: { next_cursor: 'page-2', truncated: false } });
@@ -160,6 +194,46 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
     [{ path: 'src/import.ts', patch: '', truncated: false }], { page: { next_cursor: null, truncated: true } }, later)));
   expect(await screen.findByText('src/import.ts')).toBeTruthy();
   expect(modal.port.pageRequests).toHaveLength(1);
+});
+
+it('32a: folds a file in the modal, and names and reaches its Patch region', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const modal = renderModal([diff]);
+  await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: false }]);
+  const header = await screen.findByRole('button', { name: 'src/config.ts' });
+  const body = screen.getByTestId('detail-body');
+  const panel = body.querySelector<HTMLElement>('.data-panel')!;
+  // The list is the modal's one scroller, filling the panel.
+  expect([panel.dataset.fill, body.querySelector<HTMLElement>('[data-testid="view-list"]')!.dataset.fill])
+    .toEqual(['true', 'true']);
+  const region = within(body).getByRole('region', { name: 'Patch: src/config.ts' });
+  expect(region.tabIndex).toBe(0);
+  act(() => region.focus());
+  expect(document.activeElement).toBe(region);
+  fireEvent.click(header);
+  expect(header.getAttribute('aria-expanded')).toBe('false');
+  expect(within(body).queryByRole('region', { name: /^Patch/ })).toBeNull();
+  expect(document.activeElement).toBe(header.closest('li'));
+  fireEvent.click(header);
+  expect(within(body).getByRole('region', { name: 'Patch: src/config.ts' }).tabIndex).toBe(0);
+});
+
+it('32c: Escape from a line returns to its file, and the next Escape closes the modal', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const modal = renderModal([diff]);
+  geometry({ height: 160, width: 440, line: () => 18 });
+  await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: false }]);
+  const region = await screen.findByRole('region', { name: 'Patch: src/config.ts' });
+  act(() => region.focus());
+  fireEvent.keyDown(region, { key: 'ArrowDown' });
+  const line = document.activeElement!;
+  expect(line.getAttribute('aria-label')).toMatch(/^Added, line 1:/);
+  expect(fireEvent.keyDown(line, { key: 'Escape' })).toBe(false);
+  expect(modal.close).not.toHaveBeenCalled();
+  const file = region.closest('li')!;
+  expect(document.activeElement).toBe(file);
+  fireEvent.keyDown(file, { key: 'Escape' });
+  expect(modal.close).toHaveBeenCalledTimes(1);
 });
 
 it('shows ordinary loading, empty and failed-without-result states without approving', async () => {

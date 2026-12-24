@@ -164,7 +164,7 @@ function DrawNode({ node, path, drawing }: {
     case 'diff':
       return (
         <div className="combine-view__diff-node" ref={ref} tabIndex={site.tabIndex}>
-          <ViewDiff patch={node.patch} truncated={node.truncated} />
+          <ViewDiff node={node} path={path} />
         </div>
       );
     case 'text':

@@ -1851,13 +1851,8 @@ fn selected_status_distinguishes_empty_unavailable_unready_and_exhausted() {
     );
     assert!(s.rig.take_runs().is_empty());
     s.rig.sched.seed_selection_counters(&space, 0, 10);
-    s.listing(
-        &space,
-        &[
-            ("selector", EntryKind::Directory),
-            ("detail", EntryKind::Symlink),
-        ],
-    );
+    // Omitted by a complete listing: out of selection, its record kept until it is read.
+    s.listing(&space, &[("selector", EntryKind::Directory)]);
     s.turn(&space, vec![]);
     let unavailable = s
         .rig

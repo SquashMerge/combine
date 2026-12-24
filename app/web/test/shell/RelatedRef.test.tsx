@@ -7,6 +7,7 @@ import { parseDecimalU64 as id } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
 import type { DetailView, PanelSummary, SelectionReply } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
+import { giveBackFocus } from '../../src/renderers/view/viewEvents';
 import type { ViewEvent } from '../../src/renderers/view/viewEvents';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -449,6 +450,17 @@ it('source loss plus newer intent cannot present', async () => {
   expect(app.selection()).toMatchObject({ selected_issue: JSON.stringify(REF) });
   expect(modal()).toBeNull();
   expect(document.activeElement).toBe(tab);
+});
+
+it('focus a newer draw gives back is no newer intent', async () => {
+  const app = await popup(linkedIssue);
+  userInput(linkControl());
+  const owner = app.owners[1]!;
+  act(() => app.old.update([]));
+  act(() => giveBackFocus(screen.getByRole('tab', { name: 'list' })));
+  app.accept(owner);
+  await app.settle(owner);
+  expect(modal()).not.toBeNull();
 });
 
 it('private source retired but no destination is announced', async () => {

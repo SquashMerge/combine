@@ -82,10 +82,14 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | Type | How it's created | What it draws |
 | --- | --- | --- |
 | **Mermaid diagram** | Agent (`show_diagram` or `create_panel`) or `.workspace/panels/` | Mermaid 12.1.0 diagrams rendered with Pele, checked headless by the daemon before display |
-| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with syntax-highlighted fenced code blocks |
+| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with tables, read-only task lists (`- [x]`), clickable `http(s)` URLs and syntax-highlighted fenced code blocks |
 | **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
+
+When an agent updates a Markdown note, the block you are reading stays where it is, and the blocks that changed get a bar on their left for 2 seconds. A note you left at the top stays at the top. Switch tabs or spaces and come back, and the note is where you left it, until you quit the app.
+
+To find text in a Markdown note, click the note and press `Cmd+F` (macOS) or `Ctrl+F` (Linux). Every match is marked, and the search starts from the part you are reading. Press `Enter` for the next match, `Shift+Enter` for the previous one, and `Escape` to close. The search ignores case. If the note changes while you search, the matches are updated and the note doesn't move.
 
 ### Working with tables
 
@@ -116,7 +120,19 @@ Combine ships six built-in starter kinds:
 | `combine@1/pr-list` | Pull request table (ID, Title, State, Author, Assignees, Checks, Review, Updated) | Sets `selected_pr` |
 | `combine@1/pr-detail` | Pull request fields, Markdown body, comments, links | Reads `selected_pr` |
 | `combine@1/checks` | Check runs table (Name, State, Subject, Finished) | Reads `selected_pr` |
-| `combine@1/diff` | Per-file unified diff with collapsible unchanged runs and local paging | Reads `selected_pr` |
+| `combine@1/diff` | Files with their changes, in one or two columns | Reads `selected_pr` |
+
+### Reading a diff
+
+Each file has a header with its path, status and line counts. It stays at the top while you read the file; click it to fold the file. Added, removed and changed lines have their own background and sign (`+`, `−`, `~`), and on a changed line the words that differ are marked. A wide panel shows old and new side by side; a narrow one shows one column.
+
+- **Long diffs:** large files start folded, and an open one shows 500 lines at a time, with a button for more.
+- **Long lines:** scroll them sideways, or turn on **Wrap long lines** in the toolbar.
+- **Changed files:** a wide panel lists the files as a tree beside the diff, and marks the one you are reading. Click a file to go to it. In a narrower panel, open the tree with the **Changed files** button at the left of the toolbar; a very narrow one has no room for it.
+- **Viewed:** press the dot at the right of a file's header or in the tree, or `V` on the file, once you have read it. The file folds and the dot becomes a tick. When the file changes, the tick goes and the file opens again. That includes a rebase onto a `main` that changed the same file. In a popup the ticks last until you quit Combine.
+- **Copying:** select code and copy it. Line numbers and signs are left out, and in two columns you get the side you started on. A long selection holds every line between its ends, folded files too. A line starting with `⋯` stands for lines the diff doesn't have. Select-all also picks up headers and notes, and only the lines near the screen.
+- **Colour:** code is coloured by the file's type. It is added as you reach each part; extremely long lines stay plain, and code that begins partway through a comment or a string can be coloured wrongly.
+- **Coming back:** a panel showing a list of files remembers your place, what you folded or marked viewed, the wrap setting and whether the tree is open.
 
 ### The Plugins screen
 
@@ -329,6 +345,7 @@ A terminal with a subscription has a mark in the rail that says which way events
 | --- | --- | --- |
 | **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions such as **Move panel to…** and **Move tile to…**, retry hosts, settings) |
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
+| **Markdown notes** | `Cmd+F` (macOS) / `Ctrl+F` (Linux) | Find text in the focused note (`Enter` / `Shift+Enter` for the next or previous match, `Escape` to close) |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Layout tabs** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Move along the tabs, then show one |
 | **Layout tabs** | `F2`, `Delete` or `Backspace` | Rename or close the focused tab |
@@ -339,6 +356,16 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |
 | **View tables & lists** | `Escape` | Clear the selection, where the View supports clearing it |
 | **Tables** | `Cmd+C` / `Ctrl+C` | Copy the focused row's visible columns (tab-separated) |
+| **Diffs** | `←` / `→` on a file, or `Enter` / `Space` | Fold or unfold the file |
+| **Diffs** | `V` on a file | Mark the file viewed, or not |
+| **Changed files** | `↑` / `↓` / `Home` / `End` | Move through the tree |
+| **Changed files** | `→` / `←` | Open or close a folder, or go into it or out to it |
+| **Changed files** | `Enter` / `Space` | Go to the file, or open or close the folder |
+| **Changed files** | `V` | Mark the file viewed, or not |
+| **Diffs** | `Tab`, then `↓` or `↑` | Go into the file's lines |
+| **Diffs** | `↑` / `↓` / `Home` / `End` on a line | Move by line |
+| **Diffs** | `←` / `→` on a line | Scroll long lines sideways |
+| **Diffs** | `Escape` on a line | Go back to the file (a popup stays open) |
 | **Detail popup** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Switch tabs (**Detail**, **Checks**, **Diff**) |
 | **Dialogs & popups** | `Escape` | Close the active dialog, picker, palette or detail popup |
 | **Terminals (macOS)** | `Cmd+V` or `Ctrl+V` | Paste an image from the clipboard into the host terminal folder when no plain text is on the clipboard |

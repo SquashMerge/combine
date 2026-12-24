@@ -1278,19 +1278,22 @@ li[data-dimmed="true"] > .terminal-entry .name {
   overflow-wrap: anywhere;
 }
 
+.detail-modal-body:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+
 .detail-modal-body > .data-panel {
+  flex: 0 0 auto;
   height: auto;
   overflow: visible;
 }
 
-.detail-modal-body .combine-view__diff-body {
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-}
-
-.detail-modal-body .combine-view__diff-code {
-  white-space: pre;
-  overflow-wrap: normal;
+/* A list of files is the one scroller; the panel scrolls only when a long alert leaves no room. */
+.detail-modal-body > .data-panel[data-fill] {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
 }
 
 .detail-approval-backdrop .approve-sheet {

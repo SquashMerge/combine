@@ -368,6 +368,19 @@ type BoundLink = { node: 'link'; label: string } & (
   | { url?: never; optional?: never; related_ref?: never }
 );
 
+export interface BoundDiff {
+  node: 'diff';
+  patch: string;
+  truncated?: true;
+  path?: string;
+  old_path?: string;
+  status?: string;
+  additions?: number;
+  deletions?: number;
+  binary?: true;
+  on?: BoundOn;
+}
+
 export type BoundNode = (
   | { node: 'stack' | 'row'; children: BoundNode[]; on?: BoundOn }
   | {
@@ -382,7 +395,7 @@ export type BoundNode = (
   | { node: 'table'; paging: Paging; columns: BoundColumn[]; rows: BoundRow[] }
   | { node: 'fields'; fields: { label: string; value: BoundNode }[]; on?: BoundOn }
   | { node: 'markdown'; text: string; on?: BoundOn }
-  | { node: 'diff'; patch: string; truncated?: true; on?: BoundOn }
+  | BoundDiff
   | { node: 'text' | 'badge'; text: string; tone: Tone; on?: BoundOn }
   | { node: 'chips'; texts: string[]; on?: BoundOn }
   | { node: 'time'; format: TimeFormat; text: string; on?: BoundOn }
@@ -893,16 +906,53 @@ function bindTime(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
   return withTooltip(withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
 }
 
+/** An optional `diff` member's value. Absent and null are both `undefined`. */
+function diffValue<T>(
+  run: Run,
+  ctx: Context,
+  node: { [name: string]: unknown },
+  name: string,
+  accepts: (value: unknown) => value is T,
+  message: string,
+): T | undefined {
+  if (member(node, name) === undefined) return undefined;
+  const tokens = pointerCached(run, needString(node, name));
+  const value = walk(ctx.value, tokens);
+  if (value === undefined || value === null) return undefined;
+  if (!accepts(value)) throw stop([...ctx.path, ...tokens], message);
+  return value;
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string';
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
 function bindDiff(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundNode {
   const tokens = pointerCached(run, needString(node, 'patch'));
   const value = walk(ctx.value, tokens);
   if (value !== undefined && value !== null && typeof value !== 'string') {
     throw stop([...ctx.path, ...tokens], 'must be a string or null');
   }
-  const bound: { node: 'diff'; patch: string; truncated?: true } = { node: 'diff', patch: value ?? '' };
+  const bound: BoundDiff = { node: 'diff', patch: value ?? '' };
   if (member(node, 'truncated') !== undefined
     && walk(ctx.value, pointerCached(run, needString(node, 'truncated'))) === true) {
     bound.truncated = true;
+  }
+  for (const name of ['path', 'old_path', 'status'] as const) {
+    const text = diffValue(run, ctx, node, name, isText, 'must be a string or null');
+    if (text !== undefined) bound[name] = text;
+  }
+  for (const name of ['additions', 'deletions'] as const) {
+    const count = diffValue(run, ctx, node, name, isCount, 'must be a number, 0 or more');
+    if (count !== undefined) bound[name] = count;
+  }
+  if (member(node, 'binary') !== undefined
+    && walk(ctx.value, pointerCached(run, needString(node, 'binary'))) === true) {
+    bound.binary = true;
   }
   const tooltip = bindTooltip(run, ctx, node);
   return withTooltip(withOn(bound, bindOn(run, ctx, member(node, 'on'))), tooltip);
