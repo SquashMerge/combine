@@ -614,8 +614,9 @@ export function App({
   const drawnTab = useRef<{ space: string; session: number; tab: string; label: string } | null>(null);
   // State, not a ref: a reply can follow the layout that holds the change, with nothing else to draw.
   const [pendingTabFocus, setPendingTabFocus] = useState<TabFocus | null>(null);
-  // The tabs this window asked to close: their going is no news to it.
-  const closedHere = useRef(new Set<string>());
+  // The tabs this window asked each space to close and hasn't seen gone: their going is no news to
+  // it. By space, since every space may have a `main`.
+  const closedHere = useRef(new Map<string, Set<string>>());
   const closedWithTab = useRef(new Map<string, ClosedWithTab>());
   const [renamingTab, setRenamingTab] = useState<{ space: string; tab: string } | null>(null);
   // The tab whose new name is sent and unanswered.
@@ -1354,11 +1355,16 @@ export function App({
     if (shown === undefined) return;
     const before = drawnTab.current;
     const label = layoutTabLabel(shown, index);
+    const sent = closedHere.current.get(selectedId);
+    const ours = before !== null && sent?.has(before.tab) === true;
+    for (const tab of sent ?? []) {
+      if (!live.tabs.some((candidate) => candidate.id === tab)) sent?.delete(tab);
+    }
     drawnTab.current = { space: selectedId, session: layout.layoutSession, tab: shownTabId, label };
     if (before === null || before.session !== layout.layoutSession) return;
     if (live.tabs.some((tab) => tab.id === before.tab)) return;
     endTabChoices();
-    setTabNotice(closedHere.current.has(before.tab)
+    setTabNotice(ours
       ? null
       : { space: selectedId, text: `${before.label} was closed in another window or by a file change. Showing ${label}.` });
   }, [layout.snapshot, layout.layoutSession, selectedId, shownTabId, endTabChoices]);
@@ -1470,7 +1476,8 @@ export function App({
     const { tabs, index, target } = editable;
     const neighbour = tabs[index + 1] ?? tabs[index - 1];
     const id = spaceKeyId(space);
-    closedHere.current.add(tab);
+    const sent = closedHere.current.get(id) ?? new Set<string>();
+    closedHere.current.set(id, sent.add(tab));
     setPanelActionError(null);
     layout.closeTab(tab, holds, {
       onApplied: () => {
@@ -1480,7 +1487,7 @@ export function App({
         setPendingTabFocus({ space: id, tab: neighbour.id, how: inside ? 'label' : 'if-nowhere' });
       },
       onRefused: (message) => {
-        closedHere.current.delete(tab);
+        sent.delete(tab);
         reportTabError(space, `close ${layoutTabLabel(target, index)}`, message);
       },
     });

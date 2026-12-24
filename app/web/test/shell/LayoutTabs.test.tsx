@@ -118,6 +118,17 @@ describe('LayoutTabs: the strip', () => {
     expect(fireEvent.keyDown(label('Review'), { key: 'Enter' })).toBe(true);
   });
 
+  it('a repeated Enter on a close button or New tab clicks nothing', () => {
+    const repeated = (element: Element) => fireEvent.keyDown(element, { key: 'Enter', repeat: true });
+    draw();
+    expect(repeated(closeOf('Review'))).toBe(false);
+    expect(repeated(add())).toBe(false);
+    expect(fireEvent.keyDown(add(), { key: 'Enter' })).toBe(true);
+    cleanup();
+    draw({ tabs: [tab('main')], shown: 'main' });
+    expect(repeated(add())).toBe(false);
+  });
+
   it('at 16 tabs New tab is disabled and says why', () => {
     const tabs = Array.from({ length: 16 }, (_, i) => tab(`t${i}`));
     draw({ tabs, shown: 't0' });

@@ -21,6 +21,14 @@ export function layoutTabElement(tab: string): HTMLElement | null {
   return [...labels].find((label) => label.dataset.layoutTab === tab) ?? null;
 }
 
+/**
+ * A held Enter clicks a button again and again, and here each click hands the focus on: to a label
+ * and its terminal, or to New tab, which would add a tab each time. Only the first press counts.
+ */
+function ignoreRepeatedEnter(event: KeyboardEvent): void {
+  if (event.key === 'Enter' && event.repeat) event.preventDefault();
+}
+
 interface RenameFieldProps {
   name: string;
   /** The tab's place, which an empty name goes back to. */
@@ -138,11 +146,8 @@ export function LayoutTabs({
   const tabbed = keepTabs || showsTabs(tabs, renaming);
 
   function onLabelKey(event: KeyboardEvent, tab: string, index: number): void {
-    // A repeated Enter would click the label it has just been given the focus by, and reach a terminal.
-    if (event.key === 'Enter' && event.repeat) {
-      event.preventDefault();
-      return;
-    }
+    ignoreRepeatedEnter(event);
+    if (event.defaultPrevented) return;
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const to = {
       ArrowLeft: (index + tabs.length - 1) % tabs.length,
@@ -213,7 +218,8 @@ export function LayoutTabs({
                         title={lockedTitle ?? 'Close tab'}
                         disabled={locked}
                         tabIndex={tab.id === stop ? 0 : -1}
-                        onClick={(event) => onClose(tab.id, event.detail === 0 ? 'key' : 'pointer')}
+                        onKeyDown={ignoreRepeatedEnter}
+                      onClick={(event) => onClose(tab.id, event.detail === 0 ? 'key' : 'pointer')}
                       >
                         ×
                       </button>
@@ -232,6 +238,7 @@ export function LayoutTabs({
         aria-label="New tab"
         title={addTitle}
         disabled={locked || (tabbed && full)}
+        onKeyDown={ignoreRepeatedEnter}
         // The press leaves the focus in a rename field: ending the rename on the press could move
         // the button away before the click.
         onMouseDown={(event) => {

@@ -1102,4 +1102,20 @@ describe('App layout tabs: the strip', () => {
       'Tab 1 was closed in another window or by a file change. Showing Review.', 'no room',
     ]);
   });
+
+  it('closing `main` here hides no notice when another space\'s `main` is closed elsewhere', async () => {
+    const app = await mountApp({ tabs: [layoutTab('main', tile('t1')), REVIEW] });
+    await press(closeTabButton('Tab 1'));
+    await reply(app, [REVIEW]);
+    expect(notices()).toEqual([]);
+    await press(screen.getByRole('button', { name: 'beta' }));
+    await waitFor(() => expect(app.layoutPort.calls.filter((call) => call.kind === 'watch')).toHaveLength(2));
+    const beta = async (tabs: LayoutTab[], revision: string) => {
+      act(() => app.layoutPort.push(HOST_A, { ...layoutOf(tabs, revision), space: BETA }));
+      await act(async () => {});
+    };
+    await beta([layoutTab('main', tile('b1')), layoutTab('lt-9', tile('b2'))], '1');
+    await beta([layoutTab('lt-9', tile('b2'))], '2');
+    expect(notices()).toEqual(['Tab 1 was closed in another window or by a file change. Showing Tab 1.']);
+  });
 });
