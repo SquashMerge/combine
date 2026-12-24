@@ -450,6 +450,7 @@ fn holds_are_checked_in_order() {
         typable: false,
         held: true,
         busy: true,
+        unsaved: true,
     };
     let mut unbound = thread.clone();
     unbound.agent = None;
@@ -479,6 +480,8 @@ fn holds_are_checked_in_order() {
     facts.held = false;
     assert_eq!(hold(&thread, facts, late - 1), Some(Hold::Busy));
     facts.busy = false;
+    assert_eq!(hold(&thread, facts, late - 1), Some(Hold::NotSaved));
+    facts.unsaved = false;
     assert_eq!(hold(&thread, facts, late - 1), None);
     facts.presence = PanelPresence::Away;
     assert_eq!(hold(&sent(), facts, late), None, "nothing is queued");
@@ -493,4 +496,108 @@ fn an_in_flight_message_loads_as_unsure() {
     restore_thread(&mut loaded);
     assert_eq!(deliveries(&loaded, 1), vec![Delivery::Unsure]);
     assert!(request(&loaded, 1).reached);
+}
+
+#[test]
+fn a_send_that_names_a_terminal_counts_the_queue_as_new() {
+    let later = 100 + HELD_MAX_AGE_MS;
+    let mut thread = asked();
+    add_request(&mut thread, 2, "again", Some(agent("a")), later).unwrap();
+    assert_eq!(oldest_queued(&thread), Some(later));
+
+    let mut unnamed = asked();
+    add_request(&mut unnamed, 2, "again", None, later).unwrap();
+    assert_eq!(oldest_queued(&unnamed), Some(100));
+    release(&mut unnamed, &[], agent("a"), later).unwrap();
+    assert_eq!(oldest_queued(&unnamed), Some(later));
+}
+
+/// The IDs `take_prompt` picks, in order, for a prompt of at most `max` bytes.
+fn taken(thread: &Thread, max: usize) -> Vec<u64> {
+    let batch = take_prompt(&mut thread.clone(), "Flow", max).unwrap();
+    batch.sends.iter().map(|(id, _)| *id).collect()
+}
+
+#[test]
+fn a_prompt_takes_the_oldest_first_and_stops_at_what_doesnt_fit() {
+    let mut thread = asked();
+    add_request(&mut thread, 2, "second", None, 90).unwrap();
+    assert_eq!(taken(&thread, PROMPT_MAX), vec![2, 1]);
+
+    // A pick queues both at one time: they keep the order they were written in.
+    release(&mut thread, &[], agent("b"), 500).unwrap();
+    assert_eq!(taken(&thread, PROMPT_MAX), vec![2, 1]);
+
+    let mut thread = asked();
+    add_request(&mut thread, 2, &"x".repeat(2000), None, 110).unwrap();
+    add_request(&mut thread, 3, "small", None, 120).unwrap();
+    assert_eq!(taken(&thread, 1000), vec![1]);
+}
+
+#[test]
+fn an_answer_to_a_question_during_a_send_counts_as_reached() {
+    let mut thread = asked();
+    send(&mut thread);
+    let mut question = answer_of(ResponsePhase::NeedsReply, &[1]);
+    // Another agent's answer proves nothing about the send.
+    question.by = Some(agent("b"));
+    respond(&mut thread, &question, 200).unwrap();
+    assert!(!request(&thread, 1).reached);
+    answer_question(&mut thread, 1, "the first", None, 210).unwrap();
+    assert!(request(&thread, 1).reached);
+    finish_send(&mut thread, 1, 0, SendOutcome::NotTyped);
+    respond(&mut thread, &answer_of(ResponsePhase::Start, &[1]), 220).unwrap();
+}
+
+#[test]
+fn only_the_bound_instance_proves_delivery_and_the_author_is_kept() {
+    let mut thread = asked();
+    send(&mut thread);
+    let mut reply = answer_of(ResponsePhase::Reply, &[1]);
+    reply.by = Some(ThreadAgent {
+        instance: "two".to_owned(),
+        ..agent("a")
+    });
+    respond(&mut thread, &reply, 200).unwrap();
+    assert_eq!(deliveries(&thread, 1), vec![Delivery::Sending]);
+    let Some(ThreadMessage::Agent { by, .. }) = request(&thread, 1).messages.last() else {
+        panic!("the reply is kept");
+    };
+    assert_eq!(by, &reply.by);
+
+    reply.by = Some(agent("a"));
+    respond(&mut thread, &reply, 210).unwrap();
+    assert_eq!(deliveries(&thread, 1), vec![Delivery::Sent]);
+}
+
+#[test]
+fn an_answer_names_each_request_once() {
+    let mut thread = sent();
+    let before = thread.clone();
+    assert_eq!(
+        respond(&mut thread, &answer_of(ResponsePhase::Reply, &[1, 1]), 200),
+        Err(ThreadRefusal::Repeated(1))
+    );
+    assert_eq!(thread, before);
+}
+
+#[test]
+fn an_unusable_file_is_reported_without_its_text() {
+    let secret = "a private question";
+    let mut thread = empty();
+    add_request(&mut thread, 1, secret, None, 10).unwrap();
+    let text = String::from_utf8(encode_thread(&thread)).unwrap();
+    for bad in [
+        text.replace(&format!("\"{secret}\""), &format!("{{\"{secret}\":1}}")),
+        text.replace("\"queued\"", &format!("\"{secret}\"")),
+    ] {
+        let why = decode_thread(bad.as_bytes()).unwrap_err();
+        assert!(
+            why.starts_with("it doesn't parse (line 1, column "),
+            "{why}"
+        );
+        assert!(!why.contains("private"), "{why}");
+    }
+    let newer = br#"{"version":2,"shape":"new"}"#;
+    assert_eq!(decode_thread(newer).unwrap_err(), "version 2 is unknown");
 }

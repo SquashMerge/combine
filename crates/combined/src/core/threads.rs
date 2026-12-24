@@ -39,6 +39,8 @@ pub enum ThreadRefusal {
     Text(String),
     /// A question names more than one request.
     OneQuestion,
+    /// An answer names a request more than once.
+    Repeated(u64),
 }
 
 impl fmt::Display for ThreadRefusal {
@@ -56,6 +58,7 @@ impl fmt::Display for ThreadRefusal {
             ThreadRefusal::ThreadFull => f.write_str("the panel's thread is full"),
             ThreadRefusal::Text(why) => f.write_str(why),
             ThreadRefusal::OneQuestion => f.write_str("a question names exactly one request"),
+            ThreadRefusal::Repeated(id) => write!(f, "request {id} is named twice"),
         }
     }
 }
@@ -108,6 +111,8 @@ pub enum Hold {
     Old,
     Blocked,
     Busy,
+    /// The last try to store the messages as being sent failed, so they weren't typed.
+    NotSaved,
 }
 
 /// What a hold is computed from.
@@ -124,6 +129,8 @@ pub struct HoldFacts<'a> {
     pub held: bool,
     /// The terminal's send slot is taken.
     pub busy: bool,
+    /// The thread's file couldn't be written when last needed, and still isn't.
+    pub unsaved: bool,
 }
 
 /// The messages that become one prompt, as request and message index.
@@ -131,6 +138,11 @@ pub struct HoldFacts<'a> {
 pub struct Batch {
     pub sends: Vec<(u64, usize)>,
     pub prompt: String,
+}
+
+#[derive(Deserialize)]
+struct Versioned {
+    version: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,12 +163,22 @@ pub fn encode_thread(thread: &Thread) -> Vec<u8> {
 
 /// The thread in a file's bytes, or why there is none.
 pub fn decode_thread(bytes: &[u8]) -> Result<Thread, String> {
-    let stored: Stored<Thread> =
-        serde_json::from_slice(bytes).map_err(|error| format!("it doesn't parse ({error})"))?;
-    if stored.version != VERSION {
-        return Err(format!("version {} is unknown", stored.version));
+    let Versioned { version } = serde_json::from_slice(bytes).map_err(unparsed)?;
+    if version != VERSION {
+        return Err(format!("version {version} is unknown"));
     }
+    let stored: Stored<Thread> = serde_json::from_slice(bytes).map_err(unparsed)?;
     Ok(stored.thread)
+}
+
+/// Where a file stops parsing, and nothing of its text: a parser's message can quote the
+/// user's or an agent's words, and this one is logged.
+fn unparsed(error: serde_json::Error) -> String {
+    format!(
+        "it doesn't parse (line {}, column {})",
+        error.line(),
+        error.column()
+    )
 }
 
 /// Takes in a thread read from disk: a send that was in flight may have typed its message.
@@ -287,6 +309,11 @@ pub fn respond(
     if response.phase == ResponsePhase::NeedsReply && response.requests.len() != 1 {
         return Err(ThreadRefusal::OneQuestion);
     }
+    let mut named = response.requests.clone();
+    named.sort_unstable();
+    if let Some(twice) = named.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(ThreadRefusal::Repeated(twice[0]));
+    }
     let at = response
         .requests
         .iter()
@@ -385,7 +412,7 @@ pub fn finish_send(thread: &mut Thread, id: u64, index: usize, outcome: SendOutc
 
 /// When the oldest message that waits to be sent was queued; `None` when none waits.
 pub fn oldest_queued(thread: &Thread) -> Option<u64> {
-    waiting(thread).map(|(queued_ms, _, _)| queued_ms).min()
+    waiting(thread).map(|(queued_ms, ..)| queued_ms).min()
 }
 
 /// Why the thread's queued messages wait, the first reason that holds; `None` when none is
@@ -410,18 +437,21 @@ pub fn hold(thread: &Thread, facts: HoldFacts<'_>, now_ms: u64) -> Option<Hold> 
     if status.state == AgentState::Blocked || facts.held {
         return Some(Hold::Blocked);
     }
-    facts.busy.then_some(Hold::Busy)
+    if facts.busy {
+        return Some(Hold::Busy);
+    }
+    facts.unsaved.then_some(Hold::NotSaved)
 }
 
 /// Marks the oldest queued messages that fit one prompt of `max_bytes` as being sent, and
 /// builds that prompt. `title` is the panel's.
 pub fn take_prompt(thread: &mut Thread, title: &str, max_bytes: usize) -> Option<Batch> {
-    let mut queue: Vec<(u64, u64, usize)> = waiting(thread).collect();
+    let mut queue: Vec<(u64, u64, u64, usize)> = waiting(thread).collect();
     queue.sort_unstable();
     let mut sends: Vec<(u64, usize)> = Vec::new();
     let mut lines = String::new();
     let mut prompt = String::new();
-    for (_, id, index) in queue {
+    for (_, _, id, index) in queue {
         let Some(request) = thread.requests.iter().find(|request| request.id == id) else {
             continue;
         };
@@ -497,10 +527,10 @@ fn queued(text: &str, now_ms: u64) -> ThreadMessage {
     }
 }
 
-/// Binds the thread to `agent`, when it names one. A new agent takes the whole queue, as if
-/// it were queued now.
+/// Binds the thread to `agent`, when it names one. Naming one is the user's click, so the
+/// whole queue counts as queued now, for the same agent too.
 fn bind(thread: &mut Thread, agent: Option<ThreadAgent>, now_ms: u64) {
-    if agent.is_some() && agent != thread.agent {
+    if agent.is_some() {
         thread.agent = agent;
         refresh_queued(thread, now_ms);
     }
@@ -599,8 +629,9 @@ fn make_room(thread: &mut Thread, keep: &[u64]) -> bool {
     }
 }
 
-/// The queued messages of unfinished requests, as `(queued_ms, request, message index)`.
-fn waiting(thread: &Thread) -> impl Iterator<Item = (u64, u64, usize)> + '_ {
+/// The queued messages of unfinished requests, as `(queued_ms, at_ms, request, message
+/// index)`: their order in the queue, which `at_ms` keeps after a pick.
+fn waiting(thread: &Thread) -> impl Iterator<Item = (u64, u64, u64, usize)> + '_ {
     thread
         .requests
         .iter()
@@ -612,10 +643,11 @@ fn waiting(thread: &Thread) -> impl Iterator<Item = (u64, u64, usize)> + '_ {
                 .enumerate()
                 .filter_map(|(index, message)| match message {
                     ThreadMessage::User {
+                        at_ms,
                         queued_ms,
                         delivery: Delivery::Queued,
                         ..
-                    } => Some((*queued_ms, request.id, index)),
+                    } => Some((*queued_ms, *at_ms, request.id, index)),
                     _ => None,
                 })
         })

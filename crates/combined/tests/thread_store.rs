@@ -7,6 +7,7 @@ mod daemon_support;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{add_request, encode_thread, sha256_hex};
@@ -110,4 +111,42 @@ fn jobs_run_in_order_and_drain() {
     store.remove(&kept.space, &kept.panel);
     drop(store);
     assert!(!root.join(kept.space.sha256_hex()).exists());
+}
+
+#[tokio::test]
+async fn a_failed_write_is_tried_again_until_it_lands() {
+    let scratch = ShortTempDir::new();
+    let root = scratch.path().join("threads");
+    let mut kept = thread("kept");
+    let store = FsThreadStore::new(root.clone());
+    store.put(&kept);
+    assert!(store.stored(&kept.space, "kept").await);
+    let folder = root.join(kept.space.sha256_hex());
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+
+    kept.requests[0].updated_ms = 2;
+    store.put(&kept);
+    kept.requests[0].updated_ms = 3;
+    store.put(&kept);
+    assert!(!store.stored(&kept.space, "kept").await);
+    assert_eq!(
+        FsThreadStore::new(root.clone()).load()[0].requests[0].updated_ms,
+        10
+    );
+    let recovered = store.recovered(&kept.space, "kept");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), recovered)
+        .await
+        .unwrap();
+    assert!(store.stored(&kept.space, "kept").await);
+    assert_eq!(FsThreadStore::new(root.clone()).load(), vec![kept.clone()]);
+
+    // What still fails when the store is dropped gets one more try.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    kept.requests[0].updated_ms = 4;
+    store.put(&kept);
+    assert!(!store.stored(&kept.space, "kept").await);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(store);
+    assert_eq!(FsThreadStore::new(root).load(), vec![kept]);
 }
