@@ -347,7 +347,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const firstItem = drawnItems[0];
   const itemSuffix = firstItem === undefined ? undefined : `/items/${firstItem.index}/item`;
   const itemPath = firstItem?.child.props.path;
-  const siteKey = itemSuffix !== undefined && typeof itemPath === 'string' && itemPath.endsWith(itemSuffix)
+  const rowsKey = itemSuffix !== undefined && typeof itemPath === 'string' && itemPath.endsWith(itemSuffix)
     ? `list:${itemPath.slice(0, -itemSuffix.length)}` : undefined;
 
   const typeAhead = useMemo(createTypeAhead, [records, items[0]?.at, items.length]);
@@ -389,7 +389,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     };
   });
   /** The row placed at a kept offset, held there until the user or a new input moves the list. */
-  const hold = useRef<{ at: string; offset: number; line?: LinePlace | undefined; left?: number } | null>(null);
+  const hold = useRef<{
+    at: string; offset: number; line?: LinePlace | undefined; left?: number;
+    /** A new width took the hold, not a kept place or a file chosen in the tree. */
+    resized?: true;
+  } | null>(null);
   /** The file being read, for the tree: the held one, since a short last file can't reach the top. */
   const fileRead = () => (hold.current === null ? undefined : positions.get(hold.current.at)) ?? rowAt(offsets, top);
   const drawnRead = treeShown ? fileRead() : 0;
@@ -401,7 +405,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (treeShown) redraw({});
   }
   const previous = useRef<{
-    offsets: number[]; items: readonly BoundItem[]; height: number; rowKeys: readonly (string | null)[];
+    offsets: number[]; items: readonly BoundItem[]; height: number; frame: number; rowKeys: readonly (string | null)[];
     selected: number; selection: typeof selection; records: typeof records;
   } | null>(null);
 
@@ -580,6 +584,18 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const contentHeight = (host: HTMLElement) => Math.max(total, host.scrollHeight);
 
   /**
+   * The scroll a browser clamping to the content's end leaves, the one nearest to where the list is:
+   * a last row taller than it is placed by may hang over the end by now, or have done so then.
+   */
+  function endOf(host: HTMLElement): number {
+    const after = pageEnd == null ? undefined : host.lastElementChild?.getBoundingClientRect();
+    const rows = host.firstElementChild!.getBoundingClientRect().top;
+    const ends = [after === undefined ? total : Math.max(total, after.bottom - rows), contentHeight(host)]
+      .map((end) => Math.max(0, end - host.clientHeight));
+    return Math.abs(host.scrollTop - ends[0]!) <= Math.abs(host.scrollTop - ends[1]!) ? ends[0]! : ends[1]!;
+  }
+
+  /**
    * A drawn row of a list of diffs isn't the height it is placed by: it has just mounted more, and
    * may overlap the next until it is measured. No line is read off the screen then.
    */
@@ -624,8 +640,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const shownRows = drawn.selected !== -1 && inView(drawn.selected) ? [drawn.selected] : [];
     const first = rowAt(drawn.offsets, top);
     for (let at = first; at < drawn.items.length && inView(at); at += 1) shownRows.push(at);
-    const line = lineInSight();
-    const index = line !== null && line.index < drawn.items.length ? line.index
+    // A folded file with its header at the top is the one read, as the tree says, not the next one's line.
+    const file = fill ? files[first] : null;
+    const folded = file != null && openSteps(folds, diffKey(diffs[first]![0]!), file) === 0;
+    const line = folded ? null : lineInSight();
+    const index = folded ? first : line !== null && line.index < drawn.items.length ? line.index
       : shownRows.find((at) => drawn.rowKeys[at] !== null) ?? shownRows[0] ?? first;
     return {
       key: drawn.rowKeys[index] ?? null, index, offset: drawn.offsets[index]! - top, order: drawn.rowKeys,
@@ -635,9 +654,12 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     };
   }
 
-  /** The held row at the offset it is held at, which a short list may not have let it reach. */
+  /**
+   * The held row at the offset it is held at, which a short list may not have let it reach. None for
+   * a row held only through a new width: what is on screen is the place then, as before it.
+   */
   function heldPlace(): RowPlace | null {
-    const held = hold.current;
+    const held = hold.current?.resized ? null : hold.current;
     const index = held === null ? undefined : positions.get(held.at);
     if (held === null || index === undefined) return null;
     return {
@@ -678,16 +700,16 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   /** Compares the scroll with where this list left it: a scroll of the user's ends a hold and is an act. */
   function readScroll(keepLine = false): void {
     const host = viewport.current;
-    if ((memory === undefined && !drawsDiffs) || host === null || !host.isConnected || host.clientHeight === 0) return;
+    if (host === null || !host.isConnected || host.clientHeight === 0) return;
     const top = host.scrollTop;
     // A browser may drop the scroll of a hidden list: what it has when it shows is no one's act.
     const cause = !position.sized ? 'clamp' : scrollCause(
       { top: position.seen, left: 0 },
-      { top, left: 0, maxTop: Math.max(0, contentHeight(host) - host.clientHeight), maxLeft: 0 },
+      { top, left: 0, maxTop: endOf(host), maxLeft: 0 },
     );
     position.sized = true;
     // A row held in place would undo even one pixel. The end of shorter content is the browser's.
-    const atEnd = top < position.seen && top >= contentHeight(host) - host.clientHeight;
+    const atEnd = top < position.seen && top >= endOf(host);
     const small = hold.current !== null && !atEnd && Math.abs(top - position.seen) >= 1;
     if (cause === 'same' && !small && !atEnd) return;
     position.seen = top;
@@ -980,7 +1002,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     owed.current = false;
     if (line === null || geometry.height === 0 || items.length === 0) return top;
     // A browser clamping to shorter content isn't a scroll of anyone's.
-    const end = contentHeight(host) - host.clientHeight;
+    const end = endOf(host);
     const scrolled = host.scrollTop < line.at && Math.abs(host.scrollTop - end) <= 1 ? 0 : host.scrollTop - line.at;
     line.offset -= scrolled;
     line.rowOffset -= scrolled;
@@ -1047,16 +1069,29 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       }
     }
     const scrollTop = host.scrollTop;
+    // Rows whose new height isn't known yet can make the content so short that the browser moved the
+    // scroll. The rows are kept from where it was before.
+    const clamped = before !== null && before.offsets !== offsets && position.sized && scrollTop < geometry.top
+      && scrollTop >= endOf(host) - 1;
+    const readTop = clamped ? geometry.top : scrollTop;
     const keyboard = keyboardReveal.current;
-    const destination = keyboard?.top === scrollTop ? positions.get(keyboard.at) : undefined;
+    const destination = keyboard?.top === readTop ? positions.get(keyboard.at) : undefined;
     if (destination === undefined) keyboardReveal.current = null;
-    let nextTop = scrollTop;
+    let nextTop = readTop;
     // Keep the same first visible item at the same point in the viewport as estimates settle.
     if (before !== null && before.offsets !== offsets && before.height > 0) {
-      const first = rowAt(before.offsets, scrollTop);
+      const first = rowAt(before.offsets, readTop);
       const at = before.items[first]?.at;
       const next = at === undefined ? undefined : positions.get(at);
       if (next !== undefined) nextTop += offsets[next]! - before.offsets[first]!;
+      // Another width gives every row another height, and most are measured only once they are near.
+      // The row at the top is held until they are; a scrollbar that came or went isn't a new width.
+      // A line being read is held by itself.
+      const offset = before.offsets[first]! - readTop;
+      if (at !== undefined && before.frame > 0 && before.frame !== geometry.frame && reading.current === null
+        && (!drawsDiffs || offset > -RENAME_HEADER_HEIGHT)) {
+        hold.current ??= { at, offset, resized: true };
+      }
     }
     const changedData = (selected !== -1 || hold.current !== null) && before !== null && before.records !== records
       && (before.items.length !== items.length || items.some(({ at }, index) =>
@@ -1091,12 +1126,12 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       if (found === null) {
         hold.current = null;
         if (pending === 'more') nextTop = 0;
-      } else if (returning || found.by !== 'index') {
-        // A newer draw with only an index to go by starts as any new list does.
+      } else if (returning || found.by !== 'index' || (position.spot.key === null && position.moved)) {
+        // A newer draw where no row survived, or that nobody moved, starts as any new list does.
         hold.current = { at: items[found.index]!.at, offset: found.by === 'top' ? 0 : position.spot.offset };
         if (files[found.index] != null && found.by !== 'top') {
           readRow = found.index;
-          fromTop = !restoreLine(found.index, found.by === 'key', position.spot, drawnFolds);
+          fromTop = !restoreLine(found.index, found.by === 'key' || position.spot.key === null, position.spot, drawnFolds);
           restored = true;
         }
         if (returning && pending !== 'arriving') arrived = found;
@@ -1107,8 +1142,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       if (heldChanged) heldReveals.current += 1;
       const boxChanged = before?.offsets[selected] !== offsets[selected]
         || before?.offsets[selected + 1] !== offsets[selected + 1] || before?.height !== geometry.height;
-      const wasVisible = before !== null && before.offsets[selected]! < scrollTop + before.height
-        && before.offsets[selected + 1]! > scrollTop;
+      const wasVisible = before !== null && before.offsets[selected]! < readTop + before.height
+        && before.offsets[selected + 1]! > readTop;
       // An ordinary scroll may measure more rows. Treat that as a selection reveal only if the
       // selected row was already visible and its geometry changed.
       revealHeld = seek || before?.selected !== selected || before.selection?.pointer !== selection?.pointer
@@ -1119,7 +1154,10 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const held = hold.current;
     if (held !== null) {
       // Rows measured above it move the held row; follow it instead of revealing the selection.
-      nextTop = offsets[positions.get(held.at)!]! - held.offset;
+      const at = positions.get(held.at)!;
+      nextTop = offsets[at]! - held.offset;
+      // A row now too short to reach the view from there keeps its end in sight.
+      if (files[at] == null && nextTop >= offsets[at + 1]!) nextTop = offsets[at + 1]! - ESTIMATE;
       keyboardReveal.current = null;
     } else if (revealHeld && !(fill && offsets[selected]! < nextTop + geometry.height
       && offsets[selected + 1]! > nextTop)) {
@@ -1144,7 +1182,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     nextTop = Math.max(0, Math.min(nextTop, scrollHeight - geometry.height));
     if (nextTop !== scrollTop) scrollTo(host, nextTop);
     if (keyboardReveal.current !== null) keyboardReveal.current.top = host.scrollTop;
-    previous.current = { offsets, items, height: geometry.height, rowKeys, selected, selection, records };
+    previous.current = { offsets, items, height: geometry.height, frame: geometry.frame, rowKeys, selected, selection, records };
     if (revealHeld) position.dirty = true;
     if (laidOut && items.length === 0) {
       // The rows that come back get the position again.
@@ -1231,9 +1269,9 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
 
   useLayoutEffect(() => {
     const host = viewport.current;
-    if (host === null || selection === undefined || siteKey === undefined) return;
+    if (host === null || selection === undefined || rowsKey === undefined) return;
     return registerViewRows(host, {
-      key: siteKey,
+      key: rowsKey,
       restore(held, current, fallback) {
         const index = matchingRef(held);
         if (index === -1 || !current()) return false;

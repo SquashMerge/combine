@@ -791,4 +791,89 @@ describe('a newer draw of a list with the focus', () => {
     expect(document.activeElement).toBe(second());
     expect(tooltip()).toBeNull();
   });
+
+  it('keeps a dismissed one away from a pointer that rests on the text of the row, until it moves to another node', () => {
+    geometry();
+    const text = () => second().querySelector<HTMLElement>('.combine-view__text')!;
+    const over = (element: Element, clientX: number) => fireEvent.mouseOver(element, { clientX, clientY: 40 });
+    const drawn = render(draw(1));
+    over(text(), 10);
+    fireEvent.mouseMove(text(), { clientX: 14, clientY: 40 });
+    keyboardFocus(second());
+    fireEvent.keyDown(second(), { key: 'Escape' });
+    vi.useFakeTimers();
+    drawn.rerender(draw(2));
+    // WebKit says so for the new text, though the pointer hasn't moved.
+    over(text(), 14);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()).toBeNull();
+    const other = document.querySelector<HTMLElement>('.combine-view__list-item')!;
+    over(other, 20);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('a');
+  });
+
+  it('shows none for the row that stands in for one that is gone', () => {
+    geometry();
+    const drawn = render(draw(1));
+    keyboardFocus(second());
+    expect(tooltip()?.textContent).toBe('b');
+    paths.pop();
+    try {
+      drawn.rerender(draw(2));
+      expect(document.activeElement).toBe(document.querySelector('.combine-view__list-item'));
+      expect(tooltip()).toBeNull();
+    } finally {
+      paths.push('b');
+    }
+  });
+
+  const text = () => second().querySelector<HTMLElement>('.combine-view__text')!;
+  /** The pointer over `element`, where it rested or `by` pixels on. */
+  const over = (element: Element, by = 0) => fireEvent.mouseOver(element, { clientX: 10 + by, clientY: 40 });
+
+  it.each([
+    ['a click', () => fireEvent.mouseDown(text())],
+    ['Escape', () => fireEvent.keyDown(document.body, { key: 'Escape' })],
+  ])('keeps a tooltip dismissed with %s under the pointer away at every refresh', (_name, dismiss) => {
+    geometry();
+    const drawn = render(draw(1));
+    vi.useFakeTimers();
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
+    dismiss();
+    for (const result of [2, 3, 4]) {
+      drawn.rerender(draw(result));
+      over(text());
+      advance(VIEW_TOOLTIP_DELAY_MS);
+      expect(tooltip()).toBeNull();
+    }
+    // A step on the same node, then another node and back.
+    over(text(), 1);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()).toBeNull();
+    over(document.querySelector('.combine-view__text')!, 2);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('a');
+    over(text(), 1);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
+  });
+
+  it('ends the dismissal under a resting pointer when the focus moves', () => {
+    geometry();
+    const drawn = render(draw(1));
+    vi.useFakeTimers();
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    drawn.rerender(draw(2));
+    keyboardFocus(document.querySelector<HTMLElement>('.combine-view__list-item')!);
+    expect(tooltip()?.textContent).toBe('a');
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
+  });
 });
