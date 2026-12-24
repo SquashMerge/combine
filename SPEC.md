@@ -1,10 +1,16 @@
-# Combine — Spec (rev 165)
+# Combine — Spec (rev 166)
 
-Updated 2026-12-23
+Updated 2026-12-24
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 165 (#464: the diff panel's small faults):**
+
+- **Focus.** A refresh keeps the keyboard focus on the same row, diff line or file (Refresh in place).
+- **Moving and selecting.** Tab between a file's row and its lines doesn't scroll, and a selection begun with Shift goes on as a drag (Diffs, Keys).
+- **Copying.** The copy limit counts the text that is copied, not the patches it touches (Diffs, Copying).
 
 **Changes from rev 164 (#465: the changed-files tree):**
 
