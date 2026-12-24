@@ -96,7 +96,7 @@ fn expect_push_with_ratio(client: &WireClient, ratio: f64) {
         match client.recv_within(ANSWER_WAIT) {
             Some(DaemonMessage::Layout(push))
                 if push.request.is_none()
-                    && matches!(&push.layout.root,
+                    && matches!(&push.layout.tabs[0].root,
                         LayoutNode::Split { ratio: r, .. } if r.get() == ratio) =>
             {
                 return

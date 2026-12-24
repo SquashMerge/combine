@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { oneTab } from '../support/memoryLayoutPort';
 import { plainText } from '../../src/model/markedText';
 import type { HostView } from '../../src/model/hosts';
 import type { HostId } from '../../src/model/ids';
@@ -355,8 +356,8 @@ describe('paletteEntries', () => {
     it('offers no move entry with nowhere to move', () => {
       const lone: LayoutNode = { type: 'tile', id: 'tile-1', panels: ['wip'], active: 'wip' };
       const canMove = {
-        tab: hasMoveTarget(lone, { kind: 'tab', tile: 'tile-1', panel: 'wip' }),
-        tile: hasMoveTarget(lone, { kind: 'tile', tile: 'tile-1', shown: 'wip' }),
+        tab: hasMoveTarget(oneTab(lone), { kind: 'tab', tile: 'tile-1', panel: 'wip' }),
+        tile: hasMoveTarget(oneTab(lone), { kind: 'tile', tile: 'tile-1', shown: 'wip' }),
       };
       expect(moveEntries(panels({ canMove }))).toEqual([]);
     });
@@ -757,5 +758,42 @@ describe('paletteEntries', () => {
       const { onOpenSettings: _unused, ...without } = handlers;
       expect(() => runPaletteAction({ kind: 'open-settings' }, without)).not.toThrow();
     });
+  });
+});
+
+describe('layout tab entries', () => {
+  const tabs = [{ id: 'lt-1', label: 'Review' }, { id: 'lt-2', label: 'Tab 3' }];
+  const goTo = (panels: PalettePanels) =>
+    buildPaletteEntries(sample(), panels).filter((entry) => entry.action.kind === 'go-to-tab');
+
+  it('offers each tab not shown, in order, with its folder', () => {
+    const entries = goTo({ ...samplePanels(), otherTabs: tabs });
+    expect(entries.map((entry) => [entry.label, entry.detail])).toEqual([
+      ['Go to tab: Review', 'in alpha'],
+      ['Go to tab: Tab 3', 'in alpha'],
+    ]);
+    expect(entries[0]?.action).toEqual({ kind: 'go-to-tab', space: { hostId: HOST_A, path: '/src/alpha' }, tab: 'lt-1' });
+  });
+
+  it('offers them while the layout cannot be changed', () => {
+    expect(goTo({ ...samplePanels(), editable: false, otherTabs: tabs })).toHaveLength(2);
+  });
+
+  it('offers none without other tabs', () => {
+    expect(goTo(samplePanels())).toEqual([]);
+  });
+});
+
+describe('the shown layout tab\'s entries', () => {
+  const entries = (tabActions: PalettePanels['tabActions']) =>
+    buildPaletteEntries(sample(), { ...samplePanels(), tabActions })
+      .filter((entry) => ['new-tab', 'rename-tab', 'close-tab'].includes(entry.action.kind));
+
+  it('offers New tab, Rename tab and Close tab, each only when it can be done', () => {
+    expect(entries({ shown: 'lt-1', add: true, close: true }).map((e) => [e.label, e.detail])).toEqual([
+      ['New tab', 'in alpha'], ['Rename tab…', 'in alpha'], ['Close tab…', 'in alpha'],
+    ]);
+    expect(entries({ shown: 'main', add: false, close: false }).map((e) => e.label)).toEqual(['Rename tab…']);
+    expect(entries(undefined)).toEqual([]);
   });
 });

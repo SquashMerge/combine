@@ -59,6 +59,43 @@ describe('acknowledged selection patches', () => {
   });
 });
 
+describe('layout tabs (#289)', () => {
+  const file = (space: Record<string, unknown>) => ({
+    version: 1,
+    lastSpace: null,
+    spaces: { '/work/a': { spaceId: '/work/a', focusedTile: 't1', activeTerminal: null, activeTabs: {}, ...space } },
+    error: null,
+  });
+
+  it('reads the shown tab and the other tabs\' focus', () => {
+    const state = parseClientState(file({ shownTab: 'lt-1', tabFocus: { main: 't2' } })).spaces['/work/a']!;
+    expect(state.shownTab).toBe('lt-1');
+    expect(state.tabFocus).toEqual({ main: 't2' });
+    expect(Object.getPrototypeOf(state.tabFocus)).toBeNull();
+  });
+
+  it('a file from before layout tabs, or with an empty focus map, has neither', () => {
+    for (const space of [{}, { tabFocus: {} }]) {
+      const state = parseClientState(file(space)).spaces['/work/a']!;
+      expect(state).not.toHaveProperty('shownTab');
+      expect(state).not.toHaveProperty('tabFocus');
+    }
+  });
+
+  it('refuses values that are not strings', () => {
+    for (const space of [{ shownTab: null }, { shownTab: 1 }, { tabFocus: { main: 2 } }, { tabFocus: [] }]) {
+      expect(() => parseClientState(file(space)), JSON.stringify(space)).toThrow(ModelError);
+    }
+  });
+
+  it('counts both in the size of the stored file', () => {
+    const bare = parseClientState(file({}));
+    const tabbed = parseClientState(file({ shownTab: 'lt-1', tabFocus: { main: 't2' } }));
+    const grown = JSON.stringify({ shown_tab: 'lt-1', tab_focus: { main: 't2' } }).length;
+    expect(storedBytes(tabbed) - storedBytes(bare)).toBeGreaterThan(grown);
+  });
+});
+
 describe('parseClientState', () => {
   it('keeps exact selection text through complete state field changes', () => {
     const selectionState = { selected_issue: '{"id":18446744073709551615,"ratio":-0.0}' };

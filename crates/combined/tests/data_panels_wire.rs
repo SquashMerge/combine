@@ -4316,9 +4316,10 @@ fn a_refused_watch_does_not_release_panels_ahead_of_the_first_layout() {
     }));
     assert!(daemon_support::wait_until(ANSWER_WAIT, || store.entered()));
     refused_watch(&mut world.client, 854);
+    // A records panel takes no tile, so creating it doesn't wait for the stalled layout.
     let created = world.mcp.tool(
         "create_panel",
-        json!({"id":"gated","renderer":"markdown","content":"hello"}),
+        json!({"id":"gated","renderer":"records","records":{"type":"combine/log@1","records":[]}}),
     );
     assert!(!created.is_error, "{created:?}");
     let premature = world.next(&world.client, QUIET, |message| match message {

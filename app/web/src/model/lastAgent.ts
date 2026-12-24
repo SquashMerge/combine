@@ -1,7 +1,7 @@
 import type { Dict } from './dict';
 import type { HostView, TerminalSummary } from './hosts';
 import type { TermId } from './ids';
-import { type LayoutNode, shownTab } from './layout';
+import { type LayoutNode, shownPanel } from './layout';
 import { type SpaceKey, sameSpace, spaceKeyId } from './space';
 import { type ActionSession, actionSessionOf } from './terminalActions';
 import { type TerminalTabsContext, terminalTabEntry } from './terminalTabs';
@@ -29,7 +29,7 @@ export function shownTerminal(
 ): TerminalSummary | null {
   const found = findTile(root, tile);
   if (found === null) return null;
-  const tab = shownTab(found, activeTabs);
+  const tab = shownPanel(found, activeTabs);
   if (tab === null) return null;
   const entry = terminalTabEntry(tab, ctx);
   if (entry === null) return null;

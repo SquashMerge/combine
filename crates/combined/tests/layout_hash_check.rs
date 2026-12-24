@@ -134,7 +134,9 @@ impl Env {
         let bytes = self.memory.bytes(&self.space, LAYOUT_FILE).unwrap();
         match parse_layout(&serde_json::from_slice(&bytes).unwrap())
             .unwrap()
+            .tabs[0]
             .root
+            .clone()
         {
             SplitNode::Split(split) => split.ratio,
             SplitNode::Tile(_) => panic!("the root is a tile"),
@@ -184,7 +186,7 @@ fn an_outside_edit_before_the_comparing_read_is_not_overwritten() {
     let push = loop {
         match client.recv_within(ANSWER_WAIT) {
             Some(DaemonMessage::Layout(push)) if push.request.is_none() => {
-                if ratio_of(&push.layout.root) == 0.3 {
+                if ratio_of(&push.layout.tabs[0].root) == 0.3 {
                     break push;
                 }
             }
@@ -192,7 +194,7 @@ fn an_outside_edit_before_the_comparing_read_is_not_overwritten() {
             None => panic!("the outside edit never reached the client"),
         }
     };
-    assert_eq!(ratio_of(&push.layout.root), 0.3);
+    assert_eq!(ratio_of(&push.layout.tabs[0].root), 0.3);
     std::thread::sleep(QUIET);
     assert_eq!(env.writes(), 1);
     assert_eq!(

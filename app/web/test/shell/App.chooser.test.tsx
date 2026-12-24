@@ -11,7 +11,7 @@ import { App } from '../../src/shell/App';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
@@ -71,7 +71,7 @@ function hostsOf(
 }
 
 function layoutOf(root: LayoutNode, revision = '1', readOnly = false): LayoutSnapshot {
-  return { space: PATH, layoutRevision: revision as DecimalU64, root, readOnly, error: null, dropped: null };
+  return { space: PATH, layoutRevision: revision as DecimalU64, tabs: oneTab(root), readOnly, error: null, dropped: null };
 }
 
 const t1: LayoutNode = { type: 'tile', id: 't1', panels: [ACTIVE_TERMINAL_TAB], active: ACTIVE_TERMINAL_TAB };
@@ -932,7 +932,8 @@ describe('App tile chooser focus', () => {
     expect(promptPort.calls).toHaveLength(1);
     expect(document.activeElement).toBe(plus('t2'));
 
-    // The target tile is gone by the time of the send, so its + is too: still not into the terminal.
+    // The target tile goes while the chooser is open: the chooser is dropped, nothing is sent, and
+    // the focus is still not handed into the terminal.
     inTerminal.focus();
     fireEvent.click(plus('t2'));
     await toDescribe();
@@ -941,9 +942,8 @@ describe('App tile chooser focus', () => {
     act(() => layoutPort.push(HOST_A, layoutOf({ ...twoTiles, b: t3 } as LayoutNode, '2')));
     await waitFor(() => expect(document.querySelector('[data-tile-id="t2"]')).toBeNull());
     expect(inTerminal.isConnected).toBe(true);
-    await send();
-    expect(promptPort.calls).toHaveLength(2);
     expect(chooser()).toBeNull();
+    expect(promptPort.calls).toHaveLength(1);
     expect(document.activeElement).not.toBe(inTerminal);
     expect(document.querySelector('.terminal-view')?.contains(document.activeElement)).toBe(false);
   });

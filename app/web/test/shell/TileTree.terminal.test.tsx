@@ -19,6 +19,7 @@ import {
 } from '../support/memoryTerminalPort';
 import { terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
+import { firstTab, oneTab } from '../support/memoryLayoutPort';
 
 const INSTANCE = 'core-a';
 const BACKEND: BackendView = { id: 'herdr-core', instance: INSTANCE };
@@ -50,7 +51,7 @@ function layout(a: LayoutNode, b: LayoutNode | null = null): LayoutSnapshot {
   return {
     space: '/work',
     layoutRevision: '1' as LayoutSnapshot['layoutRevision'],
-    root: b === null ? a : { type: 'split', dir: 'h', ratio: 0.5, a, b },
+    tabs: oneTab(b === null ? a : { type: 'split', dir: 'h', ratio: 0.5, a, b }),
     readOnly: false,
     error: null,
     dropped: null,
@@ -82,6 +83,8 @@ function tree(
   return (
     <TileTree
       layout={snapshot}
+      tab={firstTab(snapshot)}
+      strip={null}
       notice={null}
       error={null}
       focusedTile={focused}

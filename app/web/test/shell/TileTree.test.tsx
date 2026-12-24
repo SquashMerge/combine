@@ -10,7 +10,7 @@ import { OFFLINE_NOTICE, OFFLINE_TITLE, type OfflineReason } from '../../src/she
 import { TileTree } from '../../src/shell/TileTree';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { stripComments } from '../support/css';
-import { loadLayoutEventFixture } from '../support/memoryLayoutPort';
+import { firstTab, loadLayoutEventFixture, oneTab } from '../support/memoryLayoutPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 
 function fixtureLayout(overrides: Partial<LayoutSnapshot> = {}): LayoutSnapshot {
@@ -30,6 +30,8 @@ function mount(layout: LayoutSnapshot, notice: string | null = null) {
   render(
     <TileTree
       layout={layout}
+      tab={firstTab(layout)}
+      strip={null}
       notice={notice}
       error={null}
       focusedTile="t1"
@@ -60,7 +62,9 @@ describe('TileTree', () => {
     const root: LayoutNode = { type: 'tile', id: 't1', panels: ['a'], active: 'a' };
     render(
       <TileTree
-        layout={fixtureLayout({ root, error: null, dropped: null })}
+        layout={fixtureLayout({ tabs: oneTab(root), error: null, dropped: null })}
+        tab={firstTab(fixtureLayout({ tabs: oneTab(root), error: null, dropped: null }))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t1"
@@ -110,6 +114,8 @@ describe('TileTree', () => {
     render(
       <TileTree
         layout={layout}
+        tab={firstTab(layout)}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t1"
@@ -127,7 +133,7 @@ describe('TileTree', () => {
   });
 
   it('cannot close the only tile', () => {
-    mount(fixtureLayout({ root: { type: 'tile', id: 't1', panels: [], active: null }, error: null }));
+    mount(fixtureLayout({ tabs: oneTab({ type: 'tile', id: 't1', panels: [], active: null }), error: null }));
     expect((screen.getByRole('button', { name: 'Close tile' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -161,7 +167,9 @@ describe('TileTree with tile IDs that name inherited properties', () => {
       const props = handlers();
       render(
         <TileTree
-          layout={fixtureLayout({ root: { type: 'tile', id, panels: [], active: null }, error: null, dropped: null })}
+          layout={fixtureLayout({ tabs: oneTab({ type: 'tile', id, panels: [], active: null }), error: null, dropped: null })}
+          tab={firstTab(fixtureLayout({ tabs: oneTab({ type: 'tile', id, panels: [], active: null }), error: null, dropped: null }))}
+          strip={null}
           notice={null}
           error={null}
           focusedTile={id}
@@ -181,10 +189,16 @@ describe('TileTree with tile IDs that name inherited properties', () => {
     render(
       <TileTree
         layout={fixtureLayout({
-          root: { type: 'tile', id: '__proto__', panels: ['p1', 'p2'], active: 'p1' },
+          tabs: oneTab({ type: 'tile', id: '__proto__', panels: ['p1', 'p2'], active: 'p1' }),
           error: null,
           dropped: null,
         })}
+        tab={firstTab(fixtureLayout({
+          tabs: oneTab({ type: 'tile', id: '__proto__', panels: ['p1', 'p2'], active: 'p1' }),
+          error: null,
+          dropped: null,
+        }))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile={null}
@@ -224,6 +238,8 @@ describe('TileTree panel controls', () => {
     render(
       <TileTree
         layout={fixtureLayout({ error: null, dropped: null, readOnly: options.readOnly ?? false })}
+        tab={firstTab(fixtureLayout({ error: null, dropped: null, readOnly: options.readOnly ?? false }))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t1"

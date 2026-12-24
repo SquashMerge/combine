@@ -4,8 +4,9 @@
 mod layout_support;
 
 use combined::core::{
-    diff_fields, layout_snapshot, ConnectionId, FieldPath, LayoutEffect, LayoutOp, LayoutRead,
-    LayoutTiming, LayoutWritten, MutateError, SplitKey, WatchError, WriteStart, LAYOUT_MAX_BYTES,
+    apply_ops, diff_fields, identity_origins, layout_snapshot, ConnectionId, FieldPath,
+    LayoutEffect, LayoutOp, LayoutRead, LayoutTiming, LayoutWritten, MutateError, SplitKey,
+    WatchError, WriteStart, LAYOUT_MAX_BYTES,
 };
 use combined::model::{LayoutRevision, Millis, SpaceId, SpaceLayout, SplitNode};
 use layout_support::*;
@@ -21,14 +22,14 @@ fn two_tiles() -> SpaceLayout {
 
 fn with_ratio(layout: &SpaceLayout, ratio: f64) -> SpaceLayout {
     let mut layout = layout.clone();
-    if let SplitNode::Split(split) = &mut layout.root {
+    if let SplitNode::Split(split) = &mut layout.tabs[0].root {
         split.ratio = ratio;
     }
     layout
 }
 
 fn root_ratio(layout: &SpaceLayout) -> f64 {
-    match &layout.root {
+    match &layout.tabs[0].root {
         SplitNode::Split(split) => split.ratio,
         SplitNode::Tile(_) => panic!("the root is a tile"),
     }
@@ -42,7 +43,7 @@ fn find_tile<'a>(node: &'a SplitNode, id: &str) -> Option<&'a combined::model::T
 }
 
 fn active_of(layout: &SpaceLayout, id: &str) -> Option<String> {
-    find_tile(&layout.root, id)?
+    find_tile(&layout.tabs[0].root, id)?
         .active
         .as_ref()
         .map(|panel| panel.as_str().to_string())
@@ -60,7 +61,7 @@ fn with_active(layout: &SpaceLayout, id: &str, panel: &str) -> SpaceLayout {
             }
         }
     }
-    walk(&mut layout.root, id, panel);
+    walk(&mut layout.tabs[0].root, id, panel);
     layout
 }
 
@@ -414,8 +415,12 @@ fn s1_layout_snapshot_omits_legacy_extras() {
     assert!(snapshot.get("groups").is_none());
     assert!(snapshot.get("future").is_none());
     assert_eq!(
-        snapshot["root"],
-        json!({ "type": "tile", "id": "a", "panels": ["p1"], "active": "p1" })
+        snapshot["tabs"],
+        json!([{
+            "id": "main",
+            "name": null,
+            "root": { "type": "tile", "id": "a", "panels": ["p1"], "active": "p1" }
+        }])
     );
 }
 
@@ -460,7 +465,7 @@ fn outside_structure_change_drops_pending_split() {
         .dropped
         .unwrap()
         .fields
-        .contains(&FieldPath::Structure));
+        .contains(&FieldPath::Structure(combined::model::LayoutTabId::main())));
 }
 
 #[test]
@@ -578,7 +583,7 @@ fn pending_close_then_set_ratio_vs_outside_ratio_on_same_split_drops() {
     sim.mutate(vec![close("t3"), set_ratio(&["t1", "t2"], 0.3)], Millis(0))
         .unwrap();
     let mut outside = three_tiles_closable();
-    if let SplitNode::Split(root) = &mut outside.root {
+    if let SplitNode::Split(root) = &mut outside.tabs[0].root {
         if let SplitNode::Split(inner) = &mut *root.a {
             inner.ratio = 0.8;
         }
@@ -697,7 +702,7 @@ fn invalid_error_says_changes_unsaved() {
 fn unsupported_version_keeps_last_good() {
     let mut sim = Sim::open(&two_tiles());
     let mut value: Value = serde_json::from_slice(&bytes_of(&two_tiles())).unwrap();
-    value["version"] = json!(2);
+    value["version"] = json!(3);
     sim.outside_write(serde_json::to_vec(&value).unwrap(), Millis(10));
     let status = sim.layouts.status(&space("main")).unwrap();
     assert_eq!(status.layout, two_tiles());
@@ -1446,15 +1451,15 @@ fn apply_write_conflict_drops_ops_that_clash_with_the_edit() {
 // Daemon-held placement
 
 fn holds(layout: &SpaceLayout, panel: &str) -> bool {
-    combined::core::tile_holding(&layout.root, &p(panel)).is_some()
+    combined::core::tile_holding(layout, &p(panel)).is_some()
 }
 
 fn tile_of_panel(layout: &SpaceLayout, panel: &str) -> Option<String> {
-    combined::core::tile_holding(&layout.root, &p(panel)).map(|tile| tile.id.as_str().to_string())
+    combined::core::tile_holding(layout, &p(panel)).map(|tile| tile.id.as_str().to_string())
 }
 
 fn panels_in(layout: &SpaceLayout, id: &str) -> Vec<String> {
-    find_tile(&layout.root, id)
+    find_tile(&layout.tabs[0].root, id)
         .unwrap()
         .panels
         .iter()
@@ -1590,12 +1595,14 @@ fn daemon_ops_never_change_the_structure() {
     place(&mut sim, "p8", Some("b"), Millis(10));
     unplace(&mut sim, "p1", Millis(20));
     let current = sim.current("main");
-    assert!(!diff_fields(&before, &current).contains(&FieldPath::Structure));
+    assert!(!diff_fields(&before, &current)
+        .contains(&FieldPath::Structure(combined::model::LayoutTabId::main())));
     sim.layouts.tick(Millis(10_000));
     sim.settle(Millis(10_000));
     let (_, bytes, _) = sim.writes.last().unwrap();
     assert_eq!(*bytes, bytes_of(&current));
-    assert!(!diff_fields(&before, &current).contains(&FieldPath::Structure));
+    assert!(!diff_fields(&before, &current)
+        .contains(&FieldPath::Structure(combined::model::LayoutTabId::main())));
 }
 
 #[test]
@@ -1873,7 +1880,7 @@ fn removing_the_file_moves_a_pending_placement_to_the_default_tile() {
     sim.settle(Millis(10));
     let current = sim.current("main");
     let default = combined::core::default_layout();
-    let first = combined::core::first_tile(&default.root).id.clone();
+    let first = combined::core::first_tile(&default.tabs[0].root).id.clone();
     assert_eq!(
         tile_of_panel(&current, "p9").as_deref(),
         Some(first.as_str())
@@ -2118,4 +2125,604 @@ fn event_revision_starts_after_the_first_read() {
         sim.layouts.event_revision(&space("main")),
         Some(LayoutRevision(read.0 + 1))
     );
+}
+
+// Layout tabs: an outside edit against pending changes
+
+/// Tabs `main` (`a` | `b`), `two` (`c` | `d`) and `three` (`e`).
+fn three_tabs() -> SpaceLayout {
+    tabbed(vec![
+        tab(
+            "main",
+            split(
+                0.5,
+                tile("a", &["p1", "p2"], Some("p1")),
+                tile("b", &["p3"], Some("p3")),
+            ),
+        ),
+        tab(
+            "two",
+            split(
+                0.5,
+                tile("c", &["p4", "p5"], Some("p4")),
+                tile("d", &["p6"], Some("p6")),
+            ),
+        ),
+        tab("three", tile("e", &["p7", "p8"], Some("p7"))),
+    ])
+}
+
+fn after(base: &SpaceLayout, ops: &[LayoutOp]) -> SpaceLayout {
+    apply_ops(base, &identity_origins(base), ops)
+        .unwrap()
+        .layout
+}
+
+fn add_tab(id: &str, tile: &str) -> LayoutOp {
+    LayoutOp::AddTab {
+        new_tab: tab_id(id),
+        new_tile: t(tile),
+    }
+}
+
+fn rename(id: &str, name: &str) -> LayoutOp {
+    LayoutOp::RenameTab {
+        tab: tab_id(id),
+        name: Some(name.to_string()),
+    }
+}
+
+fn close_tab(id: &str) -> LayoutOp {
+    LayoutOp::CloseTab { tab: tab_id(id) }
+}
+
+fn move_tab(id: &str, index: usize) -> LayoutOp {
+    LayoutOp::MoveTab {
+        tab: tab_id(id),
+        index,
+    }
+}
+
+fn split_tile(tile: &str, new_tile: &str) -> LayoutOp {
+    LayoutOp::SplitTile {
+        tile: t(tile),
+        dir: combined::model::SplitDir::V,
+        new_tile: t(new_tile),
+        ratio: 0.5,
+        panel: None,
+        new_first: false,
+    }
+}
+
+fn add_panel(panel: &str, tile: &str) -> LayoutOp {
+    LayoutOp::AddPanel {
+        panel: p(panel),
+        tile: Some(t(tile)),
+        activate: true,
+    }
+}
+
+fn move_panel(panel: &str, from: &str, to: &str) -> LayoutOp {
+    LayoutOp::MovePanel {
+        panel: p(panel),
+        from: Some(t(from)),
+        to_tile: t(to),
+        index: 0,
+    }
+}
+
+fn remove_panel(panel: &str, tile: &str) -> LayoutOp {
+    LayoutOp::RemovePanel {
+        panel: p(panel),
+        tile: Some(t(tile)),
+    }
+}
+
+/// Holds `pending`, lands `outside` over `base`, and checks that exactly the ops at `kept`
+/// survive, on top of the outside edit, and are written once.
+#[track_caller]
+fn outside_edit(
+    case: &str,
+    base: &SpaceLayout,
+    pending: &[LayoutOp],
+    outside: &SpaceLayout,
+    kept: &[usize],
+) {
+    let mut sim = Sim::open(base);
+    sim.mutate(pending.to_vec(), Millis(0)).unwrap();
+
+    sim.outside_write(bytes_of(outside), Millis(100));
+
+    let survivors: Vec<LayoutOp> = kept.iter().map(|&n| pending[n].clone()).collect();
+    let expected = after(outside, &survivors);
+    let status = sim.layouts.status(&space("main")).unwrap();
+    assert_eq!(status.layout, expected, "{case}");
+    let dropped = pending.len() - kept.len();
+    assert_eq!(
+        status.dropped.map_or(0, |batch| batch.op_count),
+        dropped,
+        "{case}"
+    );
+    assert_eq!(
+        sim.layouts.next_deadline().is_some(),
+        !kept.is_empty(),
+        "{case}"
+    );
+    sim.layouts.tick(Millis(10_000));
+    sim.settle(Millis(10_000));
+    assert_eq!(sim.written(), usize::from(!kept.is_empty()), "{case}");
+    assert_eq!(sim.disk[&space("main")], bytes_of(&expected), "{case}");
+}
+
+#[test]
+fn a_pending_change_survives_an_outside_edit_elsewhere() {
+    let base = three_tabs();
+    let edit = |ops: &[LayoutOp]| after(&base, ops);
+    let in_a = [set_active("a", "p2")];
+
+    let other_tab = edit(&[set_active("c", "p5")]);
+    outside_edit("an edit in another tab", &base, &in_a, &other_tab, &[0]);
+    let added = edit(&[add_tab("four", "f")]);
+    outside_edit("a new tab", &base, &in_a, &added, &[0]);
+    let removed = edit(&[close_tab("two")]);
+    outside_edit("another tab removed", &base, &in_a, &removed, &[0]);
+
+    let reshaped = edit(&[split_tile("a", "n")]);
+    outside_edit(
+        "a rename against a tree edit",
+        &base,
+        &[rename("main", "x")],
+        &reshaped,
+        &[0],
+    );
+    let resized = edit(&[set_ratio(&["a", "b"], 0.3)]);
+    outside_edit(
+        "a close against a ratio",
+        &base,
+        &[close_tab("main")],
+        &resized,
+        &[0],
+    );
+    let renamed = edit(&[rename("main", "theirs")]);
+    outside_edit(
+        "a close against a name",
+        &base,
+        &[close_tab("main")],
+        &renamed,
+        &[0],
+    );
+
+    let ours = [add_tab("ours", "o")];
+    for (case, outside) in [
+        ("a new tab", &added),
+        ("a removed tab", &removed),
+        ("a tree edit", &reshaped),
+    ] {
+        outside_edit(
+            &format!("add tab against {case}"),
+            &base,
+            &ours,
+            outside,
+            &[0],
+        );
+    }
+
+    let reorder = [move_tab("three", 0)];
+    outside_edit("reorder against a new tab", &base, &reorder, &added, &[0]);
+    outside_edit(
+        "reorder against a removed tab, its index clamped",
+        &base,
+        &[move_tab("main", 2)],
+        &removed,
+        &[0],
+    );
+
+    let split_elsewhere = edit(&[split_tile("c", "m")]);
+    outside_edit(
+        "splits in two tabs",
+        &base,
+        &[split_tile("a", "n")],
+        &split_elsewhere,
+        &[0],
+    );
+}
+
+#[test]
+fn only_the_conflicting_tabs_changes_are_dropped() {
+    let base = three_tabs();
+    let edit = |ops: &[LayoutOp]| after(&base, ops);
+
+    // The ops in `three` share no tab with the refused ones, and survive each edit.
+    let in_three = set_active("e", "p8");
+    let with = |ops: &[LayoutOp]| {
+        let mut all = ops.to_vec();
+        all.push(in_three.clone());
+        all
+    };
+
+    let theirs = edit(&[rename("main", "theirs")]);
+    outside_edit(
+        "rename against rename",
+        &base,
+        &with(&[rename("main", "ours")]),
+        &theirs,
+        &[1],
+    );
+    for (case, ops) in [
+        (
+            "contents",
+            vec![set_active("b", "p3"), remove_panel("p3", "b")],
+        ),
+        ("shape", vec![split_tile("a", "n")]),
+    ] {
+        let outside = edit(&ops);
+        outside_edit(
+            &format!("close against a change of {case}"),
+            &base,
+            &with(&[close_tab("main")]),
+            &outside,
+            &[1],
+        );
+    }
+    let reordered = edit(&[move_tab("two", 0)]);
+    outside_edit(
+        "reorder against reorder",
+        &base,
+        &with(&[move_tab("main", 2)]),
+        &reordered,
+        &[1],
+    );
+    let split_there = edit(&[split_tile("a", "m")]);
+    outside_edit(
+        "splits in one tab",
+        &base,
+        &with(&[set_active("a", "p2"), split_tile("b", "n")]),
+        &split_there,
+        &[2],
+    );
+    let source_changed = edit(&[set_active("a", "p2")]);
+    let target_changed = edit(&[set_active("c", "p5")]);
+    for (case, outside) in [("source", source_changed), ("target", target_changed)] {
+        outside_edit(
+            &format!("a move between tabs against a change of its {case}"),
+            &base,
+            &with(&[
+                set_ratio(&["a", "b"], 0.3),
+                move_panel("p1", "a", "c"),
+                set_ratio(&["c", "d"], 0.3),
+            ]),
+            &outside,
+            &[3],
+        );
+    }
+}
+
+#[test]
+fn an_outside_edit_that_removes_a_tab_drops_only_that_tabs_changes() {
+    let base = three_tabs();
+    let removed = after(&base, &[close_tab("two")]);
+    outside_edit(
+        "a removed tab",
+        &base,
+        &[
+            set_active("c", "p5"),
+            set_active("a", "p2"),
+            rename("two", "gone"),
+        ],
+        &removed,
+        &[1],
+    );
+}
+
+#[test]
+fn the_file_wins_over_a_pending_data_panel_or_the_close_of_what_became_the_last_tab() {
+    let base = three_tabs();
+    let held_in_two = after(&base, &[add_panel("new", "d")]);
+    outside_edit(
+        "a panel added here and there",
+        &base,
+        &[add_panel("new", "a"), set_active("e", "p8")],
+        &held_in_two,
+        &[1],
+    );
+    let moved_to_two = after(&base, &[move_panel("p7", "e", "d")]);
+    outside_edit(
+        "a panel moved here and there",
+        &base,
+        &[move_panel("p7", "e", "a"), set_active("c", "p5")],
+        &moved_to_two,
+        &[1],
+    );
+
+    let only_main = after(&base, &[close_tab("two"), close_tab("three")]);
+    outside_edit(
+        "the close of the last tab",
+        &base,
+        &[close_tab("main"), add_tab("ours", "o")],
+        &only_main,
+        &[1],
+    );
+}
+
+#[test]
+fn a_tab_added_past_the_limit_drops_only_the_ops_that_no_longer_fit() {
+    let more: Vec<LayoutOp> = (0..11)
+        .map(|n| add_tab(&format!("lt-{n}"), &format!("t-{n}")))
+        .collect();
+    let base = after(&three_tabs(), &more);
+    let theirs = after(&base, &[add_tab("theirs", "z")]);
+    outside_edit(
+        "two new tabs where one fits",
+        &base,
+        &[add_tab("x", "tx"), add_tab("y", "ty")],
+        &theirs,
+        &[0],
+    );
+}
+
+#[test]
+fn with_one_tab_a_conflict_drops_the_whole_batch() {
+    let base = two_tiles();
+    let outside = with_active(&base, "a", "p1");
+    outside_edit(
+        "one tab",
+        &base,
+        &[set_ratio(&["a", "b"], 0.3), set_active("a", "p3")],
+        &outside,
+        &[],
+    );
+}
+
+/// Holds `ops` and starts their write, so that an outside edit lands while it is in flight.
+fn write_in_flight(sim: &mut Sim, ops: Vec<LayoutOp>) -> WriteStart {
+    sim.mutate(ops, Millis(0)).unwrap();
+    sim.layouts.tick(Millis(500));
+    assert_eq!(sim.layouts.take_effects().len(), 1);
+    sim.layouts
+        .start_write(&space("main"), Millis(500))
+        .unwrap()
+}
+
+#[test]
+fn a_write_in_flight_carries_the_survivors_and_they_are_written_once() {
+    let main = space("main");
+    let base = three_tabs();
+    let mut sim = Sim::open(&base);
+    write_in_flight(&mut sim, vec![set_active("a", "p2"), add_tab("ours", "o")]);
+    let outside = bytes_of(&after(&base, &[remove_panel("p1", "a")]));
+
+    sim.layouts
+        .apply_write_conflict(&main, found(&outside), Millis(600));
+
+    let status = sim.layouts.status(&main).unwrap();
+    assert_eq!(status.dropped.map(|batch| batch.op_count), Some(1));
+    sim.disk.insert(main.clone(), outside);
+    sim.layouts.tick(Millis(10_000));
+    sim.settle(Millis(10_000));
+    assert_eq!(sim.written(), 1);
+    assert_eq!(sim.disk[&main], bytes_of(&sim.current("main")));
+    assert_eq!(sim.current("main").tabs.len(), 4);
+    assert_eq!(sim.layouts.next_deadline(), None);
+}
+
+#[test]
+fn a_write_counts_only_its_survivors_when_it_ends_after_an_outside_read() {
+    let main = space("main");
+    let base = three_tabs();
+    let mut sim = Sim::open(&base);
+    let start = write_in_flight(&mut sim, vec![set_active("a", "p2"), add_tab("ours", "o")]);
+    sim.mutate(vec![set_active("e", "p8")], Millis(550))
+        .unwrap();
+    let outside = bytes_of(&after(&base, &[remove_panel("p1", "a")]));
+    sim.outside_write(outside, Millis(600));
+    assert_eq!(
+        sim.layouts
+            .status(&main)
+            .unwrap()
+            .dropped
+            .map(|batch| batch.op_count),
+        Some(1)
+    );
+
+    sim.layouts.apply_write(
+        &main,
+        LayoutWritten::Ok {
+            hash: hash(&start.bytes),
+            read_only: false,
+        },
+        Millis(700),
+    );
+
+    // The survivor in the write is done with; the later op is still to be written.
+    assert_eq!(
+        sim.layouts.status(&main).unwrap().dropped.unwrap().op_count,
+        1
+    );
+    sim.layouts.tick(Millis(10_000));
+    sim.settle(Millis(10_000));
+    assert_eq!(sim.written(), 1);
+    assert_eq!(sim.disk[&main], bytes_of(&sim.current("main")));
+    assert_eq!(
+        active_of_tab(&sim.current("main"), 2, "e").as_deref(),
+        Some("p8")
+    );
+}
+
+fn active_of_tab(layout: &SpaceLayout, tab: usize, tile: &str) -> Option<String> {
+    find_tile(&layout.tabs[tab].root, tile)?
+        .active
+        .as_ref()
+        .map(|panel| panel.as_str().to_string())
+}
+
+#[test]
+fn an_unusable_file_keeps_the_last_good_tabs_and_is_not_written() {
+    let main = space("main");
+    let base = three_tabs();
+    let mut sim = Sim::open(&base);
+    sim.mutate(vec![add_tab("ours", "o")], Millis(0)).unwrap();
+    let held = sim.current("main");
+    let unusable = br#"{"version":2,"tabs":[]}"#.to_vec();
+
+    sim.outside_write(unusable.clone(), Millis(100));
+
+    let status = sim.layouts.status(&main).unwrap();
+    assert_eq!(status.layout, held);
+    assert!(status.error.unwrap().contains("the layout has no tabs"));
+    sim.layouts.flush_all(Millis(100_000));
+    sim.settle(Millis(100_000));
+    assert_eq!(sim.written(), 0);
+    assert_eq!(sim.disk[&main], unusable);
+}
+
+#[test]
+fn opening_a_file_of_either_version_writes_nothing() {
+    for base in [two_tiles(), three_tabs()] {
+        let mut sim = Sim::open(&base);
+        sim.layouts.flush_all(Millis(100_000));
+        sim.settle(Millis(100_000));
+        assert_eq!(sim.written(), 0);
+        assert_eq!(sim.current("main"), base);
+    }
+}
+
+#[test]
+fn a_panel_in_a_later_tab_counts_as_placed_and_is_taken_out_of_it() {
+    let main = space("main");
+    let mut sim = Sim::open(&three_tabs());
+    assert!(sim.layouts.is_placed(&main, &p("p7")));
+
+    sim.layouts.place(&main, p("p7"), None, Millis(0));
+    assert_eq!(
+        sim.current("main"),
+        three_tabs(),
+        "not placed a second time"
+    );
+
+    sim.layouts.unplace(&main, &p("p7"), Millis(0));
+    assert!(!sim.layouts.is_placed(&main, &p("p7")));
+}
+
+#[test]
+fn a_snapshot_carries_every_tab_in_order_with_its_name() {
+    let sim = Sim::open(&three_tabs());
+    let status = sim.layouts.status(&space("main")).unwrap();
+    let snapshot = layout_snapshot(&space("main"), &status).unwrap();
+    let tabs: Vec<(&str, Option<&str>)> = snapshot
+        .tabs
+        .iter()
+        .map(|tab| (tab.id.as_str(), tab.name.as_deref()))
+        .collect();
+    let stored: Vec<(&str, Option<&str>)> = status
+        .layout
+        .tabs
+        .iter()
+        .map(|tab| (tab.id.as_str(), tab.name.as_deref()))
+        .collect();
+    assert_eq!(tabs, stored);
+    assert_eq!(tabs.len(), 3);
+}
+
+#[test]
+fn an_agents_placement_goes_in_its_tile_or_nowhere() {
+    let main = space("main");
+    let mut sim = Sim::open(&three_tabs());
+    let before = sim.current("main");
+
+    sim.layouts.place_in(&main, p("new"), t("gone"), Millis(0));
+    assert_eq!(sim.current("main"), before);
+    sim.layouts.flush_all(Millis(100_000));
+    sim.settle(Millis(100_000));
+    assert_eq!(sim.written(), 0);
+}
+
+/// A pending add into a tab that an outside edit removes: the daemon's strict placement is
+/// forgotten, not reported as dropped, and isn't applied when the tab comes back before a flush.
+#[test]
+fn a_placement_into_a_tab_removed_outside_is_forgotten() {
+    let main = space("main");
+    let kept = tab("main", tile("a", &[], None));
+    let removed = tab("other", tile("b", &[], None));
+    let mut sim = Sim::open(&tabbed(vec![kept.clone(), removed.clone()]));
+    sim.layouts.place_in(&main, p("new"), t("b"), Millis(0));
+    assert!(sim.layouts.is_placed(&main, &p("new")));
+
+    sim.outside_write(bytes_of(&tabbed(vec![kept.clone()])), Millis(10));
+    assert!(!sim.layouts.is_placed(&main, &p("new")));
+    assert_eq!(sim.layouts.status(&main).unwrap().dropped, None);
+
+    let restored = tabbed(vec![kept, removed]);
+    sim.outside_write(bytes_of(&restored), Millis(20));
+    assert!(!sim.layouts.is_placed(&main, &p("new")));
+    assert_eq!(sim.current("main"), restored);
+    sim.layouts.flush_all(Millis(100_000));
+    sim.settle(Millis(100_000));
+    assert_eq!(sim.written(), 0);
+}
+
+#[test]
+fn a_clients_add_into_a_tile_removed_outside_stays_in_its_layout_tab() {
+    let first = tab("main", tile("a", &[], None));
+    let second = tab(
+        "other",
+        split(0.5, tile("b", &[], None), tile("c", &[], None)),
+    );
+    let mut sim = Sim::open(&tabbed(vec![first.clone(), second]));
+    sim.mutate(vec![add_panel("mine", "c")], Millis(0)).unwrap();
+
+    let closed = tabbed(vec![first.clone(), tab("other", tile("b", &[], None))]);
+    sim.outside_write(bytes_of(&closed), Millis(10));
+    let kept = tabbed(vec![
+        first,
+        tab("other", tile("b", &["mine"], Some("mine"))),
+    ]);
+    assert_eq!(sim.current("main"), kept);
+    assert_eq!(sim.layouts.status(&space("main")).unwrap().dropped, None);
+}
+
+#[test]
+fn a_clients_add_into_a_layout_tab_removed_outside_is_dropped() {
+    let first = tab("main", tile("a", &[], None));
+    let mut sim = Sim::open(&tabbed(vec![
+        first.clone(),
+        tab("other", tile("b", &[], None)),
+    ]));
+    sim.mutate(vec![add_panel("mine", "b")], Millis(0)).unwrap();
+
+    let removed = tabbed(vec![first]);
+    sim.outside_write(bytes_of(&removed), Millis(10));
+    assert_eq!(sim.current("main"), removed);
+    let dropped = sim.layouts.status(&space("main")).unwrap().dropped;
+    assert_eq!(dropped.map(|batch| batch.op_count), Some(1));
+}
+
+/// The daemon's own add isn't a client's: it keeps the first tile of the first tab.
+#[test]
+fn a_daemon_add_into_a_tile_removed_outside_goes_to_the_first_tile() {
+    let first = tab("main", tile("a", &[], None));
+    let second = tab(
+        "other",
+        split(0.5, tile("b", &[], None), tile("c", &[], None)),
+    );
+    let mut sim = Sim::open(&tabbed(vec![first.clone(), second]));
+    place(&mut sim, "p9", Some("c"), Millis(0));
+
+    let other = tab("other", tile("b", &[], None));
+    sim.outside_write(bytes_of(&tabbed(vec![first, other.clone()])), Millis(10));
+    let first = tab("main", tile("a", &["p9"], Some("p9")));
+    assert_eq!(sim.current("main"), tabbed(vec![first, other]));
+}
+
+/// Forgetting a placement costs the tab's other pending changes nothing.
+#[test]
+fn a_change_beside_a_forgotten_placement_survives() {
+    let main = space("main");
+    let mut sim = Sim::open(&two_tiles());
+    sim.layouts.place_in(&main, p("new"), t("b"), Millis(0));
+    sim.mutate(vec![set_active("a", "p3")], Millis(0)).unwrap();
+
+    let closed = layout(tile("a", &["p1", "p2", "p3"], Some("p2")));
+    sim.outside_write(bytes_of(&closed), Millis(10));
+    assert_eq!(sim.current("main"), with_active(&closed, "a", "p3"));
+    assert_eq!(sim.layouts.status(&main).unwrap().dropped, None);
 }

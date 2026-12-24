@@ -50,15 +50,31 @@ import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
 import { type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive } from '../model/hosts';
 import {
-  type LayoutNode,
   type LayoutSnapshot,
-  firstTileId,
+  type LayoutTab,
   type SplitDirection,
+  MAX_LAYOUT_TABS,
+  allTiles,
   layoutTiles,
   newlyActiveTiles,
-  shownTab,
+  shownPanel,
+  tabOfTile,
   tileHolding,
 } from '../model/layout';
+import {
+  type LastShownTab,
+  cleanTabName,
+  closingLoses,
+  focusedTileOf,
+  layoutTabLabel,
+  panelHolder,
+  resolveShownTab,
+  settleShownTab,
+  tabPanels,
+  withFocusedTile,
+  withShownTab,
+} from '../model/layoutTabs';
+import { type LayoutTabMarks, NO_TAB_MARKS, markedTabs, nextTabMarks, withoutTabMarks } from '../model/layoutTabMarks';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
 import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
@@ -108,14 +124,21 @@ import {
 } from './endQuestion';
 import { addButtonOf, giveFocusTo } from './dialogFocus';
 import { MovePicker } from './MovePicker';
-import { offlineReason } from './offlineLayout';
+import { OFFLINE_TITLE, offlineReason } from './offlineLayout';
 import { type PalettePanels, sessionName } from './paletteEntries';
 import { Notices } from './Notices';
 import { PanelPicker } from './PanelPicker';
 import { SettingsDialog } from './SettingsDialog';
 import { TileChooser } from './TileChooser';
 import { RecordsModal } from './RecordsModal';
-import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
+import {
+  type ClosedWithTab,
+  type FirstSeen,
+  emptyClosedWithTab,
+  noteFirstSeen,
+  noteLayoutTabs,
+  recordsModalQueue,
+} from './recordsModalQueue';
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
 import {
@@ -127,6 +150,8 @@ import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
 import { type ArmedDetail, type ArmedRelatedDetail, useSpaceSelection } from './useSpaceSelection';
+import { ConfirmCloseTab } from './ConfirmCloseTab';
+import { LayoutTabs, SHOWN_TAB_ID, TAB_PANEL_ID, layoutTabElement, showsTabs } from './LayoutTabs';
 import { useGlobalShortcut } from './useGlobalShortcut';
 import { type LookController, staticLookController } from './lookController';
 import { useAgentStatus } from './useAgentStatus';
@@ -271,6 +296,41 @@ interface DetailShowing {
   claimed: boolean;
 }
 
+/**
+ * How the layout tab is switched, which decides what takes the focus. `choose`, a click on its label
+ * or Enter or Space there: the label, then its focused tile's terminal, as a click on a space.
+ * `palette`: never a terminal; the palette puts the focus back itself, and the label takes it only if
+ * that is nowhere. `step`: the label, then the terminal only if this viewer owns it or nobody does.
+ * `none`: the focus stays where it is.
+ */
+type LayoutSwitch = 'choose' | 'step' | 'palette' | 'hold' | 'none';
+
+/**
+ * The focus a tab's label takes once the next layout is drawn: `choose` as a click on it, `label`
+ * the label alone, `if-nowhere` only when nothing has the focus.
+ */
+interface TabFocus {
+  space: string;
+  tab: string;
+  how: 'choose' | 'label' | 'if-nowhere';
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id) => b.includes(id));
+}
+
+/** The close question of a layout tab, about the panels it held when asked. */
+interface CloseTabQuestion {
+  space: SpaceKey;
+  tab: string;
+  holds: readonly string[];
+  keyHeld: boolean;
+}
+
+function focusIsNowhere(): boolean {
+  return document.activeElement === null || document.activeElement === document.body;
+}
+
 /** What a focus intent is checked against, as `focusStateOf` builds it. */
 interface FocusState {
   selectedId: string | null;
@@ -279,7 +339,7 @@ interface FocusState {
   offline: boolean;
   layoutSession: number;
   connection: DecimalU64 | null;
-  /** The tiles of the layout; null while there is none. */
+  /** The tiles of the shown layout tab; null while there is no layout. */
   tiles: LayoutTiles | null;
   /** The terminal a tile shows in front, null when it shows none, undefined when that can't be told. */
   shown: (tile: string) => TermId | null | undefined;
@@ -293,9 +353,11 @@ interface FocusInputs {
   unsettled: ReadonlyMap<string, TermId>;
   layout: LayoutSnapshot | null;
   offline: boolean;
-  /** The layout root the daemon's changes were last judged against (see `newlyActiveTiles`). */
-  before: { space: string; root: LayoutNode } | null;
+  /** The layout tabs the daemon's changes were last judged against (see `newlyActiveTiles`). */
+  before: { space: string; tabs: LayoutTab[] } | null;
   layoutSession: number;
+  /** The layout tab the selected space showed last. */
+  lastShown: LastShownTab | null;
 }
 
 /**
@@ -304,25 +366,26 @@ interface FocusInputs {
  * the app would draw there: its stored tab, unless the daemon has since put a panel in front of it.
  */
 function focusStateOf(inputs: FocusInputs): FocusState {
-  const { selected, snapshot, states, unsettled, layout, offline, before, layoutSession } = inputs;
+  const { selected, snapshot, states, unsettled, layout, offline, before, layoutSession, lastShown } = inputs;
   const selectedId = selected === null ? null : spaceKeyId(selected);
   const host = selected === null ? undefined : snapshot?.hosts.find((candidate) => candidate.hostId === selected.hostId);
-  const tiles = layout === null ? null : layoutTiles(layout.root);
+  const spaceState = selected === null ? undefined : storedSpaceState(states.get(selected.hostId), selected.path);
+  const tab = layout === null ? null : resolveShownTab(layout.tabs, spaceState?.shownTab, lastShown);
+  const tiles = tab === null ? null : layoutTiles(tab.root);
   let shown: FocusState['shown'] = () => undefined;
-  if (selected !== null && selectedId !== null && layout !== null && tiles !== null) {
+  if (selected !== null && selectedId !== null && layout !== null && tab !== null && tiles !== null) {
     const space = host?.spaces.find((candidate) => candidate.key.path === selected.path);
     const stored = states.get(selected.hostId);
     const activeTerminal = space === undefined ? null : spaceActiveTerminal(stored, space, unsettled.get(selectedId));
     const ctx = terminalTabsOf(snapshot, selected, activeTerminal);
-    const fronted = before !== null && before.space === selectedId ? newlyActiveTiles(before.root, layout.root) : [];
-    const spaceState = storedSpaceState(stored, selected.path);
+    const fronted = before !== null && before.space === selectedId ? newlyActiveTiles(before.tabs, layout.tabs) : [];
     const terminalIds = new Set<string>(space?.terminals.map((terminal) => terminal.id) ?? []);
     const { activeTabs } = restoreSpaceState(
       spaceState === undefined ? undefined : withoutActiveTabs(spaceState, fronted),
       tiles,
       terminalIds,
     );
-    if (ctx !== null) shown = (tile) => shownTerminal(layout.root, tile, activeTabs, ctx)?.id ?? null;
+    if (ctx !== null) shown = (tile) => shownTerminal(tab.root, tile, activeTabs, ctx)?.id ?? null;
   }
   return {
     selectedId,
@@ -546,7 +609,31 @@ export function App({
   const [pendingRailShown, setPendingRailShown] = useState<ReadonlyMap<HostId, PendingRail>>(new Map());
   const mounted = useRef(false);
   const restored = useRef(false);
-  const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
+  // A panel to focus once a tile holds it, and the layout tab shown when it was asked for.
+  const pendingFocus = useRef<{ space: string; panel: string; layoutTab: string } | null>(null);
+  // The layout tab each space showed last, which resolves the one to show when none is stored.
+  const lastShownTabs = useRef(new Map<string, LastShownTab>());
+  // The layout tab drawn last, to tell a tab that was closed under the user from a switch.
+  const drawnTab = useRef<{ space: string; session: number; tab: string; label: string } | null>(null);
+  // State, not a ref: a reply can follow the layout that holds the change, with nothing else to draw.
+  const [pendingTabFocus, setPendingTabFocus] = useState<TabFocus | null>(null);
+  // The tabs this window asked each space to close and hasn't seen gone: their going is no news to
+  // it. By space, since every space may have a `main`.
+  const closedHere = useRef(new Map<string, Set<string>>());
+  const closedWithTab = useRef(new Map<string, ClosedWithTab>());
+  const [renamingTab, setRenamingTab] = useState<{ space: string; tab: string } | null>(null);
+  // The tab whose new name is sent and unanswered.
+  const [sentName, setSentName] = useState<{ space: string; tab: string } | null>(null);
+  const [closingTab, setClosingTab] = useState<CloseTabQuestion | null>(null);
+  const [tabNotice, setTabNotice] = useState<{ space: string; text: string } | null>(null);
+  // Each space's arrivals in hidden tabs: the ref is read as layouts come, the state is drawn.
+  const tabMarksRef = useRef(new Map<string, LayoutTabMarks>());
+  const [tabMarks, setTabMarks] = useState<ReadonlyMap<string, LayoutTabMarks>>(new Map());
+  // Data panels this window has put in a tile: their arrival is no news to it.
+  const placedHere = useRef(new Map<string, Set<string>>());
+  const [announcement, setAnnouncement] = useState<{ space: string; text: string } | null>(null);
+  // The spaces with a tab move sent and unanswered: a second would be planned on the old order.
+  const movingTab = useRef(new Set<string>());
   // When each space's scratch records panel first waited for the modal, so the newest opens first.
   const firstSeen = useRef(new Map<string, FirstSeen>());
   // Each time a panel starts waiting for the records modal it gets a new number, keyed by
@@ -556,7 +643,7 @@ export function App({
   // its number: a failed pin turns the panel persistent and then back to scratch.
   const modalShowings = useRef(new Map<string, number>());
   const nextShowing = useRef(0);
-  const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
+  const previousRoot = useRef<{ space: string; tabs: LayoutTab[] } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const busyTerminalsRef = useRef<ReadonlySet<string>>(new Set());
   const lastAgentsRef = useRef<LastAgents>(lastAgents);
@@ -650,7 +737,9 @@ export function App({
   // Each request is also a choice that may take input once it has completed (#311). The selection
   // count fences it: any later selection, a newer request in any tile or a space or terminal chosen
   // another way (`endChoices`), ends every earlier choice.
-  const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false) => {
+  const requestFocus = useCallback((
+    space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false, takesInput = true,
+  ) => {
     if (activeDetail.current !== null) return;
     competeWithDetail();
     focusIntentRef.current?.request.cancel();
@@ -666,7 +755,7 @@ export function App({
     const request: FocusRequest = new FocusRequest(() => {
       if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
       setFocusIntent((current) => (current?.request === request ? null : current));
-    }, stands, latest);
+    }, stands, latest, takesInput);
     const intent: FocusIntent = {
       space: spaceKeyId(space),
       target,
@@ -1021,20 +1110,31 @@ export function App({
     return last !== null && last.space === selectedId ? { ...last.snapshot, readOnly: true } : null;
   }, [layout.snapshot, selectedId]);
 
+  /** The layout tab the space shows, by the client state as it is now. */
+  const shownTabOf = useCallback(
+    (space: SpaceKey, tabs: readonly LayoutTab[]): LayoutTab =>
+      resolveShownTab(
+        tabs,
+        storedSpaceState(statesRef.current.get(space.hostId), space.path)?.shownTab,
+        lastShownTabs.current.get(spaceKeyId(space)) ?? null,
+      ),
+    [],
+  );
+  const shownLayoutTab = useMemo(
+    () => (shownLayout === null || selected === null ? null : shownTabOf(selected, shownLayout.tabs)),
+    [shownLayout, selected, states, shownTabOf],
+  );
+
   const restoredTiles = useMemo(() => {
-    if (shownLayout === null || selected === null) return null;
+    if (shownLayout === null || shownLayoutTab === null || selected === null) return null;
     const space = snapshot?.hosts
       .find((host) => host.hostId === selected.hostId)
       ?.spaces.find((candidate) => candidate.key.path === selected.path);
     const terminalIds = new Set<string>(space?.terminals.map((terminal) => terminal.id) ?? []);
-    const { root } = shownLayout;
-    const result = restoreSpaceState(
-      storedSpaceState(states.get(selected.hostId), selected.path),
-      layoutTiles(root),
-      terminalIds,
-    );
-    return { ...result, focusedTile: result.focusedTile ?? firstTileId(root) };
-  }, [shownLayout, selected, snapshot, states]);
+    const stored = storedSpaceState(states.get(selected.hostId), selected.path);
+    const result = restoreSpaceState(stored, allTiles(shownLayout.tabs), terminalIds);
+    return { ...result, focusedTile: focusedTileOf(stored, shownLayoutTab) };
+  }, [shownLayout, shownLayoutTab, selected, snapshot, states]);
 
   const terminalTabs = useMemo<TerminalTabsContext | null>(
     () => (selected === null ? null : terminalTabsOf(snapshot, selected, activeTerminals.get(spaceKeyId(selected)) ?? null)),
@@ -1042,16 +1142,16 @@ export function App({
   );
 
   const shownKey = useMemo(() => {
-    if (shownLayout === null || restoredTiles === null || selected === null || terminalTabs === null) {
+    if (shownLayoutTab === null || restoredTiles === null || selected === null || terminalTabs === null) {
       return null;
     }
-    const tile = layoutTiles(shownLayout.root).get(restoredTiles.focusedTile);
+    const tile = layoutTiles(shownLayoutTab.root).get(restoredTiles.focusedTile);
     if (tile === undefined) return null;
-    const panel = shownTab({ id: restoredTiles.focusedTile, ...tile }, restoredTiles.activeTabs);
+    const panel = shownPanel({ id: restoredTiles.focusedTile, ...tile }, restoredTiles.activeTabs);
     const entry = panel === null ? null : terminalTabEntry(panel, terminalTabs);
     if (entry === null || (entry.kind !== 'follow-active' && entry.kind !== 'pinned')) return null;
     return entry.terminal === null ? null : terminalKey(selected.hostId, entry.terminal.id);
-  }, [shownLayout, restoredTiles, selected, terminalTabs]);
+  }, [shownLayoutTab, restoredTiles, selected, terminalTabs]);
   const agent = useAgentStatus(snapshot, shownKey);
 
   // The panels whose view state is kept: those in the layout's tiles, the listed ones, the skipped ones
@@ -1064,7 +1164,7 @@ export function App({
       return null;
     }
     const ids = new Set<string>();
-    for (const tile of layoutTiles(layout.snapshot.root).values()) {
+    for (const tile of allTiles(layout.snapshot.tabs).values()) {
       for (const panel of tile.panels) ids.add(panel);
     }
     for (const panel of list.panels) {
@@ -1176,15 +1276,23 @@ export function App({
     [noteTileFocus],
   );
 
+  /** Focuses a tile of `tabs`, and shows `panel` in it when given, in the tile's own layout tab. */
+  const focusInLayout = useCallback(
+    (space: SpaceKey, tabs: readonly LayoutTab[], tile: string, panel?: string) => {
+      const last = lastShownTabs.current.get(spaceKeyId(space)) ?? null;
+      changeSpaceState(space, (state) =>
+        withFocusedTile(state, tabs, resolveShownTab(tabs, state.shownTab, last).id, tile, panel));
+    },
+    [changeSpaceState],
+  );
+
   const focusTile = useCallback(
     (tile: string) => {
       noteTileFocus(tile);
-      if (selected === null) return;
-      changeSpaceState(selected, (state) =>
-        state.focusedTile === tile ? state : { ...state, focusedTile: tile },
-      );
+      if (selected === null || shownLayout === null) return;
+      focusInLayout(selected, shownLayout.tabs, tile);
     },
-    [changeSpaceState, noteTileFocus, selected],
+    [focusInLayout, noteTileFocus, selected, shownLayout],
   );
 
   const selectTab = useCallback(
@@ -1212,6 +1320,306 @@ export function App({
   const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
 
+  // A change of the shown layout tab ends every earlier choice: none takes input or the focus
+  // after it, and a popup still pending never opens.
+  const endTabChoices = useCallback(() => {
+    endChoices();
+    competeWithDetail();
+    focusIntentRef.current?.request.cancel();
+  }, [competeWithDetail, endChoices]);
+
+  /** The one way the user switches the selected space's layout tab. */
+  const switchLayoutTab = useCallback(
+    (tab: string, how: LayoutSwitch) => {
+      const space = selectedRef.current;
+      if (space === null || shownLayout === null) return;
+      const live = layout.currentSnapshot(space);
+      const tabs = live?.tabs ?? shownLayout.tabs;
+      const index = tabs.findIndex((candidate) => candidate.id === tab);
+      const target = tabs[index];
+      if (target === undefined) return;
+      const id = spaceKeyId(space);
+      endTabChoices();
+      setTabNotice(null);
+      // Noted here and not only as it is stored: offline, a reconnect may find this tab gone.
+      lastShownTabs.current.set(id, { id: tab, order: tabs.map((candidate) => candidate.id) });
+      drawnTab.current = live === null
+        ? null
+        : { space: id, session: layout.currentLayoutSession(), tab, label: layoutTabLabel(target, index) };
+      changeSpaceState(space, (state) => withShownTab(state, tabs, tab));
+      if (how === 'palette') setPendingTabFocus({ space: id, tab, how: 'if-nowhere' });
+      setAnnouncement(null);
+      if (how === 'choose' || how === 'step') {
+        // WebKit doesn't focus a clicked button, and the request lapses once the focus moves on.
+        layoutTabElement(tab)?.focus();
+        requestFocus(space, null, false, how === 'choose');
+      }
+    },
+    [changeSpaceState, endTabChoices, layout, requestFocus, shownLayout],
+  );
+
+  // The shown tab was closed under the user, here or elsewhere. A change of space, a space's first
+  // layout and a reconnect are no such thing: the choice a space click just made stands.
+  const shownTabId = shownLayoutTab?.id ?? null;
+  useEffect(() => {
+    if (drawnTab.current?.space !== selectedId) {
+      drawnTab.current = null;
+      setTabNotice(null);
+    }
+    const live = layout.snapshot;
+    if (live === null || selectedId === null || shownTabId === null) return;
+    const index = live.tabs.findIndex((tab) => tab.id === shownTabId);
+    const shown = live.tabs[index];
+    if (shown === undefined) return;
+    const before = drawnTab.current;
+    const label = layoutTabLabel(shown, index);
+    const sent = closedHere.current.get(selectedId);
+    const ours = before !== null && sent?.has(before.tab) === true;
+    for (const tab of sent ?? []) {
+      if (!live.tabs.some((candidate) => candidate.id === tab)) sent?.delete(tab);
+    }
+    drawnTab.current = { space: selectedId, session: layout.layoutSession, tab: shownTabId, label };
+    if (before === null || before.session !== layout.layoutSession) return;
+    if (live.tabs.some((tab) => tab.id === before.tab)) return;
+    endTabChoices();
+    setTabNotice(ours
+      ? null
+      : { space: selectedId, text: `${before.label} was closed in another window or by a file change. Showing ${label}.` });
+  }, [layout.snapshot, layout.layoutSession, selectedId, shownTabId, endTabChoices]);
+
+  // Notes what arrived in the hidden tabs of a live layout, and forgets the tab now shown.
+  useLayoutEffect(() => {
+    if (selectedId === null || shownTabId === null) return;
+    const before = tabMarksRef.current.get(selectedId) ?? NO_TAB_MARKS;
+    const live = layout.snapshot;
+    const placed = placedHere.current.get(selectedId) ?? new Set<string>();
+    const next = live === null
+      ? withoutTabMarks(before, shownTabId)
+      : nextTabMarks(before, live.tabs, layout.layoutSession, shownTabId, placed);
+    for (const panel of placed) {
+      if (next.held.has(panel)) placed.delete(panel);
+    }
+    tabMarksRef.current.set(selectedId, next);
+    setTabMarks(new Map(tabMarksRef.current));
+  }, [layout.snapshot, layout.layoutSession, selectedId, shownTabId]);
+  const shownTabMarks = tabMarks.get(selectedId ?? '') ?? NO_TAB_MARKS;
+  const marked = useMemo(() => markedTabs(shownTabMarks, panelList), [shownTabMarks, panelList]);
+  // What was said of one space is old news on the way back to it.
+  useEffect(() => setAnnouncement(null), [selectedId]);
+  // Says each newly marked tab once. With no panel list yet, nothing is known to be marked or not.
+  const spokenMarks = useRef<{ space: string | null; tabs: ReadonlySet<string> }>({ space: null, tabs: new Set() });
+  useEffect(() => {
+    if (panelList === null) return;
+    const before = spokenMarks.current;
+    spokenMarks.current = { space: selectedId, tabs: marked };
+    if (selectedId === null || before.space !== selectedId) return;
+    const added = (shownLayout?.tabs ?? []).flatMap((tab, index) =>
+      marked.has(tab.id) && !before.tabs.has(tab.id) ? [layoutTabLabel(tab, index)] : []);
+    if (added.length > 0) {
+      setAnnouncement({ space: selectedId, text: added.map((label) => `An agent added a panel to ${label}`).join('. ') });
+    }
+  }, [marked, panelList, selectedId, shownLayout]);
+
+  /** Notes a panel this window is placing; the result forgets it, for a placing that is refused. */
+  function notePlaced(space: SpaceKey, panel: string): () => void {
+    const id = spaceKeyId(space);
+    const placed = placedHere.current.get(id) ?? new Set<string>();
+    placedHere.current.set(id, placed.add(panel));
+    return () => {
+      placed.delete(panel);
+    };
+  }
+
+  // A rename or a close question ends, with nothing sent, once its tab or the right to change it goes.
+  const editableTabs = layoutEditable && layout.snapshot !== null ? layout.snapshot.tabs : null;
+  const shownRenaming =
+    renamingTab !== null && renamingTab.space === selectedId && editableTabs?.some((tab) => tab.id === renamingTab.tab) === true
+      ? renamingTab.tab
+      : null;
+  const closingIndex =
+    closingTab !== null && editableTabs !== null && spaceKeyId(closingTab.space) === selectedId
+      ? editableTabs.findIndex((tab) => tab.id === closingTab.tab)
+      : -1;
+  const closingTarget = closingIndex < 0 ? undefined : editableTabs?.[closingIndex];
+  const shownTabQuestion =
+    closingTab !== null && closingTarget !== undefined && (editableTabs?.length ?? 0) > 1
+    && sameIds(tabPanels(closingTarget), closingTab.holds)
+      ? closingTab
+      : null;
+  const renameDropped = renamingTab !== null && shownRenaming === null;
+  const questionDropped = closingTab !== null && shownTabQuestion === null;
+  useEffect(() => {
+    if (renameDropped) setRenamingTab(null);
+    if (questionDropped) setClosingTab(null);
+  }, [renameDropped, questionDropped]);
+
+  /** The selected space's live layout and tab, when its tabs may be changed. */
+  function editableTab(tab: string): { space: SpaceKey; tabs: readonly LayoutTab[]; index: number; target: LayoutTab } | null {
+    const space = selectedRef.current;
+    const live = space === null ? null : layout.currentSnapshot(space);
+    if (space === null || live === null || live.readOnly) return null;
+    const index = live.tabs.findIndex((candidate) => candidate.id === tab);
+    const target = live.tabs[index];
+    return target === undefined ? null : { space, tabs: live.tabs, index, target };
+  }
+
+  function reportTabError(space: SpaceKey, doing: string, message: string | null): void {
+    if (message === null || !mounted.current || selectedIdRef.current !== spaceKeyId(space)) return;
+    setPanelActionError(`Couldn't ${doing}: ${message}`);
+  }
+
+  // The new tab is shown only if the user is still on the tab they added it from, and takes the
+  // focus as a click on it would only if they have done nothing else since.
+  function addLayoutTab(from: 'strip' | 'palette'): void {
+    const space = selectedRef.current;
+    const live = space === null ? null : layout.currentSnapshot(space);
+    if (space === null || live === null || live.readOnly || live.tabs.length >= MAX_LAYOUT_TABS) return;
+    const id = spaceKeyId(space);
+    const shown = shownTabOf(space, live.tabs).id;
+    const focus = document.activeElement;
+    const selections = selectionCount.current;
+    setPanelActionError(null);
+    const added: string | null = layout.addTab({
+      onApplied: () => {
+        const current = layout.currentSnapshot(space);
+        if (added === null || !mounted.current || selectedIdRef.current !== id || current === null) return;
+        if (shownTabOf(space, current.tabs).id !== shown) return;
+        const untouched = selectionCount.current === selections && (document.activeElement === focus || focusIsNowhere());
+        if (from === 'palette') switchRef.current(added, 'palette');
+        else {
+          switchRef.current(added, 'none');
+          if (untouched) setPendingTabFocus({ space: id, tab: added, how: 'choose' });
+        }
+      },
+      onRefused: (message) => reportTabError(space, 'add a tab', message),
+    });
+  }
+
+  function startRename(tab: string): void {
+    const editable = editableTab(tab);
+    if (editable !== null) setRenamingTab({ space: spaceKeyId(editable.space), tab });
+  }
+
+  function endRename(tab: string, text: string | null, how: 'key' | 'leave'): void {
+    setRenamingTab(null);
+    const editable = editableTab(tab);
+    if (editable === null || renamingTab?.tab !== tab || renamingTab.space !== spaceKeyId(editable.space)) return;
+    const { space, index, target } = editable;
+    const id = spaceKeyId(space);
+    if (how === 'key') setPendingTabFocus({ space: id, tab, how: 'label' });
+    if (text === null) return;
+    const name = cleanTabName(text);
+    if (name === target.name) return;
+    setPanelActionError(null);
+    setSentName({ space: id, tab });
+    const answered = (): void => setSentName((sent) => (sent?.tab === tab ? null : sent));
+    layout.renameTab(tab, name, {
+      onApplied: () => {
+        // Taking a space's only name takes its label away with the focus it may hold.
+        if (layoutTabElement(tab)?.contains(document.activeElement) === true) {
+          setPendingTabFocus({ space: id, tab, how: 'label' });
+        }
+        answered();
+      },
+      onRefused: (message) => {
+        if (layoutTabElement(tab)?.contains(document.activeElement) === true) {
+          setPendingTabFocus({ space: id, tab, how: 'label' });
+        }
+        answered();
+        reportTabError(space, `rename ${layoutTabLabel(target, index)}`, message);
+      },
+    });
+  }
+
+  function sendCloseTab(space: SpaceKey, tab: string, holds: readonly string[]): void {
+    const editable = editableTab(tab);
+    if (editable === null || editable.tabs.length < 2) return;
+    const { tabs, index, target } = editable;
+    const neighbour = tabs[index + 1] ?? tabs[index - 1];
+    const id = spaceKeyId(space);
+    const sent = closedHere.current.get(id) ?? new Set<string>();
+    closedHere.current.set(id, sent.add(tab));
+    setPanelActionError(null);
+    layout.closeTab(tab, holds, {
+      onApplied: () => {
+        if (neighbour === undefined || !mounted.current || selectedIdRef.current !== id) return;
+        // Once the closed label is gone the focus it had is nowhere, so either order ends the same.
+        const inside = layoutTabElement(tab)?.parentElement?.contains(document.activeElement) === true;
+        setPendingTabFocus({ space: id, tab: neighbour.id, how: inside ? 'label' : 'if-nowhere' });
+      },
+      onRefused: (message) => {
+        sent.delete(tab);
+        reportTabError(space, `close ${layoutTabLabel(target, index)}`, message);
+      },
+    });
+  }
+
+  function moveLayoutTab(tab: string, index: number, order: readonly string[]): void {
+    const editable = editableTab(tab);
+    if (editable === null || order.indexOf(tab) === index) return;
+    const { space, target } = editable;
+    const id = spaceKeyId(space);
+    if (movingTab.current.has(id)) return;
+    movingTab.current.add(id);
+    const label = layoutTabLabel(target, order.indexOf(tab));
+    setPanelActionError(null);
+    // Cleared, so that the same sentence again is a change, which is read out.
+    setAnnouncement(null);
+    layout.moveTab(tab, index, order, {
+      onApplied: () => {
+        movingTab.current.delete(id);
+        if (!mounted.current || selectedIdRef.current !== id) return;
+        setAnnouncement({ space: id, text: `${label} moved to place ${index + 1} of ${order.length}` });
+      },
+      onRefused: (message) => {
+        movingTab.current.delete(id);
+        reportTabError(space, `move ${label}`, message);
+      },
+    });
+  }
+
+  // A tab that holds a data panel or a pinned terminal asks first.
+  function closeLayoutTab(tab: string, opener: CloseOpener): void {
+    const editable = editableTab(tab);
+    if (editable === null || editable.tabs.length < 2) return;
+    const { space, target } = editable;
+    const holds = tabPanels(target);
+    const loses = closingLoses(holds);
+    if (loses.panels === 0 && loses.terminals === 0) sendCloseTab(space, tab, holds);
+    else setClosingTab({ space, tab, holds, keyHeld: opener === 'key' && enterDown.current });
+  }
+
+  const switchRef = useRef(switchLayoutTab);
+  switchRef.current = switchLayoutTab;
+
+  // Runs once the change is drawn, which draws the label it names. With one unnamed tab left there
+  // is none, and New tab takes the focus instead.
+  useEffect(() => {
+    const pending = pendingTabFocus;
+    if (pending === null) return;
+    setPendingTabFocus(null);
+    const space = selectedRef.current;
+    if (space === null || spaceKeyId(space) !== pending.space) return;
+    if (pending.how === 'if-nowhere' && !focusIsNowhere()) return;
+    const label = layoutTabElement(pending.tab);
+    if (label === null) {
+      const inStrip = document.activeElement?.closest('.layout-tabs') != null;
+      if (inStrip || focusIsNowhere()) document.querySelector<HTMLElement>('.layout-tab-new')?.focus();
+      return;
+    }
+    label.focus();
+    if (pending.how === 'choose') requestFocus(space, null);
+  }, [pendingTabFocus, requestFocus]);
+
+  // What a live layout shows is stored once the client state has loaded.
+  useEffect(() => {
+    const live = layout.snapshot;
+    if (live === null || selected === null || !states.has(selected.hostId)) return;
+    const shown = shownTabOf(selected, live.tabs).id;
+    lastShownTabs.current.set(spaceKeyId(selected), { id: shown, order: live.tabs.map((tab) => tab.id) });
+    changeSpaceState(selected, (state) => settleShownTab(state, live.tabs, shown));
+  }, [layout.snapshot, selected, states, shownTabOf, changeSpaceState]);
+
   // A focus intent lasts only while it stands (`focusIntentStands`): a reconnect never takes the
   // focus, even one whose disconnect React never drew. A space's intent is settled on the first
   // layout drawn for it: the terminal its focused tile shows, or nothing, when that tile shows no
@@ -1228,8 +1636,9 @@ export function App({
         offline: offline !== null,
         before: judgedRoot,
         layoutSession: layout.layoutSession,
+        lastShown: selectedId === null ? null : (lastShownTabs.current.get(selectedId) ?? null),
       }),
-    [selected, snapshot, states, unsettled, shownLayout, offline, judgedRoot, layout.layoutSession],
+    [selected, selectedId, snapshot, states, unsettled, shownLayout, offline, judgedRoot, layout.layoutSession],
   );
   // The same builder, from what the event handlers last wrote: the selected space, the hosts
   // snapshot, the client state, the space's live layout and its session.
@@ -1248,6 +1657,7 @@ export function App({
       offline: live === null,
       before: previousRoot.current,
       layoutSession: currentLayoutSession(),
+      lastShown: space === null ? null : (lastShownTabs.current.get(spaceKeyId(space)) ?? null),
     });
   };
   useEffect(() => {
@@ -1257,11 +1667,11 @@ export function App({
       intent.request.cancel();
       return;
     }
-    if (intent.target !== null || shownLayout === null || restoredTiles === null || terminalTabs === null) return;
-    const target = spaceFocusTarget(shownLayout.root, restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
+    if (intent.target !== null || shownLayoutTab === null || restoredTiles === null || terminalTabs === null) return;
+    const target = spaceFocusTarget(shownLayoutTab.root, restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
     if (target === null) intent.request.cancel();
     else if (target !== 'wait') updateFocusIntent(intent.request, (current) => ({ ...current, target }));
-  }, [focusIntent, focusState, shownLayout, restoredTiles, terminalTabs, updateFocusIntent]);
+  }, [focusIntent, focusState, shownLayoutTab, restoredTiles, terminalTabs, updateFocusIntent]);
   // The same rule as the effect's, in the render: a render that knows the intent is stale hands no
   // panel its request, since the panel's effect, which may claim it at once, runs before this one's.
   const focusTarget = useMemo<TerminalFocus | null>(() => {
@@ -1302,8 +1712,8 @@ export function App({
 
   // A split's new tile is only a proposed ID until the daemon's layout holds it; placing into it
   // before then would reach the daemon as a tile that doesn't exist yet.
-  const pickerTileAcknowledged =
-    shownPicker !== null && layout.snapshot !== null && layoutTiles(layout.snapshot.root).has(shownPicker.tile);
+  const shownTiles = layout.snapshot === null || shownLayoutTab === null ? null : layoutTiles(shownLayoutTab.root);
+  const pickerTileAcknowledged = shownPicker !== null && shownTiles?.has(shownPicker.tile) === true;
   const pickerWaiting = shownPicker !== null && shownPicker.awaitingSplit && !pickerTileAcknowledged;
   useEffect(() => {
     if (pickerTileAcknowledged) {
@@ -1314,8 +1724,7 @@ export function App({
   // The chooser follows the picker's rules: dropped as a Cancel, and holding for a split's new tile.
   const shownChooser =
     chooser !== null && layoutEditable && selected !== null && sameSpace(chooser.space, selected) ? chooser : null;
-  const chooserTileAcknowledged =
-    shownChooser !== null && layout.snapshot !== null && layoutTiles(layout.snapshot.root).has(shownChooser.tile);
+  const chooserTileAcknowledged = shownChooser !== null && shownTiles?.has(shownChooser.tile) === true;
   const chooserWaiting = shownChooser !== null && shownChooser.awaitingSplit && !chooserTileAcknowledged;
   // The chooser's Existing terminals: the selected space's terminals, against the shown layout, and
   // the session whose live list showed them (null when the list isn't a live one), which a pick
@@ -1329,18 +1738,35 @@ export function App({
     () =>
       shownChooser === null || terminalTabs === null
         ? []
-        : existingTerminalRows(terminalTabs.spaceTerminals, layout.snapshot, chooserSession?.instance ?? null),
-    [shownChooser, terminalTabs, layout.snapshot, chooserSession],
+        : existingTerminalRows(
+            terminalTabs.spaceTerminals,
+            layout.snapshot === null ? null : (shownLayoutTab?.root ?? null),
+            chooserSession?.instance ?? null,
+          ),
+    [shownChooser, terminalTabs, layout.snapshot, shownLayoutTab, chooserSession],
   );
   useEffect(() => {
     if (chooserTileAcknowledged) {
       setChooser((current) => (current !== null && current.awaitingSplit ? { ...current, awaitingSplit: false } : current));
     }
   }, [chooserTileAcknowledged]);
+  // A picker or chooser is also dropped, as a Cancel, once its tile is no longer in the shown layout
+  // tab. A split's tile isn't anywhere until the daemon has it.
+  const tileLeft = (open: { tile: string; awaitingSplit: boolean } | null): boolean =>
+    open !== null && shownTiles !== null && !shownTiles.has(open.tile)
+    && (!open.awaitingSplit || (layout.snapshot !== null && tabOfTile(layout.snapshot.tabs, open.tile) !== null));
+  const pickerLeft = tileLeft(shownPicker);
+  const chooserLeft = tileLeft(shownChooser);
+  // The chooser ends itself, since it first waits for a request that is out.
+  useEffect(() => {
+    if (pickerLeft) setPicker(null);
+  }, [pickerLeft]);
   // The move picker is dropped, as a Cancel, on the same terms, and once its source is gone.
   const moveSource =
-    movePicker !== null && layout.snapshot !== null && layoutEditable && selected !== null && sameSpace(movePicker.space, selected)
-      ? currentSource(layout.snapshot.root, movePicker.source, restoredTiles?.activeTabs ?? NO_TABS)
+    movePicker !== null && layout.snapshot !== null && shownLayoutTab !== null && layoutEditable
+    && selected !== null && sameSpace(movePicker.space, selected)
+      && shownTiles?.has(movePicker.source.tile) === true
+      ? currentSource(layout.snapshot.tabs, movePicker.source, restoredTiles?.activeTabs ?? NO_TABS)
       : null;
   const shownMovePicker = movePicker === null || moveSource === null ? null : { ...movePicker, source: moveSource };
   const moveDropped = movePicker !== null && shownMovePicker === null;
@@ -1366,15 +1792,20 @@ export function App({
     const next = layout.snapshot;
     if (next === null || selected === null || selectedId === null) return;
     const before = previousRoot.current;
-    previousRoot.current = { space: selectedId, root: next.root };
-    const named = before !== null && before.space === selectedId ? newlyActiveTiles(before.root, next.root) : [];
+    previousRoot.current = { space: selectedId, tabs: next.tabs };
+    const named = before !== null && before.space === selectedId ? newlyActiveTiles(before.tabs, next.tabs) : [];
     const wanted = pendingFocus.current;
     const landed =
-      wanted !== null && wanted.space === selectedId ? tileHolding(next.root, wanted.panel) : null;
+      wanted !== null && wanted.space === selectedId ? panelHolder(next.tabs, wanted.layoutTab, wanted.panel) : null;
     if (named.length === 0 && landed === null) return;
+    const last = lastShownTabs.current.get(selectedId) ?? null;
     const change = (state: ClientSpaceState): ClientSpaceState => {
       const cleared = withoutActiveTabs(state, named);
-      return landed === null || cleared.focusedTile === landed ? cleared : { ...cleared, focusedTile: landed };
+      if (wanted === null || landed === null) return cleared;
+      const shown = resolveShownTab(next.tabs, state.shownTab, last).id;
+      // A panel that lands in a hidden tab is the one its tile shows when the user gets there.
+      const panel = tabOfTile(next.tabs, landed)?.id === shown ? undefined : wanted.panel;
+      return withFocusedTile(cleared, next.tabs, shown, landed, panel);
     };
     const current = storedSpaceState(statesRef.current.get(selected.hostId), selected.path);
     const base = current ?? emptySpaceState(selected.path);
@@ -1430,18 +1861,18 @@ export function App({
   );
 
   const closePanel = useCallback(
-    (space: SpaceKey, panel: string, opener: CloseOpener = 'pointer') => {
+    (space: SpaceKey, tile: string | null, panel: string, opener: CloseOpener = 'pointer') => {
       if (!layoutEditable) return;
       if (isTerminalTab(panel)) {
         // A terminal tab is only ever taken out of the layout; the terminal itself is never closed.
         if (terminalTabs !== null && terminalTabEntry(panel, terminalTabs)?.kind === 'pending') return;
-        layout.removePanel(panel);
+        if (tile !== null) layout.removePanel(panel, tile);
         return;
       }
       const entry = panelEntry(panelList, panel);
       const label = tabLabel(panelList, panel);
       if (entry.kind === 'missing' || entry.kind === 'skipped') {
-        layout.removePanel(panel);
+        if (tile !== null) layout.removePanel(panel, tile);
         return;
       }
       if (entry.kind === 'loading') return;
@@ -1458,6 +1889,15 @@ export function App({
       });
     },
     [layout, layoutEditable, panelList, terminalTabs],
+  );
+
+  // The palette closes what a drawn tile shows, so the copy in that tile is the one that goes.
+  const closeShownPanel = useCallback(
+    (space: SpaceKey, panel: string, opener: CloseOpener) => {
+      const tile = shownLayoutTab === null ? null : tileHolding(shownLayoutTab.root, panel);
+      closePanel(space, tile, panel, opener);
+    },
+    [closePanel, shownLayoutTab],
   );
 
   const pinPanel = useCallback(
@@ -1493,31 +1933,30 @@ export function App({
     (space: SpaceKey, panel: string) => {
       if (!layoutEditable) return;
       setModalError(null);
-      const focusedId = restoredTiles?.focusedTile ?? null;
       sendPanelAction({ kind: 'pin' }, space, panel, tabLabel(panelList, panel), () => {
         const current = layout.currentSnapshot(space);
-        if (current === null || current.readOnly || tileHolding(current.root, panel) !== null) return;
-        pendingFocus.current = { space: spaceKeyId(space), panel };
-        if (focusedId !== null && layoutTiles(current.root).has(focusedId)) {
-          layout.addPanelTo(panel, focusedId);
-        } else {
-          layout.addPanel(panel);
-        }
+        if (current === null || current.readOnly) return;
+        const shown = shownTabOf(space, current.tabs);
+        if (panelHolder(current.tabs, shown.id, panel) !== null) return;
+        pendingFocus.current = { space: spaceKeyId(space), panel, layoutTab: shown.id };
+        const tile = focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shown);
+        layout.addPanelTo(panel, tile, { onRefused: notePlaced(space, panel) });
       }, failInModal(space, panel));
     },
-    [failInModal, layout, layoutEditable, panelList, restoredTiles, sendPanelAction],
+    [failInModal, layout, layoutEditable, panelList, sendPanelAction, shownTabOf],
   );
 
   const reopenPanel = useCallback(
     (space: SpaceKey, panel: string, tile: string | null) => {
-      if (panelPort === undefined || !layoutEditable) return;
+      if (panelPort === undefined || !layoutEditable || shownLayoutTab === null) return;
       if (selectedId === null || spaceKeyId(space) !== selectedId) return;
       const label = closedPanelLabel(panelList, panel);
       const key = busyKey(selectedId, panel);
-      const wanted = { space: selectedId, panel };
+      const wanted = { space: selectedId, panel, layoutTab: shownLayoutTab.id };
       pendingFocus.current = wanted;
       setPanelActionError(null);
       setBusyActions((current) => new Set(current).add(key));
+      const forgetPlaced = notePlaced(space, panel);
       panelPort
         .reopenPanel(space.hostId, space.path, panel, tile)
         .then(
@@ -1526,16 +1965,14 @@ export function App({
             // The layout the daemon sent before its answer may not have rendered yet. A panel it
             // already holds is shown and focused at once; otherwise the focus follows the layout.
             const current = layout.currentSnapshot(space);
-            const holder = current === null ? null : tileHolding(current.root, panel);
+            if (current === null) return;
+            const holder = panelHolder(current.tabs, wanted.layoutTab, panel);
             if (holder === null) return;
             if (pendingFocus.current === wanted) pendingFocus.current = null;
-            changeSpaceState(space, (state) => ({
-              ...state,
-              focusedTile: holder,
-              activeTabs: dictWith(state.activeTabs, holder, panel),
-            }));
+            focusInLayout(space, current.tabs, holder, panel);
           },
           (cause: unknown) => {
+            forgetPlaced();
             if (pendingFocus.current === wanted) pendingFocus.current = null;
             if (!mounted.current || selectedIdRef.current !== wanted.space) return;
             setPanelActionError(`Couldn't reopen ${label}: ${errorText(cause)}`);
@@ -1550,7 +1987,7 @@ export function App({
           });
         });
     },
-    [changeSpaceState, layout, layoutEditable, panelList, panelPort, selectedId],
+    [focusInLayout, layout, layoutEditable, panelList, panelPort, selectedId, shownLayoutTab],
   );
 
   const showPanel = useCallback(
@@ -1559,19 +1996,20 @@ export function App({
         selectSpace(space);
         return;
       }
+      if (shownLayout === null || shownLayoutTab === null) return;
       if (tile === null) {
         if (!layoutEditable) return;
-        pendingFocus.current = { space: selectedId, panel };
-        layout.addPanel(panel);
+        pendingFocus.current = { space: selectedId, panel, layoutTab: shownLayoutTab.id };
+        const focused = focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shownLayoutTab);
+        layout.addPanelTo(panel, focused, { onRefused: notePlaced(space, panel) });
         return;
       }
-      changeSpaceState(space, (state) => ({
-        ...state,
-        focusedTile: tile,
-        activeTabs: dictWith(state.activeTabs, tile, panel),
-      }));
+      // The user named this panel, so a hidden tab that holds it is shown.
+      const holder = tabOfTile(shownLayout.tabs, tile);
+      if (holder !== null && holder.id !== shownLayoutTab.id) switchLayoutTab(holder.id, 'palette');
+      focusInLayout(space, shownLayout.tabs, tile, panel);
     },
-    [changeSpaceState, layout, layoutEditable, selectSpace, selectedId],
+    [focusInLayout, layout, layoutEditable, selectSpace, selectedId, shownLayout, shownLayoutTab, switchLayoutTab],
   );
 
   // A dropped tab or tile. Once applied, its destination shows it and becomes the focused tile; the
@@ -1583,17 +2021,14 @@ export function App({
       layout.move(source, target, {
         onApplied: (shows) => {
           if (!mounted.current || selectedIdRef.current !== spaceKeyId(space)) return;
-          changeSpaceState(space, (state) => ({
-            ...state,
-            focusedTile: shows.tile,
-            activeTabs: dictWith(state.activeTabs, shows.tile, shows.panel),
-          }));
+          const current = layout.currentSnapshot(space);
+          if (current !== null) focusInLayout(space, current.tabs, shows.tile, shows.panel);
           then?.onApplied(shows.tile);
         },
         ...(then === undefined ? {} : { onRefused: then.onRefused }),
       });
     },
-    [changeSpaceState, layout, layoutEditable, selected],
+    [focusInLayout, layout, layoutEditable, selected],
   );
 
   // A pick in the move picker is a drop, planned against the newest layout received. False when
@@ -1603,8 +2038,8 @@ export function App({
     const { space } = shownMovePicker;
     const current = layout.currentSnapshot(space);
     if (current === null || current.readOnly) return false;
-    const source = currentSource(current.root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS);
-    if (source === null || moveKind(current.root, source, target) !== 'move') return false;
+    const source = currentSource(current.tabs, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS);
+    if (source === null || moveKind(current.tabs, source, target) !== 'move') return false;
     moveTo(source, target, {
       onApplied: (tile) => setMoveFocus({ space: spaceKeyId(space), tile }),
       onRefused: () => giveFocusTo(null, opener),
@@ -1615,7 +2050,10 @@ export function App({
   useEffect(() => {
     if (moveFocus === null) return;
     setMoveFocus(null);
-    if (moveFocus.space === selectedId) giveFocusTo(null, addButtonOf(moveFocus.tile));
+    if (moveFocus.space !== selectedId) return;
+    // A tile of a hidden layout tab has no + to take it: the shown tab's focused tile's does.
+    const shownTile = restoredTiles === null ? null : addButtonOf(restoredTiles.focusedTile);
+    giveFocusTo(null, addButtonOf(moveFocus.tile) ?? shownTile);
   }, [moveFocus, selectedId]);
 
   const openMovePicker = useCallback(
@@ -1638,28 +2076,25 @@ export function App({
       const live = layout.snapshot;
       if (selected === null || !sameSpace(space, selected) || live === null || live.readOnly) return;
       if (offline !== null || restoredTiles === null) return;
+      const { id: layoutTab, root } = shownTabOf(space, live.tabs);
       const instance = terminalTabs?.backend?.instance ?? null;
       const tab = instance === null ? null : terminalTabId(instance, id);
       if (tab === null) return;
       const focusedId = restoredTiles.focusedTile;
-      const focusedData = layoutTiles(live.root).get(focusedId);
+      const focusedData = layoutTiles(root).get(focusedId);
       if (focusedData === undefined) return;
-      const shown = shownTab({ id: focusedId, ...focusedData }, restoredTiles.activeTabs);
+      const shown = shownPanel({ id: focusedId, ...focusedData }, restoredTiles.activeTabs);
       if (shown === ACTIVE_TERMINAL_TAB) return;
-      const holder = tileHolding(live.root, tab);
+      const holder = panelHolder(live.tabs, layoutTab, tab);
       if (holder !== null) {
-        changeSpaceState(space, (state) => ({
-          ...state,
-          focusedTile: holder,
-          activeTabs: dictWith(state.activeTabs, holder, tab),
-        }));
+        focusInLayout(space, live.tabs, holder, tab);
         return;
       }
-      pendingFocus.current = { space: spaceKeyId(space), panel: tab };
+      pendingFocus.current = { space: spaceKeyId(space), panel: tab, layoutTab };
       if (focusedData.panels.length === 0) layout.addPanelTo(tab, focusedId);
       else layout.openBeside(focusedId, tab);
     },
-    [changeSpaceState, layout, offline, recordSelection, restoredTiles, selected, terminalTabs],
+    [focusInLayout, layout, offline, recordSelection, restoredTiles, selected, shownTabOf, terminalTabs],
   );
 
   const { viewed } = agent;
@@ -1688,17 +2123,17 @@ export function App({
   const recordTileAgent = useCallback(
     (tile: string) => {
       if (selected === null) return;
-      if (shownLayout === null || restoredTiles === null || terminalTabs === null) return;
+      if (shownLayoutTab === null || restoredTiles === null || terminalTabs === null) return;
       const instance = terminalTabs.backend?.instance ?? null;
       if (instance === null) return;
-      const shown = shownTerminal(shownLayout.root, tile, restoredTiles.activeTabs, terminalTabs);
+      const shown = shownTerminal(shownLayoutTab.root, tile, restoredTiles.activeTabs, terminalTabs);
       if (shown === null || !terminalTabs.spaceTerminals.some((terminal) => terminal.id === shown.id)) return;
       const next = noteFocusedTerminal(lastAgentsRef.current, selected, shown, instance);
       if (next === lastAgentsRef.current) return;
       lastAgentsRef.current = next;
       setLastAgents(next);
     },
-    [restoredTiles, selected, shownLayout, terminalTabs],
+    [restoredTiles, selected, shownLayoutTab, terminalTabs],
   );
 
   useEffect(() => {
@@ -1781,11 +2216,8 @@ export function App({
       return;
     }
     layout.addPanelTo(target.tab, tile);
-    changeSpaceState(space, (state) => ({
-      ...state,
-      focusedTile: tile,
-      activeTabs: dictWith(state.activeTabs, tile, target.tab),
-    }));
+    const current = layout.currentSnapshot(space);
+    if (current !== null) focusInLayout(space, current.tabs, tile, target.tab);
   });
 
   // The pick's focus request, made just before in the same handler, waits for this re-pin. Only the
@@ -1825,8 +2257,9 @@ export function App({
       if (current === null || !sameSpace(current, space) || shown === null) return false;
       const listed = listedTerminal(currentHosts(), space, terminal);
       if (listed === null || !sameSession(listed.session, shown)) return false;
-      const target = pinTarget(layout.currentSnapshot(space), tile, listed.session.instance, terminal);
-      if (target.kind === 'fallback') return false;
+      const newest = layout.currentSnapshot(space);
+      const target = pinTarget(newest, tile, listed.session.instance, terminal);
+      if (newest === null || target.kind === 'fallback') return false;
       beforePin();
       requestFocus(space, { tile, terminal }, true);
       const request = focusIntentRef.current?.request ?? null;
@@ -1836,14 +2269,10 @@ export function App({
         },
         onRefused: () => request?.cancel(),
       });
-      changeSpaceState(space, (state) => ({
-        ...state,
-        focusedTile: tile,
-        activeTabs: dictWith(state.activeTabs, tile, target.tab),
-      }));
+      focusInLayout(space, newest.tabs, tile, target.tab);
       return true;
     },
-    [changeSpaceState, currentHosts, layout, requestFocus, updateFocusIntent],
+    [currentHosts, focusInLayout, layout, requestFocus, updateFocusIntent],
   );
 
   const selectActiveTerminal = useCallback(
@@ -1865,17 +2294,10 @@ export function App({
   const showActiveTerminalHere = useCallback(
     (space: SpaceKey, tile: string) => {
       if (shownLayout === null || selectedId === null || spaceKeyId(space) !== selectedId) return;
-      const holder = tileHolding(shownLayout.root, ACTIVE_TERMINAL_TAB);
-      // A holder that is already this tile, perhaps as a hidden tab, is only shown.
-      if (holder === null) layout.addPanelTo(ACTIVE_TERMINAL_TAB, tile);
-      else if (holder !== tile) layout.movePanelTo(ACTIVE_TERMINAL_TAB, tile, layoutTiles(shownLayout.root).get(tile)?.panels.length ?? 0);
-      changeSpaceState(space, (state) => ({
-        ...state,
-        focusedTile: tile,
-        activeTabs: dictWith(state.activeTabs, tile, ACTIVE_TERMINAL_TAB),
-      }));
+      layout.showPanelIn(ACTIVE_TERMINAL_TAB, tile);
+      focusInLayout(space, shownLayout.tabs, tile, ACTIVE_TERMINAL_TAB);
     },
-    [changeSpaceState, layout, selectedId, shownLayout],
+    [focusInLayout, layout, selectedId, shownLayout],
   );
 
   const busyPanels = useMemo(() => busyPanelsOf(busyActions, selectedId), [busyActions, selectedId]);
@@ -1978,7 +2400,7 @@ export function App({
   );
 
   function openManagement(mode: ManagementMode, host: HostId | null, opener: HTMLElement | null) {
-    if (settingsOpen || detail?.claimed === true || confirmEnd !== null || shownQuestion !== null
+    if (settingsOpen || detail?.claimed === true || confirmEnd !== null || shownQuestion !== null || shownTabQuestion !== null
         || approveTarget !== null || shownChooser !== null || shownPicker !== null || shownMovePicker !== null
         || pluginsViewRef.current !== null) return;
     competeWithDetail();
@@ -2003,7 +2425,7 @@ export function App({
     host: HostId | null, returnTo: PluginsView['returnTo'], review: PluginPreview | null = null,
     from?: 'picker' | 'detail',
   ) {
-    if (settingsOpen || confirmEnd !== null || shownQuestion !== null || approveTarget !== null || shownChooser !== null
+    if (settingsOpen || confirmEnd !== null || shownQuestion !== null || shownTabQuestion !== null || approveTarget !== null || shownChooser !== null
         || (from !== 'detail' && detail?.claimed === true) || (from !== 'picker' && shownPicker !== null)
         || shownMovePicker !== null || managementViewRef.current !== null || pluginsViewRef.current !== null) return;
     competeWithDetail();
@@ -2050,6 +2472,7 @@ export function App({
   function askRecoveryEnd(recovery: RecoveryEnd, preview: RecoveryPreview, key: boolean): boolean {
     if (terminalActionPort === undefined || checkingRecovery.current !== null || !watchedForRecovery(recovery.question)
         || confirmEnd !== null || settingsOpen || detail?.claimed === true || shownQuestion !== null
+        || shownTabQuestion !== null
         || approveTarget !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
         || pluginsViewRef.current !== null || modalPanel !== null
         || busyTerminalsRef.current.has(terminalKey(recovery.target.hostId, recovery.remaining.id))) return false;
@@ -2151,24 +2574,43 @@ export function App({
   }, [snapshot, selected, layout.layoutSession, layout.snapshot, layout.error]);
 
   const palettePanels = useMemo<PalettePanels | null>(() => {
-    if (selected === null || shownLayout === null || !hostConnected) return null;
-    if (layout.panels === null || !layout.panels.connected || panelList === null) return null;
+    if (selected === null || shownLayout === null || shownLayoutTab === null) return null;
+    const hostName = findHostName(snapshot, selected.hostId);
+    const tabActions = layoutEditable
+      ? {
+          shown: shownLayoutTab.id,
+          add: shownLayout.tabs.length < MAX_LAYOUT_TABS,
+          close: shownLayout.tabs.length > 1,
+        }
+      : undefined;
+    const otherTabs = shownLayout.tabs.flatMap((tab, index) =>
+      tab.id === shownLayoutTab.id ? [] : [{ id: tab.id, label: layoutTabLabel(tab, index) }]);
+    if (!hostConnected || layout.panels === null || !layout.panels.connected || panelList === null) {
+      // Without a panel list there is nothing to offer but the layout tabs, which switch regardless.
+      return otherTabs.length === 0 && tabActions === undefined ? null : {
+        space: selected, hostName, panels: [], closedPanels: [], tiles: new Map(), focused: null,
+        editable: false, otherTabs, tabActions,
+      };
+    }
     const tiles = new Map<string, string>();
-    const all = layoutTiles(shownLayout.root);
-    for (const [id, tile] of all) {
+    for (const [id, tile] of allTiles(shownLayout.tabs)) {
       for (const panel of tile.panels) tiles.set(panel, id);
     }
+    const { root } = shownLayoutTab;
+    const all = layoutTiles(root);
     const focusedId = restoredTiles?.focusedTile ?? null;
     const focusedTileData = focusedId === null ? undefined : all.get(focusedId);
     const panel =
       focusedId === null || focusedTileData === undefined
         ? null
-        : shownTab({ id: focusedId, ...focusedTileData }, restoredTiles?.activeTabs ?? NO_TABS);
+        : shownPanel({ id: focusedId, ...focusedTileData }, restoredTiles?.activeTabs ?? NO_TABS);
     const terminalEntry =
       panel === null || terminalTabs === null ? null : terminalTabEntry(panel, terminalTabs);
     return {
       space: selected,
-      hostName: findHostName(snapshot, selected.hostId),
+      hostName,
+      otherTabs,
+      tabActions,
       panels: panelList.panels,
       closedPanels: panelList.closedPanels,
       tiles,
@@ -2184,18 +2626,25 @@ export function App({
       canMove: {
         tab:
           focusedId !== null && panel !== null &&
-          hasMoveTarget(shownLayout.root, { kind: 'tab', tile: focusedId, panel }),
+          hasMoveTarget(shownLayout.tabs, { kind: 'tab', tile: focusedId, panel }),
         tile:
           focusedId !== null && panel !== null &&
-          hasMoveTarget(shownLayout.root, { kind: 'tile', tile: focusedId, shown: panel }),
+          hasMoveTarget(shownLayout.tabs, { kind: 'tile', tile: focusedId, shown: panel }),
       },
       editable: layoutEditable,
     };
-  }, [selected, shownLayout, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, terminalTabs]);
+  }, [selected, shownLayout, shownLayoutTab, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, terminalTabs]);
 
   const modalQueue = useMemo(() => {
     if (selectedId === null || shownLayout === null) return [];
-    const inLayout = new Set([...layoutTiles(shownLayout.root).values()].flatMap((tile) => tile.panels));
+    let tabMemory = closedWithTab.current.get(selectedId);
+    if (tabMemory === undefined) {
+      tabMemory = emptyClosedWithTab();
+      closedWithTab.current.set(selectedId, tabMemory);
+    }
+    const inLayout = noteLayoutTabs(
+      tabMemory, shownLayout.tabs, layout.panels?.authoritative === true ? panelList : null,
+    );
     let seen = firstSeen.current.get(selectedId);
     if (seen === undefined) {
       seen = new Map();
@@ -2213,7 +2662,7 @@ export function App({
       }
     }
     return recordsModalQueue(panelList, inLayout, seen);
-  }, [selectedId, shownLayout, panelList, now]);
+  }, [selectedId, shownLayout, layout.panels?.authoritative, panelList, now]);
   // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
   // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
   const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;
@@ -2222,10 +2671,10 @@ export function App({
   const modalPanel = detail?.claimed === true ? null : recordsCandidate;
 
   const modalOpen =
-    detail !== null || shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null
+    detail !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
     || modalPanel !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
     || managementView !== null || pluginsView !== null;
-  overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownEndQuestion !== null
+  overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null
     || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
     || shownMovePicker !== null || managementView !== null || pluginsView !== null;
   const modalOpenRef = useRef(modalOpen);
@@ -2240,6 +2689,25 @@ export function App({
     if (!modalOpenRef.current) setSettingsOpen(true);
   }, []);
   useGlobalShortcut(',', settingsShortcut);
+
+  // Cmd+Shift+[ and ] step along the layout tabs, wrapping. A dialog, the palette, a rename or a
+  // drag keeps the tab.
+  function stepLayoutTab(by: 1 | -1): void {
+    const space = selectedRef.current;
+    if (space === null || shownLayout === null || modalOpen || settingsOpen || shownRenaming !== null) return;
+    if (document.querySelector('.palette-backdrop, [data-dragging="true"]') !== null) return;
+    const tabs = layout.currentSnapshot(space)?.tabs ?? shownLayout.tabs;
+    if (tabs.length < 2) return;
+    const shown = shownTabOf(space, tabs).id;
+    const next = tabs[(tabs.findIndex((tab) => tab.id === shown) + by + tabs.length) % tabs.length];
+    if (next !== undefined) switchLayoutTab(next.id, 'step');
+  }
+  const stepRef = useRef(stepLayoutTab);
+  stepRef.current = stepLayoutTab;
+  const previousTabShortcut = useCallback(() => stepRef.current(-1), []);
+  const nextTabShortcut = useCallback(() => stepRef.current(1), []);
+  useGlobalShortcut('BracketLeft', previousTabShortcut, { shift: true, code: true });
+  useGlobalShortcut('BracketRight', nextTabShortcut, { shift: true, code: true });
 
   function armDetail(
     scope: DetailScope, request: Extract<ViewSelectionChange, { reason: 'gesture' }> | RelatedRefChange,
@@ -2283,7 +2751,8 @@ export function App({
     if (gesture.via === 'enter') enterFence.current = true;
     let sent = false;
     let latest: readonly DetailView[] | undefined;
-    const owner = panelPort.beginDetail(scope, gesture.source, (views) => {
+    const source = shownLayoutTab === null ? gesture.source : { ...gesture.source, layoutTab: shownLayoutTab.id };
+    const owner = panelPort.beginDetail(scope, source, (views) => {
       latest = views;
       if (views.length === 0 && activeDetail.current === owner && relatedSources.current.has(owner)) {
         // The daemon retired the old handle, not the related intent waiting on its own receipt.
@@ -2520,9 +2989,30 @@ export function App({
           {layout.error}
         </p>
       )}
-      {shownLayout !== null && restoredTiles !== null && (
+      {shownLayout !== null && shownLayoutTab !== null && restoredTiles !== null && (
         <TileTree
           layout={shownLayout}
+          tab={shownLayoutTab}
+          strip={(
+            <LayoutTabs
+              tabs={shownLayout.tabs}
+              shown={shownLayoutTab.id}
+              lockedTitle={offline !== null ? OFFLINE_TITLE[offline] : shownLayout.readOnly ? READ_ONLY_TITLE : undefined}
+              renaming={shownRenaming}
+              keepTabs={sentName?.space === selectedId}
+              marked={marked}
+              announcement={announcement?.space === selectedId ? announcement.text : ''}
+              onMove={moveLayoutTab}
+              onChoose={(tab) => switchLayoutTab(tab, 'choose')}
+              onAdd={() => addLayoutTab('strip')}
+              onRename={startRename}
+              onRenamed={endRename}
+              onClose={closeLayoutTab}
+            />
+          )}
+          tabPanel={showsTabs(shownLayout.tabs, shownRenaming) || sentName?.space === selectedId
+            ? { id: TAB_PANEL_ID, labelledBy: SHOWN_TAB_ID } : null}
+          tabNotice={tabNotice?.space === selectedId ? tabNotice.text : null}
           notice={selections.notice ?? layout.notice}
           relatedNotice={detail?.claimed === true ? null : relatedMessage}
           error={layout.error}
@@ -2535,6 +3025,11 @@ export function App({
           onAddPanel={(tile) => selected !== null && openChooser(selected, tile, enterDown.current)}
           onClose={layout.close}
           onMove={moveTo}
+          tabTile={(tab) => focusedTileOf(
+            selected === null ? undefined : storedSpaceState(statesRef.current.get(selected.hostId), selected.path),
+            tab,
+          )}
+          onHoldTab={(tab) => switchLayoutTab(tab, 'hold')}
           onSetRatio={layout.setRatio}
           terminalPort={terminalPort}
           terminalTabs={terminalTabs}
@@ -2548,7 +3043,7 @@ export function App({
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}
-          onCloseTab={(_tile, panel, opener) => selected !== null && closePanel(selected, panel, opener)}
+          onCloseTab={(tile, panel, opener) => selected !== null && closePanel(selected, tile, panel, opener)}
           onPinPanel={(panel) => selected !== null && pinPanel(selected, panel)}
           onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
           {...(pluginManagementPort === undefined ? {} : {
@@ -2579,9 +3074,13 @@ export function App({
         onSelectSpace={selectSpaceFromPalette}
         onSelectTerminal={openAndView}
         onRetryHost={retry}
+        onGoToTab={(_space, tab) => switchLayoutTab(tab, 'palette')}
+        onNewTab={() => addLayoutTab('palette')}
+        onRenameTab={(_space, tab) => startRename(tab)}
+        onCloseTab={(_space, tab, opener) => closeLayoutTab(tab, opener)}
         panels={palettePanels}
         onShowPanel={showPanel}
-        onClosePanel={closePanel}
+        onClosePanel={closeShownPanel}
         onPinPanel={pinPanel}
         onReopenPanel={reopenPanel}
         onShowActiveTerminal={showActiveTerminalHere}
@@ -2646,6 +3145,20 @@ export function App({
           }}
         />
       )}
+      {shownTabQuestion !== null && closingTarget !== undefined && (
+        <ConfirmCloseTab
+          label={layoutTabLabel(closingTarget, closingIndex)}
+          named={closingTarget.name !== null}
+          {...closingLoses(shownTabQuestion.holds)}
+          keyHeld={shownTabQuestion.keyHeld}
+          onCancel={() => setClosingTab(null)}
+          onConfirm={() => {
+            setClosingTab(null);
+            if (selectedIdRef.current !== spaceKeyId(shownTabQuestion.space)) return;
+            sendCloseTab(shownTabQuestion.space, shownTabQuestion.tab, shownTabQuestion.holds);
+          }}
+        />
+      )}
       {modalPanel !== null && selected !== null && panelPort !== undefined && (
         <RecordsModal
           key={`${spaceKeyId(selected)}/${modalPanel.id}`}
@@ -2686,6 +3199,11 @@ export function App({
           describeLatest={describeLatest}
           keyHeld={shownChooser.keyHeld}
           waiting={chooserWaiting}
+          left={chooserLeft}
+          onLeft={(failure) => {
+            setChooser(null);
+            if (failure !== null) setPanelActionError(failure);
+          }}
           onPlugin={(byKey, opener) => {
             setChooser(null);
             openPicker(shownChooser.space, shownChooser.tile, byKey && enterDown.current, shownChooser.awaitingSplit, opener);
@@ -2712,7 +3230,7 @@ export function App({
           {...(promptPort === undefined ? {} : { promptPort })}
         />
       )}
-      {shownPicker !== null && panelPort !== undefined && (
+      {shownPicker !== null && shownLayoutTab !== null && panelPort !== undefined && (
         <PanelPicker
           key={`${spaceKeyId(shownPicker.space)}/${shownPicker.tile}`}
           hostId={shownPicker.space.hostId}
@@ -2725,21 +3243,18 @@ export function App({
           waiting={pickerWaiting ? 'Waiting for the new tile to be created…' : null}
           onPlaced={(panel) => {
             const { space } = shownPicker;
-            const wanted = { space: spaceKeyId(space), panel };
+            const wanted = { space: spaceKeyId(space), panel, layoutTab: shownLayoutTab.id };
             pendingFocus.current = wanted;
             setPicker(null);
             // The layout the daemon sent before its reply may not have rendered yet: a tile that
             // already holds the panel takes the focus and shows it at once; otherwise the focus
             // follows the layout.
             const current = layout.currentSnapshot(space);
-            const holder = current === null ? null : tileHolding(current.root, panel);
+            if (current === null) return;
+            const holder = panelHolder(current.tabs, wanted.layoutTab, panel);
             if (holder === null) return;
             if (pendingFocus.current === wanted) pendingFocus.current = null;
-            changeSpaceState(space, (state) => ({
-              ...state,
-              focusedTile: holder,
-              activeTabs: dictWith(state.activeTabs, holder, panel),
-            }));
+            focusInLayout(space, current.tabs, holder, panel);
           }}
           onClose={() => setPicker(null)}
           {...(pluginManagementPort === undefined ? {} : {
@@ -2753,10 +3268,15 @@ export function App({
           })}
         />
       )}
-      {shownMovePicker !== null && layout.snapshot !== null && (
+      {shownMovePicker !== null && layout.snapshot !== null && shownLayoutTab !== null && (
         <MovePicker
           source={shownMovePicker.source}
-          groups={moveTargets(layout.snapshot.root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS)}
+          groups={moveTargets(
+            layout.snapshot.tabs,
+            shownMovePicker.source,
+            restoredTiles?.activeTabs ?? NO_TABS,
+            shownLayoutTab.id,
+          )}
           nameOf={tabName}
           keyHeld={shownMovePicker.keyHeld}
           onPick={pickMove}

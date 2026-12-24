@@ -15,13 +15,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, LayoutOp, MutateLayout, PanelState, RequestId,
+    self as wire, ClientMessage, CreatedBy, DaemonMessage, LayoutOp, MutateLayout, PanelState,
+    RequestId,
 };
 use combined::core::{panel_reply, LayoutTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
 use combined::model::{Lifetime, ACTIVE_TERMINAL_TAB};
 use combined::ports::{ScratchDir, StoreError};
 use combined::testing::ANSWER_WAIT;
-use daemon_support::wait_until;
+use daemon_support::{wait_until, WireClient};
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{settled_read_count, watch_panels, PanelRig, PanelServerConfig, Race};
@@ -102,7 +103,10 @@ fn tile_panels(rig: &PanelRig, id: &str) -> Option<Vec<String>> {
         find(&node["a"], id).or_else(|| find(&node["b"], id))
     }
     let layout: Value = serde_json::from_slice(&rig.bytes(LAYOUT_FILE)?).ok()?;
-    find(&layout["root"], id)
+    match layout["tabs"].as_array() {
+        Some(tabs) => tabs.iter().find_map(|tab| find(&tab["root"], id)),
+        None => find(&layout["root"], id),
+    }
 }
 
 fn wait_tile(rig: &PanelRig, id: &str, expected: &[&str]) {
@@ -953,3 +957,514 @@ fn the_101st_panel_is_panel_limit(era: Era) {
 }
 
 both_eras!(the_101st_panel_is_panel_limit);
+
+fn a_create_without_a_tile_is_refused(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let nowhere = json!({"renderer": "markdown", "content": "x", "placement": "nowhere"});
+    for (tool, arguments, message) in [
+        (
+            "create_panel",
+            json!({"renderer": "markdown", "content": "x"}),
+            "placement is required: ask the user where to put the panel",
+        ),
+        (
+            "show_diagram",
+            json!({"source": "graph TD; A-->B"}),
+            "placement is required: ask the user where to put the panel",
+        ),
+        (
+            "create_panel",
+            nowhere,
+            "placement names no tile in this space (nowhere): ask the user",
+        ),
+    ] {
+        let refused = wire.tool_exact(tool, arguments);
+        assert_eq!(refused.code(), "invalid_field", "{:?}", refused.body);
+        assert_eq!(refused.body["error"]["field"], "placement");
+        let text = refused.body["error"]["message"].as_str().unwrap();
+        assert!(text.starts_with(message), "{text}");
+    }
+    assert!(rig.list_ids().is_empty());
+    assert_eq!(rig.write_count(LAYOUT_FILE), 0);
+}
+
+both_eras!(a_create_without_a_tile_is_refused);
+
+fn a_repeated_key_needs_no_placement(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let mut args = markdown_args("k", "x");
+    args["idempotency_key"] = json!("K");
+    assert!(!wire.tool("create_panel", args.clone()).is_error);
+    wait_tile(&rig, "main", &["k"]);
+
+    for placement in [None, Some("nowhere")] {
+        let mut again = args.clone();
+        if let Some(tile) = placement {
+            again["placement"] = json!(tile);
+        }
+        let answered = wire.tool_exact("create_panel", again);
+        assert!(!answered.is_error, "{:?}", answered.body);
+        assert_eq!(answered.body["panel"], "k");
+    }
+    assert_eq!(rig.list_ids(), ["k"]);
+    assert_eq!(rig.write_count(LAYOUT_FILE), 1);
+
+    assert!(!wire.tool("remove_panel", json!({"panel": "k"})).is_error);
+    let refused = wire.tool_exact("create_panel", args);
+    assert_eq!(refused.code(), "invalid_field");
+    assert_eq!(refused.body["error"]["field"], "placement");
+}
+
+both_eras!(a_repeated_key_needs_no_placement);
+
+/// Two layout tabs: a tile beside two stacked ones, and one tile.
+const TWO_TABS: &str = r#"{"version":2,"tabs":[
+    {"id":"main","root":{"type":"split","dir":"h","ratio":0.6,
+        "a":{"type":"tile","id":"main","panels":[".active-terminal"],"active":".active-terminal"},
+        "b":{"type":"split","dir":"v","ratio":0.5,
+            "a":{"type":"tile","id":"t-4f","panels":["p"],"active":"p"},
+            "b":{"type":"tile","id":"t-9a","panels":[],"active":null}}}},
+    {"id":"lt-77","name":"Review",
+        "root":{"type":"tile","id":"t-c1","panels":[".pinned"],"active":".pinned"}}]}"#;
+
+fn list_tiles_gives_each_tabs_tiles_in_reading_order(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, TWO_TABS.as_bytes().to_vec());
+    let mut args = markdown_args("p", "x");
+    args["title"] = json!("Flow");
+    args["placement"] = json!("t-4f");
+    assert!(!wire.tool("create_panel", args).is_error);
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    assert_eq!(listed.body["space"], wire.space.as_str());
+    assert_eq!(
+        listed.body["tabs"],
+        json!([
+            {"tab": "main", "position": 1, "name": null, "tiles": [
+                {"tile": "main", "place": "left", "share": 60,
+                    "shown": {"panel": ".active-terminal", "title": "the active terminal"}},
+                {"tile": "t-4f", "place": "top right", "share": 20,
+                    "shown": {"panel": "p", "title": "Flow"}},
+                {"tile": "t-9a", "place": "bottom right", "share": 20, "shown": null},
+            ]},
+            {"tab": "lt-77", "position": 2, "name": "Review", "tiles": [
+                {"tile": "t-c1", "place": "whole tab", "share": 100,
+                    "shown": {"panel": ".pinned", "title": "a pinned terminal"}},
+            ]},
+        ])
+    );
+    assert_eq!(listed.body["truncated"], false);
+    assert!(listed.body["note"]
+        .as_str()
+        .unwrap()
+        .contains("which tab a user is looking at"));
+    assert_eq!(rig.write_count(LAYOUT_FILE), 0);
+}
+
+both_eras!(list_tiles_gives_each_tabs_tiles_in_reading_order);
+
+/// A two by two grid whose tree goes column by column, and a tab with a tile in its middle.
+const GRIDS: &str = r#"{"version":2,"tabs":[
+    {"id":"main","root":{"type":"split","dir":"h","ratio":0.5,
+        "a":{"type":"split","dir":"v","ratio":0.5,
+            "a":{"type":"tile","id":"nw","panels":[],"active":null},
+            "b":{"type":"tile","id":"sw","panels":[],"active":null}},
+        "b":{"type":"split","dir":"v","ratio":0.5,
+            "a":{"type":"tile","id":"ne","panels":[],"active":null},
+            "b":{"type":"tile","id":"se","panels":[],"active":null}}}},
+    {"id":"lt-1","root":{"type":"split","dir":"h","ratio":0.25,
+        "a":{"type":"tile","id":"l","panels":[],"active":null},
+        "b":{"type":"split","dir":"h","ratio":0.5,
+            "a":{"type":"split","dir":"v","ratio":0.25,
+                "a":{"type":"tile","id":"t","panels":[],"active":null},
+                "b":{"type":"split","dir":"v","ratio":0.5,
+                    "a":{"type":"tile","id":"m","panels":[],"active":null},
+                    "b":{"type":"tile","id":"b","panels":[],"active":null}}},
+            "b":{"type":"tile","id":"r","panels":[],"active":null}}}}]}"#;
+
+fn list_tiles_reads_a_grid_row_by_row(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, GRIDS.as_bytes().to_vec());
+    let events =
+        json!({"plugin": "combine@1/events", "params": {"topics": "agent/*"}, "placement": "m"});
+    assert!(!wire.tool("create_panel", events).is_error);
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    let places = |tab: usize| -> Vec<(String, String)> {
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        listed.body["tabs"][tab]["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tile| (text(&tile["tile"]), text(&tile["place"])))
+            .collect()
+    };
+    let expect = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(tile, place)| ((*tile).to_owned(), (*place).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        places(0),
+        expect(&[
+            ("nw", "top left"),
+            ("ne", "top right"),
+            ("sw", "bottom left"),
+            ("se", "bottom right"),
+        ])
+    );
+    assert_eq!(
+        places(1),
+        expect(&[
+            ("l", "left"),
+            ("t", "top center"),
+            ("r", "right"),
+            ("m", "center"),
+            ("b", "bottom center"),
+        ])
+    );
+    assert_eq!(
+        listed.body["tabs"][1]["tiles"][3]["shown"]["title"],
+        "combine@1/events"
+    );
+}
+
+both_eras!(list_tiles_reads_a_grid_row_by_row);
+
+/// A tab of three full-width rows and a tab of three equal columns.
+const STRIPES: &str = r#"{"version":2,"tabs":[
+    {"id":"main","root":{"type":"split","dir":"v","ratio":0.3333333333333333,
+        "a":{"type":"tile","id":"r1","panels":[],"active":null},
+        "b":{"type":"split","dir":"v","ratio":0.5,
+            "a":{"type":"tile","id":"r2","panels":[],"active":null},
+            "b":{"type":"tile","id":"r3","panels":[],"active":null}}}},
+    {"id":"lt-1","root":{"type":"split","dir":"h","ratio":0.3333333333333333,
+        "a":{"type":"tile","id":"c1","panels":[],"active":null},
+        "b":{"type":"split","dir":"h","ratio":0.5,
+            "a":{"type":"tile","id":"c2","panels":[],"active":null},
+            "b":{"type":"tile","id":"c3","panels":[],"active":null}}}}]}"#;
+
+fn list_tiles_names_rows_and_equal_columns(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, STRIPES.as_bytes().to_vec());
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    let tile =
+        |id: &str, place: &str| json!({"tile": id, "place": place, "share": 33, "shown": null});
+    assert_eq!(
+        listed.body["tabs"][0]["tiles"],
+        json!([
+            tile("r1", "top"),
+            tile("r2", "middle"),
+            tile("r3", "bottom")
+        ])
+    );
+    assert_eq!(
+        listed.body["tabs"][1]["tiles"],
+        json!([
+            tile("c1", "left"),
+            tile("c2", "center"),
+            tile("c3", "right")
+        ])
+    );
+}
+
+both_eras!(list_tiles_names_rows_and_equal_columns);
+
+fn list_tiles_waits_for_the_first_layout_read(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, TWO_TABS.as_bytes().to_vec());
+    assert_eq!(rig.store.read_count(&rig.space, LAYOUT_FILE), 0);
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    assert_eq!(listed.body["tabs"][1]["tab"], "lt-77");
+}
+
+both_eras!(list_tiles_waits_for_the_first_layout_read);
+
+// #289: an agent never places silently, and only where its own space says.
+
+fn a_plugin_create_without_a_tile_is_refused(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let events = json!({"plugin": "combine@1/events", "params": {"topics": "agent/*"}});
+    let refused = wire.tool_exact("create_panel", events);
+    assert_eq!(refused.code(), "invalid_field", "{:?}", refused.body);
+    assert_eq!(refused.body["error"]["field"], "placement");
+    assert!(rig.list_ids().is_empty());
+    assert_eq!(rig.write_count(LAYOUT_FILE), 0);
+}
+
+both_eras!(a_plugin_create_without_a_tile_is_refused);
+
+fn placement_and_list_tiles_read_only_the_callers_space(era: Era) {
+    let (rig, mut in_a) = rig_and_wire(era);
+    let other = rig.dir.path().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    rig.spawn_terminal_in(&other);
+    let other_space = combined::model::SpaceId(other.to_str().unwrap().to_owned());
+    for (space, tile) in [(&rig.space, "of-a"), (&other_space, "of-b")] {
+        let layout = json!({"version": 1,
+            "root": {"type": "tile", "id": tile, "panels": [], "active": null}});
+        rig.store
+            .write_outside(space, LAYOUT_FILE, layout.to_string().into_bytes());
+    }
+    let caller = combine_protocol::McpCaller {
+        cwd: Some(other_space.0.clone()),
+        ..cwd_caller(&rig)
+    };
+    let mut in_b = McpWire::open(&rig, caller, era);
+    in_b.wait_loaded();
+
+    for (wire, own) in [(&mut in_a, "of-a"), (&mut in_b, "of-b")] {
+        let listed = wire.tool("list_tiles", json!({}));
+        assert_eq!(listed.body["space"], wire.space.as_str());
+        assert_eq!(listed.body["tabs"][0]["tiles"][0]["tile"], own);
+    }
+    for (wire, own, foreign) in [(&mut in_a, "of-a", "of-b"), (&mut in_b, "of-b", "of-a")] {
+        let mut args = markdown_args("p", "x");
+        args["placement"] = json!(foreign);
+        assert_eq!(
+            wire.tool("create_panel", args.clone()).code(),
+            "invalid_field"
+        );
+        args["placement"] = json!(own);
+        assert!(!wire.tool("create_panel", args).is_error);
+    }
+}
+
+both_eras!(placement_and_list_tiles_read_only_the_callers_space);
+
+fn a_tile_a_client_just_closed_is_refused_before_the_layout_is_written(era: Era) {
+    let (rig, mut wire) = rig_and_wire_with(HOUR, era);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, TWO_TABS.as_bytes().to_vec());
+    let mut client = rig.client();
+    let (layout, _) = watch_panels(&mut client, &rig.space, 1);
+    client.send(&ClientMessage::MutateLayout(MutateLayout {
+        request: RequestId(2),
+        space: rig.space.0.clone(),
+        base_layout_revision: layout.layout.layout_revision,
+        ops: vec![LayoutOp::CloseTile {
+            tile: "t-9a".to_string(),
+        }],
+    }));
+    loop {
+        match client.recv() {
+            DaemonMessage::Layout(reply) if reply.request == Some(RequestId(2)) => break,
+            DaemonMessage::Error(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    let mut args = markdown_args("q", "x");
+    args["placement"] = json!("t-9a");
+    let refused = wire.tool("create_panel", args);
+    assert_eq!(refused.code(), "invalid_field", "{:?}", refused.body);
+    assert_eq!(rig.write_count(LAYOUT_FILE), 0);
+}
+
+both_eras!(a_tile_a_client_just_closed_is_refused_before_the_layout_is_written);
+
+/// The next `layout` answering `request` (`None` for a push), and every `panels` summary of
+/// `panel` read on the way to it.
+fn layout_and_creators(
+    client: &mut WireClient,
+    request: Option<u64>,
+    panel: &str,
+    creators: &mut Vec<Option<CreatedBy>>,
+) -> Vec<wire::LayoutTab> {
+    loop {
+        match client.recv() {
+            DaemonMessage::Layout(layout) if layout.request == request.map(RequestId) => {
+                return layout.layout.tabs
+            }
+            DaemonMessage::Panels(panels) => creators.extend(
+                panels
+                    .panels
+                    .into_iter()
+                    .filter(|summary| summary.id == panel)
+                    .map(|summary| summary.created_by),
+            ),
+            DaemonMessage::Error(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// The panels of each tab's only tile, by tab ID, in strip order.
+fn tab_panels(tabs: &[wire::LayoutTab]) -> Vec<(&str, Vec<&str>)> {
+    tabs.iter()
+        .map(|tab| match &tab.root {
+            wire::LayoutNode::Tile { panels, .. } => {
+                (tab.id.as_str(), panels.iter().map(String::as_str).collect())
+            }
+            wire::LayoutNode::Split { .. } => panic!("not a tile"),
+        })
+        .collect()
+}
+
+// #289 across daemon, wire and MCP: two windows see one set of tabs, an agent places into a
+// later tab it was told of, a panel moves between tabs, and all of it survives a restart.
+fn two_windows_and_an_agent_share_the_tabs_across_a_restart(era: Era) {
+    const FOLLOW: &str = ACTIVE_TERMINAL_TAB;
+    let (mut rig, mut agent) = rig_and_wire(era);
+    let mut first = rig.client();
+    let mut second = rig.client();
+    let (opened, _) = watch_panels(&mut first, &rig.space, 1);
+    watch_panels(&mut second, &rig.space, 1);
+    let mutate = |client: &mut WireClient, space: &str, base: u64, ops: Vec<LayoutOp>| {
+        client.send(&ClientMessage::MutateLayout(MutateLayout {
+            request: RequestId(2),
+            space: space.to_string(),
+            base_layout_revision: base,
+            ops,
+        }));
+    };
+    let add = |tab: &str, tile: &str, name: &str| {
+        [
+            LayoutOp::AddTab {
+                new_tab: tab.to_string(),
+                new_tile: tile.to_string(),
+            },
+            LayoutOp::RenameTab {
+                tab: tab.to_string(),
+                name: Some(name.to_string()),
+            },
+        ]
+    };
+    let mut ops = Vec::new();
+    ops.extend(add("lt-1", "t-review", "Review"));
+    ops.extend(add("lt-2", "t-logs", "Logs"));
+    ops.push(LayoutOp::MoveTab {
+        tab: "lt-2".to_string(),
+        index: 0,
+    });
+    let space = rig.space.0.clone();
+    mutate(&mut first, &space, opened.layout.layout_revision, ops);
+    let mut none = Vec::new();
+    let answered = layout_and_creators(&mut first, Some(2), "p", &mut none);
+    let pushed = layout_and_creators(&mut second, None, "p", &mut none);
+    assert_eq!(pushed, answered);
+    assert_eq!(
+        tab_panels(&pushed),
+        [
+            ("lt-2", vec![FOLLOW]),
+            ("main", vec![FOLLOW]),
+            ("lt-1", vec![FOLLOW]),
+        ]
+    );
+
+    // The user answers "the Review tab"; the agent turns that into a tile with the listing.
+    let listed = agent.tool("list_tiles", json!({}));
+    let review = listed.body["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tab| tab["name"] == "Review")
+        .unwrap_or_else(|| panic!("{:?}", listed.body));
+    assert_eq!(review["position"], 3);
+    let tile = review["tiles"][0]["tile"].as_str().unwrap().to_string();
+    let mut args = markdown_args("p", "x");
+    args["placement"] = json!(tile);
+    let created = agent.tool_exact("create_panel", args);
+    assert!(!created.is_error, "{:?}", created.body);
+
+    let expected = [
+        ("lt-2", vec![FOLLOW]),
+        ("main", vec![FOLLOW]),
+        ("lt-1", vec![FOLLOW, "p"]),
+    ];
+    for client in [&mut first, &mut second] {
+        let mut creators = Vec::new();
+        let tabs = loop {
+            let tabs = layout_and_creators(client, None, "p", &mut creators);
+            if tab_panels(&tabs)[2].1.contains(&"p") {
+                break tabs;
+            }
+        };
+        assert_eq!(tab_panels(&tabs), expected);
+        // The window marks a hidden tab only for a panel an agent made.
+        while creators.is_empty() {
+            if let DaemonMessage::Panels(panels) = client.recv() {
+                creators.extend(
+                    panels
+                        .panels
+                        .into_iter()
+                        .filter(|summary| summary.id == "p")
+                        .map(|summary| summary.created_by),
+                );
+            }
+        }
+        assert!(
+            matches!(creators.last(), Some(Some(CreatedBy::Agent { .. }))),
+            "{creators:?}"
+        );
+    }
+
+    // The other window moves it to the unnamed tab.
+    wait_tile(&rig, "t-review", &["p"]);
+    second.send(&ClientMessage::WatchLayout(wire::WatchLayout {
+        request: RequestId(3),
+        space: space.clone(),
+    }));
+    let base = loop {
+        match second.recv() {
+            DaemonMessage::Layout(layout) if layout.request == Some(RequestId(3)) => {
+                break layout.layout.layout_revision
+            }
+            _ => {}
+        }
+    };
+    mutate(
+        &mut second,
+        &space,
+        base,
+        vec![LayoutOp::MovePanel {
+            panel: "p".to_string(),
+            from_tile: "t-review".to_string(),
+            to_tile: "main".to_string(),
+            index: 1,
+        }],
+    );
+    let moved = layout_and_creators(&mut second, Some(2), "p", &mut none);
+    let expected = [
+        ("lt-2", vec![FOLLOW]),
+        ("main", vec![FOLLOW, "p"]),
+        ("lt-1", vec![FOLLOW]),
+    ];
+    assert_eq!(tab_panels(&moved), expected);
+    loop {
+        let tabs = layout_and_creators(&mut first, None, "p", &mut none);
+        if tabs == moved {
+            break;
+        }
+    }
+
+    drop((agent, first, second));
+    rig.restart();
+    rig.wait_state("p", PanelState::Validated);
+    let mut window = rig.client();
+    let (after, _) = watch_panels(&mut window, &rig.space, 1);
+    assert_eq!(after.layout.tabs, moved);
+    assert_eq!(after.layout.error, None);
+    let names: Vec<Option<&str>> = after
+        .layout
+        .tabs
+        .iter()
+        .map(|tab| tab.name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("Logs"), None, Some("Review")]);
+}
+
+both_eras!(two_windows_and_an_agent_share_the_tabs_across_a_restart);

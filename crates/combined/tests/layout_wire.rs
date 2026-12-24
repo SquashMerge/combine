@@ -8,7 +8,7 @@ use combined::core::{
     layout_snapshot, ops_from_wire, Core, CoreConfig, DroppedBatch, LayoutOp, SpaceLayoutStatus,
     MAX_WIRE_OPS,
 };
-use combined::model::{LayoutRevision, Millis, SplitDir};
+use combined::model::{LayoutRevision, LayoutTabId, Millis, SplitDir};
 use combined::ports::Capabilities;
 use layout_support::*;
 
@@ -51,21 +51,25 @@ fn status_becomes_a_snapshot() {
     assert_eq!(dropped.op_count, 3);
     assert!(dropped.message.contains('3'), "{}", dropped.message);
     assert_eq!(
-        snapshot.root,
-        wire::LayoutNode::Split {
-            dir: wire::SplitDirection::H,
-            ratio: ratio(0.4),
-            a: Box::new(wire::LayoutNode::Tile {
-                id: "a".to_string(),
-                panels: vec!["p1".to_string(), "p2".to_string()],
-                active: Some("p2".to_string()),
-            }),
-            b: Box::new(wire::LayoutNode::Tile {
-                id: "b".to_string(),
-                panels: vec![],
-                active: None,
-            }),
-        }
+        snapshot.tabs,
+        [wire::LayoutTab {
+            id: "main".to_string(),
+            name: None,
+            root: wire::LayoutNode::Split {
+                dir: wire::SplitDirection::H,
+                ratio: ratio(0.4),
+                a: Box::new(wire::LayoutNode::Tile {
+                    id: "a".to_string(),
+                    panels: vec!["p1".to_string(), "p2".to_string()],
+                    active: Some("p2".to_string()),
+                }),
+                b: Box::new(wire::LayoutNode::Tile {
+                    id: "b".to_string(),
+                    panels: vec![],
+                    active: None,
+                }),
+            },
+        }]
     );
 }
 
@@ -100,6 +104,7 @@ fn every_wire_op_converts() {
         },
         wire::LayoutOp::MovePanel {
             panel: "p1".to_string(),
+            from_tile: "a".to_string(),
             to_tile: "b".to_string(),
             index: 2,
         },
@@ -122,6 +127,7 @@ fn every_wire_op_converts() {
     assert_eq!(
         ops[2],
         LayoutOp::MovePanel {
+            from: Some(t("a")),
             panel: p("p1"),
             to_tile: t("b"),
             index: 2,
@@ -229,6 +235,7 @@ fn add_panel_and_remove_panel_convert() {
         },
         wire::LayoutOp::RemovePanel {
             panel: "p".to_string(),
+            tile: "a".to_string(),
         },
     ])
     .unwrap();
@@ -245,7 +252,10 @@ fn add_panel_and_remove_panel_convert() {
                 tile: None,
                 activate: true,
             },
-            LayoutOp::RemovePanel { panel: p("p") },
+            LayoutOp::RemovePanel {
+                panel: p("p"),
+                tile: Some(t("a")),
+            },
         ]
     );
     let bad = ops_from_wire(vec![wire::LayoutOp::AddPanel {
@@ -253,4 +263,63 @@ fn add_panel_and_remove_panel_convert() {
         tile: Some(String::new()),
     }]);
     assert!(bad.unwrap_err().contains("invalid tile ID"));
+}
+
+#[test]
+fn the_tab_ops_convert_and_a_bad_tab_id_is_refused() {
+    let ops = ops_from_wire(vec![
+        wire::LayoutOp::AddTab {
+            new_tab: "lt".to_string(),
+            new_tile: "n".to_string(),
+        },
+        wire::LayoutOp::RenameTab {
+            tab: "lt".to_string(),
+            name: Some("Review".to_string()),
+        },
+        wire::LayoutOp::CloseTab {
+            tab: "lt".to_string(),
+        },
+        wire::LayoutOp::MoveTab {
+            tab: "lt".to_string(),
+            index: 3,
+        },
+    ])
+    .unwrap();
+    let lt = || LayoutTabId::new("lt").unwrap();
+    assert_eq!(
+        ops,
+        [
+            LayoutOp::AddTab {
+                new_tab: lt(),
+                new_tile: t("n"),
+            },
+            LayoutOp::RenameTab {
+                tab: lt(),
+                name: Some("Review".to_string()),
+            },
+            LayoutOp::CloseTab { tab: lt() },
+            LayoutOp::MoveTab {
+                tab: lt(),
+                index: 3,
+            },
+        ]
+    );
+    for op in [
+        wire::LayoutOp::AddTab {
+            new_tab: String::new(),
+            new_tile: "n".to_string(),
+        },
+        wire::LayoutOp::RenameTab {
+            tab: String::new(),
+            name: None,
+        },
+        wire::LayoutOp::CloseTab { tab: String::new() },
+        wire::LayoutOp::MoveTab {
+            tab: String::new(),
+            index: 0,
+        },
+    ] {
+        let refused = ops_from_wire(vec![op]).unwrap_err();
+        assert!(refused.starts_with("invalid tab ID: "), "{refused}");
+    }
 }

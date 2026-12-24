@@ -97,7 +97,7 @@ fn names(layout: &Layout) -> Vec<String> {
     }
     let mut found = Vec::new();
     walk(
-        &serde_json::to_value(&layout.layout.root).unwrap(),
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
         &mut found,
     );
     found
@@ -114,7 +114,7 @@ fn active_of(layout: &Layout) -> Vec<String> {
     }
     let mut found = Vec::new();
     walk(
-        &serde_json::to_value(&layout.layout.root).unwrap(),
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
         &mut found,
     );
     found
@@ -883,7 +883,11 @@ fn tile_names(layout: &Layout, tile: &str) -> Vec<String> {
         }
         walk(&node["a"], tile).or_else(|| walk(&node["b"], tile))
     }
-    walk(&serde_json::to_value(&layout.layout.root).unwrap(), tile).unwrap_or_default()
+    walk(
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
+        tile,
+    )
+    .unwrap_or_default()
 }
 
 /// The last `layout` among `seen`.

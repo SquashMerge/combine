@@ -12,7 +12,7 @@ import { TileTree } from '../../src/shell/TileTree';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
 import { installIntersectionObserver } from '../support/fakeIntersectionObserver';
 import { fakeXtermFactory } from '../support/fakeXterm';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, firstTab, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_ID, MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { host, snapshot, space } from '../support/snapshots';
@@ -30,13 +30,13 @@ function layout(panels: string[], active: string | null = panels[0] ?? null): La
   return {
     space: '/work',
     layoutRevision: '1' as DecimalU64,
-    root: {
+    tabs: oneTab({
       type: 'split',
       dir: 'h',
       ratio: 0.5,
       a: { type: 'tile', id: 't1', panels, active },
       b: { type: 'tile', id: 't2', panels: [], active: null },
-    },
+    }),
     readOnly: false,
     error: null,
     dropped: null,
@@ -71,6 +71,8 @@ function mount(
     <TileTree
       {...inputs}
       layout={layout(panelIds, options.active)}
+      tab={firstTab(layout(panelIds, options.active))}
+      strip={null}
       panels={next}
       pageAttempts={options.pageAttempts}
     />
@@ -141,7 +143,7 @@ async function watchIssues(
     const watched = useSpaceLayout(layoutPort, hosts, SPACE, undefined, port);
     useLayoutEffect(() => { onSlots?.(watched.pageAttempts); }, [watched.pageAttempts]);
     if (watched.snapshot === null) return null;
-    return <TileTree {...inputs} layout={watched.snapshot} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
+    return <TileTree {...inputs} layout={watched.snapshot} tab={firstTab(watched.snapshot)} strip={null} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
   }
   render(<WatchedTile />);
   await act(async () => {});
@@ -664,6 +666,8 @@ describe('TileTree panel tabs', () => {
     render(
       <TileTree
         layout={layout(['rec', 'doc'])}
+        tab={firstTab(layout(['rec', 'doc']))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t2"
@@ -701,11 +705,12 @@ it('opens one find bar, in the focused tile, and none while a tile without a doc
   }));
   const inputs = tileInputs(port);
   const both = layout(['one']);
-  if (both.root.type !== 'split' || both.root.b.type !== 'tile') throw new Error('not two tiles');
-  both.root.b.panels = ['two', '.active-terminal'];
+  const { root } = firstTab(both);
+  if (root.type !== 'split' || root.b.type !== 'tile') throw new Error('not two tiles');
+  root.b.panels = ['two', '.active-terminal'];
   const element = (focusedTile: string, activeTabs = {}) => (
     <TileTree
-      {...inputs} focusedTile={focusedTile} activeTabs={activeTabs} layout={both}
+      {...inputs} focusedTile={focusedTile} activeTabs={activeTabs} layout={both} tab={firstTab(both)} strip={null}
       panels={view([summary('one', null, 'validated'), summary('two', null, 'validated')])}
     />
   );

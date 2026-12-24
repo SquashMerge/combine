@@ -1,6 +1,6 @@
 import type { TerminalSummary } from './hosts';
 import type { TermId } from './ids';
-import { type LayoutSnapshot, layoutTiles } from './layout';
+import { type LayoutNode, type LayoutSnapshot, layoutTiles, tabOfTile } from './layout';
 import type { LastAgent } from './lastAgent';
 import { type ActionSession, sameSession } from './terminalActions';
 import { terminalTabId } from './terminalTabs';
@@ -82,7 +82,8 @@ export type PinTarget = { kind: 'pin'; tab: string } | { kind: 'fallback' };
 
 /**
  * Whether a spawned terminal can be pinned in the target tile: the layout is live and writable,
- * holds the tile, the backend instance is known and the terminal has a valid tab that no tile holds.
+ * holds the tile, in any layout tab, the backend instance is known and the terminal has a valid tab
+ * that no tile of that layout tab holds.
  */
 export function pinTarget(
   layout: LayoutSnapshot | null,
@@ -91,11 +92,11 @@ export function pinTarget(
   terminal: TermId,
 ): PinTarget {
   if (layout === null || layout.readOnly || instance === null) return { kind: 'fallback' };
-  const tiles = layoutTiles(layout.root);
-  if (!tiles.has(tile)) return { kind: 'fallback' };
+  const holder = tabOfTile(layout.tabs, tile);
+  if (holder === null) return { kind: 'fallback' };
   const tab = terminalTabId(instance, terminal);
   if (tab === null) return { kind: 'fallback' };
-  for (const held of tiles.values()) if (held.panels.includes(tab)) return { kind: 'fallback' };
+  for (const held of layoutTiles(holder.root).values()) if (held.panels.includes(tab)) return { kind: 'fallback' };
   return { kind: 'pin', tab };
 }
 
@@ -110,17 +111,17 @@ export interface ExistingTerminalRow {
 }
 
 /**
- * The space's terminals in the rail's order, for the Herdr step. A layout holds a tab in one tile
- * only, so a terminal a tile already pins is marked as open and can't be picked, as in a tab's
+ * The space's terminals in the rail's order, for the Herdr step. `root` is the shown layout tab's
+ * tree, null when the layout isn't live. A layout tab holds a terminal in one tile only, so a terminal a tile already pins is marked as open and can't be picked, as in a tab's
  * dropdown; one with no valid tab (no backend instance known, or an ID too long) can't be pinned.
  */
 export function existingTerminalRows(
   spaceTerminals: readonly TerminalSummary[],
-  layout: LayoutSnapshot | null,
+  root: LayoutNode | null,
   instance: string | null,
 ): ExistingTerminalRow[] {
   const held = new Set<string>();
-  if (layout !== null) for (const tile of layoutTiles(layout.root).values()) for (const panel of tile.panels) held.add(panel);
+  if (root !== null) for (const tile of layoutTiles(root).values()) for (const panel of tile.panels) held.add(panel);
   return spaceTerminals.map((terminal) => {
     const tab = instance === null ? null : terminalTabId(instance, terminal.id);
     const reason = tab === null ? UNPINNABLE : held.has(tab) ? ALREADY_OPEN : null;

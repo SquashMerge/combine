@@ -15,11 +15,13 @@ use combine_protocol as wire;
 
 use crate::core::effects::ConnectionId;
 use crate::core::layout::{
-    apply_ops, default_layout, diff_fields, encode_layout, identity_origins, parse_layout,
-    tile_holding, validate_layout, FieldPath, LayoutError, LayoutOp, Origins, LAYOUT_MAX_BYTES,
+    apply_ops, default_layout, diff_fields, encode_layout, find_tile, first_tile, has_tile,
+    identity_origins, parse_layout, tile_holding, validate_layout, AppliedOps, FieldPath,
+    LayoutError, LayoutOp, OpReach, Origins, LAYOUT_MAX_BYTES,
 };
 use crate::model::{
-    ContentHash, LayoutRevision, Millis, PanelId, SpaceId, SpaceLayout, SplitDir, SplitNode, TileId,
+    ContentHash, LayoutRevision, LayoutTabId, Millis, PanelId, SpaceId, SpaceLayout, SplitDir,
+    SplitNode, TileId,
 };
 use crate::ports::{StoreError, StoredFile, WriteOutcome};
 
@@ -201,8 +203,8 @@ pub const MAX_WIRE_OPS: usize = 32;
 /// The file a space's layout lives in, relative to `<space>/.workspace/`.
 pub const LAYOUT_FILE: &str = "layout.json";
 
-/// The wire form of a space's layout for its clients. Only the tile tree is projected, without
-/// unknown keys. It fails only on a ratio the wire can't carry, which a validated layout never holds.
+/// The wire form of a space's layout for its clients: every tab, without unknown keys. It fails
+/// only on a ratio the wire can't carry, which a validated layout never holds.
 pub fn layout_snapshot(
     space: &SpaceId,
     status: &SpaceLayoutStatus,
@@ -210,7 +212,18 @@ pub fn layout_snapshot(
     Ok(wire::LayoutSnapshot {
         space: space.0.clone(),
         layout_revision: status.layout_revision.0,
-        root: wire_node(&status.layout.root)?,
+        tabs: status
+            .layout
+            .tabs
+            .iter()
+            .map(|tab| {
+                Ok(wire::LayoutTab {
+                    id: tab.id.as_str().to_string(),
+                    name: tab.name.clone(),
+                    root: wire_node(&tab.root)?,
+                })
+            })
+            .collect::<Result<_, LayoutError>>()?,
         read_only: status.read_only,
         error: status.error.clone(),
         dropped: status.dropped.as_ref().map(dropped_notice),
@@ -266,6 +279,7 @@ pub fn ops_from_wire(ops: Vec<wire::LayoutOp>) -> Result<Vec<LayoutOp>, String> 
 fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
     let tile = |id: String| TileId::new(id).map_err(|e| format!("invalid tile ID: {e}"));
     let panel = |id: String| PanelId::new(id).map_err(|e| format!("invalid panel ID: {e}"));
+    let tab = |id: String| LayoutTabId::new(id).map_err(|e| format!("invalid tab ID: {e}"));
     Ok(match op {
         wire::LayoutOp::SetActive { tile: t, panel: p } => LayoutOp::SetActive {
             tile: tile(t)?,
@@ -277,10 +291,12 @@ fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
         },
         wire::LayoutOp::MovePanel {
             panel: p,
+            from_tile,
             to_tile,
             index,
         } => LayoutOp::MovePanel {
             panel: panel(p)?,
+            from: Some(tile(from_tile)?),
             to_tile: tile(to_tile)?,
             index: usize::try_from(index).unwrap_or(usize::MAX),
         },
@@ -308,7 +324,23 @@ fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
             tile: t.map(tile).transpose()?,
             activate: true,
         },
-        wire::LayoutOp::RemovePanel { panel: p } => LayoutOp::RemovePanel { panel: panel(p)? },
+        wire::LayoutOp::RemovePanel { panel: p, tile: t } => LayoutOp::RemovePanel {
+            panel: panel(p)?,
+            tile: Some(tile(t)?),
+        },
+        wire::LayoutOp::AddTab { new_tab, new_tile } => LayoutOp::AddTab {
+            new_tab: tab(new_tab)?,
+            new_tile: tile(new_tile)?,
+        },
+        wire::LayoutOp::RenameTab { tab: id, name } => LayoutOp::RenameTab {
+            tab: tab(id)?,
+            name,
+        },
+        wire::LayoutOp::CloseTab { tab: id } => LayoutOp::CloseTab { tab: tab(id)? },
+        wire::LayoutOp::MoveTab { tab: id, index } => LayoutOp::MoveTab {
+            tab: tab(id)?,
+            index: usize::try_from(index).unwrap_or(usize::MAX),
+        },
     })
 }
 
@@ -355,20 +387,17 @@ struct SpaceError {
 struct TimedOp {
     op: LayoutOp,
     at: Millis,
+    by_client: bool,
+    /// What the op reached when last applied, its fields in the coordinates of `disk`.
+    reach: OpReach,
 }
 
 #[derive(Debug, Clone)]
 struct Pending {
     ops: Vec<TimedOp>,
-    /// Fields the ops touch, in the coordinates of `disk`.
-    touched: BTreeSet<FieldPath>,
 }
 
 impl Pending {
-    fn plain_ops(&self) -> Vec<LayoutOp> {
-        self.ops.iter().map(|timed| timed.op.clone()).collect()
-    }
-
     fn first_at(&self) -> Option<Millis> {
         self.ops.first().map(|timed| timed.at)
     }
@@ -415,11 +444,22 @@ struct SpaceState {
     baseline: Option<LayoutRevision>,
 }
 
+/// Why a space's layout can't be answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutUnread {
+    /// Its first read hasn't finished.
+    Loading,
+    /// The file is invalid or couldn't be read, with the error clients are shown.
+    Unusable(String),
+}
+
 /// A panel waiting to be put in a tile.
 #[derive(Debug, Clone)]
 struct Placement {
     panel: PanelId,
     hint: Option<TileId>,
+    /// Goes in the hinted tile or nowhere.
+    strict: bool,
     /// It was applied once, so a later application never activates it.
     placed: bool,
 }
@@ -457,12 +497,11 @@ impl SpaceState {
 
     /// Both the file as last read or written and the held tree hold `panel`.
     fn settled(&self, panel: &PanelId) -> bool {
-        tile_holding(&self.disk.root, panel).is_some()
-            && tile_holding(&self.current.root, panel).is_some()
+        tile_holding(&self.disk, panel).is_some() && self.holds(panel)
     }
 
     fn holds(&self, panel: &PanelId) -> bool {
-        tile_holding(&self.current.root, panel).is_some()
+        tile_holding(&self.current, panel).is_some()
     }
 
     /// Applies one daemon op to the held tree and queues it like a client change, but never
@@ -473,32 +512,47 @@ impl SpaceState {
         };
         self.current = applied.layout;
         self.origins = applied.origins;
-        let timed = TimedOp { op, at: now };
-        match &mut self.pending {
-            Some(pending) => {
-                pending.ops.push(timed);
-                pending.touched.extend(applied.touched);
-            }
-            None => {
-                self.pending = Some(Pending {
-                    ops: vec![timed],
-                    touched: applied.touched,
-                });
-            }
-        }
+        self.queue(vec![op], applied.reach, false, now);
         true
     }
 
+    /// Appends ops that were just applied to the held tree to the pending batch.
+    fn queue(&mut self, ops: Vec<LayoutOp>, reach: Vec<OpReach>, by_client: bool, at: Millis) {
+        let timed = ops.into_iter().zip(reach).map(|(op, reach)| TimedOp {
+            op,
+            at,
+            by_client,
+            reach,
+        });
+        match &mut self.pending {
+            Some(pending) => pending.ops.extend(timed),
+            None => {
+                self.pending = Some(Pending {
+                    ops: timed.collect(),
+                });
+            }
+        }
+    }
+
     /// Removals first, then placements in creation order. Applies nothing unless the layout is
-    /// usable. Returns whether the held tree changed.
+    /// usable, and forgets a strict placement whose tile it doesn't have. Returns whether the
+    /// held tree changed.
     fn reconcile(&mut self, now: Millis, timing: LayoutTiming) -> bool {
         if !self.usable() {
             return false;
         }
+        let current = &self.current;
+        self.placements.retain(|placement| {
+            !placement.strict
+                || placement
+                    .hint
+                    .as_ref()
+                    .is_some_and(|tile| has_tile(current, tile))
+        });
         let mut applied = false;
         for panel in std::mem::take(&mut self.unplacing) {
             if self.holds(&panel) {
-                applied |= self.apply_daemon_op(LayoutOp::RemovePanel { panel }, now);
+                applied |= self.apply_daemon_op(LayoutOp::RemovePanel { panel, tile: None }, now);
             }
         }
         for mut placement in std::mem::take(&mut self.placements) {
@@ -506,10 +560,18 @@ impl SpaceState {
                 continue;
             }
             if !self.holds(&placement.panel) {
-                let op = LayoutOp::AddPanel {
-                    panel: placement.panel.clone(),
-                    tile: placement.hint.clone(),
-                    activate: !placement.placed,
+                let (panel, activate) = (placement.panel.clone(), !placement.placed);
+                let op = match &placement.hint {
+                    Some(tile) if placement.strict => LayoutOp::PlacePanel {
+                        panel,
+                        tile: tile.clone(),
+                        activate,
+                    },
+                    hint => LayoutOp::AddPanel {
+                        panel,
+                        tile: hint.clone(),
+                        activate,
+                    },
                 };
                 if self.apply_daemon_op(op, now) {
                     placement.placed = true;
@@ -671,44 +733,78 @@ impl SpaceState {
         }
     }
 
-    /// Moves the pending ops onto an outside edit, or drops them when they conflict with it.
+    /// Moves the pending ops onto an outside edit. When they don't all survive it, the ones
+    /// that share no layout tab with a conflicting op are kept, and the rest are dropped. A
+    /// strict placement whose tile is gone is forgotten. A client's add into a tile that is gone
+    /// stays in that tile's layout tab, and clashes when the tab is gone too.
     fn rebase(&mut self, new: SpaceLayout) {
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             self.origins = identity_origins(&new);
             self.disk = new.clone();
             self.current = new;
             return;
         };
-        let changed = diff_fields(&self.disk, &new);
-        let overlap: BTreeSet<FieldPath> =
-            pending.touched.intersection(&changed).cloned().collect();
-        let replay = if overlap.is_empty() {
-            apply_ops(&new, &identity_origins(&new), &pending.plain_ops()).ok()
-        } else {
-            None
-        };
-        match replay {
-            Some(applied) => {
+        let mut changed = diff_fields(&self.disk, &new);
+        changed.extend(retarget_adds(&self.disk, &new, &mut pending.ops));
+        let overlap: BTreeSet<FieldPath> = pending
+            .ops
+            .iter()
+            .flat_map(|timed| &timed.reach.touched)
+            .filter(|field| changed.contains(field))
+            .cloned()
+            .collect();
+        let total = pending.ops.len();
+        let mut keep = vec![true; total];
+        let mut replayed = None;
+        if overlap.is_empty() {
+            replayed = replay(&new, &pending.ops, &keep);
+        }
+        if replayed.is_none() {
+            keep = surviving(&new, &changed, &pending.ops);
+            replayed = replay(&new, &pending.ops, &keep);
+        }
+        if replayed.is_none() {
+            keep = vec![false; total];
+        }
+        let lost = keep.iter().filter(|kept| !**kept).count();
+        if let Some(applied) = &mut replayed {
+            forget_missed_placements(&pending.ops, &mut keep, &mut applied.reach);
+        }
+        let survivors = keep.iter().filter(|kept| **kept).count();
+        if let Some(writing) = &mut self.writing {
+            writing.op_count = keep
+                .iter()
+                .take(writing.op_count)
+                .filter(|kept| **kept)
+                .count();
+            writing.cut_off |= survivors == 0;
+        }
+        if lost > 0 {
+            self.dropped = Some(DroppedBatch {
+                op_count: lost,
+                fields: if overlap.is_empty() { changed } else { overlap },
+            });
+        }
+        match replayed {
+            Some(applied) if survivors > 0 => {
+                let ops = pending
+                    .ops
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(timed, kept)| kept.then_some(timed))
+                    .zip(applied.reach)
+                    .map(|(timed, reach)| TimedOp { reach, ..timed })
+                    .collect();
                 self.disk = new;
                 self.current = applied.layout;
                 self.origins = applied.origins;
-                self.pending = Some(Pending {
-                    ops: pending.ops,
-                    touched: applied.touched,
-                });
+                self.pending = Some(Pending { ops });
             }
-            None => {
-                self.dropped = Some(DroppedBatch {
-                    op_count: pending.ops.len(),
-                    fields: if overlap.is_empty() { changed } else { overlap },
-                });
+            _ => {
                 self.origins = identity_origins(&new);
                 self.disk = new.clone();
                 self.current = new;
                 self.deadline = None;
-                if let Some(writing) = &mut self.writing {
-                    writing.cut_off = true;
-                }
             }
         }
     }
@@ -794,10 +890,12 @@ impl SpaceState {
             Ok(applied) => {
                 self.current = applied.layout;
                 self.origins = applied.origins;
-                self.pending = Some(Pending {
-                    ops: remaining,
-                    touched: applied.touched,
-                });
+                let ops = remaining
+                    .into_iter()
+                    .zip(applied.reach)
+                    .map(|(timed, reach)| TimedOp { reach, ..timed })
+                    .collect();
+                self.pending = Some(Pending { ops });
                 self.arm_deadline(now, timing);
             }
             Err(_) => {
@@ -809,6 +907,117 @@ impl SpaceState {
         }
         self.current != before
     }
+}
+
+/// The ops `keep` marks, replayed in their original order on `new`.
+fn replay(new: &SpaceLayout, ops: &[TimedOp], keep: &[bool]) -> Option<AppliedOps> {
+    let kept: Vec<LayoutOp> = ops
+        .iter()
+        .zip(keep)
+        .filter(|(_, kept)| **kept)
+        .map(|(timed, _)| timed.op.clone())
+        .collect();
+    apply_ops(new, &identity_origins(new), &kept).ok()
+}
+
+/// Points each client add into a tile that `new` no longer has at the first tile of the same
+/// layout tab. Returns the fields of the adds whose tab is gone too.
+fn retarget_adds(
+    disk: &SpaceLayout,
+    new: &SpaceLayout,
+    ops: &mut [TimedOp],
+) -> BTreeSet<FieldPath> {
+    let mut lost = BTreeSet::new();
+    for timed in ops.iter_mut().filter(|timed| timed.by_client) {
+        let LayoutOp::AddPanel {
+            tile: Some(tile), ..
+        } = &mut timed.op
+        else {
+            continue;
+        };
+        if has_tile(new, tile) {
+            continue;
+        }
+        let Some(held) = disk
+            .tabs
+            .iter()
+            .find(|tab| find_tile(&tab.root, tile).is_some())
+        else {
+            continue;
+        };
+        match new.tabs.iter().find(|tab| tab.id == held.id) {
+            Some(tab) => *tile = first_tile(&tab.root).id.clone(),
+            None => {
+                lost.insert(FieldPath::TilePanels(tile.clone()));
+            }
+        }
+    }
+    lost
+}
+
+/// Unmarks the strict placements that found no tile when replayed, and removes their reach:
+/// they touched nothing. `reach` has one entry for each op `keep` marks.
+fn forget_missed_placements(ops: &[TimedOp], keep: &mut [bool], reach: &mut Vec<OpReach>) {
+    let mut replayed = std::mem::take(reach).into_iter();
+    for (timed, kept) in ops.iter().zip(keep) {
+        if !*kept {
+            continue;
+        }
+        let Some(reached) = replayed.next() else {
+            break;
+        };
+        *kept = !matches!(timed.op, LayoutOp::PlacePanel { .. }) || !reached.touched.is_empty();
+        if *kept {
+            reach.push(reached);
+        }
+    }
+}
+
+/// Which ops survive an outside edit, group by group: a group is dropped when one of its ops
+/// touches a changed field, or when its ops don't apply on top of the groups kept before it.
+fn surviving(new: &SpaceLayout, changed: &BTreeSet<FieldPath>, ops: &[TimedOp]) -> Vec<bool> {
+    let mut keep = vec![false; ops.len()];
+    let mut layout = new.clone();
+    let mut origins = identity_origins(new);
+    for group in tab_groups(ops) {
+        if group
+            .iter()
+            .any(|&index| !ops[index].reach.touched.is_disjoint(changed))
+        {
+            continue;
+        }
+        let plain: Vec<LayoutOp> = group.iter().map(|&index| ops[index].op.clone()).collect();
+        let Ok(applied) = apply_ops(&layout, &origins, &plain) else {
+            continue;
+        };
+        layout = applied.layout;
+        origins = applied.origins;
+        group.into_iter().for_each(|index| keep[index] = true);
+    }
+    keep
+}
+
+/// The positions of the ops, grouped so that ops naming the same layout tab, directly or
+/// through another op, are together. Each group is in order, and so are their first ops.
+fn tab_groups(ops: &[TimedOp]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(BTreeSet<&LayoutTabId>, Vec<usize>)> = Vec::new();
+    for (index, timed) in ops.iter().enumerate() {
+        let mut tabs: BTreeSet<&LayoutTabId> = timed.reach.tabs.iter().collect();
+        let mut members = vec![index];
+        groups.retain_mut(|(named, held)| {
+            let apart = named.is_disjoint(&tabs);
+            if !apart {
+                tabs.append(named);
+                members.append(held);
+            }
+            apart
+        });
+        members.sort_unstable();
+        groups.push((tabs, members));
+    }
+    let mut groups: Vec<Vec<usize>> = groups.into_iter().map(|(_, members)| members).collect();
+    groups.sort_unstable();
+    groups
 }
 
 fn parse_bytes(bytes: &[u8]) -> Result<SpaceLayout, LayoutError> {
@@ -899,6 +1108,23 @@ impl Layouts {
     /// and nothing is written over the file. An entry for the same ID in `unplacing` stays: the
     /// next reconcile removes the old tab first and then places this panel, appended and active.
     pub fn place(&mut self, space: &SpaceId, panel: PanelId, hint: Option<TileId>, now: Millis) {
+        self.await_placement(space, panel, hint, false, now);
+    }
+
+    /// [`Layouts::place`] in `tile` or nowhere: the placement is forgotten if the layout has no
+    /// such tile when it would be applied.
+    pub fn place_in(&mut self, space: &SpaceId, panel: PanelId, tile: TileId, now: Millis) {
+        self.await_placement(space, panel, Some(tile), true, now);
+    }
+
+    fn await_placement(
+        &mut self,
+        space: &SpaceId,
+        panel: PanelId,
+        hint: Option<TileId>,
+        strict: bool,
+        now: Millis,
+    ) {
         let timing = self.timing;
         let state = self.hold(space);
         if !state
@@ -909,6 +1135,7 @@ impl Layouts {
             state.placements.push(Placement {
                 panel,
                 hint,
+                strict,
                 placed: false,
             });
         }
@@ -919,6 +1146,24 @@ impl Layouts {
         if applied {
             self.publish(space);
         }
+    }
+
+    /// Holds `space`'s layout as [`Layouts::place`] does, and answers it if it can be used. A
+    /// file whose last read failed is read again after the retry interval.
+    pub fn open(&mut self, space: &SpaceId, now: Millis) -> Result<&SpaceLayout, LayoutUnread> {
+        let timing = self.timing;
+        let state = self.hold(space);
+        if !state.loaded {
+            return Err(LayoutUnread::Loading);
+        }
+        if state.unread && state.pending_reads == 0 && state.deadline.is_none() {
+            state.deadline = Some(now.saturating_add(Millis(timing.retry_ms)));
+        }
+        if state.blocked() {
+            let why = state.error.as_ref().map(|error| error.text.clone());
+            return Err(LayoutUnread::Unusable(why.unwrap_or_default()));
+        }
+        Ok(&state.current)
     }
 
     /// Takes `panel` out of the tree and forgets its waiting placement. On a usable layout the
@@ -938,6 +1183,7 @@ impl Layouts {
                 applied = state.apply_daemon_op(
                     LayoutOp::RemovePanel {
                         panel: panel.clone(),
+                        tile: None,
                     },
                     now,
                 );
@@ -951,6 +1197,7 @@ impl Layouts {
                 applied = state.apply_daemon_op(
                     LayoutOp::RemovePanel {
                         panel: panel.clone(),
+                        tile: None,
                     },
                     now,
                 );
@@ -1113,19 +1360,7 @@ impl Layouts {
             .collect();
         state.current = applied.layout;
         state.origins = applied.origins;
-        let timed = ops.into_iter().map(|op| TimedOp { op, at: now });
-        match &mut state.pending {
-            Some(pending) => {
-                pending.ops.extend(timed);
-                pending.touched.extend(applied.touched);
-            }
-            None => {
-                state.pending = Some(Pending {
-                    ops: timed.collect(),
-                    touched: applied.touched,
-                });
-            }
-        }
+        state.queue(ops, applied.reach, true, now);
         state.dropped = None;
         let ended: Vec<PanelId> = held_before
             .into_iter()

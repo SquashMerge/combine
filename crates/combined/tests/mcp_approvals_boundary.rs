@@ -178,7 +178,7 @@ fn exercise_registry(
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 15, "live registry: {names:?}");
+    assert_eq!(tools.len(), 16, "live registry: {names:?}");
     approvals.unchanged("tools/list");
     wire.wait_kinds_loaded();
     approvals.unchanged("list_kinds poll");
@@ -317,6 +317,8 @@ fn exercise_registry(
     assert_eq!(kind["selection"]["sets"], "selected_issue");
     assert!(kind["definition"].is_object());
     assert_eq!(kind["kind_hash"], issue_list["kind_hash"]);
+
+    call("list_tiles", json!({}));
 
     assert_eq!(covered, names);
     assert_no_approval_routes(wire, approvals);

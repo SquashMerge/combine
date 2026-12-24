@@ -10,7 +10,7 @@ import { App } from '../../src/shell/App';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort, defaultLayoutSnapshot } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, defaultLayoutSnapshot, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import {
   MemoryTerminalPort,
@@ -79,7 +79,7 @@ function layoutOf(root: LayoutNode, revision = '1'): LayoutSnapshot {
   return {
     space: PATH,
     layoutRevision: revision as DecimalU64,
-    root,
+    tabs: oneTab(root),
     readOnly: false,
     error: null,
     dropped: null,
@@ -228,7 +228,7 @@ describe('App terminal tabs', () => {
     expect(mutations(layoutPort)).toEqual([
       [
         { op: 'add_panel', panel: PIN_2, tile: 't1' },
-        { op: 'remove_panel', panel: PIN_1 },
+        { op: 'remove_panel', panel: PIN_1, tile: 't1' },
       ],
     ]);
   });
@@ -339,7 +339,7 @@ describe('App terminal tabs', () => {
     expect(stream.commands('attach')).toHaveLength(1);
     fireEvent.click(within(screen.getByTestId('terminal-panel')).getByRole('button', { name: 'Close' }));
     await act(async () => {});
-    expect(mutations(layoutPort)).toEqual([[{ op: 'remove_panel', panel: PIN_1 }]]);
+    expect(mutations(layoutPort)).toEqual([[{ op: 'remove_panel', panel: PIN_1, tile: 't1' }]]);
   });
 
   it('a_pinned_tab_no_longer_listed_reads_as_gone', async () => {
@@ -411,11 +411,39 @@ describe('App terminal tabs', () => {
     fireEvent.click(within(screen.getByTestId('terminal-panel')).getByRole('button', { name: 'Close' }));
     await act(async () => {});
     expect(mutations(layoutPort)).toEqual([
-      [{ op: 'remove_panel', panel: '.terminal/core-a/term-9' }],
-      [{ op: 'remove_panel', panel: PIN_3 }],
+      [{ op: 'remove_panel', panel: '.terminal/core-a/term-9', tile: 't2' }],
+      [{ op: 'remove_panel', panel: PIN_3, tile: 't1' }],
     ]);
     expect(panelPort.actions).toEqual([]);
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('closing_a_terminal_tab_names_its_tile_so_another_layout_tabs_copy_stays', async () => {
+    const layout: LayoutSnapshot = {
+      ...layoutOf(tile('t1', [PIN_1])),
+      tabs: [...oneTab(tile('t1', [PIN_1])), { id: 'lt-1', name: null, root: tile('t9', [PIN_1]) }],
+    };
+    const { layoutPort } = await mountApp({ layout });
+    await screen.findByTestId('terminal-panel');
+    fireEvent.click(document.querySelector('[data-tile-id="t1"] button.tab-close') as Element);
+    await act(async () => {});
+    expect(mutations(layoutPort)).toEqual([[{ op: 'remove_panel', panel: PIN_1, tile: 't1' }]]);
+  });
+
+  it('closing_a_terminal_tab_in_the_second_layout_tab_names_the_tile_shown_there', async () => {
+    const layout: LayoutSnapshot = {
+      ...layoutOf(tile('t1', [PIN_1])),
+      tabs: [...oneTab(tile('t1', [PIN_1])), { id: 'lt-1', name: null, root: tile('t9', [PIN_1]) }],
+    };
+    const state = stored();
+    const { layoutPort } = await mountApp({
+      layout,
+      state: { ...state, spaces: { [PATH]: { ...state.spaces[PATH]!, shownTab: 'lt-1' } } },
+    });
+    await screen.findByTestId('terminal-panel');
+    fireEvent.click(document.querySelector('[data-tile-id="t9"] button.tab-close') as Element);
+    await act(async () => {});
+    expect(mutations(layoutPort)).toEqual([[{ op: 'remove_panel', panel: PIN_1, tile: 't9' }]]);
   });
 
   it('navigator_click_always_sets_the_active_terminal_and_last_space', async () => {
@@ -524,7 +552,7 @@ describe('App terminal tabs', () => {
       );
       await openPalette('show-active-terminal');
       expect(mutations(layoutPort)).toEqual([
-        [{ op: 'move_panel', panel: ACTIVE_TERMINAL_TAB, toTile: 't1', index: 2 }],
+        [{ op: 'move_panel', panel: ACTIVE_TERMINAL_TAB, fromTile: 't2', toTile: 't1', index: 2 }],
       ]);
     });
 

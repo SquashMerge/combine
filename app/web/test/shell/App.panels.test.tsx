@@ -14,7 +14,7 @@ import {
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { MemoryPanelPort, loadPanelsEventFixture } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
@@ -55,7 +55,7 @@ function tiles(count: number): LayoutNode {
 }
 
 function layoutOf(root: LayoutNode): LayoutSnapshot {
-  return { space: PATH, layoutRevision: '1' as DecimalU64, root, readOnly: false, error: null, dropped: null };
+  return { space: PATH, layoutRevision: '1' as DecimalU64, tabs: oneTab(root), readOnly: false, error: null, dropped: null };
 }
 
 function hostsPortOf(): MemoryHostsPort {
@@ -565,13 +565,13 @@ describe('App panel placement and close', () => {
     expect(selectedTab('t1')).toBe('p2');
   });
 
-  it('choosing a panel in no tile sends add_panel with no tile and focuses where it lands', async () => {
+  it('choosing a panel in no tile adds it to the focused tile and focuses where it lands', async () => {
     const { layoutPort } = await setup();
     fireEvent.click(document.querySelector('[data-tile-id="t1"] [role="tab"]') as HTMLElement);
     openPalette();
     choose(/^p3/, 'not in a tile');
     await waitFor(() => expect(mutates(layoutPort)).toHaveLength(1));
-    expect(mutates(layoutPort)[0]).toMatchObject({ ops: [{ op: 'add_panel', panel: 'p3', tile: null }] });
+    expect(mutates(layoutPort)[0]).toMatchObject({ ops: [{ op: 'add_panel', panel: 'p3', tile: 't1' }] });
     expect(focused()).toBe('t1');
     act(() =>
       layoutPort.push(

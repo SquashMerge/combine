@@ -44,6 +44,13 @@ interface TileChooserProps {
   keyHeld: boolean;
   /** The target tile is a split the daemon has not acknowledged yet. */
   waiting: boolean;
+  /**
+   * The target tile is no longer in the shown layout tab. The chooser then ends, once no request is
+   * out.
+   */
+  left: boolean;
+  /** It ended that way; `failure` is what a request that was out came to, when it failed. */
+  onLeft: (failure: string | null) => void;
   /** Plugin was chosen: the caller closes the chooser and opens the picker. `byKey` says the keyboard chose it. */
   onPlugin: (byKey: boolean, opener: Element | null) => void;
   onSpawned: (terminal: TermId, instance: string | null) => void;
@@ -102,7 +109,8 @@ interface HerdrStepProps {
   opener: RefObject<Element | null>;
   heldKeyClick: (event: MouseEvent<HTMLButtonElement>) => boolean;
   onItemKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
-  onBusy: (busy: boolean) => void;
+  /** A start went out or was answered, with the error shown for it. */
+  onRequest: (out: boolean, failure: string | null) => void;
   onSpawned: (terminal: TermId, instance: string | null) => void;
   existing: readonly ExistingTerminalRow[];
   onPickExisting: (terminal: TermId, beforePin: () => void) => boolean;
@@ -122,13 +130,13 @@ function HerdrStep({
   opener,
   heldKeyClick,
   onItemKeyDown,
-  onBusy,
+  onRequest,
   onSpawned,
   existing,
   onPickExisting,
 }: HerdrStepProps) {
   const sources = useSpawnSources(spawnPort, space, connected, true);
-  const { starting } = sources;
+  const { starting, spawnError } = sources;
   const shell = useRef<HTMLButtonElement>(null);
   const headingId = useId();
   const disabled = starting !== null || waiting;
@@ -150,9 +158,9 @@ function HerdrStep({
   }, []);
 
   useEffect(() => {
-    onBusy(starting !== null);
-    return () => onBusy(false);
-  }, [starting]);
+    onRequest(starting !== null, spawnError);
+    return () => onRequest(false, null);
+  }, [starting, spawnError]);
 
   return (
     <>
@@ -230,6 +238,8 @@ export function TileChooser({
   describeLatest,
   keyHeld,
   waiting,
+  left,
+  onLeft,
   onPlugin,
   onSpawned,
   existing,
@@ -252,6 +262,7 @@ export function TileChooser({
   const [holding, setHolding] = useState(keyHeld);
   const [step, setStep] = useState<Step>('choices');
   const [starting, setStarting] = useState(false);
+  const [spawnFailure, setSpawnFailure] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [text, setText] = useState('');
   const [failure, setFailure] = useState<string | null>(null);
@@ -410,6 +421,21 @@ export function TileChooser({
       return before === null || sameRecipient(before, describeLatest) ? null : changedRecipientText(describeLatest.label);
     });
   }, [describeLatest]);
+
+  // A request that is out keeps the dialog past its tile, so its outcome is still seen.
+  const leftWhileOut = useRef(false);
+  useEffect(() => {
+    if (!left) {
+      leftWhileOut.current = false;
+      return;
+    }
+    if (busy) {
+      leftWhileOut.current = true;
+      return;
+    }
+    giveFocusTo(dialog.current, outsideTerminal(opener.current));
+    onLeft(leftWhileOut.current ? (failure ?? spawnFailure) : null);
+  }, [left, busy]);
 
   function endHold() {
     heldKey.current = false;
@@ -629,7 +655,10 @@ export function TileChooser({
             opener={opener}
             heldKeyClick={heldKeyClick}
             onItemKeyDown={onButtonKeyDown}
-            onBusy={setStarting}
+            onRequest={(out, error) => {
+              setStarting(out);
+              setSpawnFailure(error);
+            }}
             onSpawned={onSpawned}
             existing={existing}
             onPickExisting={onPickExisting}

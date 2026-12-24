@@ -534,11 +534,12 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
                     },
                     LayoutOp::RemovePanel {
                         panel: s("scratch-1"),
+                        tile: s("main"),
                     },
                 ],
             }),
             control_frame(
-                r#"{"type":"mutate_layout","request":15,"space":"/Users/me/src/trellis","base_layout_revision":4,"ops":[{"op":"add_panel","panel":"classes","tile":"main"},{"op":"add_panel","panel":"notes","tile":null},{"op":"remove_panel","panel":"scratch-1"}]}"#,
+                r#"{"type":"mutate_layout","request":15,"space":"/Users/me/src/trellis","base_layout_revision":4,"ops":[{"op":"add_panel","panel":"classes","tile":"main"},{"op":"add_panel","panel":"notes","tile":null},{"op":"remove_panel","panel":"scratch-1","tile":"main"}]}"#,
             ),
         ),
         (

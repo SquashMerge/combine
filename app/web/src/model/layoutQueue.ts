@@ -4,11 +4,17 @@ import {
   type LayoutSnapshot,
   SPLIT_RATIO,
   type SplitDirection,
+  allTiles,
   layoutTiles,
   opsTilesHeld,
+  tabOfTile,
+  tileHolding,
 } from './layout';
+import { tabPanels } from './layoutTabs';
 
 export const STALE_NOTICE = "Layout changed elsewhere; your change wasn't applied.";
+export const TAB_CHANGED = 'the tab changed in another window; try again';
+export const TABS_CHANGED = 'the tabs changed in another window; try again';
 
 const STALE_LAYOUT = 'stale_layout';
 
@@ -26,12 +32,14 @@ export interface LayoutQueueOptions {
  * made against a layout another client has since changed is dropped rather than applied to
  * whatever the daemon finds. `exactly` asks for more: the tile's panels equal that list, in
  * order, so a batch that closes a tile or places a tab by index never meets a tile that changed.
+ *
+ * Of a layout tab it asks that `layoutTab` exists and, when `holds` is set, that its tiles hold
+ * exactly those panel IDs, in any order. `tabOrder` asks for exactly those tabs in that order.
  */
-export interface LayoutRequirement {
-  tile: string;
-  panel?: string;
-  exactly?: readonly string[];
-}
+export type LayoutRequirement =
+  | { tile: string; panel?: string; exactly?: readonly string[] }
+  | { layoutTab: string; holds?: readonly string[] }
+  | { tabOrder: readonly string[] };
 
 /**
  * The ops for an intent, worked out from the snapshot it is about to be sent against. `none` when
@@ -49,7 +57,9 @@ interface Intent {
    * Called when the intent is given up on instead of applied, after its notice if it has one, or
    * when `replan` leaves nothing to send.
    */
-  onRefused?: () => void;
+  onRefused?: (message: string | null) => void;
+  /** The caller shows the refusal itself: no notice, and `onRefused` gets the reason. */
+  ownError?: boolean;
   /** Called when the daemon has applied the intent: its reply arrived with the layout holding it. */
   onApplied?: () => void;
 }
@@ -58,6 +68,15 @@ interface Intent {
 export interface IntentOutcome {
   onApplied?: () => void;
   onRefused?: () => void;
+}
+
+/**
+ * What a caller of a layout tab change hears. `onRefused` gets why it was given up on, for the
+ * caller to show, or null when a disconnect or a failed send ahead of it dropped it.
+ */
+export interface TabOutcome {
+  onApplied?: () => void;
+  onRefused?: (message: string | null) => void;
 }
 
 interface InFlight {
@@ -74,6 +93,26 @@ function defaultNewTileId(): string {
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
+}
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, i) => value === b[i]);
+}
+
+function holds({ tabs }: LayoutSnapshot, requirement: LayoutRequirement): boolean {
+  if ('tabOrder' in requirement) return sameList(tabs.map((tab) => tab.id), requirement.tabOrder);
+  if ('layoutTab' in requirement) {
+    const tab = tabs.find((candidate) => candidate.id === requirement.layoutTab);
+    if (tab === undefined) return false;
+    return requirement.holds === undefined || sameList(tabPanels(tab).sort(), [...requirement.holds].sort());
+  }
+  const found = allTiles(tabs).get(requirement.tile);
+  const { panel, exactly } = requirement;
+  return (
+    found !== undefined &&
+    (panel === undefined || found.panels.includes(panel)) &&
+    (exactly === undefined || sameList(found.panels, exactly))
+  );
 }
 
 /**
@@ -135,10 +174,6 @@ export class LayoutQueue {
     this.enqueue([{ op: 'close_tile', tile }]);
   }
 
-  addPanel(panel: string): void {
-    this.enqueue([{ op: 'add_panel', panel, tile: null }]);
-  }
-
   /**
    * Puts the panel in the named tile. The tile must still exist: the daemon would put the panel
    * in the first tile instead. `outcome.onApplied` runs once the daemon has applied it, and
@@ -158,16 +193,16 @@ export class LayoutQueue {
   }
 
   /**
-   * Adds `next` to the tile, then removes `previous`. Sent only while the tile still holds
-   * `previous`: once another client has moved it, or closed the tile, the batch would remove
-   * `previous` from wherever it went now, or put `next` in the first tile. `outcome.onApplied` runs
+   * Adds `next` to the tile, then removes `previous` from that tile only. Sent only while the tile still holds
+   * `previous`: once another client has moved it, or closed the tile, the daemon would refuse the
+   * batch. `outcome.onApplied` runs
    * once the daemon has applied this re-pin, and `outcome.onRefused` if it is given up on.
    */
   replacePanel(previous: string, next: string, tile: string, outcome: IntentOutcome = {}): void {
     this.enqueue(
       [
         { op: 'add_panel', panel: next, tile },
-        { op: 'remove_panel', panel: previous },
+        { op: 'remove_panel', panel: previous, tile },
       ],
       [{ tile, panel: previous }],
       outcome.onRefused,
@@ -183,12 +218,61 @@ export class LayoutQueue {
     this.enqueue([{ op: 'set_ratio', leaves, ratio }], [], onRefused);
   }
 
-  movePanelTo(panel: string, toTile: string, index: number): void {
-    this.enqueue([{ op: 'move_panel', panel, toTile, index }]);
+  /**
+   * Brings the tab to `tile`: moved from the tile of the same layout tab that holds it, else added.
+   * The holder is the one in the layout the change is sent against, since a change queued ahead can
+   * move the tab.
+   */
+  showPanelIn(panel: string, tile: string): void {
+    this.enqueue([], [{ tile }], undefined, undefined, ({ tabs }) => {
+      const root = tabOfTile(tabs, tile)?.root;
+      if (root === undefined) return 'stale';
+      const holder = tileHolding(root, panel);
+      if (holder === tile) return 'none';
+      if (holder === null) return [{ op: 'add_panel', panel, tile }];
+      const index = layoutTiles(root).get(tile)?.panels.length ?? 0;
+      return [{ op: 'move_panel', panel, fromTile: holder, toTile: tile, index }];
+    });
   }
 
-  removePanel(panel: string): void {
-    this.enqueue([{ op: 'remove_panel', panel }]);
+  removePanel(panel: string, tile: string): void {
+    this.enqueue([{ op: 'remove_panel', panel, tile }]);
+  }
+
+  /**
+   * Appends a layout tab and returns the ID it will have once the daemon applies it. These four tab
+   * changes report their own refusal through `outcome`.
+   */
+  addTab(outcome: TabOutcome = {}): string {
+    const newTab = `lt-${crypto.randomUUID()}`;
+    this.enqueueTab({ op: 'add_tab', newTab, newTile: this.newTileId() }, [], outcome);
+    return newTab;
+  }
+
+  renameTab(tab: string, name: string | null, outcome: TabOutcome = {}): void {
+    this.enqueueTab({ op: 'rename_tab', tab, name }, [{ layoutTab: tab }], outcome);
+  }
+
+  /** Sent only while the tab holds exactly `holds`, what the user was asked about. */
+  closeTab(tab: string, holds: readonly string[], outcome: TabOutcome = {}): void {
+    this.enqueueTab({ op: 'close_tab', tab }, [{ layoutTab: tab, holds }], outcome);
+  }
+
+  /** Sent only while the tabs are in `order`, the order `index` was worked out in. */
+  moveTab(tab: string, index: number, order: readonly string[], outcome: TabOutcome = {}): void {
+    this.enqueueTab({ op: 'move_tab', tab, index }, [{ tabOrder: order }], outcome);
+  }
+
+  private enqueueTab(op: LayoutOp, requires: LayoutRequirement[], { onApplied, onRefused }: TabOutcome): void {
+    this.intents.push({
+      ops: [op],
+      requires,
+      stale: false,
+      ownError: true,
+      ...(onApplied === undefined ? {} : { onApplied }),
+      ...(onRefused === undefined ? {} : { onRefused }),
+    });
+    this.pump();
   }
 
   onSnapshot(request: DecimalU64 | null, snapshot: LayoutSnapshot): void {
@@ -225,7 +309,7 @@ export class LayoutQueue {
     this.flight = null;
     this.waiting = null;
     this.early.clear();
-    for (const intent of dropped) intent.onRefused?.();
+    for (const intent of dropped) intent.onRefused?.(null);
   }
 
   private reply(request: DecimalU64, reply: Reply): void {
@@ -249,8 +333,8 @@ export class LayoutQueue {
   }
 
   private refuse(intent: Intent, message: string): void {
-    this.onNotice(message);
-    intent.onRefused?.();
+    if (intent.ownError !== true) this.onNotice(message);
+    intent.onRefused?.(message);
   }
 
   private stale({ intent, base }: InFlight): void {
@@ -277,26 +361,18 @@ export class LayoutQueue {
   private resend(intent: Intent): void {
     const { held } = this;
     if (held === null) return;
-    const tiles = layoutTiles(held.root);
-    const holds = ({ tile, panel, exactly }: LayoutRequirement): boolean => {
-      const found = tiles.get(tile);
-      return (
-        found !== undefined &&
-        (panel === undefined || found.panels.includes(panel)) &&
-        (exactly === undefined ||
-          (found.panels.length === exactly.length && found.panels.every((p, i) => p === exactly[i])))
-      );
-    };
-    if (!intent.requires.every(holds)) {
-      this.refuse(intent, STALE_NOTICE);
+    const unmet = intent.requires.find((requirement) => !holds(held, requirement));
+    if (unmet !== undefined) {
+      // A tab change says what changed; every other change has one notice.
+      this.refuse(intent, 'tile' in unmet ? STALE_NOTICE : 'tabOrder' in unmet ? TABS_CHANGED : TAB_CHANGED);
       return;
     }
     const ops = intent.replan === undefined ? intent.ops : intent.replan(held);
     if (ops === 'none') {
-      intent.onRefused?.();
+      intent.onRefused?.(null);
       return;
     }
-    if (ops === 'stale' || !opsTilesHeld(ops, tiles)) {
+    if (ops === 'stale' || !opsTilesHeld(ops, held.tabs)) {
       this.refuse(intent, STALE_NOTICE);
       return;
     }
@@ -321,7 +397,7 @@ export class LayoutQueue {
         this.early.clear();
         const dropped = this.intents.splice(0);
         this.refuse(intent, errorText(cause));
-        for (const other of dropped) other.onRefused?.();
+        for (const other of dropped) other.onRefused?.(null);
       },
     );
   }

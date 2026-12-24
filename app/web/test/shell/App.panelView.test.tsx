@@ -19,11 +19,14 @@ import { App } from '../../src/shell/App';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
 import { geometry, ROW } from '../support/viewGeometry';
+import {
+  DIFFS, files, foldButton, isOpen, layOut, lineAt, offsetOf as below, read, row as fileRow, settle,
+} from '../support/diffPanel';
 
 vi.mock('../../src/panels/markdownReader', { spy: true });
 
@@ -61,6 +64,10 @@ const KINDS = {
   },
   paged: { record, paging: PAGED, selection: SELECTION, view: list },
   unpaged: { record, selection: SELECTION, view: list },
+  diff: {
+    record: { type: 'object', properties: { path: { type: 'string' } } }, paging: { mode: 'append', key: '/path' },
+    view: DIFFS,
+  },
 } satisfies Record<string, JsonObject>;
 /** `native` is a static records panel, drawn by the records table. */
 type Drawing = keyof typeof KINDS | 'native';
@@ -96,7 +103,7 @@ class Daemon extends MemoryPanelPort {
 
   override fetchResult(_host: HostId, spacePath: string, panel: string, resultId: DecimalU64): Promise<PanelResultContent> {
     const drawing = this.drawings[panel]!;
-    const records = this.rows.map((n) => ({ id: n, title: title(n) }));
+    const records = drawing === 'diff' ? files(6, 100) : this.rows.map((n) => ({ id: n, title: title(n) }));
     return Promise.resolve({
       space: spacePath, panel, resultId, descriptorHash: 'descriptor', kindHash: this.hash,
       descriptor: parseDescriptor({ record_type: 'plugin/items@1' })!,
@@ -195,7 +202,7 @@ async function mount({ drawing, port, root = tile('t1', ['rec']), others = [], r
       layout = next;
       revision += 1;
       act(() => layouts.push(HOST_A, {
-        space: PATH, layoutRevision: String(revision) as DecimalU64, root: next, readOnly: false, error: null,
+        space: PATH, layoutRevision: String(revision) as DecimalU64, tabs: oneTab(next), readOnly: false, error: null,
         dropped: null,
       }));
       await flush();
@@ -407,6 +414,104 @@ describe('a panel comes back as it was left', () => {
       next.unmount();
     },
   );
+});
+
+const goToTab = async (label: string) => {
+  fireEvent.keyDown(window, { key: 'k', metaKey: true });
+  const option = screen.getAllByRole('option')
+    .find((candidate) => candidate.querySelector('.label')?.textContent === `Go to tab: ${label}`)!;
+  fireEvent.click(option);
+  await flush();
+};
+
+describe('a panel in a hidden layout tab', () => {
+  it.each(['view', 'native', 'paged', 'unpaged'] as const)(
+    'a_%s_panel_comes_back_with_its_scroll_after_its_layout_tab_was_hidden', async (drawing) => {
+      const app = await mount({ drawing, root: tile('t1', ['rec']), others: ['other'] });
+      act(() => app.layouts.push(HOST_A, {
+        space: PATH, layoutRevision: '2' as DecimalU64, readOnly: false, error: null, dropped: null,
+        tabs: [...oneTab(tile('t1', ['rec'])), { id: 'lt-1', name: null, root: tile('t2', ['other']) }],
+      }));
+      await flush();
+      const before = await leave(drawing);
+      await goToTab('Tab 2');
+      expect(panel()).toBeNull();
+      // A list that arrives meanwhile prunes what the app keeps against every layout tab.
+      await app.list();
+      await save();
+      await goToTab('Tab 1');
+      expect(snapshotOf(drawing)).toEqual(before);
+      app.unmount();
+    },
+  );
+
+  /** `rec` in the first tab and `other` in the second, both selecting into the same key. */
+  const twoTabs = (app: Running) => act(() => app.layouts.push(HOST_A, {
+    space: PATH, layoutRevision: '2' as DecimalU64, readOnly: false, error: null, dropped: null,
+    tabs: [...oneTab(tile('t1', ['rec'])), { id: 'lt-1', name: null, root: tile('t2', ['other']) }],
+  }));
+  const selected = (n: number, id = 'rec') => {
+    const at = row(n, id);
+    return at.getAttribute('aria-current') === 'true' || at.getAttribute('aria-selected') === 'true';
+  };
+
+  it.each(['view', 'paged'] as const)('a_%s_panel_comes_back_with_its_selected_row', async (drawing) => {
+    const app = await mount({ drawing, root: tile('t1', ['rec']), others: ['other'] });
+    twoTabs(app);
+    await flush();
+    fireEvent.click(row(2));
+    await flush();
+    await applied(app);
+    expect(selected(2)).toBe(true);
+    await goToTab('Tab 2');
+    expect(panel()).toBeNull();
+    await app.list();
+    await goToTab('Tab 1');
+    expect(selected(2)).toBe(true);
+    expect(app.daemon.selections).toHaveLength(1);
+    // A selection made in the other tab is the one marked on the way back.
+    await goToTab('Tab 2');
+    fireEvent.click(row(3, 'other'));
+    await flush();
+    await applied(app);
+    await goToTab('Tab 1');
+    expect([selected(2), selected(3)]).toEqual([false, true]);
+    app.unmount();
+  });
+
+  it('a_diff_panel_comes_back_at_the_file_chosen_in_its_tree', async () => {
+    vi.restoreAllMocks();
+    const layout = layOut({ width: 1_200 });
+    const app = await mount({ drawing: 'diff', root: tile('t1', ['rec']), others: ['other'] });
+    twoTabs(app);
+    await flush();
+    act(() => settle(layout));
+    const read = () => ({
+      current: within(panel()).getAllByRole('treeitem').filter((at) => at.hasAttribute('aria-current'))
+        .map((at) => at.getAttribute('aria-label')),
+      wrap: within(panel()).getByRole('button', { name: 'Wrap long lines' }).getAttribute('aria-pressed'),
+      // Where the chosen file's row is in the list: the scroll offset itself depends on what is measured.
+      top: below(rows().find((at) => at.getAttribute('aria-label')!.startsWith('src/file-3.ts'))!),
+    });
+    fireEvent.click(within(panel()).getByRole('button', { name: 'Wrap long lines' }));
+    await flush();
+    fireEvent.click(within(panel()).getByRole('treeitem', { name: /^file-3\.ts/ }));
+    await flush();
+    act(() => settle(layout));
+    const before = read();
+    expect(before.wrap).toBe('true');
+    expect(before.current).toEqual([expect.stringMatching(/^file-3\.ts/)]);
+    expect(before.top).toBe(0);
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    await goToTab('Tab 2');
+    expect(panel()).toBeNull();
+    await app.list();
+    await save();
+    await goToTab('Tab 1');
+    for (let i = 0; i < 3; i += 1) { await tick(50); act(() => settle(layout)); }
+    expect(read()).toEqual(before);
+    app.unmount();
+  });
 });
 
 const row = (n: number, id = 'rec') => rows(id).find((candidate) => textOf(candidate) === title(n))!;
@@ -826,6 +931,104 @@ describe('a table arranged by the user, through one way of leaving after another
       expect((write as { state: ClientSpaceState }).state.viewState).toEqual(viewState);
     }
     expect(stored(app).viewState).toEqual(viewState);
+    app.unmount();
+  });
+});
+
+describe('a diff across tabs', () => {
+  // The same after a panel tab or space switch is DataPanel.diffState's case 27.
+  it.each([
+    'hidden with its layout tab', 'moved to another layout tab', 'moved, with what the app holds in memory cleared',
+  ])('keeps its viewed marks, folds and line: %s', async (how) => {
+    vi.restoreAllMocks();
+    const layout = layOut();
+    const app = await mount({ drawing: 'diff', root: tile('t1', ['rec']), others: ['other', 'spare'] });
+    const push = async (revision: string, first: string[], second: string[]) => {
+      act(() => app.layouts.push(HOST_A, {
+        space: PATH, layoutRevision: revision as DecimalU64, readOnly: false, error: null, dropped: null,
+        tabs: [...oneTab({ type: 'tile', id: 't1', panels: first, active: first[0] ?? null }),
+          { id: 'lt-1', name: null, root: { type: 'tile', id: 't2', panels: second, active: second[0] ?? null } }],
+      }));
+      await flush();
+    };
+    await push('2', ['rec'], ['other']);
+    act(() => settle(layout));
+    act(() => fileRow(0).focus());
+    fireEvent.keyDown(fileRow(0), { key: 'v' });
+    await flush();
+    expect(isOpen(0)).toBe(false);
+    fireEvent.click(foldButton(1));
+    await flush();
+    act(() => { read(layout, 2, 40); });
+    await flush();
+    await save();
+    if (how === 'hidden with its layout tab') {
+      await goToTab('Tab 2');
+      expect(panel()).toBeNull();
+      await save();
+      await goToTab('Tab 1');
+    } else {
+      await push('3', [], ['other', 'rec']);
+      expect(panel()).toBeNull();
+      await save();
+      if (how.includes('memory cleared')) {
+        keepPanelViews(HOST_A, PATH, new Set());
+      }
+      await goToTab('Tab 2');
+      fireEvent.click(screen.getByRole('tab', { name: 'rec' }));
+      await flush();
+    }
+    act(() => settle(layout));
+    await flush();
+    act(() => settle(layout));
+    for (let i = 0; i < 6; i += 1) { await tick(50); act(() => settle(layout)); }
+    expect(lineAt(2, 40)).not.toBeNull();
+    expect(below(lineAt(2, 40))).toBe(28);
+    const view = storedView(app) as unknown as { sites: Record<string, { diff?: { viewed?: string[]; folds?: unknown[] } }> };
+    const kept = Object.values(view.sites)[0]!.diff!;
+    expect(kept.viewed).toHaveLength(1);
+    expect(kept.folds).toEqual([['src/file-1.ts', 0]]);
+    act(() => { document.querySelector<HTMLElement>('[data-testid="view-list"]')!.scrollTop = 0; });
+    fireEvent.scroll(document.querySelector('[data-testid="view-list"]')!);
+    act(() => settle(layout));
+    expect([isOpen(0), isOpen(1), isOpen(2)]).toEqual([false, false, true]);
+    app.unmount();
+  });
+});
+
+describe('the focus in a diff whose layout tab goes', () => {
+  // A refresh gives a diff its focus back (#464); a diff in a tab no longer shown must not get it.
+  it.each([
+    ['row', 'step', 'Tab 2'], ['line', 'step', 'Tab 2'], ['row', 'closed elsewhere', null], ['line', 'closed elsewhere', null],
+  ] as const)('is not given back: a %s, %s', async (what, how, label) => {
+    vi.restoreAllMocks();
+    const layout = layOut();
+    const app = await mount({ drawing: 'diff', root: tile('t1', ['rec']), others: ['other'] });
+    const second = { id: 'lt-1', name: null, root: tile('t2', ['other']) };
+    const push = async (revision: string, tabs: { id: string; name: null; root: LayoutNode }[]) => {
+      act(() => app.layouts.push(HOST_A, {
+        space: PATH, layoutRevision: revision as DecimalU64, readOnly: false, error: null, dropped: null, tabs,
+      }));
+      await flush();
+    };
+    const calm = async () => { for (let i = 0; i < 4; i += 1) { await tick(50); act(() => settle(layout)); } };
+    await push('2', [{ id: 'main', name: null, root: tile('t1', ['rec']) }, second]);
+    await calm();
+    act(() => (what === 'row' ? fileRow(1) : lineAt(0, 3)!).focus());
+    expect(panel().contains(document.activeElement)).toBe(true);
+    if (how === 'step') {
+      fireEvent.keyDown(document.activeElement!, { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true });
+      await flush();
+    } else await push('3', [second]);
+    const kept = () => {
+      expect(panel()).toBeNull();
+      expect(document.activeElement).toBe(label === null ? document.body : screen.getByRole('tab', { name: label }));
+    };
+    await calm();
+    kept();
+    await app.refresh(range(1, 40));
+    await calm();
+    kept();
     app.unmount();
   });
 });

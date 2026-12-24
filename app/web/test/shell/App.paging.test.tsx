@@ -11,7 +11,7 @@ import { installIntersectionObserver } from '../support/fakeIntersectionObserver
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space } from '../support/snapshots';
@@ -59,7 +59,7 @@ function page(panel: string, resultId: string, records: JsonObject[], nextCursor
 
 const layout: LayoutSnapshot = {
   space: PATH, layoutRevision: '1' as DecimalU64, readOnly: false, error: null, dropped: null,
-  root: { type: 'tile', id: 'left', panels: ['a'], active: 'a' },
+  tabs: oneTab({ type: 'tile', id: 'left', panels: ['a'], active: 'a' }),
 };
 
 const saved = (): ClientState => ({
@@ -90,7 +90,7 @@ async function mount(withNotes = false) {
     });
   }
   act(() => layouts.push(HOST_A, withNotes
-    ? { ...layout, root: { type: 'tile', id: 'left', panels: ['a', notes.id], active: 'a' } } : layout));
+    ? { ...layout, tabs: oneTab({ type: 'tile', id: 'left', panels: ['a', notes.id], active: 'a' }) } : layout));
   const authority = (entries: PanelSummary[], correlated = true) => act(() => panels.emit({
     kind: 'list', hostId: HOST_A, nativeSession: NATIVE, request: correlated ? request : null,
     list: { space: PATH, panels: withNotes ? [...entries, notes] : entries, closedPanels: [], skipped: [], error: null },

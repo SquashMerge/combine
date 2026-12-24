@@ -1,14 +1,14 @@
-import { type MouseEvent, useMemo, useRef } from 'react';
+import { type MouseEvent, useMemo, useRef, type ReactNode } from 'react';
 import { listenForShortcut } from './useGlobalShortcut';
 import { useSplitResize, type SetRatio } from './useSplitResize';
 import { useTileDrag, type TileDrag } from './useTileDrag';
 import { type DragSource, type DropTarget, moveKind } from '../model/tileDrop';
 import type { Dict } from '../model/dict';
 import type { TermId } from '../model/ids';
-import { type LayoutNode, type LayoutSnapshot, type SplitDirection, layoutTiles, shownTab } from '../model/layout';
+import { type LayoutNode, type LayoutSnapshot, type LayoutTab, type SplitDirection, firstTileId, layoutTiles, shownPanel } from '../model/layout';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
-import { type SpaceKey } from '../model/space';
+import { type SpaceKey, spaceKeyId } from '../model/space';
 import type { JsonObject } from '../model/records';
 import { type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
 import type { TerminalFocusTarget } from '../model/terminalFocus';
@@ -81,6 +81,14 @@ export type TerminalFocus = TerminalFocusTarget & { request: FocusRequest };
 
 interface TileTreeProps {
   layout: LayoutSnapshot;
+  /** The layout tab drawn, one of `layout.tabs`. */
+  tab: LayoutTab;
+  /** Drawn above the notices and the tab's tiles. */
+  strip: ReactNode;
+  /** News about the layout tabs, beside any other notice. */
+  tabNotice?: string | null;
+  /** The tree is the tab panel of this tab, when the strip has tab roles. */
+  tabPanel?: { id: string; labelledBy: string } | null;
   notice: string | null;
   relatedNotice?: string | null;
   error: string | null;
@@ -96,6 +104,10 @@ interface TileTreeProps {
   onClose: (tile: string) => void;
   /** Moves a dragged tab or tile; without it nothing can be dragged. */
   onMove?: (source: DragSource, target: DropTarget) => void;
+  /** The tile a drop on a layout tab's label lands in; the tab's first without it. */
+  tabTile?: (tab: LayoutTab) => string;
+  /** Shows a layout tab a drag was held over. */
+  onHoldTab?: (tab: string) => void;
   /** Sends a split's new ratio; the dividers are drawn without it, but do nothing. */
   onSetRatio?: SetRatio;
   terminalPort: TerminalPort;
@@ -140,11 +152,11 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabNotice' | 'tabPanel' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove' | 'tabTile' | 'onHoldTab'> & {
   node: LayoutNode;
   drag: TileDrag;
   closable: boolean;
-  /** Every tab the layout holds. */
+  /** Every tab the shown layout tab's tiles hold. */
   openTabs: ReadonlySet<string>;
   /** The layout is read-only: its tabs' × and Pin are disabled, as the palette has no panel actions. */
   readOnly: boolean;
@@ -370,7 +382,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   // An offline layout disables the tab controls with its reason; a read-only layout disables × and Pin.
   const tabLocked = offline !== null || readOnly;
   const tabLockTitle = offlineTitle ?? (readOnly ? READ_ONLY_TITLE : undefined);
-  const active = shownTab(node, activeTabs);
+  const active = shownPanel(node, activeTabs);
   const focused = focusedTile === node.id;
   const list = panels?.list ?? null;
   // A tab ID that starts with `.` is a terminal tab, whatever the panel list says.
@@ -611,20 +623,31 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   );
 }
 
-export function TileTree({ layout, notice, relatedNotice, error, actionError = null, onMove, ...rest }: TileTreeProps) {
+export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, tabPanel = null, tabNotice = null, onMove, tabTile, onHoldTab, ...rest }: TileTreeProps) {
   const main = useRef<HTMLElement>(null);
+  const { root } = tab;
   const drag = useTileDrag({
     layout: main,
     enabled: onMove !== undefined && (rest.offline ?? null) === null && !layout.readOnly,
-    kindOf: (source, target) => moveKind(layout.root, source, target),
+    kindOf: (source, target) => moveKind(layout.tabs, source, target),
     onDrop: (source, target) => onMove?.(source, target),
+    space: rest.space == null ? '' : spaceKeyId(rest.space),
+    shown: tab.id,
+    tabs: layout.tabs.map((candidate) => candidate.id),
+    labelTile: (source, id) => {
+      const target = layout.tabs.find((candidate) => candidate.id === id);
+      // The label of the tab the source is in takes no drop.
+      if (target === undefined || layoutTiles(target.root).has(source.tile)) return null;
+      return tabTile?.(target) ?? firstTileId(target.root);
+    },
+    onHold: onHoldTab,
   });
   const preview = drag.drag?.preview ?? null;
   const dropped = layout.dropped?.message ?? null;
   const offline = rest.offline ?? null;
   const openTabs = useMemo(
-    () => new Set([...layoutTiles(layout.root).values()].flatMap((tile) => tile.panels)),
-    [layout.root],
+    () => new Set([...layoutTiles(root).values()].flatMap((tile) => tile.panels)),
+    [root],
   );
   return (
     <main
@@ -634,6 +657,7 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
       data-read-only={layout.readOnly ? 'true' : undefined}
       data-offline={offline ?? undefined}
     >
+      {strip}
       {layout.error !== null && (
         <p className="layout-error" role="alert">
           {layout.error}
@@ -655,6 +679,11 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
           {actionError}
         </p>
       )}
+      {tabNotice !== null && (
+        <p className="layout-notice" role="status">
+          {tabNotice}
+        </p>
+      )}
       {dropped !== null && (
         <p className="layout-notice" role="status">
           {dropped}
@@ -668,19 +697,32 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
       {relatedNotice != null && (
         <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
       )}
-      <Node
-        node={layout.root}
-        closable={layout.root.type === 'split'}
-        openTabs={openTabs}
-        readOnly={layout.readOnly}
-        drag={drag}
-        {...rest}
-      />
+      {/* Keyed by the tab, so a switch mounts its tiles anew: a terminal attaches again. */}
+      <div
+        className="layout-tab-panel"
+        key={tab.id}
+        {...(tabPanel === null ? {} : { id: tabPanel.id, role: 'tabpanel', 'aria-labelledby': tabPanel.labelledBy })}
+      >
+        <Node
+          node={root}
+          closable={root.type === 'split'}
+          openTabs={openTabs}
+          readOnly={layout.readOnly}
+          drag={drag}
+          {...rest}
+        />
+      </div>
       {drag.drag !== null && (
-        <div className="tile-drop-layer" aria-hidden="true">
+        // Marked as a drag, which the tab shortcuts wait out: the dragged tab may not be drawn.
+        <div className="tile-drop-layer" aria-hidden="true" data-dragging="true">
           <div className="tile-drop-shield" />
           {preview !== null && (
-            <div className="tile-drop-preview" data-zone={drag.drag.target?.zone} style={preview} />
+            <div
+              className="tile-drop-preview"
+              data-zone={drag.drag.tab === null ? drag.drag.target?.zone : 'label'}
+              data-holding={drag.drag.holding ? 'true' : undefined}
+              style={preview}
+            />
           )}
         </div>
       )}

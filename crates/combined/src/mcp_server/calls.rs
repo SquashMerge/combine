@@ -1,11 +1,11 @@
-//! The fifteen tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! The sixteen tools: their arguments, the wait for a verdict, the remove read-back, the event
 //! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the kind
 //! list and lookup, the results and the audit lines.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use combine_protocol::{
     CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer, SubscriptionDelivery,
@@ -32,8 +32,9 @@ use crate::core::{
     SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
-    valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, Lifetime, PanelBody,
-    PluginPanelFile, PluginRef, RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
+    valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, LayoutTab, Lifetime, PanelBody,
+    PanelId, PluginPanelFile, PluginRef, RefreshPolicy, Slot, SourceMode, SplitDir, SplitNode,
+    Tile, PARAMS_MAX,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
@@ -74,6 +75,15 @@ const RUN_LOADER_ERRORS: usize = 5;
 const LIST_SOURCES_MAX: usize = 786_432;
 /// The most bytes of the `list_kinds` tool result in the request's era, MCP text wrapper included.
 const LIST_KINDS_MAX: usize = 786_432;
+const LIST_TILES_MAX: usize = 786_432;
+/// How long a call waits for the first read of its space's layout. Not [`McpOptions::wait`],
+/// which bounds the wait for a verdict.
+///
+/// [`McpOptions::wait`]: super::McpOptions::wait
+const LAYOUT_WAIT: Duration = Duration::from_secs(5);
+const PLACEMENT_NOTE: &str =
+    "the panel isn't in a tile now; the user can show it from the command palette";
+const TILES_NOTE: &str = "Combine doesn't know which tab a user is looking at, and a window can show another panel of a tile than the one listed. Ask the user where to put a panel, then pass that tile's ID as placement.";
 const KINDS_LOADING: &str =
     "this space's plugin lockfile or this host's plugins are still being read; try again";
 const KIND_REFERENCE_RULE: &str = "kind must be <plugin>@<major>/<kind>, the form a panel type's kind takes; Combine's built-in kinds are combine@1/<kind>";
@@ -102,6 +112,7 @@ pub(super) enum Tool {
     RefreshPanel,
     ListKinds,
     GetKind,
+    ListTiles,
 }
 
 impl Tool {
@@ -122,6 +133,7 @@ impl Tool {
             "refresh_panel" => Some(Tool::RefreshPanel),
             "list_kinds" => Some(Tool::ListKinds),
             "get_kind" => Some(Tool::GetKind),
+            "list_tiles" => Some(Tool::ListTiles),
             _ => None,
         }
     }
@@ -130,7 +142,12 @@ impl Tool {
     fn audited(self) -> bool {
         !matches!(
             self,
-            Tool::Status | Tool::List | Tool::ListTopics | Tool::ListKinds | Tool::GetKind
+            Tool::Status
+                | Tool::List
+                | Tool::ListTopics
+                | Tool::ListKinds
+                | Tool::GetKind
+                | Tool::ListTiles
         )
     }
 
@@ -151,6 +168,7 @@ impl Tool {
             Tool::RefreshPanel => "refresh_panel",
             Tool::ListKinds => "list_kinds",
             Tool::GetKind => "get_kind",
+            Tool::ListTiles => "list_tiles",
         }
     }
 }
@@ -388,6 +406,9 @@ struct PanelResult<'a> {
     /// Set only by `panel_status`; every other tool's result omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_status: Option<Vec<RenderEntry<'a>>>,
+    /// Set only by a create whose panel ended up in no tile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement_note: Option<&'static str>,
 }
 
 /// A plugin panel as a tool result shows it: `PanelResult`'s fields, then the scheduler's.
@@ -413,6 +434,9 @@ struct PluginPanelResult<'a> {
     /// Set only by `panel_status`; every other tool's result omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_status: Option<Vec<RenderEntry<'a>>>,
+    /// Set only by a create whose panel ended up in no tile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement_note: Option<&'static str>,
 }
 
 /// Which plugin a panel names, and what became of it.
@@ -757,6 +781,7 @@ fn panel_json(
     superseded: bool,
     renders: Option<&[ClientRender]>,
     manifest: bool,
+    placement_note: Option<&'static str>,
 ) -> String {
     let view = &shown.view;
     let render_status = renders.map(|renders| {
@@ -784,6 +809,7 @@ fn panel_json(
             read_only: view.read_only,
             superseded,
             render_status,
+            placement_note,
         }),
         PanelBody::Plugin(file) => {
             let scheduled = shown.scheduled.as_ref();
@@ -814,6 +840,7 @@ fn panel_json(
                     .and_then(|status| status.problem.as_ref())
                     .map(problem_json),
                 render_status,
+                placement_note,
             })
         }
     }
@@ -826,9 +853,9 @@ struct Reply {
 }
 
 impl Reply {
-    fn panel(shown: &Shown, superseded: bool) -> Reply {
+    fn panel(shown: &Shown, superseded: bool, placement_note: Option<&'static str>) -> Reply {
         Reply {
-            text: panel_json(shown, superseded, None, false),
+            text: panel_json(shown, superseded, None, false, placement_note),
             is_error: false,
         }
     }
@@ -950,7 +977,7 @@ fn entry_of(shown: &Shown) -> Entry {
 }
 
 fn answered(shown: &Shown, superseded: bool) -> Outcome {
-    (Some(Reply::panel(shown, superseded)), entry_of(shown))
+    (Some(Reply::panel(shown, superseded, None)), entry_of(shown))
 }
 
 fn interrupted(shown: &Shown) -> Outcome {
@@ -964,6 +991,109 @@ fn parse_args<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, To
     }
     serde_json::from_str(text)
         .map_err(|error| ToolError::invalid(clip(&error.to_string(), SERDE_TEXT_MAX)))
+}
+
+/// A tile's rectangle, as shares of its tab.
+#[derive(Clone, Copy)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn tile_rects<'a>(node: &'a SplitNode, rect: Rect, rects: &mut Vec<(&'a Tile, Rect)>) {
+    match node {
+        SplitNode::Tile(tile) => rects.push((tile, rect)),
+        SplitNode::Split(split) => {
+            let (mut a, mut b) = (rect, rect);
+            match split.dir {
+                SplitDir::H => {
+                    a.width = rect.width * split.ratio;
+                    b.x = rect.x + a.width;
+                    b.width = rect.width - a.width;
+                }
+                SplitDir::V => {
+                    a.height = rect.height * split.ratio;
+                    b.y = rect.y + a.height;
+                    b.height = rect.height - a.height;
+                }
+            }
+            tile_rects(&split.a, a, rects);
+            tile_rects(&split.b, b, rects);
+        }
+    }
+}
+
+/// Where a rectangle is in its tab, in plain words: `top right`, `left`, `center`, `whole tab`.
+fn place_words(rect: Rect) -> String {
+    const EDGE: f64 = 1e-9;
+    let word = |from: f64, to: f64, first, middle, last| match (from <= EDGE, to >= 1.0 - EDGE) {
+        (true, true) => None,
+        (true, false) => Some(first),
+        (false, true) => Some(last),
+        (false, false) => Some(middle),
+    };
+    let vertical = word(rect.y, rect.y + rect.height, "top", "middle", "bottom");
+    let horizontal = word(rect.x, rect.x + rect.width, "left", "center", "right");
+    match (vertical, horizontal) {
+        (None, None) => "whole tab".to_owned(),
+        (Some("middle"), Some("center")) => "center".to_owned(),
+        (Some(word), None) | (None, Some(word)) => word.to_owned(),
+        (Some(vertical), Some(horizontal)) => format!("{vertical} {horizontal}"),
+    }
+}
+
+/// The `list_tiles` entries of one layout tab, in reading order: by top edge, then left edge.
+fn tile_entries(tab: &LayoutTab, panels: &[PanelView]) -> Vec<String> {
+    let whole = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+    let mut rects = Vec::new();
+    tile_rects(&tab.root, whole, &mut rects);
+    // Rounded, so edges that differ only by float error compare equal.
+    let edge = |at: f64| (at * 1e6).round() as i64;
+    rects.sort_by_key(|(_, rect)| (edge(rect.y), edge(rect.x)));
+    rects
+        .into_iter()
+        .map(|(tile, rect)| {
+            let shown = tile.active.as_ref().map_or_else(
+                || "null".to_owned(),
+                |panel| {
+                    format!(
+                        r#"{{"panel":{},"title":{}}}"#,
+                        quoted(panel.as_str()),
+                        quoted_or_null(shown_title(panel, panels).as_deref())
+                    )
+                },
+            );
+            format!(
+                r#"{{"tile":{},"place":{},"share":{},"shown":{}}}"#,
+                quoted(tile.id.as_str()),
+                quoted(&place_words(rect)),
+                (rect.width * rect.height * 100.0).round(),
+                shown
+            )
+        })
+        .collect()
+}
+
+/// A panel's title, else a plugin panel's reference. A terminal tab is named for what it shows.
+fn shown_title(panel: &PanelId, panels: &[PanelView]) -> Option<String> {
+    if *panel == PanelId::active_terminal() {
+        return Some("the active terminal".to_owned());
+    }
+    if panel.is_terminal_tab() {
+        return Some("a pinned terminal".to_owned());
+    }
+    let view = panels.iter().find(|view| view.id == panel.as_str())?;
+    view.file.title.clone().or_else(|| match &view.file.body {
+        PanelBody::Plugin(file) => Some(file.reference.to_string()),
+        PanelBody::Static(_) => None,
+    })
 }
 
 /// The `plugin` and `params` of a plugin panel's create: the reference's grammar, and the shape of
@@ -1156,6 +1286,7 @@ impl McpServer {
             Tool::ListKinds => return Some(answer(self.list_kinds(arguments, api, id, era))),
             Tool::GetKind => return Some(answer(self.get_kind(arguments, api, era))),
             Tool::RefreshPanel => self.refresh_panel(arguments, api),
+            Tool::ListTiles => return self.list_tiles(arguments, api, closed, id, era).map(answer),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| answer(reply.result(era)))
@@ -1415,9 +1546,42 @@ impl McpServer {
         api: &dyn PanelApi,
         closed: &AtomicBool,
     ) -> Outcome {
-        match api.create(request) {
-            Ok(view) => self.wait(view, api, closed),
-            Err(error) => refused(ToolError::api(&error), named),
+        let placement_asked = request.placement.is_some();
+        match self.past_first_read(closed, || api.create(request.clone())) {
+            Some(Ok(view)) => self.wait(view, placement_asked, api, closed),
+            Some(Err(error)) => refused(ToolError::api(&error), named),
+            None => {
+                let entry = Entry {
+                    panel: named,
+                    end: End::Error(tool_error_code(&PanelApiError::LayoutLoading)),
+                };
+                (None, entry)
+            }
+        }
+    }
+
+    /// Calls again every poll while the space's layout is still being read, for
+    /// [`LAYOUT_WAIT`]. A call refused that way made nothing, so it is safe to repeat. `None`
+    /// when the channel closed.
+    fn past_first_read<T>(
+        &self,
+        closed: &AtomicBool,
+        mut call: impl FnMut() -> Result<T, PanelApiError>,
+    ) -> Option<Result<T, PanelApiError>> {
+        let deadline = Instant::now() + LAYOUT_WAIT;
+        loop {
+            let answer = call();
+            let now = Instant::now();
+            if !matches!(answer, Err(PanelApiError::LayoutLoading)) || now >= deadline {
+                return Some(answer);
+            }
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            std::thread::sleep(self.options.poll.min(deadline - now));
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
         }
     }
 
@@ -1439,18 +1603,32 @@ impl McpServer {
             title: args.title,
         };
         match api.update(&panel, update) {
-            Ok(view) => self.wait(view, api, closed),
+            Ok(view) => self.wait(view, false, api, closed),
             Err(error) => refused(ToolError::api(&error), Some(panel)),
         }
     }
 
     /// Reads the panel again at once, then every poll, until its state isn't `validating` or the
     /// wait is over. The first read is what makes the answer true when the call gave way to an
-    /// outside edit. The closed flag is checked only between panel calls.
-    fn wait(&self, first: PanelView, api: &dyn PanelApi, closed: &AtomicBool) -> Outcome {
+    /// outside edit. The closed flag is checked only between panel calls. A create that asked
+    /// for a placement is told when the panel isn't in a tile.
+    fn wait(
+        &self,
+        first: PanelView,
+        placement_asked: bool,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Outcome {
         let (id, revision) = (first.id.clone(), first.revision);
         let deadline = Instant::now() + self.options.wait;
         let mut last = Shown::of(first);
+        let answered = |seen: &Shown, superseded| {
+            let unplaced = placement_asked
+                && seen.state() != PanelState::Removed
+                && matches!(api.is_placed(&seen.view.id), Ok(false));
+            let note = unplaced.then_some(PLACEMENT_NOTE);
+            (Some(Reply::panel(seen, superseded, note)), entry_of(seen))
+        };
         loop {
             if closed.load(Ordering::SeqCst) {
                 return interrupted(&last);
@@ -1545,7 +1723,7 @@ impl McpServer {
                     scheduled: status.scheduled,
                 };
                 Reply {
-                    text: panel_json(&seen, status.superseded, Some(&status.renders), true),
+                    text: panel_json(&seen, status.superseded, Some(&status.renders), true, None),
                     is_error: false,
                 }
             }
@@ -1587,7 +1765,7 @@ impl McpServer {
                         .find(|status| status.panel == view.id)
                         .cloned(),
                 };
-                panel_json(&seen, false, None, false)
+                panel_json(&seen, false, None, false, None)
             })
             .collect();
         let skipped = to_json(&list.skipped);
@@ -2221,6 +2399,81 @@ impl McpServer {
             }
         }
         result_of(fitting)
+    }
+
+    /// The result JSON of `list_tiles`: the space's layout tabs and the largest prefix of their
+    /// tiles whose encoded result stays under the cap and fits one frame. `None` when the channel
+    /// closed. It writes no audit line.
+    fn list_tiles(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+        id: &str,
+        era: Era,
+    ) -> Option<String> {
+        if let Err(error) = parse_args::<ListArgs>(arguments) {
+            return Some(error.reply().result(era));
+        }
+        let listed = self
+            .past_first_read(closed, || api.layout())?
+            .and_then(|layout| Ok((layout, api.list()?.panels)));
+        let (layout, panels) = match listed {
+            Ok(listed) => listed,
+            Err(error) => return Some(ToolError::api(&error).reply().result(era)),
+        };
+        let tabs: Vec<Vec<String>> = layout
+            .tabs
+            .iter()
+            .map(|tab| tile_entries(tab, &panels))
+            .collect();
+        let count = tabs.iter().map(Vec::len).sum();
+        let result_of = |kept: usize| {
+            let mut left = kept;
+            let listed: Vec<String> = layout
+                .tabs
+                .iter()
+                .zip(&tabs)
+                .enumerate()
+                .map(|(index, (tab, tiles))| {
+                    let take = left.min(tiles.len());
+                    left -= take;
+                    format!(
+                        r#"{{"tab":{},"position":{},"name":{},"tiles":[{}]}}"#,
+                        quoted(tab.id.as_str()),
+                        index + 1,
+                        quoted_or_null(tab.name.as_deref()),
+                        tiles[..take].join(",")
+                    )
+                })
+                .collect();
+            Reply {
+                text: format!(
+                    r#"{{"space":{},"tabs":[{}],"truncated":{},"note":{}}}"#,
+                    quoted(&self.space().0),
+                    listed.join(","),
+                    kept < count,
+                    quoted(TILES_NOTE)
+                ),
+                is_error: false,
+            }
+            .result(era)
+        };
+        let ok = |result: &str| result.len() < LIST_TILES_MAX && fits(Some(id), result);
+        let full = result_of(count);
+        if ok(&full) {
+            return Some(full);
+        }
+        let (mut fitting, mut over) = (0, count);
+        while over - fitting > 1 {
+            let middle = fitting + (over - fitting) / 2;
+            if ok(&result_of(middle)) {
+                fitting = middle;
+            } else {
+                over = middle;
+            }
+        }
+        Some(result_of(fitting))
     }
 
     /// The result JSON of `get_kind`: the kind's definition as canonical JSON, with its

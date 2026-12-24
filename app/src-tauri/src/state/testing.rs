@@ -64,6 +64,8 @@ pub fn space_state(space_id: &str) -> ClientSpaceState {
             json!({ "opaque": [1, 2] }),
         )]),
         view_state: BTreeMap::new(),
+        shown_tab: None,
+        tab_focus: BTreeMap::new(),
     }
 }
 

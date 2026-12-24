@@ -145,7 +145,7 @@ fn ok(result: ToolResult) -> Value {
 }
 
 fn note(id: &str) -> Value {
-    json!({"id": id, "renderer": "markdown", "content": "x"})
+    json!({"id": id, "renderer": "markdown", "content": "x", "placement": "main"})
 }
 
 fn event(topic: &str) -> Value {

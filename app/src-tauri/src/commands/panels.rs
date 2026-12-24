@@ -1483,6 +1483,33 @@ pub struct IpcDetailRow {
     row_index: u16,
     #[serde(default, deserialize_with = "present_decimal")]
     target_generation: Option<DecimalU64>,
+    /// The layout tab the window shows.
+    #[serde(default)]
+    layout_tab: Option<String>,
+}
+
+impl IpcDetailRow {
+    fn message(
+        self,
+        request: combine_protocol::RequestId,
+        space: String,
+        key: String,
+        value: combine_protocol::SelectionJson,
+    ) -> combine_protocol::SelectDetailRow {
+        let mut message = combine_protocol::SelectDetailRow::new(
+            request,
+            space,
+            key,
+            value,
+            self.source_panel,
+            self.first_result_id.0,
+            self.row_result_id.0,
+            self.row_index,
+            self.target_generation.map(|g| g.0),
+        );
+        message.layout_tab = self.layout_tab;
+        message
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1495,6 +1522,34 @@ pub struct IpcRelatedDetail {
     target_generation: Option<DecimalU64>,
     #[serde(deserialize_with = "detail_object")]
     related: IpcRelatedLocator,
+    #[serde(default)]
+    layout_tab: Option<String>,
+}
+
+impl IpcRelatedDetail {
+    fn message(
+        self,
+        request: combine_protocol::RequestId,
+        space: String,
+    ) -> combine_protocol::SelectRelatedDetail {
+        let mut message = combine_protocol::SelectRelatedDetail::new(
+            request,
+            space,
+            self.source_panel,
+            self.first_result_id.0,
+            self.target_generation.map(|g| g.0),
+            combine_protocol::RelatedDetailLocator {
+                list: self.related.list,
+                index: self.related.index,
+                source_activation: self
+                    .related
+                    .source_activation
+                    .map(|id| combine_protocol::RequestId(id.0)),
+            },
+        );
+        message.layout_tab = self.layout_tab;
+        message
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1556,24 +1611,8 @@ pub fn set_selection(
                 &HostId(host_id),
                 native_session.0,
                 mutation,
-                detail.token,
-                |request| {
-                    combine_protocol::SelectRelatedDetail::new(
-                        request,
-                        space,
-                        detail.source_panel,
-                        detail.first_result_id.0,
-                        detail.target_generation.map(|g| g.0),
-                        combine_protocol::RelatedDetailLocator {
-                            list: detail.related.list,
-                            index: detail.related.index,
-                            source_activation: detail
-                                .related
-                                .source_activation
-                                .map(|id| combine_protocol::RequestId(id.0)),
-                        },
-                    )
-                },
+                detail.token.clone(),
+                |request| detail.message(request, space),
             )
             .map(Into::into);
     }
@@ -1595,20 +1634,8 @@ pub fn set_selection(
                 &HostId(host_id),
                 native_session.0,
                 mutation,
-                detail.token,
-                |request| {
-                    combine_protocol::SelectDetailRow::new(
-                        request,
-                        space,
-                        key,
-                        value,
-                        detail.source_panel,
-                        detail.first_result_id.0,
-                        detail.row_result_id.0,
-                        detail.row_index,
-                        detail.target_generation.map(|g| g.0),
-                    )
-                },
+                detail.token.clone(),
+                |request| detail.message(request, space, key, value),
             )
             .map(Into::into);
     }
@@ -3104,6 +3131,36 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let registration = outbound.register(&HostId("h".to_string()), tx);
         (rx, registration)
+    }
+
+    #[test]
+    fn a_detail_gesture_names_the_layout_tab_it_was_made_in() {
+        let detail = |extra: Value| {
+            let mut json = json!({"token":"t","sourcePanel":"issues","firstResultId":"1"});
+            json.as_object_mut()
+                .expect("an object")
+                .extend(extra.as_object().expect("an object").clone());
+            serde_json::from_value::<IpcDetailSelection>(json).expect("a detail")
+        };
+        let value = || combine_protocol::SelectionJson::new("{}".to_string()).expect("JSON");
+        for tab in [Some("lt-1"), None] {
+            let mut row = json!({"rowResultId":"1","rowIndex":0});
+            let mut related = json!({"related":{"list":"detail","index":0}});
+            if let Some(tab) = tab {
+                row["layoutTab"] = json!(tab);
+                related["layoutTab"] = json!(tab);
+            }
+            let IpcDetailSelection::Row(row) = detail(row) else {
+                panic!("a row")
+            };
+            let message = row.message(RequestId(1), "/work".into(), "issue".into(), value());
+            assert_eq!(message.layout_tab.as_deref(), tab);
+            let IpcDetailSelection::Related(related) = detail(related) else {
+                panic!("a related link")
+            };
+            let message = related.message(RequestId(1), "/work".into());
+            assert_eq!(message.layout_tab.as_deref(), tab);
+        }
     }
 
     #[test]

@@ -671,9 +671,9 @@ mod tests {
     use combine_protocol::{
         Ack, AttachRequestOptions, Attached, AttachmentId, BackendGeneration, BackendInfo,
         CloseReason, Closed, Cursor, Data, Display, Epoch, ErrorCode, ErrorMessage, Fidelity, Gap,
-        HostId, Layout, LayoutNode, LayoutSnapshot, ListTemplates, MutateLayout, RequestId, Seq,
-        SpaceInfo, SpaceKind, Spawned, Started, TemplateInfo, Templates, TermId, Terminals,
-        WatchLayout,
+        HostId, Layout, LayoutNode, LayoutSnapshot, LayoutTab, ListTemplates, MutateLayout,
+        RequestId, Seq, SpaceInfo, SpaceKind, Spawned, Started, TemplateInfo, Templates, TermId,
+        Terminals, WatchLayout,
     };
     use combine_protocol::{
         CreatedBy, ExecutionManifest, GetKind, GetPanel, Kind, KindDefinition, Panel,
@@ -2825,11 +2825,15 @@ mod tests {
         LayoutSnapshot {
             space: "/work".to_string(),
             layout_revision: revision,
-            root: LayoutNode::Tile {
-                id: "t1".to_string(),
-                panels: vec!["p1".to_string()],
-                active: Some("p1".to_string()),
-            },
+            tabs: vec![LayoutTab {
+                id: "main".to_string(),
+                name: None,
+                root: LayoutNode::Tile {
+                    id: "t1".to_string(),
+                    panels: vec!["p1".to_string()],
+                    active: Some("p1".to_string()),
+                },
+            }],
             read_only: false,
             error: None,
             dropped: None,

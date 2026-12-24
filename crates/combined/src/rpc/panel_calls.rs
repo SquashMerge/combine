@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[cfg(feature = "test-support")]
 use std::sync::{mpsc as thread, Mutex, PoisonError};
 
-use combine_protocol::{DroppedNotice, TermId};
+use combine_protocol::{DroppedNotice, Renderer, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
@@ -17,7 +17,7 @@ use crate::core::{
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
 use crate::mcp_server::CancelKey;
-use crate::model::{EventCursor, KindRef, SpaceId};
+use crate::model::{EventCursor, KindRef, SpaceId, SpaceLayout};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -25,7 +25,19 @@ pub enum PanelCall {
     Create {
         space: SpaceId,
         create: PanelCreate,
+        /// An agent's create of a panel that goes in a tile: refused unless its placement
+        /// names one.
+        needs_placement: bool,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
+    },
+    Layout {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<SpaceLayout, PanelApiError>>,
+    },
+    Placed {
+        space: SpaceId,
+        id: String,
+        reply: oneshot::Sender<Result<bool, PanelApiError>>,
     },
     Update {
         space: SpaceId,
@@ -253,6 +265,38 @@ impl PanelHandle {
         self.call(|reply| PanelCall::Create {
             space: space.clone(),
             create,
+            needs_placement: false,
+            reply,
+        })
+    }
+
+    /// [`PanelHandle::create`] for an agent: the placement must name a tile of the space's
+    /// layout, except for a records panel, which goes in none.
+    pub fn create_for_agent(
+        &self,
+        space: &SpaceId,
+        create: PanelCreate,
+    ) -> Result<PanelView, PanelApiError> {
+        let needs_placement = create.body.renderer() != Some(Renderer::Records);
+        self.call(|reply| PanelCall::Create {
+            space: space.clone(),
+            create,
+            needs_placement,
+            reply,
+        })
+    }
+
+    pub fn layout(&self, space: &SpaceId) -> Result<SpaceLayout, PanelApiError> {
+        self.call(|reply| PanelCall::Layout {
+            space: space.clone(),
+            reply,
+        })
+    }
+
+    pub fn is_placed(&self, space: &SpaceId, id: &str) -> Result<bool, PanelApiError> {
+        self.call(|reply| PanelCall::Placed {
+            space: space.clone(),
+            id: id.to_owned(),
             reply,
         })
     }
@@ -609,6 +653,7 @@ impl PanelHandle {
         self.call_async(|reply| PanelCall::Create {
             space: space.clone(),
             create,
+            needs_placement: false,
             reply,
         })
         .await

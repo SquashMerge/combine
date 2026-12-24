@@ -42,33 +42,25 @@ fn add_panel_without_a_tile_reads_as_no_hint() {
 }
 
 #[test]
-fn remove_panel_ignores_a_tile() {
-    let ops = ops_of(&mutate(
-        r#"{"op":"remove_panel","panel":"p","tile":"t"},{"op":"remove_panel","panel":"q"}"#,
-    ));
+fn remove_panel_requires_a_tile() {
+    let ops = ops_of(&mutate(r#"{"op":"remove_panel","panel":"p","tile":"t"}"#));
     assert_eq!(
         ops,
-        vec![
-            LayoutOp::RemovePanel { panel: s("p") },
-            LayoutOp::RemovePanel { panel: s("q") },
-        ]
+        vec![LayoutOp::RemovePanel {
+            panel: s("p"),
+            tile: s("t"),
+        }]
     );
-    let text = String::from_utf8(
-        ClientMessage::MutateLayout(MutateLayout {
-            request: RequestId(1),
-            space: s("s"),
-            base_layout_revision: 0,
-            ops,
-        })
-        .encode()
-        .unwrap()[5..]
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(
-        text.contains(r#"{"op":"remove_panel","panel":"p"}"#),
-        "{text}"
-    );
+    for body in [
+        r#"{"op":"remove_panel","panel":"p"}"#,
+        r#"{"op":"remove_panel","panel":"p","tile":null}"#,
+    ] {
+        let detail = detail_of(&mutate(body));
+        assert!(
+            detail.contains("`remove_panel` is missing `tile`"),
+            "{detail}"
+        );
+    }
 }
 
 #[test]
@@ -96,6 +88,7 @@ fn panel_ops_with_mistyped_fields_are_malformed() {
         r#"{"op":"add_panel","panel":"p","tile":[]}"#,
         r#"{"op":"remove_panel","panel":7}"#,
         r#"{"op":"remove_panel","panel":{}}"#,
+        r#"{"op":"remove_panel","panel":"p","tile":7}"#,
     ] {
         assert!(
             matches!(

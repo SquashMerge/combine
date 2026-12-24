@@ -287,6 +287,12 @@ pub enum PanelApiError {
     UnknownSpace,
     SpaceLoading,
     SelectionLoading,
+    /// The space's layout hasn't had its first read, so a placement can't be checked.
+    LayoutLoading,
+    /// The space's layout file is invalid or can't be read.
+    LayoutUnusable {
+        why: String,
+    },
     UnknownPanel {
         id: String,
     },
@@ -358,6 +364,10 @@ impl fmt::Display for PanelApiError {
             }
             PanelApiError::SelectionLoading =>
                 f.write_str("the space's selection bindings are still loading; try again"),
+            PanelApiError::LayoutLoading => {
+                f.write_str("this space's layout is still being read; try again")
+            }
+            PanelApiError::LayoutUnusable { why } => f.write_str(why),
             PanelApiError::UnknownPanel { id } => write!(f, "the space has no panel {id}"),
             PanelApiError::Removed { id } => write!(f, "the panel {id} was removed"),
             PanelApiError::ReadOnly => {
@@ -1268,6 +1278,7 @@ impl SpaceState {
         create: PanelCreate,
         ids: &mut dyn IdSource,
         wall_ms: u64,
+        placement: impl FnOnce() -> Result<(), PanelApiError>,
         guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
     ) -> Result<(PanelView, bool), PanelApiError> {
         if let Some(detail) = &self.listing_failed {
@@ -1325,6 +1336,7 @@ impl SpaceState {
                 return Ok((self.view_of(id, rec), false));
             }
         }
+        placement()?;
         let file = ViewPanelFile {
             body: create.body,
             title: create.title,
@@ -2835,11 +2847,13 @@ impl PanelStore {
         wall_ms: u64,
         ids: &mut dyn IdSource,
     ) -> Result<CreateOutcome, PanelApiError> {
-        self.create_guarded(space, create, now, wall_ms, ids, |_| Ok(()))
+        self.create_guarded(space, create, now, wall_ms, ids, || Ok(()), |_| Ok(()))
     }
 
-    /// Checks prospective plugin membership after ordinary validation and live retries,
-    /// but before allocating either identity or producing any store effect.
+    /// After a live retry has been answered, `placement` checks that the new panel has a tile to
+    /// go in; `guard` checks prospective plugin membership after the remaining validation. Both
+    /// run before allocating either identity or producing any store effect.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_guarded(
         &mut self,
         space: &SpaceId,
@@ -2847,11 +2861,12 @@ impl PanelStore {
         _now: Millis,
         wall_ms: u64,
         ids: &mut dyn IdSource,
+        placement: impl FnOnce() -> Result<(), PanelApiError>,
         guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
     ) -> Result<CreateOutcome, PanelApiError> {
         let result = self
             .in_space(space, |state, out| {
-                state.create(out, create, ids, wall_ms, guard)
+                state.create(out, create, ids, wall_ms, placement, guard)
             })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();

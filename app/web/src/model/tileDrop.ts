@@ -1,20 +1,28 @@
 import { type Dict, emptyDict } from './dict';
 import {
-  type LayoutNode,
   type LayoutOp,
+  type LayoutTab,
   MAX_WIRE_OPS,
   SPLIT_RATIO,
   type SplitDirection,
+  allTiles,
   layoutTiles,
-  shownTab,
+  shownPanel,
+  tabOfTile,
 } from './layout';
 import type { LayoutRequirement } from './layoutQueue';
+import { layoutTabLabel, tabPanels } from './layoutTabs';
+import { isTerminalTab } from './terminalTabs';
 
 /** How far the pointer moves from the press before it becomes a drag, in CSS pixels. */
 export const TILE_DRAG_THRESHOLD_PX = 4;
 
 /** The share of a tile body, from each edge, that belongs to that edge's zone. */
 export const EDGE_ZONE_FRACTION = 0.25;
+
+/** How long a drag stays over a hidden layout tab's label before its bar shows, and before it switches. */
+export const HOLD_BAR_MS = 200;
+export const HOLD_SWITCH_MS = 600;
 
 /** The width of the line drawn at a tab slot, in CSS pixels. */
 export const SLOT_LINE_PX = 2;
@@ -33,7 +41,8 @@ export const OPTION_PLACE_RIGHT = 'One place right';
 export type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center';
 
 export type DropTarget =
-  | { tile: string; zone: DropZone }
+  /** `layoutTab` names the layout tab on whose label the drop landed, `tile` being its focused one. */
+  | { tile: string; zone: DropZone; layoutTab?: string }
   /** A slot of a tab strip. `order` is the strip the slot was read from; a different one refuses it. */
   | { tile: string; zone: 'tab'; index: number; order?: readonly string[] }
   /** One place left or right of where the tab is, in its own tile. */
@@ -213,17 +222,27 @@ interface TileInfo {
   active: string | null;
 }
 
+/** What a move between tiles depends on beyond the two of them. */
+interface Between {
+  /** The source tile is its layout tab's whole tree: it stays, empty, rather than close. */
+  root: boolean;
+  /** The terminal tabs the target's layout tab holds, when that isn't the source's. */
+  taken: ReadonlySet<string>;
+}
+
 function planTab(
   source: Extract<DragSource, { kind: 'tab' }>,
   from: TileInfo,
   to: TileInfo,
   aimed: DropTarget,
   newTile: string,
+  { root, taken }: Between,
 ): MoveOutcome {
   const { tile: s, panel } = source;
   const t = aimed.tile;
   const at = from.panels.indexOf(panel);
   if (at < 0) return STALE;
+  if (taken.has(panel)) return NONE;
   let target = aimed;
   if (target.zone === 'shift') {
     const to = at + target.by;
@@ -232,7 +251,7 @@ function planTab(
     target = { tile: t, zone: 'tab', index: target.by < 0 ? to : to + 1 };
   }
   const sole = from.panels.length === 1;
-  const closes = t !== s && sole;
+  const closes = t !== s && sole && !root;
   const sourceRequirement: LayoutRequirement = closes
     ? { tile: s, exactly: [panel] }
     : { tile: s, panel };
@@ -247,14 +266,14 @@ function planTab(
       if (k === at || k === at + 1) return NONE;
       return checked({
         kind: 'move',
-        ops: [{ op: 'move_panel', panel, toTile: s, index: k > at ? k - 1 : k }],
+        ops: [{ op: 'move_panel', panel, fromTile: s, toTile: s, index: k > at ? k - 1 : k }],
         requires: [{ tile: s, exactly: from.panels }],
         shows: { tile: s, panel },
       });
     }
     return checked({
       kind: 'move',
-      ops: [{ op: 'move_panel', panel, toTile: t, index: k }, ...close],
+      ops: [{ op: 'move_panel', panel, fromTile: s, toTile: t, index: k }, ...close],
       requires: [sourceRequirement, { tile: t, exactly: to.panels }],
       shows: { tile: t, panel },
     });
@@ -264,7 +283,7 @@ function planTab(
     if (t === s) return NONE;
     return checked({
       kind: 'move',
-      ops: [{ op: 'move_panel', panel, toTile: t, index: to.panels.length }, ...close],
+      ops: [{ op: 'move_panel', panel, fromTile: s, toTile: t, index: to.panels.length }, ...close],
       requires: [sourceRequirement],
       shows: { tile: t, panel },
     });
@@ -283,7 +302,7 @@ function planTab(
     kind: 'move',
     ops: [
       splitOp(t, target.zone, newTile, null),
-      { op: 'move_panel', panel, toTile: newTile, index: 0 },
+      { op: 'move_panel', panel, fromTile: s, toTile: newTile, index: 0 },
       ...close,
     ],
     requires: [sourceRequirement],
@@ -297,12 +316,17 @@ function planTile(
   to: TileInfo,
   target: DropTarget,
   newTile: string,
+  { root, taken }: Between,
 ): MoveOutcome {
   const { tile: s, shown } = source;
   const t = target.tile;
   if (t === s || from.panels.length === 0 || target.zone === 'shift') return NONE;
   if (!from.panels.includes(shown)) return STALE;
-  const last = from.panels[from.panels.length - 1];
+  const moved = from.panels.filter((panel) => !taken.has(panel));
+  const last = moved[moved.length - 1];
+  if (last === undefined) return NONE;
+  // A shown tab that stays behind leaves the destination showing the last one moved.
+  const shows = taken.has(shown) ? last : shown;
   const isEdge = target.zone !== 'tab' && target.zone !== 'center';
   let destination = t;
   let base = 0;
@@ -319,12 +343,18 @@ function planTile(
     destination = newTile;
     ops.push(splitOp(t, target.zone, newTile, null));
   }
-  from.panels.forEach((panel, i) => {
-    ops.push({ op: 'move_panel', panel, toTile: destination, index: base + i });
+  moved.forEach((panel, i) => {
+    ops.push({ op: 'move_panel', panel, fromTile: s, toTile: destination, index: base + i });
   });
-  if (shown !== last) ops.push({ op: 'set_active', tile: destination, panel: shown });
-  ops.push({ op: 'close_tile', tile: s });
-  return checked({ kind: 'move', ops, requires, shows: { tile: destination, panel: shown } });
+  if (shows !== last) ops.push({ op: 'set_active', tile: destination, panel: shows });
+  // A copy the target's layout tab already holds goes with the closing tile, and is removed from
+  // one that stays.
+  if (root) {
+    for (const panel of from.panels) if (taken.has(panel)) ops.push({ op: 'remove_panel', panel, tile: s });
+  } else {
+    ops.push({ op: 'close_tile', tile: s });
+  }
+  return checked({ kind: 'move', ops, requires, shows: { tile: destination, panel: shows } });
 }
 
 function sameOrder(a: readonly string[], b: readonly string[]): boolean {
@@ -332,31 +362,42 @@ function sameOrder(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /**
- * What dropping the source on the target does to `root`: one batch of ops with what the layout
- * must still show for it to be sent, or why nothing is sent. `newTile` names the tile a split
- * creates.
+ * What dropping the source on the target does to the layout tabs: one batch of ops with what the
+ * layout must still show for it to be sent, or why nothing is sent. `newTile` names the tile a split
+ * creates. A layout tab holds a terminal tab once, so a copy its target's tab has isn't moved there.
  */
 export function planMove(
-  root: LayoutNode,
+  tabs: readonly LayoutTab[],
   source: DragSource,
   target: DropTarget,
   newTile: string,
 ): MoveOutcome {
-  const tiles = layoutTiles(root);
+  const sourceTab = tabOfTile(tabs, source.tile);
+  const targetTab = tabOfTile(tabs, target.tile);
+  if (sourceTab === null || targetTab === null) return STALE;
+  const tiles = allTiles(tabs);
   const from = tiles.get(source.tile);
   const to = tiles.get(target.tile);
   if (from === undefined || to === undefined) return STALE;
   if (target.zone === 'tab' && target.order !== undefined && !sameOrder(target.order, to.panels)) return STALE;
+  const between: Between = {
+    root: sourceTab.root.type === 'tile',
+    taken: new Set(sourceTab === targetTab ? [] : tabPanels(targetTab).filter(isTerminalTab)),
+  };
   return source.kind === 'tab'
-    ? planTab(source, from, to, target, newTile)
-    : planTile(source, from, to, target, newTile);
+    ? planTab(source, from, to, target, newTile, between)
+    : planTile(source, from, to, target, newTile, between);
 }
 
 const PROBE_TILE = 'new';
 
 /** The kind of outcome `planMove` gives, for hit-testing and previews. */
-export function moveKind(root: LayoutNode, source: DragSource, target: DropTarget): MoveOutcome['kind'] {
-  return planMove(root, source, target, PROBE_TILE).kind;
+export function moveKind(
+  tabs: readonly LayoutTab[],
+  source: DragSource,
+  target: DropTarget,
+): MoveOutcome['kind'] {
+  return planMove(tabs, source, target, PROBE_TILE).kind;
 }
 
 export interface MoveOption {
@@ -368,7 +409,9 @@ export interface MoveOption {
 
 export interface MoveGroup {
   tile: string;
-  /** The tile's position in tree order, from 1. */
+  /** The label of the tile's layout tab, or null when there is only one. */
+  tab: string | null;
+  /** The tile's position in its layout tab's tree order, from 1. */
   number: number;
   /** The tab the tile shows, or null when it is empty. */
   shown: string | null;
@@ -377,74 +420,88 @@ export interface MoveGroup {
   options: MoveOption[];
 }
 
-/** The heading of a picker group: "Tile 2: <label>" or "Tile 2: empty", plus " (current)". */
+/**
+ * The heading of a picker group: "Tile 2: <label>" or "Tile 2: empty", after the layout tab's label
+ * when there are several, plus " (current)".
+ */
 export function moveGroupHeading(group: MoveGroup, shownLabel: string | null): string {
   const what = group.shown === null ? 'empty' : (shownLabel ?? group.shown);
-  return `Tile ${String(group.number)}: ${what}${group.current ? ' (current)' : ''}`;
+  const tile = group.tab === null ? 'Tile' : `${group.tab}, tile`;
+  return `${tile} ${String(group.number)}: ${what}${group.current ? ' (current)' : ''}`;
 }
 
 /**
- * Every place the source can be moved to, grouped by tile in tree order. Drops that change
- * nothing are left out. A drop too large to send is listed disabled.
+ * Every place the source can be moved to, grouped by tile: the shown layout tab's first, then the
+ * others in their order. Drops that change nothing are left out, and so is a tile of another layout
+ * tab than the source's that takes none. A drop too large to send is listed disabled.
  */
 export function moveTargets(
-  root: LayoutNode,
+  tabs: readonly LayoutTab[],
   source: DragSource,
   activeTabs: Readonly<Dict<string>> = emptyDict<string>(),
+  shownLayoutTab: string | undefined = tabs[0]?.id,
 ): MoveGroup[] {
   const groups: MoveGroup[] = [];
-  let number = 0;
-  for (const [id, info] of layoutTiles(root)) {
-    number += 1;
-    const candidates: [string, DropTarget][] = [
-      [OPTION_LEFT, { tile: id, zone: 'left' }],
-      [OPTION_RIGHT, { tile: id, zone: 'right' }],
-      [OPTION_ABOVE, { tile: id, zone: 'top' }],
-      [OPTION_BELOW, { tile: id, zone: 'bottom' }],
-      [OPTION_CENTER, { tile: id, zone: 'center' }],
-    ];
-    if (source.kind === 'tab' && source.tile === id) {
-      candidates.push(
-        [OPTION_PLACE_LEFT, { tile: id, zone: 'shift', by: -1 }],
-        [OPTION_PLACE_RIGHT, { tile: id, zone: 'shift', by: 1 }],
-      );
+  const sourceTab = tabOfTile(tabs, source.tile);
+  const ordered = tabs
+    .map((tab, index) => ({ tab, label: tabs.length > 1 ? layoutTabLabel(tab, index) : null }))
+    .sort((a, b) => Number(b.tab.id === shownLayoutTab) - Number(a.tab.id === shownLayoutTab));
+  for (const { tab, label: tabLabel } of ordered) {
+    let number = 0;
+    for (const [id, info] of layoutTiles(tab.root)) {
+      number += 1;
+      const candidates: [string, DropTarget][] = [
+        [OPTION_LEFT, { tile: id, zone: 'left' }],
+        [OPTION_RIGHT, { tile: id, zone: 'right' }],
+        [OPTION_ABOVE, { tile: id, zone: 'top' }],
+        [OPTION_BELOW, { tile: id, zone: 'bottom' }],
+        [OPTION_CENTER, { tile: id, zone: 'center' }],
+      ];
+      if (source.kind === 'tab' && source.tile === id) {
+        candidates.push(
+          [OPTION_PLACE_LEFT, { tile: id, zone: 'shift', by: -1 }],
+          [OPTION_PLACE_RIGHT, { tile: id, zone: 'shift', by: 1 }],
+        );
+      }
+      const options: MoveOption[] = [];
+      for (const [label, target] of candidates) {
+        const kind = moveKind(tabs, source, target);
+        if (kind === 'move') options.push({ label, target, disabled: null });
+        else if (kind === 'too-large') options.push({ label, target, disabled: MOVE_TOO_LARGE_NOTICE });
+      }
+      if (options.length === 0 && tab !== sourceTab) continue;
+      groups.push({
+        tile: id,
+        tab: tabLabel,
+        number,
+        shown: shownPanel({ id, ...info }, activeTabs),
+        current: id === source.tile,
+        options,
+      });
     }
-    const options: MoveOption[] = [];
-    for (const [label, target] of candidates) {
-      const kind = moveKind(root, source, target);
-      if (kind === 'move') options.push({ label, target, disabled: null });
-      else if (kind === 'too-large') options.push({ label, target, disabled: MOVE_TOO_LARGE_NOTICE });
-    }
-    groups.push({
-      tile: id,
-      number,
-      shown: shownTab({ id, ...info }, activeTabs),
-      current: id === source.tile,
-      options,
-    });
   }
   return groups;
 }
 
 /** Whether any drop of the source changes the layout. */
-export function hasMoveTarget(root: LayoutNode, source: DragSource): boolean {
-  return moveTargets(root, source).some((group) => group.options.length > 0);
+export function hasMoveTarget(tabs: readonly LayoutTab[], source: DragSource): boolean {
+  return moveTargets(tabs, source).some((group) => group.options.length > 0);
 }
 
 /**
- * The source as `root` still holds it, or null once its tab has left its tile, or the tile is gone
- * or empty. A tile keeps the tab it was picked with while that tab is in it, and otherwise takes
+ * The source as the layout tabs still hold it, or null once its tab has left its tile, or the tile is
+ * gone or empty. A tile keeps the tab it was picked with while that tab is in it, and otherwise takes
  * the one it shows now.
  */
 export function currentSource(
-  root: LayoutNode,
+  tabs: readonly LayoutTab[],
   source: DragSource,
   activeTabs: Readonly<Dict<string>>,
 ): DragSource | null {
-  const info = layoutTiles(root).get(source.tile);
+  const info = allTiles(tabs).get(source.tile);
   if (info === undefined) return null;
   if (source.kind === 'tab') return info.panels.includes(source.panel) ? source : null;
   if (info.panels.includes(source.shown)) return source;
-  const shown = shownTab({ id: source.tile, ...info }, activeTabs);
+  const shown = shownPanel({ id: source.tile, ...info }, activeTabs);
   return shown === null ? null : { ...source, shown };
 }

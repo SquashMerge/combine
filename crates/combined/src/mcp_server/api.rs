@@ -12,12 +12,20 @@ use crate::core::{
     SelectedPanelStatus, SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal,
     StatusSelector, SubscribeRefusal, Subscribed, TopicList,
 };
-use crate::model::{EventCursor, KindRef};
+use crate::model::{EventCursor, KindRef, SpaceLayout};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
 pub trait PanelApi {
     fn create(&self, create: PanelCreate) -> Result<PanelView, PanelApiError>;
+    /// The space's layout.
+    fn layout(&self) -> Result<SpaceLayout, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// Whether a tile of the space's layout holds the panel.
+    fn is_placed(&self, _panel: &str) -> Result<bool, PanelApiError> {
+        Ok(true)
+    }
     fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError>;
     fn remove(&self, id: &str) -> Result<PanelView, PanelApiError>;
     fn status(&self, id: &str) -> Result<PanelView, PanelApiError>;

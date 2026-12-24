@@ -142,7 +142,7 @@ fn stored(work: &Path) -> combined::model::SpaceLayout {
 }
 
 fn stored_ratio(work: &Path) -> f64 {
-    match stored(work).root {
+    match stored(work).tabs[0].root.clone() {
         SplitNode::Split(split) => split.ratio,
         SplitNode::Tile(_) => panic!("the root is a tile"),
     }
@@ -306,16 +306,20 @@ fn outside_edit_to_other_fields_keeps_pending_change_and_writes_both() {
     let push = layout_reply(&p.client, None);
     assert_eq!(push.layout_revision, 3);
     assert_eq!(push.dropped, None, "a disjoint edit drops nothing");
-    assert_eq!(main_panels(&push.root), ["p1"], "the outside edit wins");
     assert_eq!(
-        ratio_of(&push.root),
+        main_panels(&push.tabs[0].root),
+        ["p1"],
+        "the outside edit wins"
+    );
+    assert_eq!(
+        ratio_of(&push.tabs[0].root),
         0.3,
         "the pending change is re-applied"
     );
 
     assert!(p.server.server.shutdown().is_none());
     let file = stored(&p.server.work);
-    match file.root {
+    match file.tabs[0].root.clone() {
         SplitNode::Split(split) => {
             assert_eq!(split.ratio, 0.3);
             match *split.a {
@@ -334,7 +338,7 @@ fn outside_edit_to_same_field_wins_and_reports_dropped_change() {
 
     let push = layout_reply(&p.client, None);
     assert_eq!(push.layout_revision, 3);
-    assert_eq!(ratio_of(&push.root), 0.7, "the outside edit wins");
+    assert_eq!(ratio_of(&push.tabs[0].root), 0.7, "the outside edit wins");
     let dropped = push
         .dropped
         .expect("the pending change is reported dropped");
@@ -352,12 +356,12 @@ fn new_first_split_rebases_over_a_disjoint_outside_edit() {
     let push = layout_reply(&p.client, None);
     assert_eq!(push.layout_revision, 3);
     assert_eq!(push.dropped, None, "a disjoint edit drops nothing");
-    assert_eq!(ratio_of(&push.root), 0.7, "the outside edit wins");
-    assert_eq!(tile_ids(&push.root), ["top", "main", "side"]);
+    assert_eq!(ratio_of(&push.tabs[0].root), 0.7, "the outside edit wins");
+    assert_eq!(tile_ids(&push.tabs[0].root), ["top", "main", "side"]);
 
     assert!(p.server.server.shutdown().is_none());
     assert_eq!(
-        stored_tile_ids(&stored(&p.server.work).root),
+        stored_tile_ids(&stored(&p.server.work).tabs[0].root),
         ["top", "main", "side"]
     );
 }
@@ -372,13 +376,13 @@ fn new_first_split_is_dropped_by_an_overlapping_outside_edit() {
 
     let push = layout_reply(&p.client, None);
     assert_eq!(push.layout_revision, 3);
-    assert_eq!(tile_ids(&push.root), ["main", "other"]);
+    assert_eq!(tile_ids(&push.tabs[0].root), ["main", "other"]);
     let dropped = push.dropped.expect("the pending split is reported dropped");
     assert_eq!(dropped.op_count, 1);
 
     assert!(p.server.server.shutdown().is_none());
     assert_eq!(
-        stored_tile_ids(&stored(&p.server.work).root),
+        stored_tile_ids(&stored(&p.server.work).tabs[0].root),
         ["main", "other"]
     );
 }
@@ -642,7 +646,7 @@ fn held_change_is_written_once_the_file_can_be_read() {
     };
     assert_eq!(push.error, None);
     assert_eq!(push.dropped, None);
-    assert_eq!(ratio_of(&push.root), 0.5);
+    assert_eq!(ratio_of(&push.tabs[0].root), 0.5);
 
     assert!(server.server.shutdown().is_none());
     assert_eq!(stored_ratio(&server.work), 0.5);
@@ -684,7 +688,11 @@ fn oversized_layout_file_is_invalid_and_never_replaced() {
         snapshot.layout_revision,
         split_main(),
     );
-    assert_eq!(ratio_of(&reply.root), 0.5, "the change is held in memory");
+    assert_eq!(
+        ratio_of(&reply.tabs[0].root),
+        0.5,
+        "the change is held in memory"
+    );
     assert_eq!(reply.error.as_deref(), Some(too_large));
     std::thread::sleep(std::time::Duration::from_millis(300));
     client.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
@@ -693,7 +701,11 @@ fn oversized_layout_file_is_invalid_and_never_replaced() {
         space: space.clone(),
     }));
     let held = answer(&client, 3);
-    assert_eq!(ratio_of(&held.root), 0.5, "the held change was dropped");
+    assert_eq!(
+        ratio_of(&held.tabs[0].root),
+        0.5,
+        "the held change was dropped"
+    );
     assert_eq!(held.error.as_deref(), Some(too_large));
     assert!(server.server.shutdown().is_none());
 
@@ -780,14 +792,17 @@ fn a_placement_and_an_overlapping_outside_edit() {
     outside_write(&server.work, &outside_json(0.5, &["p1"]));
 
     let mut client = WireClient::open(&server.socket).0;
-    assert_eq!(main_panels(&watch(&mut client, &space, 1).root), ["p1"]);
+    assert_eq!(
+        main_panels(&watch(&mut client, &space, 1).tabs[0].root),
+        ["p1"]
+    );
     server
         .server
         .panels()
         .create(&SpaceId(space.clone()), placed("p9"))
         .unwrap();
     let push = layout_reply(&client, None);
-    assert_eq!(main_panels(&push.root), ["p1", "p9"]);
+    assert_eq!(main_panels(&push.tabs[0].root), ["p1", "p9"]);
     assert_eq!(push.dropped, None);
 
     outside_write(&server.work, &outside_json(0.5, &["p1", "p2"]));
@@ -798,8 +813,8 @@ fn a_placement_and_an_overlapping_outside_edit() {
         }
     };
     assert_eq!(push.dropped.unwrap().op_count, 1);
-    assert_eq!(main_panels(&push.root), ["p1", "p2", "p9"]);
-    match &push.root {
+    assert_eq!(main_panels(&push.tabs[0].root), ["p1", "p2", "p9"]);
+    match &push.tabs[0].root {
         LayoutNode::Split { a, .. } => match &**a {
             LayoutNode::Tile { active, .. } => assert_eq!(active.as_deref(), Some("p1")),
             LayoutNode::Split { .. } => panic!("not a tile"),
@@ -809,7 +824,7 @@ fn a_placement_and_an_overlapping_outside_edit() {
 
     assert!(server.server.shutdown().is_none());
     let file = stored(&server.work);
-    let SplitNode::Split(split) = file.root else {
+    let SplitNode::Split(split) = file.tabs[0].root.clone() else {
         panic!("the root is a tile");
     };
     let SplitNode::Tile(main) = *split.a else {
@@ -817,4 +832,55 @@ fn a_placement_and_an_overlapping_outside_edit() {
     };
     let held: Vec<&str> = main.panels.iter().map(|panel| panel.as_str()).collect();
     assert_eq!(held, ["p1", "p2", "p9"]);
+}
+
+/// Two tabs: `main` as [`outside_json`] has it, and `two` of the tile `c`.
+fn tabbed_json(main_panel: &str, second_panels: &str) -> String {
+    format!(
+        r#"{{"version":2,"tabs":[
+        {{"id":"main","root":{{"type":"tile","id":"main","panels":["{main_panel}"],"active":"{main_panel}"}}}},
+        {{"id":"two","root":{{"type":"tile","id":"c","panels":{second_panels},"active":"q1"}}}}]}}"#
+    )
+}
+
+#[test]
+fn two_tabs_edited_by_file_and_client_both_survive() {
+    let scratch = ShortTempDir::new();
+    let fallback = scratch.path().join("spaces");
+    let store = Arc::new(FsFileStore::with_fallback(&fallback));
+    let mut server = layout_server(&scratch, "o", store, HOUR, |_, backend| {
+        seed_project_terminal(backend, &scratch)
+    });
+    refuse_default_herdr_core(&server.socket, &scratch);
+    let space = server.work.to_str().unwrap().to_string();
+    fs::create_dir_all(server.work.join(".workspace")).unwrap();
+    outside_write(&server.work, &tabbed_json("p1", r#"["q1","q2"]"#));
+
+    let mut client = WireClient::open(&server.socket).0;
+    let opened = watch(&mut client, &space, 1);
+    assert_eq!(main_panels(&opened.tabs[0].root), ["p1"]);
+    let add = vec![LayoutOp::AddPanel {
+        panel: "p9".to_string(),
+        tile: Some("main".to_string()),
+    }];
+    let held = mutate(&mut client, &space, 2, opened.layout_revision, add);
+    assert_eq!(main_panels(&held.tabs[0].root), ["p1", "p9"]);
+
+    outside_write(&server.work, &tabbed_json("p1", r#"["q1"]"#));
+
+    let push = layout_reply(&client, None);
+    assert_eq!(push.dropped, None, "the edit is in the other tab");
+    assert_eq!(main_panels(&push.tabs[0].root), ["p1", "p9"]);
+    assert!(server.server.shutdown().is_none());
+    let file = stored(&server.work);
+    let panels = |tab: usize| match &file.tabs[tab].root {
+        SplitNode::Tile(tile) => tile
+            .panels
+            .iter()
+            .map(|panel| panel.as_str())
+            .collect::<Vec<_>>(),
+        SplitNode::Split(_) => panic!("not a tile"),
+    };
+    assert_eq!(panels(0), ["p1", "p9"]);
+    assert_eq!(panels(1), ["q1"]);
 }

@@ -54,6 +54,21 @@ pub fn terminal_caller(server: &PanelServer, term: &TermId) -> McpCaller {
     }
 }
 
+/// `arguments` with the tile `main` as the placement an agent's create needs, unless the call
+/// takes none or names its own.
+fn with_placement(tool: &str, mut arguments: Value) -> Value {
+    let takes_one = matches!(tool, "create_panel" | "show_diagram");
+    if let Some(object) = arguments.as_object_mut() {
+        let records = object
+            .get("renderer")
+            .is_some_and(|renderer| renderer == "records");
+        if takes_one && !records && !object.contains_key("placement") {
+            object.insert("placement".to_string(), json!("main"));
+        }
+    }
+    arguments
+}
+
 /// What a tool call answered: whether it is an error, and the JSON the text carries.
 #[derive(Debug)]
 pub struct ToolResult {
@@ -160,7 +175,9 @@ impl McpWire {
     }
 
     /// Sends a `tools/call` without waiting for its reply, and returns the request's id.
+    /// Like every call by tool name here, a create with no placement gets the tile `main`.
     pub fn send_call(&mut self, tool: &str, arguments: Value) -> u64 {
+        let arguments = with_placement(tool, arguments);
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({
@@ -181,6 +198,7 @@ impl McpWire {
 
     /// Sends a `tools/call` with an id the test wrote itself.
     pub fn send_call_with_id(&mut self, id: Value, tool: &str, arguments: Value) {
+        let arguments = with_placement(tool, arguments);
         self.send_with_id(
             id,
             "tools/call",
@@ -229,6 +247,7 @@ impl McpWire {
 
     /// [`McpWire::tool`] for a wire with an event stream open.
     pub fn tool_streaming(&mut self, tool: &str, arguments: Value) -> (ToolResult, Vec<Value>) {
+        let arguments = with_placement(tool, arguments);
         let (reply, others) =
             self.call_streaming("tools/call", json!({"name": tool, "arguments": arguments}));
         assert_era(self.era, &reply);
@@ -343,6 +362,13 @@ impl McpWire {
         let id = self.send_call(tool, arguments);
         let reply = self.recv();
         assert_eq!(reply["id"], id, "{reply}");
+        assert_era(self.era, &reply);
+        tool_result(&reply)
+    }
+
+    /// [`McpWire::tool`] with `arguments` sent exactly as given, for a test of the placement.
+    pub fn tool_exact(&mut self, tool: &str, arguments: Value) -> ToolResult {
+        let reply = self.call("tools/call", json!({"name": tool, "arguments": arguments}));
         assert_era(self.era, &reply);
         tool_result(&reply)
     }

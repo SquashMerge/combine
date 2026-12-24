@@ -2,8 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
-import type { LayoutEvent, LayoutSnapshot, SplitDirection } from '../model/layout';
-import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE } from '../model/layoutQueue';
+import { type LayoutEvent, type LayoutSnapshot, type SplitDirection } from '../model/layout';
+import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE, type TabOutcome } from '../model/layoutQueue';
 import {
   type PanelList,
   type PanelsEvent,
@@ -61,10 +61,18 @@ export interface SpaceLayoutView {
    */
   split: (tile: string, dir: SplitDirection, onRefused?: () => void) => string | null;
   close: (tile: string) => void;
-  /** Puts the panel in a tile of the daemon's choosing. */
-  addPanel: (panel: string) => void;
-  /** Takes the panel out of every tile. */
-  removePanel: (panel: string) => void;
+  /**
+   * Appends a layout tab and returns its ID, or null when there is no watch to send it on. This and
+   * the next three report their refusal through `outcome`, with no notice.
+   */
+  addTab: (outcome: TabOutcome) => string | null;
+  renameTab: (tab: string, name: string | null, outcome: TabOutcome) => void;
+  /** Closes the layout tab while it holds exactly the panels in `holds`. */
+  closeTab: (tab: string, holds: readonly string[], outcome: TabOutcome) => void;
+  /** Moves the layout tab to the index while the tabs are in `order`. */
+  moveTab: (tab: string, index: number, order: readonly string[], outcome: TabOutcome) => void;
+  /** Takes the panel out of the named tile only. */
+  removePanel: (panel: string, tile: string) => void;
   /**
    * Puts the panel in the named tile. `outcome.onApplied` runs once the daemon has applied it, and
    * `outcome.onRefused` if it is given up on, discarded on a disconnect, or can't be sent.
@@ -79,8 +87,8 @@ export interface SpaceLayoutView {
   replacePanel: (previous: string, next: string, tile: string, outcome?: IntentOutcome) => void;
   /** Sets the ratio of the split over the tiles; `onRefused` runs if the change is given up on. */
   setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
-  /** Moves the panel to the tile at the index. */
-  movePanelTo: (panel: string, toTile: string, index: number) => void;
+  /** Brings the tab to the tile, from the tile of its layout tab that holds it, else as a new one. */
+  showPanelIn: (panel: string, tile: string) => void;
   /**
    * Drops a tab or a tile on a target, as one batch planned against the newest layout received, and
    * returns what the plan came to. A stale or too large plan sends nothing and says why. With no
@@ -561,8 +569,28 @@ export function useSpaceLayout(
     [],
   );
   const close = useCallback((tile: string) => queue.current?.close(tile), []);
-  const addPanel = useCallback((panel: string) => queue.current?.addPanel(panel), []);
-  const removePanel = useCallback((panel: string) => queue.current?.removePanel(panel), []);
+  const addTab = useCallback((outcome: TabOutcome): string | null => {
+    const current = queue.current;
+    if (current !== null) return current.addTab(outcome);
+    outcome.onRefused?.(null);
+    return null;
+  }, []);
+  const renameTab = useCallback((tab: string, name: string | null, outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.renameTab(tab, name, outcome);
+  }, []);
+  const closeTab = useCallback((tab: string, holds: readonly string[], outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.closeTab(tab, holds, outcome);
+  }, []);
+  const moveTab = useCallback((tab: string, index: number, order: readonly string[], outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.moveTab(tab, index, order, outcome);
+  }, []);
+  const removePanel = useCallback((panel: string, tile: string) => queue.current?.removePanel(panel, tile), []);
   const addPanelTo = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
     const current = queue.current;
     if (current === null) outcome.onRefused?.();
@@ -581,31 +609,32 @@ export function useSpaceLayout(
     (leaves: string[], ratio: number, onRefused?: () => void) => queue.current?.setRatio(leaves, ratio, onRefused),
     [],
   );
-  const movePanelTo = useCallback(
-    (panel: string, toTile: string, index: number) => queue.current?.movePanelTo(panel, toTile, index),
-    [],
-  );
+  const showPanelIn = useCallback((panel: string, tile: string) => queue.current?.showPanelIn(panel, tile), []);
 
   const move = useCallback(
     (source: DragSource, target: DropTarget, outcome: MoveResult = {}): MoveOutcome['kind'] => {
       const current = queue.current;
-      const root = heldRef.current?.snapshot.root;
-      if (current === null || root === undefined) {
+      const snapshot = heldRef.current?.snapshot;
+      if (current === null || snapshot === undefined) {
         outcome.onRefused?.();
         return 'none';
       }
       const newTile = current.nextTileId();
-      const plan = planMove(root, source, target, newTile);
+      // Planned over every layout tab: the user may have switched since the drag or the pick began.
+      const planIn = (held: LayoutSnapshot): MoveOutcome => planMove(held.tabs, source, target, newTile);
+      const plan = planIn(snapshot);
       if (plan.kind === 'move') {
-        const { shows } = plan;
+        let { shows } = plan;
         // Changes queued ahead of this one can empty the source or lengthen the destination, so
         // the ops are planned again against the layout they are sent with. The daemon takes a
         // change to a read-only layout, so a move checks that here.
         const replan: Replan = (sentAgainst) => {
           if (sentAgainst.readOnly) return 'stale';
-          const again = planMove(sentAgainst.root, source, target, newTile);
-          if (again.kind === 'move') return again.ops;
-          return again.kind === 'none' ? 'none' : 'stale';
+          const again = planIn(sentAgainst);
+          if (again.kind !== 'move') return again.kind === 'none' ? 'none' : 'stale';
+          // What the destination shows depends on what it already holds.
+          shows = again.shows;
+          return again.ops;
         };
         current.enqueue(plan.ops, plan.requires, outcome.onRefused, () => outcome.onApplied?.(shows), replan);
       } else if (plan.kind === 'stale') {
@@ -699,13 +728,16 @@ export function useSpaceLayout(
       capturePanelWatch,
       split,
       close,
-      addPanel,
+      addTab,
+      renameTab,
+      closeTab,
+      moveTab,
       removePanel,
       addPanelTo,
       openBeside,
       replacePanel,
       setRatio,
-      movePanelTo,
+      showPanelIn,
       move,
       currentPanels,
       currentPlugins,
@@ -724,13 +756,16 @@ export function useSpaceLayout(
       capturePanelWatch,
       split,
       close,
-      addPanel,
+      addTab,
+      renameTab,
+      closeTab,
+      moveTab,
       removePanel,
       addPanelTo,
       openBeside,
       replacePanel,
       setRatio,
-      movePanelTo,
+      showPanelIn,
       move,
       currentPanels,
       currentPlugins,

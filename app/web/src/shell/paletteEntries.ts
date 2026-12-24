@@ -32,7 +32,11 @@ export type PaletteAction =
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'stop-events'; space: SpaceKey; target: SubscriptionTarget; session: ActionSession }
-  | { kind: 'open-settings' };
+  | { kind: 'open-settings' }
+  | { kind: 'go-to-tab'; space: SpaceKey; tab: string }
+  | { kind: 'new-tab'; space: SpaceKey }
+  | { kind: 'rename-tab'; space: SpaceKey; tab: string }
+  | { kind: 'close-tab'; space: SpaceKey; tab: string };
 
 export interface PaletteEntry extends Searchable {
   id: string;
@@ -69,6 +73,10 @@ export interface PaletteHandlers {
   onRemoveTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
   onStopEvents?: (space: SpaceKey, target: SubscriptionTarget, origin: ActionSession) => void;
   onOpenSettings?: () => void;
+  onGoToTab?: (space: SpaceKey, tab: string) => void;
+  onNewTab?: (space: SpaceKey) => void;
+  onRenameTab?: (space: SpaceKey, tab: string) => void;
+  onCloseTab?: (space: SpaceKey, tab: string, opener: CloseOpener) => void;
 }
 
 /** The watched space's panels, as the shell knows them; `editable` is false while the layout is offline. */
@@ -87,6 +95,10 @@ export interface PalettePanels {
   /** Whether the focused tab, and the focused tile, have anywhere to move that changes the layout. */
   canMove?: { tab: boolean; tile: boolean };
   editable: boolean;
+  /** The layout tabs not shown, in their order; offered offline and read-only too. */
+  otherTabs?: readonly { id: string; label: string }[];
+  /** The shown layout tab and what may be done with it; absent offline and read-only. */
+  tabActions?: { shown: string; add: boolean; close: boolean } | undefined;
 }
 
 const NO_ORDERS: ReadonlyMap<HostId, readonly string[]> = new Map();
@@ -167,6 +179,30 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
       ...described(['in ', { code: folder }]),
       action: { kind: 'move-tile', space, tile: focusedTile },
     });
+  }
+  return entries;
+}
+
+function layoutTabEntries({ space, otherTabs = [], tabActions }: PalettePanels): PaletteEntry[] {
+  const key = spaceKeyId(space);
+  const entry = (id: string, label: string, action: PaletteAction): PaletteEntry => ({
+    id,
+    group: GROUP_PANEL_ACTION,
+    label,
+    ...described(['in ', { code: folderName(space.path) }]),
+    action,
+  });
+  const entries: PaletteEntry[] = [];
+  if (tabActions !== undefined) {
+    const { shown } = tabActions;
+    if (tabActions.add) entries.push(entry(`new-tab:${key}`, 'New tab', { kind: 'new-tab', space }));
+    entries.push(entry(`rename-tab:${key}:${shown}`, 'Rename tab…', { kind: 'rename-tab', space, tab: shown }));
+    if (tabActions.close) {
+      entries.push(entry(`close-tab:${key}:${shown}`, 'Close tab…', { kind: 'close-tab', space, tab: shown }));
+    }
+  }
+  for (const tab of otherTabs) {
+    entries.push(entry(`go-to-tab:${key}:${tab.id}`, `Go to tab: ${tab.label}`, { kind: 'go-to-tab', space, tab: tab.id }));
   }
   return entries;
 }
@@ -296,7 +332,7 @@ export function buildPaletteEntries(
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
-  const entries: PaletteEntry[] = panels === null ? [] : panelActionEntries(panels);
+  const entries: PaletteEntry[] = panels === null ? [] : [...layoutTabEntries(panels), ...panelActionEntries(panels)];
   if (addTerminal !== null) {
     entries.push({
       id: `add-terminal:${spaceKeyId(addTerminal)}`,
@@ -417,6 +453,18 @@ export function runPaletteAction(
       return;
     case 'open-settings':
       handlers.onOpenSettings?.();
+      return;
+    case 'go-to-tab':
+      handlers.onGoToTab?.(action.space, action.tab);
+      return;
+    case 'new-tab':
+      handlers.onNewTab?.(action.space);
+      return;
+    case 'rename-tab':
+      handlers.onRenameTab?.(action.space, action.tab);
+      return;
+    case 'close-tab':
+      handlers.onCloseTab?.(action.space, action.tab, opener);
       return;
   }
 }

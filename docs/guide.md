@@ -34,7 +34,7 @@ Two actions in the rail manage the herdr spaces that herdr-core keeps on a conne
 
 A tile can hold two kinds of terminal tab:
 
-- **Follow-active (`.active-terminal`):** the default tab in a fresh space. It follows whichever terminal you pick in the rail or command palette. A layout holds at most one follow-active tab.
+- **Follow-active (`.active-terminal`):** the default tab in a fresh space. It follows whichever terminal you pick in the rail or command palette. A layout tab holds at most one follow-active tab.
 - **Pinned terminal (`.terminal/<instance>/<id>`):** stays fixed to one specific terminal. Click a tile's `+` button (or split a tile) and pick **Herdr terminal** to pin an existing terminal or start a new one in that tile.
 
 ### Input ownership
@@ -49,11 +49,28 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 - **Image paste (macOS):** pasting an image with no plain text (`Cmd+V`, or `Ctrl+V` when the clipboard holds only an image) uploads it to that terminal's host folder and types the path into the terminal. On Linux there is no image paste and `Ctrl+V` always sends `^V`.
 - **Modified keys:** while a TUI enables kitty keyboard protocol flag 1, modified `Enter` (`Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`), modified `Tab`/`Backspace`, and `Escape` are sent in disambiguated form so agent TUIs can tell them apart from plain keys.
 
+## Layout tabs
+
+*Layout tabs come with the release after 0.1.0.*
+
+A space can hold up to 16 layout tabs, each with its own split layout of tiles. They sit above the tiles.
+
+- **Add:** the **+** after the tabs (**+ New tab** while there is one), or **New tab** in the command palette.
+- **Switch:** click a tab, or press `Enter` or `Space` on it. As a click on a space does, this puts the keyboard in the tab's focused terminal and takes its input. **Go to tab** in the command palette switches without doing either. `Cmd+Shift+[` and `Cmd+Shift+]` step to the previous and next tab; a step never takes a terminal from another viewer.
+- **Reorder:** drag a tab along the strip, or press `Alt+←` or `Alt+→` on it.
+- **Move a panel or a tile to another tab:** drag it onto the tab's label to put it in that tab's focused tile. Hold it over the label to switch to the tab and drop it exactly; `Escape` cancels and leaves you on the new tab. **Move panel to…** and **Move tile to…** in the palette list every tab. A terminal isn't moved to a tab that already shows it.
+- **Rename:** double-click a tab, press `F2` on it, or choose **Rename tab…** in the palette. An empty name returns it to **Tab N**.
+- **Close:** the tab's **×**, `Delete` on it, or **Close tab…** in the palette. Combine asks first if the tab holds a panel or a pinned terminal. Panels can be shown again from the palette and terminals keep running. The tab goes away in every window that shows the space.
+
+The tabs are shared by every window on the space; which one a window shows is its own.
+
+When an agent adds a panel to a tab you aren't looking at, the tab says **new** until you show it. Combine doesn't switch to it. If there are more tabs than fit, the `‹` and `›` arrows scroll to the others.
+
 ## Panels
 
-Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar's icon buttons to add a panel (`+`), split right, split down or close a tile (hover one for its name). A tab's × appears when you point at the tab or give it keyboard focus. Drag split dividers to resize (double-click resets to 50/50).
+Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar's icon buttons to add a panel (`+`), split right, split down or close a tile (hover one for its name). A tab's × appears when you point at the tab or give it keyboard focus. Drag split dividers to resize (double-click resets to 50/50). An agent asks you where to put a panel before making it, unless you asked for it from a tile with **Describe…**: name the tab and the place, such as "top right of Review".
 
-To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
+To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, unless it is its tab's only tile, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
 
 ### Panel lifetimes
 
@@ -239,7 +256,7 @@ systemctl --user restart combined.service
 Panels in a space coordinate through **selection keys** such as `selected_issue` and `selected_pr`, held per client connection and space.
 
 - **With a detail panel placed:** clicking or pressing `Enter` on a row in an issue or pull request list updates every placed detail panel in the space that follows that key, regardless of tile or plugin. For example, clicking a GitHub PR updates placed GitHub **Pull request detail**, **Checks** and **Diff** panels, and updates a placed Jira **Issue detail** panel if it finds a matching Jira key.
-- **Without a detail panel placed (detail popup):** if no placed tab in the layout follows that selection (inactive tabs count as placed), clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View:
+- **Without a detail panel placed (detail popup):** if no placed tab in the layout tab you are looking at follows that selection (inactive panel tabs there count as placed; detail panels in other layout tabs don't), clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View:
   - GitHub, Jira and Linear issue lists open that plugin's issue detail.
   - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**.
   - Dismiss with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
@@ -253,7 +270,7 @@ Issue and pull request details include **Detail links** and **Record links** sec
 Each link entry can offer up to two separate controls:
 
 - **Open in browser:** opens an `http://` or `https://` URL in your system browser (Combine's webview never navigates).
-- **Open detail:** follows a related issue or pull request reference inside Combine. Offered from the built-in issue and pull request detail Views, it reaches GitHub issues and pull requests on `github.com`, Jira issues on the space's resolved Jira site, and Linear issues in its resolved workspace and team through the starter plugins. If a matching detail panel is placed in the space, that panel updates without switching tabs; otherwise the detail popup opens or updates with the related item. Works from both placed detail panels and inside the detail popup.
+- **Open detail:** follows a related issue or pull request reference inside Combine. Offered from the built-in issue and pull request detail Views, it reaches GitHub issues and pull requests on `github.com`, Jira issues on the space's resolved Jira site, and Linear issues in its resolved workspace and team through the starter plugins. If a matching detail panel is placed in the layout tab you are looking at, that panel updates without switching tabs; otherwise the detail popup opens or updates with the related item. Works from both placed detail panels and inside the detail popup.
 
 ## Approvals and trust
 
@@ -291,7 +308,7 @@ Register `combine mcp` per project (never user-global) as shown in [install.md](
 
 | Group | Tools | What agents can do |
 | --- | --- | --- |
-| **Panels** | `show_diagram`, `create_panel`, `update_panel`, `panel_status`, `list_panels`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, pop up scratch records tables/logs/charts, place or refresh plugin panels, and remove panels |
+| **Panels** | `show_diagram`, `create_panel`, `update_panel`, `panel_status`, `list_panels`, `list_tiles`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, pop up scratch records tables/logs/charts, find the tile you named, place or refresh plugin panels, and remove panels |
 | **Loaders & sources** | `run_loader`, `list_sources` | Test a loader in the sandbox against approved CLI sources and inspect which CLI and MCP sources exist on the host |
 | **Kinds** | `list_kinds`, `get_kind` | Discover built-in and installed kinds available in the space and read their definitions |
 | **Space events** | `emit_event`, `list_event_topics`, `subscribe_events`, `unsubscribe_events` | Coordinate across agents and panels on `agent/<name>` or plugin topics, and opt in to receiving matching events (see [Events sent to agents](#events-sent-to-agents)) |
@@ -330,6 +347,10 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
 | **Markdown notes** | `Cmd+F` (macOS) / `Ctrl+F` (Linux) | Find text in the focused note (`Enter` / `Shift+Enter` for the next or previous match, `Escape` to close) |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
+| **Layout tabs** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Move along the tabs, then show one |
+| **Layout tabs** | `F2`, `Delete` or `Backspace` | Rename or close the focused tab |
+| **Layout tabs** | `Alt+←` / `Alt+→` | Move the focused tab |
+| **App** | `Cmd+Shift+[` / `Cmd+Shift+]` (macOS) / `Ctrl+Shift+[` / `Ctrl+Shift+]` (Linux) | Previous / next layout tab |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
 | **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables, type-ahead also matches the first visible text column; in View lists, the first text in each item) |
 | **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |
@@ -362,7 +383,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | --- | --- |
 | `hosts.json` | Configured hosts, SSH destinations or local socket path, rail order, and recorded `host_id`s |
 | `settings.json` | App-wide theme and font settings, including **Follow herdr** (enabled by default; reads `$HERDR_APP_HOME` or `~/.config/herdr-app/`) |
-| `hosts/<host-id>.json` | Per-client UI state: last space, space order, collapsed state, active tabs, active terminal, selection state and table view state |
+| `hosts/<host-id>.json` | Per-client UI state: last space, space order, collapsed state, active tabs, active terminal, selection state, table view state, and the shown layout tab with each tab's focused tile |
 
 ### Agent host (daemon and CLI)
 
@@ -386,7 +407,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 
 | File | Commit to git? | Purpose |
 | --- | --- | --- |
-| `layout.json` | No (host-specific) | Split tree and tile tabs for this space |
+| `layout.json` | No (host-specific) | This space's layout tabs, their split trees and tile tabs (version 2 once there is more than one tab or a named one, which 0.1.0 can't read) |
 | `panels/<id>/` | Optional | Persistent panel files (`panel.json`, `diagram.mmd`, `content.md`, `records.json`) |
 | `settings.json` | Yes | Space settings (for example `github.repo`, `jira.site`, `linear.team`) |
 | `plugins.lock.json` | Yes | Pinned plugin `release` and `hash` expected by this project |

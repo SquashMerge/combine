@@ -50,7 +50,7 @@ use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
-    execution_manifest_reply, finish_run, layout_snapshot, loader_events, merge_listened,
+    execution_manifest_reply, finish_run, has_tile, layout_snapshot, loader_events, merge_listened,
     ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
     panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
     render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
@@ -58,7 +58,7 @@ use crate::core::{
     AutomaticClear, BuiltIn, BuiltInNote, CallSource, CheckedPluginEvent, ClearReason,
     ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryResult,
     Departure, Driver, EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams,
-    LastGood, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
+    LastGood, LayoutEffect, LayoutOp, LayoutUnread, Layouts, ListChange, ListenedTopic, Listeners,
     ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
     PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
     PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
@@ -358,6 +358,39 @@ impl ManagementLane {
             ManagementAccess::Authorize => self.readers -= 1,
             ManagementAccess::Mutate => self.writing = false,
         }
+    }
+}
+
+const PLACEMENT_REQUIRED: &str = "is required: ask the user where to put the panel, then pass that tile's ID. list_tiles lists this space's tabs and tiles";
+
+/// An agent's new panel needs a tile of the space's layout to go in.
+fn check_placement(
+    layouts: &mut Layouts,
+    space: &SpaceId,
+    placement: Option<&str>,
+    now: Millis,
+) -> Result<(), PanelApiError> {
+    let refused = |rule: String| PanelApiError::InvalidField {
+        field: "placement",
+        rule,
+    };
+    let Some(id) = placement else {
+        return Err(refused(PLACEMENT_REQUIRED.to_owned()));
+    };
+    let layout = layouts.open(space, now).map_err(unread)?;
+    if TileId::new(id).is_ok_and(|tile| has_tile(layout, &tile)) {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "names no tile in this space ({id}): ask the user where to put the panel. list_tiles lists this space's tabs and tiles"
+        )))
+    }
+}
+
+fn unread(why: LayoutUnread) -> PanelApiError {
+    match why {
+        LayoutUnread::Loading => PanelApiError::LayoutLoading,
+        LayoutUnread::Unusable(why) => PanelApiError::LayoutUnusable { why },
     }
 }
 
@@ -903,12 +936,15 @@ struct DetailProposal {
     selection: SetSelection,
     anchor: DetailAnchor,
     slots: usize,
+    /// The layout tab the gesture was made in, for a row and a related link alike.
+    layout_tab: Option<String>,
 }
 
 struct ActiveDetail {
     epoch: u64,
     selection: SetSelection,
     anchor: DetailAnchor,
+    layout_tab: Option<String>,
     handles: Vec<String>,
     sent: DetailModalState,
     offers: BTreeMap<String, ResultOffer>,
@@ -951,6 +987,7 @@ impl DetailWorld<'_> {
         space: &SpaceId,
         key: &str,
         destination: Option<&RelatedDetailRef>,
+        layout_tab: Option<&str>,
     ) -> Result<(), DetailOutcome> {
         if !self.scheduler.selection_ready(space) {
             return Err(DetailOutcome::NotReady);
@@ -962,13 +999,15 @@ impl DetailWorld<'_> {
             .layouts
             .authoritative(space)
             .ok_or(DetailOutcome::NotReady)?;
+        let compatible = |panel: &str| {
+            destination.map_or(Some(true), |destination| {
+                self.scheduler.related_detail_pin(space, panel, destination)
+            })
+        };
         match self
             .selections
-            .detail_pin(space, key, &layout.root, self.panels, |panel| {
-                destination.map_or(Some(true), |destination| {
-                    self.scheduler.related_detail_pin(space, panel, destination)
-                })
-            }) {
+            .detail_pin(space, key, layout, self.panels, compatible, layout_tab)
+        {
             Some(false) => Ok(()),
             Some(true) => Err(DetailOutcome::Pinned),
             None => Err(DetailOutcome::NotReady),
@@ -2867,14 +2906,19 @@ impl Server {
             expected: None,
         };
         let proof = (|| {
-            self.detail_world()
-                .no_pin(&space, &set.key, Some(&destination))?;
+            let layout_tab = request.layout_tab.clone();
+            self.detail_world().no_pin(
+                &space,
+                &set.key,
+                Some(&destination),
+                layout_tab.as_deref(),
+            )?;
             let route = self
                 .scheduler
                 .related_detail_route(&space, destination)
                 .ok_or(DetailOutcome::Unavailable)?;
             let slots = route.slots();
-            self.detail_capacity(conn, &set, DetailAnchor::Related(route), slots)
+            self.detail_capacity(conn, &set, DetailAnchor::Related(route), layout_tab, slots)
         })();
         let receipt = self.apply_detail_selection(conn, set, proof);
         self.queue_selection(conn, receipt);
@@ -3019,12 +3063,14 @@ impl Server {
         if !world.proves(conn, space, &row, state) {
             return Err(DetailOutcome::StaleSource);
         }
-        world.no_pin(space, &row.key, None)?;
+        let layout_tab = row.layout_tab.clone();
+        world.no_pin(space, &row.key, None, layout_tab.as_deref())?;
         let slots = self
             .scheduler
             .detail_slots(space, conn, &row, &self.selections)
             .ok_or(DetailOutcome::Unavailable)?;
-        self.detail_capacity(conn, selection, DetailAnchor::Row { row, source }, slots)
+        let anchor = DetailAnchor::Row { row, source };
+        self.detail_capacity(conn, selection, anchor, layout_tab, slots)
     }
 
     fn detail_world(&self) -> DetailWorld<'_> {
@@ -3041,6 +3087,7 @@ impl Server {
         conn: ConnectionId,
         selection: &SetSelection,
         anchor: DetailAnchor,
+        layout_tab: Option<String>,
         slots: usize,
     ) -> Result<DetailProposal, DetailOutcome> {
         let state = &self.conns[&conn];
@@ -3058,6 +3105,7 @@ impl Server {
             selection: selection.clone(),
             anchor,
             slots,
+            layout_tab,
         })
     }
 
@@ -3264,7 +3312,12 @@ impl Server {
                 scheduler: &self.scheduler,
                 selections: &self.selections,
             };
-            match world.no_pin(&space, &active.selection.key, active.anchor.destination()) {
+            match world.no_pin(
+                &space,
+                &active.selection.key,
+                active.anchor.destination(),
+                active.layout_tab.as_deref(),
+            ) {
                 Err(DetailOutcome::NotReady) => {
                     self.pause_detail_owner(owner, &space);
                 }
@@ -4761,7 +4814,12 @@ impl Server {
             scheduler: &self.scheduler,
             selections: &self.selections,
         };
-        let ready = match world.no_pin(&space, &active.selection.key, active.anchor.destination()) {
+        let ready = match world.no_pin(
+            &space,
+            &active.selection.key,
+            active.anchor.destination(),
+            active.layout_tab.as_deref(),
+        ) {
             Ok(()) if self.scheduler_dirty.contains(&space) => false,
             Ok(()) if world.source_current(&space, &active.anchor) => true,
             Err(DetailOutcome::NotReady) => false,
@@ -6968,6 +7026,7 @@ impl Server {
             PanelCall::Create {
                 space,
                 create,
+                needs_placement,
                 reply,
             } => {
                 self.panels.add_space(&space, now);
@@ -6977,11 +7036,12 @@ impl Server {
                     self.parked_create = Some(PanelCall::Create {
                         space,
                         create,
+                        needs_placement,
                         reply,
                     });
                     return;
                 }
-                self.create_panel(space, create, reply)
+                self.create_panel(space, create, needs_placement, reply)
             }
             PanelCall::Update {
                 space,
@@ -7008,6 +7068,17 @@ impl Server {
                     self.removals.push((space.clone(), id));
                 }
                 PanelAnswer::Ended(space, reply, result)
+            }
+            PanelCall::Layout { space, reply } => {
+                let result = self.layouts.open(&space, now).cloned().map_err(unread);
+                drop(reply.send(result));
+                return;
+            }
+            PanelCall::Placed { space, id, reply } => {
+                let placed =
+                    PanelId::new(id).is_ok_and(|panel| self.layouts.is_placed(&space, &panel));
+                drop(reply.send(Ok(placed)));
+                return;
             }
             PanelCall::Pin { space, id, reply } => {
                 PanelAnswer::View(reply, self.panels.pin(&space, &id, now))
@@ -7217,6 +7288,7 @@ impl Server {
         &mut self,
         space: SpaceId,
         create: PanelCreate,
+        needs_placement: bool,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
     ) -> PanelAnswer {
         let now = self.clock.now();
@@ -7239,17 +7311,26 @@ impl Server {
         };
         let selections = &self.selections;
         let scheduler = &self.scheduler;
+        let layouts = &mut self.layouts;
+        let placement = create.placement.clone();
         let result = self.panels.create_guarded(
             &space,
             create,
             now,
             wall_ms,
             self.driver.core_mut(),
+            || {
+                if needs_placement {
+                    check_placement(layouts, &space, placement.as_deref(), now)
+                } else {
+                    Ok(())
+                }
+            },
             |file| selections.check_create(&space, file, scheduler),
         );
         if let Ok(outcome) = &result {
             if outcome.created {
-                self.place(&space, &outcome.view, now);
+                self.place(&space, &outcome.view, needs_placement, now);
                 if matches!(outcome.view.file.body, PanelBody::Plugin(_)) {
                     self.pending_creates.insert(
                         (space.clone(), outcome.view.id.clone()),
@@ -7417,8 +7498,8 @@ impl Server {
     }
 
     /// Adds an MCP-created panel the store just made to its space's layout, in the tile its
-    /// placement names.
-    fn place(&mut self, space: &SpaceId, view: &PanelView, now: Millis) {
+    /// placement names. A `strict` one goes there or nowhere.
+    fn place(&mut self, space: &SpaceId, view: &PanelView, strict: bool, now: Millis) {
         // A scratch records panel opens over the window, not in a tile.
         if view.lifetime == Lifetime::Scratch
             && view.file.body.renderer() == Some(Renderer::Records)
@@ -7433,7 +7514,10 @@ impl Server {
             .placement
             .clone()
             .and_then(|tile| TileId::new(tile).ok());
-        self.layouts.place(space, panel, hint, now);
+        match hint {
+            Some(tile) if strict => self.layouts.place_in(space, panel, tile, now),
+            hint => self.layouts.place(space, panel, hint, now),
+        }
     }
 
     /// Adds a reopened panel to its space's layout, in `tile` when the client named one, else in
@@ -7546,12 +7630,13 @@ impl Server {
         let PanelCall::Create {
             space,
             create,
+            needs_placement,
             reply,
         } = call
         else {
             return;
         };
-        let answer = self.create_panel(space, create, reply);
+        let answer = self.create_panel(space, create, needs_placement, reply);
         self.panel_answers.push(answer);
         self.pump_panels();
     }
@@ -8133,6 +8218,7 @@ impl Server {
                             &space,
                             &proposal.selection.key,
                             proposal.anchor.destination(),
+                            proposal.layout_tab.as_deref(),
                         )?;
                         if !detail_world.source_current(&space, &proposal.anchor)
                             || matches!(&proposal.anchor, DetailAnchor::Row { row, .. }
@@ -8185,6 +8271,7 @@ impl Server {
                             epoch: proposal.epoch,
                             selection: proposal.selection,
                             anchor: proposal.anchor,
+                            layout_tab: proposal.layout_tab,
                             sent: snapshot,
                         };
                         opening = Some((active, plan, message));
@@ -10056,6 +10143,7 @@ mod tests {
                                 placement: Some("main".to_owned()),
                                 content: String::new(),
                             },
+                            false,
                             reply,
                         ) else {
                             unreachable!()
@@ -12007,6 +12095,7 @@ mod tests {
                     revision,
                     vec![LayoutOp::RemovePanel {
                         panel: PanelId::new("linked").unwrap(),
+                        tile: None,
                     }],
                     now,
                 )
@@ -12120,7 +12209,7 @@ mod tests {
                                 &rig.space,
                                 9,
                                 status.layout_revision,
-                                vec![LayoutOp::RemovePanel { panel }],
+                                vec![LayoutOp::RemovePanel { panel, tile: None }],
                                 now,
                             )
                             .unwrap();
@@ -12172,6 +12261,86 @@ mod tests {
             finish_writer_reread(&mut rig).await;
             assert_writer_error(&drain_writer(&mut writer), 3, ErrorCode::InvalidRequest);
             assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "9");
+        }
+
+        /// #289: a held related link keeps the tab named at the click, and is held to the layout
+        /// the reread finds.
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_keeps_the_layout_tab_it_named() {
+            let main = || TileId::new("main").unwrap();
+            let other = || TileId::new("t-1").unwrap();
+            for (case, from, to, expected) in [
+                ("moved in", other(), main(), DetailOutcome::Pinned),
+                ("moved out", main(), other(), DetailOutcome::Opened),
+            ] {
+                let (mut rig, owner, mut writer, mut source) = related_writer_draw().await;
+                // A follower of the linked issue: the plugin's detail panel, declared as one.
+                rig.trust.install(Scope::Host, &[
+                    ("plugin.json", r#"{"version":1,"name":"github","release":"2.0.0",
+                        "detail_panels":[{"source":"list","targets":["issue-detail"]}],"panels":{
+                        "list":{"title":"Issues","kind":"combine@1/issue-list","loader":"l.js"},
+                        "issue-detail":{"title":"Issue detail","kind":"combine@1/issue-detail","loader":"l.js"}}}"#),
+                    ("l.js", "export default () => [];"),
+                ]);
+                rig.server.reread_host_trust();
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                let panel = PanelId::new("inspector").unwrap();
+                let change = |rig: &mut Rig, request: u64, ops: Vec<LayoutOp>| {
+                    let now = rig.server.clock.now();
+                    let revision = rig
+                        .server
+                        .layouts
+                        .status(&rig.space)
+                        .unwrap()
+                        .layout_revision;
+                    rig.server
+                        .layouts
+                        .mutate(owner, &rig.space, request, revision, ops, now)
+                        .unwrap();
+                };
+                change(
+                    &mut rig,
+                    8,
+                    vec![
+                        LayoutOp::AddTab {
+                            new_tab: crate::model::LayoutTabId::new("lt-1").unwrap(),
+                            new_tile: other(),
+                        },
+                        LayoutOp::AddPanel {
+                            panel: panel.clone(),
+                            tile: Some(from.clone()),
+                            activate: true,
+                        },
+                    ],
+                );
+                rig.server.queue_layouts();
+                rig.store
+                    .write_outside(&rig.space, "panels/inspector/panel.json", b"{}".to_vec());
+                let listing = rig.store.list_dir(&rig.space, PANELS_DIR, 100).await;
+                rig.server.apply_lane_outcome(LaneOutcome::Listed {
+                    space: rig.space.clone(),
+                    listing,
+                });
+                read_plugin(&mut rig, "inspector", "github@2/issue-detail");
+                source.layout_tab = Some("main".to_owned());
+                hold_related(&mut rig, owner, &mut writer, &source).await;
+                change(
+                    &mut rig,
+                    9,
+                    vec![LayoutOp::MovePanel {
+                        panel,
+                        from: Some(from),
+                        to_tile: to,
+                        index: 0,
+                    }],
+                );
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                assert_eq!(writer_receipt(&messages, 3).0, expected, "{case}");
+                let opened = expected == DetailOutcome::Opened;
+                assert_eq!(!openings(&messages).is_empty(), opened, "{case}");
+            }
         }
 
         /// Starts a layout reread and clicks the first row as request 3: the row is selected at
@@ -12228,6 +12397,101 @@ mod tests {
             assert!(rig.server.conns[&owner].detail.held.is_empty());
         }
 
+        /// The tab named at the click is held to the layout the reread finds.
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_finds_the_detail_panel_in_the_named_tab_or_out_of_it()
+        {
+            let main = || TileId::new("main").unwrap();
+            let other = || TileId::new("t-1").unwrap();
+            for (case, from, to, expected) in [
+                ("moved in", other(), main(), DetailOutcome::Pinned),
+                ("moved out", main(), other(), DetailOutcome::Opened),
+            ] {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                install_inspector(&mut rig);
+                let panel = PanelId::new("inspector").unwrap();
+                let change = |rig: &mut Rig, request: u64, ops: Vec<LayoutOp>| {
+                    let now = rig.server.clock.now();
+                    let revision = rig
+                        .server
+                        .layouts
+                        .status(&rig.space)
+                        .unwrap()
+                        .layout_revision;
+                    rig.server
+                        .layouts
+                        .mutate(owner, &rig.space, request, revision, ops, now)
+                        .unwrap();
+                };
+                change(
+                    &mut rig,
+                    8,
+                    vec![
+                        LayoutOp::AddTab {
+                            new_tab: crate::model::LayoutTabId::new("lt-1").unwrap(),
+                            new_tile: other(),
+                        },
+                        LayoutOp::AddPanel {
+                            panel: panel.clone(),
+                            tile: Some(from.clone()),
+                            activate: true,
+                        },
+                    ],
+                );
+                rig.server.queue_layouts();
+                rig.store
+                    .write_outside(&rig.space, "panels/inspector/panel.json", b"{}".to_vec());
+                let listing = rig.store.list_dir(&rig.space, PANELS_DIR, 100).await;
+                rig.server.apply_lane_outcome(LaneOutcome::Listed {
+                    space: rig.space.clone(),
+                    listing,
+                });
+                read_plugin(&mut rig, "inspector", "inspect@1/detail");
+                settle_writer_idle(&mut rig, &mut writer).await;
+                rig.server.file_changed(FileChange {
+                    space: rig.space.clone(),
+                    path: LAYOUT_FILE.to_owned(),
+                });
+                assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+                let value = issue_row(7)["ref"].to_string();
+                let mut click = SelectDetailRow::new(
+                    RequestId(3),
+                    rig.space.0.clone(),
+                    "selected_issue".to_owned(),
+                    combine_protocol::SelectionJson::new(value).unwrap(),
+                    "issues".to_owned(),
+                    result,
+                    result,
+                    0,
+                    None,
+                );
+                click.layout_tab = Some("main".to_owned());
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::SelectDetailRow(click),
+                ));
+                rig.server.settle().await.unwrap();
+                assert_eq!(rig.server.conns[&owner].detail.held.len(), 1, "{case}");
+                // Left undrained, the writer stays busy and the zero schedule never settles.
+                drain_writer(&mut writer);
+                change(
+                    &mut rig,
+                    9,
+                    vec![LayoutOp::MovePanel {
+                        panel,
+                        from: Some(from),
+                        to_tile: to,
+                        index: 0,
+                    }],
+                );
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                assert_eq!(writer_receipt(&messages, 3).0, expected, "{case}");
+                let opened = expected == DetailOutcome::Opened;
+                assert_eq!(!openings(&messages).is_empty(), opened, "{case}");
+            }
+        }
+
         #[tokio::test]
         async fn row_detail_held_by_a_reread_is_checked_against_what_it_finds() {
             for (case, expected) in [
@@ -12252,7 +12516,7 @@ mod tests {
                                 &rig.space,
                                 9,
                                 status.layout_revision,
-                                vec![LayoutOp::RemovePanel { panel }],
+                                vec![LayoutOp::RemovePanel { panel, tile: None }],
                                 now,
                             )
                             .unwrap();
@@ -12554,11 +12818,9 @@ mod tests {
             }
         }
 
-        #[tokio::test]
-        async fn detail_writer_placed_membership_distinguishes_pending_retained_and_excluded() {
-            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
-            let witness = rig.connect();
-            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+        /// Installs `inspect@1`, whose detail panel follows `selected_issue`, and the contract
+        /// kind it reads. Returns the contract.
+        fn install_inspector(rig: &mut Rig) -> String {
             let setter = json!({
                 "version":1, "title":"Issues", "record":"combine/issue@1", "view":{},
                 "selection":{"sets":"selected_issue","value":"/ref","schema":
@@ -12585,6 +12847,15 @@ mod tests {
             rig.server.reread_host_trust();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+            contract
+        }
+
+        #[tokio::test]
+        async fn detail_writer_placed_membership_distinguishes_pending_retained_and_excluded() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            let contract = install_inspector(&mut rig);
             let id = PanelId::new("inspector").unwrap();
             rig.server
                 .layouts
@@ -16407,6 +16678,7 @@ mod tests {
                             placement: None,
                             content: "# Static".to_owned(),
                         },
+                        false,
                         reply,
                     );
                     assert!(matches!(answer, PanelAnswer::View(_, Ok(_))));
@@ -16491,6 +16763,7 @@ mod tests {
                         placement: None,
                         content: String::new(),
                     },
+                    false,
                     reply,
                 );
                 let PanelAnswer::View(_, Err(error)) = answer else {
@@ -16811,6 +17084,43 @@ mod tests {
             }
         }
 
+        // #289: the placement requirement outlives the park.
+        #[tokio::test]
+        async fn a_parked_agents_create_still_needs_a_placement() {
+            let mut rig = Rig::new().await;
+            rig.ready();
+            let space = SpaceId("/elsewhere".to_owned());
+            let (reply, mut answer) = oneshot::channel();
+            rig.server.panel_call(PanelCall::Create {
+                space: space.clone(),
+                create: PanelCreate {
+                    id: Some("quiet".to_owned()),
+                    lifetime: Lifetime::Persistent,
+                    body: PanelBody::Static(Renderer::Markdown),
+                    title: None,
+                    idempotency_key: None,
+                    created_by: None,
+                    placement: None,
+                    content: "x".to_owned(),
+                },
+                needs_placement: true,
+                reply,
+            });
+            assert!(rig.server.parked_create.is_some());
+            rig.drain_panels().await;
+            let answer = answer.try_recv().unwrap();
+            assert!(
+                matches!(
+                    answer,
+                    Err(PanelApiError::InvalidField {
+                        field: "placement",
+                        ..
+                    })
+                ),
+                "{answer:?}"
+            );
+        }
+
         #[tokio::test]
         async fn scratch_shadow_release_expiry_and_noop_inputs_do_not_clear_a_persistent_setter() {
             use crate::ports::{ScratchDir, ScratchListing};
@@ -16881,6 +17191,7 @@ mod tests {
                     placement: None,
                     content: "# Temporary".to_owned(),
                 },
+                needs_placement: false,
                 reply,
             });
             rig.drain_panels().await;
@@ -18167,10 +18478,18 @@ mod tests {
                 let members = panels.plugin_panels(&space);
                 let called = Cell::new(0);
                 let error = panels
-                    .create_guarded(&space, create, Millis(1), 1, &mut ids, |_| {
-                        called.set(called.get() + 1);
-                        Err(conflict())
-                    })
+                    .create_guarded(
+                        &space,
+                        create,
+                        Millis(1),
+                        1,
+                        &mut ids,
+                        || Ok(()),
+                        |_| {
+                            called.set(called.get() + 1);
+                            Err(conflict())
+                        },
+                    )
                     .unwrap_err();
                 match case {
                     "invalid_id" => assert!(matches!(error, PanelApiError::InvalidId { .. })),
@@ -18210,7 +18529,15 @@ mod tests {
         fn prospective_guard_does_not_revalidate_live_idempotent_creates() {
             let (mut panels, space, mut ids) = fixture();
             let made = panels
-                .create_guarded(&space, candidate(), Millis(1), 1, &mut ids, |_| Ok(()))
+                .create_guarded(
+                    &space,
+                    candidate(),
+                    Millis(1),
+                    1,
+                    &mut ids,
+                    || Ok(()),
+                    |_| Ok(()),
+                )
                 .unwrap();
             assert!(made.created);
             let original = made.view;
@@ -18250,9 +18577,15 @@ mod tests {
                 });
                 retry.placement = Some("other".to_owned());
                 let retried = panels
-                    .create_guarded(&space, retry, Millis(4), 4, &mut ids, |_| {
-                        panic!("a pending or failed live retry must not call the guard")
-                    })
+                    .create_guarded(
+                        &space,
+                        retry,
+                        Millis(4),
+                        4,
+                        &mut ids,
+                        || Ok(()),
+                        |_| panic!("a pending or failed live retry must not call the guard"),
+                    )
                     .unwrap();
                 assert!(!retried.created);
                 assert_eq!(retried.view.id, original.id);
@@ -18281,11 +18614,18 @@ mod tests {
             panels.take_events_and_notes();
             let before = panels.list(&space).unwrap();
             let called = Cell::new(false);
-            let result =
-                panels.create_guarded(&space, candidate(), Millis(5_005), 5_005, &mut ids, |_| {
+            let result = panels.create_guarded(
+                &space,
+                candidate(),
+                Millis(5_005),
+                5_005,
+                &mut ids,
+                || Ok(()),
+                |_| {
                     called.set(true);
                     Err(conflict())
-                });
+                },
+            );
             assert_eq!(result.unwrap_err(), conflict());
             assert!(
                 called.get(),

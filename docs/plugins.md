@@ -98,7 +98,7 @@ Key fields:
 
 ## Panels
 
-Each entry under `panels.<type>` defines a panel type that users place from the panel picker or agents create with `create_panel`:
+Each entry under `panels.<type>` defines a panel type that users place from the panel picker or agents create with `create_panel`, in a tile the user names:
 
 - **Kind-backed panel type (`"kind"`):** set `"kind": "<plugin>@<major>/<kind>"` (for example `combine@1/issue-list` or your own `tracker@1/work-item`). You get that kind's record contract, paging, selection and View. Do not set `produces`, `min_minor`, `paging`, `columns` or `x_axis`.
   - **`reads`**: optional array of 1–4 distinct setter kind references (not raw key names), such as `["combine@1/issue-list", "combine@1/pr-list"]`. Replaces the kind's default `selection.reads`. Cannot be combined with `refresh.on_event`.
