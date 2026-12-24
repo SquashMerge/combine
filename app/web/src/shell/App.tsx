@@ -1857,6 +1857,7 @@ export function App({
             onDone?.();
           },
           (cause: unknown) => {
+            if (action.kind === 'close') threads?.store.keep(space, panel);
             if (!mounted.current || selectedIdRef.current !== spaceId) return;
             const verb = action.kind === 'close' ? 'close' : 'pin';
             const message = `Couldn't ${verb} ${label}: ${errorText(cause)}`;
@@ -2703,7 +2704,10 @@ export function App({
   const tileIds = new Set(shownLayout === null ? [] : [...allTiles(shownLayout.tabs).keys()]);
   const homeless = useSyncExternalStore(threads?.store.subscribe ?? subscribeToNoThreads, () =>
     selected === null ? '' : (threads?.store.goneHomeless(selected, tileIds) ?? ''));
-  const goneSummary = modalGone ? heldPanel : homeless === '' ? undefined : (
+  // It never takes the place of a panel whose box or list is open: it waits as a line above that.
+  const nextBusy = useSyncExternalStore(threads?.store.subscribe ?? subscribeToNoThreads, () =>
+    selected !== null && modalQueue[0] !== undefined && (threads?.store.busy(selected, modalQueue[0].id) ?? false));
+  const goneSummary = modalGone ? heldPanel : homeless === '' || nextBusy ? undefined : (
     heldPanel?.id === homeless ? heldPanel : goneStub(homeless));
   const modalFree = panelPort !== undefined && selected !== null && modalLive
     && managementView === null && pluginsView === null && shownEndQuestion?.recovery === undefined;
@@ -3209,6 +3213,7 @@ export function App({
         <RecordsModal
           key={`${spaceKeyId(selected)}/${modalPanel.id}`}
           gone={goneShown}
+          removed={goneShown || homeless === '' ? null : homeless}
           hostId={selected.hostId}
           space={selected.path}
           panel={modalPanel}

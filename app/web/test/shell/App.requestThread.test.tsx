@@ -462,3 +462,107 @@ describe('a tile whose panel is removed while its box holds text', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 });
+
+describe('kept text beside another panel’s open thread', () => {
+  const without = (ids: string[]) => ({
+    space: ALPHA, closedPanels: [], skipped: [], error: null, panels: ids.map((id) => summary(id)),
+  });
+  async function remove(app: Awaited<ReturnType<typeof mountApp>>) {
+    act(() => app.panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null, list: without(['p2', 'p3']),
+    }));
+    await act(async () => {});
+    await app.layout([layoutTab('main', tile('t1', ['p2'])), REVIEW]);
+  }
+
+  it('is one line above it, and leaves its box, the focus and Ask alone', async () => {
+    const app = await mountApp();
+    ask();
+    type('old draft');
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    await panelTab('p2');
+    ask();
+    type('typing');
+    const box = field();
+    await remove(app);
+    expect(field()).toBe(box);
+    expect(box.value).toBe('typing');
+    expect(box.readOnly).toBe(false);
+    expect(document.activeElement).toBe(box);
+    expect(screen.getByTestId('removed-text').textContent).toContain('Text for a removed panel');
+    ask();
+    expect(field()).toBe(box);
+    fireEvent.click(within(screen.getByTestId('removed-text')).getByRole('button', { name: 'Discard' }));
+    expect(screen.queryByTestId('removed-text')).toBeNull();
+    expect(field()).toBe(box);
+  });
+
+  it('takes the thread’s place only while no box is open there, so Ask stays live', async () => {
+    const app = await mountApp();
+    ask();
+    type('old draft');
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    await panelTab('p2');
+    await remove(app);
+    expect(field().value).toBe('old draft');
+    ask();
+    expect(field().value).toBe('');
+    expect(screen.getByTestId('removed-text')).toBeTruthy();
+  });
+
+  it('is a line in the modal too', async () => {
+    const app = await mountApp();
+    ask();
+    type('old draft');
+    await app.records(['r9']);
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Ask' }));
+    const box = within(dialog).getByTestId('thread-text');
+    act(() => app.panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+      list: { ...without(['p2', 'p3']), panels: [summary('p2'), summary('p3'), { ...summary('r9', 'scratch'), renderer: 'records' }] },
+    }));
+    await act(async () => {});
+    await app.layout([REVIEW]);
+    expect(within(dialog).getByTestId('removed-text')).toBeTruthy();
+    expect(within(dialog).getByTestId('thread-text')).toBe(box);
+    expect(within(dialog).getByRole('heading').textContent).toBe('r9');
+  });
+});
+
+it('waits above a modal thread whose list is open', async () => {
+  const app = await mountApp();
+  ask();
+  type('old draft');
+  await app.records(['r9']);
+  await app.push(thread(), 'r9');
+  const dialog = screen.getByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Show requests' }));
+  act(() => app.panels.emit({
+    kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+    list: {
+      space: ALPHA, closedPanels: [], skipped: [], error: null,
+      panels: [summary('p2'), summary('p3'), { ...summary('r9', 'scratch'), renderer: 'records' }],
+    },
+  }));
+  await act(async () => {});
+  await app.layout([REVIEW]);
+  expect(within(dialog).getByRole('heading').textContent).toBe('r9');
+  expect(within(dialog).getByTestId('removed-text')).toBeTruthy();
+});
+
+it('keeps the text of a panel whose close was refused, when it is removed later', async () => {
+  const app = await mountApp({ lifetime: 'scratch' });
+  app.panels.closePanel = () => Promise.reject(new Error('no'));
+  ask();
+  type('old words');
+  fireEvent.click(screen.getByRole('button', { name: 'Close panel p1' }), { detail: 1 });
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Close and delete' }));
+  await act(async () => {});
+  act(() => app.panels.emit({
+    kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+    list: { space: ALPHA, closedPanels: [], skipped: [], error: null, panels: [summary('p2'), summary('p3')] },
+  }));
+  await act(async () => {});
+  expect(field().value).toBe('old words');
+});

@@ -90,30 +90,30 @@ describe('what a request says', () => {
     ['failed, never sent', thread([request('error', queued, { reached: false })]), 'working', "Couldn't do it", 'Not sent', []],
     ['closed', thread([request('closed', sent)]), 'working', 'Closed', 'Rerun the tests', []],
     ['done over unsure', thread([request('done', [user('unsure'), agent('done', 'Reran.')])]), 'working', 'Done', 'Reran.', []],
-    ['a question', thread([request('waiting', [user('sent'), agent('question', 'Which?')])]), 'working', 'codex asks', 'Which?', ['Answer', 'Drop request']],
-    ['an unproven question', thread([request('waiting', [user('sent'), agent('question', 'Which?', false)])]), 'working', 'The agent asks', 'Which?', ['Answer', 'Drop request']],
-    ['a question over unsure', thread([request('waiting', [user('sent'), agent('question', 'Which?'), user('unsure')])]), 'working', 'codex asks', 'Which?', ['Answer', 'Drop request']],
-    ['no agent', thread([request('open', queued)], 'no_agent', null), 'working', 'Choose an agent', null, ['Send', 'Drop request']],
+    ['a question', thread([request('waiting', [user('sent'), agent('question', 'Which?')])]), 'working', 'codex asks', 'Which?', ['Drop request', 'Answer']],
+    ['an unproven question', thread([request('waiting', [user('sent'), agent('question', 'Which?', false)])]), 'working', 'The agent asks', 'Which?', ['Drop request', 'Answer']],
+    ['a question over unsure', thread([request('waiting', [user('sent'), agent('question', 'Which?'), user('unsure')])]), 'working', 'codex asks', 'Which?', ['Drop request', 'Answer']],
+    ['no agent', thread([request('open', queued)], 'no_agent', null), 'working', 'Choose an agent', null, ['Drop request', 'Send']],
     ['panel unavailable', thread([request('open', queued)], 'panel_unavailable'), 'working', 'Waiting to send', "Combine can't read this panel now", ['Drop request']],
     ['blocked', thread([request('open', queued)], 'blocked'), 'working', 'Waiting to send', 'codex is waiting for an answer in its terminal', ['Drop request']],
     ['not saved', thread([request('open', queued)], 'not_saved'), 'working', 'Waiting to send', "Combine can't save this request. It keeps trying.", ['Drop request']],
     ['busy', thread([request('open', queued)], 'busy'), 'working', 'Sending…', null, []],
     ['queued', thread([request('open', queued)]), 'working', 'Sending…', null, []],
-    ['gone', thread([request('open', queued)], 'gone'), 'working', 'Not sent', "The agent's terminal is gone. Choose another agent.", ['Send', 'Drop request']],
-    ['other program', thread([request('open', queued)], 'other_program'), 'working', 'Not sent', 'Another program runs in that terminal now', ['Send', 'Drop request']],
-    ['old', thread([request('open', queued)], 'old'), 'working', 'Not sent', 'Written over a day ago', ['Send to codex', 'Drop request']],
+    ['gone', thread([request('open', queued)], 'gone'), 'working', 'Not sent', "The agent's terminal is gone. Choose another agent.", ['Drop request', 'Send']],
+    ['other program', thread([request('open', queued)], 'other_program'), 'working', 'Not sent', 'Another program runs in that terminal now', ['Drop request', 'Send']],
+    ['old', thread([request('open', queued)], 'old'), 'working', 'Not sent', 'Written over a day ago', ['Drop request', 'Send to codex']],
     ['sending', thread([request('open', [user('sending')])]), 'working', 'Sending…', null, []],
-    ['unsure', thread([request('open', [user('unsure')])]), 'working', 'May not have arrived', "Check the agent's terminal first: it may have been typed", ['Send again', 'Drop request']],
-    ['terminal gone, sent', thread([request('open', sent)]), 'gone', 'The agent is gone', null, ['Send again', 'Drop request']],
-    ['terminal gone, working', thread([request('working', sent, working)]), 'gone', 'The agent is gone', null, ['Send again', 'Drop request']],
+    ['unsure', thread([request('open', [user('unsure')])]), 'working', 'May not have arrived', "Check the agent's terminal first: it may have been typed", ['Drop request', 'Send again']],
+    ['terminal gone, sent', thread([request('open', sent)]), 'gone', 'The agent is gone', null, ['Drop request', 'Send again']],
+    ['terminal gone, working', thread([request('working', sent, working)]), 'gone', 'The agent is gone', null, ['Drop request', 'Send again']],
     ['sent', thread([request('open', sent)]), 'working', 'Sent to codex', null, ['Drop request']],
     ['working', thread([request('working', sent, working)]), 'working', 'Working', 'Reading the log', ['Drop request']],
     ['blocked, sent', thread([request('open', sent)]), 'blocked', 'Sent to codex', 'codex is waiting in its terminal', ['Drop request']],
     ['blocked, working', thread([request('working', sent, working)]), 'blocked', 'Working', 'codex is waiting in its terminal', ['Drop request']],
-    ['error, sent', thread([request('open', sent)]), 'error', 'Sent to codex', 'codex reports an error in its terminal', ['Send again', 'Drop request']],
-    ['error, working', thread([request('working', sent, working)]), 'error', 'Working', 'codex reports an error in its terminal', ['Send again', 'Drop request']],
-    ['unknown, sent', thread([request('open', sent)]), 'unknown', 'Sent to codex', "codex's status is unknown: look at its terminal", ['Send again', 'Drop request']],
-    ['unknown, working', thread([request('working', sent, working)]), 'unknown', 'Working', "codex's status is unknown: look at its terminal", ['Send again', 'Drop request']],
+    ['error, sent', thread([request('open', sent)]), 'error', 'Sent to codex', 'codex reports an error in its terminal', ['Drop request', 'Send again']],
+    ['error, working', thread([request('working', sent, working)]), 'error', 'Working', 'codex reports an error in its terminal', ['Drop request', 'Send again']],
+    ['unknown, sent', thread([request('open', sent)]), 'unknown', 'Sent to codex', "codex's status is unknown: look at its terminal", ['Drop request', 'Send again']],
+    ['unknown, working', thread([request('working', sent, working)]), 'unknown', 'Working', "codex's status is unknown: look at its terminal", ['Drop request', 'Send again']],
   ];
 
   it.each(cases)('%s', (_name, pushed, state, label, note, buttons) => {
@@ -879,4 +879,128 @@ it('counts each request’s 30 s from its own last change', () => {
   act(() => vi.advanceTimersByTime(1_000));
   const labels = rows().map((item) => item.querySelector('strong')?.textContent);
   expect(labels).toEqual(['No answer yet', 'Sent to codex']);
+});
+
+describe('the click guard', () => {
+  /** Each row is as tall as its messages and its note, so either pushes the rows below down. */
+  const layOut = () => vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    let top = 0;
+    const row = this.closest('.request-row');
+    for (let before = row?.previousElementSibling; before; before = before.previousElementSibling) {
+      top += 40 * before.querySelectorAll('.request-message, .request-note').length;
+    }
+    top += 40 * (row?.querySelectorAll('.request-status .request-note').length ?? 0);
+    return { top, left: 0 } as DOMRect;
+  });
+  const sent = () => [of('1', 'open', [user('sent', 'one')]), of('2', 'open', [user('sent', 'two')])];
+  const start = () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    layOut();
+    const app = mount();
+    return app;
+  };
+  const press = (at: number, detail = 1, name = 'Drop request') => fireEvent.click(inRow(at, name), { detail });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('keeps Drop first in its row', () => {
+    const app = mount();
+    app.push(thread([of('1', 'open', [user('unsure')]), of('2', 'open', [user('queued')])], 'gone'));
+    show();
+    for (const row_ of rows()) {
+      expect(row_.querySelector('.request-buttons')?.firstElementChild?.textContent).toBe('Drop request');
+    }
+  });
+
+  it.each(['error', 'unknown'] as const)('holds back a click when the agent turns %s', (state) => {
+    const app = start();
+    app.push(thread(sent()));
+    show();
+    app.offered.terminals = [terminal(T8, state)];
+    app.redraw();
+    press(1);
+    expect(app.port.threadActions).toHaveLength(0);
+    act(() => vi.advanceTimersByTime(500));
+    press(1);
+    expect(app.port.threadActions).toHaveLength(1);
+  });
+
+  it('holds back a click when the 30 s tick moves a button', () => {
+    const app = start();
+    app.offered.terminals = [terminal(T8, 'idle', 0)];
+    app.push(thread(sent()));
+    show();
+    act(() => vi.advanceTimersByTime(30_000));
+    press(1);
+    expect(app.port.threadActions).toHaveLength(0);
+  });
+
+  it('takes a quick click after the user’s own drop, opening or box', async () => {
+    const app = start();
+    const [first, second] = sent();
+    app.push(thread([first!, second!]));
+    show();
+    press(1);
+    // Its push moves the row below before the call resolves, and only that request changed.
+    app.push(thread([of('1', 'closed', [user('sent', 'one'), agent('reply', 'x')]), second!]));
+    await act(async () => app.port.threadActions[0]?.resolve());
+    ask();
+    press(0);
+    expect(app.port.threadActions).toHaveLength(2);
+  });
+
+  it('takes a quick click when the push of one’s own drop comes after its reply', async () => {
+    const app = start();
+    const [first, second] = sent();
+    app.push(thread([first!, second!]));
+    show();
+    press(0);
+    await act(async () => app.port.threadActions[0]?.resolve());
+    app.push(thread([first!, of('2', 'closed', [user('sent', 'two'), agent('reply', 'x')])]));
+    press(1);
+    expect(app.port.threadActions).toHaveLength(2);
+  });
+
+  it('holds back again once the drop’s own change has been drawn', async () => {
+    const app = start();
+    const [first, second] = sent();
+    app.push(thread([first!, second!]));
+    show();
+    press(0);
+    await act(async () => app.port.threadActions[0]?.resolve());
+    app.push(thread([first!, of('2', 'closed', [user('sent', 'two'), agent('reply', 'x')])]));
+    app.push(thread([first!, of('2', 'closed', [user('sent', 'two'), agent('reply', 'x'), agent('reply', 'y')])]));
+    press(1);
+    expect(app.port.threadActions).toHaveLength(1);
+  });
+
+  it('presses nothing on a double-click’s second click', () => {
+    const app = start();
+    app.push(thread(sent()));
+    show();
+    press(0, 2);
+    expect(app.port.threadActions).toHaveLength(0);
+  });
+});
+
+it('keeps the text again once a closed panel is back', () => {
+  const app = mount();
+  const listing = (open: string[], closed: string[]) => act(() => app.store.receive({
+    kind: 'list', hostId: 'host-1', nativeSession: '1' as DecimalU64, request: null,
+    list: {
+      space: '/work', skipped: [], error: null,
+      closedPanels: closed.map((id) => ({ id, title: id, renderer: 'markdown' as const })),
+      panels: open.map((id) => ({
+        id, title: id, renderer: 'markdown' as const, revision: '1' as DecimalU64, state: 'validated' as const,
+        error: null, createdBy: null, lifetime: 'persistent' as const,
+      })),
+    },
+  }));
+  listing(['p'], []);
+  ask();
+  type('old words');
+  act(() => app.store.dismiss(SPACE, 'p'));
+  listing([], ['p']);
+  listing(['p'], []);
+  listing([], []);
+  expect(field().value).toBe('old words');
 });

@@ -3,7 +3,7 @@
  * behind it and the box that asks. Nothing here opens or takes the focus but by the user's click.
  * What the user and the agent wrote is drawn as plain text, never as markup.
  */
-import { type KeyboardEvent, useEffect, useLayoutEffect, useReducer, useRef } from 'react';
+import { Fragment, type KeyboardEvent, useEffect, useLayoutEffect, useReducer, useRef } from 'react';
 import type { DecimalU64, TermId } from '../model/ids';
 import {
   IDLE_UNANSWERED_MS,
@@ -254,20 +254,12 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
       </p>
       {view.buttons.length > 0 && (
         <div className="request-buttons">
-          {view.agentSelect && (
-            <AgentSelect
-              space={space}
-              value={value}
-              none={null}
-              disabled={off}
-              onChoose={(chosen) => onChoose({ ...chosen, byUser: true })}
-            />
-          )}
-          {view.buttons.map((button) => {
+          {/* Drop comes first, so that a button or a select that appears never takes its place. */}
+          {[...view.buttons].sort((a, b) => Number(b.action === 'close') - Number(a.action === 'close')).map((button) => {
             const sends = button.action === 'send' || button.action === 'send_again';
             const terminal = sends ? (view.agentSelect ? value : bound) : undefined;
             const blocked = off || (sends && terminal === undefined);
-            return (
+            const drawn = (
               <button
                 key={button.action}
                 type="button"
@@ -280,8 +272,9 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
                   if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
                 }}
                 onClick={(event) => {
-                  // A keyboard's click has no count, and stays where the focus is.
-                  if (blocked || (event.detail > 0 && justMoved(`${request.id}:${button.action}`))) return;
+                  // A keyboard's click has no count; a double-click's second one presses nothing.
+                  if (blocked || event.detail > 1) return;
+                  if (event.detail === 1 && justMoved(`${request.id}:${button.action}`)) return;
                   if (button.action === 'answer') {
                     onAnswer();
                     return;
@@ -292,6 +285,19 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
               >
                 {button.label}
               </button>
+            );
+            if (button.action !== 'close' || !view.agentSelect) return drawn;
+            return (
+              <Fragment key="close">
+                {drawn}
+                <AgentSelect
+                  space={space}
+                  value={value}
+                  none={null}
+                  disabled={off}
+                  onChoose={(chosen) => onChoose({ ...chosen, byUser: true })}
+                />
+              </Fragment>
             );
           })}
         </div>
@@ -378,7 +384,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocu
       />
       {gone ? (
         <div className="request-buttons">
-          <button type="button" onClick={() => void navigator.clipboard?.writeText(draft).catch(() => undefined)}>
+          <button type="button" onClick={() => copy(draft)}>
             Copy text
           </button>
           {onDiscard !== undefined && (
@@ -422,6 +428,32 @@ function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocu
           {tooLong && <p className="request-error">Too long: at most {REQUEST_MAX_BYTES} bytes.</p>}
         </>
       )}
+    </div>
+  );
+}
+
+const copy = (text: string): void => void navigator.clipboard?.writeText(text).catch(() => undefined);
+
+/** The text kept of a removed panel, in one line, where another panel's thread is open. */
+export function RemovedText({ threads, space, panel }: AskProps) {
+  const entry = useThreadEntry(threads, space, panel);
+  return (
+    <div className="request-removed" data-testid="removed-text">
+      <span className="request-note">Text for a removed panel</span>
+      <button type="button" onClick={() => copy(draftOf(entry))}>
+        Copy text
+      </button>
+      <button
+        type="button"
+        onClick={(event) => {
+          const button = event.currentTarget;
+          const owner = button.contains(document.activeElement) ? ownerOf(button) : null;
+          threads.store.discard(space, panel);
+          focusFallback(owner);
+        }}
+      >
+        Discard
+      </button>
     </div>
   );
 }
@@ -482,13 +514,25 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
     store.scrolled(space, panel);
   });
 
-  // While a push is being drawn the page still shows where the buttons were.
-  const drawnThread = useRef(thread);
+  // A redraw the user didn't ask for (a push, the agent's state, the idle tick) may move buttons
+  // under the pointer. While it is drawn the page still shows where they were.
+  const rowsNow = new Map<string, string>(shown.map(({ request, view }) => [
+    request.id,
+    JSON.stringify([request.messages.length, view.label, view.note, view.buttons, view.agentSelect]),
+  ]));
+  const drawnRows = useRef(rowsNow);
+  /** The requests the user acted on whose next change hasn't been drawn: that one is the user's doing. */
+  const own = useRef(new Set<string>());
   const places = useRef<Map<string, string> | null>(null);
   const movedAt = useRef(new Map<string, number>());
-  if (thread !== drawnThread.current && list.current !== null) places.current = placesOf(list.current);
+  if (entry.scrollTo !== null) own.current.add(entry.scrollTo);
+  const changed = [...new Set([...rowsNow.keys(), ...drawnRows.current.keys()])]
+    .filter((id) => rowsNow.get(id) !== drawnRows.current.get(id));
+  const asked = entry.out || changed.every((id) => own.current.has(id));
+  if (changed.length > 0 && !asked && list.current !== null) places.current = placesOf(list.current);
   useLayoutEffect(() => {
-    drawnThread.current = thread;
+    drawnRows.current = rowsNow;
+    for (const id of changed) own.current.delete(id);
     const before = places.current;
     places.current = null;
     if (before === null || list.current === null) return;
@@ -578,6 +622,7 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
               onChoose={(choice) => store.chooseRow(space, panel, request.id, choice)}
               onAct={(button, terminal) => {
                 if (offered.session === null) return;
+                own.current.add(request.id);
                 if (button.action === 'close') {
                   store.act(space, panel, { type: 'close', id: request.id }, offered.session);
                 } else if (terminal !== undefined) {

@@ -30,7 +30,7 @@ import { TerminalPanel } from '../panels/TerminalPanel';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
-import { AskButton, RequestThread } from '../panels/RequestThread';
+import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
 import type { PanelThreads } from './usePanelThreads';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
@@ -348,6 +348,10 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   // A removed panel whose typed text this tile keeps.
   const gonePanel = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () =>
     node.type === 'tile' && rest.space != null ? (rest.threads?.store.goneIn(rest.space, node.id) ?? '') : '');
+  const shownBusy = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () => {
+    const panel = node.type === 'tile' && rest.space != null ? shownPanel(node, rest.activeTabs) : null;
+    return panel !== null && (rest.threads?.store.busy(rest.space!, panel) ?? false);
+  });
   if (node.type === 'split') {
     return <SplitView node={node} closable={closable} openTabs={openTabs} {...rest} />;
   }
@@ -408,10 +412,13 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     threads !== undefined && space !== null && active !== null && activeEntry === null
       ? { threads, space, panel: active }
       : null;
-  // The text of a removed panel stays in the tile until the user closes it.
-  const drawn = gonePanel !== '' && threads !== undefined && space !== null
+  // The text of a removed panel stays in the tile until the user closes it, as a line above the
+  // shown panel's thread while that one is open.
+  const kept = gonePanel !== '' && threads !== undefined && space !== null
     ? { threads, space, panel: gonePanel }
-    : threaded;
+    : null;
+  const aside = kept !== null && kept.panel !== active && shownBusy ? kept : null;
+  const drawn = aside === null ? (kept ?? threaded) : threaded;
   const source = drag.drag?.source;
   const tileDragged = source?.kind === 'tile' && source.tile === node.id;
   const tabDragged = (panel: string): true | undefined =>
@@ -645,6 +652,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           })()
         )}
       </div>
+      {aside !== null && <RemovedText {...aside} />}
       {drawn !== null && (
         <RequestThread
           key={`${spaceKeyId(drawn.space)}/${drawn.panel}`}

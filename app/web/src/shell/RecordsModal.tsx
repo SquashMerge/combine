@@ -5,7 +5,7 @@ import { isUnfinished } from '../model/panelThreads';
 import type { PanelSummary } from '../model/panels';
 import type { JsonObject } from '../model/records';
 import { DataPanel } from '../panels/DataPanel';
-import { RequestThread } from '../panels/RequestThread';
+import { RemovedText, RequestThread } from '../panels/RequestThread';
 import { useGlobalShortcut } from './useGlobalShortcut';
 import { type PanelThreads, useThreadEntry } from './usePanelThreads';
 
@@ -48,6 +48,8 @@ interface RecordsModalProps {
   actionError?: string | null;
   /** The panel was removed while the box held text: only the text is left, to copy. */
   gone?: boolean;
+  /** Another panel, removed, whose kept text is named above this one's thread. */
+  removed?: string | null;
   onClose: (revision: DecimalU64) => void;
   onPin: () => void;
 }
@@ -79,6 +81,7 @@ export function RecordsModal({
   pinBlocked,
   actionError = null,
   gone = false,
+  removed = null,
   onClose,
   onPin,
 }: RecordsModalProps) {
@@ -185,6 +188,9 @@ export function RecordsModal({
             />
           )}
         </div>
+        {threads !== undefined && removed !== null && (
+          <RemovedText threads={threads} space={spaceKey} panel={removed} />
+        )}
         {threads !== undefined && (
           <RequestThread threads={threads} space={spaceKey} panel={panel.id} title={title} offline={null} asks />
         )}

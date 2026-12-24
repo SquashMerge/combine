@@ -98,6 +98,8 @@ export class ThreadStore {
   private readonly tiles = new Map<string, string>();
   /** Panels the user closed: their text goes with them. */
   private readonly dismissed = new Set<string>();
+  /** By space, the closed panels its newest full list named. */
+  private readonly closed = new Map<string, ReadonlySet<string>>();
 
   constructor(private readonly port: PanelPort | undefined) {}
 
@@ -147,6 +149,10 @@ export class ThreadStore {
     ]);
     const before = this.listed.get(prefix);
     this.listed.set(prefix, named);
+    // A closed panel that is open again is no longer one the user threw away.
+    const closed = this.closed.get(prefix);
+    for (const { id } of list.panels) if (closed?.has(id) === true) this.keep(space, id);
+    this.closed.set(prefix, new Set(list.closedPanels.map((panel) => panel.id)));
     for (const panel of before ?? []) if (!named.has(panel)) this.remove(space, panel);
   }
 
@@ -175,6 +181,17 @@ export class ThreadStore {
   /** The user is closing the panel. */
   dismiss(space: SpaceKey, panel: string): void {
     this.dismissed.add(keyOf(space, panel));
+  }
+
+  /** The close didn't happen, or was undone. */
+  keep(space: SpaceKey, panel: string): void {
+    this.dismissed.delete(keyOf(space, panel));
+  }
+
+  /** Whether the panel's thread has its box or its list open. */
+  busy(space: SpaceKey, panel: string): boolean {
+    const entry = this.entry(space, panel);
+    return entry.open || entry.expanded;
   }
 
   /** The removed panel whose text is kept in `tile`, if any. */
