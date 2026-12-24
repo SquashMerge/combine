@@ -133,6 +133,14 @@ describe.each(PRESET_NAMES)('%s', (name) => {
     }
   });
 
+  it('draws a find match at 4.5:1, over the document and over its code', () => {
+    // The mark's colours are checked in styles.test.ts.
+    for (const surface of ['--surface', '--ink']) {
+      const mark = opaqueOver(rgb(variables['--selection']), rgb(variables[surface]));
+      expect(contrastRatio(rgb(variables['--text']), mark), surface).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it('keeps the six series distinct and at 3:1 on the surface', () => {
     const colours = SERIES.map((series) => variables[series]);
     expect(new Set(colours).size).toBe(SERIES.length);

@@ -352,7 +352,7 @@ describe('the layout a kind View table keeps for its panel', () => {
     const notes = render(
       <ViewPanel
         hostId={HOST} space="/work" panelId="p" focused={false} entry={staticEntry('markdown')} session={1}
-        connected port={port} render={async () => ({ ok: true, fragment: fragment() })}
+        connected port={port} listenForShortcut={() => () => {}} render={async () => ({ ok: true, fragment: fragment() })}
       />,
     );
     await waitFor(() => expect(port.sends).toHaveLength(1));
