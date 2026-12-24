@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, PanelThread, PanelThreadAction, ReopenPanel,
+    ClientMessage, DaemonMessage, ErrorCode, PanelThread, PanelThreadAction, Renderer, ReopenPanel,
     RequestId, SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage,
     ThreadPhase,
 };
@@ -24,7 +24,7 @@ use combined::core::{
     add_request, finish_send, respond, take_prompt, DeliveryLimits, PanelCreate, Response,
     ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, SCRATCH_TTL_MS, WATCH_GRACE,
 };
-use combined::model::{AgentState, AgentStatus, SpaceId, TermGroup, Thread};
+use combined::model::{AgentState, AgentStatus, PanelBody, SpaceId, TermGroup, Thread};
 use combined::ports::{StoreError, ThreadStore};
 use combined::rpc::ServeOptions;
 use combined::testing::{
@@ -670,6 +670,45 @@ fn a_request_with_no_agent_waits_for_the_users_pick() {
     let prompts = rig.prompts();
     assert_eq!(prompts.len(), 1);
     assert!(line(&prompts[0], one, "first") < line(&prompts[0], two, "second"));
+}
+
+/// The first create in a space waits for the space's panels to be listed. Its creator goes
+/// with it, and the thread is bound once it runs. A records panel takes no placement, so the
+/// create doesn't also wait for the space's layout.
+#[test]
+fn a_create_that_waits_for_its_space_binds_its_creator() {
+    let rig = rig();
+    let away = rig.folder("cold");
+    let space = SpaceId(away.clone());
+    let listing = rig.stall.stall_list(&space, "panels");
+    let panels = rig.server.panels.clone();
+    let (cold, term) = (space.clone(), rig.term.clone());
+    let creating = std::thread::spawn(move || {
+        let create = scratch(PanelCreate {
+            body: PanelBody::Static(Renderer::Records),
+            ..named(
+                "cold",
+                markdown(r#"{"descriptor":{"record_type":"combine/log@1"},"result":[]}"#),
+            )
+        });
+        panels
+            .create_for_agent(&cold, create, Some(term))
+            .map(|_| ())
+    });
+    assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+    assert!(!creating.is_finished(), "the create is parked");
+    // The creator's terminal is listed in the space before the create runs.
+    rig.move_terminal(&away);
+    listing.release();
+    creating.join().unwrap().unwrap();
+
+    let mut window = Window::open(&rig.server.socket, &space);
+    window.ask("cold", "who?", None);
+    let thread = window.wait("cold", |thread| thread.requests.len() == 1);
+    assert_eq!(
+        thread.agent.map(|agent| agent.terminal),
+        Some(rig.term.clone())
+    );
 }
 
 #[test]

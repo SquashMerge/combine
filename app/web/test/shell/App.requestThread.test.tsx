@@ -257,6 +257,65 @@ describe('request threads in the window', () => {
     else expect(text).toContain(added);
   });
 
+  it('names the unfinished requests when the palette closes a scratch panel', async () => {
+    const app = await mountApp({ lifetime: 'scratch' });
+    await app.push(thread([request('1'), request('2')]));
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const option = screen.getAllByRole('option').find((o) => o.querySelector('.label')?.textContent === 'Close panel');
+    fireEvent.click(option!);
+    expect(screen.getByRole('alertdialog').textContent).toContain('It also drops 2 unfinished requests.');
+  });
+
+  it('takes a request from the box to the question, the answer and the result', async () => {
+    const app = await mountApp();
+    const terminalInput = document.createElement('textarea');
+    document.body.append(terminalInput);
+    const mine = (delivery: 'queued' | 'sent', text = 'Why?') =>
+      ({ from: 'user' as const, text, atMs: 1, queuedMs: 1, delivery });
+    const theirs = (kind: 'question' | 'done', text: string) =>
+      ({ from: 'agent' as const, text, atMs: 2, kind, by: bound });
+    ask();
+    type('Why?');
+    fireEvent.change(select(), { target: { value: 'term-1' } });
+    cmdEnter();
+    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', terminal: 'term-1' });
+    await app.push(thread([request('1', { messages: [mine('queued')], reached: false })]));
+    await act(async () => app.panels.threadRequests[0]?.resolve('1' as DecimalU64));
+    expect(field().value).toBe('');
+    act(() => terminalInput.focus());
+
+    await app.push({ ...thread([request('1', { messages: [mine('queued')], reached: false })]), hold: 'blocked' });
+    expect(summaryText()).toBe('Waiting to sendcodex is waiting for an answer in its terminal');
+    await app.push(thread([request('1', { messages: [mine('sent')] })]));
+    expect(summaryText()).toBe('Sent to codex');
+    await app.push(thread([request('1', { phase: 'working', progress: 'Reading the log', messages: [mine('sent')] })]));
+    expect(summaryText()).toBe('WorkingReading the log');
+    const asked = [mine('sent'), theirs('question', 'Which box?')];
+    await app.push(thread([request('1', { phase: 'waiting', messages: asked })]));
+    expect(summaryText()).toBe('codex asksWhich box?');
+    expect(document.activeElement).toBe(terminalInput);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show requests' }));
+    fireEvent.click(within(screen.getByTestId('thread-request')).getByRole('button', { name: 'Answer' }));
+    type('The left one');
+    cmdEnter();
+    expect(app.panels.threadRequests[1]?.request).toMatchObject({ panel: 'p1', text: 'The left one', replyTo: '1' });
+    await act(async () => app.panels.threadRequests[1]?.resolve('1' as DecimalU64));
+    expect(box()).toBeNull();
+
+    await app.push(thread([request('1', {
+      phase: 'done',
+      messages: [...asked, mine('sent', 'The left one'), theirs('done', 'Fixed.')],
+    })]));
+    expect(summaryText()).toBe('Done');
+    const row = screen.getByTestId('thread-request');
+    expect(row.textContent).toContain('Fixed.');
+    expect(within(row).queryAllByRole('button')).toHaveLength(0);
+    expect(app.panels.threadRequests).toHaveLength(2);
+    expect(app.panels.threadActions).toHaveLength(0);
+    terminalInput.remove();
+  });
+
   it('turns every button off offline, and still sends in a read-only layout', async () => {
     const app = await mountApp();
     await app.push(thread([request('1', {

@@ -512,6 +512,21 @@ fn a_send_that_names_a_terminal_counts_the_queue_as_new() {
     assert_eq!(oldest_queued(&unnamed), Some(later));
 }
 
+#[test]
+fn an_answer_that_names_a_terminal_counts_the_queue_as_new() {
+    let later = 100 + HELD_MAX_AGE_MS;
+    for (named, oldest) in [
+        (Some(agent("a")), later),
+        (Some(agent("b")), later),
+        (None, 100),
+    ] {
+        let mut thread = in_phase(RequestPhase::Waiting);
+        add_request(&mut thread, 2, "waiting", None, 100).unwrap();
+        answer_question(&mut thread, 1, "yes", named.clone(), later).unwrap();
+        assert_eq!(oldest_queued(&thread), Some(oldest), "{named:?}");
+    }
+}
+
 /// The IDs `take_prompt` picks, in order, for a prompt of at most `max` bytes.
 fn taken(thread: &Thread, max: usize) -> Vec<u64> {
     let batch = take_prompt(&mut thread.clone(), "Flow", max).unwrap();

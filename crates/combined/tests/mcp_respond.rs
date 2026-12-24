@@ -20,7 +20,7 @@ use combine_protocol::{
 };
 use combined::core::{DeliveryLimits, ResolvedCaller, LAYOUT_FILE};
 use combined::model::{AgentState, AgentStatus, TermGroup};
-use combined::testing::{FakeConfig, MemoryFileStore, WireClient, ANSWER_WAIT};
+use combined::testing::{FakeConfig, FakeSendAnswer, MemoryFileStore, WireClient, ANSWER_WAIT};
 use daemon_support::wait_until;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, ToolResult};
@@ -241,6 +241,22 @@ impl Window {
                 reply_to: None,
             }));
         self.reply(request).unwrap().unwrap()
+    }
+
+    fn send_again(&mut self, panel: &str, id: u64, terminal: &TermId) {
+        self.requests += 1;
+        let request = self.requests;
+        self.client
+            .send(&ClientMessage::PanelThreadAction(PanelThreadAction {
+                request: RequestId(request),
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                action: ThreadAction::Send {
+                    requests: vec![id],
+                    terminal: terminal.clone(),
+                },
+            }));
+        self.reply(request).unwrap();
     }
 
     fn close(&mut self, panel: &str, id: u64) {
@@ -500,6 +516,42 @@ fn an_answer_while_the_send_is_out_stays_sent() {
     rig.server.wait_delivery(|view| view.slots.is_empty());
     assert_eq!(delivery(&rig.thread(PANEL), 0), Some(ThreadDelivery::Sent));
     assert_eq!(rig.server.control.prompts().len(), 1);
+}
+
+/// The first send is still out when the agent answers and the user sends the request again to
+/// another agent: how the first send ends is nothing to the second.
+#[test]
+fn a_settled_send_that_fails_late_leaves_the_resend_alone() {
+    let rig = rig();
+    rig.user_panel(PANEL);
+    let other = rig.agent(APP);
+    rig.server.control.answer_next_send(FakeSendAnswer::Timeout);
+    let first_send = rig.server.control.hold_sends();
+    let mut wire = rig.channel(&rig.term);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    rig.server.wait_prompts(1);
+    respond(&mut wire, PANEL, &[id], "start", "");
+    window.wait(PANEL, |thread| {
+        delivery(thread, 0) == Some(ThreadDelivery::Sent)
+    });
+
+    let second_send = rig.server.control.hold_sends();
+    window.send_again(PANEL, id, &other);
+    assert_eq!(rig.server.wait_prompts(2)[1].term, other);
+    assert_eq!(rig.server.delivery().slots.len(), 2, "both sends are out");
+
+    drop(first_send);
+    rig.server.wait_delivery(|view| view.slots.len() == 1);
+    assert_eq!(
+        delivery(&rig.thread(PANEL), 0),
+        Some(ThreadDelivery::Sending)
+    );
+
+    drop(second_send);
+    rig.server.wait_delivery(|view| view.slots.is_empty());
+    assert_eq!(delivery(&rig.thread(PANEL), 0), Some(ThreadDelivery::Sent));
+    assert_eq!(rig.server.control.prompts().len(), 2);
 }
 
 #[test]

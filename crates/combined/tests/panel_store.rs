@@ -5234,6 +5234,44 @@ fn presence_follows_the_record_and_the_listings() {
     assert_eq!(rig.presence("p"), Shown);
 }
 
+/// What a listing or a read that failed left unsaid keeps a panel `Away`, never `Gone`.
+#[test]
+fn a_failed_listing_or_read_leaves_a_panel_away() {
+    use PanelPresence::{Away, Shown};
+    let gone = || StoreError::Unavailable("gone".into());
+
+    let mut rig = Rig::new();
+    rig.store.apply_change(&space(), "panels", rig.t());
+    rig.tick(rig.timing.debounce_ms);
+    rig.fx();
+    rig.store.apply_listing(&space(), Err(gone()), rig.t());
+    assert_eq!(rig.presence("x"), Away, "the listing failed");
+
+    let mut store = PanelStore::new(PanelTiming::default());
+    store.start(Millis(0));
+    store.add_space(&space(), Millis(0));
+    store.apply_listing(&space(), Ok(None), Millis(0));
+    store.apply_scratch_listing(Err(gone()), Millis(0));
+    assert_eq!(
+        store.presence(&space(), "x"),
+        Away,
+        "the scratch listing failed"
+    );
+
+    // A live panel whose file can't be read now.
+    let mut rig = Rig::with_folders(&[("p", "one")]);
+    assert_eq!(rig.presence("p"), Shown);
+    rig.outside("panels/p/panel.json");
+    rig.store.apply_read(
+        &at("p"),
+        "panel.json",
+        PanelRead::Failed("denied".to_owned()),
+        rig.t(),
+        &mut rig.ids,
+    );
+    assert_eq!(rig.presence("p"), Away, "unread");
+}
+
 #[test]
 fn a_final_scratch_end_is_told_once() {
     let told = [(space(), "x".to_owned())];
