@@ -56,11 +56,14 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 A space can hold up to 16 layout tabs, each with its own split layout of tiles. They sit above the tiles.
 
 - **Add:** the **+** after the tabs (**+ New tab** while there is one), or **New tab** in the command palette.
-- **Switch:** click a tab, or press `Enter` or `Space` on it. As a click on a space does, this puts the keyboard in the tab's focused terminal and takes its input. **Go to tab** in the command palette switches without doing either.
+- **Switch:** click a tab, or press `Enter` or `Space` on it. As a click on a space does, this puts the keyboard in the tab's focused terminal and takes its input. **Go to tab** in the command palette switches without doing either. `Cmd+Shift+[` and `Cmd+Shift+]` step to the previous and next tab; a step never takes a terminal from another viewer.
+- **Reorder:** drag a tab along the strip, or press `Alt+←` or `Alt+→` on it.
 - **Rename:** double-click a tab, press `F2` on it, or choose **Rename tab…** in the palette. An empty name returns it to **Tab N**.
 - **Close:** the tab's **×**, `Delete` on it, or **Close tab…** in the palette. Combine asks first if the tab holds a panel or a pinned terminal. Panels can be shown again from the palette and terminals keep running. The tab goes away in every window that shows the space.
 
 The tabs are shared by every window on the space; which one a window shows is its own.
+
+When an agent adds a panel to a tab you aren't looking at, the tab says **new** until you show it. Combine doesn't switch to it. If there are more tabs than fit, the `‹` and `›` arrows scroll to the others.
 
 ## Panels
 
@@ -328,6 +331,8 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Layout tabs** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Move along the tabs, then show one |
 | **Layout tabs** | `F2`, `Delete` or `Backspace` | Rename or close the focused tab |
+| **Layout tabs** | `Alt+←` / `Alt+→` | Move the focused tab |
+| **App** | `Cmd+Shift+[` / `Cmd+Shift+]` (macOS) | Previous / next layout tab |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
 | **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables, type-ahead also matches the first visible text column; in View lists, the first text in each item) |
 | **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |

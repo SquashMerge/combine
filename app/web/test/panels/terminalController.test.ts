@@ -2750,3 +2750,82 @@ describe('terminalController Ctrl+V', () => {
     expect(t.typed()).toEqual([]);
   });
 });
+
+describe('terminalController a request that takes no input (#289)', () => {
+  beforeEach(() => {
+    vi.spyOn(document, 'hasFocus').mockImplementation(() => true);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const step = () => new FocusRequest(undefined, undefined, undefined, false);
+  const claims = (t: Rig) => t.stream().commands('requestOwnership');
+
+  /** Shown, sized and attaching, in the focused tile. */
+  async function attaching(t: Rig): Promise<void> {
+    t.controller.setContainerSize(800, 340);
+    t.controller.setFocused(true);
+    await t.open();
+    t.controller.setVisible(true);
+  }
+
+  async function started(t: Rig): Promise<void> {
+    t.stream().emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+  }
+
+  it('with no owner, waits for the conditional claim and takes the focus once it is granted', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = step();
+    t.controller.requestFocus(request);
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, null));
+    await started(t);
+    expect(claims(t)).toEqual([{ op: 'requestOwnership', attachment: '7', ifVacant: '1' }]);
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(request.pending).toBe(true);
+    t.stream().emit(ownershipEvent(7, 2, 7));
+    expect(t.fake.instances[0]?.focused).toBe(true);
+    expect(request.pending).toBe(false);
+  });
+
+  it('owned by this viewer before the instance exists, the new instance takes it', async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(step());
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, 7));
+    await started(t);
+    expect(t.fake.instances[0]?.focused).toBe(true);
+  });
+
+  it('owned by another viewer, ends: no claim, no focus, even once the terminal is free', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = step();
+    t.controller.requestFocus(request);
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(request.pending).toBe(false);
+    await started(t);
+    t.stream().emit(ownershipEvent(7, 5, 7));
+    expect(claims(t)).toEqual([]);
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toEqual([]);
+  });
+
+  it('a live instance takes it at once when this viewer owns the terminal, and not otherwise', async () => {
+    for (const owner of [7, 9]) {
+      const t = rig();
+      await t.goLive();
+      t.stream().emit(ownershipEvent(7, 2, owner));
+      const request = step();
+      t.controller.requestFocus(request);
+      expect(t.fake.instances[0]?.focused).toBe(owner === 7);
+      expect(request.pending).toBe(false);
+      expect(claims(t)).toEqual([]);
+    }
+  });
+});

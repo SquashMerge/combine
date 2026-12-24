@@ -592,7 +592,8 @@ button[aria-current="true"] .read-only {
 .layout-tab-wrap {
   flex: 0 1 auto;
   box-sizing: border-box;
-  min-width: 72px;
+  /* "Tab 16" in the shown tab's bold, beside its close button. */
+  min-width: 80px;
   max-width: 200px;
   height: 24px;
   border: 1px solid transparent;
@@ -611,6 +612,7 @@ button[aria-current="true"] .read-only {
 .layout-tab {
   flex: 1 1 auto;
   justify-content: flex-start;
+  gap: 4px;
   min-width: 0;
   min-height: 0;
   height: 22px;
@@ -625,6 +627,12 @@ button[aria-current="true"] .read-only {
 }
 
 .layout-tab[aria-selected="true"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.layout-tab-mark {
+  flex: none;
   color: var(--text);
   font-weight: 600;
 }
@@ -654,6 +662,25 @@ button[aria-current="true"] .read-only {
   background: var(--ink);
   font-size: 12px;
   line-height: 18px;
+}
+
+/* One width with and without "new", so that a mark never narrows the list. */
+.layout-tab-arrow {
+  flex: none;
+  gap: 4px;
+  width: 44px;
+  min-height: 24px;
+  padding: 0;
+}
+
+/* Read out and not seen. */
+.visually-hidden {
+  position: absolute;
+  overflow: hidden;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  white-space: nowrap;
 }
 
 .layout-tab-add {

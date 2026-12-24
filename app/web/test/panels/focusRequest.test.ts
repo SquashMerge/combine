@@ -113,3 +113,13 @@ describe('FocusRequest (#295)', () => {
     expect(request.claim(host)).toBe(false);
   });
 });
+
+describe('FocusRequest: taking input (#289)', () => {
+  it('takes input unless made not to', () => {
+    const request = new FocusRequest();
+    const step = new FocusRequest(undefined, undefined, undefined, false);
+    expect([request.takesInput, step.takesInput]).toEqual([true, false]);
+    request.cancel();
+    step.cancel();
+  });
+});

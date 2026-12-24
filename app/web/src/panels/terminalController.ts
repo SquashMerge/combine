@@ -223,6 +223,9 @@ export class TerminalController {
    * The same choice takes input (#311) for the same attach, at its first `ownership`, if another
    * viewer has it then, while the request still stands or took the focus. A live instance's choice
    * takes input only once it has taken the focus.
+   *
+   * A request that takes no input (#289) waits to learn who owns the terminal (see
+   * `focusIfOwned`), and ends the earlier choice this panel holds.
    */
   requestFocus(request: FocusRequest): void {
     if (this.focusRequest !== request) this.focusRequest?.cancel();
@@ -234,6 +237,17 @@ export class TerminalController {
       return;
     }
     this.focusRequest = request;
+    if (!request.takesInput) {
+      this.dropSelection();
+      if (phase === 'ended') {
+        this.abandonFocusRequest();
+        return;
+      }
+      const attached = phase === 'attaching' || phase === 'live' || phase === 'resuming';
+      this.focusAttach = attached ? this.attaches : this.attaches + 1;
+      this.focusIfOwned();
+      return;
+    }
     if (this.adapter !== null) {
       this.dropSelection();
       if (this.takeRequestedFocus()) this.selectInput(request);
@@ -498,7 +512,8 @@ export class TerminalController {
       this.adapter?.dispose();
       this.adapter = this.options.createAdapter(this.host, size, this.callbacks(token), this.look);
       if (hadFocus && !this.focusBlocked() && epoch === focusEpochs.get(document)) this.refocus(token, epoch);
-      this.takeRequestedFocus();
+      if (this.focusRequest?.takesInput === false) this.focusIfOwned();
+      else this.takeRequestedFocus();
       this.dispatch({ kind: 'applied', cursor });
     });
   }
@@ -552,6 +567,17 @@ export class TerminalController {
     return false;
   }
 
+  /**
+   * For a request that takes no input: the instance takes the focus once this viewer owns the
+   * terminal, and the request ends when another viewer does. DOM focus on another viewer's
+   * terminal would take it. With no owner yet it waits, for the focused tile's conditional claim.
+   */
+  private focusIfOwned(): void {
+    if (this.focusRequest === null || this.focusRequest.takesInput) return;
+    if (this.view.ownership === 'other') this.abandonFocusRequest();
+    else if (this.view.ownership === 'self' && this.adapter !== null) this.takeRequestedFocus();
+  }
+
   /** The machine holds the user's choice to take input at its attach's first `ownership` (#311). */
   private selectInput(request: FocusRequest): void {
     this.selectRequest = request;
@@ -586,7 +612,9 @@ export class TerminalController {
     const dropped = input.kind === 'event' && input.event.type === 'connection' && !this.view.connected;
     if (dropped || input.kind === 'streamFailed' || input.kind === 'hide' || this.view.phase === 'ended') {
       this.abandonFocusRequest();
+      return;
     }
+    this.focusIfOwned();
   }
 
   private abandonFocusRequest(): void {

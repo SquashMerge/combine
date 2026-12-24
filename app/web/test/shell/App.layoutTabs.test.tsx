@@ -6,7 +6,9 @@ import { type ClientSpaceState, type ClientState, defaultClientState, emptySpace
 import type { BackendView, HostsSnapshot, TerminalSummary } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
-import type { DetailView, PanelResultContent, PanelSummary, SpacePlugins } from '../../src/model/panels';
+import {
+  type ClosedPanel, type DetailView, PanelRequestError, type PanelResultContent, type PanelSummary, type SpacePlugins,
+} from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { ACTIVE_TERMINAL_TAB, terminalTabId } from '../../src/model/terminalTabs';
 import '../../src/renderers/records/render';
@@ -99,7 +101,11 @@ async function mountApp({
   state = stored(),
   panels = new MemoryPanelPort(),
   summaries = PANELS,
-}: { tabs?: LayoutTab[]; state?: ClientState; panels?: MemoryPanelPort; summaries?: PanelSummary[] } = {}) {
+  closedPanels = [],
+}: {
+  tabs?: LayoutTab[]; state?: ClientState; panels?: MemoryPanelPort; summaries?: PanelSummary[];
+  closedPanels?: ClosedPanel[];
+} = {}) {
   panels.autoAnswer((panel) => ({
     space: ALPHA, id: panel, revision: '1' as DecimalU64, renderer: 'markdown', source: `# ${panel}`, state: 'validated',
     error: null,
@@ -134,10 +140,18 @@ async function mountApp({
   act(() => layoutPort.push(HOST_A, layoutOf(tabs)));
   act(() => panels.emit({
     kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: watch,
-    list: { space: ALPHA, panels: summaries, closedPanels: [], skipped: [], error: null },
+    list: { space: ALPHA, panels: summaries, closedPanels, skipped: [], error: null },
   }));
   await act(async () => {});
-  return { hostsPort, layoutPort, terminalPort, clientStatePort, spawnPort, panels, fake };
+  /** The panel list again, as the newest watch is answered. */
+  const list = async (next: PanelSummary[]) => {
+    act(() => panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: watch,
+      list: { space: ALPHA, panels: next, closedPanels: [], skipped: [], error: null },
+    }));
+    await act(async () => {});
+  };
+  return { hostsPort, layoutPort, terminalPort, clientStatePort, spawnPort, panels, fake, list };
 }
 
 type Mounted = Awaited<ReturnType<typeof mountApp>>;
@@ -643,7 +657,7 @@ describe('App layout tabs: a detail popup still pending', () => {
   }];
 
   /** A records panel in `main`, with a row clicked and its popup not yet open. */
-  async function clickRow() {
+  async function clickRow(beforeClick: () => Promise<void> = async () => {}, arms = 1) {
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(120);
@@ -663,9 +677,10 @@ describe('App layout tabs: a detail popup still pending', () => {
     await waitFor(() => expect(panels.kindSends).toHaveLength(1));
     await act(async () => panels.kindSends[0]!.resolve(kind));
     const row = (await screen.findByText(record.title)).closest<HTMLElement>('[role="row"], [role="listitem"]')!;
+    await beforeClick();
     fireEvent.click(row);
     await act(async () => {});
-    expect(owners).toHaveLength(1);
+    expect(owners).toHaveLength(arms);
     return { app, owner: owners[0] as HeldDetail };
   }
 
@@ -681,9 +696,24 @@ describe('App layout tabs: a detail popup still pending', () => {
     expect(screen.queryByTestId('detail-modal')).not.toBeNull();
   });
 
+  it('arms no popup for a row behind the close question of a tab', async () => {
+    await clickRow(async () => {
+      await press(closeTabButton('Tab 1'));
+      expect(question()).not.toBeNull();
+    }, 0);
+  });
+
   it('never opens after a palette switch', async () => {
     const { app, owner } = await clickRow();
     await goToTab('Tab 2');
+    await answer(app, owner);
+    expect(screen.queryByTestId('detail-modal')).toBeNull();
+  });
+
+  it('never opens after a shortcut step', async () => {
+    const { app, owner } = await clickRow();
+    fireEvent.keyDown(window, { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true });
+    await act(async () => {});
     await answer(app, owner);
     expect(screen.queryByTestId('detail-modal')).toBeNull();
   });
@@ -879,6 +909,33 @@ describe('App layout tabs: the strip', () => {
     input.remove();
   });
 
+  it('closing a tab between two others leaves the focus in a field outside', async () => {
+    const other = layoutTab('lt-5', tile('n5'), 'Other');
+    const app = await mountApp({ tabs: [MAIN, layoutTab('lt-2', tile('n1'), 'Empty'), other] });
+    const input = fieldOutsideTiles();
+    await press(closeTabButton('Empty'));
+    await reply(app, [MAIN, other]);
+    expect(document.activeElement).toBe(input);
+    input.remove();
+  });
+
+  it('the close question keeps the palette shut', async () => {
+    await mountApp();
+    await press(closeTabButton('Review'));
+    openPalette();
+    expect(document.querySelector('.palette-backdrop')).toBeNull();
+    expect(question()).not.toBeNull();
+  });
+
+  it('the close question ends, with nothing sent, when the layout turns read-only', async () => {
+    const app = await mountApp();
+    await press(closeTabButton('Review'));
+    expect(question()).not.toBeNull();
+    await push(app, TWO, '2', { readOnly: true });
+    expect(question()).toBeNull();
+    expect(mutations(app)).toEqual([]);
+  });
+
   it('a refused tab change says which, in the action error', async () => {
     const app = await mountApp({ tabs: [MAIN, layoutTab('lt-2', tile('n1'))] });
     await press(closeTabButton('Tab 2'));
@@ -968,6 +1025,19 @@ describe('App layout tabs: the strip', () => {
       expect(stripTab('Tab 3').getAttribute('aria-selected')).toBe('false');
       expect(written(app)?.shownTab).toBe('lt-1');
     }
+  });
+
+  it('a new tab takes no focus after a later choice that has not moved it yet', async () => {
+    const app = await mountApp({ tabs: [MAIN] });
+    await press(newTabButton());
+    const tab = added(app);
+    const focus = document.activeElement;
+    // A rail terminal not yet in a tile: the choice is made, and its focus waits for the pin.
+    await press(document.querySelector('[data-term-id="term-2"] button') as Element);
+    expect(document.activeElement).toBe(focus);
+    await reply(app, [MAIN, tab]);
+    expect(stripTab('Tab 2').getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(focus);
   });
 
   it('a new tab is shown but takes no focus the user moved elsewhere', async () => {
@@ -1118,5 +1188,299 @@ describe('App layout tabs: the strip', () => {
     await beta([layoutTab('main', tile('b1')), layoutTab('lt-9', tile('b2'))], '1');
     await beta([layoutTab('lt-9', tile('b2'))], '2');
     expect(notices()).toEqual(['Tab 1 was closed in another window or by a file change. Showing Tab 1.']);
+  });
+});
+
+/** Cmd+Shift+] or [, as WebKit reports it: the shifted character, and the physical key. */
+const step = (by: 1 | -1, init: object = {}) =>
+  fireEvent.keyDown(window, {
+    key: by === 1 ? '}' : '{', code: by === 1 ? 'BracketRight' : 'BracketLeft', metaKey: true, shiftKey: true, ...init,
+  });
+
+describe('App layout tabs: stepping with the shortcuts', () => {
+  const TERMS = [layoutTab('main', tile('t1', [pin('term-1')])), layoutTab('lt-1', tile('r1', [pin('term-2')]), 'Review')];
+  const sent = (stream: MemoryTerminalStream, op: string) => stream.sent.filter((command) => command.op === op);
+
+  it('steps both ways, wraps, and acts once for a held key', async () => {
+    const empty = layoutTab('lt-2', tile('n1'), 'Empty');
+    await mountApp({ tabs: [MAIN, REVIEW, empty] });
+    expect(step(-1)).toBe(false);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['n1']);
+    expect(document.activeElement).toBe(stripTab('Empty'));
+    step(1);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    expect(step(1, { repeat: true })).toBe(false);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+  });
+
+  it('keeps the tab while the palette, a rename or a question is open', async () => {
+    await mountApp();
+    openPalette();
+    step(1);
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    fireEvent.keyDown(stripTab('Review'), { key: 'F2' });
+    await act(async () => {});
+    step(1);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    fireEvent.keyDown(renameField()!, { key: 'Escape' });
+    await act(async () => {});
+    await press(closeTabButton('Review'));
+    expect(question()).not.toBeNull();
+    step(1);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+  });
+
+  it('focuses the label, then the terminal once this viewer has claimed it from nobody', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const app = await mountApp({ tabs: TERMS });
+    await goLive(await streams(app, 1), 7);
+    step(1);
+    await act(async () => {});
+    const second = await streams(app, 2);
+    sizeTerminals();
+    act(() => {
+      second.emit(attachedEvent(1, 8));
+      second.emit(ownershipEvent(8, 4, null));
+      second.emit(startedEvent(cursor(8, 1, 0)));
+    });
+    await act(async () => {});
+    expect(document.activeElement).toBe(stripTab('Review'));
+    expect(app.fake.instances.at(-1)?.focused).toBe(false);
+    expect(sent(second, 'requestOwnership')).toEqual([{ op: 'requestOwnership', attachment: '8', ifVacant: '4' }]);
+    act(() => second.emit(ownershipEvent(8, 5, 8)));
+    await act(async () => {});
+    expect(app.fake.instances.at(-1)?.focused).toBe(true);
+  });
+
+  it('leaves the focus on the label of a tab whose terminal another viewer holds, and takes nothing', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const app = await mountApp({ tabs: TERMS });
+    await goLive(await streams(app, 1), 7);
+    step(1);
+    await act(async () => {});
+    const second = await streams(app, 2);
+    await goLive(second, 8, 99);
+    expect(document.activeElement).toBe(stripTab('Review'));
+    expect(app.fake.instances.at(-1)?.focused).toBe(false);
+    expect(sent(second, 'requestOwnership')).toEqual([]);
+    expect(sent(second, 'focus')).toEqual([]);
+  });
+
+  it('keeps the tab while Settings is open', async () => {
+    await mountApp();
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
+    await act(async () => {});
+    expect(screen.queryByRole('dialog')).not.toBeNull();
+    step(1);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+  });
+
+  it('keeps the tab while a tab is dragged', async () => {
+    await mountApp();
+    const at = (x: number) => ({ pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 0 });
+    fireEvent.pointerDown(stripTab('Tab 1'), at(0));
+    fireEvent.pointerMove(stripTab('Tab 1'), at(50));
+    expect(document.querySelector('[data-dragging="true"]')).not.toBeNull();
+    step(1);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+  });
+});
+
+describe('App layout tabs: reordering', () => {
+  const moveRight = (name: string) => fireEvent.keyDown(stripTab(name), { key: 'ArrowRight', altKey: true });
+  const announced = () => document.querySelector('[aria-live="polite"]')?.textContent;
+
+  it('sends one move at a time, keeps the focus on the moved tab and says its place', async () => {
+    const app = await mountApp();
+    act(() => stripTab('Tab 1').focus());
+    moveRight('Tab 1');
+    moveRight('Tab 1');
+    expect(mutations(app)).toEqual([[{ op: 'move_tab', tab: 'main', index: 1 }]]);
+    await reply(app, [REVIEW, MAIN]);
+    // The second press was dropped, not queued behind the first.
+    expect(mutations(app)).toHaveLength(1);
+    expect(document.activeElement).toBe(stripTab('Tab 2'));
+    expect(announced()).toBe('Tab 1 moved to place 2 of 2');
+  });
+
+  it('says which tab a refused move was', async () => {
+    const app = await mountApp();
+    moveRight('Tab 1');
+    const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+    act(() => app.layoutPort.emit({
+      kind: 'error', hostId: HOST_A, request: String(request) as DecimalU64, code: 'invalid_request', message: 'no',
+    }));
+    await act(async () => {});
+    expect(document.querySelector('.panel-action-error')?.textContent).toBe("Couldn't move Tab 1: no");
+  });
+
+  it('drops another tab\'s move while one is unanswered', async () => {
+    const other = layoutTab('lt-5', tile('n5'), 'Other');
+    const app = await mountApp({ tabs: [MAIN, REVIEW, other] });
+    moveRight('Tab 1');
+    fireEvent.keyDown(stripTab('Other'), { key: 'ArrowLeft', altKey: true });
+    await reply(app, [REVIEW, MAIN, other]);
+    expect(mutations(app)).toHaveLength(1);
+    expect(document.querySelector('.panel-action-error')).toBeNull();
+  });
+
+  it('sends another move after a refused one', async () => {
+    const app = await mountApp();
+    moveRight('Tab 1');
+    const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+    act(() => app.layoutPort.emit({
+      kind: 'error', hostId: HOST_A, request: String(request) as DecimalU64, code: 'invalid_request', message: 'no',
+    }));
+    await act(async () => {});
+    moveRight('Tab 1');
+    await act(async () => {});
+    expect(mutations(app)).toHaveLength(2);
+  });
+});
+
+describe('App layout tabs: the mark', () => {
+  const byAgent: PanelSummary = { ...summary('p9'), createdBy: { type: 'agent', slot: null } };
+  const placed = [MAIN, layoutTab('lt-1', split(tile('r1', ['p3']), tile('r2', ['p9']), 0.75), 'Review')];
+  const reviewTab = () => screen.getByRole('tab', { name: /Review/ });
+
+  it('marks a hidden tab an agent places into, without switching or moving the focus', async () => {
+    const app = await mountApp({ summaries: [...PANELS, byAgent] });
+    const input = fieldOutsideTiles();
+    expect(reviewTab().textContent).toBe('Review');
+    await push(app, placed);
+    expect(reviewTab().textContent).toBe('Review new');
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    expect(document.activeElement).toBe(input);
+    expect(document.querySelector('[aria-live="polite"]')?.textContent).toBe('An agent added a panel to Review');
+    input.remove();
+    await press(reviewTab());
+    expect(reviewTab().textContent).toBe('Review');
+  });
+
+  it('showing a marked tab offline clears its mark', async () => {
+    const app = await mountApp({ summaries: [...PANELS, byAgent] });
+    await push(app, placed);
+    expect(reviewTab().textContent).toBe('Review new');
+    await goOffline(app);
+    await press(reviewTab());
+    await press(stripTab('Tab 1'));
+    expect(reviewTab().textContent).toBe('Review');
+  });
+});
+
+describe('App layout tabs: what is said and what counts as placed here', () => {
+  const byAgent: PanelSummary = { ...summary('p9'), createdBy: { type: 'agent', slot: null } };
+  const inReview = [MAIN, layoutTab('lt-1', split(tile('r1', ['p3']), tile('r2', ['p9']), 0.75), 'Review')];
+  const inMain = [layoutTab('main', split(tile('t1', ['p1']), tile('t2', ['p2', 'p9']), 0.25)), REVIEW];
+  const announced = () => document.querySelector('[aria-live="polite"]')?.textContent;
+  const tabNamed = (name: RegExp) => within(strip()).getByRole('tab', { name });
+
+  it('says nothing again on returning to a space', async () => {
+    const app = await mountApp({ summaries: [...PANELS, byAgent] });
+    await push(app, inReview);
+    expect(announced()).toBe('An agent added a panel to Review');
+    const select = async (name: string, watches: number) => {
+      await press(screen.getByRole('button', { name }));
+      await waitFor(() => expect(app.layoutPort.calls.filter((call) => call.kind === 'watch')).toHaveLength(watches));
+    };
+    await select('beta', 2);
+    act(() => app.layoutPort.push(HOST_A, { ...layoutOf([layoutTab('main', tile('b1'))]), space: BETA }));
+    await select('alpha', 3);
+    await push(app, inReview, '3');
+    expect(announced()).toBe('');
+    await app.list([...PANELS, byAgent]);
+    expect(tabNamed(/Review/).textContent).toBe('Review new');
+    expect(announced()).toBe('');
+  });
+
+  it('a second move that reads the same is said again', async () => {
+    const app = await mountApp();
+    const moveRight = () => fireEvent.keyDown(stripTab('Tab 1'), { key: 'ArrowRight', altKey: true });
+    moveRight();
+    await reply(app, [REVIEW, MAIN]);
+    await push(app, TWO, '3');
+    expect(announced()).toBe('Tab 1 moved to place 2 of 2');
+    moveRight();
+    await act(async () => {});
+    expect(announced()).toBe('');
+  });
+
+  it('a panel this window shows is not marked, and one whose placing is refused is', async () => {
+    for (const refused of [false, true]) {
+      const app = await mountApp({ summaries: [...PANELS, byAgent] });
+      openPalette();
+      await choose('p9');
+      if (refused) {
+        const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+        act(() => app.layoutPort.emit({
+          kind: 'error', hostId: HOST_A, request: String(request) as DecimalU64, code: 'invalid_request', message: 'no',
+        }));
+        await push(app, inReview);
+        expect(tabNamed(/Review/).textContent).toBe('Review new');
+      } else {
+        await press(stripTab('Review'));
+        await push(app, inMain);
+        expect(tabNamed(/Tab 1/).textContent).toBe('Tab 1');
+      }
+      cleanup();
+    }
+  });
+
+  it('a panel this window reopens is not marked, and one whose reopen fails is', async () => {
+    for (const refused of [false, true]) {
+      const app = await mountApp({ closedPanels: [{ id: 'p9', title: null, renderer: 'markdown' }] });
+      openPalette();
+      await choose('p9');
+      const [action] = app.panels.actions;
+      expect(action?.kind).toBe('reopen');
+      if (refused) await act(async () => action!.reject(new PanelRequestError(null, 'no')));
+      else await press(stripTab('Review'));
+      if (refused) await push(app, inReview);
+      else await push(app, inMain);
+      await app.list([...PANELS, byAgent]);
+      const [name, text] = refused ? [/Review/, 'Review new'] as const : [/Tab 1/, 'Tab 1'] as const;
+      expect(tabNamed(name).textContent).toBe(text);
+      cleanup();
+    }
+  });
+
+  it('a switch clears what was said', async () => {
+    const app = await mountApp();
+    fireEvent.keyDown(stripTab('Tab 1'), { key: 'ArrowRight', altKey: true });
+    await reply(app, [REVIEW, MAIN]);
+    expect(announced()).toBe('Tab 1 moved to place 2 of 2');
+    step(1);
+    await act(async () => {});
+    expect(announced()).toBe('');
+  });
+
+  it('a panel placed here once, gone, then placed elsewhere by an agent is marked', async () => {
+    const app = await mountApp({ summaries: [...PANELS, byAgent] });
+    openPalette();
+    await choose('p9');
+    await reply(app, inMain);
+    await push(app, TWO, '3');
+    await push(app, inReview, '4');
+    expect(tabNamed(/Review/).textContent).toBe('Review new');
+  });
+
+  it('a panel pinned from the records modal is not marked', async () => {
+    const scratch: PanelSummary = { ...byAgent, renderer: 'records', lifetime: 'scratch' };
+    const app = await mountApp({ summaries: [...PANELS, scratch] });
+    await press(screen.getByRole('button', { name: 'Pin' }));
+    await act(async () => app.panels.actions[0]!.resolve());
+    expect(mutations(app)).toHaveLength(1);
+    await press(stripTab('Review'));
+    await push(app, inMain);
+    expect(tabNamed(/Tab 1/).textContent).toBe('Tab 1');
   });
 });

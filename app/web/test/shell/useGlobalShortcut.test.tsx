@@ -130,3 +130,23 @@ describe('useGlobalShortcut on Linux', () => {
     expect(onTrigger).toHaveBeenCalledOnce();
   });
 });
+
+describe('useGlobalShortcut with Shift and a physical key (#289)', () => {
+  function Bracket({ onTrigger }: { onTrigger: () => void }) {
+    useGlobalShortcut('BracketLeft', onTrigger, { shift: true, code: true });
+    return null;
+  }
+
+  it('matches by position with Shift, once per press', () => {
+    const onTrigger = vi.fn();
+    render(<Bracket onTrigger={onTrigger} />);
+    const press = (init: object) =>
+      fireEvent.keyDown(window, { key: '{', code: 'BracketLeft', metaKey: true, shiftKey: true, ...init });
+    expect(press({ shiftKey: false })).toBe(true);
+    expect(press({ code: 'BracketRight' })).toBe(true);
+    expect(press({ altKey: true })).toBe(true);
+    expect(press({})).toBe(false);
+    expect(press({ repeat: true })).toBe(false);
+    expect(onTrigger).toHaveBeenCalledOnce();
+  });
+});

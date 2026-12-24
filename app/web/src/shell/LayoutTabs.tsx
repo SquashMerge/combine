@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { KeyboardEvent, RefObject } from 'react';
 import { type LayoutTab, MAX_LAYOUT_TABS } from '../model/layout';
 import { clipTabName, layoutTabLabel } from '../model/layoutTabs';
 import type { CloseOpener } from './closeQuestion';
+import { useLayoutTabDrag } from './useLayoutTabDrag';
 
 /** The ID of the shown tab's label, and of the tree it labels. */
 export const SHOWN_TAB_ID = 'layout-tab-shown';
@@ -97,6 +98,86 @@ function RenameField({ name, place, onDone }: RenameFieldProps) {
   );
 }
 
+/** How far an arrow scrolls at least: the narrowest tab. */
+const MIN_SCROLL_PX = 80;
+
+/** The tabs out of view on each side of the list, and whether a marked one is among them. */
+interface Hidden {
+  earlier: boolean;
+  later: boolean;
+  earlierNew: boolean;
+  laterNew: boolean;
+}
+
+const NONE_HIDDEN: Hidden = { earlier: false, later: false, earlierNew: false, laterNew: false };
+
+function hiddenIn(list: HTMLElement): Hidden {
+  const box = list.getBoundingClientRect();
+  const marked = [...list.querySelectorAll<HTMLElement>('[data-marked]')].map((tab) => tab.getBoundingClientRect());
+  // Half a pixel of rounding is no hidden tab.
+  return {
+    earlier: list.scrollLeft > 1,
+    later: list.scrollLeft + list.clientWidth < list.scrollWidth - 1,
+    earlierNew: marked.some((rect) => rect.left < box.left - 1),
+    laterNew: marked.some((rect) => rect.right > box.right + 1),
+  };
+}
+
+/** Which tabs are scrolled out of view, measured as the list is drawn, scrolled or resized. */
+function useHiddenTabs(list: RefObject<HTMLDivElement | null>, tabbed: boolean): [Hidden, () => void] {
+  const [hidden, setHidden] = useState(NONE_HIDDEN);
+  const measure = (): void => {
+    const next = list.current === null ? NONE_HIDDEN : hiddenIn(list.current);
+    setHidden((shown) =>
+      (Object.keys(next) as (keyof Hidden)[]).every((key) => next[key] === shown[key]) ? shown : next,
+    );
+  };
+  const latest = useRef(measure);
+  latest.current = measure;
+  useLayoutEffect(() => latest.current());
+  useEffect(() => {
+    if (list.current === null || typeof ResizeObserver !== 'function') return;
+    const observer = new ResizeObserver(() => latest.current());
+    observer.observe(list.current);
+    return () => observer.disconnect();
+  }, [list, tabbed]);
+  return [hidden, measure];
+}
+
+interface ArrowProps {
+  side: 'earlier' | 'later';
+  /** No tab is out of view on this side: the arrow keeps its room, unseen. */
+  idle: boolean;
+  marked: boolean;
+  list: RefObject<HTMLDivElement | null>;
+}
+
+/** Scrolls the strip to tabs out of view. It switches nothing and takes no focus. */
+function Arrow({ side, idle, marked, list }: ArrowProps) {
+  const name = `Show ${side} tabs`;
+  return (
+    <button
+      type="button"
+      className="layout-tab-arrow"
+      tabIndex={-1}
+      aria-label={name}
+      title={name}
+      style={idle ? { visibility: 'hidden' } : undefined}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => {
+        const element = list.current;
+        if (element === null) return;
+        const step = Math.max(element.clientWidth / 2, MIN_SCROLL_PX);
+        element.scrollLeft += side === 'earlier' ? -step : step;
+      }}
+    >
+      {side === 'earlier' && '‹'}
+      {marked && <span className="layout-tab-mark">new</span>}
+      {side === 'later' && '›'}
+    </button>
+  );
+}
+
 interface LayoutTabsProps {
   tabs: readonly LayoutTab[];
   shown: string;
@@ -106,6 +187,12 @@ interface LayoutTabsProps {
   renaming: string | null;
   /** A sent name is still unanswered: the tabs stay, so a first name doesn't blink them away. */
   keepTabs?: boolean;
+  /** The tabs where an agent has added a panel the user hasn't seen. */
+  marked?: ReadonlySet<string> | undefined;
+  /** What the polite live region says. */
+  announcement?: string;
+  /** Moves the tab to the index, while the tabs are in `order`. */
+  onMove: (tab: string, index: number, order: readonly string[]) => void;
   onChoose: (tab: string) => void;
   onAdd: () => void;
   onRename: (tab: string) => void;
@@ -123,6 +210,9 @@ export function LayoutTabs({
   lockedTitle,
   renaming,
   keepTabs = false,
+  marked,
+  announcement = '',
+  onMove,
   onChoose,
   onAdd,
   onRename,
@@ -131,24 +221,55 @@ export function LayoutTabs({
 }: LayoutTabsProps) {
   const [focused, setFocused] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
+  const strip = useRef<HTMLDivElement>(null);
   const locked = lockedTitle !== undefined;
+  const ids = tabs.map((tab) => tab.id);
+  const movable = !locked && tabs.length > 1;
+  const { drag, handle, swallowClick } = useLayoutTabDrag({
+    strip,
+    list,
+    ids,
+    enabled: movable && renaming === null,
+    onDrop: onMove,
+  });
+  // Moving a tab's element takes the focus it holds, so a reorder gives it back.
+  const order = ids.join('\n');
+  const holding = list.current?.contains(document.activeElement) === true ? (document.activeElement as HTMLElement) : null;
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (holding?.isConnected === true && (active === null || active === document.body)) holding.focus();
+  }, [order]);
   // The one tab the Tab key reaches: the focused one while the focus is in the strip.
   const stop = focused !== null && tabs.some((tab) => tab.id === focused) ? focused : shown;
 
+  const full = tabs.length >= MAX_LAYOUT_TABS;
+  const addTitle = lockedTitle ?? (full ? FULL_TITLE : 'New tab');
+  const tabbed = keepTabs || showsTabs(tabs, renaming);
+  const [hidden, measure] = useHiddenTabs(list, tabbed);
+  // Both arrows keep their room while either side has tabs out of view, so scrolling never resizes
+  // the list.
+  const overflowing = tabbed && (hidden.earlier || hidden.later);
+
+  // Not on which arrow shows: that changes as the user scrolls, which this would undo.
   useEffect(() => {
     const label = [...(list.current?.querySelectorAll<HTMLElement>('[data-layout-tab]') ?? [])]
       .find((element) => element.dataset.layoutTab === stop);
     // jsdom has no scrolling.
     label?.parentElement?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [stop, tabs.length]);
-
-  const full = tabs.length >= MAX_LAYOUT_TABS;
-  const addTitle = lockedTitle ?? (full ? FULL_TITLE : 'New tab');
-  const tabbed = keepTabs || showsTabs(tabs, renaming);
+  }, [stop, order, overflowing]);
 
   function onLabelKey(event: KeyboardEvent, tab: string, index: number): void {
     ignoreRepeatedEnter(event);
     if (event.defaultPrevented) return;
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+      if (step === undefined) return;
+      event.preventDefault();
+      const to = index + step;
+      // One press, one move: a repeat would be planned on the order before the last one.
+      if (movable && !event.repeat && to >= 0 && to < tabs.length) onMove(tab, to, ids);
+      return;
+    }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const to = {
       ArrowLeft: (index + tabs.length - 1) % tabs.length,
@@ -170,13 +291,15 @@ export function LayoutTabs({
   }
 
   return (
-    <div className="layout-tabs" data-single={tabbed ? undefined : 'true'}>
+    <div ref={strip} className="layout-tabs" data-single={tabbed ? undefined : 'true'}>
+      {overflowing && <Arrow side="earlier" idle={!hidden.earlier} marked={hidden.earlierNew} list={list} />}
       {tabbed && (
         <div
           ref={list}
           className="layout-tab-list"
           role="tablist"
           aria-label="Tabs of this space"
+          onScroll={measure}
           onBlur={(event) => {
             if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null);
           }}
@@ -184,8 +307,15 @@ export function LayoutTabs({
           {tabs.map((tab, index) => {
             const label = layoutTabLabel(tab, index);
             const selected = tab.id === shown;
+            const isNew = marked?.has(tab.id) === true;
             return (
-              <span key={tab.id} role="presentation" className="tab-wrap layout-tab-wrap" onFocus={() => setFocused(tab.id)}>
+              <span
+                key={tab.id}
+                role="presentation"
+                className="tab-wrap layout-tab-wrap"
+                data-marked={isNew ? 'true' : undefined}
+                onFocus={() => setFocused(tab.id)}
+              >
                 {renaming === tab.id ? (
                   <RenameField
                     name={tab.name ?? ''}
@@ -202,14 +332,22 @@ export function LayoutTabs({
                       aria-selected={selected}
                       {...(selected ? { id: SHOWN_TAB_ID, 'aria-controls': TAB_PANEL_ID } : {})}
                       tabIndex={tab.id === stop ? 0 : -1}
-                      title={locked ? label : `${label}. Double-click to rename`}
-                      onClick={() => onChoose(tab.id)}
+                      title={isNew
+                        ? `${label}. An agent added a panel here`
+                        : locked ? label : `${label}. Double-click to rename`}
+                      aria-keyshortcuts={movable ? 'Alt+ArrowLeft Alt+ArrowRight' : undefined}
+                      data-dragging={drag?.id === tab.id ? 'true' : undefined}
+                      {...handle(tab.id)}
+                      onClick={(event) => {
+                        if (!swallowClick(event)) onChoose(tab.id);
+                      }}
                       onDoubleClick={() => {
                         if (!locked) onRename(tab.id);
                       }}
                       onKeyDown={(event) => onLabelKey(event, tab.id, index)}
                     >
                       <span className="layout-tab-label">{label}</span>
+                      {isNew && <> <span className="layout-tab-mark">new</span></>}
                     </button>
                     {tabs.length > 1 && (
                       <button
@@ -220,7 +358,7 @@ export function LayoutTabs({
                         disabled={locked}
                         tabIndex={tab.id === stop ? 0 : -1}
                         onKeyDown={ignoreRepeatedEnter}
-                      onClick={(event) => onClose(tab.id, event.detail === 0 ? 'key' : 'pointer')}
+                        onClick={(event) => onClose(tab.id, event.detail === 0 ? 'key' : 'pointer')}
                       >
                         ×
                       </button>
@@ -232,6 +370,7 @@ export function LayoutTabs({
           })}
         </div>
       )}
+      {overflowing && <Arrow side="later" idle={!hidden.later} marked={hidden.laterNew} list={list} />}
       {/* One button in both shapes of the strip, so a rename that ends doesn't replace it. */}
       <button
         type="button"
@@ -252,6 +391,13 @@ export function LayoutTabs({
       >
         {tabbed ? '+' : '+ New tab'}
       </button>
+      <div className="visually-hidden" aria-live="polite">{announcement}</div>
+      {drag !== null && (
+        <div className="tile-drop-layer" aria-hidden="true">
+          <div className="tile-drop-shield" />
+          {drag.line !== null && <div className="tile-drop-preview" data-zone="tab" style={drag.line} />}
+        </div>
+      )}
     </div>
   );
 }
