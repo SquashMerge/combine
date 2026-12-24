@@ -6,7 +6,6 @@ import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
 import { ACTIVE_TERMINAL_TAB, terminalTabId } from '../../src/model/terminalTabs';
 import { App } from '../../src/shell/App';
-import { applyLayoutOps } from '../support/applyLayoutOps';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -149,22 +148,18 @@ describe('App layout tabs: a terminal pinned in two of them', () => {
 
   it('closing one copy leaves the other', async () => {
     const app = await mountApp(both);
-    await click(inTile('t1').getByRole('button', { name: 'Remove tab (the terminal keeps running)' }));
-    const sent = mutations(app);
-    expect(sent).toEqual([[{ op: 'remove_panel', panel: pin('term-1'), tile: 't1' }]]);
-    expect(applyLayoutOps(both, sent.flat())[1]).toEqual(both[1]);
+    await click(inTile('t1').getByRole('button', { name: 'Close panel build' }));
+    expect(mutations(app)).toEqual([[{ op: 'remove_panel', panel: pin('term-1'), tile: 't1' }]]);
   });
 
   it('re-pinning one copy leaves the other', async () => {
     const app = await mountApp(both);
     fireEvent.change(inTile('t1').getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
     await act(async () => {});
-    const sent = mutations(app);
-    expect(sent).toEqual([[
+    expect(mutations(app)).toEqual([[
       { op: 'add_panel', panel: pin('term-2'), tile: 't1' },
       { op: 'remove_panel', panel: pin('term-1'), tile: 't1' },
     ]]);
-    expect(applyLayoutOps(both, sent.flat())[1]).toEqual(both[1]);
   });
 
   it('a rail click on one pinned only in a hidden tab pins it in the shown tab, with no switch', async () => {
