@@ -12,7 +12,7 @@ import { TileTree } from '../../src/shell/TileTree';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
 import { installIntersectionObserver } from '../support/fakeIntersectionObserver';
 import { fakeXtermFactory } from '../support/fakeXterm';
-import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, firstTab, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_ID, MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { host, snapshot, space } from '../support/snapshots';
@@ -71,6 +71,8 @@ function mount(
     <TileTree
       {...inputs}
       layout={layout(panelIds, options.active)}
+      tab={firstTab(layout(panelIds, options.active))}
+      strip={null}
       panels={next}
       pageAttempts={options.pageAttempts}
     />
@@ -141,7 +143,7 @@ async function watchIssues(
     const watched = useSpaceLayout(layoutPort, hosts, SPACE, undefined, port);
     useLayoutEffect(() => { onSlots?.(watched.pageAttempts); }, [watched.pageAttempts]);
     if (watched.snapshot === null) return null;
-    return <TileTree {...inputs} layout={watched.snapshot} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
+    return <TileTree {...inputs} layout={watched.snapshot} tab={firstTab(watched.snapshot)} strip={null} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
   }
   render(<WatchedTile />);
   await act(async () => {});
@@ -664,6 +666,8 @@ describe('TileTree panel tabs', () => {
     render(
       <TileTree
         layout={layout(['rec', 'doc'])}
+        tab={firstTab(layout(['rec', 'doc']))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t2"

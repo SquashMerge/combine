@@ -87,6 +87,12 @@ export class MemoryLayoutPort implements LayoutPort {
   }
 }
 
+export function firstTab(layout: LayoutSnapshot): LayoutTab {
+  const [first] = layout.tabs;
+  if (first === undefined) throw new Error('a layout has no tabs');
+  return first;
+}
+
 /** The layout a fresh space starts with in the daemon: one tile, `main`, holding the follow-active tab. */
 export function defaultLayoutSnapshot(space: string, layoutRevision = '1' as DecimalU64): LayoutSnapshot {
   return {

@@ -555,8 +555,18 @@ button[aria-current="true"] .read-only {
   background: var(--ink);
 }
 
+.layout-tab-panel {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
 .layout > .split,
-.layout > .tile {
+.layout > .tile,
+.layout-tab-panel > .split,
+.layout-tab-panel > .tile {
   flex: 1 1 0;
   min-height: 0;
 }

@@ -137,6 +137,19 @@ describe('pinTarget', () => {
     expect(pinTarget(layout(), 't2', 'bad/instance', term('hc:t8'))).toEqual(fallback);
     expect(pinTarget(layout(), 't2', 'core-a', term('hc:t9'))).toEqual(fallback);
   });
+
+  it('pin_target_finds_the_tile_in_any_layout_tab_and_a_holder_only_in_that_tab', () => {
+    const tabs = [
+      ...layout().tabs,
+      { id: 'lt-1', name: null, root: { type: 'tile' as const, id: 't9', panels: [], active: null } },
+    ];
+    // `hc:t9` is pinned in the first tab, which doesn't keep the second from pinning it too.
+    expect(pinTarget(layout({ tabs }), 't9', 'core-a', term('hc:t9'))).toEqual({
+      kind: 'pin',
+      tab: '.terminal/core-a/hc:t9',
+    });
+    expect(pinTarget(layout({ tabs }), 't2', 'core-a', term('hc:t9'))).toEqual({ kind: 'fallback' });
+  });
 });
 
 describe('existingTerminalRows', () => {
@@ -154,11 +167,12 @@ describe('existingTerminalRows', () => {
     error: null,
     dropped: null,
   };
+  const heldRoot = held.tabs[0]!.root;
   const pinned = terminal('hc:t9', 'claude', 'claude', 'running');
   const free = terminal('hc:t8', 'zsh', 'zsh', 'idle');
 
   it('keeps_the_rails_order_and_marks_a_terminal_a_tile_pins', () => {
-    const rows = existingTerminalRows([free, pinned], held, 'core-a');
+    const rows = existingTerminalRows([free, pinned], heldRoot, 'core-a');
     expect(rows.map((row) => [row.terminal.id, row.reason])).toEqual([
       ['hc:t8', null],
       ['hc:t9', ALREADY_OPEN],
@@ -166,11 +180,11 @@ describe('existingTerminalRows', () => {
   });
 
   it('a_pin_on_another_backend_instance_does_not_count', () => {
-    expect(existingTerminalRows([pinned], held, 'core-b').map((row) => row.reason)).toEqual([null]);
+    expect(existingTerminalRows([pinned], heldRoot, 'core-b').map((row) => row.reason)).toEqual([null]);
   });
 
-  it('with_no_backend_instance_or_no_layout_nothing_is_marked_open', () => {
-    expect(existingTerminalRows([pinned], held, null).map((row) => row.reason)).toEqual([UNPINNABLE]);
+  it('with_no_backend_instance_or_no_live_layout_nothing_is_marked_open', () => {
+    expect(existingTerminalRows([pinned], heldRoot, null).map((row) => row.reason)).toEqual([UNPINNABLE]);
     expect(existingTerminalRows([pinned], null, 'core-a').map((row) => row.reason)).toEqual([null]);
   });
 });

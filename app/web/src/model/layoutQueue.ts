@@ -135,10 +135,6 @@ export class LayoutQueue {
     this.enqueue([{ op: 'close_tile', tile }]);
   }
 
-  addPanel(panel: string): void {
-    this.enqueue([{ op: 'add_panel', panel, tile: null }]);
-  }
-
   /**
    * Puts the panel in the named tile. The tile must still exist: the daemon would put the panel
    * in the first tile instead. `outcome.onApplied` runs once the daemon has applied it, and
@@ -159,8 +155,8 @@ export class LayoutQueue {
 
   /**
    * Adds `next` to the tile, then removes `previous` from that tile only. Sent only while the tile still holds
-   * `previous`: once another client has moved it, or closed the tile, the batch would remove
-   * `previous` from wherever it went now, or put `next` in the first tile. `outcome.onApplied` runs
+   * `previous`: once another client has moved it, or closed the tile, the daemon would refuse the
+   * batch. `outcome.onApplied` runs
    * once the daemon has applied this re-pin, and `outcome.onRefused` if it is given up on.
    */
   replacePanel(previous: string, next: string, tile: string, outcome: IntentOutcome = {}): void {

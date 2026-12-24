@@ -5,7 +5,7 @@ import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
 import { TileTree } from '../../src/shell/TileTree';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
-import { oneTab } from '../support/memoryLayoutPort';
+import { firstTab, oneTab } from '../support/memoryLayoutPort';
 
 const TILE_WIDTH = 400;
 const TAB_WIDTH = 80;
@@ -70,6 +70,8 @@ function mount(options: Options = {}) {
   const tree = ({ layout = layoutOf(), offline, busy, draggable = true }: Options) => (
     <TileTree
       layout={layout}
+      tab={firstTab(layout)}
+      strip={null}
       notice={null}
       error={null}
       focusedTile="S"

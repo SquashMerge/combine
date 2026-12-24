@@ -47,6 +47,10 @@ pub struct ClientSpaceStateDto {
     pub selection_state: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub view_state: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_tab: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tab_focus: BTreeMap<String, String>,
 }
 
 impl From<ClientSpaceState> for ClientSpaceStateDto {
@@ -67,6 +71,8 @@ impl From<ClientSpaceState> for ClientSpaceStateDto {
                 })
                 .collect(),
             view_state: s.view_state,
+            shown_tab: s.shown_tab,
+            tab_focus: s.tab_focus,
         }
     }
 }
@@ -86,6 +92,8 @@ impl TryFrom<ClientSpaceStateDto> for ClientSpaceState {
                 .map(|(key, text)| serde_json::from_str(&text).map(|value| (key, value)))
                 .collect::<Result<_, _>>()?,
             view_state: s.view_state,
+            shown_tab: s.shown_tab,
+            tab_focus: s.tab_focus,
         })
     }
 }
@@ -281,6 +289,8 @@ mod tests {
                     active_tabs: BTreeMap::from([("t1".to_string(), "p2".to_string())]),
                     selection_state: BTreeMap::new(),
                     view_state: BTreeMap::new(),
+                    shown_tab: None,
+                    tab_focus: BTreeMap::new(),
                 },
             )]),
             space_order: Vec::new(),
@@ -338,6 +348,8 @@ mod tests {
                     ("view".to_string(), panel_view()),
                 ]),
             )]),
+            shown_tab: None,
+            tab_focus: BTreeMap::new(),
         };
         let dto = ClientStateDto {
             version: 1,
@@ -364,6 +376,30 @@ mod tests {
         assert!(without.view_state.is_empty());
         let state: ClientSpaceState = without.try_into().expect("valid selection text");
         assert!(state.view_state.is_empty());
+    }
+
+    #[test]
+    fn the_layout_tab_fields_cross_the_dto_both_ways_and_are_left_out_while_empty() {
+        let json = serde_json::json!({
+            "spaceId": "s", "focusedTile": "r1", "activeTerminal": null, "activeTabs": {},
+            "shownTab": "lt-1", "tabFocus": {"main": "t2"}
+        });
+        let dto: ClientSpaceStateDto = serde_json::from_value(json.clone()).expect("reads");
+        let state: ClientSpaceState = dto.try_into().expect("valid selection text");
+        assert_eq!(state.shown_tab.as_deref(), Some("lt-1"));
+        assert_eq!(state.tab_focus["main"], "t2");
+        assert_eq!(
+            serde_json::to_value(ClientSpaceStateDto::from(state.clone())).expect("serialize"),
+            json
+        );
+        let bare = ClientSpaceState {
+            shown_tab: None,
+            tab_focus: BTreeMap::new(),
+            ..state
+        };
+        let written = serde_json::to_value(ClientSpaceStateDto::from(bare)).expect("serialize");
+        assert!(written.get("shownTab").is_none(), "{written}");
+        assert!(written.get("tabFocus").is_none(), "{written}");
     }
 
     fn rail_fixture() -> Value {

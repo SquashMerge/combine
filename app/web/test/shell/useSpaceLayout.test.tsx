@@ -322,20 +322,50 @@ describe('useSpaceLayout', () => {
 });
 
 describe('useSpaceLayout panel ops', () => {
-  it('addPanel and removePanel send the exact ops', async () => {
+  it('addPanelTo and removePanel send the exact ops', async () => {
     const port = new MemoryLayoutPort();
     const view = mount(port, hosts(), key(HOST_A, '/src/one'));
     await waitFor(() => expect(port.calls).toHaveLength(1));
     act(() => port.push(HOST_A, layout('/src/one', '5'), '1' as DecimalU64));
-    act(() => view.result.current.addPanel('notes'));
+    act(() => view.result.current.addPanelTo('notes', 't1'));
     await waitFor(() => expect(port.calls.filter((c) => c.kind === 'mutate')).toHaveLength(1));
     act(() => port.push(HOST_A, layout('/src/one', '6'), '2' as DecimalU64));
     act(() => view.result.current.removePanel('notes', 't1'));
     await waitFor(() => expect(port.calls.filter((c) => c.kind === 'mutate')).toHaveLength(2));
     const ops = port.calls.flatMap((c) => (c.kind === 'mutate' ? [c.ops] : []));
     expect(ops).toEqual([
-      [{ op: 'add_panel', panel: 'notes', tile: null }],
+      [{ op: 'add_panel', panel: 'notes', tile: 't1' }],
       [{ op: 'remove_panel', panel: 'notes', tile: 't1' }],
+    ]);
+  });
+});
+
+describe('useSpaceLayout move in another layout tab', () => {
+  it('a move within a later tab is planned in that tab', async () => {
+    const port = new MemoryLayoutPort();
+    const view = mount(port, hosts(), key(HOST_A, '/src/one'));
+    await waitFor(() => expect(port.calls).toHaveLength(1));
+    const tabs = [
+      ...oneTab({ type: 'tile', id: 'first', panels: [], active: null }),
+      {
+        id: 'lt-1',
+        name: null,
+        root: {
+          type: 'split' as const,
+          dir: 'h' as const,
+          ratio: 0.5,
+          a: { type: 'tile' as const, id: 'S', panels: ['a', 'b'], active: 'a' },
+          b: { type: 'tile' as const, id: 'D', panels: [], active: null },
+        },
+      },
+    ];
+    act(() => port.push(HOST_A, { ...layout('/src/one', '5'), tabs }, '1' as DecimalU64));
+    act(() => {
+      view.result.current.move({ kind: 'tab', tile: 'S', panel: 'a' }, { tile: 'D', zone: 'center' });
+    });
+    await waitFor(() => expect(port.calls.filter((call) => call.kind === 'mutate')).toHaveLength(1));
+    expect(port.calls.flatMap((call) => (call.kind === 'mutate' ? [call.ops] : []))).toEqual([
+      [{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'D', index: 0 }],
     ]);
   });
 });

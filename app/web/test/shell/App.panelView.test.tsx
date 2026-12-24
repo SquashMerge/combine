@@ -406,6 +406,36 @@ describe('a panel comes back as it was left', () => {
   );
 });
 
+describe('a panel in a hidden layout tab', () => {
+  const goToTab = async (label: string) => {
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const option = screen.getAllByRole('option')
+      .find((candidate) => candidate.querySelector('.label')?.textContent === `Go to tab: ${label}`)!;
+    fireEvent.click(option);
+    await flush();
+  };
+
+  it.each(['view', 'native', 'paged', 'unpaged'] as const)(
+    'a_%s_panel_comes_back_with_its_scroll_after_its_layout_tab_was_hidden', async (drawing) => {
+      const app = await mount({ drawing, root: tile('t1', ['rec']), others: ['other'] });
+      act(() => app.layouts.push(HOST_A, {
+        space: PATH, layoutRevision: '2' as DecimalU64, readOnly: false, error: null, dropped: null,
+        tabs: [...oneTab(tile('t1', ['rec'])), { id: 'lt-1', name: null, root: tile('t2', ['other']) }],
+      }));
+      await flush();
+      const before = await leave(drawing);
+      await goToTab('Tab 2');
+      expect(panel()).toBeNull();
+      // A list that arrives meanwhile prunes what the app keeps against every layout tab.
+      await app.list();
+      await save();
+      await goToTab('Tab 1');
+      expect(snapshotOf(drawing)).toEqual(before);
+      app.unmount();
+    },
+  );
+});
+
 const row = (n: number, id = 'rec') => rows(id).find((candidate) => textOf(candidate) === title(n))!;
 const inView = (n: number, id = 'rec') => {
   const offset = offsetOf(n, id);

@@ -10,7 +10,7 @@ import { TileTree } from '../../src/shell/TileTree';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, firstTab, oneTab } from '../support/memoryLayoutPort';
 import {
   HOST_ID,
   MemoryTerminalPort,
@@ -86,6 +86,8 @@ async function mount(before: LayoutNode, focused: string) {
   const tree = (root: LayoutNode, focusedTile: string) => (
     <TileTree
       layout={layoutOf(root)}
+      tab={firstTab(layoutOf(root))}
+      strip={null}
       notice={null}
       error={null}
       focusedTile={focusedTile}

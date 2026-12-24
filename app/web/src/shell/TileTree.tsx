@@ -1,10 +1,10 @@
-import { type MouseEvent, useMemo, useRef } from 'react';
+import { type MouseEvent, useMemo, useRef, type ReactNode } from 'react';
 import { useSplitResize, type SetRatio } from './useSplitResize';
 import { useTileDrag, type TileDrag } from './useTileDrag';
 import { type DragSource, type DropTarget, moveKind } from '../model/tileDrop';
 import type { Dict } from '../model/dict';
 import type { TermId } from '../model/ids';
-import { type LayoutNode, type LayoutSnapshot, type SplitDirection, firstRoot, layoutTiles, shownTab } from '../model/layout';
+import { type LayoutNode, type LayoutSnapshot, type LayoutTab, type SplitDirection, layoutTiles, shownTab } from '../model/layout';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import { type SpaceKey } from '../model/space';
@@ -80,6 +80,10 @@ export type TerminalFocus = TerminalFocusTarget & { request: FocusRequest };
 
 interface TileTreeProps {
   layout: LayoutSnapshot;
+  /** The layout tab drawn, one of `layout.tabs`. */
+  tab: LayoutTab;
+  /** Drawn above the notices and the tab's tiles. */
+  strip: ReactNode;
   notice: string | null;
   relatedNotice?: string | null;
   error: string | null;
@@ -139,11 +143,11 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
   node: LayoutNode;
   drag: TileDrag;
   closable: boolean;
-  /** Every tab the layout holds. */
+  /** Every tab the shown layout tab's tiles hold. */
   openTabs: ReadonlySet<string>;
   /** The layout is read-only: its tabs' × and Pin are disabled, as the palette has no panel actions. */
   readOnly: boolean;
@@ -610,9 +614,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   );
 }
 
-export function TileTree({ layout, notice, relatedNotice, error, actionError = null, onMove, ...rest }: TileTreeProps) {
+export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, onMove, ...rest }: TileTreeProps) {
   const main = useRef<HTMLElement>(null);
-  const root = firstRoot(layout.tabs);
+  const { root } = tab;
   const drag = useTileDrag({
     layout: main,
     enabled: onMove !== undefined && (rest.offline ?? null) === null && !layout.readOnly,
@@ -634,6 +638,7 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
       data-read-only={layout.readOnly ? 'true' : undefined}
       data-offline={offline ?? undefined}
     >
+      {strip}
       {layout.error !== null && (
         <p className="layout-error" role="alert">
           {layout.error}
@@ -668,14 +673,17 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
       {relatedNotice != null && (
         <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
       )}
-      <Node
-        node={root}
-        closable={root.type === 'split'}
-        openTabs={openTabs}
-        readOnly={layout.readOnly}
-        drag={drag}
-        {...rest}
-      />
+      {/* Keyed by the tab, so a switch mounts its tiles anew: a terminal attaches again. */}
+      <div className="layout-tab-panel" key={tab.id}>
+        <Node
+          node={root}
+          closable={root.type === 'split'}
+          openTabs={openTabs}
+          readOnly={layout.readOnly}
+          drag={drag}
+          {...rest}
+        />
+      </div>
       {drag.drag !== null && (
         <div className="tile-drop-layer" aria-hidden="true">
           <div className="tile-drop-shield" />

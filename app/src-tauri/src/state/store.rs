@@ -542,6 +542,25 @@ mod tests {
         assert!(!text.contains("view_state"), "{text}");
     }
 
+    #[test]
+    fn the_layout_tab_fields_round_trip_and_are_left_out_while_empty() {
+        let dir = TestDir::new();
+        let text = write_one_space(&dir, space_state("s"));
+        assert!(!text.contains("shown_tab"), "{text}");
+        assert!(!text.contains("tab_focus"), "{text}");
+        let (store, _) = store_at(&dir, ID_A);
+        assert_eq!(store.snapshot().spaces["/work/a"].shown_tab, None);
+        assert!(store.snapshot().spaces["/work/a"].tab_focus.is_empty());
+
+        let mut state = space_state("s");
+        state.shown_tab = Some("lt-1".to_string());
+        state.tab_focus = BTreeMap::from([("main".to_string(), "t2".to_string())]);
+        store.set_space_state("/work/a", state.clone()).unwrap();
+        let (reopened, outcome) = store_at(&dir, ID_A);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(reopened.snapshot().spaces["/work/a"], state);
+    }
+
     fn seed_file(dir: &TestDir, contents: &str) -> PathBuf {
         let path = client_state_path(dir.path(), ID_A).expect("path");
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");

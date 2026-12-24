@@ -5,7 +5,6 @@ import {
   type LayoutNode,
   type LayoutOp,
   allTiles,
-  firstRoot,
   firstTileId,
   layoutTiles,
   LAYOUT_TAB_NAME_MAX_BYTES,
@@ -124,7 +123,7 @@ describe('layout helpers', () => {
   const root = (() => {
     const event = parseLayoutEvent(fixture.snapshot);
     if (event.kind !== 'snapshot') throw new Error('fixture is a snapshot');
-    return firstRoot(event.snapshot.tabs);
+    return event.snapshot.tabs[0]!.root;
   })();
 
   it('lists the tiles of a tree', () => {
@@ -178,7 +177,7 @@ describe('tileHolding and newlyActiveTiles', () => {
   });
 });
 
-describe('allTiles, tabOfTile and firstRoot', () => {
+describe('allTiles and tabOfTile', () => {
   const tile = (id: string): LayoutNode => ({ type: 'tile', id, panels: [], active: null });
   const tabs: LayoutTab[] = [
     { id: 'main', name: null, root: tile('t1') },
@@ -190,11 +189,6 @@ describe('allTiles, tabOfTile and firstRoot', () => {
     expect(tabOfTile(tabs, 't3')?.id).toBe('lt-1');
     expect(tabOfTile(tabs, 't1')?.id).toBe('main');
     expect(tabOfTile(tabs, 'gone')).toBeNull();
-  });
-
-  it('draws the first tab', () => {
-    expect(firstRoot(tabs)).toEqual(tile('t1'));
-    expect(() => firstRoot([])).toThrow(/no tabs/);
   });
 });
 

@@ -759,3 +759,26 @@ describe('paletteEntries', () => {
     });
   });
 });
+
+describe('layout tab entries', () => {
+  const tabs = [{ id: 'lt-1', label: 'Review' }, { id: 'lt-2', label: 'Tab 3' }];
+  const goTo = (panels: PalettePanels) =>
+    buildPaletteEntries(sample(), panels).filter((entry) => entry.action.kind === 'go-to-tab');
+
+  it('offers each tab not shown, in order, with its folder', () => {
+    const entries = goTo({ ...samplePanels(), otherTabs: tabs });
+    expect(entries.map((entry) => [entry.label, entry.detail])).toEqual([
+      ['Go to tab: Review', 'in alpha'],
+      ['Go to tab: Tab 3', 'in alpha'],
+    ]);
+    expect(entries[0]?.action).toEqual({ kind: 'go-to-tab', space: { hostId: HOST_A, path: '/src/alpha' }, tab: 'lt-1' });
+  });
+
+  it('offers them while the layout cannot be changed', () => {
+    expect(goTo({ ...samplePanels(), editable: false, otherTabs: tabs })).toHaveLength(2);
+  });
+
+  it('offers none without other tabs', () => {
+    expect(goTo(samplePanels())).toEqual([]);
+  });
+});

@@ -32,7 +32,8 @@ export type PaletteAction =
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'stop-events'; space: SpaceKey; target: SubscriptionTarget; session: ActionSession }
-  | { kind: 'open-settings' };
+  | { kind: 'open-settings' }
+  | { kind: 'go-to-tab'; space: SpaceKey; tab: string };
 
 export interface PaletteEntry extends Searchable {
   id: string;
@@ -69,6 +70,7 @@ export interface PaletteHandlers {
   onRemoveTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
   onStopEvents?: (space: SpaceKey, target: SubscriptionTarget, origin: ActionSession) => void;
   onOpenSettings?: () => void;
+  onGoToTab?: (space: SpaceKey, tab: string) => void;
 }
 
 /** The watched space's panels, as the shell knows them; `editable` is false while the layout is offline. */
@@ -87,6 +89,8 @@ export interface PalettePanels {
   /** Whether the focused tab, and the focused tile, have anywhere to move that changes the layout. */
   canMove?: { tab: boolean; tile: boolean };
   editable: boolean;
+  /** The layout tabs not shown, in their order; offered offline and read-only too. */
+  otherTabs?: readonly { id: string; label: string }[];
 }
 
 const NO_ORDERS: ReadonlyMap<HostId, readonly string[]> = new Map();
@@ -169,6 +173,16 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
     });
   }
   return entries;
+}
+
+function layoutTabEntries({ space, otherTabs = [] }: PalettePanels): PaletteEntry[] {
+  return otherTabs.map((tab) => ({
+    id: `go-to-tab:${spaceKeyId(space)}:${tab.id}`,
+    group: GROUP_PANEL_ACTION,
+    label: `Go to tab: ${tab.label}`,
+    ...described(['in ', { code: folderName(space.path) }]),
+    action: { kind: 'go-to-tab', space, tab: tab.id },
+  }));
 }
 
 function panelEntries(panels: PalettePanels): PaletteEntry[] {
@@ -296,7 +310,7 @@ export function buildPaletteEntries(
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
-  const entries: PaletteEntry[] = panels === null ? [] : panelActionEntries(panels);
+  const entries: PaletteEntry[] = panels === null ? [] : [...panelActionEntries(panels), ...layoutTabEntries(panels)];
   if (addTerminal !== null) {
     entries.push({
       id: `add-terminal:${spaceKeyId(addTerminal)}`,
@@ -417,6 +431,9 @@ export function runPaletteAction(
       return;
     case 'open-settings':
       handlers.onOpenSettings?.();
+      return;
+    case 'go-to-tab':
+      handlers.onGoToTab?.(action.space, action.tab);
       return;
   }
 }

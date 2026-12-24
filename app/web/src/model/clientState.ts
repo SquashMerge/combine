@@ -29,6 +29,10 @@ export interface ClientSpaceState {
   /** Canonical daemon JSON text; native state files hold the corresponding JSON values. */
   selectionState?: Dict<string>;
   viewState?: Dict<Dict<unknown>>;
+  /** The layout tab shown; absent while the layout has one tab. */
+  shownTab?: string;
+  /** The focused tile of each layout tab but the shown one, whose focus is `focusedTile`; absent while empty. */
+  tabFocus?: Dict<string>;
 }
 
 export interface ClientState {
@@ -108,6 +112,14 @@ function parseSpaceState(value: unknown, what: string): ClientSpaceState {
   }
   const viewState = parseViewState(r['viewState'], `${what}.viewState`);
   if (viewState !== undefined) state.viewState = viewState;
+  if (r['shownTab'] !== undefined) state.shownTab = str(r['shownTab'], `${what}.shownTab`);
+  if (r['tabFocus'] !== undefined) {
+    const focus = emptyDict<string>();
+    for (const [tab, tile] of Object.entries(asRecord(r['tabFocus'], `${what}.tabFocus`))) {
+      focus[tab] = str(tile, `${what}.tabFocus.${tab}`);
+    }
+    if (Object.keys(focus).length > 0) state.tabFocus = focus;
+  }
   return state;
 }
 
@@ -275,6 +287,8 @@ function storedSpace(state: ClientSpaceState): JsonObject {
     active_tabs: state.activeTabs,
     ...(Object.keys(selection).length === 0 ? {} : { selection_state: selection }),
     ...(state.viewState === undefined ? {} : { view_state: state.viewState }),
+    ...(state.shownTab === undefined ? {} : { shown_tab: state.shownTab }),
+    ...(state.tabFocus === undefined ? {} : { tab_focus: state.tabFocus }),
   };
 }
 
