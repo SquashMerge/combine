@@ -244,6 +244,7 @@ describe('App layout tabs: a chooser whose tile leaves the shown tab', () => {
     app.promptPort.defer();
     await describeFrom('t2');
     await push(app, tileClosed);
+    expect(chooser()).not.toBeNull();
     await act(async () => app.promptPort.resolve('sent'));
     expect(chooser()).toBeNull();
     expect(actionError()).toBeNull();
@@ -290,6 +291,19 @@ describe('App layout tabs: a chooser whose tile leaves the shown tab', () => {
     await act(async () => app.spawnPort.rejectSpawn('no shell'));
     expect(chooser()).toBeNull();
     expect(actionError()).toBe('Couldn\'t add the terminal: no shell');
+  });
+
+  it('repeats no failure it showed once its tile had come back', async () => {
+    const app = await mountApp(start);
+    app.promptPort.defer();
+    await describeFrom('t2');
+    await push(app, tileClosed);
+    await push(app, start, '3');
+    await act(async () => app.promptPort.resolve('held'));
+    expect(chooser()).not.toBeNull();
+    await push(app, tileClosed, '4');
+    expect(chooser()).toBeNull();
+    expect(actionError()).toBeNull();
   });
 
   it('closes at once with nothing out, and repeats no earlier failure', async () => {

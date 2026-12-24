@@ -425,7 +425,10 @@ export function TileChooser({
   // A request that is out keeps the dialog past its tile, so its outcome is still seen.
   const leftWhileOut = useRef(false);
   useEffect(() => {
-    if (!left) return;
+    if (!left) {
+      leftWhileOut.current = false;
+      return;
+    }
     if (busy) {
       leftWhileOut.current = true;
       return;
