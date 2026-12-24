@@ -1,10 +1,16 @@
-# Combine — Spec (rev 168)
+# Combine — Spec (rev 169)
 
 Updated 2026-12-24
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 168 (#378: request threads):**
+
+- **Threads.** Each panel gets a thread of the user's requests and an agent's answers, kept in the daemon's data and never in a project (Request threads).
+- **Delivery.** A request is typed into the terminal the thread is bound to, waits with a stated reason when it can't be, and is never typed again without the user.
+- **So far.** The model, the rules and the store. Nothing uses them yet: the wire, the agents' `respond` tool and the app follow.
 
 **Changes from rev 167 (#469: unused spaces are no longer watched):**
 
@@ -3963,6 +3969,19 @@ These are #187's record events, folded into S1 to S3 (owner, 2026-12-05; rev 88 
 - **Time.** The spacing, the 5-minute window, the pause and the 90 s slot use the daemon's monotonic clock; a cool-down's log line gives its end in wall-clock milliseconds.
 
 **Untrusted payloads:** a payload is data. Payload text, an agent's `msg` and `title`, and a client's render error come from other programs: nothing in them becomes an action or markup, the daemon never logs or persists them, and the MCP tool descriptions say so.
+
+**Request threads.** A *thread* holds all the requests of one panel (space and panel ID). A *request* is one thing the user asks, with a number; it holds *messages*, each from the user or an agent. Version 1 sends only the user's own words, and those are typed, so a thread is bound to a terminal and uses the send of `send_prompt`, not an inbox.
+
+- **Model and file.** A thread is its space, panel ID, bound agent (backend instance, terminal and `app`, or none) and requests. A request has its number (from the `ids.json` counter, never reused), origin (`user`; `panel` is reserved), phase, one progress line, its messages, whether its first message `reached` an agent, and its times. A user message has its delivery; an agent's has its kind (`reply`, `question`, `done` or `error`) and the agent that wrote it, only when its terminal is proven. The file is `<data dir>/threads/<SHA-256 of the space>/<SHA-256 of the panel ID>.json`, version 1, folders 0700 and files 0600, written whole by one writer in the order asked. A file that doesn't parse, has another version, is a symlink or is under another panel's name is logged and skipped, and left until the next write for that panel. It is never under `.workspace/`: a pulled repository could then have text typed into an agent.
+- **Phases.** A new request is `open`. An agent's `start`, `progress` or `reply` makes it `working`, `needs-reply` makes it `waiting`, and `done` or `error` finishes it; the user's close finishes it as `closed`. The user's answer to a waiting request makes it `open` again. A finished request takes nothing more, and an open one whose first message is still queued and never reached an agent can't be answered (`request_not_sent`). An answer naming several requests applies to all or none, and a question names exactly one.
+- **Delivery.** Each user message is `queued`, `sending`, `sent` or `unsure`. A send that typed nothing puts it back to `queued`; one that may have typed makes it `unsure`, as a daemon restart does to one in flight. Nothing leaves `unsure` for `queued` by itself: only the user's Send again. An agent's answer proves delivery: it makes a `sending` or `unsure` first message `sent` in every phase, and a later message only on `reply`, `needs-reply`, `done` or `error`. An answer from a proven terminal other than the bound one proves nothing. A message settled this way ignores the outcome of its send.
+- **Limits.** The user's text is 1 to 8,192 bytes with no control character but line feed and tab. An agent's is at most 8,192 bytes, its other control characters made spaces. A panel has at most 20 unfinished requests, the 21st refused, and 50 finished ones, the longest finished going first. A thread encodes to at most 128 KiB: finished requests go first, then new text is refused, while a phase without text still applies.
+- **Binding.** The daemon never guesses an agent. A user's send names a terminal, or leaves the binding as it is; a thread with none holds its requests until the user picks one. The terminal of an agent that creates a panel is bound to it when proven (by terminal, with no program in between or `opencode --standalone`) and its program takes a typed prompt; such a create starts a new thread. An agent's answer, an update or a repeated create never rebinds, and an exited terminal or a changed program leaves the binding, with the hold saying why. A new pick takes every queued message along, counted as queued then.
+- **Holds.** A queued message waits for the first of these that holds: the panel can't be read now or its space is at rest (`panel_unavailable`); no bound agent (`no_agent`); another backend instance, or a terminal that isn't listed in the space, running and reporting a status (`gone`); another program, or one that takes no prompt (`other_program`); the oldest queued message is 24 hours old (`old`); the agent is `blocked`, or the last send found it so and its status hasn't changed (`blocked`); the terminal's send slot is taken (`busy`). Holds are computed, never stored. So a held request goes by itself only to the same terminal running the same program, within a day, a restarted agent included.
+- **Sending.** With no hold, the oldest queued messages that fit one 16 KiB prompt are stored as `sending` and typed. The prompt starts `[combine request]`, names the panel and space, and tells the agent to answer with `respond`; each request follows as `[request <n>] <text>`. An answer repeats the question, marked as data, and the request, each escaped and cut to 1,000 bytes. A crash between the typing and the write can type a request twice.
+- **Spaces at rest.** A queued message doesn't keep its space in use: it can only go to a terminal listed there, which already does. At rest nothing is typed; back in use the panels are read first.
+- **Restart and removal.** Threads load before the daemon serves. A thread is deleted when its panel is gone, not when it is closed or can't be read, and a scratch panel's when its end is final.
+- **Trust.** Only text typed into Combine's own box has origin `user`; the daemon sets it, and no View, loader or click in a panel can. Nothing automatic makes a request. The only typed text the user didn't write is the space path, the panel's title and ID and a repeated question, all escaped or JSON-quoted and capped. An agent's text is drawn as plain text, never markup or an action, and no request or answer text goes to logs or the audit. Combine adds no hooks and changes no agent's settings.
 
 ## Architecture
 

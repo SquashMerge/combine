@@ -16,6 +16,7 @@ mod space;
 mod space_files;
 mod strict_json;
 mod terminal;
+mod thread;
 mod time;
 mod trust_file;
 
@@ -73,6 +74,10 @@ pub use strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_M
 pub use terminal::{
     SpawnSpec, TermEvent, TermGroup, TermInfo, TermState, FOREGROUND_CWD_MAX_BYTES,
     GROUP_KEY_MAX_BYTES,
+};
+pub use thread::{
+    Delivery, PanelPresence, PanelRequest, ReplyKind, RequestOrigin, RequestPhase, Thread,
+    ThreadAgent, ThreadMessage,
 };
 pub use time::Millis;
 pub use trust_file::{
