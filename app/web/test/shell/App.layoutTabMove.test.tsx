@@ -12,6 +12,7 @@ import { terminalTabId } from '../../src/model/terminalTabs';
 import { HOLD_BAR_MS, HOLD_SWITCH_MS } from '../../src/model/tileDrop';
 import '../../src/renderers/records/render';
 import { App } from '../../src/shell/App';
+import { SCROLL_REPEAT_MS } from '../../src/shell/useLayoutTabDrag';
 import { applyLayoutOps } from '../support/applyLayoutOps';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -208,6 +209,71 @@ describe('App layout tabs: a drop on a label', () => {
     expect(preview()).toBeNull();
     await release(onLabel(0));
     expect(mutations(app)).toEqual([]);
+  });
+});
+
+describe('App layout tabs: a terminal its target tab already holds', () => {
+  it('shows no box over that tab\'s label, which still switches when held', async () => {
+    const app = await mountApp({
+      tabs: [layoutTab('main', tile('t1', [pin('term-1'), 'p1'])), layoutTab('lt-1', tile('r1', [pin('term-1')]))],
+    });
+    const terminalTab = within(document.querySelector('[data-tile-id="t1"]') as HTMLElement).getAllByRole('tab')[0]!;
+    vi.useFakeTimers();
+    fireEvent.pointerDown(terminalTab, at([40, 120]));
+    move(onLabel(1));
+    expect(shield()).not.toBeNull();
+    expect(preview()).toBeNull();
+    wait(HOLD_SWITCH_MS - 1);
+    expect(preview()).toBeNull();
+    wait(1);
+    expect(drawnTiles()).toEqual(['r1']);
+    await release(NOWHERE);
+    expect(mutations(app)).toEqual([]);
+  });
+});
+
+describe('App layout tabs: a tile drag over a strip arrow', () => {
+  it('scrolls the strip and drops nothing there', async () => {
+    const app = await mountApp();
+    const list = screen.getByRole('tablist', { name: 'Tabs of this space' });
+    Object.defineProperties(list, {
+      clientWidth: { configurable: true, value: 200 },
+      scrollWidth: { configurable: true, value: 600 },
+      // jsdom has no scrolling.
+      scrollLeft: { configurable: true, writable: true, value: 0 },
+    });
+    fireEvent.scroll(list);
+    screen.getByRole('button', { name: 'Show later tabs' }).getBoundingClientRect = () => rect(600, 0, 40, 30);
+    drag('p1', [620, 15]);
+    expect(preview()).toBeNull();
+    wait(SCROLL_REPEAT_MS);
+    expect(list.scrollLeft).toBe(100);
+    wait(SCROLL_REPEAT_MS);
+    expect(list.scrollLeft).toBe(200);
+    await release([620, 15]);
+    wait(SCROLL_REPEAT_MS * 2);
+    expect(list.scrollLeft).toBe(200);
+    expect(mutations(app)).toEqual([]);
+  });
+});
+
+describe('App layout tabs: a picker move into a hidden tab', () => {
+  it('gives the focus to the + of the shown tab\'s focused tile', async () => {
+    const app = await mountApp();
+    const addOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"] .tile-add`)!;
+    act(() => addOf('t1').focus());
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const entry = within(screen.getByRole('listbox')).getAllByRole('option')
+      .find((option) => option.querySelector('.label')?.textContent === 'Move panel to…')!;
+    fireEvent.click(entry, { detail: 1 });
+    await act(async () => {});
+    fireEvent.click(document.querySelector('[data-picker-option="r1:Into this tile"]')!);
+    await act(async () => {});
+    const sent = mutations(app);
+    expect(sent).toEqual([[{ op: 'move_panel', panel: 'p1', fromTile: 't1', toTile: 'r1', index: 1 }]]);
+    await reply(app, applyLayoutOps(TWO, sent.flat()));
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    expect(document.activeElement).toBe(addOf('t1'));
   });
 });
 

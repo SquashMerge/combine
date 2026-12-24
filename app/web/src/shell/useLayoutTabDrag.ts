@@ -8,7 +8,8 @@ export const SCROLL_REPEAT_MS = 300;
 /** A drag's hold over the strip's arrows. */
 export interface ArrowHold {
   /**
-   * Notes where the pointer is, and says whether it is on an arrow of `root`. While it stays on one,
+   * Notes where the pointer is, and says whether it is on an arrow of `root` that has tabs to
+   * scroll to; an idle one, kept unseen for its room, is no arrow. While it stays on one,
    * the strip scrolls and `onScrolled` is told, since the tabs then lie elsewhere under the pointer.
    */
   over: (root: Element | null, x: number, y: number) => boolean;
@@ -24,6 +25,7 @@ export function holdOverArrows(onScrolled: () => void): ArrowHold {
   };
   const over: ArrowHold['over'] = (root, x, y) => {
     const arrow = [...(root?.querySelectorAll<HTMLElement>('.layout-tab-arrow') ?? [])].find((element) => {
+      if (element.style.visibility === 'hidden') return false;
       const { left, top, width, height } = element.getBoundingClientRect();
       return width > 0 && height > 0 && x >= left && x <= left + width && y >= top && y <= top + height;
     }) ?? null;
@@ -32,7 +34,7 @@ export function holdOverArrows(onScrolled: () => void): ArrowHold {
       if (arrow !== null) {
         held = arrow;
         timer = setInterval(() => {
-          // An arrow goes once nothing is left out of view on its side.
+          // The arrows go once every tab fits; one left idle scrolls nothing until `over` drops it.
           if (arrow.isConnected) arrow.click();
           else stop();
           onScrolled();

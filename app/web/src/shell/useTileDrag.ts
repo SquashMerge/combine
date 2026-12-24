@@ -245,8 +245,9 @@ export function useTileDrag(options: Options): TileDrag {
     const target = hit?.target ?? null;
     const kind = target === null ? null : latest.current.kindOf(source, target);
     const lands = kind === 'move' || kind === 'too-large';
-    // A hidden tab's label takes the box though a drop on it would move nothing: it can be held.
-    const boxed = hit !== null && (lands || hidden !== null) ? hit : null;
+    // The label of the source's own tab, once hidden, takes the box though no drop: it can be held.
+    // A label whose tab would take the drop and move nothing shows none, though it can be held too.
+    const boxed = hit !== null && (lands || (hidden !== null && target === null)) ? hit : null;
     return {
       source,
       target: lands ? target : null,

@@ -297,6 +297,41 @@ describe('LayoutTabs: reordering', () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ['later', 300, 'Tab 1', 50, 320, ['main', 2]],
+    ['earlier', 0, 'Tab 3', 250, 20, ['lt-2', 0]],
+  ] as const)(
+    'a drag held on the %s arrow until the strip\'s end drops there, the arrow being idle',
+    (side, end, name, press, point, moved) => {
+      const { onMove } = draw();
+      layOut();
+      const list = screen.getByRole('tablist');
+      Object.defineProperties(list, {
+        clientWidth: { configurable: true, value: 300 },
+        scrollWidth: { configurable: true, value: 600 },
+        // jsdom has no scrolling.
+        scrollLeft: { configurable: true, writable: true, value: 150 },
+      });
+      fireEvent.scroll(list);
+      const arrow = screen.getByRole('button', { name: `Show ${side} tabs` });
+      // Before the first tab's middle, or past the last one's.
+      arrow.getBoundingClientRect = () => rect(side === 'earlier' ? 0 : 300, 40);
+      vi.useFakeTimers();
+      fireEvent.pointerDown(label(name), at(press));
+      fireEvent.pointerMove(label(name), at(point));
+      expect(line()).toBeNull();
+      act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS));
+      expect(list.scrollLeft).toBe(end);
+      fireEvent.scroll(list);
+      expect(arrow.style.visibility).toBe('hidden');
+      act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS));
+      expect(line()).not.toBeNull();
+      fireEvent.pointerUp(label(name), at(point, 0));
+      expect(onMove.mock.calls).toEqual([[...moved, ['main', 'lt-1', 'lt-2']]]);
+      vi.useRealTimers();
+    },
+  );
+
   it('Escape, a drop outside the strip and a drop in place move nothing', () => {
     const { onMove } = draw();
     layOut();
