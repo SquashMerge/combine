@@ -189,7 +189,8 @@ const FINISHED_LABEL = { done: 'Done', error: "Couldn't do it", closed: 'Closed'
 
 function finishedNote(request: PanelRequest): string | null {
   const asked = lastAsked(request);
-  if (!request.reached || asked?.delivery === 'queued') return 'Not sent';
+  // A first message queued again by Send again had arrived already.
+  if (!request.reached || (asked?.delivery === 'queued' && asked !== request.messages[0])) return 'Not sent';
   return request.messages.at(-1)?.text ?? null;
 }
 
@@ -221,6 +222,11 @@ function queuedView(thread: PanelThread): RequestView {
   }
 }
 
+function agentGone(agent: ThreadAgent | null, terminals: readonly ThreadTerminal[]): boolean {
+  const terminal = terminals.find((entry) => entry.id === agent?.terminal);
+  return terminal === undefined || terminal.state === 'exited';
+}
+
 function sentView(
   request: PanelRequest,
   agent: ThreadAgent | null,
@@ -228,7 +234,7 @@ function sentView(
   nowMs: number,
 ): RequestView {
   const terminal = terminals.find((entry) => entry.id === agent?.terminal);
-  if (agent === null || terminal === undefined || terminal.state === 'exited') {
+  if (agent === null || terminal === undefined || agentGone(agent, terminals)) {
     return view('The agent is gone', null, [SEND_AGAIN, CLOSE], { agentSelect: true });
   }
   const working = request.phase === 'working';
@@ -282,10 +288,12 @@ function onlineView(
     case 'sending':
       return view('Sending…', null, []);
     case 'unsure':
-      return view('May not have arrived', "Check the agent's terminal first: it may have been typed", [
-        SEND_AGAIN,
-        CLOSE,
-      ]);
+      return view(
+        'May not have arrived',
+        "Check the agent's terminal first: it may have been typed",
+        [SEND_AGAIN, CLOSE],
+        { agentSelect: thread.hold === 'gone' || agentGone(thread.agent, terminals) },
+      );
     default:
       return sentView(request, thread.agent, terminals, nowMs);
   }

@@ -82,7 +82,18 @@ describe('a finished request', () => {
   it('wins over a last answer that is still unsure', () => {
     expect(view(request('done', [user('unsure'), agent('done', 'Reran them.')]))).toEqual(shows('Done', 'Reran them.'));
   });
+
+  it.each(['done', 'error'] as const)(
+    'shows the %s answer of a request queued again by Send again, not one whose answer waits',
+    (phase) => {
+      const label = phase === 'done' ? 'Done' : "Couldn't do it";
+      expect(view(request(phase, [user('queued'), agent(phase, 'Reran them.')]))).toEqual(shows(label, 'Reran them.'));
+      const answered = [user('sent'), agent('question', 'Which?'), user('queued', 'All'), agent(phase, 'Reran them.')];
+      expect(view(request(phase, answered))).toEqual(shows(label, 'Not sent'));
+    },
+  );
 });
+
 
 describe('a question', () => {
   it('names the agent that asked only when it is proven', () => {
@@ -127,6 +138,20 @@ describe('a queued message', () => {
 });
 
 describe('a message on its way', () => {
+  it('that may not have arrived offers another agent when there is none, or it is gone', () => {
+    const of = request('open', [user('unsure')]);
+    const select = shows(
+      'May not have arrived',
+      'Check the agent\'s terminal first: it may have been typed',
+      ['Send again', 'Close'],
+      { agentSelect: true },
+    );
+    expect(view(of, thread(null, null))).toEqual(select);
+    expect(view(of, thread(null), [])).toEqual(select);
+    expect(view(of, thread(null), [{ ...terminal('working'), state: 'exited' }])).toEqual(select);
+    expect(view(of, thread('gone'))).toEqual(select);
+  });
+
   it('is sending, or may not have arrived', () => {
     expect(view(request('open', [user('sending')]))).toEqual(shows('Sending…', null));
     expect(view(request('open', [user('unsure')]))).toEqual(
@@ -180,7 +205,8 @@ describe.each([
 });
 
 it('keeps the label and buttons offline, with the reason and everything off', () => {
-  const shown = requestView(request('open', [user('unsure')]), thread(), [], NOW, 'Host disconnected');
+  const terminals = [terminal('working')];
+  const shown = requestView(request('open', [user('unsure')]), thread(), terminals, NOW, 'Host disconnected');
   expect(line(shown)).toEqual({
     ...shows('May not have arrived', 'Host disconnected', ['Send again', 'Close']),
     disabled: true,

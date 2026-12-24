@@ -132,7 +132,6 @@ export interface SaveSend {
   reject: (error: PanelRequestError) => void;
 }
 
-/** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
 export interface ThreadRequestSend {
   hostId: HostId;
   request: NewPanelRequest;
@@ -151,6 +150,7 @@ export interface ThreadActionSend {
   reject: (error: Error) => void;
 }
 
+/** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
 export class MemoryPanelPort implements PanelPort {
   beginDetail?: PanelPort['beginDetail'];
   nativeSession = '1' as DecimalU64;

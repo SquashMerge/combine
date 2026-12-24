@@ -315,24 +315,54 @@ mod tests {
         );
     }
 
+    /// Every variant from `first`, by the `match` that names the one after each.
+    fn every<T: Copy>(first: T, next: impl Fn(T) -> Option<T>) -> Vec<T> {
+        std::iter::successors(Some(first), |&word| next(word)).collect()
+    }
+
     /// The web parses each of these words; a new one has to be added on both sides.
     #[test]
     fn thread_words_match_the_shared_fixture() {
         use ThreadDelivery as D;
         use ThreadHold as H;
+        use ThreadOrigin as O;
         use ThreadPhase as P;
+        use ThreadReplyKind as K;
         let words = json!({
-            "holds": [
-                H::PanelUnavailable, H::NoAgent, H::Gone, H::OtherProgram,
-                H::Old, H::Blocked, H::Busy, H::NotSaved,
-            ],
-            "phases": [P::Open, P::Working, P::Waiting, P::Done, P::Error, P::Closed],
-            "origins": [ThreadOrigin::User, ThreadOrigin::Panel],
-            "deliveries": [D::Queued, D::Sending, D::Sent, D::Unsure],
-            "replyKinds": [
-                ThreadReplyKind::Reply, ThreadReplyKind::Question,
-                ThreadReplyKind::Done, ThreadReplyKind::Error,
-            ],
+            "holds": every(H::PanelUnavailable, |hold| match hold {
+                H::PanelUnavailable => Some(H::NoAgent),
+                H::NoAgent => Some(H::Gone),
+                H::Gone => Some(H::OtherProgram),
+                H::OtherProgram => Some(H::Old),
+                H::Old => Some(H::Blocked),
+                H::Blocked => Some(H::Busy),
+                H::Busy => Some(H::NotSaved),
+                H::NotSaved => None,
+            }),
+            "phases": every(P::Open, |phase| match phase {
+                P::Open => Some(P::Working),
+                P::Working => Some(P::Waiting),
+                P::Waiting => Some(P::Done),
+                P::Done => Some(P::Error),
+                P::Error => Some(P::Closed),
+                P::Closed => None,
+            }),
+            "origins": every(O::User, |origin| match origin {
+                O::User => Some(O::Panel),
+                O::Panel => None,
+            }),
+            "deliveries": every(D::Queued, |delivery| match delivery {
+                D::Queued => Some(D::Sending),
+                D::Sending => Some(D::Sent),
+                D::Sent => Some(D::Unsure),
+                D::Unsure => None,
+            }),
+            "replyKinds": every(K::Reply, |kind| match kind {
+                K::Reply => Some(K::Question),
+                K::Question => Some(K::Done),
+                K::Done => Some(K::Error),
+                K::Error => None,
+            }),
         });
         assert_eq!(words, contract()["panelThreadWords"]);
     }
