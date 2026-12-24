@@ -727,7 +727,7 @@ describe('the user and the selection', () => {
 });
 
 describe('an unpaged list', () => {
-  it.each(['as first drawn', 'once it came back'])('an_unpaged_list_goes_to_the_top_on_a_newer_draw (%s)', async (when) => {
+  it.each(['as first drawn', 'once it came back'])('an_unpaged_list_keeps_its_position_on_a_newer_draw (%s)', async (when) => {
     let panel = mount({}, UNPAGED_KIND);
     await panel.pull(range(1, 40));
     await drawnList();
@@ -745,7 +745,18 @@ describe('an unpaged list', () => {
     await panel.pull(range(1, 40));
     await waitFor(() => expect(list()).not.toBe(before));
 
-    expect(list().scrollTop).toBe(0);
+    expect(offsetOf(11)).toBe(-10);
+    expect(kept()?.place).toMatchObject({ key: null, index: 10, offset: -10 });
+  });
+
+  it('one_nobody_moved_starts_a_newer_draw_as_a_new_one', async () => {
+    const panel = mount({}, UNPAGED_KIND);
+    await panel.pull(range(1, 40));
+    const before = await drawnList();
+    panel.show({ held: 30, resultId: '20' });
+    await panel.pull(range(1, 40));
+    await waitFor(() => expect(list()).not.toBe(before));
+    expect(inView(30)).toBe(true);
   });
 });
 

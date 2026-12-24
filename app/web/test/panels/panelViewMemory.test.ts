@@ -3,7 +3,7 @@ import type { HostId } from '../../src/model/ids';
 import { type RowPlace, type SiteView, emptySite } from '../../src/model/panelView';
 import type { Column } from '../../src/model/records';
 import { emptyTableView } from '../../src/model/tableView';
-import { PanelSites, forgetPanelView, keepPanelViews } from '../../src/panels/panelViewMemory';
+import { PanelSites, ROW_SITES_MAX, forgetPanelView, keepPanelViews } from '../../src/panels/panelViewMemory';
 
 const HOST = 'host-a' as HostId;
 
@@ -152,6 +152,20 @@ describe('panel view memory', () => {
 
     sites.site('k', '').write(view({ query: 'outer', moved: true }), []);
     expect(sites.serialize()).toEqual(entry('k', { '': { query: 'outer' } }));
+  });
+
+  it('bounds what the tables in rows keep, the oldest written first', () => {
+    const sites = mount(null);
+    const row = (index: number) => sites.site('k', `/items/"row-${index}"/item`);
+    sites.site('k', '').write(view({ query: 'outer', moved: true }), []);
+    for (let index = 0; index < ROW_SITES_MAX; index += 1) row(index).write(view({ query: `q${index}` }), []);
+    row(0).write(view({ query: 'again' }), []);
+    row(ROW_SITES_MAX).write(view({ query: 'last' }), []);
+    expect(row(0).read()?.query).toBe('again');
+    expect(row(1).read()).toBeUndefined();
+    expect(row(2).read()?.query).toBe('q2');
+    expect(row(ROW_SITES_MAX).read()?.query).toBe('last');
+    expect(sites.site('k', '').read()?.query).toBe('outer');
   });
 
   it('keeps what it shows when the saved entry is refused', () => {

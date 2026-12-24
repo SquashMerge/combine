@@ -28,8 +28,13 @@ interface Panel {
  */
 const spaces = new Map<string, Map<string, Panel>>();
 
+/** A list's rows come and go, so what the tables in them keep is bounded; the oldest written go first. */
+export const ROW_SITES_MAX = 200;
+
+const inRow = (path: string): boolean => path.includes('/items/');
+
 const spaceKey = (hostId: HostId, space: string): string => JSON.stringify([hostId, space]);
-const siteKey = (kind: string | null, path: string): string => JSON.stringify([kind, path]);
+const siteId = (kind: string | null, path: string): string => JSON.stringify([kind, path]);
 
 /** Whether two places are the same as stored; `order` is not stored. */
 function samePlace(a: RowPlace | null, b: RowPlace | null): boolean {
@@ -72,7 +77,7 @@ export class PanelSites {
 
   /** One object for each kind and path, so a drawing can tell another kind's site from its own. */
   site(kind: string | null, path: string): SiteAccess {
-    const id = siteKey(kind, path);
+    const id = siteId(kind, path);
     const drawn = this.drawn.get(id);
     if (drawn !== undefined) return drawn.access;
     const access: SiteAccess = {
@@ -105,7 +110,7 @@ export class PanelSites {
     for (const [path, { site }] of this.stored?.sites ?? []) {
       if (site.place === null || this.written(kind, path)?.position?.moved === true) continue;
       const old = earlier?.kind === kind ? earlier.sites.get(path)?.site.place : undefined;
-      if (!samePlace(old ?? null, site.place)) this.hold(siteKey(kind, path));
+      if (!samePlace(old ?? null, site.place)) this.hold(siteId(kind, path));
     }
     return this.drawnText() !== before;
   }
@@ -122,7 +127,7 @@ export class PanelSites {
     for (const source of [this.panel(), this.stored]) {
       for (const path of source?.sites.keys() ?? []) {
         const kind = source?.kind ?? null;
-        if (this.hasPlace(kind, path)) this.hold(siteKey(kind, path));
+        if (this.hasPlace(kind, path)) this.hold(siteId(kind, path));
       }
     }
   }
@@ -216,11 +221,16 @@ export class PanelSites {
       written.layout = { view: next.view, sort: next.sort, query: next.query, diff: next.diff, table };
     }
     if (position) written.position = { place: next.place, moved: next.moved, mount: this.mount };
+    if (inRow(path)) {
+      panel.sites.delete(path);
+      const rows = [...panel.sites.keys()].filter(inRow);
+      for (const old of rows.slice(0, Math.max(0, rows.length + 1 - ROW_SITES_MAX))) panel.sites.delete(old);
+    }
     panel.sites.set(path, written);
 
     const changed = layout || (position && !samePlace(next.moved ? next.place : null, now.moved ? now.place : null));
     // A site inside a list item is never stored.
-    if (!changed || path.includes('/items/')) return;
+    if (!changed || inRow(path)) return;
     panel.unsent = true;
     this.onChange();
   }

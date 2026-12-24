@@ -2137,3 +2137,26 @@ it('late_state_that_resorts_a_waiting_table_does_not_scroll_to_the_held_row', as
   expect(headers()[0]!.getAttribute('aria-sort')).toBe('descending');
   expect(scroller().scrollTop).toBe(revealed);
 });
+
+it('keeps how a table in a list row was left by the key of the row, or its place without one', async () => {
+  viewport();
+  const view = { node: 'list', item: { ...table([text('Name', '/name', { sort: '/name' })]), items: '/entries' } };
+  const kept = panelSites();
+  const shownAs = (draw: number, ids: readonly string[], keyed: boolean) => (
+    <View key={draw} view={view} nowMs={0} zone={0}
+      records={ids.map((id) => ({ id, entries: [{ name: `${id} one` }, { name: `${id} two` }] }))}
+      sites={kept.view((at) => (keyed ? ids[Number(at.slice(1))]! : null))} />
+  );
+  const queries = () => screen.getAllByRole<HTMLInputElement>('searchbox', { name: 'Filter rows' }).map((box) => box.value);
+  const { rerender } = render(shownAs(1, ['a', 'b'], true));
+  await waitFor(() => expect(queries()).toEqual(['', '']));
+  fireEvent.input(screen.getAllByRole('searchbox', { name: 'Filter rows' })[0]!, { target: { value: 'one' } });
+  rerender(shownAs(2, ['new', 'a', 'b'], true));
+  await waitFor(() => expect(queries()).toEqual(['', 'one', '']));
+  // Rows without a key can only be told by their place.
+  rerender(shownAs(3, ['a', 'b'], false));
+  await waitFor(() => expect(queries()).toEqual(['', '']));
+  fireEvent.input(screen.getAllByRole('searchbox', { name: 'Filter rows' })[1]!, { target: { value: 'two' } });
+  rerender(shownAs(4, ['new', 'a', 'b'], false));
+  await waitFor(() => expect(queries()).toEqual(['', 'two', '']));
+});

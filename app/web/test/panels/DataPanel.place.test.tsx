@@ -1170,6 +1170,40 @@ describe('a table at the very top and a selection a later page brings', () => {
   });
 });
 
+describe('a native table read at the very top and then cleared', () => {
+  it('shows_the_newest_rows_when_it_is_drawn_again', async () => {
+    const panel = mount(native());
+    await panel.pull(range(1, 40));
+    await grid();
+    readFrom(5);
+    scroll(0);
+    panel.show({ cleared: true });
+    await waitFor(() => expect(screen.queryByRole('grid')).toBeNull());
+    panel.show({ cleared: false, resultId: '20' });
+    await panel.pull([101, 102, ...range(1, 40)]);
+    await grid();
+    expect(scroller().scrollTop).toBe(0);
+    expect(inView(101)).toBe(true);
+  });
+});
+
+describe('a selection the free text hides while pages arrive', () => {
+  it('clearing_the_text_shows_its_row_and_a_later_page_does_not_scroll_to_it_again', async () => {
+    await left(5, [range(1, 40), range(41, 60)]);
+    const panel = mount(view(), { later: ['11'] });
+    await panel.pull(range(1, 40), 'c2');
+    await grid();
+    fireEvent.input(search(), { target: { value: title(2) } });
+    panel.show({ held: 30 });
+    expect(rowOf(30)).toBeUndefined();
+    fireEvent.input(search(), { target: { value: '' } });
+    expect(inView(30)).toBe(true);
+    readFrom(2);
+    await panel.pull(range(41, 60));
+    expect(offsetOf(3)).toBe(-10);
+  });
+});
+
 describe('a table shown larger in between', () => {
   /** Shows the panel once at this size, with nothing done in it, and goes back to the first size. */
   async function shownLarger(source: Source, size: { width?: number; height?: number }) {

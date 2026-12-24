@@ -347,7 +347,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const firstItem = drawnItems[0];
   const itemSuffix = firstItem === undefined ? undefined : `/items/${firstItem.index}/item`;
   const itemPath = firstItem?.child.props.path;
-  const siteKey = itemSuffix !== undefined && typeof itemPath === 'string' && itemPath.endsWith(itemSuffix)
+  const rowsKey = itemSuffix !== undefined && typeof itemPath === 'string' && itemPath.endsWith(itemSuffix)
     ? `list:${itemPath.slice(0, -itemSuffix.length)}` : undefined;
 
   const typeAhead = useMemo(createTypeAhead, [records, items[0]?.at, items.length]);
@@ -1111,8 +1111,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       if (found === null) {
         hold.current = null;
         if (pending === 'more') nextTop = 0;
-      } else if (returning || found.by !== 'index') {
-        // A newer draw with only an index to go by starts as any new list does.
+      } else if (returning || found.by !== 'index' || (position.spot.key === null && position.moved)) {
+        // A newer draw where no row survived, or that nobody moved, starts as any new list does.
         hold.current = { at: items[found.index]!.at, offset: found.by === 'top' ? 0 : position.spot.offset };
         if (files[found.index] != null && found.by !== 'top') {
           readRow = found.index;
@@ -1254,9 +1254,9 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
 
   useLayoutEffect(() => {
     const host = viewport.current;
-    if (host === null || selection === undefined || siteKey === undefined) return;
+    if (host === null || selection === undefined || rowsKey === undefined) return;
     return registerViewRows(host, {
-      key: siteKey,
+      key: rowsKey,
       restore(held, current, fallback) {
         const index = matchingRef(held);
         if (index === -1 || !current()) return false;

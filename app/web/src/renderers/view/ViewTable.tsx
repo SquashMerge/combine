@@ -16,6 +16,7 @@ import {
   dispatchViewEvent, offersRowDetail, registerViewRows, updateViewVisibility, viewElementIsLive, ViewInteractionContext, ViewVisibilityContext,
 } from './viewEvents';
 import { ViewSitesContext } from './viewSites';
+import type { ViewSites } from './viewSites';
 import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
@@ -147,6 +148,20 @@ function enclosingDisclosures(host: HTMLElement): HTMLDetailsElement[] {
   return disclosures;
 }
 
+/**
+ * Where a table keeps how it was left. Inside a row of the list that draws the panel's records that
+ * is by the row's key, where it has one, so rows added above don't hand it to another row.
+ */
+function sitePath(path: string, { root, sites }: { root: string | null; sites: ViewSites }): string {
+  const rows = `${root}/items/`;
+  if (root === null || !path.startsWith(rows)) return path;
+  const end = path.indexOf('/', rows.length);
+  if (end === -1) return path;
+  const key = sites.keyAt(`/${path.slice(rows.length, end)}`);
+  // Quoted, so a key is never taken for a position.
+  return key === null ? path : `${rows}${JSON.stringify(key)}${path.slice(end)}`;
+}
+
 export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   node: TableNode;
   /** The table's node path in the View, which names what the panel keeps for it. */
@@ -159,7 +174,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   const context = useContext(ViewSitesContext);
   // Read once, when the table is drawn: it keeps the memory and slot it was drawn with.
   const kept = useRef<{ memory?: SiteAccess; status?: TableToolbarSlot }>({});
-  const memory = context?.sites.site(path);
+  const memory = context?.sites.site(sitePath(path, context));
   const status = context?.root === path ? context.sites.status : undefined;
   kept.current = { ...(memory === undefined ? {} : { memory }), ...(status === undefined ? {} : { status }) };
   const contextRef = useRef(context);
@@ -203,7 +218,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
     let committed: typeof snapshot | null = null;
     let invalidations: PendingInvalidations | undefined;
     let waitingForLayout = false;
-    let site: SiteAccess | undefined;
+    let siteAccess: SiteAccess | undefined;
     // A new selection, to reveal once a page brings its row. A newer draw forgets it.
     let owed: PendingReveal = { wanted: false, fresh: false };
     let disposed = false;
@@ -326,6 +341,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         textColumn: (shown) => shown.find(({ id }) => displayed?.textColumns.has(id))?.id,
         matchesSelection: ({ rowId }) => committed !== null &&
           matchesViewSelection(committed.records, committed.interaction?.selection, rowId),
+        selectionShown: () => { owed = { wanted: false, fresh: false }; },
         typeAhead,
         rowPainted: bindRow,
         rowRetired: retireRow,
@@ -371,8 +387,8 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         || !sameSelectionValue(before?.held, selection?.held)
         || (selection?.held !== undefined && dataReplaced && !sameSelectionValue(previous?.records, snapshot.records)));
       // Read before the table is touched: laying it out can bring it back.
-      const returning = site?.returning() === true;
-      const returned = site?.returned() === true;
+      const returning = siteAccess?.returning() === true;
+      const returned = siteAccess?.returned() === true;
       const appeared = !sameSelectionValue(before?.held, selection?.held);
       const resent = selection?.resent === true;
       const chosen = appeared && !resent && before !== undefined && selection?.held !== undefined;
@@ -386,7 +402,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       if (table === null) {
         displayed = next;
         const { columns, rows, keys, nowMs } = next.draw;
-        site = kept.current.memory;
+        siteAccess = kept.current.memory;
         table = factory(columns, rows, {
           keys, nowMs, presentation, onOpen: () => {}, ...kept.current,
           rowKey: (rowId) => {
