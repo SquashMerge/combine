@@ -174,7 +174,9 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   const context = useContext(ViewSitesContext);
   // Read once, when the table is drawn: it keeps the memory and slot it was drawn with.
   const kept = useRef<{ memory?: SiteAccess; status?: TableToolbarSlot }>({});
-  const memory = context?.sites.site(sitePath(path, context));
+  // Another record can take this row in place, as a snapshot's next page does: its table is another one.
+  const memoryPath = context === undefined ? path : sitePath(path, context);
+  const memory = context?.sites.site(memoryPath);
   const status = context?.root === path ? context.sites.status : undefined;
   kept.current = { ...(memory === undefined ? {} : { memory }), ...(status === undefined ? {} : { status }) };
   const contextRef = useRef(context);
@@ -468,7 +470,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       setScroller(null);
       retireDropped(true);
     };
-  }, [factory, hooked, path]);
+  }, [factory, hooked, path, memoryPath]);
 
   return (
     <div className="combine-view__table" data-testid="view-table" data-view-rows="" ref={hostRef}>

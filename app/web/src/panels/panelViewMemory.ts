@@ -75,7 +75,10 @@ export class PanelSites {
     this.reset();
   }
 
-  /** One object for each kind and path, so a drawing can tell another kind's site from its own. */
+  /**
+   * One object for each kind and path, so a drawing can tell another kind's site from its own. One in
+   * a row isn't kept: rows come and go, and what is stored, which `drawn` is compared for, has none.
+   */
   site(kind: string | null, path: string): SiteAccess {
     const id = siteId(kind, path);
     const drawn = this.drawn.get(id);
@@ -91,7 +94,7 @@ export class PanelSites {
       },
       pending: () => this.pending,
     };
-    this.drawn.set(id, { kind, path, access });
+    if (!inRow(path)) this.drawn.set(id, { kind, path, access });
     return access;
   }
 
@@ -224,7 +227,11 @@ export class PanelSites {
     if (inRow(path)) {
       panel.sites.delete(path);
       const rows = [...panel.sites.keys()].filter(inRow);
-      for (const old of rows.slice(0, Math.max(0, rows.length + 1 - ROW_SITES_MAX))) panel.sites.delete(old);
+      for (const old of rows.slice(0, Math.max(0, rows.length + 1 - ROW_SITES_MAX))) {
+        panel.sites.delete(old);
+        this.returningSites.delete(siteId(kind, old));
+        this.wasReturning.delete(siteId(kind, old));
+      }
     }
     panel.sites.set(path, written);
 

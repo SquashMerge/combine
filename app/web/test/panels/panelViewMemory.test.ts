@@ -168,6 +168,22 @@ describe('panel view memory', () => {
     expect(sites.site('k', '').read()?.query).toBe('outer');
   });
 
+  it('holds on to nothing else for rows that came and went', () => {
+    const sites = mount(null);
+    sites.site('k', '').write(moved(1), null);
+    for (let index = 0; index < 3 * ROW_SITES_MAX; index += 1) {
+      const row = sites.site('k', `/items/"row-${index}"/item`);
+      if (index % 2 === 0) row.write(moved(index), null);
+      row.leave();
+    }
+    const held = sites as unknown as Record<'drawn' | 'returningSites' | 'wasReturning', { size: number }>;
+    expect(held.drawn.size).toBe(1);
+    expect(held.returningSites.size).toBeLessThanOrEqual(ROW_SITES_MAX);
+    expect(held.wasReturning.size).toBeLessThanOrEqual(ROW_SITES_MAX);
+    // A row still kept is returned to.
+    expect(sites.site('k', `/items/"row-${3 * ROW_SITES_MAX - 2}"/item`).returning()).toBe(true);
+  });
+
   it('keeps what it shows when the saved entry is refused', () => {
     const sort = { id: 's', descending: true };
     const stored = entry('k', {
