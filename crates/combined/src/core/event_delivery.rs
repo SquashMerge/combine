@@ -445,11 +445,34 @@ fn push_escaped(out: &mut String, c: char) {
 /// controls, `[` and `]`. No quotes are added. Past `max_bytes` it is cut at the end of the last
 /// whole character or escape that leaves room for `…`, and `…` is appended.
 pub fn escape_text(text: &str, max_bytes: usize) -> String {
+    escape(text, max_bytes, false)
+}
+
+/// [`escape_text`] for a name a repository or a plugin chose: an `@` that would read as a
+/// mention of a file is written `\u0040` too.
+pub(super) fn escape_name(text: &str, max_bytes: usize) -> String {
+    escape(text, max_bytes, true)
+}
+
+/// Whether `at`, between `before` and `next`, reads to an agent program as the mention of a
+/// file outside the project. `before` is a space at the start of a text.
+pub(super) fn file_mention(before: char, at: char, next: Option<&char>) -> bool {
+    at == '@' && matches!(before, ' ' | '\t') && matches!(next, Some('/' | '~' | '.' | '"'))
+}
+
+fn escape(text: &str, max_bytes: usize, names: bool) -> String {
     let budget = max_bytes.saturating_sub(CUT_MARK.len());
     let mut out = String::new();
     let mut keep = 0;
-    for c in text.chars() {
-        push_escaped(&mut out, c);
+    let mut before = ' ';
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if names && file_mention(before, c, chars.peek()) {
+            out.push_str("\\u0040");
+        } else {
+            push_escaped(&mut out, c);
+        }
+        before = c;
         if out.len() <= budget {
             keep = out.len();
         }

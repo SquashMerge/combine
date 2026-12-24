@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::event_delivery::{escape_name, file_mention};
 use crate::core::{check_prompt_text, escape_text};
 use crate::model::{
     AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace,
@@ -884,10 +885,10 @@ fn header(thread: &Thread, title: &str, count: usize, comments: bool, more: usiz
             " They are the user's own words.",
         )
     };
-    let title = escape_text(title, TITLE_SHOWN_MAX_BYTES);
+    let title = escape_name(title, TITLE_SHOWN_MAX_BYTES);
     // A JSON string that reads back as the ID, so `respond` takes what it says.
-    let panel = format!("\"{}\"", escape_text(&thread.panel, usize::MAX));
-    let space = escape_text(&thread.space.0, SPACE_SHOWN_MAX_BYTES);
+    let panel = quoted_path(&thread.panel);
+    let space = escape_name(&thread.space.0, SPACE_SHOWN_MAX_BYTES);
     let words = if comments { "" } else { words };
     let mut header = format!(
         "[combine request] The user wrote {requests} on the panel \"{title}\" (ID {panel}) in \
@@ -975,7 +976,7 @@ fn place(diff: &DiffAnchor) -> String {
     }
     let label = diff.subject.as_ref().map(|subject| subject.label.as_str());
     if let Some(label) = label.filter(|label| !label.is_empty()) {
-        let _ = write!(place, ", in {}", escape_text(label, LABEL_SHOWN_MAX_BYTES));
+        let _ = write!(place, ", in {}", escape_name(label, LABEL_SHOWN_MAX_BYTES));
     }
     let blob = diff.blob.as_deref();
     if let Some(blob) = blob.filter(|blob| is_blob_id(blob) && blob.bytes().any(|b| b != b'0')) {
@@ -1027,10 +1028,7 @@ fn quote_line(number: u64, width: usize, side: DiffSide, line: &QuotedLine) -> S
     let mut before = ' ';
     let mut chars = line.text.chars().peekable();
     while let Some(c) = chars.next() {
-        let mention = c == '@'
-            && matches!(before, ' ' | '\t')
-            && matches!(chars.peek(), Some('/' | '~' | '.' | '"'));
-        if mention || (c != '\t' && unseen(c)) {
+        if file_mention(before, c, chars.peek()) || (c != '\t' && unseen(c)) {
             push_code_units(&mut out, c);
         } else {
             out.push(c);
@@ -1043,15 +1041,21 @@ fn quote_line(number: u64, width: usize, side: DiffSide, line: &QuotedLine) -> S
     out
 }
 
-/// A path as a JSON string that also escapes what a quote escapes, and the tab.
+/// A path, or an ID, as a JSON string that also escapes what a quote escapes, the tab, `[` and
+/// `]`.
 fn quoted_path(path: &str) -> String {
     let mut out = String::from("\"");
-    for c in path.chars() {
+    let mut before = ' ';
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '"' | '\\' => out.extend(['\\', c]),
-            c if unseen(c) => push_code_units(&mut out, c),
+            c if unseen(c) || matches!(c, '[' | ']') || file_mention(before, c, chars.peek()) => {
+                push_code_units(&mut out, c);
+            }
             c => out.push(c),
         }
+        before = c;
     }
     out.push('"');
     out

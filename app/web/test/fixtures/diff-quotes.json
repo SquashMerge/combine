@@ -124,7 +124,10 @@
     { "path": "a \"b\" \\c", "quoted": "\"a \\\"b\\\" \\\\c\"" },
     { "path": "a\nb\tc", "quoted": "\"a\\u000ab\\u0009c\"" },
     { "path": "x\u202egpj.exe\u200b", "quoted": "\"x\\u202egpj.exe\\u200b\"" },
-    { "path": "docs/[1] café.md", "quoted": "\"docs/[1] café.md\"" }
+    { "path": "docs/[1] café.md", "quoted": "\"docs/\\u005b1\\u005d café.md\"" },
+    { "path": "x @~/.ssh/id_rsa", "quoted": "\"x \\u0040~/.ssh/id_rsa\"" },
+    { "path": "@./a b @/c @\"d", "quoted": "\"\\u0040./a b \\u0040/c \\u0040\\\"d\"" },
+    { "path": "types/@scope/x a@~b", "quoted": "\"types/@scope/x a@~b\"" }
   ],
   "places": [
     {

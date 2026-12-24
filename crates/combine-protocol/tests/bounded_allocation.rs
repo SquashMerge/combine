@@ -766,7 +766,7 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         bounded::<ClientMessage>(case, &wire, 2 * frame_cap, 2 * frame_cap);
     }
     let thread = one_long_value(
-        r#"{"type":"panel_thread","space":"s","panel":"p","thread":{"agent":null,"hold":null,"requests":[],"other_app":""#,
+        r#"{"type":"panel_thread","space":"s","panel":"p","thread":{"agent":null,"hold":null,"requests":[],"drafts":[],"other_app":""#,
         b"x",
         r#""}"#,
     );
