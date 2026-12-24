@@ -193,7 +193,8 @@ pub enum SaveEnd {
 /// Work for the server to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelEffect {
-    /// Start reporting changes in the space; answer nothing.
+    /// Start reporting changes in the space; answer nothing. The effects after it
+    /// wait until it ends.
     Watch {
         space: SpaceId,
     },

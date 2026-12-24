@@ -31,12 +31,14 @@ use daemon_support::wait_until;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, terminal_caller, tool_result, wire_options, McpWire};
 use panel_support::{
-    markdown, named, scratch, watch_panels, PanelServer, PanelServerConfig, StallingStore,
+    markdown, named, scratch, watch_panels, PanelServer, PanelServerConfig, Stall, StallingStore,
     START_WALL_MS, TEST_TIMING,
 };
 use serde_json::{json, Value};
 
 const GRACE: u64 = WATCH_GRACE.0;
+/// How long a test looks for what must not come, once what must has: three panel debounces.
+const QUIET: Duration = Duration::from_millis(3 * TEST_TIMING.max_wait_ms);
 const NOTE: &str = "panels/note/content.md";
 const LAYOUT: &str =
     r#"{"version":1,"root":{"type":"tile","id":"main","panels":["note","two"],"active":"note"}}"#;
@@ -255,11 +257,8 @@ impl Rig {
             .collect()
     }
 
-    /// The panel and layout events after the first `seen`, once two more panel debounces have
-    /// passed with the space watched again.
-    fn events_after(&self, seen: usize) -> Vec<String> {
-        wait_watched(self, true);
-        std::thread::sleep(Duration::from_millis(3 * TEST_TIMING.max_wait_ms));
+    /// The panel and layout events after the first `seen`, as text.
+    fn events_since(&self, seen: usize) -> Vec<String> {
         self.events()
             .split_off(seen)
             .into_iter()
@@ -274,6 +273,22 @@ impl Rig {
                 text
             })
             .collect()
+    }
+
+    /// Waits until the space is watched and each of `expected` has come since the first `seen`
+    /// events, then a quiet window for any more, and returns what came.
+    fn events_after(&self, seen: usize, expected: &[&str]) -> Vec<String> {
+        wait_watched(self, true);
+        let came = wait_until(ANSWER_WAIT, || {
+            let events = self.events_since(seen);
+            expected
+                .iter()
+                .all(|want| events.iter().any(|event| event == want))
+        });
+        let events = self.events_since(seen);
+        assert!(came, "only {events:?} of {expected:?}");
+        std::thread::sleep(QUIET);
+        self.events_since(seen)
     }
 
     fn layout_file(&self) -> Value {
@@ -445,36 +460,166 @@ fn an_event_stream_keeps_the_space_it_was_opened_in() {
     wait_watched(&rig, false);
 }
 
-/// The panel lane makes a space's first watch, on another thread than the stops: a space left
-/// while that watch hangs isn't stopped before it, which would leave it watched for good.
+/// A space left while its first watch hangs isn't stopped before that watch, which would leave it
+/// watched for good.
 #[test]
 fn a_space_whose_first_watch_hangs_rests_after_it() {
     let hold = Cell::new(None);
     let rig = unwatched_rig(config(), FakeConfig::default(), |stall, home| {
         hold.set(Some(stall.stall_watch(home)));
     });
-    // Declared after the rig, so a failure lets the lane go before the server is stopped.
+    // Declared after the rig, so a failure lets the watch go before the server is stopped.
     let hold = hold.take().unwrap();
     assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
-    // A client's watch of the layout is made on the setup thread, and is done.
-    let mut client = rig.client();
-    client.send(&ClientMessage::WatchLayout(combine_protocol::WatchLayout {
-        request: RequestId(1),
-        space: rig.home.0.clone(),
-    }));
-    wait_watched(&rig, true);
-    drop(client);
     rig.leave();
-    // No panel call is answered while the lane hangs, so the passes are given time instead.
+    // No panel call is answered while the first watch hangs, so the passes are given time.
     for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(QUIET);
         rig.clock.advance(GRACE);
     }
     assert_eq!(rig.store.unwatch_count(&rig.home), 0);
     hold.release();
-    wait_watched(&rig, false);
-    std::thread::sleep(Duration::from_millis(100));
+    wait_watched(&rig, true);
+    rig.wait_unused(&rig.home);
+    assert!(wait_until(ANSWER_WAIT, || {
+        rig.clock.advance(GRACE);
+        !rig.store.is_watched(&rig.home)
+    }));
+    std::thread::sleep(QUIET);
     assert!(!rig.store.is_watched(&rig.home), "a late watch stayed");
+}
+
+/// The first listing of a space's panels waits for its first watch, so it needs no second read.
+#[test]
+fn the_first_listing_waits_for_the_first_watch() {
+    let rig = rig();
+    let dir = folder(&rig.server, "late");
+    let late = SpaceId(dir.to_str().unwrap().to_owned());
+    let hold = rig.stall.stall_watch(&late);
+    rig.server.spawn_terminal_in(&dir);
+    assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+    std::thread::sleep(QUIET);
+    assert_eq!(
+        rig.store.list_count(&late, "panels"),
+        0,
+        "the panels were listed before the watch was in place"
+    );
+    hold.release();
+    assert!(wait_until(ANSWER_WAIT, || {
+        rig.store.list_count(&late, "panels") > 0
+    }));
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.store.list_count(&late, "panels"), 1);
+}
+
+/// A folder that is watched though its panels were never asked for, just as its stop is held: a
+/// channel opened there while the panel lane was held, and its terminal was gone before the lane
+/// was free.
+fn stopping_without_panels(rig: &Rig) -> (SpaceId, Stall) {
+    let dir = folder(&rig.server, "late");
+    let late = SpaceId(dir.to_str().unwrap().to_owned());
+    let blocker = folder(&rig.server, "blocker");
+    let lane = rig
+        .stall
+        .stall_list(&SpaceId(blocker.to_str().unwrap().to_owned()), "panels");
+    rig.server.spawn_terminal_in(&blocker);
+    assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+    let term = rig.server.spawn_terminal_in(&dir);
+    rig.server.wait_terminal_in_space(&term, &late);
+    let caller = McpCaller {
+        cwd: Some(late.0.clone()),
+        ..cwd_caller(&rig.server)
+    };
+    let wire = McpWire::open(&rig.server, caller, Era::Legacy);
+    assert_eq!(wire.space, late.0);
+    assert!(wait_until(ANSWER_WAIT, || rig.store.is_watched(&late)));
+    // A window looked at it too, so its layout is held and asks for no watch of its own later.
+    let mut client = rig.client();
+    client.send(&ClientMessage::WatchLayout(combine_protocol::WatchLayout {
+        request: RequestId(1),
+        space: late.0.clone(),
+    }));
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .store
+        .read_count(&late, LAYOUT_FILE)
+        > 0));
+    drop(client);
+    rig.server.control.lose(&term);
+    std::thread::sleep(QUIET);
+    lane.release();
+    rig.server.panels.inactive_spaces().unwrap();
+    assert_eq!(rig.store.list_count(&late, "panels"), 0);
+    let stop = rig.stall.stall_unwatch(&late);
+    drop(wire);
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .server
+        .server
+        .stats()
+        .mcp_channels()
+        == 0));
+    // The channel's end is one pass of its own.
+    assert!(wait_until(ANSWER_WAIT, || {
+        rig.clock.advance(GRACE);
+        rig.stall.entered()
+    }));
+    (late, stop)
+}
+
+/// The panels' first watch waits for a stop under way, so the space is still first watched after
+/// it, and its settings and lock are read again then.
+#[test]
+fn a_first_use_of_the_panels_during_a_stop_misses_no_settings_edit() {
+    for file in ["settings.json", "plugins.lock.json"] {
+        let rig = rig();
+        let (late, stop) = stopping_without_panels(&rig);
+        let term = rig.server.spawn_terminal_in(Path::new(&late.0));
+        rig.server.wait_terminal_in_space(&term, &late);
+        // Time for a watch that doesn't wait for the stop.
+        std::thread::sleep(QUIET);
+        let watch = rig.stall.stall_watch(&late);
+        stop.release();
+        assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+        std::thread::sleep(QUIET);
+        let reads = rig.store.read_count(&late, file);
+        rig.store.write_outside(&late, file, b"{}".to_vec());
+        watch.release();
+        assert!(
+            wait_until(ANSWER_WAIT, || rig.store.read_count(&late, file) > reads),
+            "the edit of {file} was never read"
+        );
+    }
+}
+
+/// A panel made by the API in a space nothing uses, while its stop is under way, leaves the space
+/// watched, as the daemon thinks it is.
+#[test]
+fn a_panel_made_during_a_stop_leaves_its_space_watched() {
+    let rig = rig();
+    let (late, stop) = stopping_without_panels(&rig);
+    std::thread::scope(|scope| {
+        let made = scope.spawn(|| {
+            rig.server
+                .panels
+                .create(&late, named("made", markdown("one")))
+        });
+        std::thread::sleep(QUIET);
+        stop.release();
+        made.join().unwrap().unwrap();
+    });
+    assert!(wait_until(ANSWER_WAIT, || rig.store.unwatch_count(&late) == 1));
+    assert!(
+        wait_until(ANSWER_WAIT, || rig.store.is_watched(&late)),
+        "the stop came after the watch"
+    );
+    rig.store
+        .write_outside(&late, "panels/made/content.md", b"two".to_vec());
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .server
+        .panels
+        .get(&late, "made")
+        .unwrap()
+        .1
+        == "two"));
 }
 
 #[test]
@@ -515,8 +660,18 @@ fn an_unchanged_return_is_silent() {
     let layout = rig.layout_revision();
     let seen = rig.events().len();
     rig.rest();
+    let reads = || {
+        [NOTE, "panels/two/content.md", LAYOUT_FILE]
+            .map(|file| rig.store.read_count(&rig.home, file))
+    };
+    let before = reads();
     rig.come_back();
-    assert_eq!(rig.events_after(seen), Vec::<String>::new());
+    // Read on the return and again once it is watched.
+    assert!(wait_until(ANSWER_WAIT, || reads()
+        .iter()
+        .zip(before)
+        .all(|(now, before)| *now >= before + 2)));
+    assert_eq!(rig.events_after(seen, &[]), Vec::<String>::new());
     assert_eq!(
         rig.server.panels.status(&rig.home, "note").unwrap(),
         panel,
@@ -549,22 +704,20 @@ fn a_return_reports_each_change_once() {
 
     rig.come_back();
     rig.wait_source("note", "two edits, the second");
-    let mut events = rig.events_after(seen);
+    let expected = [
+        "layout.changed",
+        "panel.created new",
+        "panel.removed two",
+        "panel.state new validated",
+        "panel.state new validating",
+        "panel.state note validated",
+        "panel.state note validating",
+    ];
+    let mut events = rig.events_after(seen, &expected);
     events.sort();
     // The removed panel can change the layout a second time.
     events.dedup_by(|a, b| a == b && a == "layout.changed");
-    assert_eq!(
-        events,
-        [
-            "layout.changed",
-            "panel.created new",
-            "panel.removed two",
-            "panel.state new validated",
-            "panel.state new validating",
-            "panel.state note validated",
-            "panel.state note validating",
-        ]
-    );
+    assert_eq!(events, expected);
     assert!(rig.layout_revision() > layout);
     assert_eq!(rig.layout_file()["x-note"], 1, "the edit was overwritten");
 }
@@ -578,7 +731,10 @@ fn an_edited_layout_is_one_new_revision() {
     let edited = LAYOUT.replace(r#""active":"note""#, r#""active":"two""#);
     rig.edit(LAYOUT_FILE, &edited);
     rig.come_back();
-    assert_eq!(rig.events_after(seen), ["layout.changed"]);
+    assert_eq!(
+        rig.events_after(seen, &["layout.changed"]),
+        ["layout.changed"]
+    );
     assert_eq!(rig.layout_revision(), layout + 1);
 }
 
@@ -635,24 +791,52 @@ fn the_first_call_after_a_rest_sees_the_disk() {
     }
 }
 
+/// Nothing reports an edit made before the watch is in place: the reads after it find it.
 #[test]
 fn an_edit_between_the_reads_and_the_watch_is_seen() {
     let rig = rig();
+    let layout = rig.layout_revision();
+    let seen = rig.events().len();
     rig.rest();
-    let reads = rig.store.read_count(&rig.home, NOTE);
+    let files = [NOTE, LAYOUT_FILE, "settings.json", "plugins.lock.json"];
+    let reads = || files.map(|file| rig.store.read_count(&rig.home, file));
+    let before = reads();
     let hold = rig.stall.stall_watch(&rig.home);
     rig.come_back();
     assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+    let read_again = |before: [u64; 4]| {
+        wait_until(ANSWER_WAIT, || {
+            reads()
+                .iter()
+                .zip(before)
+                .all(|(now, before)| *now > before)
+        })
+    };
     assert!(
-        wait_until(ANSWER_WAIT, || rig.store.read_count(&rig.home, NOTE)
-            > reads),
-        "the panels were not read while the watch was being set up"
+        read_again(before),
+        "not every file was read while the watch was being set up"
     );
+    std::thread::sleep(QUIET);
+    let before = reads();
     rig.edit(NOTE, "late");
-    std::thread::sleep(Duration::from_millis(50));
+    rig.edit(
+        LAYOUT_FILE,
+        &LAYOUT.replace(r#""active":"note""#, r#""active":"two""#),
+    );
+    rig.edit("settings.json", "{}");
+    rig.edit("plugins.lock.json", r#"{"version":1,"plugins":{}}"#);
+    std::thread::sleep(QUIET);
+    assert_eq!(reads(), before, "an edit was reported before the watch");
     assert_eq!(rig.source("note"), "one");
     hold.release();
     rig.wait_source("note", "late");
+    assert!(
+        read_again(before),
+        "{:?} of {files:?}, before {before:?}",
+        reads()
+    );
+    rig.events_after(seen, &["layout.changed"]);
+    assert_eq!(rig.layout_revision(), layout + 1);
 }
 
 /// The real store: a panel made during the rest, and gone again between the return's read and its
@@ -690,8 +874,8 @@ fn a_panel_gone_before_the_return_is_watched_is_not_served() {
             .panels
             .list(&home)
             .is_ok()));
-        // One check of the files, which then has the disk as it is before the rest.
-        std::thread::sleep(Duration::from_millis(1_200));
+        // Two checks of the files, so the last has the disk as it is before the rest.
+        std::thread::sleep(Duration::from_millis(2_500));
 
         let stop = stall.stall_unwatch(&home);
         let away = SpaceId(away.to_str().unwrap().to_owned());
@@ -745,7 +929,10 @@ fn a_return_reads_the_layout_before_its_watch() {
         "the layout waited for the watch"
     );
     hold.release();
-    assert_eq!(rig.events_after(seen), ["layout.changed"]);
+    assert_eq!(
+        rig.events_after(seen, &["layout.changed"]),
+        ["layout.changed"]
+    );
     assert_eq!(rig.layout_revision(), layout + 1);
 }
 

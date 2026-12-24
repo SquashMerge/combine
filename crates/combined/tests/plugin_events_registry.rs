@@ -92,11 +92,11 @@ fn bootstrap_with_panel_watch_held(rebind: bool) {
     let blocker = server.dir.path().join("blocker");
     std::fs::create_dir_all(blocker.join(".git")).unwrap();
     let blocker_id = SpaceId(blocker.to_str().unwrap().into());
-    let hold = store.stall_watch(&blocker_id);
+    let hold = store.stall_list(&blocker_id, "panels");
     server.spawn_terminal_in(&blocker);
     assert!(
         wait_until(ANSWER_WAIT, || store.entered()),
-        "panel lane never reached the held watch"
+        "panel lane never reached the held listing"
     );
 
     // While the panel lane is held, terminal-list changes defer ordinary scheduler

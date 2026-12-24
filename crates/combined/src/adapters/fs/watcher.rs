@@ -601,6 +601,10 @@ fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>)
 #[cfg(test)]
 type OnRegister = Box<dyn Fn(&Path) + Send + Sync>;
 
+/// What a test makes of each refusal.
+#[cfg(test)]
+type OnRefusal = Box<dyn Fn(&Path, notify::Error) -> notify::Error + Send + Sync>;
+
 /// Looks up a folder's identity; [`folder_id`] outside tests.
 type Identify = Box<dyn Fn(&Path) -> Option<FolderId> + Send + Sync>;
 
@@ -631,9 +635,9 @@ struct Shared {
     /// Told each path just after notify accepted a watch on it.
     #[cfg(test)]
     on_register: Option<OnRegister>,
-    /// Told each path just after notify refused it.
+    /// Told each path just after notify refused it, and what for; answers with the refusal to use.
     #[cfg(test)]
-    on_refusal: Option<OnRegister>,
+    on_refusal: Option<OnRefusal>,
 }
 
 impl Shared {
@@ -661,9 +665,10 @@ impl Shared {
         let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let watched = watcher.watch(path, RecursiveMode::Recursive);
         #[cfg(test)]
-        if let (Err(_), Some(on_refusal)) = (&watched, &self.on_refusal) {
-            on_refusal(path);
-        }
+        let watched = watched.map_err(|error| match &self.on_refusal {
+            Some(on_refusal) => on_refusal(path, error),
+            None => error,
+        });
         watched?;
         #[cfg(test)]
         if let Some(on_register) = &self.on_register {
@@ -810,7 +815,7 @@ fn arm(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Result<b
                 // It was missing when notify looked and has appeared since. A link that leads
                 // nowhere stays missing to notify.
                 Ok(found)
-                    if matches!(error.kind, notify::ErrorKind::PathNotFound)
+                    if names_missing(&error)
                         && (!found.is_symlink() || (shared.identify)(&workspace).is_some()) =>
                 {
                     continue;
@@ -848,6 +853,16 @@ fn arm(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Result<b
     // or check settles it.
     shared.unregister(watcher, &workspace);
     Ok(false)
+}
+
+/// Whether notify refused a path because nothing was there, which it also reports as an I/O error
+/// when the path goes while it is looked up.
+fn names_missing(error: &notify::Error) -> bool {
+    match &error.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 /// How many times [`arm`] sets up a watch whose folder changed while it was set up, before
@@ -2693,20 +2708,28 @@ mod tests {
     /// into: it is there to be watched, so that is no failure.
     #[test]
     fn a_workspace_that_appears_while_it_is_refused_is_watched() {
-        let mut rig = rig();
-        let workspace = rig.workspace.clone();
-        rig.shared.on_refusal = Some(Box::new(move |_| {
-            let _ = std::fs::create_dir(&workspace);
-        }));
-        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
-        assert!(armed(&rig));
-        assert_eq!(registrations(&rig), (1, 1));
+        // notify names it missing in two ways: the second when it goes between two lookups.
+        let gone_midway = || notify::Error::io(std::io::Error::from(std::io::ErrorKind::NotFound));
+        for midway in [false, true] {
+            let mut rig = rig();
+            rig.shared.on_refusal = Some(Box::new(move |workspace, error| {
+                let _ = std::fs::create_dir(workspace);
+                if midway {
+                    gone_midway()
+                } else {
+                    error
+                }
+            }));
+            assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
+            assert!(armed(&rig));
+            assert_eq!(registrations(&rig), (1, 1));
+        }
 
         // A link that leads nowhere is there too, but notify can't watch it.
         let mut rig = rig_with(Box::new(folder_id));
-        let link = rig.workspace.clone();
-        rig.shared.on_refusal = Some(Box::new(move |_| {
-            let _ = std::os::unix::fs::symlink("nowhere", &link);
+        rig.shared.on_refusal = Some(Box::new(|link, error| {
+            let _ = std::os::unix::fs::symlink("nowhere", link);
+            error
         }));
         assert!(
             arm(&rig.shared, &rig.cell, &rig.space).is_err(),

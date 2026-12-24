@@ -1737,6 +1737,8 @@ struct Server {
     /// Watches waiting to be started or stopped, in the order asked. No two in a row for one
     /// space, the running one included, ask the same.
     setup_queue: VecDeque<SetupWork>,
+    /// The space whose first watch, in the watch-setup queue, the panel lane waits for.
+    panel_watch: Option<SpaceId>,
     panel_io: PanelIo,
     /// The workspace panels the file store was last told each space serves
     /// ([`PanelIo::served_panels`]).
@@ -2002,6 +2004,7 @@ pub async fn serve_watched(
         setup_running: None,
         setup_work: None,
         setup_queue: VecDeque::new(),
+        panel_watch: None,
         panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch),
         served_told: BTreeMap::new(),
         panel_running: None,
@@ -6104,8 +6107,8 @@ impl Server {
     /// counts as used here, though not for the runs: its first stamped call must find the
     /// folder's panels as they are.
     ///
-    /// A space whose watch is being set up isn't paused, nor is any while the panel lane, which
-    /// makes a space's first watch, has work: that watch could land after the stop.
+    /// A space whose watch is being set up isn't paused: it would count as watched once that
+    /// ended, though the stop came after.
     fn pause_unused_watches(&mut self, mut used: BTreeSet<SpaceId>) -> bool {
         used.extend(
             self.conns
@@ -6114,13 +6117,11 @@ impl Server {
                 .filter_map(McpLink::folder)
                 .cloned(),
         );
-        let lane_idle = self.panel_lane_idle();
         let changes = self.watch_pause.update(
             self.ever_watched.iter().chain(self.unwatched.keys()),
             &used,
             |space| {
-                lane_idle
-                    && self.setup_work.as_ref().map(SetupWork::space) != Some(space)
+                self.setup_work.as_ref().map(SetupWork::space) != Some(space)
                     && !self.setup_queue.iter().any(|work| work.space() == space)
             },
             self.unused_clock.now(),
@@ -6444,17 +6445,24 @@ impl Server {
         }
     }
 
-    /// Reports what a watch setup found. A space watched for the first time, or again
-    /// after a pause, is read again, since an edit made before the watch was in place
-    /// raised no event: the layout and the panels here, and its settings and lock in `watched`. A
-    /// recovery already re-reads the layout and the panels.
+    /// Reports what a watch setup found. A space watched for the first time, or again after a
+    /// pause, is read again, since an edit made before the watch was in place raised no event: the
+    /// layout and the panels here, and its settings and lock in `watched`. A recovery already
+    /// re-reads the layout and the panels, and panels whose first listing waited for this watch
+    /// haven't been read yet.
     fn apply_watch_setup(&mut self, setup: WatchSetup) {
+        let unlisted = self.panel_watch.as_ref() == Some(&setup.space);
+        if unlisted {
+            self.panel_watch = None;
+        }
         let ok = setup.result.is_ok();
         let recovered = ok && self.unwatched.contains_key(&setup.space);
         self.watched(&setup.space, setup.result);
         if ok && !recovered {
             self.layouts.apply_change(&setup.space);
-            self.panel_change(setup.space, PANELS_DIR.to_string());
+            if !unlisted {
+                self.panel_change(setup.space, PANELS_DIR.to_string());
+            }
         }
     }
 
@@ -7746,19 +7754,21 @@ impl Server {
         }
     }
 
-    /// No panel file effect is running or waiting its turn.
+    /// No panel file effect is running or waiting its turn, and none waits for a watch.
     fn panel_lane_idle(&self) -> bool {
-        self.panel_running.is_none() && self.panel_queue.is_empty()
+        self.panel_running.is_none() && self.panel_watch.is_none() && self.panel_queue.is_empty()
     }
 
     /// Starts the next panel effect when none is running. The effects the store asked for are
     /// started one at a time, in the order they were asked, and each outcome is applied before
     /// the next starts, so the store applies reads in the order it asked them and knows the
     /// hashes of its own writes before their echoes arrive. A check is started and not awaited:
-    /// its verdict arrives as `Wake::Checked`, so a slow diagram never holds terminal output.
+    /// its verdict arrives as `Wake::Checked`, so a slow diagram never holds terminal output. A
+    /// watch joins the watch-setup queue, so it can't overtake a stop of the same space, and the
+    /// next effect, the space's first listing, waits until it ends.
     fn pump_panels(&mut self) {
         loop {
-            if self.panel_running.is_some() {
+            if self.panel_running.is_some() || self.panel_watch.is_some() {
                 return;
             }
             if self.panel_queue.is_empty() {
@@ -7802,7 +7812,12 @@ impl Server {
                     if started {
                         self.take_back_started_writes();
                     }
-                    self.panel_running = Some(self.panel_io.start(effect));
+                    if let PanelEffect::Watch { space } = effect {
+                        self.panel_watch = Some(space.clone());
+                        self.queue_watch(space);
+                    } else {
+                        self.panel_running = Some(self.panel_io.start(effect));
+                    }
                     return;
                 }
             }
@@ -7818,7 +7833,6 @@ impl Server {
     fn apply_lane_effect(&mut self, outcome: LaneOutcome) {
         let now = self.clock.now();
         match outcome {
-            LaneOutcome::Watched { space, result } => self.watched(&space, result),
             LaneOutcome::Listed { space, listing } => {
                 self.panels.apply_listing(&space, listing, now);
                 // A listing can drop workspace panels as well as a missing panel.json.
@@ -10007,8 +10021,20 @@ mod tests {
                 for _ in 0..64 {
                     self.server.settle_panels();
                     let Some(running) = self.server.panel_running.take() else {
-                        assert!(self.server.panel_lane_idle());
-                        return;
+                        self.server.start_watch_setup();
+                        let Some(setup) = self.server.setup_running.take() else {
+                            assert!(self.server.panel_lane_idle());
+                            return;
+                        };
+                        let setup = tokio::time::timeout(Duration::from_secs(5), setup)
+                            .await
+                            .expect("watch setup deadline")
+                            .unwrap();
+                        self.server.setup_work = None;
+                        if let Some(setup) = setup {
+                            self.server.apply_watch_setup(setup);
+                        }
+                        continue;
                     };
                     let outcome = tokio::time::timeout(Duration::from_secs(5), running)
                         .await
@@ -10016,7 +10042,7 @@ mod tests {
                         .unwrap();
                     self.server.apply_lane_outcome(outcome);
                 }
-                panic!("panel lane did not settle in 64 outcomes");
+                panic!("the panels and watches did not settle in 64 outcomes");
             }
 
             async fn read_outside_change(&mut self, path: &str) {

@@ -347,11 +347,11 @@ fn the_folder_space_is_enrolled_while_the_panel_lane_is_held() {
     server.wait_terminal_in_space(&home, &server.space);
 
     let blocker = repository(&server.dir.path().join("blocker"));
-    let hold = store.stall_watch(&blocker);
+    let hold = store.stall_list(&blocker, "panels");
     server.spawn_terminal_in(Path::new(&blocker.0));
     assert!(
         wait_until(ANSWER_WAIT, || store.entered()),
-        "the panel lane never reached the held watch"
+        "the panel lane never reached the held listing"
     );
 
     let folder = repository(&server.dir.path().join("folder"));
