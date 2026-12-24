@@ -358,8 +358,10 @@ describe('LayoutTabs: tabs out of view and marks', () => {
     list.getBoundingClientRect = () => ({ left: 0, right: 100 }) as DOMRect;
     marked.parentElement!.getBoundingClientRect = () => ({ left: 200, right: 300 }) as DOMRect;
     overflow();
-    expect(arrow('later')!.textContent).toBe('›new');
-    expect(view.container.querySelectorAll('.layout-tab-mark')).toHaveLength(2);
+    const newOn = () => [...view.container.querySelectorAll<HTMLElement>('.layout-tab-arrow > .layout-tab-mark')]
+      .map((mark) => mark.style.visibility);
+    // Both arrows hold the word, unseen on the side with nothing marked, so neither changes width.
+    expect(newOn()).toEqual(['hidden', '']);
   });
 
   it('says what it is given in a polite live region', () => {

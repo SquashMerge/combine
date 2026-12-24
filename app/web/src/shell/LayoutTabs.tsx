@@ -172,7 +172,8 @@ function Arrow({ side, idle, marked, list }: ArrowProps) {
       }}
     >
       {side === 'earlier' ? '‹' : '›'}
-      {marked && <span className="layout-tab-mark">new</span>}
+      {/* Always there, so that a mark doesn't widen the arrow and narrow the list. */}
+      <span className="layout-tab-mark" style={marked ? undefined : { visibility: 'hidden' }}>new</span>
     </button>
   );
 }
