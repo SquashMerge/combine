@@ -90,30 +90,30 @@ describe('what a request says', () => {
     ['failed, never sent', thread([request('error', queued, { reached: false })]), 'working', "Couldn't do it", 'Not sent', []],
     ['closed', thread([request('closed', sent)]), 'working', 'Closed', 'Rerun the tests', []],
     ['done over unsure', thread([request('done', [user('unsure'), agent('done', 'Reran.')])]), 'working', 'Done', 'Reran.', []],
-    ['a question', thread([request('waiting', [user('sent'), agent('question', 'Which?')])]), 'working', 'codex asks', 'Which?', ['Answer', 'Close']],
-    ['an unproven question', thread([request('waiting', [user('sent'), agent('question', 'Which?', false)])]), 'working', 'The agent asks', 'Which?', ['Answer', 'Close']],
-    ['a question over unsure', thread([request('waiting', [user('sent'), agent('question', 'Which?'), user('unsure')])]), 'working', 'codex asks', 'Which?', ['Answer', 'Close']],
-    ['no agent', thread([request('open', queued)], 'no_agent', null), 'working', 'Waiting for an agent', 'Choose one to send it', ['Send', 'Close']],
-    ['panel unavailable', thread([request('open', queued)], 'panel_unavailable'), 'working', 'Waiting to send', "Combine can't read this panel now", ['Close']],
-    ['blocked', thread([request('open', queued)], 'blocked'), 'working', 'Waiting to send', 'codex is waiting for an answer in its terminal', ['Close']],
-    ['not saved', thread([request('open', queued)], 'not_saved'), 'working', 'Waiting to send', "Combine can't save this request. It keeps trying.", ['Close']],
+    ['a question', thread([request('waiting', [user('sent'), agent('question', 'Which?')])]), 'working', 'codex asks', 'Which?', ['Answer', 'Drop request']],
+    ['an unproven question', thread([request('waiting', [user('sent'), agent('question', 'Which?', false)])]), 'working', 'The agent asks', 'Which?', ['Answer', 'Drop request']],
+    ['a question over unsure', thread([request('waiting', [user('sent'), agent('question', 'Which?'), user('unsure')])]), 'working', 'codex asks', 'Which?', ['Answer', 'Drop request']],
+    ['no agent', thread([request('open', queued)], 'no_agent', null), 'working', 'Choose an agent', null, ['Send', 'Drop request']],
+    ['panel unavailable', thread([request('open', queued)], 'panel_unavailable'), 'working', 'Waiting to send', "Combine can't read this panel now", ['Drop request']],
+    ['blocked', thread([request('open', queued)], 'blocked'), 'working', 'Waiting to send', 'codex is waiting for an answer in its terminal', ['Drop request']],
+    ['not saved', thread([request('open', queued)], 'not_saved'), 'working', 'Waiting to send', "Combine can't save this request. It keeps trying.", ['Drop request']],
     ['busy', thread([request('open', queued)], 'busy'), 'working', 'Sending…', null, []],
     ['queued', thread([request('open', queued)]), 'working', 'Sending…', null, []],
-    ['gone', thread([request('open', queued)], 'gone'), 'working', 'Not sent', "The agent's terminal is gone. Choose another agent.", ['Send', 'Close']],
-    ['other program', thread([request('open', queued)], 'other_program'), 'working', 'Not sent', 'Another program runs in that terminal now', ['Send', 'Close']],
-    ['old', thread([request('open', queued)], 'old'), 'working', 'Not sent', 'Written over a day ago', ['Send to codex', 'Close']],
+    ['gone', thread([request('open', queued)], 'gone'), 'working', 'Not sent', "The agent's terminal is gone. Choose another agent.", ['Send', 'Drop request']],
+    ['other program', thread([request('open', queued)], 'other_program'), 'working', 'Not sent', 'Another program runs in that terminal now', ['Send', 'Drop request']],
+    ['old', thread([request('open', queued)], 'old'), 'working', 'Not sent', 'Written over a day ago', ['Send to codex', 'Drop request']],
     ['sending', thread([request('open', [user('sending')])]), 'working', 'Sending…', null, []],
-    ['unsure', thread([request('open', [user('unsure')])]), 'working', 'May not have arrived', "Check the agent's terminal first: it may have been typed", ['Send again', 'Close']],
-    ['terminal gone, sent', thread([request('open', sent)]), 'gone', 'The agent is gone', null, ['Send again', 'Close']],
-    ['terminal gone, working', thread([request('working', sent, working)]), 'gone', 'The agent is gone', null, ['Send again', 'Close']],
-    ['sent', thread([request('open', sent)]), 'working', 'Sent to codex', null, ['Close']],
-    ['working', thread([request('working', sent, working)]), 'working', 'Working', 'Reading the log', ['Close']],
-    ['blocked, sent', thread([request('open', sent)]), 'blocked', 'Sent to codex', 'codex is waiting in its terminal', ['Close']],
-    ['blocked, working', thread([request('working', sent, working)]), 'blocked', 'Working', 'codex is waiting in its terminal', ['Close']],
-    ['error, sent', thread([request('open', sent)]), 'error', 'Sent to codex', 'codex reports an error in its terminal', ['Send again', 'Close']],
-    ['error, working', thread([request('working', sent, working)]), 'error', 'Working', 'codex reports an error in its terminal', ['Send again', 'Close']],
-    ['unknown, sent', thread([request('open', sent)]), 'unknown', 'Sent to codex', "codex's status is unknown: look at its terminal", ['Send again', 'Close']],
-    ['unknown, working', thread([request('working', sent, working)]), 'unknown', 'Working', "codex's status is unknown: look at its terminal", ['Send again', 'Close']],
+    ['unsure', thread([request('open', [user('unsure')])]), 'working', 'May not have arrived', "Check the agent's terminal first: it may have been typed", ['Send again', 'Drop request']],
+    ['terminal gone, sent', thread([request('open', sent)]), 'gone', 'The agent is gone', null, ['Send again', 'Drop request']],
+    ['terminal gone, working', thread([request('working', sent, working)]), 'gone', 'The agent is gone', null, ['Send again', 'Drop request']],
+    ['sent', thread([request('open', sent)]), 'working', 'Sent to codex', null, ['Drop request']],
+    ['working', thread([request('working', sent, working)]), 'working', 'Working', 'Reading the log', ['Drop request']],
+    ['blocked, sent', thread([request('open', sent)]), 'blocked', 'Sent to codex', 'codex is waiting in its terminal', ['Drop request']],
+    ['blocked, working', thread([request('working', sent, working)]), 'blocked', 'Working', 'codex is waiting in its terminal', ['Drop request']],
+    ['error, sent', thread([request('open', sent)]), 'error', 'Sent to codex', 'codex reports an error in its terminal', ['Send again', 'Drop request']],
+    ['error, working', thread([request('working', sent, working)]), 'error', 'Working', 'codex reports an error in its terminal', ['Send again', 'Drop request']],
+    ['unknown, sent', thread([request('open', sent)]), 'unknown', 'Sent to codex', "codex's status is unknown: look at its terminal", ['Send again', 'Drop request']],
+    ['unknown, working', thread([request('working', sent, working)]), 'unknown', 'Working', "codex's status is unknown: look at its terminal", ['Send again', 'Drop request']],
   ];
 
   it.each(cases)('%s', (_name, pushed, state, label, note, buttons) => {
@@ -200,8 +200,6 @@ describe('what a request says', () => {
     const list = screen.getByRole('list', { name: 'Requests' });
     expect(list.compareDocumentPosition(field()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(within(screen.getAllByTestId('thread-request')[0]!).getByRole('button', { name: 'Answer' }));
-    expect(screen.getByText('Your answer')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Hide requests' }));
     expect(screen.getByText('Your answer to: Which?')).toBeTruthy();
   });
 
@@ -424,9 +422,9 @@ describe('the box', () => {
     expect(screen.getByText('That question was already answered.')).toBeTruthy();
     expect(off(sendButton())).toBe(true);
     expect(field().value).toBe('All');
-    // Ask makes it a new request, with the same text.
+    // Ask writes a new request, and leaves the answer's text for that question.
     ask();
-    expect(off(sendButton())).toBe(false);
+    expect(field().value).toBe('');
   });
 
   it('turns Send off over 8192 bytes and for blank text', () => {
@@ -453,7 +451,7 @@ describe('the box', () => {
     await press('Send to codex');
     app.push(thread([request('open', [user('unsure')])]));
     await press('Send again');
-    await press('Close request');
+    await press('Drop request');
     // With no agent the row has its own select, and sends nothing until one is picked.
     app.offered.lastAgent = null;
     app.push(thread([request('open', [user('queued')])], 'no_agent', null));
@@ -470,4 +468,242 @@ describe('the box', () => {
       { type: 'send', requests: [], terminal: T9 },
     ]);
   });
+});
+
+const of = (id: string, phase: ThreadPhase, messages: ThreadMessage[], patch: Partial<PanelRequest> = {}) =>
+  request(phase, messages, { id: id as DecimalU64, createdMs: Number(id), updatedMs: Number(id), ...patch });
+const rows = () => screen.getAllByTestId('thread-request');
+const rowTexts = () => rows().map((item) => item.querySelector('[data-author="user"]')?.textContent);
+const inRow = (at: number, name: string) => within(rows()[at]!).getByRole('button', { name }) as HTMLElement;
+const listedPanels = (app: ReturnType<typeof mount>, ids: string[]) => act(() => app.store.receive({
+  kind: 'list', hostId: 'host-1', nativeSession: '1' as DecimalU64, request: null,
+  list: {
+    space: '/work', closedPanels: [], skipped: [], error: null,
+    panels: ids.map((id) => ({
+      id, title: id, renderer: 'markdown' as const, revision: '1' as DecimalU64, state: 'validated' as const,
+      error: null, createdBy: null, lifetime: 'persistent' as const,
+    })),
+  },
+}));
+
+describe('an open list', () => {
+  it('keeps its rows where they are, with new ones at the end', () => {
+    const app = mount();
+    const first = of('1', 'open', [user('sent', 'one')]);
+    const second = of('2', 'open', [user('sent', 'two')]);
+    app.push(thread([first, second]));
+    show();
+    expect(rowTexts()).toEqual(['Youtwo', 'Youone']);
+    const asked = of('1', 'waiting', [user('sent', 'one'), agent('question', 'Which?')]);
+    app.push(thread([asked, second, of('3', 'open', [user('sent', 'three')])]));
+    expect(rowTexts()).toEqual(['Youtwo', 'Youone', 'Youthree']);
+    // Opened again, the question comes first.
+    fireEvent.click(screen.getByRole('button', { name: 'Hide requests' }));
+    show();
+    expect(rowTexts()).toEqual(['Youone', 'Youthree', 'Youtwo']);
+  });
+
+  it('leaves the box and its error outside what scrolls, and quotes the question', async () => {
+    const app = mount();
+    app.push(thread([of('1', 'waiting', [user('sent'), agent('question', 'Which of them?')])]));
+    show();
+    fireEvent.click(inRow(0, 'Answer'));
+    type('All');
+    cmdEnter();
+    await act(async () => app.port.threadRequests[0]?.reject(new Error('Refused.')));
+    const list = screen.getByRole('list', { name: 'Requests' });
+    expect(list.contains(field())).toBe(false);
+    expect(list.contains(screen.getByRole('alert'))).toBe(false);
+    expect(screen.getByText('Your answer to: Which of them?').className).toContain('request-heading');
+  });
+
+  it('announces the state alone, and keeps the count of the others', () => {
+    const app = mount();
+    app.push(thread([of('1', 'waiting', [user('sent'), agent('question', 'Secret?')]), of('2', 'open', [user('sent')])]));
+    const announced = () => screen.getByRole('status').textContent;
+    expect(announced()).toBe('codex asks');
+    expect(summary().textContent).toBe('codex asksSecret?+1 more');
+    show();
+    expect(announced()).toBe('codex asks');
+    expect(summary().textContent).toBe('codex asks+1 more');
+  });
+});
+
+describe('what is typed and picked', () => {
+  it('keeps one draft for a new request and one for each question', () => {
+    const app = mount();
+    const question = (id: string) => of(id, 'waiting', [user('sent'), agent('question', `Q${id}`)]);
+    app.push(thread([question('1'), question('2')]));
+    ask();
+    type('new');
+    show();
+    fireEvent.click(inRow(0, 'Answer'));
+    expect(field().value).toBe('');
+    type('to two');
+    fireEvent.click(inRow(1, 'Answer'));
+    expect(field().value).toBe('');
+    fireEvent.click(inRow(0, 'Answer'));
+    expect(field().value).toBe('to two');
+    ask();
+    expect(field().value).toBe('new');
+  });
+
+  it('closes the box once an answer is sent, keeping the new request’s draft', async () => {
+    const app = mount();
+    app.push(thread([of('1', 'waiting', [user('sent'), agent('question', 'Which?')])]));
+    ask();
+    type('later');
+    show();
+    fireEvent.click(inRow(0, 'Answer'));
+    type('All');
+    cmdEnter();
+    await act(async () => app.port.threadRequests[0]?.resolve('1' as DecimalU64));
+    expect(box()).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Ask about this panel' }));
+    ask();
+    expect(field().value).toBe('later');
+  });
+
+  it('gives each row its own agent, apart from the box', () => {
+    const app = mount();
+    const held = (id: string) => of(id, 'open', [user('queued')]);
+    app.push(thread([held('1'), held('2')], 'gone'));
+    app.offered.agents = [{ id: T9, name: 'claude' }, { id: T8, name: 'codex' }];
+    show();
+    ask();
+    const picks = () => screen.getAllByTestId('thread-agent') as HTMLSelectElement[];
+    // Two rows, then the box: each starts at the bound agent.
+    expect(picks().map((pick) => pick.value)).toEqual([T8, T8, T8]);
+    fireEvent.change(picks()[0]!, { target: { value: T9 } });
+    expect(picks().map((pick) => pick.value)).toEqual([T9, T8, T8]);
+    fireEvent.change(picks()[2]!, { target: { value: T9 } });
+    expect(picks().map((pick) => pick.value)).toEqual([T9, T8, T9]);
+    fireEvent.click(inRow(1, 'Send'));
+    expect(app.port.threadActions[0]?.action).toEqual({ type: 'send', requests: [], terminal: T8 });
+  });
+
+  it('preselects nothing where another program runs, and nothing for Send again', () => {
+    const app = mount();
+    app.push(thread([of('1', 'open', [user('queued')])], 'other_program'));
+    show();
+    expect(chosen()).toBe('Choose an agent');
+    expect(off(inRow(0, 'Send'))).toBe(true);
+    cleanup();
+    const again = mount();
+    again.offered.terminals = [terminal(T9, 'working')];
+    again.offered.agents = [{ id: T9, name: 'claude' }];
+    again.push(thread([of('1', 'open', [user('unsure')])]));
+    ask();
+    fireEvent.change(screen.getByTestId('thread-agent'), { target: { value: T9 } });
+    show();
+    expect((screen.getAllByTestId('thread-agent')[0] as HTMLSelectElement).selectedOptions[0]?.textContent)
+      .toBe('Choose an agent');
+    expect(off(inRow(0, 'Send again'))).toBe(true);
+  });
+
+  it('takes keyCode 229 for composition, for Escape and Cmd+Enter', () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    fireEvent.keyDown(field(), { key: 'Escape', keyCode: 229 });
+    expect(box()).not.toBeNull();
+    cmdEnter({ keyCode: 229 });
+    expect(app.port.threadRequests).toHaveLength(0);
+  });
+
+  it('forgets a removed panel, so another under its ID starts empty', () => {
+    const app = mount();
+    listedPanels(app, ['p']);
+    app.push(thread([of('1', 'open', [user('sent')])]));
+    ask();
+    type('old words');
+    listedPanels(app, []);
+    listedPanels(app, ['p']);
+    expect(screen.queryByTestId('request-thread')).toBeNull();
+    ask();
+    expect(field().value).toBe('');
+  });
+
+  it.each([
+    ['MacIntel', '\u2318\u21a9 sends'],
+    ['Linux x86_64', 'Ctrl+Enter sends'],
+  ])('says beside Send which keys send on %s', (name, hint) => {
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue(name);
+    mount();
+    ask();
+    expect(sendButton().nextElementSibling?.textContent).toBe(hint);
+    platform.mockRestore();
+  });
+});
+
+describe('the focus', () => {
+  const two = () => {
+    const app = mount();
+    app.push(thread([of('1', 'open', [user('sent', 'one')]), of('2', 'open', [user('sent', 'two')])]));
+    show();
+    return app;
+  };
+  const drop = (at: number) => {
+    const button = inRow(at, 'Drop request');
+    expect(button.title).toBe("The agent isn't stopped");
+    button.focus();
+    fireEvent.click(button);
+  };
+
+  it('goes to the next row’s button, then the box, then the bubble, as a request is dropped', async () => {
+    const app = two();
+    drop(0);
+    expect(document.activeElement).toBe(inRow(1, 'Drop request'));
+    await act(async () => app.port.threadActions[0]?.resolve());
+    drop(1);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Ask about this panel' }));
+    await act(async () => app.port.threadActions[1]?.resolve());
+    ask();
+    drop(1);
+    expect(document.activeElement).toBe(field());
+  });
+
+  it('is left where it is by a click that didn’t take it', () => {
+    two();
+    const outside = document.createElement('input');
+    document.body.append(outside);
+    outside.focus();
+    fireEvent.click(inRow(0, 'Drop request'));
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+
+  it('stays in the thread on Escape offline, where the bubble is off', () => {
+    const port = new MemoryPanelPort();
+    const store = new ThreadStore(port);
+    const offered: ThreadSpace = { terminals: [], agents: [], session: null, instance: null, lastAgent: null };
+    const threads: PanelThreads = { store, space: () => offered };
+    render(
+      <div className="tile">
+        <AskButton threads={threads} space={SPACE} panel="p" disabledTitle="Host disconnected" />
+        <RequestThread threads={threads} space={SPACE} panel="p" title="Flow" offline="Host disconnected" />
+      </div>,
+    );
+    act(() => store.receive({
+      kind: 'thread', hostId: 'host-1', nativeSession: '1' as DecimalU64, space: '/work', panel: 'p',
+      thread: thread([of('1', 'open', [user('sent')])]),
+    }));
+    act(() => store.open(SPACE, 'p', { terminal: null, instance: null }));
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Show requests' }));
+  });
+});
+
+it('counts each request’s 30 s from its own last change', () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  const app = mount();
+  app.offered.terminals = [terminal(T8, 'idle', 0)];
+  const first = of('1', 'open', [user('sent', 'one')]);
+  app.push(thread([first]));
+  show();
+  act(() => vi.advanceTimersByTime(29_000));
+  app.push(thread([first, of('2', 'open', [user('sent', 'two')])]));
+  act(() => vi.advanceTimersByTime(1_000));
+  const labels = rows().map((item) => item.querySelector('strong')?.textContent);
+  expect(labels).toEqual(['No answer yet', 'Sent to codex']);
 });

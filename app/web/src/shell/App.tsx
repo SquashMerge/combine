@@ -77,7 +77,7 @@ import {
 import { type LayoutTabMarks, NO_TAB_MARKS, markedTabs, nextTabMarks, withoutTabMarks } from '../model/layoutTabMarks';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { isUnfinished } from '../model/panelThreads';
-import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { type DetailScope, type DetailView, type PanelSummary, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
 import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
@@ -114,7 +114,7 @@ import { busyKey, busyPanelsOf } from './busyPanels';
 import { type CloseOpener, type CloseQuestion, questionStillMatches } from './closeQuestion';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
-import { usePanelThreads, useThreadEntry } from './usePanelThreads';
+import { draftOf, usePanelThreads, useThreadEntry } from './usePanelThreads';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
 import { DetailModal } from './DetailModal';
 import {
@@ -328,6 +328,8 @@ interface CloseTabQuestion {
   holds: readonly string[];
   keyHeld: boolean;
 }
+
+const subscribeToNoThreads = (): (() => void) => () => undefined;
 
 function focusIsNowhere(): boolean {
   return document.activeElement === null || document.activeElement === document.body;
@@ -638,6 +640,8 @@ export function App({
   // The spaces with a tab move sent and unanswered: a second would be planned on the old order.
   const movingTab = useRef(new Set<string>());
   // When each space's scratch records panel first waited for the modal, so the newest opens first.
+  // By space, the panel the records modal last showed.
+  const modalHeld = useRef(new Map<string, PanelSummary>());
   const firstSeen = useRef(new Map<string, FirstSeen>());
   // Each time a panel starts waiting for the records modal it gets a new number, keyed by
   // `<space>/<panel>`, which it keeps until it leaves the list or is removed. A failure is shown only
@@ -2022,11 +2026,14 @@ export function App({
     (source: DragSource, target: DropTarget, then?: { onApplied: (tile: string) => void; onRefused: () => void }) => {
       if (selected === null || !layoutEditable) return;
       const space = selected;
+      // A dragged thread is drawn anew where it lands; its tile's + takes the focus it had.
+      const fromThread = document.activeElement?.closest('.request-thread') != null;
       layout.move(source, target, {
         onApplied: (shows) => {
           if (!mounted.current || selectedIdRef.current !== spaceKeyId(space)) return;
           const current = layout.currentSnapshot(space);
           if (current !== null) focusInLayout(space, current.tabs, shows.tile, shows.panel);
+          if (then === undefined && fromThread) setMoveFocus({ space: spaceKeyId(space), tile: shows.tile });
           then?.onApplied(shows.tile);
         },
         ...(then === undefined ? {} : { onRefused: then.onRefused }),
@@ -2670,9 +2677,28 @@ export function App({
   // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
   // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
   const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;
-  const recordsCandidate = panelPort !== undefined && selected !== null && modalLive
-    && managementView === null && pluginsView === null && shownEndQuestion?.recovery === undefined ? (modalQueue[0] ?? null) : null;
+  // While the box of the modal's panel is open the modal stays on it, so that what is typed never
+  // ends up elsewhere. A panel removed meanwhile stays for its text.
+  const heldPanel = selectedId === null ? undefined : modalHeld.current.get(selectedId);
+  const heldState = (): string => {
+    if (threads === undefined || selected === null || heldPanel === undefined) return '';
+    const entry = threads.store.entry(selected, heldPanel.id);
+    return entry.open ? `${entry.gone}:${draftOf(entry) !== ''}` : '';
+  };
+  const held = useSyncExternalStore(threads?.store.subscribe ?? subscribeToNoThreads, heldState);
+  const heldQueued = held === '' ? undefined : modalQueue.find((panel) => panel.id === heldPanel?.id);
+  const modalGone = heldPanel !== undefined && heldQueued === undefined && held !== '' && held.endsWith(':true')
+    && (held === 'true:true' || (layout.panels?.authoritative === true && panelList !== null
+      && !panelList.panels.some((panel) => panel.id === heldPanel.id && panel.state !== 'removed')
+      && !panelList.closedPanels.some((panel) => panel.id === heldPanel.id)));
+  const modalFree = panelPort !== undefined && selected !== null && modalLive
+    && managementView === null && pluginsView === null && shownEndQuestion?.recovery === undefined;
+  const recordsCandidate = modalFree ? (heldQueued ?? (modalGone ? heldPanel : modalQueue[0]) ?? null) : null;
   const modalPanel = detail?.claimed === true ? null : recordsCandidate;
+  if (selected !== null && selectedId !== null && modalPanel !== null) {
+    modalHeld.current.set(selectedId, modalPanel);
+    threads?.store.hold(selected, modalPanel.id);
+  }
 
   const modalOpen =
     detail !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
@@ -3168,10 +3194,11 @@ export function App({
       {modalPanel !== null && selected !== null && panelPort !== undefined && (
         <RecordsModal
           key={`${spaceKeyId(selected)}/${modalPanel.id}`}
+          gone={modalGone}
           hostId={selected.hostId}
           space={selected.path}
           panel={modalPanel}
-          waiting={modalQueue.length - 1}
+          waiting={modalQueue.length - (modalGone ? 0 : 1)}
           session={layout.panels?.session ?? 0}
           connected={layout.panels?.connected ?? false}
           port={panelPort}
@@ -3190,7 +3217,15 @@ export function App({
           onTableView={(value) => saveTableView(selected, modalPanel.id, value)}
           storedView={storedView(modalPanel.id)}
           onPanelView={(value) => savePanelView(selected, modalPanel.id, value)}
-          onClose={(revision) => closeFromModal(selected, modalPanel.id, revision)}
+          onClose={(revision) => {
+            if (!modalGone) {
+              closeFromModal(selected, modalPanel.id, revision);
+              return;
+            }
+            modalHeld.current.delete(spaceKeyId(selected));
+            threads?.store.hold(selected, null);
+            threads?.store.discard(selected, modalPanel.id);
+          }}
           onPin={() => pinFromModal(selected, modalPanel.id)}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
         />

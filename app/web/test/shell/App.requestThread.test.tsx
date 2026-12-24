@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
 import type { BackendView, HostsSnapshot, TerminalSummary } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
@@ -102,7 +102,21 @@ async function mountApp({ terminals = AGENTS, lifetime = 'persistent' as PanelSu
     }));
     await act(async () => {});
   };
-  return { panels, hostsPort, layoutPort, layout, answerWatch, push };
+  /** The daemon lists the fixed panels and these scratch records panels, which no tile holds. */
+  const records = async (ids: string[]) => {
+    act(() => panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+      list: {
+        space: ALPHA, closedPanels: [], skipped: [], error: null,
+        panels: [
+          ...['p1', 'p2', 'p3'].map((id) => summary(id, lifetime)),
+          ...ids.map((id): PanelSummary => ({ ...summary(id, 'scratch'), renderer: 'records' })),
+        ],
+      },
+    }));
+    await act(async () => {});
+  };
+  return { panels, hostsPort, layoutPort, layout, answerWatch, push, records };
 }
 
 const ask = () => fireEvent.click(screen.getByRole('button', { name: 'Ask about this panel' }));
@@ -267,5 +281,133 @@ describe('request threads in the window', () => {
     expect(off(sendButton())).toBe(false);
     cmdEnter();
     expect(app.panels.threadRequests).toHaveLength(1);
+  });
+});
+
+describe('the records modal with its box open', () => {
+  /** A focused field inside what stands for a terminal. */
+  function terminalField() {
+    const around = document.createElement('div');
+    around.className = 'terminal-panel';
+    const input = document.createElement('textarea');
+    around.append(input);
+    document.body.append(around);
+    act(() => input.focus());
+    return { input, remove: () => around.remove() };
+  }
+  const dialog = () => screen.getByRole('dialog');
+  const heading = () => within(dialog()).getByRole('heading').textContent;
+  const askHere = () => fireEvent.click(within(dialog()).getByRole('button', { name: 'Ask' }));
+
+  it('stays on its panel while another arrives, and moves on once the box is closed', async () => {
+    const app = await mountApp();
+    const terminal = terminalField();
+    await app.records(['r9']);
+    askHere();
+    type('Half a sen');
+    const box = field();
+    await app.records(['r9', 'r1']);
+    expect(heading()).toBe('r9');
+    expect(field()).toBe(box);
+    expect(document.activeElement).toBe(box);
+    expect(dialog().textContent).toContain('1 more waiting');
+    fireEvent.keyDown(box, { key: 'Escape' });
+    await act(async () => {});
+    expect(heading()).toBe('r1');
+    terminal.remove();
+  });
+
+  it('keeps the text of a removed panel, to copy, and gives no terminal the focus', async () => {
+    const written: string[] = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: (text: string) => { written.push(text); return Promise.resolve(); } },
+    });
+    const app = await mountApp();
+    const terminal = terminalField();
+    await app.records(['r1']);
+    askHere();
+    type('Half a sen');
+    const box = field();
+    await app.records([]);
+    await app.push(null, 'r1');
+    expect(dialog().textContent).toContain('This panel is gone.');
+    expect(field()).toBe(box);
+    expect(box.value).toBe('Half a sen');
+    expect(box.readOnly).toBe(true);
+    expect(document.activeElement).toBe(box);
+    expect(screen.queryByTestId('thread-send')).toBeNull();
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Copy text' }));
+    expect(written).toEqual(['Half a sen']);
+    // A new panel under the same ID waits its turn, and starts empty.
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Close' }));
+    await act(async () => {});
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(app.panels.threadActions).toHaveLength(0);
+    await app.records(['r1']);
+    expect(box.isConnected).toBe(false);
+    expect(screen.queryByTestId('thread-text')).toBeNull();
+    terminal.remove();
+  });
+
+  it('closed by what arrives, hands the terminal nothing; closed by the user, gives the focus back', async () => {
+    const app = await mountApp();
+    const terminal = terminalField();
+    await app.records(['r1']);
+    askHere();
+    await app.records([]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).not.toBe(terminal.input);
+
+    act(() => terminal.input.focus());
+    await app.records(['r2']);
+    const close = within(dialog()).getByRole('button', { name: 'Close' });
+    act(() => close.focus());
+    fireEvent.click(close);
+    await app.records([]);
+    expect(document.activeElement).toBe(terminal.input);
+    terminal.remove();
+  });
+});
+
+describe('the focus, when a thread leaves the screen', () => {
+  it('goes to the panel tab the user clicked', async () => {
+    await mountApp();
+    ask();
+    await panelTab('p2');
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'p2' }));
+  });
+
+  it('goes to the + of the tile a dragged panel lands in', async () => {
+    const rect = (left: number, top: number, width: number, height: number) =>
+      ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top }) as DOMRect;
+    const geometry = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const tile = this.closest('.tile');
+      if (tile === null) return rect(0, 0, 0, 0);
+      const left = [...document.querySelectorAll('.tile')].indexOf(tile) * 400;
+      if (this.matches('.tile-bar')) return rect(left, 0, 400, 40);
+      if (this.matches('.tile-body')) return rect(left, 40, 400, 300);
+      return this.matches('.tab-wrap') ? rect(left, 0, 80, 40) : rect(left, 0, 400, 340);
+    });
+    const app = await mountApp();
+    const split = (a: LayoutNode, b: LayoutNode): LayoutNode => ({ type: 'split', dir: 'h', ratio: 0.5, a, b });
+    await app.layout([layoutTab('main', split(tile('t1', ['p1', 'p2']), tile('t2', ['p3'])))]);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Ask about this panel' })[0]!);
+    const tab = screen.getByRole('tab', { name: 'p1' });
+    fireEvent.pointerDown(tab, { pointerId: 1, button: 0, buttons: 1, clientX: 40, clientY: 20 });
+    fireEvent.pointerMove(tab, { pointerId: 1, buttons: 1, clientX: 600, clientY: 190 });
+    fireEvent.pointerUp(tab, { pointerId: 1, button: 0, buttons: 0, clientX: 600, clientY: 190 });
+    await act(async () => {});
+    expect(document.activeElement).toBe(field());
+    act(() => app.layoutPort.push(
+      HOST_A,
+      layoutOf([layoutTab('main', split(tile('t1', ['p2']), { ...tile('t2', ['p3', 'p1']), active: 'p1' } as LayoutNode))], '9'),
+      '2' as DecimalU64,
+    ));
+    await act(async () => {});
+    const landed = document.querySelector('[data-tile-id="t2"]')!;
+    expect(landed.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Add panel');
+    geometry.mockRestore();
   });
 });

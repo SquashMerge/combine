@@ -13,12 +13,17 @@ import type { HostsSnapshot, TerminalSummary } from '../model/hosts';
 import type { DecimalU64, TermId } from '../model/ids';
 import { type LastAgents, currentLastAgent } from '../model/lastAgent';
 import type { PanelThread, ThreadAction, ThreadTerminal } from '../model/panelThreads';
-import type { PanelsEvent } from '../model/panels';
+import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
 
 /** How long after a watch is answered a thread the host didn't push again is kept. */
 export const THREAD_SWEEP_MS = 1_000;
+
+/** A row's pick. `byUser` tells a pick from the default it was shown with. */
+export interface RowChoice extends ThreadChoice {
+  byUser: boolean;
+}
 
 /** The agent picked for a panel; a `null` terminal is the entry that names none. */
 export interface ThreadChoice {
@@ -29,16 +34,24 @@ export interface ThreadChoice {
 
 export interface ThreadEntry {
   thread: PanelThread | null;
-  /** When the thread last changed here. */
-  changedAt: number;
+  /** By request ID, when that request last changed here. */
+  changed: Readonly<Record<string, { at: number; seen: string }>>;
   /** Which arrival this thread is, for the sweep after a watch. */
   arrival: number;
   open: boolean;
   expanded: boolean;
-  draft: string;
+  /** The rows in the order they had when the list was opened. */
+  order: readonly DecimalU64[];
+  /** One draft for a new request and one for each question, by `draftTarget`. */
+  drafts: Readonly<Record<string, string>>;
   /** The request whose question the box answers, or `null` for a new request. */
   replyTo: DecimalU64 | null;
+  /** The box's agent. */
   choice: ThreadChoice | null;
+  /** By request ID, the agent of that row. */
+  rows: Readonly<Record<string, RowChoice>>;
+  /** The panel was removed while its box held text, which is all that is left of it. */
+  gone: boolean;
   /** A send or an action is out: the panel's thread buttons are off and the text is read-only. */
   out: boolean;
   error: string | null;
@@ -48,17 +61,25 @@ export interface ThreadEntry {
 
 const EMPTY: ThreadEntry = {
   thread: null,
-  changedAt: 0,
+  changed: {},
   arrival: 0,
   open: false,
   expanded: false,
-  draft: '',
+  order: [],
+  drafts: {},
   replyTo: null,
   choice: null,
+  rows: {},
+  gone: false,
   out: false,
   error: null,
   wantsFocus: false,
 };
+
+/** What the box is writing: the answer to a question, or a new request. */
+export const draftTarget = (entry: ThreadEntry): string => entry.replyTo ?? '';
+
+export const draftOf = (entry: ThreadEntry): string => entry.drafts[draftTarget(entry)] ?? '';
 
 const keyOf = (space: SpaceKey, panel: string): string => JSON.stringify([space.hostId, space.path, panel]);
 const spacePrefix = (space: SpaceKey): string => `${JSON.stringify([space.hostId, space.path]).slice(0, -1)},`;
@@ -68,6 +89,10 @@ export class ThreadStore {
   private readonly listeners = new Set<() => void>();
   private readonly sweeps = new Map<string, { hostId: string; timer: ReturnType<typeof setTimeout> }>();
   private arrivals = 0;
+  /** By space, the panels its newest full list named. */
+  private readonly listed = new Map<string, ReadonlySet<string>>();
+  /** By space, the panel a modal is open on, whose text outlives its removal. */
+  private readonly held = new Map<string, string>();
 
   constructor(private readonly port: PanelPort | undefined) {}
 
@@ -86,16 +111,17 @@ export class ThreadStore {
     if (event.kind === 'thread') {
       const space = { hostId: event.hostId as SpaceKey['hostId'], path: event.space };
       const held = this.entry(space, event.panel);
-      const same = JSON.stringify(held.thread) === JSON.stringify(event.thread);
+      const changed = Object.fromEntries((event.thread?.requests ?? []).map((request) => {
+        const seen = JSON.stringify(request);
+        const before = held.changed[request.id];
+        return [request.id, before?.seen === seen ? before : { at: Date.now(), seen }];
+      }));
       this.arrivals += 1;
-      this.write(keyOf(space, event.panel), {
-        ...held,
-        thread: event.thread,
-        arrival: this.arrivals,
-        changedAt: same ? held.changedAt : Date.now(),
-      });
-    } else if (event.kind === 'list' && event.request !== null) {
-      this.sweepAfterWatch({ hostId: event.hostId as SpaceKey['hostId'], path: event.list.space });
+      this.write(keyOf(space, event.panel), { ...held, thread: event.thread, arrival: this.arrivals, changed });
+    } else if (event.kind === 'list') {
+      const space = { hostId: event.hostId as SpaceKey['hostId'], path: event.list.space };
+      this.noteList(space, event.list);
+      if (event.request !== null) this.sweepAfterWatch(space);
     } else if (event.kind === 'disconnected') {
       for (const [prefix, sweep] of this.sweeps) {
         if (sweep.hostId !== event.hostId) continue;
@@ -103,6 +129,43 @@ export class ThreadStore {
         this.sweeps.delete(prefix);
       }
     }
+  }
+
+  /** Forgets the panels the last full list named and this one doesn't: they were removed. */
+  private noteList(space: SpaceKey, list: PanelList): void {
+    if (list.error !== null || isLoadingList(list)) return;
+    const prefix = spacePrefix(space);
+    const named = new Set([
+      ...list.panels.filter((panel) => panel.state !== 'removed').map((panel) => panel.id),
+      ...list.closedPanels.map((panel) => panel.id),
+      ...list.skipped.map((skipped) => skipped.panel),
+    ]);
+    const before = this.listed.get(prefix);
+    this.listed.set(prefix, named);
+    for (const panel of before ?? []) if (!named.has(panel)) this.remove(space, panel);
+  }
+
+  private remove(space: SpaceKey, panel: string): void {
+    const key = keyOf(space, panel);
+    const entry = this.entries.get(key);
+    if (entry === undefined || entry.gone) return;
+    if (this.held.get(spacePrefix(space)) === key && entry.open && draftOf(entry) !== '') {
+      const { open, replyTo, drafts } = entry;
+      this.write(key, { ...EMPTY, open, replyTo, drafts, gone: true });
+    } else {
+      this.discard(space, panel);
+    }
+  }
+
+  /** Says which panel of the space a modal shows with its box open, or `null`. */
+  hold(space: SpaceKey, panel: string | null): void {
+    if (panel === null) this.held.delete(spacePrefix(space));
+    else this.held.set(spacePrefix(space), keyOf(space, panel));
+  }
+
+  discard(space: SpaceKey, panel: string): void {
+    if (!this.entries.delete(keyOf(space, panel))) return;
+    for (const listener of [...this.listeners]) listener();
   }
 
   /**
@@ -147,23 +210,30 @@ export class ThreadStore {
     this.change(space, panel, () => ({ wantsFocus: false }));
   }
 
-  toggle(space: SpaceKey, panel: string): void {
-    this.change(space, panel, (entry) => ({ expanded: !entry.expanded }));
+  /** Opens the list with its rows in `order`, or closes it. */
+  toggle(space: SpaceKey, panel: string, order: readonly DecimalU64[]): void {
+    this.change(space, panel, (entry) => (entry.expanded ? { expanded: false } : { expanded: true, order }));
   }
 
   setDraft(space: SpaceKey, panel: string, draft: string): void {
-    this.change(space, panel, () => ({ draft, error: null }));
+    this.change(space, panel, (entry) => ({ drafts: { ...entry.drafts, [draftTarget(entry)]: draft }, error: null }));
   }
 
   choose(space: SpaceKey, panel: string, choice: ThreadChoice): void {
     this.change(space, panel, () => ({ choice }));
   }
 
+  chooseRow(space: SpaceKey, panel: string, request: DecimalU64, choice: RowChoice): void {
+    this.change(space, panel, (entry) => ({ rows: { ...entry.rows, [request]: choice } }));
+  }
+
   /** Sends the draft; it is cleared only once the host has stored it. */
   send(space: SpaceKey, panel: string, terminal: TermId | null, expected: ActionSession): void {
     const port = this.port;
     if (port === undefined) return;
-    const { draft, replyTo } = this.entry(space, panel);
+    const entry = this.entry(space, panel);
+    const { replyTo } = entry;
+    const target = draftTarget(entry);
     this.run(
       space,
       panel,
@@ -172,20 +242,24 @@ export class ThreadStore {
         {
           space: space.path,
           panel,
-          text: draft,
+          text: draftOf(entry),
           ...(terminal === null ? {} : { terminal }),
           ...(replyTo === null ? {} : { replyTo }),
         },
         expected,
       ),
-      { draft: '', replyTo: null },
+      // A sent answer closes the box; a box since turned to something else stays open.
+      (now) => {
+        const { [target]: _sent, ...drafts } = now.drafts;
+        return replyTo !== null && now.replyTo === replyTo ? { drafts, open: false, replyTo: null } : { drafts };
+      },
     );
   }
 
   act(space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession): void {
     const port = this.port;
     if (port === undefined) return;
-    this.run(space, panel, () => port.actOnPanelThread(space.hostId, space.path, panel, action, expected), {});
+    this.run(space, panel, () => port.actOnPanelThread(space.hostId, space.path, panel, action, expected), () => ({}));
   }
 
   /** One call at a time for a panel: a second press while it is out does nothing. */
@@ -193,12 +267,12 @@ export class ThreadStore {
     space: SpaceKey,
     panel: string,
     call: () => Promise<unknown>,
-    accepted: Partial<ThreadEntry>,
+    accepted: (entry: ThreadEntry) => Partial<ThreadEntry>,
   ): void {
     if (this.entry(space, panel).out) return;
     this.change(space, panel, () => ({ out: true, error: null }));
     call().then(
-      () => this.change(space, panel, () => ({ ...accepted, out: false })),
+      () => this.change(space, panel, (entry) => ({ ...accepted(entry), out: false })),
       (cause: unknown) =>
         this.change(space, panel, () => ({ out: false, error: cause instanceof Error ? cause.message : String(cause) })),
     );

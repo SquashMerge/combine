@@ -111,7 +111,9 @@ While a retry is running, the status line shows `· retrying…` until a new res
 
 Press the speech bubble on a tile (**Ask about this panel**), or **Ask** in a records popup, write what you want to know or change, pick the agent and press **Send** or `Cmd+Enter` (`Ctrl+Enter` on Linux). `Enter` alone starts a new line, and `Escape` closes the box and keeps what you wrote. Combine types the request into that agent's terminal. If it can't be typed yet, or no agent is chosen, the request waits and says why.
 
-Under the panel, one line says where the newest request stands, such as **Working**, **codex asks** or **Done**. **Show** lists the requests with their answers, and there you can **Answer**, **Close** or send one again. **May not have arrived** means it may already have been typed: look at the agent's terminal before pressing **Send again**. Nothing opens or takes the keyboard by itself when an answer arrives.
+Under the panel, one line says where the newest request stands, such as **Working**, **codex asks** or **Done**. **Show** lists the requests with their answers, and there you can **Answer**, **Drop request** or send one again. Dropping a request doesn't stop the agent. **May not have arrived** means it may already have been typed: look at the agent's terminal before pressing **Send again**. Nothing opens or takes the keyboard by itself when an answer arrives.
+
+In a records popup, the popup stays on its panel while the box is open. If the panel is removed while you are writing, the popup keeps your text for you to copy.
 
 Closing a scratch panel drops its unfinished requests, and Combine says how many before it does.
 

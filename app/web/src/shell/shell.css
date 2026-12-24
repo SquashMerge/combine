@@ -1433,9 +1433,12 @@ li[data-dimmed="true"] > .terminal-entry .name {
   flex: none;
 }
 
+/* The list alone scrolls, so the line stays at the top and the box at the foot. */
 .request-list {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  min-height: 3em;
+  overflow-y: auto;
   flex-direction: column;
   gap: 12px;
   margin: 0;
@@ -1467,6 +1470,20 @@ li[data-dimmed="true"] > .terminal-entry .name {
 .request-note {
   color: var(--text-muted);
   white-space: pre-wrap;
+}
+
+/* The quoted question is at most two lines. */
+.request-heading {
+  display: -webkit-box;
+  flex: none;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.request-hint {
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .request-error {
@@ -1520,8 +1537,11 @@ li[data-dimmed="true"] > .terminal-entry .name {
   }
 }
 
+/* Shrinks with a short window, so that Pin and Close stay inside the modal. */
 .records-modal > .request-thread {
-  max-height: 30vh;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 45vh;
   padding: 8px 0 0;
 }
 

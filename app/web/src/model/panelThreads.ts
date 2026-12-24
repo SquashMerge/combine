@@ -177,7 +177,7 @@ export type Urgency = (typeof URGENCY)[keyof typeof URGENCY];
 const ANSWER: ThreadButton = { action: 'answer', label: 'Answer' };
 const SEND: ThreadButton = { action: 'send', label: 'Send' };
 const SEND_AGAIN: ThreadButton = { action: 'send_again', label: 'Send again' };
-const CLOSE: ThreadButton = { action: 'close', label: 'Close' };
+const CLOSE: ThreadButton = { action: 'close', label: 'Drop request' };
 
 function view(
   label: string,
@@ -209,7 +209,7 @@ function queuedView(thread: PanelThread): RequestView {
   const agent = thread.agent?.app ?? 'The agent';
   switch (thread.hold) {
     case 'no_agent':
-      return view('Waiting for an agent', 'Choose one to send it', [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
+      return view('Choose an agent', null, [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
     case 'panel_unavailable':
       return view('Waiting to send', "Combine can't read this panel now", [CLOSE], PROBLEM);
     case 'blocked':
@@ -265,10 +265,10 @@ function sentView(
     case 'done': {
       if (terminal.idleSinceMs === undefined || nowMs - terminal.idleSinceMs < IDLE_UNANSWERED_MS) break;
       const last = request.messages.at(-1);
-      if (last?.from === 'agent' && last.kind === 'reply') return view('Answered', last.text, [CLOSE]);
+      if (last?.from === 'agent' && last.kind === 'reply') return view('Replied', last.text, [CLOSE]);
       return view(
         'No answer yet',
-        `${agent.app} is idle. If its Combine tools stopped working, restart its Combine MCP server.`,
+        `${agent.app} is idle and hasn't answered. If this keeps happening, restart the agent.`,
         [SEND_AGAIN, CLOSE],
         PROBLEM,
       );

@@ -412,6 +412,10 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
       event.stopPropagation();
       return;
     }
+    // The thread under the panel goes with it; the tab takes what had the focus there.
+    if (event.currentTarget.closest('.tile')?.querySelector('.request-thread')?.contains(document.activeElement) === true) {
+      event.currentTarget.focus();
+    }
     onSelectTab(node.id, panel);
   };
   return (

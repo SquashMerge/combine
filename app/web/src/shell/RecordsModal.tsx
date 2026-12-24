@@ -46,6 +46,8 @@ interface RecordsModalProps {
   pinBlocked: string | null;
   /** Why the last Close or Pin failed, shown here because the modal covers the tiles' error line. */
   actionError?: string | null;
+  /** The panel was removed while the box held text: only the text is left, to copy. */
+  gone?: boolean;
   onClose: (revision: DecimalU64) => void;
   onPin: () => void;
 }
@@ -76,6 +78,7 @@ export function RecordsModal({
   busy,
   pinBlocked,
   actionError = null,
+  gone = false,
   onClose,
   onPin,
 }: RecordsModalProps) {
@@ -99,6 +102,11 @@ export function RecordsModal({
   // Where the focus was before it entered the modal: the element focused when the modal opened,
   // replaced by the element the focus last came in from.
   const cameFrom = useRef<Element | null>(null);
+  // Whether a button of this modal is why it goes, and not something that arrived.
+  const byUser = useRef(false);
+  useLayoutEffect(() => {
+    if (actionError !== null) byUser.current = false;
+  }, [actionError]);
 
   useLayoutEffect(() => {
     cameFrom.current = document.activeElement;
@@ -108,7 +116,9 @@ export function RecordsModal({
       const root = dialog.current;
       const previous = cameFrom.current;
       if (root === null || !root.contains(document.activeElement)) return;
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+      if (!(previous instanceof HTMLElement) || !previous.isConnected) return;
+      // What arrives never hands a terminal the keys the user is typing here.
+      if (byUser.current || previous.closest('.terminal-panel, .xterm') === null) previous.focus();
     };
   }, []);
 
@@ -153,23 +163,27 @@ export function RecordsModal({
       >
         <h2 id="records-modal-title">{title}</h2>
         <div className="records-modal-body">
-          <DataPanel
-            key={`${hostId}/${space}/${panel.id}`}
-            hostId={hostId}
-            space={space}
-            panelId={panel.id}
-            focused
-            entry={{ kind: 'listed', summary: panel }}
-            session={session}
-            connected={connected}
-            port={port}
-            onShownRevision={setShown}
-            {...(storedTable === undefined ? {} : { storedTable })}
-            {...(onTableView === undefined ? {} : { onTableView })}
-            {...(storedView === undefined ? {} : { storedView })}
-            {...(onPanelView === undefined ? {} : { onPanelView })}
-            {...(openUrlPort === undefined ? {} : { openUrlPort })}
-          />
+          {gone ? (
+            <p role="status">This panel is gone.</p>
+          ) : (
+            <DataPanel
+              key={`${hostId}/${space}/${panel.id}`}
+              hostId={hostId}
+              space={space}
+              panelId={panel.id}
+              focused
+              entry={{ kind: 'listed', summary: panel }}
+              session={session}
+              connected={connected}
+              port={port}
+              onShownRevision={setShown}
+              {...(storedTable === undefined ? {} : { storedTable })}
+              {...(onTableView === undefined ? {} : { onTableView })}
+              {...(storedView === undefined ? {} : { storedView })}
+              {...(onPanelView === undefined ? {} : { onPanelView })}
+              {...(openUrlPort === undefined ? {} : { openUrlPort })}
+            />
+          )}
         </div>
         {threads !== undefined && (
           <RequestThread threads={threads} space={spaceKey} panel={panel.id} title={title} offline={null} asks />
@@ -212,10 +226,24 @@ export function RecordsModal({
                 className="button-danger"
                 aria-disabled={busy ? 'true' : undefined}
                 onClick={() => {
-                  if (!busy) onClose(shown ?? panel.revision);
+                  if (busy) return;
+                  byUser.current = true;
+                  onClose(shown ?? panel.revision);
                 }}
               >
                 Close anyway
+              </button>
+            </div>
+          ) : gone ? (
+            <div className="confirm-actions">
+              <button
+                type="button"
+                onClick={() => {
+                  byUser.current = true;
+                  onClose(panel.revision);
+                }}
+              >
+                Close
               </button>
             </div>
           ) : (
@@ -223,7 +251,10 @@ export function RecordsModal({
               <button
                 type="button"
                 disabled={busy || pinBlocked !== null}
-                onClick={onPin}
+                onClick={() => {
+                  byUser.current = true;
+                  onPin();
+                }}
                 title={pinBlocked ?? 'Keep it in the project'}
                 {...(pinBlocked === null ? {} : { 'aria-describedby': 'records-modal-pin-blocked' })}
               >
@@ -237,6 +268,7 @@ export function RecordsModal({
                 onClick={(event) => {
                   if (busy) return;
                   if (unfinished === 0) {
+                    byUser.current = true;
                     onClose(shown ?? panel.revision);
                     return;
                   }

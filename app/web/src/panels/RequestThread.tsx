@@ -3,8 +3,8 @@
  * behind it and the box that asks. Nothing here opens or takes the focus but by the user's click.
  * What the user and the agent wrote is drawn as plain text, never as markup.
  */
-import { type KeyboardEvent, useEffect, useReducer, useRef } from 'react';
-import type { TermId } from '../model/ids';
+import { type KeyboardEvent, useEffect, useLayoutEffect, useReducer, useRef } from 'react';
+import type { DecimalU64, TermId } from '../model/ids';
 import {
   IDLE_UNANSWERED_MS,
   REQUEST_MAX_BYTES,
@@ -18,11 +18,14 @@ import {
   waitingRequests,
 } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
+import { isMacPlatform, shortcutLabel } from '../shell/platform';
 import {
   type PanelThreads,
+  type RowChoice,
   type ThreadChoice,
   type ThreadEntry,
   type ThreadSpace,
+  draftOf,
   useThreadEntry,
 } from '../shell/usePanelThreads';
 
@@ -49,6 +52,22 @@ function picked(choice: ThreadChoice | null, space: ThreadSpace): TermId | null 
   const there = choice.instance === space.instance && space.agents.some((agent) => agent.id === choice.terminal);
   return there ? choice.terminal : undefined;
 }
+
+/** Whether the key is part of an IME composition; WebKit says so only with 229 once it has ended. */
+const composing = (event: KeyboardEvent): boolean => event.nativeEvent.isComposing || event.keyCode === 229;
+
+/**
+ * Where the focus goes when what had it, in the thread inside `root`, leaves: the button that opens
+ * the box, else the thread's Show button, else the tile's shown tab.
+ */
+function focusFallback(root: Element | null): void {
+  const target = root?.querySelector<HTMLElement>('[data-ask]:not(:disabled)')
+    ?? root?.querySelector<HTMLElement>('.request-line button')
+    ?? root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+  target?.focus();
+}
+
+const ownerOf = (element: Element): Element | null => element.closest('.tile, .records-modal');
 
 /** Redraws when an idle agent next reaches the age that leaves a request unanswered. */
 function useUnansweredTick(terminals: readonly ThreadTerminal[]): void {
@@ -151,6 +170,15 @@ function listed(shown: readonly Shown[]): Shown[] {
   return [...shown].reverse().sort((a, b) => asks(b) - asks(a));
 }
 
+/** The rows in the order the list was opened with, then what arrived since, oldest first. */
+function inOrder(shown: readonly Shown[], order: readonly DecimalU64[]): Shown[] {
+  const place = ({ request }: Shown): number => {
+    const at = order.indexOf(request.id);
+    return at === -1 ? order.length : at;
+  };
+  return [...shown].sort((a, b) => place(a) - place(b) || a.request.createdMs - b.request.createdMs);
+}
+
 function Status({ view }: { view: RequestView }) {
   return (
     <>
@@ -166,16 +194,38 @@ interface RowProps extends Shown {
   space: ThreadSpace;
   onAnswer: () => void;
   onAct: (button: ThreadButton, terminal: TermId | undefined) => void;
-  onChoose: (choice: ThreadChoice) => void;
+  onChoose: (choice: RowChoice) => void;
+}
+
+/**
+ * A row whose agent must be picked by hand: its message may have been typed already, or the
+ * terminal it went to now runs something else.
+ */
+const needsPick = (view: RequestView, thread: PanelThread): boolean =>
+  thread.hold === 'other_program' || !view.buttons.some((button) => button.action === 'send');
+
+/** Before the row's button goes, the focus moves to the next row's, else to the box or past it. */
+function moveOn(row: Element | null): void {
+  if (row === null || !row.contains(document.activeElement)) return;
+  let next = row.nextElementSibling;
+  while (next !== null && next.querySelector('button') === null) next = next.nextElementSibling;
+  const target = next?.querySelector<HTMLElement>('button')
+    ?? row.closest('.request-thread')?.querySelector<HTMLElement>('textarea');
+  if (target !== undefined && target !== null) target.focus();
+  else focusFallback(ownerOf(row));
 }
 
 function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose }: RowProps) {
+  const row = useRef<HTMLLIElement>(null);
   const bound = thread.agent?.terminal;
-  const picks = view.agentSelect;
+  const choice = entry.rows[request.id];
+  const value = choice === undefined || (needsPick(view, thread) && !choice.byUser)
+    ? undefined
+    : (picked(choice, space) ?? undefined);
   const off = view.disabled || entry.out;
   const last = request.messages.at(-1)?.text;
   return (
-    <li className="request-row" data-testid="thread-request">
+    <li ref={row} className="request-row" data-testid="thread-request">
       {request.messages.map((message, index) => (
         <p key={index} className="request-message" data-author={message.from}>
           <span className="request-author">{message.from === 'user' ? 'You' : (message.by?.app ?? 'Agent')}</span>
@@ -188,31 +238,34 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose }:
       </p>
       {view.buttons.length > 0 && (
         <div className="request-buttons">
-          {picks && (
+          {view.agentSelect && (
             <AgentSelect
               space={space}
-              value={entry.choice === null ? undefined : (picked(entry.choice, space) ?? undefined)}
+              value={value}
               none={null}
               disabled={off}
-              onChoose={onChoose}
+              onChoose={(chosen) => onChoose({ ...chosen, byUser: true })}
             />
           )}
           {view.buttons.map((button) => {
             const sends = button.action === 'send' || button.action === 'send_again';
-            const terminal = sends ? (picks ? (picked(entry.choice, space) ?? undefined) : bound) : undefined;
+            const terminal = sends ? (view.agentSelect ? value : bound) : undefined;
             const blocked = off || (sends && terminal === undefined);
             return (
               <button
                 key={button.action}
                 type="button"
                 className={button.action === 'close' ? 'request-close' : undefined}
-                aria-label={button.action === 'close' ? 'Close request' : undefined}
                 aria-disabled={blocked ? 'true' : undefined}
-                title={view.disabled ? (view.note ?? undefined) : undefined}
+                title={view.disabled ? (view.note ?? undefined) : button.action === 'close' ? "The agent isn't stopped" : undefined}
                 onClick={() => {
                   if (blocked) return;
-                  if (button.action === 'answer') onAnswer();
-                  else onAct(button, terminal);
+                  if (button.action === 'answer') {
+                    onAnswer();
+                    return;
+                  }
+                  moveOn(row.current);
+                  onAct(button, terminal);
                 }}
               >
                 {button.label}
@@ -230,14 +283,26 @@ interface BoxProps extends AskProps {
   entry: ThreadEntry;
   offered: ThreadSpace;
   offline: string | null;
-  /** Whether the list, and so the question being answered, is drawn above. */
-  listed: boolean;
+  /** The focus was in the box as it went. */
+  onLeftFocused: () => void;
 }
 
-function Box({ threads, space, panel, title, entry, offered, offline, listed }: BoxProps) {
+function Box({ threads, space, panel, title, entry, offered, offline, onLeftFocused }: BoxProps) {
   const { store } = threads;
   const field = useRef<HTMLTextAreaElement>(null);
-  const { thread, draft, replyTo, out } = entry;
+  const root = useRef<HTMLDivElement>(null);
+  const { thread, replyTo, out, gone } = entry;
+  const draft = draftOf(entry);
+
+  // A layout effect's cleanup runs while the box is still in the document.
+  const left = useRef(onLeftFocused);
+  left.current = onLeftFocused;
+  useLayoutEffect(() => {
+    const box = root.current;
+    return () => {
+      if (box?.contains(document.activeElement) === true) left.current();
+    };
+  }, []);
 
   // Only after a click: a box drawn again, after a tab switch or a reconnect, takes no focus.
   useEffect(() => {
@@ -264,16 +329,16 @@ function Box({ threads, space, panel, title, entry, offered, offline, listed }: 
     store.send(space, panel, terminal, offered.session);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing) return;
+    if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || composing(event)) return;
     event.preventDefault();
     if (!event.repeat) send();
   };
 
   return (
-    <div className="request-box">
-      <p className="request-note">
+    <div ref={root} className="request-box">
+      <p className="request-note request-heading">
         {replyTo === null ? 'New request' : 'Your answer'}
-        {!listed && question !== undefined && !answered &&
+        {question !== undefined && !answered &&
           ` to: ${[...question.messages].reverse().find((m) => m.from === 'agent')?.text ?? ''}`}
       </p>
       <textarea
@@ -283,36 +348,47 @@ function Box({ threads, space, panel, title, entry, offered, offline, listed }: 
         aria-label={replyTo === null ? `Request about ${title}` : `Answer about ${title}`}
         placeholder={replyTo === null ? 'Ask about this panel' : 'Your answer'}
         value={draft}
-        readOnly={out}
+        readOnly={out || gone}
         onChange={(event) => store.setDraft(space, panel, event.target.value)}
         onKeyDown={onKeyDown}
       />
-      <div className="request-buttons">
-        <AgentSelect
-          space={offered}
-          value={terminal}
-          none={none}
-          disabled={out}
-          onChoose={(choice) => store.choose(space, panel, choice)}
-        />
-        <button
-          type="button"
-          data-testid="thread-send"
-          aria-disabled={blocked ? 'true' : undefined}
-          title={offline ?? 'Cmd+Enter'}
-          onClick={send}
-        >
-          Send
-        </button>
-      </div>
-      {terminal === null && none !== null && <p className="request-note">The request waits until an agent is chosen.</p>}
-      {typeof terminal === 'string' && waiting > 0 && (
-        <p className="request-note">
-          Also sends {waiting} waiting {waiting === 1 ? 'request' : 'requests'}
-        </p>
+      {gone ? (
+        <div className="request-buttons">
+          <button type="button" onClick={() => void navigator.clipboard?.writeText(draft).catch(() => undefined)}>
+            Copy text
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="request-buttons">
+            <AgentSelect
+              space={offered}
+              value={terminal}
+              none={none}
+              disabled={out}
+              onChoose={(choice) => store.choose(space, panel, choice)}
+            />
+            <button
+              type="button"
+              data-testid="thread-send"
+              aria-disabled={blocked ? 'true' : undefined}
+              title={offline ?? undefined}
+              onClick={send}
+            >
+              Send
+            </button>
+            <span className="request-hint">{isMacPlatform() ? `${shortcutLabel('↩')} sends` : 'Ctrl+Enter sends'}</span>
+          </div>
+          {terminal === null && none !== null && <p className="request-note">The request waits until an agent is chosen.</p>}
+          {typeof terminal === 'string' && waiting > 0 && (
+            <p className="request-note">
+              Also sends {waiting} waiting {waiting === 1 ? 'request' : 'requests'}
+            </p>
+          )}
+          {answered && <p className="request-note">That question was already answered.</p>}
+          {tooLong && <p className="request-error">Too long: at most {REQUEST_MAX_BYTES} bytes.</p>}
+        </>
       )}
-      {answered && <p className="request-note">That question was already answered.</p>}
-      {tooLong && <p className="request-error">Too long: at most {REQUEST_MAX_BYTES} bytes.</p>}
     </div>
   );
 }
@@ -330,80 +406,99 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
   const { store } = threads;
   const entry = useThreadEntry(threads, space, panel);
   const offered = threads.space(space);
-  const { thread, open, expanded } = entry;
-  const terminals = offered.terminals.map((terminal) =>
+  const { thread, open, expanded, gone } = entry;
+  const section = useRef<HTMLElement>(null);
+  // An idle agent's 30 s count for each request from the later of its turning idle and that request's last change.
+  const terminalsFor = (request: DecimalU64): ThreadTerminal[] => offered.terminals.map((terminal) =>
     terminal.idleSinceMs === undefined
       ? terminal
-      : { ...terminal, idleSinceMs: Math.max(terminal.idleSinceMs, entry.changedAt) },
-  );
-  useUnansweredTick(terminals);
+      : { ...terminal, idleSinceMs: Math.max(terminal.idleSinceMs, entry.changed[request]?.at ?? 0) });
+  useUnansweredTick((thread?.requests ?? []).flatMap((request) => terminalsFor(request.id)));
 
   const off = offline ?? (offered.session === null ? NOT_LIVE : null);
   const now = Date.now();
   const shown: Shown[] = thread === null
     ? []
-    : thread.requests.map((request) => ({ request, view: requestView(request, thread, terminals, now, off) }));
-  // A row that may have been typed already (Send again) waits for the user's own pick.
-  const picks = shown.some(({ view }) => view.agentSelect && view.buttons.some((b) => b.action === 'send'));
+    : thread.requests.map((request) => ({
+        request,
+        view: requestView(request, thread, terminalsFor(request.id), now, off),
+      }));
 
-  // A held request's select starts where the box's does, and from then on changes only by the user's pick.
+  // A held request's select starts where the box's would, and from then on changes only by the user's pick.
   useEffect(() => {
-    if (picks && expanded && entry.choice === null) store.choose(space, panel, startingChoice(thread, offered));
+    if (!expanded || thread === null) return;
+    for (const { request, view } of shown) {
+      if (!view.agentSelect || needsPick(view, thread) || entry.rows[request.id] !== undefined) continue;
+      const start = startingChoice(thread, offered);
+      if (start.terminal !== null) store.chooseRow(space, panel, request.id, { ...start, byUser: false });
+    }
+  });
+
+  // What had the focus in the box left with it: the user closed it, or sent the answer.
+  const leftFocused = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    const owner = leftFocused.current;
+    leftFocused.current = null;
+    if (owner !== null && (document.activeElement === null || document.activeElement === document.body)) {
+      focusFallback(owner);
+    }
   });
 
   if (!asks && !open && shown.length === 0) return null;
 
   const { first, more } = summaryOf(shown);
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
-    if (event.key !== 'Escape' || !open || event.nativeEvent.isComposing) return;
+    if (event.key !== 'Escape' || !open || gone || composing(event)) return;
     event.preventDefault();
     event.stopPropagation();
+    const owner = ownerOf(event.currentTarget);
     store.close(space, panel);
-    event.currentTarget.closest('.tile, .records-modal')?.querySelector<HTMLElement>('[data-ask]')?.focus();
+    focusFallback(owner);
   };
+  const rows = expanded ? inOrder(shown, entry.order) : [];
 
   return (
     <section
+      ref={section}
       className="request-thread"
       data-testid="request-thread"
       aria-label={`Requests on ${title}`}
       onKeyDown={onKeyDown}
     >
-      <div className="request-line">
-        <p className="request-summary" role="status" data-testid="thread-summary">
-          {first !== undefined && (
-            <>
-              <Status view={first.view} />
-              {/* The open list says the rest right below. */}
-              {!expanded && first.view.note !== null && <span className="request-note">{first.view.note}</span>}
-              {!expanded && more > 0 && <span className="request-note">+{more} more</span>}
-            </>
+      {!gone && (
+        <div className="request-line">
+          <p className="request-summary" data-testid="thread-summary">
+            {first?.view.spinner === true && <span className="request-spinner" aria-hidden="true" />}
+            {/* Only the state is announced: what an agent wrote is read when the user goes to it. */}
+            <span role="status" data-testid="thread-state">
+              <strong>{first?.view.label}</strong>
+            </span>
+            {/* The open list says the rest right below. */}
+            {!expanded && first !== undefined && first.view.note !== null && (
+              <span className="request-note">{first.view.note}</span>
+            )}
+            {more > 0 && <span className="request-note">+{more} more</span>}
+          </p>
+          {shown.length > 0 && (
+            <button
+              type="button"
+              aria-label={expanded ? 'Hide requests' : 'Show requests'}
+              aria-expanded={expanded}
+              onClick={() => store.toggle(space, panel, listed(shown).map(({ request }) => request.id))}
+            >
+              {expanded ? 'Hide' : 'Show'}
+            </button>
           )}
-        </p>
-        {shown.length > 0 && (
-          <button
-            type="button"
-            aria-label={expanded ? 'Hide requests' : 'Show requests'}
-            aria-expanded={expanded}
-            onClick={() => store.toggle(space, panel)}
-          >
-            {expanded ? 'Hide' : 'Show'}
-          </button>
-        )}
-        {asks && (
-          <button type="button" data-ask="" aria-expanded={open} onClick={() => openBox(threads, space, panel)}>
-            Ask
-          </button>
-        )}
-      </div>
-      {entry.error !== null && (
-        <p className="request-error" role="alert">
-          {entry.error}
-        </p>
+          {asks && (
+            <button type="button" data-ask="" aria-expanded={open} onClick={() => openBox(threads, space, panel)}>
+              Ask
+            </button>
+          )}
+        </div>
       )}
       {expanded && thread !== null && (
         <ul className="request-list" aria-label="Requests">
-          {listed(shown).map(({ request, view }) => (
+          {rows.map(({ request, view }) => (
             <Row
               key={request.id}
               request={request}
@@ -412,7 +507,7 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
               entry={entry}
               space={offered}
               onAnswer={() => store.open(space, panel, startingChoice(thread, offered), request.id)}
-              onChoose={(choice) => store.choose(space, panel, choice)}
+              onChoose={(choice) => store.chooseRow(space, panel, request.id, choice)}
               onAct={(button, terminal) => {
                 if (offered.session === null) return;
                 if (button.action === 'close') {
@@ -426,6 +521,11 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
           ))}
         </ul>
       )}
+      {entry.error !== null && (
+        <p className="request-error" role="alert">
+          {entry.error}
+        </p>
+      )}
       {open && (
         <Box
           threads={threads}
@@ -435,7 +535,9 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
           entry={entry}
           offered={offered}
           offline={offline}
-          listed={expanded}
+          onLeftFocused={() => {
+            leftFocused.current = section.current === null ? null : ownerOf(section.current);
+          }}
         />
       )}
     </section>
