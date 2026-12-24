@@ -42,8 +42,8 @@ pub enum ThreadAction {
     },
 }
 
-/// The request or action was accepted and stored; nothing says it was delivered. `id` is the
-/// new request's, else `null`.
+/// The request or action was accepted and queued to be saved; nothing says it was delivered.
+/// `id` is the new request's, else `null`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelThreadDone {
     pub request: RequestId,

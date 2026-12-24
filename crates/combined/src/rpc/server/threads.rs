@@ -57,8 +57,8 @@ pub(super) struct Threads {
     /// The terminals whose last send typed nothing, with what the agent reported then: nothing
     /// more goes to one until that changes.
     held: HashMap<TermId, AgentStatus>,
-    /// Why each thread's queued messages waited at the last pass.
-    holds: BTreeMap<ThreadKey, Option<Hold>>,
+    /// Why each thread's queued messages waited at the last pass, for those that did.
+    holds: BTreeMap<ThreadKey, Hold>,
     /// The threads whose messages couldn't be stored as being sent, until the store recovers.
     unsaved: BTreeSet<ThreadKey>,
     pub(super) recoveries: FuturesUnordered<BoxFuture<'static, ThreadKey>>,
@@ -128,16 +128,35 @@ impl Server {
             .threads
             .threads
             .iter()
-            .map(|(key, thread)| (oldest_queued(thread).unwrap_or(u64::MAX), key.clone()))
+            .filter_map(|(key, thread)| Some((oldest_queued(thread)?, key.clone())))
             .collect();
         order.sort_unstable();
+        // A hold goes with the thread's last queued message.
+        let over: Vec<ThreadKey> = self
+            .threads
+            .holds
+            .keys()
+            .filter(|key| {
+                let thread = self.threads.threads.get(*key);
+                thread.and_then(oldest_queued).is_none()
+            })
+            .cloned()
+            .collect();
+        for key in over {
+            self.threads.holds.remove(&key);
+            self.thread_changed(&key);
+        }
         let mut view = self.delivery.view();
-        for (oldest, key) in order {
+        for (_, key) in order {
             let now_held = self.thread_hold(&key, &view);
-            if self.threads.holds.insert(key.clone(), now_held).flatten() != now_held {
+            let before = match now_held {
+                Some(hold) => self.threads.holds.insert(key.clone(), hold),
+                None => self.threads.holds.remove(&key),
+            };
+            if before != now_held {
                 self.thread_changed(&key);
             }
-            if idle && now_held.is_none() && oldest != u64::MAX {
+            if idle && now_held.is_none() {
                 self.send_thread(&key);
                 view = self.delivery.view();
             }
@@ -262,12 +281,14 @@ impl Server {
             )) => SendOutcome::NotTyped,
             Ok(Err(_)) | Err(Aborted) => SendOutcome::Unsure,
         };
-        if !typing {
-            self.threads.unsaved.insert(send.key.clone());
-        } else if outcome == SendOutcome::NotTyped {
-            self.threads.held.insert(send.terminal, send.started);
-        } else {
-            self.threads.held.remove(&send.terminal);
+        match outcome {
+            _ if !typing => {}
+            SendOutcome::NotTyped => {
+                self.threads.held.insert(send.terminal, send.started);
+            }
+            _ => {
+                self.threads.held.remove(&send.terminal);
+            }
         }
         let Some(mut thread) = self.threads.threads.get(&send.key).cloned() else {
             return;
@@ -280,6 +301,7 @@ impl Server {
             self.keep_thread(thread);
         }
         if !typing {
+            self.threads.unsaved.insert(send.key.clone());
             let recovered = self.threads.store.recovered(&send.key.0, &send.key.1);
             self.threads
                 .recoveries
@@ -636,5 +658,64 @@ fn wire_message(message: &ThreadMessage, instance: &str) -> wire::ThreadMessage 
             },
             by: wire_agent(by.as_ref(), instance),
         },
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::model::AgentState;
+    use crate::rpc::server::tests::acceptance::Rig;
+
+    fn key(rig: &Rig, panel: &str) -> ThreadKey {
+        (rig.space.clone(), panel.to_owned())
+    }
+
+    #[tokio::test]
+    async fn only_a_thread_with_a_queued_message_is_held() {
+        let mut rig = Rig::new().await;
+        // Nothing has read this space, so its panels aren't taken for gone.
+        let unread = SpaceId(format!("{}-unread", rig.space.0));
+        let (quiet, waiting) = (
+            (unread.clone(), "quiet".to_owned()),
+            (unread, "waiting".to_owned()),
+        );
+        let mut queued = Thread::new(waiting.0.clone(), waiting.1.clone());
+        add_request(&mut queued, 1, "why?", None, 0).unwrap();
+        let threads = &mut rig.server.threads.threads;
+        threads.insert(quiet.clone(), Thread::new(quiet.0, quiet.1));
+        threads.insert(waiting.clone(), queued);
+
+        rig.server.pump_threads();
+        assert_eq!(
+            rig.server.threads.holds.keys().collect::<Vec<_>>(),
+            [&waiting]
+        );
+
+        let thread = rig.server.threads.threads.get_mut(&waiting).unwrap();
+        close_request(thread, 1, 0).unwrap();
+        rig.server.pump_threads();
+        assert!(rig.server.threads.holds.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_of_a_dropped_thread_leaves_nothing_to_its_id() {
+        let mut rig = Rig::new().await;
+        let ticket = SendTicket(1);
+        let send = ThreadSend {
+            key: key(&rig, "dropped"),
+            terminal: TermId("fake:t1".to_owned()),
+            started: AgentStatus::new(AgentState::Idle),
+            messages: vec![(1, 0)],
+            stored: None,
+            typing: Arc::default(),
+        };
+        rig.server.threads.sends.insert(ticket, send);
+
+        // Dropped while its send waited for the store: nothing was typed.
+        rig.server.thread_outcome(ticket, Err(Aborted));
+
+        assert!(rig.server.threads.unsaved.is_empty());
+        assert!(rig.server.threads.recoveries.is_empty());
     }
 }

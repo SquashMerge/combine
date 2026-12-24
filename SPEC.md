@@ -1878,13 +1878,13 @@ Every machine that runs agents runs a daemon that listens only on a local Unix s
   | `mutate_layout` | new ops `add_tab`, `rename_tab`, `close_tab` and `move_tab` |
 
   A missing required field makes the frame malformed. No decoder limit is added: the daemon sends only a validated layout, and the frame cap bounds what a client reads.
-- **Version 24 messages (#378):** request threads. No message or error code is added to the existing ones, and the frame header and handshake are unchanged. No released build or host runs version 24, so this change joins it under Rule R. All four are kind-1 control frames.
+- **Version 24 messages (#378):** request threads. No error code is added and no existing message changes, and the frame header and handshake are unchanged. No released build or host runs version 24, so this change joins it under Rule R. All four are kind-1 control frames.
 
   | Message | Fields |
   | --- | --- |
   | client `send_panel_request` | `request`, `space`, `panel`, `text`, `terminal` or `null`, `reply_to` (the number of the request whose question it answers) or `null` |
   | client `panel_thread_action` | `request`, `space`, `panel`, `action`: `{type: "send", requests, terminal}` or `{type: "close", id}` |
-  | daemon `panel_thread_done` | `request`, `space`, `panel`, `id` (the new request's number, else `null`): accepted and stored, not delivered |
+  | daemon `panel_thread_done` | `request`, `space`, `panel`, `id` (the new request's number, else `null`): accepted and queued to be saved, not delivered |
   | daemon `panel_thread` | `space`, `panel`, `thread`, `null` when it was removed |
 
   - A `thread` is `agent` (`{terminal, app}` or `null`), `hold` (`panel_unavailable`, `no_agent`, `gone`, `other_program`, `old`, `blocked`, `busy`, `not_saved` or `null`) and `requests`, each `{id, origin, reached, phase, progress, messages, created_ms, updated_ms}`. A message is `{from: "user", text, at_ms, queued_ms, delivery}` or `{from: "agent", text, at_ms, kind, by}`. `agent` and `by` are `null` for an agent of another backend instance. Every nullable field is always sent.

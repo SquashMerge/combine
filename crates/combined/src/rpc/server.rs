@@ -9797,7 +9797,7 @@ mod tests {
     }
 
     #[cfg(feature = "test-support")]
-    mod acceptance {
+    pub(in crate::rpc::server) mod acceptance {
         use super::*;
         use crate::core::{
             DependentCacheLimits, PanelFolder, PanelRead, SchedulerSettings, PANEL_FILE,
@@ -9812,9 +9812,9 @@ mod tests {
         use combine_protocol::ManagedSpace;
         use serde_json::{json, Value};
 
-        struct Rig {
-            server: Server,
-            space: SpaceId,
+        pub(in crate::rpc::server) struct Rig {
+            pub(in crate::rpc::server) server: Server,
+            pub(in crate::rpc::server) space: SpaceId,
             store: Arc<MemoryFileStore>,
             trust: Arc<FixedHostTrust>,
             engine: HeldLoaderEngine,
@@ -9835,7 +9835,7 @@ mod tests {
         }
 
         impl Rig {
-            async fn new() -> Self {
+            pub(in crate::rpc::server) async fn new() -> Self {
                 Self::with_issue_paging(None).await
             }
 

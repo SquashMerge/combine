@@ -685,6 +685,11 @@ fn a_send_without_a_terminal_keeps_the_binding() {
     assert!(prompts.iter().all(|prompt| prompt.term == rig.term));
     assert_ne!(rig.term, other);
     rig.server.control.exit(&rig.term, Some(0));
+    rig.server.wait_events(&rig.home, |events| {
+        events
+            .iter()
+            .any(|event| event.topic == "terminal.finished" && event.payload.contains(&rig.term.0))
+    });
     window.ask(PANEL, "third", None);
     window.held(PANEL, ThreadHold::Gone);
     rig.stays_at(2);
@@ -882,12 +887,14 @@ fn a_panel_removed_while_down_takes_its_queue() {
     rig.stays_at(0);
 }
 
+/// The thread files written whole. The writer's temp file ends in no `.json`.
 fn thread_files(root: &Path) -> usize {
     fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
-        .flat_map(|space| fs::read_dir(space.path()).into_iter().flatten())
+        .flat_map(|space| fs::read_dir(space.path()).into_iter().flatten().flatten())
+        .filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
         .count()
 }
 
