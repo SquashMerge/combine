@@ -7,9 +7,12 @@
  * files sits beside the diff, follows it and leaves its headers stuck.
  *
  * `diff.html?timing` runs the timing instead: how long the parts take, on large made-up patches.
- * Run it on a quiet machine. `diff.html?tree` and `diff.html?tree=light` draw one panel with the tree
+ * Run it on a quiet machine. `diff.html?comments` and `diff.html?timing&comments` run the same with lines
+ * that can be commented on, and `diff.html?pick=900` draws one such panel that wide, to press on. `diff.html?tree` and `diff.html?tree=light` draw one panel with the tree
  * across the window, to look at. The patches are made up.
  */
+import { useMemo, useState } from 'react';
+import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import '../../src/shell/fonts';
@@ -21,6 +24,8 @@ import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
 import { resolveLook } from '../../src/model/look';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { View } from '../../src/renderers/view/View';
+import { DiffCommentsContext } from '../../src/renderers/view/diffComments';
+import type { DiffAnchor, DiffComments } from '../../src/renderers/view/diffComments';
 import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
 interface Check {
@@ -63,6 +68,24 @@ const host = document.getElementById('root')!;
 const root = createRoot(host);
 let drawn = 0;
 
+const QUERY = new URLSearchParams(location.search);
+let offered = QUERY.has('comments') || QUERY.has('pick');
+const picks: DiffAnchor[] = [];
+Object.assign(window, { picks });
+
+/** Takes the lines picked and marks them, as the panel's box will. */
+function Comments({ children }: { children: ReactNode }) {
+  const [picked, setPicked] = useState<DiffComments['picked']>(null);
+  const comments = useMemo((): DiffComments => ({
+    subject: null, picked,
+    pick: (anchor) => {
+      picks.push(anchor);
+      setPicked({ anchor, fixed: false });
+    },
+  }), [picked]);
+  return <DiffCommentsContext.Provider value={offered ? comments : undefined}>{children}</DiffCommentsContext.Provider>;
+}
+
 /** A panel of a fixed height, as a tile or the detail modal lays it out. */
 async function show(
   view: unknown, records: readonly unknown[], modal = false, width: number | string = 760,
@@ -71,7 +94,7 @@ async function show(
     <section className="data-panel" data-fill="true">
       {modal && <p className="data-panel-error">A made-up alert above the files.</p>}
       <div className="data-panel-content" data-fill="true">
-        <View view={view} records={records} nowMs={0} zone={0} />
+        <Comments><View view={view} records={records} nowMs={0} zone={0} /></Comments>
       </div>
     </section>
   );
@@ -629,7 +652,7 @@ async function lateColour(): Promise<Check> {
     <div key={drawn} style={{ width: NARROW, height: 520, display: 'flex', flexDirection: 'column' }}>
       <section className="data-panel" data-fill="true">
         <div className="data-panel-content" data-fill="true">
-          <View view={BARE} records={records} nowMs={0} zone={0} />
+          <Comments><View view={BARE} records={records} nowMs={0} zone={0} /></Comments>
         </div>
       </section>
     </div>
@@ -1113,7 +1136,7 @@ function draw(records: readonly unknown[], width = WIDE) {
     <div key={drawn} style={{ width, height: 520, display: 'flex', flexDirection: 'column' }}>
       <section className="data-panel" data-fill="true">
         <div className="data-panel-content" data-fill="true">
-          <View view={BARE} records={records} nowMs={0} zone={0} />
+          <Comments><View view={BARE} records={records} nowMs={0} zone={0} /></Comments>
         </div>
       </section>
     </div>,
@@ -1275,9 +1298,56 @@ async function timing() {
   return checks;
 }
 
+/** A drag over the numbers picks what is under it, and offering that moves nothing. */
+async function picking(width: number): Promise<Check> {
+  const before = offered;
+  const boxes: string[] = [];
+  let stage = host;
+  for (offered of [false, true]) {
+    stage = await show(BARE, PAIRS, false, width);
+    boxes.push(JSON.stringify(all(fileRow(stage, 0), '.combine-view__diff-row > *').slice(0, 300).map((cell) => {
+      const { left, top, width: wide, height } = cell.getBoundingClientRect();
+      return [left, top, wide, height].map(round);
+    })));
+  }
+  const cell = (n: number) => all(one(fileRow(stage, 0), `.combine-view__diff-row[data-new-line="${n}"]`), '.combine-view__diff-num[data-n]').at(-1)!;
+  const at = (type: string, on: HTMLElement, buttons: number) => {
+    const box = on.getBoundingClientRect();
+    on.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, buttons, clientX: box.left + 5, clientY: box.top + 9 }));
+  };
+  at('mousedown', cell(4), 1);
+  at('mousemove', cell(9), 1);
+  await settle();
+  const marked = () => all(stage, '.combine-view__diff-num[data-picked]').map((each) => each.dataset.n);
+  const during = marked();
+  at('mouseup', cell(9), 0);
+  await settle();
+  const last = picks.at(-1);
+  const after = marked();
+  const selected = document.getSelection()!.toString();
+  const layout = layouts(stage);
+  offered = before;
+  return {
+    name: `a drag over numbers picks lines and moves nothing, at ${width}px`,
+    pass: boxes[0] === boxes[1] && during.join() === '4,5,6,7,8,9' && after.join() === during.join()
+      && last?.side === 'new' && last.start === 4 && last.end === 9 && selected === '',
+    measured: { layout, same: boxes[0] === boxes[1], during, after, last, selected },
+  };
+}
+
+/** The controls add nothing to what is selected or copied. */
+async function pickedCopy(): Promise<Check> {
+  const before = offered;
+  offered = true;
+  const result = await copy();
+  const controls = all(host, '.combine-view__diff-num[role="button"]').length;
+  offered = before;
+  return { ...result, name: 'copied text is only code where numbers are controls', pass: result.pass && controls > 10 };
+}
+
 async function run() {
   await document.fonts.load('12px "JetBrains Mono"');
-  if (location.search === '?timing') {
+  if (QUERY.has('timing')) {
     report(await timing().catch((error: unknown) => [{ name: 'the timing threw', pass: false, measured: String(error) }]));
     return;
   }
@@ -1292,6 +1362,10 @@ async function run() {
     for (const at of [0, 3]) all(stage, '[role="treeitem"] button')[at]?.click();
     await settleLayout();
     all(stage, '[role="treeitem"]').find((row) => row.getAttribute('aria-label')!.startsWith('totals.ts'))?.click();
+    return;
+  }
+  if (QUERY.has('pick')) {
+    await show(BARE, PAIRS, false, Number(QUERY.get('pick')));
     return;
   }
   const checks: Check[] = [];
@@ -1313,6 +1387,7 @@ async function run() {
     follows, chosen, treeKeepsLine, ticksClear, namesFirst, narrowHeader, copyFar, tabStays,
     () => shiftDrag(NARROW), () => shiftDrag(WIDE), () => edges(NARROW), () => edges(WIDE), () => treeInModal(NESTED, 'with many files'),
     () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
+    () => picking(NARROW), () => picking(WIDE), pickedCopy,
   ]) {
     try {
       checks.push(await check());

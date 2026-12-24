@@ -14,6 +14,8 @@ export const COPY_CHARACTERS = 4 * 1_048_576;
 
 /** What each diff on the page draws: its file, and how many of its rows its open steps have. */
 const drawnFiles = new WeakMap<Element, { node: BoundDiff; open: number }>();
+/** The diff an element on the page draws. */
+export const drawnNode = (root: Element): BoundDiff | undefined => drawnFiles.get(root)?.node;
 /** The items of each list on the page that draws diffs, by its scroller. */
 const drawnLists = new WeakMap<Element, readonly BoundItem[]>();
 
@@ -69,6 +71,8 @@ function extendByHand(event: MouseEvent): void {
 /** A press on one side of a two-column diff makes the other unselectable until the next press. */
 function pressSide(event: Event): void {
   stopDrag();
+  // A number there picks its line and leaves the selection alone.
+  if (event.target instanceof Element && event.target.closest('[data-pickable] .combine-view__diff-num[data-n]') !== null) return;
   if (event instanceof MouseEvent && event.shiftKey) extendByHand(event);
   const side = sideOf(event.target instanceof Node ? event.target : null);
   const root = document.documentElement;

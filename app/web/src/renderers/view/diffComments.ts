@@ -1,4 +1,5 @@
 /** Where a comment on lines of a diff points, and where those lines are in the diff drawn now. */
+import { createContext } from 'react';
 import type { BoundDiff } from './binder';
 import { parsedFile } from './diffList';
 import type { DiffFile, DiffLine, Hunk, Side } from './diffModel';
@@ -177,3 +178,22 @@ export function placeOf(anchor: DiffAnchor, { files, subject, complete }: DrawnD
   }
   return place;
 }
+
+/** How lines were picked, which says where the focus goes back to (`focusPicked`). */
+export interface Picking {
+  by: 'pointer' | 'key';
+  /** A Shift-click made the picked range longer or shorter: it is still the same comment. */
+  extended: boolean;
+}
+
+/** What the panel gives the diffs it draws, so that their lines can be commented on. */
+export interface DiffComments {
+  /** What the diff drawn now is of. */
+  subject: DiffSubject | null;
+  /** The lines the box is on, which are marked. `fixed` for a saved draft's, which Shift-click doesn't change. */
+  picked: { anchor: DiffAnchor; fixed: boolean } | null;
+  /** Takes the lines picked. Undefined while there is no commenting, as offline. */
+  pick: ((anchor: DiffAnchor, how: Picking) => void) | undefined;
+}
+
+export const DiffCommentsContext = createContext<DiffComments | undefined>(undefined);

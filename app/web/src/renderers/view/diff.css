@@ -278,6 +278,41 @@
   color: var(--diff-muted);
 }
 
+/* Where lines can be commented on, a press on a number picks its line. The line pointed at has a plus
+   in the number's place, in two columns the side pointed at. */
+.combine-view__diff-lines[data-pickable] .combine-view__diff-num[data-n] {
+  cursor: pointer;
+}
+
+.combine-view__diff-row:hover > .combine-view__diff-num[role="button"]:not([data-side="old"])::before,
+.combine-view__diff-row > [data-side="old"]:hover ~ .combine-view__diff-num[role="button"][data-side="old"]::before,
+.combine-view__diff-row > .combine-view__diff-num[role="button"][data-side="old"]:hover::before {
+  content: "+";
+  color: var(--text);
+  font-weight: 700;
+}
+
+.combine-view__diff-row > [data-side="old"]:hover ~ .combine-view__diff-num[role="button"][data-side="new"]::before {
+  content: attr(data-n);
+  color: inherit;
+  font-weight: inherit;
+}
+
+/* The picked lines: their numbers and signs, so the code keeps its tint, and a bar in the
+   code's empty edge. */
+.combine-view__diff-row[data-kind] > [data-picked] {
+  background: var(--diff-mark);
+  color: var(--text);
+}
+
+.combine-view__diff-row > .combine-view__diff-sign[data-picked] {
+  box-shadow: 3px 0 0 var(--lavender);
+}
+
+.combine-view__diff-row > .combine-view__diff-sign[data-picked][data-side="old"] {
+  box-shadow: -3px 0 0 var(--lavender);
+}
+
 .combine-view__diff-note > span {
   grid-column: 4 / -1;
   overflow: hidden;

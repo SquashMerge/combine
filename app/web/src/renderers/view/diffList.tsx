@@ -135,7 +135,7 @@ export function stepsFor(node: BoundDiff, line: LinePlace, columns: Columns): nu
   return at < 0 ? 0 : Math.floor(at / STEP_ROWS) + 1;
 }
 
-const LINE_ROWS = '.combine-view__diff-row[data-old-line], .combine-view__diff-row[data-new-line]';
+export const LINE_ROWS = '.combine-view__diff-row[data-old-line], .combine-view__diff-row[data-new-line]';
 
 export function seenLine(file: HTMLElement, line: HTMLElement, hostTop: number): SeenLine | null {
   const { id, key } = file.dataset;
@@ -175,7 +175,7 @@ export function lineOnScreen(row: Element, hostTop: number, hostBottom: number):
   return null;
 }
 
-export function findLine(row: Element, key: string, line: LinePlace): HTMLElement | null {
+export function findLine(row: Element, key: string, line: Pick<LinePlace, 'side' | 'n' | 'section'>): HTMLElement | null {
   const file = [...row.querySelectorAll<HTMLElement>('.combine-view__diff')].find((each) => each.dataset.key === key);
   const rows = file?.querySelectorAll<HTMLElement>(`.combine-view__diff-row[data-${line.side}-line="${line.n}"]`);
   return [...rows ?? []].find((each) => Number(each.dataset.section ?? 0) === line.section) ?? null;
@@ -333,6 +333,12 @@ export function useSelectionEnds(
   return enabled ? held : NONE;
 }
 
+/** Which of the file's rows a mounted line is. */
+export function shownIndex(line: HTMLElement): number {
+  const chunk = line.parentElement!;
+  return Number(chunk.dataset.chunk) * CHUNK_ROWS + [...chunk.children].indexOf(line);
+}
+
 const lineAt = (lines: HTMLElement | null, index: number) => lines
   ?.querySelector(`:scope > [data-chunk="${Math.floor(index / CHUNK_ROWS)}"]`)
   ?.children[index % CHUNK_ROWS] as HTMLElement | undefined;
@@ -422,10 +428,9 @@ export function useLineKeys({ lines, strip, shown, toRow }: {
 
   const onFocus = (event: FocusEvent<HTMLElement>) => {
     const line = event.target;
-    const chunk = line.parentElement;
-    if (!line.matches(LINE_ROWS) || chunk?.dataset.chunk === undefined) return;
+    if (!line.matches(LINE_ROWS) || line.parentElement?.dataset.chunk === undefined) return;
     holding.current = line;
-    const index = Number(chunk.dataset.chunk) * CHUNK_ROWS + [...chunk.children].indexOf(line);
+    const index = shownIndex(line);
     const row = shown[index];
     if (row?.type !== 'line') return;
     // A row with both sides keeps the one that was focused, for the way back to one column.
