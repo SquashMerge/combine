@@ -3,10 +3,12 @@
  * sticks, that columns line up, that copied text is only code and that the modal has one scroller;
  * in two columns that pairs are level, that the line being read stays put across the layout's width
  * and wrap, and that both sides scroll sideways together; that syntax colour arriving changes no
- * height, that marks show and that a focused line stays clear of the header.
+ * height, that marks show and that a focused line stays clear of the header; and that the tree of
+ * files sits beside the diff, follows it and leaves its headers stuck.
  *
  * `diff.html?timing` runs the timing instead: how long the parts take, on large made-up patches.
- * Run it on a quiet machine. The patches are made up.
+ * Run it on a quiet machine. `diff.html?tree` and `diff.html?tree=light` draw one panel with the tree
+ * across the window, to look at. The patches are made up.
  */
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -15,6 +17,9 @@ import '../../src/shell/tokens.css';
 import '../../src/shell/shell.css';
 import '../../src/panels/dataPanel.css';
 import { colourLines } from '../../src/renderers/markdown/diffColour';
+import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
+import { resolveLook } from '../../src/model/look';
+import { applyLookToRoot } from '../../src/shell/applyLook';
 import { View } from '../../src/renderers/view/View';
 import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
@@ -257,7 +262,7 @@ async function foldAllFromHeader(name: string, foldOne: boolean): Promise<Check>
     one(fileRow(stage, at), 'h3 > button').click();
     await settle();
   }
-  one(stage, '.combine-view__diff-tool').click();
+  one(stage, '[aria-label="Fold all files"], [aria-label="Unfold all files"]').click();
   await settle();
   const row = stage.querySelector<HTMLElement>(`li[data-view-index="${at}"]`);
   const headerTop = row === null ? null : one(row, 'h3').getBoundingClientRect().top;
@@ -373,6 +378,23 @@ async function chips(wrapped: boolean): Promise<Check> {
     name: `rows with a chip keep their columns, wrap ${wrapped ? 'on' : 'off'}`,
     pass: rows.length > 20 && bad.length === 0,
     measured: { layouts: layouts(stage), rows: rows.length, bad: bad.slice(0, 3) },
+  };
+}
+
+/** In one column a wrapped line's chip is one line high, at the line's top. */
+async function chipHeight(): Promise<Check> {
+  const stage = await show(BARE, [CHIPS], false, NARROW);
+  await toggleWrap(stage);
+  const rows = all(stage, '.combine-view__diff-chip').map((chip) => {
+    const row = chip.closest('.combine-view__diff-row')!.getBoundingClientRect();
+    const box = chip.getBoundingClientRect();
+    return { row: row.height, chip: box.height, down: box.top - row.top };
+  });
+  return {
+    name: 'a chip on a wrapped line in one column is one line high',
+    pass: layouts(stage).join() === 'one' && rows.some((each) => each.row > 30)
+      && rows.every((each) => each.chip <= 18.5 && near(each.down, 0)),
+    measured: { layouts: layouts(stage), rows: rows.length, tallest: rows.sort((a, b) => b.chip - a.chip)[0] },
   };
 }
 
@@ -731,6 +753,212 @@ async function shiftClick(width: number): Promise<Check> {
   };
 }
 
+/** A change across a few folders, with files enough that the tree scrolls too. */
+const PLACES = [
+  ['README.md', 'Modified'], ['app/cart/README.md', 'Added'], ['app/cart/src/items/item-list.ts', 'Modified'],
+  ['app/cart/src/items/item-list-with-a-rather-long-name.test.ts', 'Added'], ['app/cart/src/items/totals.ts', 'Modified'],
+  ['app/cart/src/main.ts', 'Modified'], ['app/cart/src/old-totals.ts', 'Deleted'], ['docs/cart.md', 'Renamed'],
+  ...Array.from({ length: 24 }, (_, at) => [`lib/round/step-${at + 1}.ts`, 'Modified']),
+] as const;
+const NESTED = PLACES.map(([path, status], at) => ({
+  ...record(at + 1, 40 + (at % 5) * 30), path, status, additions: 12 + at, deletions: at % 4,
+  ...(status === 'Renamed' ? { old_path: 'docs/basket.md' } : {}),
+}));
+const NAMED = { node: 'list', item: { ...FILE, old_path: '/old_path' } };
+
+const treeOf = (stage: ParentNode) => stage.querySelector<HTMLElement>('[role="tree"]');
+const currentRow = (stage: ParentNode) => stage.querySelector<HTMLElement>('[role="treeitem"][aria-current]');
+const treeButton = (stage: ParentNode) => stage.querySelector<HTMLElement>('[aria-label="Changed files"][aria-pressed]');
+
+/** The tree beside the diff, or none, at a panel's width, and what it leaves the diff. */
+async function treeAt(width: number, opened: boolean | null, layout: string): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, width);
+  const byItself = treeOf(stage) !== null;
+  if (!byItself) treeButton(stage)?.click();
+  await settleLayout();
+  const tree = treeOf(stage)?.getBoundingClientRect();
+  const list = await midFile(stage);
+  const box = list.getBoundingClientRect();
+  const header = one(fileRow(stage, 1), 'h3').getBoundingClientRect();
+  const rows = all(stage, '[role="treeitem"]').map((row) => row.getBoundingClientRect().height);
+  const beside = tree === undefined ? opened === null && treeButton(stage) === null && near(box.width, width)
+    : byItself === opened && near(tree.right, box.left) && near(tree.top, box.top) && near(tree.height, box.height)
+      && near(tree.width + box.width, width) && new Set(rows).size === 1 && rows[0] === 24;
+  return {
+    name: opened === null ? `no tree and no button at ${width}px`
+      : `the tree is beside the diff at ${width}px, ${opened ? 'by itself' : 'once opened'}, and headers stick`,
+    pass: beside && near(header.top, box.top) && layouts(stage).join() === layout,
+    measured: { byItself, tree: tree?.width, list: box.width, layout: layouts(stage), headerTop: header.top, top: box.top,
+      rowHeights: [...new Set(rows)] },
+  };
+}
+
+/** Scrolls the diff through every file: the tree marks the one at the top, in view, and nothing else scrolls. */
+async function follows(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 1_200);
+  const list = scroller(stage);
+  const tree = treeOf(stage)!;
+  const wrong: unknown[] = [];
+  const seen = new Set<string>();
+  for (let step = 0; step < 400 && list.scrollTop + list.clientHeight < list.scrollHeight - 1; step += 1) {
+    list.scrollTop += 300;
+    await settleFrame();
+    await settleFrame();
+    const top = list.getBoundingClientRect().top;
+    const read = all(list, 'li').find((row) => {
+      const box = row.getBoundingClientRect();
+      return box.top <= top + 0.5 && box.bottom > top + 0.5;
+    });
+    const row = currentRow(stage);
+    const name = read?.getAttribute('aria-label')?.split(',')[0];
+    const box = row?.getBoundingClientRect();
+    const view = tree.getBoundingClientRect();
+    seen.add(name ?? '');
+    if (row?.title.split('\n')[0] !== name || box === undefined || box.top < view.top - 0.6 || box.bottom > view.bottom + 0.6) {
+      wrong.push({ step, name, marked: row?.title, box, view });
+    }
+  }
+  return {
+    name: 'the tree marks the file at the top, in view, as the diff scrolls through them all',
+    pass: wrong.length === 0 && seen.size > 25 && tree.scrollTop > 0 && window.scrollY === 0,
+    measured: { files: seen.size, treeScroll: tree.scrollTop, wrong: wrong.slice(0, 3) },
+  };
+}
+
+/** A press on a file far down, and on the short last one. */
+async function chosen(): Promise<Check> {
+  const stage = await show(NAMED, [...NESTED, { ...record(99, 3), path: 'z/last.ts' }], false, 1_200);
+  const list = scroller(stage);
+  const seen: unknown[] = [];
+  let pass = true;
+  for (const name of ['step-15.ts', 'item-list.ts', 'last.ts', 'main.ts']) {
+    all(stage, '[role="treeitem"]').find((row) => row.getAttribute('aria-label')!.startsWith(name))!.click();
+    await settleLayout();
+    const row = all(list, 'li').find((each) => each.getAttribute('aria-label')!.includes(`/${name}`));
+    const down = row === undefined ? null : one(row, 'h3').getBoundingClientRect().top - list.getBoundingClientRect().top;
+    const marked = currentRow(stage)?.getAttribute('aria-label');
+    const atEnd = near(list.scrollTop + list.clientHeight, list.scrollHeight);
+    pass &&= down !== null && (near(down, 0) || (name === 'last.ts' && atEnd)) && marked?.startsWith(name) === true;
+    seen.push({ name, down, marked, atEnd });
+  }
+  return { name: 'a file chosen in the tree has its header at the top, and is the one marked', pass, measured: seen };
+}
+
+async function treeKeepsLine(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 1_000);
+  const list = await midFile(stage);
+  const middle = () => all(list, '.combine-view__diff-row[data-new-line]')
+    .filter((row) => row.getBoundingClientRect().top >= list.getBoundingClientRect().top + 28);
+  const row = middle()[0]!;
+  const file = row.closest('li')!.dataset.viewIndex;
+  const line = row.dataset.newLine;
+  const down = () => one(list, `li[data-view-index="${file}"] .combine-view__diff-row[data-new-line="${line}"]`)
+    .getBoundingClientRect().top - list.getBoundingClientRect().top;
+  const seen = [{ layout: layouts(stage), down: down() }];
+  for (let toggle = 0; toggle < 2; toggle += 1) {
+    treeButton(stage)!.click();
+    await settleLayout();
+    seen.push({ layout: layouts(stage), down: down() });
+  }
+  return {
+    name: 'the line being read is kept as the tree opens and closes at 1,000px',
+    pass: seen.map((each) => each.layout.join()).join() === 'two,one,two'
+      && seen.every((each) => Math.abs(each.down - seen[0]!.down) < 1.5),
+    measured: seen,
+  };
+}
+
+/** Overlay scrollbars take the clicks on a scroller's last 17px while they show, as after a scroll. */
+async function ticksClear(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 1_200);
+  await midFile(stage);
+  const seen: unknown[] = [];
+  let pass = true;
+  for (const host of [treeOf(stage)!, scroller(stage)]) {
+    host.scrollTop += 60;
+    await settleFrame();
+    await settleFrame();
+    const view = host.getBoundingClientRect();
+    const ticks = all(host, 'button.combine-view__diff-viewed').filter((each) => {
+      const box = each.getBoundingClientRect();
+      return box.top >= view.top && box.bottom <= view.bottom;
+    });
+    const covered = ticks.flatMap((tick) => {
+      const box = tick.getBoundingClientRect();
+      return Array.from({ length: Math.floor(box.width) }, (_, x) => Math.ceil(box.left) + x)
+        .flatMap((x) => {
+          const hit = document.elementFromPoint(x, Math.round(box.top + box.height / 2));
+          return tick.contains(hit) ? [] : [{ fromRight: box.right - x, hit: hit?.className }];
+        });
+    });
+    const gap = Math.min(...ticks.map((tick) => view.right - tick.getBoundingClientRect().right));
+    pass &&= ticks.length > 0 && covered.length === 0 && gap >= 18;
+    seen.push({ host: host.className, ticks: ticks.length, covered: covered.length, first: covered[0], gap,
+      scrollbar: host.offsetWidth - host.clientWidth });
+  }
+  return { name: 'no scrollbar covers a tick in the tree or in a header', pass, measured: seen };
+}
+
+/** In a narrow tree the counts go before any of the name does. */
+async function namesFirst(): Promise<Check> {
+  const stage = await show(NAMED, NESTED, false, 800);
+  treeButton(stage)!.click();
+  await settleLayout();
+  const rows = all(stage, '[role="treeitem"]').filter((row) => row.querySelector('.combine-view__diff-tree-counts') !== null)
+    .map((row) => {
+      const label = one(row, '.combine-view__diff-tree-label').getBoundingClientRect();
+      const name = one(row, '.combine-view__diff-tree-name');
+      const counts = one(row, '.combine-view__diff-tree-counts').getBoundingClientRect();
+      return { name: name.textContent, cut: name.scrollWidth > name.clientWidth, shown: counts.top < label.bottom,
+        whole: counts.right <= label.right + 0.6, nameWidth: name.getBoundingClientRect().width, label: label.width };
+    });
+  return {
+    name: 'a name in a narrow tree has the whole row before the counts show',
+    pass: rows.some((row) => row.shown) && rows.some((row) => row.cut)
+      && rows.every((row) => (row.shown ? !row.cut && row.whole : near(row.nameWidth, row.label))),
+    measured: { rows: rows.length, cut: rows.filter((row) => row.cut), hidden: rows.filter((row) => !row.shown).length },
+  };
+}
+
+/** A very narrow header cuts its counts before the Viewed button. */
+async function narrowHeader(): Promise<Check> {
+  const view = { node: 'list', item: { ...FILE, truncated: '/truncated' } };
+  const stage = await show(view, [{ ...NESTED[0]!, additions: 12_345, deletions: 6_789, truncated: true }, NESTED[1]!], false, 240);
+  const header = one(fileRow(stage, 0), 'h3');
+  const viewed = one(header, '.combine-view__diff-viewed').getBoundingClientRect();
+  const toggle = one(header, 'button');
+  const past = all(toggle, 'span').filter((each) => each.getBoundingClientRect().right > viewed.left + 0.5).length;
+  return {
+    name: 'a header 240px wide paints nothing over its Viewed button',
+    pass: past > 0 && getComputedStyle(toggle).overflowX === 'hidden'
+      && toggle.getBoundingClientRect().right <= viewed.left + 0.5,
+    measured: { past, toggle: toggle.getBoundingClientRect(), viewed },
+  };
+}
+
+/** The popup is as tall as its content up to its limit, and at most 960px wide. */
+async function treeInModal(records: readonly unknown[], name: string): Promise<Check> {
+  const stage = await show(NAMED, records, true, 960);
+  // As tall as its content, as the app lays it out.
+  Object.assign(one(stage, '.detail-modal').style, { height: 'auto', maxHeight: '100%' });
+  await settleLayout();
+  const closed = one(stage, '.combine-view__diff-frame').getBoundingClientRect().height;
+  treeButton(stage)!.click();
+  await settleLayout();
+  const scrollers = all(stage, '*').filter((element) =>
+    element.scrollHeight > element.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(element).overflowY))
+    .map((element) => element.className);
+  const list = scroller(stage).getBoundingClientRect();
+  const tree = treeOf(stage)!.getBoundingClientRect();
+  const modal = one(stage, '.detail-modal').getBoundingClientRect();
+  return {
+    name: `the popup scrolls only its diff and its tree, ${name}`,
+    pass: scrollers.every((each) => /list-scroll|diff-tree$/.test(each)) && near(tree.height, list.height)
+      && list.height > 40 && list.bottom <= modal.bottom,
+    measured: { scrollers, closed, list: list.height, tree: tree.height, modal: modal.height },
+  };
+}
+
 const frame = () => new Promise<void>((done) => { requestAnimationFrame(() => setTimeout(done, 0)); });
 const round = (ms: number) => Math.round(ms * 10) / 10;
 
@@ -780,11 +1008,11 @@ const LONG = {
 const lineNumbers = () => all(host, '.combine-view__diff-row[data-new-line]');
 const chunkIds = () => all(host, '.combine-view__diff-chunk').map((chunk) => chunk.dataset.chunk!);
 
-function draw(records: readonly unknown[]) {
+function draw(records: readonly unknown[], width = WIDE) {
   drawn += 1;
   flushSync(() => root.render(null));
   return painted(() => root.render(
-    <div key={drawn} style={{ width: WIDE, height: 520, display: 'flex', flexDirection: 'column' }}>
+    <div key={drawn} style={{ width, height: 520, display: 'flex', flexDirection: 'column' }}>
       <section className="data-panel" data-fill="true">
         <div className="data-panel-content" data-fill="true">
           <View view={BARE} records={records} nowMs={0} zone={0} />
@@ -870,6 +1098,54 @@ async function timing() {
   add('mounting a chunk, median', median, 16, { mounts: sorted.length });
   add('mounting a chunk, worst', sorted.at(-1) ?? Infinity, 50, { mounts: sorted.length });
 
+  for (const count of [300, 1_000]) {
+    const files = Array.from({ length: count }, (_, at) => ({
+      path: `src/area-${Math.floor(at / 30)}/part-${Math.floor(at / 10) % 3}/file-${at}.ts`, status: 'Modified',
+      additions: at, deletions: 3, patch: CROWD[at % CROWD.length]!.patch,
+    }));
+    // Without the tree first, so that opening it is timed apart from drawing the files.
+    const first = await draw(files, WIDE);
+    await settleLayout();
+    const opening: number[] = [];
+    for (let pass = 0; pass < 5; pass += 1) {
+      const open = await painted(() => treeButton(host)!.click(), () => treeOf(host) !== null);
+      opening.push(open.ms);
+      await settleLayout();
+      if (pass < 4) {
+        treeButton(host)!.click();
+        await settleLayout();
+      }
+    }
+    add(`opening the tree: ${count} files, median`, [...opening].sort((a, b) => a - b)[2]!, 50,
+      { all: opening, drawn: all(host, '[role="treeitem"]').length, firstDraw: first.ms });
+    const list = one(host, '.combine-view__list-scroll');
+    const moves: number[] = [];
+    for (let step = 0; step < 40; step += 1) {
+      const before = currentRow(host);
+      await nextFrame();
+      const from = performance.now();
+      list.scrollTop += 1_900;
+      list.dispatchEvent(new Event('scroll'));
+      while (currentRow(host) === before && performance.now() - from < 200) await afterPaint();
+      void host.offsetHeight;
+      const rendered = performance.now() - from;
+      await nextFrame();
+      const painting = performance.now();
+      await afterPaint();
+      moves.push(round(rendered + performance.now() - painting));
+      await settleFrame();
+    }
+    moves.sort((a, b) => a - b);
+    add(`a scroll into another file beside the tree: ${count} files, worst`, moves.at(-1)!, 50, { median: moves[20] });
+    one(host, '[role="tree"]').scrollTop = 0;
+    await settleLayout();
+    const button = all(host, '[role="treeitem"] button')[5]!;
+    const marked = await painted(() => button.click(), () => button.getAttribute('aria-pressed') === 'true');
+    add(`marking a file in the tree: ${count} files`, marked.ms, 50);
+    button.click();
+    await settleLayout();
+  }
+
   // One task colours one piece: the densest sources of the size it may have.
   const full = (line: string) => line.repeat(Math.ceil(COLOUR_PIECE_CHARACTERS / line.length))
     .slice(0, COLOUR_PIECE_CHARACTERS - 1);
@@ -877,10 +1153,18 @@ async function timing() {
     ['typescript', 'const a = f("b", 1); // c\n'], ['typescript', 'x\n'], ['rust', 'let a: u8 = f("b", 1); // c\n'],
     ['json', '{"a": [1, true, "b"]},\n'], ['bash', 'a="$b" && echo ${c} # d\n'], ['python', 'def a(b="c"): return 1\n'],
     ['yaml', 'a: [1, "b"] # c\n'], ['javascript', 'const a = `b ${c}`;\n'], ['toml', 'a = "b" # c\n'],
+    ['c', 'int a = f("b", 1); // c\n'], ['css', '.a #b { color: #fff; }\n'], ['go', 'a := f("b", 1) // c\n'],
+    ['markdown', '- **a** `b` [c](d)\n'], ['sql', "select a from b where c = 'd';\n"], ['swift', 'let a = f("b", 1) // c\n'],
+    ['dockerfile', 'RUN a "b" # c\n'], ['markdown', `${'['.repeat(COLOUR_LINE_CHARACTERS)}\n`],
+    ['dockerfile', `#${' '.repeat(COLOUR_LINE_CHARACTERS - 1)}\n`],
     // Unbroken runs, as long as a coloured line may be.
     ['toml', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`], ['typescript', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`],
-    // A dotted key that runs on from line to line.
-    ['toml', `${'a.'.repeat(COLOUR_LINE_CHARACTERS / 2)}\n`],
+    // A word that is matched again from each letter to the end of the blank lines after it.
+    ...['typescript', 'c'].map((language): [string, string] => (
+      [language, 'a'.repeat(COLOUR_LINE_CHARACTERS).padEnd(COLOUR_PIECE_CHARACTERS, '\n')])),
+    // Spaces in a comment, searched again from each one to the end of the line: the slowest found.
+    ...['typescript', 'javascript', 'json', 'rust', 'c', 'css', 'go', 'sql', 'swift'].map((language): [string, string] => (
+      [language, `/*${' '.repeat(COLOUR_LINE_CHARACTERS - 2)}\n`])),
   ];
   const tasks = dense.map(([language, line], at) => {
     const source = `${full(line)}${at % 10}`;
@@ -899,6 +1183,19 @@ async function run() {
     report(await timing().catch((error: unknown) => [{ name: 'the timing threw', pass: false, measured: String(error) }]));
     return;
   }
+  if (location.search.startsWith('?tree')) {
+    const theme = location.search === '?tree=light' ? 'paper' : 'graphite';
+    applyLookToRoot(document.documentElement, resolveLook({
+      settings: { ...SETTINGS_DEFAULTS, version: 1, theme }, herdr: null, systemDark: theme !== 'paper', isFontAvailable: () => true,
+    }));
+    const stage = await show(NAMED, NESTED, false, '100%');
+    stage.style.height = '100vh';
+    await settleLayout();
+    for (const at of [0, 3]) all(stage, '[role="treeitem"] button')[at]?.click();
+    await settleLayout();
+    all(stage, '[role="treeitem"]').find((row) => row.getAttribute('aria-label')!.startsWith('totals.ts'))?.click();
+    return;
+  }
   const checks: Check[] = [];
   for (const check of [
     () => sticky('the header is at the top of the scroller mid-file', BARE),
@@ -906,7 +1203,7 @@ async function run() {
     ancestors, columns, heights, copy, sideways, fold, modal,
     () => foldAllFromHeader('fold one file from under its header, then all: the file stays at the top', true),
     () => foldAllFromHeader('fold all with a header exactly at the top: the file stays at the top', false),
-    () => level(false), () => chips(false), () => level(true), () => chips(true), () => kept(false), () => kept(true),
+    () => level(false), () => chips(false), () => level(true), () => chips(true), chipHeight, () => kept(false), () => kept(true),
     () => together(WIDE), () => together(NARROW), stripFocus, windowWidth,
     () => openAbove(4, 0, 'press'), () => openAbove(2, 36, 'press'),
     () => openAbove(4, 0, 'Right'), () => openAbove(2, 36, 'Right'), moreAtTheButton, pixels,
@@ -914,7 +1211,9 @@ async function run() {
     () => colourHeights(NARROW, false), () => colourHeights(NARROW, true),
     () => colourHeights(WIDE, false), () => colourHeights(WIDE, true),
     lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), () => shiftClick(NARROW), () => shiftClick(WIDE),
-    copyFar,
+    () => treeAt(1_200, true, 'two'), () => treeAt(800, false, 'one'), () => treeAt(600, null, 'one'),
+    follows, chosen, treeKeepsLine, ticksClear, namesFirst, narrowHeader, copyFar, () => treeInModal(NESTED, 'with many files'),
+    () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
   ]) {
     try {
       checks.push(await check());

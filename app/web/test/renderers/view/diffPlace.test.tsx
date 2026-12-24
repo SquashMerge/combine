@@ -438,6 +438,31 @@ it('13: opens a large file at its line when the stored state arrives with new re
   expect(offsetOf(lineAt(0, 300))).toBe(at);
 });
 
+it('13: comes back to a wrapped line deep in a large file after a restart', () => {
+  const sized = sizes();
+  // Files enough below that the list goes to the stored offset, past where the unmeasured lines end.
+  const records = [file(0, 400), ...files(8).slice(1)];
+  const { site, draw } = remembered(records);
+  const drawn = draw();
+  settle(sized);
+  wrap();
+  settle(sized);
+  // Down through the lines, which are measured as they come.
+  for (let step = 0; step < 60 && lineAt(0, 350) === null; step += 1) {
+    scroll(viewport().scrollTop + HEIGHT);
+    settle(sized);
+  }
+  const at = read(sized, 0, 350);
+  const stored = site().read()!;
+  expect(stored.diff).toEqual({ wrap: true });
+  drawn.unmount();
+  forgetPanelView('host' as HostId, '/work', 'panel');
+  const again = remembered(records, { version: 1, kind: 'kind', sites: { '': stored } });
+  again.draw();
+  settle(sized);
+  expect(offsetOf(lineAt(0, 350))).toBe(at);
+});
+
 /** One long line in three, so a file's height unwrapped says little of it wrapped. */
 const uneven = (index: number) => ({
   path: `src/file-${index}.ts`,

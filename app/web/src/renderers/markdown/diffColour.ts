@@ -16,17 +16,24 @@ export interface Run {
 
 export type Colours = ReadonlyMap<DiffLine, readonly Run[]>;
 
-const LANGUAGES: Record<string, string> = {
+/**
+ * The language of each file extension that is coloured. C++, Java and HTML/XML aren't: a piece of any
+ * of them can take the highlighter over 50 ms (test/manual/diff.tsx times the others).
+ */
+export const LANGUAGES: Readonly<Record<string, string>> = {
   sh: 'bash', bash: 'bash', zsh: 'bash', json: 'json', rs: 'rust',
   ts: 'typescript', tsx: 'typescript', mts: 'typescript', cts: 'typescript',
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
   py: 'python', pyi: 'python', yml: 'yaml', yaml: 'yaml', diff: 'diff', patch: 'diff', toml: 'toml',
+  c: 'c', h: 'c', css: 'css', dockerfile: 'dockerfile', go: 'go', md: 'markdown', markdown: 'markdown',
+  sql: 'sql', swift: 'swift',
 };
 
 /** The language of a path by its name, or '' for one that stays plain. */
 export function languageOf(path: string): string {
   const name = path.slice(path.lastIndexOf('/') + 1);
   if (name === 'Cargo.lock') return 'toml';
+  if (name === 'Dockerfile' || name.startsWith('Dockerfile.')) return 'dockerfile';
   const dot = name.lastIndexOf('.');
   const extension = dot < 0 ? '' : name.slice(dot + 1).toLowerCase();
   return Object.hasOwn(LANGUAGES, extension) ? LANGUAGES[extension]! : '';

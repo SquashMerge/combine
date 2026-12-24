@@ -363,6 +363,23 @@ it('12: folds and unfolds all files mid-file, with the scroll range right at onc
   expect(screen.getByText('30 files')).toBeTruthy();
 });
 
+it('12: has no button for all files where none can be folded', () => {
+  sizes();
+  const pathless = { patch: added(3) };
+  const list = render(show([pathless, pathless]));
+  expect(screen.queryByRole('button', { name: /fold all files/i })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Wrap long lines' })).toBeTruthy();
+  list.rerender(show([pathless, file(1, 3)]));
+  expect(screen.getByRole('button', { name: 'Fold all files' })).toBeTruthy();
+});
+
+it("names each open file's lines by the file", () => {
+  sizes();
+  render(show([file(0, 3), file(1, 3)]));
+  expect(screen.getAllByRole('region').map((region) => region.getAttribute('aria-label')))
+    .toEqual(['Patch: src/file-0.ts', 'Patch: src/file-1.ts']);
+});
+
 /** 100 files, far more than fill the panel folded, with the reader taken to the 41st's header. */
 function atFortieth() {
   sizes(HEIGHT, true);
@@ -617,6 +634,17 @@ it('30: copies two columns with no side to go by as one column does', () => {
   expect(texts).toEqual(Array(2).fill([...each, ...each].join('\n')));
 });
 
+it('30: copies a block with more lines than a call takes arguments', () => {
+  geometry({ height: HEIGHT, width: 1_000, size: (_index, element) => laidOut(element) });
+  const lines = 200_000;
+  const patch = `@@ -1 +1,${lines + 1} @@\n${'+x\n'.repeat(lines)} end\n`;
+  render(show([file(0, lines, { patch }), file(1, 1)]));
+  const path = (index: number) => header(index).querySelector('.combine-view__diff-path')!.firstChild!;
+  select(path(0), path(1), 0, 1);
+  // Compared as one text: a list this long takes the assertion seconds.
+  expect(copied(viewport()) === `${'x\n'.repeat(lines)}end`).toBe(true);
+});
+
 it('30: copies only the lines opened when the selection ends on the button for more', () => {
   sizes();
   render(show([file(0, 600), file(1, 3)]));
@@ -662,7 +690,8 @@ it('34: fills the panel under a toolbar for a root list of files in sections', (
   const view = { node: 'list', item: { node: 'section', title: '/path', collapsible: false, children: [FILE] } };
   const { container } = render(show([file(0), file(1)], view));
   expect(viewport().dataset.fill).toBe('true');
-  expect(viewport().previousElementSibling!.className).toBe('combine-view__diff-toolbar');
+  expect(viewport().parentElement!.className).toBe('combine-view__diff-frame');
+  expect(viewport().parentElement!.previousElementSibling!.className).toBe('combine-view__diff-toolbar');
   expect(viewport().firstElementChild).toBe(track());
   expect(screen.getByText('2 files')).toBeTruthy();
   expect(container.querySelectorAll('h2.combine-view__title')).toHaveLength(2);
@@ -850,7 +879,7 @@ it('38: keeps the focus on its line, not its row number, across the change of co
   expect(label()).toBe(removed);
 });
 
-it('34: shows a file row\'s focus on its header, which covers the row, and on the diff without one', () => {
+it('34: shows a file row\'s focus on its header, which covers the row', () => {
   laid();
   const css = readFileSync(resolve(import.meta.dirname, '../../../src/renderers/view/diff.css'), 'utf8')
     .replace(/\/\*[\s\S]*?\*\//g, '');

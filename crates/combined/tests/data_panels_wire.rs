@@ -4190,6 +4190,10 @@ fn a_change_to_a_panel_trimmed_from_the_frame_pushes_nothing() {
             column: Some(u32::MAX),
             snippet: Some("\u{1}".repeat(1_024)),
         })));
+    // Unwatched while the diagrams are checked, so no frame of them is built for each verdict.
+    world
+        .client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
     let title = "\\\"".repeat(1_024);
     for index in 0..90 {
         let id = format!("{index:a>255}");
@@ -4199,19 +4203,21 @@ fn a_change_to_a_panel_trimmed_from_the_frame_pushes_nothing() {
         );
         world.write(&format!("panels/{id}/content.md"), "x");
     }
-    let is_trimmed = |panels: &combine_protocol::Panels| {
-        panels
-            .skipped
-            .iter()
-            .any(|p| p.panel == "detail" && p.reason == TRIMMED_REASON)
-    };
-    if !is_trimmed(&world.watch()) {
-        world.panels_until(is_trimmed);
-    }
-    let settled = Instant::now() + ANSWER_WAIT;
-    while world.quiet_panels().is_some() {
-        assert!(Instant::now() < settled, "the panels never settled");
-    }
+    // Every verdict is a push of its own, so a quiet spell can end with some still to come.
+    assert!(
+        wait_until(ANSWER_WAIT, || {
+            world.rig.panels.list(&world.space).is_ok_and(|list| {
+                let failed = list.panels.iter().filter(|p| p.state == PanelState::Failed);
+                failed.count() == 90
+            })
+        }),
+        "the 90 diagrams never all failed"
+    );
+    let (_, panels) = world.rewatch();
+    assert!(panels
+        .skipped
+        .iter()
+        .any(|p| p.panel == "detail" && p.reason == TRIMMED_REASON));
 
     assert!(matches!(
         set_selection(
@@ -4227,7 +4233,10 @@ fn a_change_to_a_panel_trimmed_from_the_frame_pushes_nothing() {
     ));
     assert!(world.engine.wait_for_runs(3));
     world.finish(2, &log_result(1));
-    assert_eq!(world.quiet_panels(), None, "an identical list was pushed");
+    assert!(
+        world.quiet_panels().is_none(),
+        "a change nobody could see was pushed"
+    );
 }
 
 /// Asks `client` to watch a space the host doesn't list, and waits for the refusal.

@@ -214,10 +214,10 @@ it('AC1, AC14: the shipped kind draws what the starter plugin\'s diff source ans
   ].join('\n'));
   expect(records).toHaveLength(3);
   const { container } = drawShipped(records);
-  expect([...container.querySelectorAll('h3 > button')].map((button) => button.getAttribute('aria-label'))).toEqual([
-    'src/new.ts, renamed, 2 added, 1 removed',
-    'run.sh, modified, 0 added, 0 removed',
-    'logo.png, modified, 0 added, 0 removed',
+  expect([...container.querySelectorAll('h3 > button:first-child')].map((button) => button.getAttribute('aria-label'))).toEqual([
+    'src/new.ts, renamed from src/old.ts, 2 added, 1 removed',
+    'run.sh, modified',
+    'logo.png, modified',
   ]);
   expect(container.querySelector('.combine-view__diff-renamed')!.textContent).toBe('from src/old.ts');
   expect([...container.querySelectorAll('.combine-view__diff-note')].map((note) => note.textContent))

@@ -9,8 +9,8 @@ import type { Colourer, Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
 import { useDiffCopy } from './diffCopy';
 import {
-  BINARY_NOTE, columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
-  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useLineKeys, useSelectionEnds,
+  BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, countsOf, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
+  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useLineKeys, useSelectionEnds, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
 import { CHUNK_ROWS, displayRows, parseDiff, STEP_ROWS } from './diffModel';
@@ -23,8 +23,6 @@ const FOLD_HEIGHT = 24;
 /** The advance of the 12px mono face, for what is sized before it is laid out. */
 const CHARACTER = 7.2;
 const LABEL_LENGTH = 300;
-const CHEVRON_FOLDED = 'M5 3.5L8.5 7 5 10.5';
-const CHEVRON_OPEN = 'M3.5 5L7 8.5 10.5 5';
 const WIDE_CHARACTER =
   /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]/u;
 
@@ -584,27 +582,35 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
       // Elsewhere the focus stays on a button that has it, or WebKit would have none after a click.
       if (fileRow || document.activeElement !== root.current.querySelector('h3 > button')) focusRow();
       listed.setSteps(key, next, root.current);
-    } else setOwn({ files: new Map([[key, next]]) });
+    } else setOwn({ ...own, files: new Map([[key, next]]) });
   });
   const showMore = useControl(() => {
     if (listed !== undefined && root.current !== null) {
       // The last step takes the button away, and the focus with it.
       if (fileRow && left <= STEP_ROWS) focusRow();
       listed.setSteps(key, steps + 1, root.current);
-    } else setOwn({ files: new Map([[key, steps + 1]]) });
+    } else setOwn({ ...own, files: new Map([[key, steps + 1]]) });
+  });
+  const markable = listed?.toggleViewed !== undefined;
+  const viewed = markable && isViewed(listed.folds.viewed, node);
+  const mark = useControl(() => {
+    if (root.current === null) return;
+    focusRow();
+    listed?.toggleViewed?.(root.current);
   });
   const tabIndex = listed === undefined || listed.active ? undefined : -1;
   // A file row is folded by its own keys; elsewhere in a list only the button can do it.
   const headerTabIndex = listed?.fileRow ? -1 : tabIndex;
 
   const rename = isRename(node);
+  const changed = countsOf(node);
   const counted = [
     node.status,
-    node.additions === undefined ? undefined : `+${node.additions}`,
-    node.deletions === undefined ? undefined : `−${node.deletions}`,
+    changed.additions === undefined ? undefined : `+${changed.additions}`,
+    changed.deletions === undefined ? undefined : `−${changed.deletions}`,
     node.truncated ? 'partly loaded' : undefined,
   ];
-  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), 38);
+  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 80 : 38);
   const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && two ? 2 : 1)) : Infinity;
   const [status, additions, deletions, partly] = counted;
   const section = file?.sections[0];
@@ -645,6 +651,12 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
             {deletions && <span className="combine-view__diff-deletions">{deletions}</span>}
             {partly && <span className="combine-view__diff-type">{partly}</span>}
           </button>
+          {markable && (
+            <button ref={mark} type="button" className="combine-view__diff-viewed" aria-label="Viewed"
+              aria-pressed={viewed} title={viewed ? 'Mark as not viewed' : 'Mark as viewed'} tabIndex={-1}>
+              <ViewedIcon viewed={viewed} />
+            </button>
+          )}
         </h3>
       )}
       {!folded && (
@@ -652,7 +664,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
           ref={body}
           className="combine-view__diff-body"
           role="region"
-          aria-label="Patch"
+          aria-label={patchLabel(node)}
           tabIndex={listed === undefined || listed.active ? 0 : -1}
           data-own={listed === undefined ? 'true' : undefined}
           onScroll={listed === undefined ? measure : undefined}

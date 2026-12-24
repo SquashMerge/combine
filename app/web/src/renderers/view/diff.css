@@ -12,6 +12,8 @@
 }
 
 .combine-view__diff-header {
+  display: flex;
+  align-items: center;
   position: sticky;
   inset-block-start: 0;
   z-index: 1;
@@ -30,12 +32,15 @@
   block-size: 46px;
 }
 
-.combine-view__diff-header > button {
+.combine-view__diff-header > button:first-child {
   display: flex;
   justify-content: flex-start;
   align-items: center;
   gap: 8px;
-  inline-size: 100%;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  /* In a very narrow panel the counts would run under the Viewed button. */
+  overflow: hidden;
   block-size: 100%;
   min-height: 0;
   padding: 0 8px;
@@ -47,13 +52,30 @@
   cursor: pointer;
 }
 
-.combine-view__diff-header > button > svg {
+.combine-view__diff-header > button:first-child > svg {
   flex: none;
   color: var(--text-muted);
 }
 
-.combine-view__diff-header > button:hover > svg {
+.combine-view__diff-header > button:first-child:hover > svg {
   color: var(--text);
+}
+
+.combine-view__diff-viewed {
+  flex: none;
+  inline-size: 24px;
+  block-size: 24px;
+  min-height: 0;
+  /* Overlay scrollbars cover the last 17px of a scroller, and take the clicks there. */
+  margin-inline-end: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--text-muted);
+}
+
+.combine-view__diff-viewed[aria-pressed="true"] {
+  color: var(--success);
 }
 
 .combine-view__diff-names {
@@ -193,6 +215,7 @@
 .combine-view__diff-text .hljs-type,
 .combine-view__diff-text .hljs-literal,
 .combine-view__diff-text .hljs-selector-tag,
+.combine-view__diff-text .hljs-strong,
 .combine-view__diff-text .hljs-section {
   font-weight: 600;
 }
@@ -203,8 +226,16 @@
 .combine-view__diff-text .hljs-symbol,
 .combine-view__diff-text .hljs-attr,
 .combine-view__diff-text .hljs-attribute,
+.combine-view__diff-text .hljs-selector-class,
+.combine-view__diff-text .hljs-selector-id,
+.combine-view__diff-text .hljs-code,
+.combine-view__diff-text .hljs-link,
 .combine-view__diff-text .hljs-title {
   color: var(--lavender);
+}
+
+.combine-view__diff-text .hljs-emphasis {
+  font-style: italic;
 }
 
 /* The characters that changed, in --text whatever their class, so the selector has to outweigh a
@@ -216,6 +247,7 @@
 }
 
 .combine-view__diff-chip {
+  align-self: start;
   margin-inline: 4px;
   padding-inline: 4px;
   border-radius: 4px;
@@ -269,7 +301,6 @@
 .combine-view__diff[data-layout="two"] .combine-view__diff-row > .combine-view__diff-chip {
   grid-column: 6;
   justify-self: end;
-  align-self: start;
   /* The lines' font, so the room left for it can be counted in its own characters. */
   font-family: var(--font-mono);
 }
@@ -482,11 +513,110 @@
   background: var(--raised);
 }
 
-/* A list of files takes the height its panel has left. */
-.combine-view__list-scroll[data-fill] {
+.combine-view__diff-frame {
+  display: contents;
+}
+
+/* A list of files, with its tree, takes the height its panel has left. */
+.combine-view__diff-frame[data-fill] {
+  display: flex;
   flex: 1 1 auto;
-  max-block-size: none;
   min-block-size: 7rem;
+  min-inline-size: 0;
+}
+
+.combine-view__list-scroll[data-fill] {
+  flex: 1 1 0;
+  max-block-size: none;
+}
+
+/* DiffTree.tsx opens the tree by itself where this leaves the list 896px. */
+.combine-view__diff-tree {
+  box-sizing: border-box;
+  flex: none;
+  inline-size: clamp(240px, 22%, 360px);
+  overflow: hidden auto;
+  overflow-anchor: none;
+  border-inline-end: 1px solid var(--control-border);
+  font-size: 12px;
+  line-height: 18px;
+  user-select: none;
+}
+
+.combine-view__diff-tree-rows {
+  position: relative;
+}
+
+/* DiffTree.tsx places the rows and scrolls by their height. */
+.combine-view__diff-tree-row {
+  position: absolute;
+  inset-inline: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  block-size: 24px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.combine-view__diff-tree-row:hover {
+  background: var(--raised);
+}
+
+.combine-view__diff-tree-row[aria-current="true"] {
+  background: var(--selection);
+}
+
+.combine-view__diff-tree-row:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: -2px;
+}
+
+.combine-view__diff-tree-fold {
+  display: flex;
+  flex: none;
+  inline-size: 14px;
+  color: var(--text-muted);
+}
+
+/* The counts wrap out of sight where the whole name leaves them no room. */
+.combine-view__diff-tree-label {
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  column-gap: 6px;
+  min-inline-size: 0;
+  block-size: 24px;
+  overflow: hidden;
+  line-height: 24px;
+}
+
+.combine-view__diff-tree-name {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+}
+
+.combine-view__diff-tree-counts {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.combine-view__diff-tree-row > .combine-view__diff-viewed {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.combine-view__diff-tree-row[aria-current="true"] > .combine-view__diff-viewed,
+.combine-view__diff-tree-row[aria-current="true"] span {
+  color: var(--text);
 }
 
 /* The active file is marked on its header: the list's fill would cover the tints. */
@@ -504,8 +634,7 @@
   outline-color: transparent;
 }
 
-.combine-view__list-item[data-file]:focus-visible .combine-view__diff-header,
-.combine-view__list-item[data-file]:focus-visible .combine-view__diff:not([data-path]) {
+.combine-view__list-item[data-file]:focus-visible .combine-view__diff-header {
   outline: 2px solid var(--lavender);
   outline-offset: -2px;
 }

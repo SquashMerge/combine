@@ -304,20 +304,28 @@ describe('finding', () => {
   });
 
   it('goes on through more matches than it holds at once', async () => {
-    await mount({ 1: doc(...Array.from({ length: 1_200 }, (_, i) => `word ${i}`)) });
-    scroll(600 * LINE);
+    // Six to a line, clear of the bar: the stand-in layout takes time by the square of the lines.
+    const PER_LINE = 6;
+    await mount({ 1: doc(...Array.from({ length: 200 }, () => Array(PER_LINE).fill('word').join(' '))) });
+    const blocks = rowsDrawn();
+    /** Which of the 1,200 matches is current. */
+    const nth = () => {
+      const { startContainer, startOffset } = marked('combine-find-current')[0] as Range;
+      return blocks.findIndex((block) => block.contains(startContainer)) * PER_LINE + startOffset / 'word '.length;
+    };
+    scroll(100 * LINE);
     press();
     type('word');
-    expect([said(), current()]).toEqual(['1,000+ matches', 'word 600']);
+    expect([said(), nth()]).toEqual(['1,000+ matches', 600]);
     expect(marked('combine-find')).toHaveLength(1_000);
     for (let i = 0; i < 599; i += 1) key('Enter');
-    expect(current()).toBe('word 1199');
+    expect(nth()).toBe(1_199);
     key('Enter');
-    expect(current()).toBe('word 0');
+    expect(nth()).toBe(0);
     key('Enter', { shiftKey: true });
-    expect(current()).toBe('word 1199');
+    expect(nth()).toBe(1_199);
     key('Enter', { shiftKey: true });
-    expect(current()).toBe('word 1198');
+    expect(nth()).toBe(1_198);
   });
 
   it('starts over from the first of all when more matches than it holds are above the view', async () => {
