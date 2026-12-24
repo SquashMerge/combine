@@ -1,10 +1,14 @@
-# Combine — Spec (rev 170)
+# Combine — Spec (rev 171)
 
 Updated 2026-12-24
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 170 (#483: a `.workspace/` that comes and goes):**
+
+- **What was read is checked.** The daemon notes which `.workspace/` folder each read, listing and write used. If another one, or none, is there at the next check, it reads everything again, so nothing of a folder that is gone stays shown. This replaces rev 170's second report for a folder open under two names.
 
 **Changes from rev 169 (#480, #477, #475: leftovers of unused spaces and layout tabs):**
 
