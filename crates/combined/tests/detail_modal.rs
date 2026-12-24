@@ -366,6 +366,30 @@ impl Draw {
         pr: bool,
         placed_source: Option<&str>,
     ) -> Self {
+        Self::with_tabs(
+            trust,
+            source,
+            panel_params,
+            settings,
+            values,
+            pr,
+            placed_source,
+            None,
+        )
+    }
+
+    /// `later` is a panel and its plugin, placed alone in a second layout tab.
+    #[allow(clippy::too_many_arguments)]
+    fn with_tabs(
+        trust: Arc<FixedHostTrust>,
+        source: &str,
+        panel_params: Value,
+        settings: Value,
+        values: &[Value],
+        pr: bool,
+        placed_source: Option<&str>,
+        later: Option<(&str, &str)>,
+    ) -> Self {
         let engine = HeldLoaderEngine::new();
         let server = PanelServer::start(PanelServerConfig {
             host_trust: Some(trust.clone()),
@@ -391,12 +415,26 @@ impl Draw {
         } else {
             (&["list"], "list")
         };
+        let root = json!({"type":"tile","id":"main","panels":panels,"active":active});
+        let layout_file = if let Some((panel, plugin)) = later {
+            server.store.write_outside(
+                &server.space,
+                &format!("panels/{panel}/panel.json"),
+                json!({"version":1,"plugin":plugin})
+                    .to_string()
+                    .into_bytes(),
+            );
+            json!({"version":2,"tabs":[
+                {"id":"main","root":root},
+                {"id":"lt-1","root":{"type":"tile","id":"t-1","panels":[panel],"active":panel}},
+            ]})
+        } else {
+            json!({"version":1,"root":root})
+        };
         server.store.write_outside(
             &server.space,
             "layout.json",
-            json!({"version":1,"root":{"type":"tile","id":"main","panels":panels,"active":active}})
-                .to_string()
-                .into_bytes(),
+            layout_file.to_string().into_bytes(),
         );
         if settings != json!({}) {
             server.store.write_outside(
@@ -5168,22 +5206,14 @@ fn place_in_later_tab(draw: &mut Draw, panel: &str, plugin: &str, request: u64) 
         }
         _ => None,
     });
-    let mut ops = Vec::new();
-    if draw.layout.tabs.iter().all(|tab| tab.id != "lt-1") {
-        ops.push(LayoutOp::AddTab {
-            new_tab: "lt-1".to_owned(),
-            new_tile: "t-1".to_owned(),
-        });
-    }
-    ops.push(LayoutOp::AddPanel {
-        panel: panel.to_owned(),
-        tile: Some("t-1".to_owned()),
-    });
     draw.owner.send(&ClientMessage::MutateLayout(MutateLayout {
         request: RequestId(request),
         space,
         base_layout_revision: draw.layout.layout_revision,
-        ops,
+        ops: vec![LayoutOp::AddPanel {
+            panel: panel.to_owned(),
+            tile: Some("t-1".to_owned()),
+        }],
     }));
     draw.layout = receive(&draw.owner, ANSWER_WAIT, |message| match message {
         DaemonMessage::Layout(reply) if reply.request == Some(RequestId(request)) => {
@@ -5194,45 +5224,58 @@ fn place_in_later_tab(draw: &mut Draw, panel: &str, plugin: &str, request: u64) 
         }
         _ => None,
     });
-    assert_eq!(draw.layout.tabs[1].id, "lt-1");
 }
 
-/// A pull request list with a checks panel in the later tab.
+/// A list with a checks panel in the later tab. Both tabs are on disk before
+/// the daemon starts, so no write of its own is being read back at a gesture.
+fn draw_with_a_later_follower(source: &str, pr: bool) -> Draw {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "github");
+    Draw::with_tabs(
+        trust,
+        source,
+        json!({}),
+        json!({}),
+        &[github_ref(7)],
+        pr,
+        None,
+        Some(("checks", "github@2/checks")),
+    )
+}
+
 fn draw_beside_a_later_follower() -> Draw {
-    let mut draw = Draw::open(
-        "github",
-        "github@2/pull-requests",
-        json!({}),
-        json!({}),
-        github_ref(7),
-        true,
-    );
-    place_in_later_tab(&mut draw, "checks", "github@2/checks", 40);
-    draw
+    draw_with_a_later_follower("github@2/pull-requests", true)
 }
 
-/// Approves the popup's Diff view, draws its first page and asks for the next one.
-fn page_the_diff(draw: &mut Draw, activation: u64, handle: &str) {
+fn diff_page(path: &str, cursor: Option<&str>) -> Value {
+    json!({
+        "type":"combine/diff@1", "records":[{
+            "path":path, "status":"Added", "binary":false, "additions":1, "deletions":0,
+            "patch":"@@ -0,0 +1 @@\n+text\n", "truncated":false
+        }], "page":{"next_cursor":cursor,"truncated":false}
+    })
+}
+
+/// Approves the popup's Diff view and draws its first page. Returns that run's slot.
+fn approve_the_diff(draw: &mut Draw, activation: u64, handle: &str) -> usize {
     let space = draw.server.space.0.clone();
-    let diff = |path: &str, cursor: Option<&str>| {
-        json!({
-            "type":"combine/diff@1", "records":[{
-                "path":path, "status":"Added", "binary":false, "additions":1, "deletions":0,
-                "patch":"@@ -0,0 +1 @@\n+text\n", "truncated":false
-            }], "page":{"next_cursor":cursor,"truncated":false}
-        })
-    };
     let shown = manifest(&mut draw.owner, &space, handle, 30);
     let slot = draw.engine.runs();
     approve(&mut draw.owner, &space, handle, shown.manifest_hash, 31);
     assert!(draw.engine.wait_for_runs(slot + 1));
-    held_result(&draw.engine, slot, diff("a.txt", Some("second")));
+    held_result(&draw.engine, slot, diff_page("a.txt", Some("second")));
     snapshot(&draw.owner, activation, |state| {
         state
             .views
             .get(2)
             .is_some_and(|view| view.plugin.announcement.is_some())
     });
+    slot
+}
+
+/// Asks for the Diff view's second page, after the first ran in `slot`.
+fn page_the_diff(draw: &mut Draw, handle: &str, slot: usize) {
+    let space = draw.server.space.0.clone();
     draw.owner.send(&ClientMessage::RequestPage(RequestPage {
         request: RequestId(32),
         space,
@@ -5240,7 +5283,7 @@ fn page_the_diff(draw: &mut Draw, activation: u64, handle: &str) {
         cursor: "second".to_owned(),
     }));
     assert!(draw.engine.wait_for_runs(slot + 2));
-    held_result(&draw.engine, slot + 1, diff("second.txt", None));
+    held_result(&draw.engine, slot + 1, diff_page("second.txt", None));
     receive(&draw.owner, ANSWER_WAIT, |message| match message {
         DaemonMessage::PageRequested(reply) if reply.request == RequestId(32) => {
             assert!(
@@ -5261,20 +5304,14 @@ fn a_hidden_tabs_detail_panel_lets_a_row_open_and_page_the_popup() {
     draw.row(3, 0);
     assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
     let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
-    page_the_diff(&mut draw, 3, &opened.views[2].panel);
+    let handle = &opened.views[2].panel;
+    let slot = approve_the_diff(&mut draw, 3, handle);
+    page_the_diff(&mut draw, handle, slot);
 }
 
 #[test]
 fn a_hidden_tabs_detail_panel_lets_a_related_link_open_and_page_the_popup() {
-    let mut draw = Draw::open(
-        "github",
-        "github@2/issues",
-        json!({}),
-        json!({}),
-        github_ref(7),
-        false,
-    );
-    place_in_later_tab(&mut draw, "checks", "github@2/checks", 40);
+    let mut draw = draw_with_a_later_follower("github@2/issues", false);
     draw.tab = Some("main");
     let body = linked_record(
         &draw.value,
@@ -5293,7 +5330,9 @@ fn a_hidden_tabs_detail_panel_lets_a_related_link_open_and_page_the_popup() {
         DetailOutcome::Opened
     );
     let opened = snapshot(&draw.owner, 20, |state| !state.views.is_empty());
-    page_the_diff(&mut draw, 20, &opened.views[2].panel);
+    let handle = &opened.views[2].panel;
+    let slot = approve_the_diff(&mut draw, 20, handle);
+    page_the_diff(&mut draw, handle, slot);
 }
 
 #[test]
@@ -5311,8 +5350,12 @@ fn a_popup_stays_when_another_layout_tab_changes() {
     draw.row(3, 0);
     assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
     let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    let handle = &opened.views[2].panel;
+    // Approved first: the change's write is read back, and an approval is
+    // refused until it has been. A page request is held until then.
+    let slot = approve_the_diff(&mut draw, 3, handle);
     place_in_later_tab(&mut draw, "detail", "github@2/pr-detail", 41);
-    page_the_diff(&mut draw, 3, &opened.views[2].panel);
+    page_the_diff(&mut draw, handle, slot);
 }
 
 #[test]
