@@ -785,6 +785,47 @@ fn store_contract_change_on_outside_write() {
     assert!(poll_change(&mut memory_changes).is_some());
 }
 
+/// Watched again after an unwatch, a space reports what changes from then on: what changed in
+/// between is for the caller to read.
+#[test]
+fn store_contract_watched_again_reports_only_later_changes() {
+    let scratch = ShortTempDir::new();
+    let fs_space = space(&scratch, "work");
+    fs::create_dir_all(Path::new(&fs_space.0).join(".workspace")).unwrap();
+    // No events, so what is reported is exactly what the check every second finds.
+    let fs_store = FsFileStore::without_events();
+    let memory = MemoryFileStore::new();
+    let memory_space = SpaceId("/repo".to_string());
+    let write_fs = |text: &str| fs::write(fs_layout(&fs_space), text).unwrap();
+    let write_memory =
+        |text: &str| memory.write_outside(&memory_space, LAYOUT, text.as_bytes().to_vec());
+    type Case<'a> = (&'a dyn FileStore, &'a SpaceId, &'a dyn Fn(&str));
+    let stores: [Case<'_>; 2] = [
+        (&fs_store, &fs_space, &write_fs),
+        (&memory, &memory_space, &write_memory),
+    ];
+    for (store, space, write) in stores {
+        let mut changes = store.changes();
+        block_on(store.unwatch(space));
+        write("0");
+        block_on(store.watch(space)).unwrap();
+        let mut taken = || {
+            std::thread::sleep(Duration::from_millis(2_500));
+            std::iter::from_fn(|| poll_change(&mut changes))
+                .map(|change| change.path)
+                .collect::<Vec<_>>()
+        };
+        assert!(taken().is_empty(), "written before it was ever watched");
+        block_on(store.unwatch(space));
+        write("in between");
+        assert!(taken().is_empty(), "reported while unwatched");
+        block_on(store.watch(space)).unwrap();
+        assert!(taken().is_empty(), "written before it was watched again");
+        write("later on");
+        assert_eq!(taken(), [LAYOUT]);
+    }
+}
+
 #[test]
 fn store_contract_invalid_path() {
     let table = [

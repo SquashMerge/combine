@@ -203,8 +203,14 @@ pub trait FileStore: Send + Sync {
         path: &str,
         max_entries: usize,
     ) -> Result<Option<DirListing>, StoreError>;
-    /// Starts reporting changes under the space's `.workspace/` on [`FileStore::changes`].
+    /// Starts reporting changes under the space's `.workspace/` on [`FileStore::changes`]. A
+    /// change made before this returns, or since an [`FileStore::unwatch`], may go unreported, so
+    /// the caller reads what it holds of the space again afterwards.
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError>;
+    /// Stops reporting changes of the space, until it is watched again. A change noticed just
+    /// before may still arrive. A space that isn't watched, or whose folder is gone, is no
+    /// failure.
+    async fn unwatch(&self, space: &SpaceId);
     /// Tells the store which panel folders of `space` the daemon serves, by panel ID, replacing
     /// what it was told before. A store that checks the disk for changes keeps checking these
     /// whatever its own listing of `panels/` leaves out. Returns at once: it does no file work

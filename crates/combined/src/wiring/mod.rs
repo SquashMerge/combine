@@ -241,12 +241,14 @@ pub fn server_parts_with_panels(
     };
     let mut terminals = TerminalList::new(Box::new(FsGitProbe), backend_info);
     terminals.set_agent_state(backend.capabilities().agent_state);
+    let clock = MonotonicClock::new();
     Ok(ServerParts {
         driver: Driver::new(core, backend),
         terminals,
         host_id,
         ids,
-        clock: MonotonicClock::new(),
+        clock,
+        unused_clock: Arc::new(clock),
         file_store,
         layout_timing,
         project_dirs: Box::new(FsProjectDirs),

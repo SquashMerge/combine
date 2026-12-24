@@ -19,7 +19,7 @@ use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
     AgentInbox, CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine,
-    PluginHost, ProjectDirs, ScratchStore, WallClock,
+    Monotonic, PluginHost, ProjectDirs, ScratchStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -138,6 +138,9 @@ pub struct ServerParts {
     pub host_id: HostId,
     pub ids: IdReservation,
     pub clock: MonotonicClock,
+    /// Times how long a space has been unused, for the pause of its watch. It arms no timer:
+    /// housekeeping asks again.
+    pub unused_clock: Arc<dyn Monotonic>,
     /// Where spaces' `layout.json` files are read and written.
     pub file_store: Arc<dyn FileStore>,
     pub layout_timing: LayoutTiming,

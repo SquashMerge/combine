@@ -21,10 +21,6 @@ pub(super) struct PanelIo {
 
 /// What one effect found, for the store's `apply_*` call.
 pub(super) enum LaneOutcome {
-    Watched {
-        space: SpaceId,
-        result: Result<(), StoreError>,
-    },
     Listed {
         space: SpaceId,
         listing: Result<Option<DirListing>, StoreError>,
@@ -59,8 +55,8 @@ impl PanelIo {
     }
 
     /// Starts `effect` on a blocking thread, which drives the store's futures to the end. For
-    /// `Watch`, `ListWorkspace`, `ListScratch`, `Read`, `Save` and `Delete` only: the server
-    /// runs `Check` and `Log` itself.
+    /// `ListWorkspace`, `ListScratch`, `Read`, `Save` and `Delete` only: the server runs `Watch`,
+    /// `Check` and `Log` itself.
     ///
     /// It must be called inside the server's runtime.
     pub(super) fn start(
@@ -81,10 +77,6 @@ async fn run(
     effect: PanelEffect,
 ) -> LaneOutcome {
     match effect {
-        PanelEffect::Watch { space } => {
-            let result = store.watch(&space).await;
-            LaneOutcome::Watched { space, result }
-        }
         PanelEffect::ListWorkspace { space } => {
             let listing = store.list_dir(&space, PANELS_DIR, PANEL_LIST_MAX).await;
             LaneOutcome::Listed { space, listing }
@@ -115,8 +107,8 @@ async fn run(
             ticket,
             report: run_delete(store, scratch, &at, files).await,
         },
-        PanelEffect::Check { .. } | PanelEffect::Log { .. } => {
-            unreachable!("the server runs checks and log lines itself")
+        PanelEffect::Watch { .. } | PanelEffect::Check { .. } | PanelEffect::Log { .. } => {
+            unreachable!("the server runs watches, checks and log lines itself")
         }
     }
 }

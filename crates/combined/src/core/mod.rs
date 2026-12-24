@@ -44,6 +44,7 @@ mod streams;
 mod terminal_actions;
 mod terminal_list;
 mod trust;
+mod watch_pause;
 
 pub use crate::model::SelectionContext;
 
@@ -231,3 +232,4 @@ pub use trust::{
     ManifestRead, PanelKinds, Problem, ProblemCode, TrustView, EXECUTION_MANIFEST_VERSION,
     VALUE_DERIVE_CANDIDATES_MAX,
 };
+pub use watch_pause::{WatchChanges, WatchPause, WATCH_GRACE};

@@ -1,8 +1,9 @@
 //! The layout lane: the layouts' reads and writes, the template reads and the space file reads of
 //! the run scheduler run on a blocking thread, one at a time, beside the panel lane, so a slow
 //! layout, template or space file never holds the server loop. The loop applies each outcome
-//! before the next item starts. A space's watch setups run on their own blocking thread, one at a
-//! time, so a slow setup holds neither the loop nor the lane.
+//! before the next item starts. The starts and stops of the spaces' watches run on their own
+//! blocking thread, one at a time and in the order asked, so a slow one holds neither the loop
+//! nor the lane, and the last one asked for a space decides.
 //!
 //! A space setting's save runs here too: one read of `settings.json` decides it, the write goes
 //! through `write_project` (never the fallback copy), and the value's approval is recorded on the
@@ -130,6 +131,21 @@ pub(super) enum LayoutOutcome {
     },
 }
 
+/// One item of work for the watch-setup thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SetupWork {
+    Watch(SpaceId),
+    Unwatch(SpaceId),
+}
+
+impl SetupWork {
+    pub(super) fn space(&self) -> &SpaceId {
+        match self {
+            SetupWork::Watch(space) | SetupWork::Unwatch(space) => space,
+        }
+    }
+}
+
 /// What a watch setup found, for the server's `watched` call.
 pub(super) struct WatchSetup {
     pub space: SpaceId,
@@ -161,17 +177,26 @@ impl LayoutIo {
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
     }
 
-    /// Sets up the watch of `space` on a blocking thread of its own, beside the lane's.
+    /// Starts or stops the watch of a space on a blocking thread of its own, beside the lane's.
+    /// A stop finds nothing to report.
     ///
     /// It must be called inside the server's runtime.
-    pub(super) fn watch(
+    pub(super) fn setup(
         &self,
-        space: SpaceId,
-    ) -> BoxFuture<'static, Result<WatchSetup, JoinError>> {
+        work: SetupWork,
+    ) -> BoxFuture<'static, Result<Option<WatchSetup>, JoinError>> {
         let store = Arc::clone(&self.store);
         let work = async move {
-            let result = store.watch(&space).await;
-            WatchSetup { space, result }
+            match work {
+                SetupWork::Watch(space) => {
+                    let result = store.watch(&space).await;
+                    Some(WatchSetup { space, result })
+                }
+                SetupWork::Unwatch(space) => {
+                    store.unwatch(&space).await;
+                    None
+                }
+            }
         };
         let handle = tokio::runtime::Handle::current();
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))

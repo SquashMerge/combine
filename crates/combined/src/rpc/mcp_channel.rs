@@ -40,6 +40,8 @@ pub(super) struct McpLink {
     /// For a channel opened for a verified terminal: the terminal, whose space the server loop
     /// moves the channel's with. `None` for a channel that keeps its space.
     follows: Option<TermId>,
+    /// The caller's folder, where a stamped call may act.
+    folder: Option<SpaceId>,
     /// Debited only by the server loop. A new binding is still the same channel.
     pub(super) emit_bucket: TokenBucket,
     /// `None` until enrollment; an enrolled channel can have an empty catalogue (`Some(None)`).
@@ -244,6 +246,11 @@ impl McpLink {
         self.space.visited()
     }
 
+    /// The caller's folder: a stamped call of the channel may act there at any time.
+    pub(super) fn folder(&self) -> Option<&SpaceId> {
+        self.folder.as_ref()
+    }
+
     pub(super) fn move_to(&self, space: SpaceId) {
         self.space.set(space);
     }
@@ -312,6 +319,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         _ => None,
     };
     let link_space = space.clone();
+    let folder = caller.folder.clone();
     let closed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&closed);
     thread::Builder::new()
@@ -345,6 +353,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         closed,
         space: link_space,
         follows,
+        folder,
         emit_bucket: TokenBucket::full(events.emit_per_sec, events.emit_burst, now),
         events_baseline: None,
     })

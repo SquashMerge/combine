@@ -41,7 +41,9 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::connection::{self, ConnEvent, ManagementWire, WriterCmd};
 use super::flush::{FlushAt, FlushSchedule};
-use super::layout_lane::{LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, WatchSetup};
+use super::layout_lane::{
+    LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, SetupWork, WatchSetup,
+};
 use super::mcp_channel::{self, ChannelStart, McpLink, Offer};
 use super::panel_calls::{PanelCall, PanelHandle};
 use super::panel_lane::{LaneOutcome, PanelIo};
@@ -69,8 +71,8 @@ use crate::core::{
     SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
     StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
     TerminalActions, TerminalList, TopicList, TopicRefusal, UserApproval,
-    ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING,
-    PAGES_MAX, PANELS_DIR,
+    ValidatedScheduledCompletion, WatchError, WatchPause, BUILT_IN_TOPICS, LAYOUT_FILE,
+    MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
 };
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
@@ -84,7 +86,7 @@ use crate::ports::{
     DiagramCheckError, DiagramVerdict, FileChange, FileMark, HostDirectories, HostTrust,
     HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
     LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
-    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, ReadHostDirectory, RunFence,
+    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, Monotonic, ReadHostDirectory, RunFence,
     ScheduledLoaderRequest, ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof,
     SpaceManagementWork, StoreError, TerminalBackend, Trace, TrustState, TrustWriteError,
     WallClock,
@@ -1342,7 +1344,7 @@ enum Wake {
     PanelCall(Option<PanelCall>),
     PanelIo(Result<LaneOutcome, JoinError>),
     LayoutIo(Result<LayoutOutcome, JoinError>),
-    SetupDone(Result<WatchSetup, JoinError>),
+    SetupDone(Result<Option<WatchSetup>, JoinError>),
     Housekeeping,
     WatchRetry,
 }
@@ -1466,6 +1468,8 @@ struct CheckDone {
 /// Panel work that arrived while the lane was busy, applied in arrival order once it is idle.
 enum Deferred {
     Change(SpaceId, String),
+    /// The space's panels are read again at once: nothing watched them for a while.
+    Reread(SpaceId),
     Check(CheckDone),
     AddSpaces,
     Client(ClientPanelCall),
@@ -1727,11 +1731,14 @@ struct Server {
     /// Layout and template work asked for and not started yet, in the order asked.
     layout_queue: VecDeque<LayoutQueued>,
     /// The watch setup running on its own blocking thread, if any.
-    setup_running: Option<BoxFuture<'static, Result<WatchSetup, JoinError>>>,
-    /// The space `setup_running` is setting up.
-    setup_space: Option<SpaceId>,
-    /// Spaces waiting for a watch setup, each at most once, in the order asked.
-    setup_queue: VecDeque<SpaceId>,
+    setup_running: Option<BoxFuture<'static, Result<Option<WatchSetup>, JoinError>>>,
+    /// What `setup_running` is doing.
+    setup_work: Option<SetupWork>,
+    /// Watches waiting to be started or stopped, in the order asked. No two in a row for one
+    /// space, the running one included, ask the same.
+    setup_queue: VecDeque<SetupWork>,
+    /// The space whose first watch, in the watch-setup queue, the panel lane waits for.
+    panel_watch: Option<SpaceId>,
     panel_io: PanelIo,
     /// The workspace panels the file store was last told each space serves
     /// ([`PanelIo::served_panels`]).
@@ -1765,8 +1772,12 @@ struct Server {
     housekeeping: Interval,
     /// The spaces the file store could not watch, with the error of the last attempt.
     unwatched: BTreeMap<SpaceId, String>,
-    /// The spaces some watch has succeeded for, by the panels or a watch setup.
+    /// The spaces some watch has succeeded for, by the panels or a watch setup, since they were
+    /// last paused.
     ever_watched: BTreeSet<SpaceId>,
+    /// Decides which spaces' watches rest while nothing uses them.
+    watch_pause: WatchPause,
+    unused_clock: Arc<dyn Monotonic>,
     watch_retry: Interval,
     callers: Option<Arc<dyn CallerIdentity>>,
     audit: Arc<dyn McpAudit>,
@@ -1839,6 +1850,7 @@ pub async fn serve_watched(
         host_id,
         ids,
         clock,
+        unused_clock,
         file_store,
         layout_timing,
         project_dirs,
@@ -1990,8 +2002,9 @@ pub async fn serve_watched(
         layout_running: None,
         layout_queue: VecDeque::new(),
         setup_running: None,
-        setup_space: None,
+        setup_work: None,
         setup_queue: VecDeque::new(),
+        panel_watch: None,
         panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch),
         served_told: BTreeMap::new(),
         panel_running: None,
@@ -2013,6 +2026,8 @@ pub async fn serve_watched(
         housekeeping,
         unwatched: BTreeMap::new(),
         ever_watched: BTreeSet::new(),
+        watch_pause: WatchPause::new(),
+        unused_clock,
         watch_retry,
         callers: caller_identity,
         audit: mcp_audit,
@@ -3547,9 +3562,10 @@ impl Server {
                 }
                 Wake::SetupDone(result) => {
                     self.setup_running = None;
-                    self.setup_space = None;
-                    let setup = lane_result(result, "the watch setup was cancelled")?;
-                    self.apply_watch_setup(setup);
+                    self.setup_work = None;
+                    if let Some(setup) = lane_result(result, "the watch setup was cancelled")? {
+                        self.apply_watch_setup(setup);
+                    }
                 }
                 Wake::Housekeeping => {
                     self.driver.core_mut().tick(self.clock.now());
@@ -4170,6 +4186,14 @@ impl Server {
             access,
             answer,
         } = done;
+        if let Ok(Some(SpaceManagementAnswer {
+            result: SpaceManagementOutcome::Closed { space, .. },
+            ..
+        })) = &answer
+        {
+            let now = self.unused_clock.now();
+            self.watch_pause.closed(SpaceId(space.folder.clone()), now);
+        }
         let live = self
             .conns
             .get_mut(&conn)
@@ -5776,7 +5800,7 @@ impl Server {
             && !self
                 .panel_deferred
                 .iter()
-                .any(|item| matches!(item, Deferred::Change(changed, _) if changed == space))
+                .any(|item| matches!(item, Deferred::Change(changed, _) | Deferred::Reread(changed) if changed == space))
             && self.panels.input_settled(space)
     }
 
@@ -6055,8 +6079,9 @@ impl Server {
     /// panels), the space of an open MCP channel and the folder a stamped call of it acted in,
     /// the space of an event subscription, or the space an open event stream was opened in
     /// (which it keeps when its channel follows its terminal elsewhere). Every other space's
-    /// interval and event-triggered runs wait until it is used again.
-    fn mark_active_spaces(&mut self) {
+    /// interval and event-triggered runs wait until it is used again. Returns whether a space's
+    /// watch was resumed, so there is work to start in this pass.
+    fn mark_active_spaces(&mut self) -> bool {
         let mut active: BTreeSet<SpaceId> = self.terminals.space_ids().into_iter().collect();
         active.extend(self.layouts.watched_spaces().cloned());
         active.extend(
@@ -6074,6 +6099,58 @@ impl Server {
         active.extend(self.delivery.subscribed_spaces().cloned());
         active.extend(self.event_streams.spaces());
         self.scheduler.set_active(&active);
+        self.pause_unused_watches(active)
+    }
+
+    /// Stops the watches of the spaces unused for [`WATCH_GRACE`](crate::core::WATCH_GRACE), and
+    /// watches again the ones used again; returns whether there were any. A channel's folder
+    /// counts as used here, though not for the runs: its first stamped call must find the
+    /// folder's panels as they are.
+    ///
+    /// A space whose watch is being set up isn't paused: it would count as watched once that
+    /// ended, though the stop came after.
+    fn pause_unused_watches(&mut self, mut used: BTreeSet<SpaceId>) -> bool {
+        used.extend(
+            self.conns
+                .values()
+                .filter_map(|state| state.mcp.as_ref())
+                .filter_map(McpLink::folder)
+                .cloned(),
+        );
+        let changes = self.watch_pause.update(
+            self.ever_watched.iter().chain(self.unwatched.keys()),
+            &used,
+            |space| {
+                self.setup_work.as_ref().map(SetupWork::space) != Some(space)
+                    && !self.setup_queue.iter().any(|work| work.space() == space)
+            },
+            self.unused_clock.now(),
+        );
+        for space in changes.pause {
+            self.ever_watched.remove(&space);
+            self.unwatched.remove(&space);
+            self.queue_setup(SetupWork::Unwatch(space));
+        }
+        let resumed = !changes.resume.is_empty();
+        for space in changes.resume {
+            // The reads are asked for before anything that uses the space is answered. The
+            // files are read again once the watch is in place (`apply_watch_setup`), so an edit
+            // that lands between a read and the watch is seen too.
+            for file in [
+                SpaceFile::Settings.path(),
+                SpaceFile::Lock.path(),
+                LAYOUT_FILE,
+            ] {
+                self.file_changed(FileChange {
+                    space: space.clone(),
+                    path: file.to_string(),
+                });
+            }
+            self.change_panels(Deferred::Reread(space.clone()));
+            self.queue_watch(space);
+        }
+        self.start_watch_setup();
+        resumed
     }
 
     /// Moves each MCP channel opened for a verified terminal to the space its terminal is listed
@@ -6340,34 +6417,52 @@ impl Server {
 
     /// Queues a watch setup for `space`, unless one is running or queued for it already.
     fn queue_watch(&mut self, space: SpaceId) {
-        if self.setup_space.as_ref() == Some(&space) || self.setup_queue.contains(&space) {
-            return;
-        }
-        self.setup_queue.push_back(space);
+        self.queue_setup(SetupWork::Watch(space));
     }
 
-    /// Starts the next queued watch setup if none is running. Setups run one at a time on a
-    /// thread of their own, so a slow one holds neither the loop nor the layout lane.
+    /// Queues `work`, unless the last item running or queued for its space asks the same.
+    fn queue_setup(&mut self, work: SetupWork) {
+        let last = self
+            .setup_queue
+            .iter()
+            .rev()
+            .chain(&self.setup_work)
+            .find(|queued| queued.space() == work.space());
+        if last != Some(&work) {
+            self.setup_queue.push_back(work);
+        }
+    }
+
+    /// Starts the next queued watch setup or stop if none is running. They run one at a time on
+    /// a thread of their own, so a slow one holds neither the loop nor the layout lane.
     fn start_watch_setup(&mut self) {
         if self.setup_running.is_some() {
             return;
         }
-        if let Some(space) = self.setup_queue.pop_front() {
-            self.setup_space = Some(space.clone());
-            self.setup_running = Some(self.layout_io.watch(space));
+        if let Some(work) = self.setup_queue.pop_front() {
+            self.setup_work = Some(work.clone());
+            self.setup_running = Some(self.layout_io.setup(work));
         }
     }
 
-    /// Reports what a watch setup found. A space watched for the first time is read again,
-    /// since an edit made while the watch was being set up raised no event: the layout here, and
-    /// its settings and lock in `watched` if this is the space's first watch. A recovery already
-    /// re-reads the layout and the panels.
+    /// Reports what a watch setup found. A space watched for the first time, or again after a
+    /// pause, is read again, since an edit made before the watch was in place raised no event: the
+    /// layout and the panels here, and its settings and lock in `watched`. A recovery already
+    /// re-reads the layout and the panels, and panels whose first listing waited for this watch
+    /// haven't been read yet.
     fn apply_watch_setup(&mut self, setup: WatchSetup) {
+        let unlisted = self.panel_watch.as_ref() == Some(&setup.space);
+        if unlisted {
+            self.panel_watch = None;
+        }
         let ok = setup.result.is_ok();
         let recovered = ok && self.unwatched.contains_key(&setup.space);
         self.watched(&setup.space, setup.result);
         if ok && !recovered {
             self.layouts.apply_change(&setup.space);
+            if !unlisted {
+                self.panel_change(setup.space, PANELS_DIR.to_string());
+            }
         }
     }
 
@@ -7659,19 +7754,21 @@ impl Server {
         }
     }
 
-    /// No panel file effect is running or waiting its turn.
+    /// No panel file effect is running or waiting its turn, and none waits for a watch.
     fn panel_lane_idle(&self) -> bool {
-        self.panel_running.is_none() && self.panel_queue.is_empty()
+        self.panel_running.is_none() && self.panel_watch.is_none() && self.panel_queue.is_empty()
     }
 
     /// Starts the next panel effect when none is running. The effects the store asked for are
     /// started one at a time, in the order they were asked, and each outcome is applied before
     /// the next starts, so the store applies reads in the order it asked them and knows the
     /// hashes of its own writes before their echoes arrive. A check is started and not awaited:
-    /// its verdict arrives as `Wake::Checked`, so a slow diagram never holds terminal output.
+    /// its verdict arrives as `Wake::Checked`, so a slow diagram never holds terminal output. A
+    /// watch joins the watch-setup queue, so it can't overtake a stop of the same space, and the
+    /// next effect, the space's first listing, waits until it ends.
     fn pump_panels(&mut self) {
         loop {
-            if self.panel_running.is_some() {
+            if self.panel_running.is_some() || self.panel_watch.is_some() {
                 return;
             }
             if self.panel_queue.is_empty() {
@@ -7715,7 +7812,12 @@ impl Server {
                     if started {
                         self.take_back_started_writes();
                     }
-                    self.panel_running = Some(self.panel_io.start(effect));
+                    if let PanelEffect::Watch { space } = effect {
+                        self.panel_watch = Some(space.clone());
+                        self.queue_watch(space);
+                    } else {
+                        self.panel_running = Some(self.panel_io.start(effect));
+                    }
                     return;
                 }
             }
@@ -7731,7 +7833,6 @@ impl Server {
     fn apply_lane_effect(&mut self, outcome: LaneOutcome) {
         let now = self.clock.now();
         match outcome {
-            LaneOutcome::Watched { space, result } => self.watched(&space, result),
             LaneOutcome::Listed { space, listing } => {
                 self.panels.apply_listing(&space, listing, now);
                 // A listing can drop workspace panels as well as a missing panel.json.
@@ -7783,17 +7884,20 @@ impl Server {
     /// A file under `.workspace/` of `space` changed. It is applied at once when the lane is
     /// idle, and when it is next idle otherwise.
     fn panel_change(&mut self, space: SpaceId, path: String) {
+        self.change_panels(Deferred::Change(space, path));
+    }
+
+    /// Applies `item`, a [`Deferred::Change`] or [`Deferred::Reread`], now or once the lane is
+    /// idle.
+    fn change_panels(&mut self, item: Deferred) {
         if self.panel_lane_idle() {
-            self.panel_turn(|server| {
-                let now = server.clock.now();
-                server.panels.apply_change(&space, &path, now);
-            });
+            self.apply_deferred(item);
         } else {
             // Queued and taken back under one claim lock (an open turn holds it already), so
             // no worker claims between the change becoming known and its take-back.
             let claim = Arc::clone(&self.detail_approval_claim);
             let _checking = (!self.panel_turn_open).then(|| claim.lock().unwrap());
-            self.panel_deferred.push_back(Deferred::Change(space, path));
+            self.panel_deferred.push_back(item);
             self.hold_unsettled_detail_writes();
         }
     }
@@ -7812,6 +7916,10 @@ impl Server {
             Deferred::Change(space, path) => self.panel_turn(|server| {
                 let now = server.clock.now();
                 server.panels.apply_change(&space, &path, now);
+            }),
+            Deferred::Reread(space) => self.panel_turn(|server| {
+                let now = server.clock.now();
+                server.panels.reread(&space, now);
             }),
             Deferred::Check(done) => self.apply_check(done),
             Deferred::AddSpaces => self.add_terminal_spaces(self.clock.now()),
@@ -7984,7 +8092,9 @@ impl Server {
             self.release_selection_changes();
             self.drive_detail_approvals();
             self.pump_deliveries();
-            self.mark_active_spaces();
+            if self.mark_active_spaces() {
+                continue;
+            }
             self.scheduler.pull_events(&self.bus, self.clock.now());
             self.pump_scheduler();
             // A stream that asked for a reload has a run for the scheduler to dispatch.
@@ -9664,10 +9774,11 @@ mod tests {
         use crate::model::{PluginPanelFile, PluginRef, Scope, SpawnSpec};
         use crate::ports::FileStore;
         use crate::testing::{
-            FakeBackend, FakeCallerIdentity, FakeConfig, FakeDiagramCheck, FakeWallClock,
-            FixedHostTrust, HeldLoaderEngine, MemoryFileStore, MemoryScratchStore, ShortTempDir,
-            START_WALL_MS, TEST_TIMING,
+            FakeBackend, FakeCallerIdentity, FakeConfig, FakeDiagramCheck, FakeMonotonic,
+            FakeWallClock, FixedHostTrust, HeldLoaderEngine, MemoryFileStore, MemoryScratchStore,
+            ShortTempDir, START_WALL_MS, TEST_TIMING,
         };
+        use combine_protocol::ManagedSpace;
         use serde_json::{json, Value};
 
         struct Rig {
@@ -9910,8 +10021,20 @@ mod tests {
                 for _ in 0..64 {
                     self.server.settle_panels();
                     let Some(running) = self.server.panel_running.take() else {
-                        assert!(self.server.panel_lane_idle());
-                        return;
+                        self.server.start_watch_setup();
+                        let Some(setup) = self.server.setup_running.take() else {
+                            assert!(self.server.panel_lane_idle());
+                            return;
+                        };
+                        let setup = tokio::time::timeout(Duration::from_secs(5), setup)
+                            .await
+                            .expect("watch setup deadline")
+                            .unwrap();
+                        self.server.setup_work = None;
+                        if let Some(setup) = setup {
+                            self.server.apply_watch_setup(setup);
+                        }
+                        continue;
                     };
                     let outcome = tokio::time::timeout(Duration::from_secs(5), running)
                         .await
@@ -9919,7 +10042,7 @@ mod tests {
                         .unwrap();
                     self.server.apply_lane_outcome(outcome);
                 }
-                panic!("panel lane did not settle in 64 outcomes");
+                panic!("the panels and watches did not settle in 64 outcomes");
             }
 
             async fn read_outside_change(&mut self, path: &str) {
@@ -10189,6 +10312,103 @@ mod tests {
                     read,
                 });
             }
+        }
+
+        /// A space closed in Combine rests as soon as nothing uses its folder; one left any other
+        /// way gets the grace.
+        #[tokio::test]
+        async fn a_closed_space_rests_once_nothing_uses_its_folder() {
+            for closed in [true, false] {
+                let mut rig = Rig::new().await;
+                rig.drain_panels().await;
+                rig.server.setup_queue.clear();
+                rig.server.unused_clock = Arc::new(FakeMonotonic::new(0));
+                assert!(rig.server.ever_watched.contains(&rig.space));
+                if closed {
+                    rig.server.finish_management(ManagementDone {
+                        conn: ConnectionId(999),
+                        request: RequestId(1),
+                        serial: 0,
+                        instance: String::new(),
+                        access: ManagementAccess::Mutate,
+                        answer: Ok(Some(
+                            SpaceManagementOutcome::Closed {
+                                space: ManagedSpace {
+                                    id: "sp1".to_owned(),
+                                    name: "app".to_owned(),
+                                    folder: rig.space.0.clone(),
+                                },
+                                ended_count: 1,
+                            }
+                            .into(),
+                        )),
+                    });
+                }
+                rig.server.mark_active_spaces();
+                assert_eq!(rig.server.setup_work, None, "a terminal is listed in it");
+                rig.server.terminals.apply_list(&[]);
+                rig.server.mark_active_spaces();
+                let stop = SetupWork::Unwatch(rig.space.clone());
+                assert_eq!(rig.server.setup_work, closed.then_some(stop));
+                assert_eq!(rig.server.ever_watched.contains(&rig.space), !closed);
+            }
+        }
+
+        /// A watch that ended after a pause would mark the space as watched while the stop waits
+        /// behind it, and its next use would then not watch it again.
+        #[tokio::test]
+        async fn a_space_whose_watch_is_running_or_queued_is_not_paused() {
+            let mut rig = Rig::new().await;
+            rig.drain_panels().await;
+            let clock = Arc::new(FakeMonotonic::new(0));
+            rig.server.unused_clock = clock.clone();
+            let watch = SetupWork::Watch(rig.space.clone());
+            let other = SetupWork::Watch(SpaceId("/other".to_owned()));
+            rig.server.setup_queue.clear();
+            rig.server.setup_running = Some(Box::pin(std::future::pending()));
+            rig.server.setup_work = Some(watch.clone());
+            rig.server.terminals.apply_list(&[]);
+            rig.server.mark_active_spaces();
+            clock.advance(crate::core::WATCH_GRACE.0);
+            rig.server.mark_active_spaces();
+            assert!(rig.server.setup_queue.is_empty(), "paused under its watch");
+            rig.server.setup_work = Some(other);
+            rig.server.setup_queue.push_back(watch.clone());
+            rig.server.mark_active_spaces();
+            assert_eq!(rig.server.setup_queue, [watch], "paused behind its watch");
+            assert!(rig.server.ever_watched.contains(&rig.space));
+            rig.server.setup_queue.clear();
+            rig.server.mark_active_spaces();
+            assert_eq!(
+                rig.server.setup_queue,
+                [SetupWork::Unwatch(rig.space.clone())]
+            );
+        }
+
+        /// The pass that sees a space used again has its panels' reads under way when it ends, so
+        /// a tool call, taken only when the lane is idle, waits for them.
+        #[tokio::test]
+        async fn a_return_has_its_reads_running_when_the_pass_ends() {
+            let mut rig = Rig::new().await;
+            rig.drain_panels().await;
+            rig.server.settle().await.unwrap();
+            rig.drain_panels().await;
+            let clock = Arc::new(FakeMonotonic::new(0));
+            rig.server.unused_clock = clock.clone();
+            rig.server.setup_running = None;
+            rig.server.setup_work = None;
+            rig.server.setup_queue.clear();
+            let listed = rig.server.driver.backend().list().await.unwrap();
+            rig.server.terminals.apply_list(&[]);
+            rig.server.mark_active_spaces();
+            clock.advance(crate::core::WATCH_GRACE.0);
+            rig.server.mark_active_spaces();
+            assert!(!rig.server.ever_watched.contains(&rig.space), "not paused");
+
+            rig.server.terminals.apply_list(&listed);
+            assert!(rig.server.panel_lane_idle());
+            rig.server.settle().await.unwrap();
+            assert!(!rig.server.panel_lane_idle(), "the reads wait for a wake");
         }
 
         #[tokio::test]

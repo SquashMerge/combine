@@ -183,6 +183,10 @@ impl FileStore for RacingStore {
         self.inner.watch(space).await
     }
 
+    async fn unwatch(&self, space: &SpaceId) {
+        self.inner.unwatch(space).await;
+    }
+
     fn changes(&self) -> BoxStream<'static, FileChange> {
         self.inner.changes()
     }
@@ -204,6 +208,7 @@ enum StallKind {
     Write,
     Landed,
     Watch,
+    Unwatch,
 }
 
 struct StallSlot {
@@ -224,10 +229,10 @@ impl Stall {
     }
 }
 
-/// A [`MemoryFileStore`] whose next read or listing of a chosen path blocks its thread, with a
+/// A file store, mostly a [`MemoryFileStore`], whose next read or listing of a chosen path blocks its thread, with a
 /// record of every call it saw.
 pub struct StallingStore {
-    inner: Arc<MemoryFileStore>,
+    inner: Arc<dyn FileStore>,
     slots: Mutex<Vec<StallSlot>>,
     entered: AtomicBool,
     log: Mutex<Vec<StoreOp>>,
@@ -236,7 +241,7 @@ pub struct StallingStore {
 }
 
 impl StallingStore {
-    pub fn new(inner: Arc<MemoryFileStore>) -> StallingStore {
+    pub fn new<S: FileStore + 'static>(inner: Arc<S>) -> StallingStore {
         StallingStore {
             inner,
             slots: Mutex::new(Vec::new()),
@@ -279,6 +284,11 @@ impl StallingStore {
     /// the memory store, so its watch count doesn't move until it is released.
     pub fn stall_watch(&self, space: &SpaceId) -> Stall {
         self.arm_stall(StallKind::Watch, space, "")
+    }
+
+    /// As [`StallingStore::stall_watch`], for the next `unwatch` of `space`.
+    pub fn stall_unwatch(&self, space: &SpaceId) -> Stall {
+        self.arm_stall(StallKind::Unwatch, space, "")
     }
 
     fn arm_stall(&self, kind: StallKind, space: &SpaceId, path: &str) -> Stall {
@@ -408,6 +418,15 @@ impl FileStore for StallingStore {
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError> {
         self.block_if_stalled(StallKind::Watch, space, "");
         self.inner.watch(space).await
+    }
+
+    async fn unwatch(&self, space: &SpaceId) {
+        self.block_if_stalled(StallKind::Unwatch, space, "");
+        self.inner.unwatch(space).await;
+    }
+
+    fn served_panels(&self, space: &SpaceId, ids: &[String]) {
+        self.inner.served_panels(space, ids);
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {
