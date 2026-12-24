@@ -219,6 +219,7 @@ impl SpaceState {
                 .get(id)
                 .is_some_and(|rec| rec.lifetime == Lifetime::Scratch && rec.live());
         if ours {
+            out.scratch.ended.push((self.id.clone(), id.to_owned()));
             self.drop_scratch(out, id);
             self.release_shadow(out, id);
         }
@@ -486,6 +487,7 @@ impl SpaceState {
                 self.service(out, id);
             }
         } else {
+            out.scratch.ended.push((self.id.clone(), id.to_owned()));
             if let Some(rec) = self.records.remove(id) {
                 self.remember(id, Lifetime::Scratch, rec.file, rec.revision);
             }
@@ -824,6 +826,12 @@ impl PanelStore {
     ) {
         let detail = match report.end {
             SaveEnd::Done => {
+                if restore.is_some() {
+                    self.out
+                        .scratch
+                        .ended
+                        .push((space.clone(), dir.panel.clone()));
+                }
                 if let Some(swept) = swept {
                     if self.out.scratch.stamped.get(dir) == Some(&swept) {
                         self.out.scratch.stamped.remove(dir);

@@ -1,0 +1,1270 @@
+#![cfg(feature = "test-support")]
+//! The request threads of panels on the running server (fake backend, in-memory panel and
+//! scratch stores, thread files on disk): the client's sends, what is typed and when, what is
+//! pushed, and what a restart, a rest or the end of a panel does. Waits are polls with a
+//! deadline.
+
+mod daemon_support;
+mod panel_support;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use combine_protocol::{
+    ClientMessage, DaemonMessage, ErrorCode, PanelThread, PanelThreadAction, ReopenPanel,
+    RequestId, SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage,
+    ThreadPhase,
+};
+use combined::adapters::fs::thread_store::FsThreadStore;
+use combined::core::{
+    add_request, finish_send, respond, take_prompt, DeliveryLimits, PanelCreate, Response,
+    ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, SCRATCH_TTL_MS, WATCH_GRACE,
+};
+use combined::model::{AgentState, AgentStatus, SpaceId, TermGroup, Thread};
+use combined::ports::{StoreError, ThreadStore};
+use combined::rpc::ServeOptions;
+use combined::testing::{
+    FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, MemoryFileStore, WireClient, ANSWER_WAIT,
+};
+use daemon_support::wait_until;
+use panel_support::{
+    markdown, named, scratch, watch_panels, PanelServer, PanelServerConfig, StallingStore,
+};
+
+/// The agent `app` the tests use: accepted through `extra_verified_apps`.
+const APP: &str = "combinetest";
+const PANEL: &str = "checks";
+/// How long a test looks for what must not come.
+const QUIET: Duration = Duration::from_millis(300);
+
+fn options(send_timeout_ms: u64) -> ServeOptions {
+    ServeOptions {
+        delivery: DeliveryLimits {
+            spacing_ms: 0,
+            send_timeout_ms,
+            ..DeliveryLimits::default()
+        },
+        extra_verified_apps: vec![APP.to_owned()],
+        housekeeping: Duration::from_millis(10),
+        watch_retry: Duration::from_millis(50),
+        ..ServeOptions::default()
+    }
+}
+
+struct Rig {
+    server: PanelServer,
+    store: Arc<MemoryFileStore>,
+    stall: Arc<StallingStore>,
+    /// Times how long a space has been unused.
+    unused: Arc<FakeMonotonic>,
+    /// The first terminal of the project, idle. It makes the project a space.
+    term: TermId,
+    home: SpaceId,
+}
+
+fn rig() -> Rig {
+    rig_with(options(600_000))
+}
+
+fn rig_with(options: ServeOptions) -> Rig {
+    let store = Arc::new(MemoryFileStore::new());
+    let stall = Arc::new(StallingStore::new(Arc::clone(&store)));
+    let unused = Arc::new(FakeMonotonic::new(1_000));
+    let mut backend = FakeConfig::default();
+    backend.capabilities.agent_state = true;
+    backend.capabilities.prompt_delivery = true;
+    backend.capabilities.submit_guard = true;
+    let mut server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            options,
+            served: Some(stall.clone()),
+            unused_clock: Some(unused.clone()),
+            ..PanelServerConfig::default()
+        },
+        backend,
+    );
+    server.store = Arc::clone(&store);
+    let home = server.space.clone();
+    let mut rig = Rig {
+        server,
+        store,
+        stall,
+        unused,
+        term: TermId(String::new()),
+        home,
+    };
+    rig.term = rig.agent(AgentState::Idle);
+    rig.create(PanelCreate {
+        title: Some("Checks".to_owned()),
+        ..named(PANEL, markdown("one"))
+    });
+    rig
+}
+
+impl Rig {
+    /// A terminal in the project folder, listed and reporting `state` as the test app.
+    fn agent(&self, state: AgentState) -> TermId {
+        let term = self.server.spawn_terminal();
+        self.server.control.set_group(
+            &term,
+            Some(TermGroup {
+                key: "sp1".to_owned(),
+                space_name: Some("app".to_owned()),
+                tab_name: Some("shell".to_owned()),
+            }),
+        );
+        self.server
+            .wait_terminal_in_space(&term, &self.server.space);
+        self.set(&term, state);
+        term
+    }
+
+    fn set(&self, term: &TermId, state: AgentState) {
+        self.set_app(term, APP, state);
+    }
+
+    /// Reports a status and waits until the daemon has taken it.
+    fn set_app(&self, term: &TermId, app: &str, state: AgentState) {
+        let status = AgentStatus {
+            app: Some(app.to_owned()),
+            ..AgentStatus::new(state)
+        };
+        self.server.control.set_agent(term, Some(status));
+        let state = format!("\"{}\"", format!("{state:?}").to_lowercase());
+        self.server.wait_events(&self.server.space, |events| {
+            events
+                .iter()
+                .rev()
+                .find(|event| event.topic == "agent.status" && event.payload.contains(&term.0))
+                .is_some_and(|event| event.payload.contains(&state) && event.payload.contains(app))
+        });
+    }
+
+    /// Reports a status the daemon has no event to tell of yet: it is down, the space rests or
+    /// the status is the first it sees.
+    fn report(&self, term: &TermId, state: AgentState) {
+        let status = AgentStatus {
+            app: Some(APP.to_owned()),
+            ..AgentStatus::new(state)
+        };
+        self.server.control.set_agent(term, Some(status));
+    }
+
+    fn create(&self, create: PanelCreate) {
+        assert!(wait_until(ANSWER_WAIT, || self
+            .server
+            .panels
+            .create(&self.server.space, create.clone())
+            .is_ok()));
+    }
+
+    fn window(&self) -> Window {
+        Window::open(&self.server.socket, &self.home)
+    }
+
+    fn prompts(&self) -> Vec<FakePrompt> {
+        self.server.control.prompts()
+    }
+
+    /// Looks for a while and finds `count` prompts typed.
+    fn stays_at(&self, count: usize) {
+        std::thread::sleep(QUIET);
+        let prompts = self.prompts();
+        assert_eq!(prompts.len(), count, "{prompts:?}");
+    }
+
+    fn threads_dir(&self) -> PathBuf {
+        self.server.dir.path().join("p/data/threads")
+    }
+
+    /// Writes a thread's file as an earlier daemon would have; a restart reads it.
+    fn seed(&self, thread: &Thread) {
+        FsThreadStore::new(self.threads_dir()).put(thread);
+    }
+
+    fn stop(&mut self) {
+        assert!(self.server.server.shutdown().is_none());
+    }
+
+    fn move_terminal(&self, to: &str) {
+        self.server.control.set_foreground_cwd(&self.term, Some(to));
+        self.server
+            .wait_terminal_in_space(&self.term, &SpaceId(to.to_owned()));
+    }
+
+    /// Another project folder.
+    fn folder(&self, name: &str) -> String {
+        let dir = self.server.dir.path().join(name);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        dir.to_str().unwrap().to_owned()
+    }
+
+    /// The terminal leaves, ten minutes pass and the space is unwatched.
+    fn rest(&self) {
+        let away = self.folder("away");
+        self.move_terminal(&away);
+        assert!(wait_until(ANSWER_WAIT, || self
+            .server
+            .panels
+            .inactive_spaces()
+            .unwrap()
+            .contains(&self.home)));
+        self.unused.advance(WATCH_GRACE.0);
+        assert!(wait_until(ANSWER_WAIT, || !self
+            .store
+            .is_watched(&self.home)));
+    }
+
+    fn come_back(&self) {
+        let home = self.home.0.clone();
+        self.move_terminal(&home);
+    }
+
+    /// The files of a panel someone else wrote into the workspace.
+    fn write_panel(&self, id: &str, text: &str) {
+        self.store.write_outside(
+            &self.home,
+            &format!("panels/{id}/panel.json"),
+            br#"{"version":1,"renderer":"markdown"}"#.to_vec(),
+        );
+        self.store.write_outside(
+            &self.home,
+            &format!("panels/{id}/content.md"),
+            text.as_bytes().to_vec(),
+        );
+    }
+}
+
+/// A client watching the project, and the threads it was pushed.
+struct Window {
+    client: WireClient,
+    space: String,
+    threads: BTreeMap<String, Option<PanelThread>>,
+    requests: u64,
+}
+
+impl Window {
+    fn open(socket: &Path, space: &SpaceId) -> Window {
+        let (mut client, _) = WireClient::open(socket);
+        watch_panels(&mut client, space, 1);
+        Window {
+            client,
+            space: space.0.clone(),
+            threads: BTreeMap::new(),
+            requests: 1,
+        }
+    }
+
+    fn take(&mut self, message: DaemonMessage) {
+        if let DaemonMessage::PanelThread(push) = message {
+            assert_eq!(push.space, self.space);
+            self.threads.insert(push.panel, push.thread);
+        }
+    }
+
+    /// Reads pushes until the panel's thread satisfies `until`.
+    fn wait(&mut self, panel: &str, until: impl Fn(&PanelThread) -> bool) -> PanelThread {
+        loop {
+            if let Some(Some(thread)) = self.threads.get(panel) {
+                if until(thread) {
+                    return thread.clone();
+                }
+            }
+            let Some(message) = self.client.recv_within(ANSWER_WAIT) else {
+                panic!("{panel} never got there: {:?}", self.threads.get(panel));
+            };
+            self.take(message);
+        }
+    }
+
+    fn held(&mut self, panel: &str, hold: ThreadHold) -> PanelThread {
+        self.wait(panel, |thread| thread.hold == Some(hold))
+    }
+
+    /// Waits until the user messages of the thread are exactly in these states.
+    fn delivered(&mut self, panel: &str, states: &[ThreadDelivery]) -> PanelThread {
+        self.wait(panel, |thread| deliveries(thread) == states)
+    }
+
+    fn removed(&mut self, panel: &str) {
+        while self.threads.get(panel) != Some(&None) {
+            let message = self.client.recv();
+            self.take(message);
+        }
+    }
+
+    fn reply(&mut self, request: u64) -> Result<Option<u64>, (ErrorCode, String)> {
+        loop {
+            match self.client.recv() {
+                DaemonMessage::PanelThreadDone(done) if done.request == RequestId(request) => {
+                    return Ok(done.id)
+                }
+                DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                    return Err((error.code, error.message))
+                }
+                other => self.take(other),
+            }
+        }
+    }
+
+    fn send(
+        &mut self,
+        panel: &str,
+        text: &str,
+        terminal: Option<&TermId>,
+        reply_to: Option<u64>,
+    ) -> Result<Option<u64>, (ErrorCode, String)> {
+        self.requests += 1;
+        let request = self.requests;
+        self.client
+            .send(&ClientMessage::SendPanelRequest(SendPanelRequest {
+                request: RequestId(request),
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                text: text.to_owned(),
+                terminal: terminal.cloned(),
+                reply_to,
+            }));
+        self.reply(request)
+    }
+
+    /// A new request that is accepted, and its number.
+    fn ask(&mut self, panel: &str, text: &str, terminal: Option<&TermId>) -> u64 {
+        self.send(panel, text, terminal, None).unwrap().unwrap()
+    }
+
+    fn act(&mut self, panel: &str, action: ThreadAction) -> Result<(), (ErrorCode, String)> {
+        self.requests += 1;
+        let request = self.requests;
+        self.client
+            .send(&ClientMessage::PanelThreadAction(PanelThreadAction {
+                request: RequestId(request),
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                action,
+            }));
+        self.reply(request).map(|id| assert_eq!(id, None))
+    }
+
+    fn release(&mut self, panel: &str, requests: &[u64], terminal: &TermId) {
+        let action = ThreadAction::Send {
+            requests: requests.to_vec(),
+            terminal: terminal.clone(),
+        };
+        self.act(panel, action).unwrap();
+    }
+}
+
+fn deliveries(thread: &PanelThread) -> Vec<ThreadDelivery> {
+    thread
+        .requests
+        .iter()
+        .flat_map(|request| &request.messages)
+        .filter_map(|message| match message {
+            ThreadMessage::User { delivery, .. } => Some(*delivery),
+            ThreadMessage::Agent { .. } => None,
+        })
+        .collect()
+}
+
+fn texts(thread: &PanelThread) -> Vec<String> {
+    thread
+        .requests
+        .iter()
+        .flat_map(|request| &request.messages)
+        .map(|message| match message {
+            ThreadMessage::User { text, .. } | ThreadMessage::Agent { text, .. } => text.clone(),
+        })
+        .collect()
+}
+
+use ThreadDelivery::{Queued, Sending, Sent, Unsure};
+
+/// Where `text` of request `id` is in a prompt.
+fn line(prompt: &FakePrompt, id: u64, text: &str) -> usize {
+    prompt
+        .text
+        .find(&format!("\n[request {id}] {text}"))
+        .unwrap_or_else(|| panic!("request {id} isn't in {:?}", prompt.text))
+}
+
+#[test]
+fn a_request_is_typed_and_pushed_to_every_watcher() {
+    let rig = rig();
+    let mut first = rig.window();
+    let mut second = rig.window();
+    let id = first.ask(PANEL, "why?", Some(&rig.term));
+    let thread = first.delivered(PANEL, &[Sent]);
+    assert_eq!(second.delivered(PANEL, &[Sent]), thread);
+    assert_eq!(thread.hold, None);
+    let agent = thread.agent.unwrap();
+    assert_eq!(
+        (agent.terminal, agent.app.as_str()),
+        (rig.term.clone(), APP)
+    );
+    assert_eq!(thread.requests[0].id, id);
+    assert_eq!(thread.requests[0].phase, ThreadPhase::Open);
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].term, rig.term);
+    assert!(prompts[0].text.starts_with("[combine request]"));
+    assert!(prompts[0].text.contains("\"Checks\" (ID \"checks\")"));
+    line(&prompts[0], id, "why?");
+}
+
+#[test]
+fn a_working_agent_gets_a_request() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Working);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    assert_eq!(rig.prompts().len(), 1);
+}
+
+#[test]
+fn requests_held_while_blocked_go_together() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    let one = window.ask(PANEL, "first", Some(&rig.term));
+    let two = window.ask(PANEL, "second", None);
+    window.wait(PANEL, |thread| {
+        thread.requests.len() == 2 && thread.hold == Some(ThreadHold::Blocked)
+    });
+    rig.stays_at(0);
+    rig.set(&rig.term, AgentState::Idle);
+    window.delivered(PANEL, &[Sent, Sent]);
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(line(&prompts[0], one, "first") < line(&prompts[0], two, "second"));
+}
+
+#[test]
+fn a_held_send_waits_for_a_status_change() {
+    let rig = rig();
+    rig.server.control.answer_next_send(FakeSendAnswer::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    let thread = window.held(PANEL, ThreadHold::Blocked);
+    assert_eq!(deliveries(&thread), [Queued]);
+    assert!(!thread.requests[0].reached);
+    rig.stays_at(1);
+    rig.set(&rig.term, AgentState::Working);
+    window.delivered(PANEL, &[Sent]);
+    assert_eq!(rig.prompts().len(), 2);
+}
+
+#[test]
+fn a_busy_slot_delays_a_request() {
+    let rig = rig();
+    let hold = rig.server.control.hold_sends();
+    let mut window = rig.window();
+    window
+        .client
+        .send_prompt(RequestId(900), rig.term.clone(), "Please build a panel.");
+    rig.server.wait_prompts(1);
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Busy);
+    rig.stays_at(1);
+    hold.release();
+    window.delivered(PANEL, &[Sent]);
+    assert_eq!(rig.prompts().len(), 2);
+}
+
+#[test]
+fn two_panels_share_one_slot() {
+    let rig = rig();
+    rig.create(named("other", markdown("two")));
+    let hold = rig.server.control.hold_sends();
+    let mut window = rig.window();
+    window.ask(PANEL, "first", Some(&rig.term));
+    rig.server.wait_prompts(1);
+    window.ask("other", "second", Some(&rig.term));
+    window.held("other", ThreadHold::Busy);
+    rig.stays_at(1);
+    hold.release();
+    window.delivered(PANEL, &[Sent]);
+    window.delivered("other", &[Sent]);
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].text.contains("second") && !prompts[1].text.contains("first"));
+}
+
+#[test]
+fn an_unsure_send_is_never_repeated() {
+    for answer in [
+        Some(FakeSendAnswer::Unsubmitted),
+        Some(FakeSendAnswer::Lost),
+        Some(FakeSendAnswer::Timeout),
+        // The daemon's own send timeout.
+        None,
+    ] {
+        let rig = rig_with(options(if answer.is_some() { 600_000 } else { 200 }));
+        let _hold = match answer.clone() {
+            Some(answer) => {
+                rig.server.control.answer_next_send(answer);
+                None
+            }
+            None => Some(rig.server.control.hold_sends()),
+        };
+        let mut window = rig.window();
+        window.ask(PANEL, "why?", Some(&rig.term));
+        let thread = window.delivered(PANEL, &[Unsure]);
+        assert!(thread.requests[0].reached, "{answer:?}");
+        assert_eq!(thread.hold, None);
+        for state in [AgentState::Working, AgentState::Idle] {
+            rig.set(&rig.term, state);
+        }
+        rig.stays_at(1);
+    }
+}
+
+#[test]
+fn the_user_can_send_again() {
+    let rig = rig();
+    rig.server.control.answer_next_send(FakeSendAnswer::Lost);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Unsure]);
+    window.release(PANEL, &[id], &rig.term);
+    window.delivered(PANEL, &[Sent]);
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 2);
+    line(&prompts[1], id, "why?");
+}
+
+#[test]
+fn a_gone_agent_holds_until_the_user_picks() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.server.control.exit(&rig.term, Some(0));
+    window.held(PANEL, ThreadHold::Gone);
+    let next = rig.agent(AgentState::Idle);
+    rig.stays_at(0);
+    window.release(PANEL, &[], &next);
+    window.delivered(PANEL, &[Sent]);
+    assert_eq!(rig.prompts()[0].term, next);
+}
+
+#[test]
+fn another_program_gets_nothing() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.set_app(&rig.term, "claude-code", AgentState::Idle);
+    window.held(PANEL, ThreadHold::OtherProgram);
+    rig.stays_at(0);
+}
+
+#[test]
+fn a_restarted_agent_gets_only_recent_requests() {
+    for (away, typed) in [(HELD_MAX_AGE_MS - 60_000, 1), (HELD_MAX_AGE_MS, 0)] {
+        let rig = rig();
+        rig.set(&rig.term, AgentState::Blocked);
+        let mut window = rig.window();
+        window.ask(PANEL, "why?", Some(&rig.term));
+        window.held(PANEL, ThreadHold::Blocked);
+        rig.server.control.set_agent(&rig.term, None);
+        window.held(PANEL, ThreadHold::Gone);
+        rig.server.wall.advance(away);
+        rig.set(&rig.term, AgentState::Idle);
+        if typed == 1 {
+            window.delivered(PANEL, &[Sent]);
+        } else {
+            window.held(PANEL, ThreadHold::Old);
+        }
+        rig.stays_at(typed);
+    }
+}
+
+#[test]
+fn an_agent_in_another_space_gets_nothing() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    let away = rig.folder("away");
+    rig.move_terminal(&away);
+    window.held(PANEL, ThreadHold::Gone);
+    rig.report(&rig.term, AgentState::Idle);
+    rig.stays_at(0);
+}
+
+#[test]
+fn a_new_pick_takes_the_queue_along() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    let one = window.ask(PANEL, "first", Some(&rig.term));
+    let two = window.ask(PANEL, "second", None);
+    let next = rig.agent(AgentState::Idle);
+    rig.stays_at(0);
+    let three = window.ask(PANEL, "third", Some(&next));
+    window.delivered(PANEL, &[Sent, Sent, Sent]);
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].term, next);
+    assert!(line(&prompts[0], one, "first") < line(&prompts[0], two, "second"));
+    assert!(line(&prompts[0], two, "second") < line(&prompts[0], three, "third"));
+}
+
+#[test]
+fn an_agent_that_takes_no_prompt_is_refused() {
+    let rig = rig();
+    let codex = rig.agent(AgentState::Idle);
+    rig.set_app(&codex, "codex", AgentState::Idle);
+    let silent = rig.server.spawn_terminal();
+    rig.server.wait_terminal_in_space(&silent, &rig.home);
+    let mut window = rig.window();
+    for terminal in [&codex, &silent] {
+        window
+            .client
+            .send_prompt(RequestId(900), terminal.clone(), "Describe");
+        let describe = window.reply(900).unwrap_err();
+        assert_eq!(
+            window.send(PANEL, "why?", Some(terminal), None),
+            Err(describe.clone())
+        );
+        let action = ThreadAction::Send {
+            requests: Vec::new(),
+            terminal: terminal.clone(),
+        };
+        assert_eq!(window.act(PANEL, action), Err(describe));
+    }
+    let mut late = rig.window();
+    let id = late.ask(PANEL, "first of the thread", None);
+    let thread = late.held(PANEL, ThreadHold::NoAgent);
+    assert_eq!(thread.requests.len(), 1);
+    assert_eq!(thread.requests[0].id, id);
+}
+
+#[test]
+fn a_request_with_no_agent_waits_for_the_users_pick() {
+    let mut rig = rig();
+    let mut window = rig.window();
+    let one = window.ask(PANEL, "first", None);
+    let two = window.ask(PANEL, "second", None);
+    window.wait(PANEL, |thread| {
+        thread.requests.len() == 2 && thread.hold == Some(ThreadHold::NoAgent)
+    });
+    rig.stays_at(0);
+    rig.server.restart();
+    let mut window = rig.window();
+    let thread = window.held(PANEL, ThreadHold::NoAgent);
+    assert_eq!(texts(&thread), ["first", "second"]);
+    assert_eq!(thread.agent, None);
+    rig.stays_at(0);
+    window.release(PANEL, &[], &rig.term);
+    window.delivered(PANEL, &[Sent, Sent]);
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(line(&prompts[0], one, "first") < line(&prompts[0], two, "second"));
+}
+
+#[test]
+fn a_send_without_a_terminal_keeps_the_binding() {
+    let rig = rig();
+    let other = rig.agent(AgentState::Idle);
+    let mut window = rig.window();
+    window.ask(PANEL, "first", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    window.ask(PANEL, "second", None);
+    window.delivered(PANEL, &[Sent, Sent]);
+    let prompts = rig.prompts();
+    assert!(prompts.iter().all(|prompt| prompt.term == rig.term));
+    assert_ne!(rig.term, other);
+    rig.server.control.exit(&rig.term, Some(0));
+    window.ask(PANEL, "third", None);
+    window.held(PANEL, ThreadHold::Gone);
+    rig.stays_at(2);
+}
+
+#[test]
+fn a_restart_keeps_the_queue_and_never_retypes() {
+    let mut rig = rig();
+    let hold = rig.server.control.hold_sends();
+    let mut window = rig.window();
+    window.ask(PANEL, "in flight", Some(&rig.term));
+    rig.server.wait_prompts(1);
+    let queued = window.ask(PANEL, "waiting", None);
+    window.wait(PANEL, |thread| {
+        deliveries(thread) == [Sending, Queued] && thread.hold == Some(ThreadHold::Busy)
+    });
+    rig.server.restart();
+    drop(hold);
+    let mut window = rig.window();
+    window.delivered(PANEL, &[Unsure, Sent]);
+    rig.stays_at(2);
+    let prompts = rig.prompts();
+    line(&prompts[1], queued, "waiting");
+    assert!(!prompts[1].text.contains("in flight"));
+}
+
+#[test]
+fn a_closed_request_isnt_typed() {
+    let rig = rig();
+    let hold = rig.server.control.hold_sends();
+    let mut window = rig.window();
+    let sending = window.ask(PANEL, "first", Some(&rig.term));
+    rig.server.wait_prompts(1);
+    window
+        .act(PANEL, ThreadAction::Close { id: sending })
+        .unwrap();
+    hold.release();
+    let thread = window.delivered(PANEL, &[Sent]);
+    assert_eq!(thread.requests[0].phase, ThreadPhase::Closed);
+
+    rig.set(&rig.term, AgentState::Blocked);
+    let queued = window.ask(PANEL, "second", None);
+    window.held(PANEL, ThreadHold::Blocked);
+    window
+        .act(PANEL, ThreadAction::Close { id: queued })
+        .unwrap();
+    rig.set(&rig.term, AgentState::Idle);
+    rig.stays_at(1);
+}
+
+#[test]
+fn the_first_answer_wins() {
+    let mut rig = rig();
+    let mut thread = Thread::new(rig.home.clone(), PANEL.to_owned());
+    add_request(&mut thread, 7, "why?", None, 10).unwrap();
+    take_prompt(&mut thread, "Checks", 16_384).unwrap();
+    finish_send(&mut thread, 7, 0, SendOutcome::Sent);
+    let question = Response {
+        requests: vec![7],
+        phase: ResponsePhase::NeedsReply,
+        text: Some("Which?".to_owned()),
+        by: None,
+    };
+    respond(&mut thread, &question, 20).unwrap();
+    rig.stop();
+    rig.seed(&thread);
+    rig.server.restart();
+
+    let mut first = rig.window();
+    let mut second = rig.window();
+    assert_eq!(first.send(PANEL, "this one", None, Some(7)), Ok(None));
+    assert_eq!(
+        second.send(PANEL, "that one", None, Some(7)),
+        Err((
+            ErrorCode::InvalidRequest,
+            "that question was already answered".to_owned()
+        ))
+    );
+    let thread = second.wait(PANEL, |thread| thread.requests[0].messages.len() == 3);
+    assert_eq!(texts(&thread), ["why?", "Which?", "this one"]);
+}
+
+#[test]
+fn a_thread_goes_only_with_its_panel() {
+    let rig = rig();
+    rig.create(named("removed", markdown("two")));
+    rig.create(scratch(named("closed", markdown("three"))));
+    rig.create(scratch(named("expired", markdown("four"))));
+    let mut window = rig.window();
+    for panel in [PANEL, "removed", "closed", "expired"] {
+        window.ask(panel, "why?", None);
+        window.held(panel, ThreadHold::NoAgent);
+    }
+    let panels = &rig.server.panels;
+    panels.close(&rig.home, PANEL).unwrap();
+    window.held(PANEL, ThreadHold::PanelUnavailable);
+    panels.close(&rig.home, "closed").unwrap();
+    window.removed("closed");
+    panels.remove(&rig.home, "removed").unwrap();
+    window.removed("removed");
+    rig.server.wall.advance(SCRATCH_TTL_MS);
+    window.removed("expired");
+    assert!(
+        window.threads[PANEL].is_some(),
+        "a closed panel keeps its thread"
+    );
+
+    let mut late = rig.window();
+    late.held(PANEL, ThreadHold::PanelUnavailable);
+    std::thread::sleep(QUIET);
+    while let Some(message) = late.client.recv_within(QUIET) {
+        late.take(message);
+    }
+    assert_eq!(late.threads.keys().collect::<Vec<_>>(), [PANEL]);
+}
+
+#[test]
+fn a_closed_panel_holds_its_queue_until_it_reopens() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.server.panels.close(&rig.home, PANEL).unwrap();
+    window.held(PANEL, ThreadHold::PanelUnavailable);
+    rig.set(&rig.term, AgentState::Idle);
+    rig.stays_at(0);
+    window.client.send(&ClientMessage::ReopenPanel(ReopenPanel {
+        request: RequestId(900),
+        space: rig.home.0.clone(),
+        panel: PANEL.to_owned(),
+        tile: None,
+    }));
+    window.delivered(PANEL, &[Sent]);
+    rig.stays_at(1);
+}
+
+#[test]
+fn nothing_is_typed_before_the_panel_is_listed() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    let listing = rig.stall.stall_list(&rig.home, "panels");
+    rig.stop();
+    rig.report(&rig.term, AgentState::Idle);
+    rig.server.restart();
+    assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+    rig.stays_at(0);
+    listing.release();
+    let prompts = rig.server.wait_prompts(1);
+    assert!(prompts[0].text.contains("\"Checks\""), "{prompts:?}");
+    rig.window().delivered(PANEL, &[Sent]);
+    rig.stays_at(1);
+}
+
+#[test]
+fn a_panel_removed_while_down_takes_its_queue() {
+    let mut rig = rig();
+    rig.create(scratch(named("temp", markdown("two"))));
+    rig.create(scratch(named("broken", markdown("three"))));
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    for panel in [PANEL, "temp", "broken"] {
+        window.ask(panel, "why?", Some(&rig.term));
+        window.held(panel, ThreadHold::Blocked);
+    }
+    assert!(wait_until(ANSWER_WAIT, || rig.server.scratch.dirs().len()
+        == 2
+        && rig.server.scratch.dirs().iter().all(|dir| rig
+            .server
+            .scratch
+            .bytes(dir, "panel.json")
+            .is_some())));
+    rig.stop();
+    for file in ["panel.json", "content.md"] {
+        rig.store
+            .remove_quiet(&rig.home, &format!("panels/{PANEL}/{file}"));
+    }
+    for dir in rig.server.scratch.dirs() {
+        if dir.panel == "broken" {
+            rig.server.scratch.put(&dir, "panel.json", b"{".to_vec());
+        } else {
+            futures::executor::block_on(combined::ports::ScratchStore::remove(
+                &*rig.server.scratch,
+                &dir,
+            ))
+            .unwrap();
+        }
+    }
+    rig.report(&rig.term, AgentState::Idle);
+    rig.server.restart();
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
+    rig.stays_at(0);
+}
+
+fn thread_files(root: &Path) -> usize {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|space| fs::read_dir(space.path()).into_iter().flatten())
+        .count()
+}
+
+#[test]
+fn a_failed_delete_keeps_the_thread() {
+    // A scratch close whose delete fails.
+    let rig = rig();
+    rig.create(scratch(named("temp", markdown("two"))));
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask("temp", "why?", Some(&rig.term));
+    window.held("temp", ThreadHold::Blocked);
+    rig.server
+        .scratch
+        .fail_next_remove(StoreError::Unavailable("disk".to_owned()));
+    rig.server.panels.close(&rig.home, "temp").unwrap_err();
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .server
+        .panels
+        .get(&rig.home, "temp")
+        .is_ok_and(|(_, source)| source == "two")));
+    rig.set(&rig.term, AgentState::Idle);
+    window.delivered("temp", &[Sent]);
+    rig.stays_at(1);
+
+    // A remove that meets a changed file, then one whose delete fails.
+    rig.set(&rig.term, AgentState::Blocked);
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    let hold = rig
+        .stall
+        .stall_write(&rig.home, &format!("panels/{PANEL}/content.md"));
+    rig.store.write_quiet(
+        &rig.home,
+        &format!("panels/{PANEL}/content.md"),
+        b"changed".to_vec(),
+    );
+    rig.server.panels.remove(&rig.home, PANEL).unwrap();
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .server
+        .panels
+        .get(&rig.home, PANEL)
+        .is_ok_and(|(_, source)| source == "changed")));
+    drop(hold);
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.store.set_read_only(&rig.home, true);
+    rig.server.panels.remove(&rig.home, PANEL).unwrap();
+    window.held(PANEL, ThreadHold::PanelUnavailable);
+    rig.set(&rig.term, AgentState::Idle);
+    rig.stays_at(1);
+    assert_eq!(thread_files(&rig.threads_dir()), 2);
+}
+
+/// A scratch panel `temp` that shadows a workspace folder written after it, with one request
+/// queued for the blocked terminal.
+fn shadowing(rig: &Rig) -> Window {
+    rig.create(scratch(named("temp", markdown("scratch"))));
+    rig.write_panel("temp", "workspace");
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask("temp", "why?", Some(&rig.term));
+    window.held("temp", ThreadHold::Blocked);
+    window
+}
+
+/// Waits until `temp` is the workspace's panel and then finds nothing typed and no thread.
+fn workspace_starts_clean(rig: &Rig, window: &mut Window) {
+    window.removed("temp");
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .server
+        .panels
+        .get(&rig.home, "temp")
+        .is_ok_and(|(_, source)| source == "workspace")));
+    rig.set(&rig.term, AgentState::Idle);
+    rig.stays_at(0);
+    assert_eq!(thread_files(&rig.threads_dir()), 0);
+}
+
+#[test]
+fn an_ended_scratch_panel_leaves_nothing_to_its_id() {
+    // Closed.
+    let rig_ = rig();
+    let mut window = shadowing(&rig_);
+    rig_.server.panels.close(&rig_.home, "temp").unwrap();
+    workspace_starts_clean(&rig_, &mut window);
+
+    // Expired.
+    let rig_ = rig();
+    let mut window = shadowing(&rig_);
+    rig_.server.wall.advance(SCRATCH_TTL_MS);
+    workspace_starts_clean(&rig_, &mut window);
+
+    // Closed with a delete that fails: the panel and its thread are back.
+    let rig_ = rig();
+    let mut window = shadowing(&rig_);
+    rig_.server
+        .scratch
+        .fail_next_remove(StoreError::Unavailable("disk".to_owned()));
+    rig_.server.panels.close(&rig_.home, "temp").unwrap_err();
+    assert!(wait_until(ANSWER_WAIT, || rig_
+        .server
+        .panels
+        .get(&rig_.home, "temp")
+        .is_ok_and(|(_, source)| source == "scratch")));
+    rig_.set(&rig_.term, AgentState::Idle);
+    window.delivered("temp", &[Sent]);
+}
+
+#[test]
+fn an_unreadable_panel_keeps_its_thread() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.stop();
+    rig.store.write_quiet(
+        &rig.home,
+        &format!("panels/{PANEL}/panel.json"),
+        b"{".to_vec(),
+    );
+    rig.report(&rig.term, AgentState::Idle);
+    rig.server.restart();
+    let mut window = rig.window();
+    window.held(PANEL, ThreadHold::PanelUnavailable);
+    rig.stays_at(0);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+}
+
+#[test]
+fn a_repaired_panel_keeps_its_queue() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.stop();
+    let file = format!("panels/{PANEL}/panel.json");
+    rig.store.write_quiet(&rig.home, &file, b"{".to_vec());
+    rig.report(&rig.term, AgentState::Idle);
+    rig.server.restart();
+    let mut window = rig.window();
+    window.held(PANEL, ThreadHold::PanelUnavailable);
+    rig.stays_at(0);
+    rig.store.write_quiet(
+        &rig.home,
+        &file,
+        br#"{"version":1,"renderer":"markdown","title":"Checks"}"#.to_vec(),
+    );
+    drop(window);
+    // The memory store tells a restarted daemon of no change, so the repair is read on the
+    // space's next return.
+    rig.rest();
+    rig.come_back();
+    let mut window = rig.window();
+    window.delivered(PANEL, &[Sent]);
+    rig.stays_at(1);
+    line(&rig.prompts()[0], id, "why?");
+}
+
+#[test]
+fn a_queued_request_outlives_its_spaces_rest() {
+    let rig = rig();
+    rig.create(named("other", markdown("two")));
+    let hold = rig.server.control.hold_sends();
+    let mut window = rig.window();
+    window.ask("other", "in flight", Some(&rig.term));
+    rig.server.wait_prompts(1);
+    window.ask(PANEL, "waiting", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Busy);
+    drop(window);
+    rig.rest();
+    hold.release();
+    rig.stays_at(1);
+    assert_eq!(thread_files(&rig.threads_dir()), 2);
+    let listing = rig.stall.stall_list(&rig.home, "panels");
+    rig.come_back();
+    assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+    rig.stays_at(1);
+    listing.release();
+    let prompts = rig.server.wait_prompts(2);
+    assert!(prompts[1].text.contains("waiting") && !prompts[1].text.contains("in flight"));
+    let mut window = rig.window();
+    window.delivered(PANEL, &[Sent]);
+    window.delivered("other", &[Sent]);
+    rig.stays_at(2);
+}
+
+#[test]
+fn a_panel_deleted_while_its_space_rests_takes_its_queue() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    drop(window);
+    rig.rest();
+    for file in ["panel.json", "content.md"] {
+        rig.store
+            .remove_quiet(&rig.home, &format!("panels/{PANEL}/{file}"));
+    }
+    rig.report(&rig.term, AgentState::Idle);
+    rig.stays_at(0);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+    rig.come_back();
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
+    rig.stays_at(0);
+}
+
+#[test]
+fn a_restart_in_an_unused_space_keeps_the_queue() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    drop(window);
+    rig.stop();
+    let away = rig.folder("away");
+    rig.server
+        .control
+        .set_foreground_cwd(&rig.term, Some(&away));
+    rig.report(&rig.term, AgentState::Idle);
+    rig.server.restart();
+    rig.server.wait_terminal_in_space(&rig.term, &SpaceId(away));
+    rig.stays_at(0);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+    rig.come_back();
+    rig.server.wait_prompts(1);
+    rig.window().delivered(PANEL, &[Sent]);
+    rig.stays_at(1);
+}
+
+#[test]
+fn a_send_into_a_space_coming_back_is_accepted() {
+    let rig = rig();
+    drop(rig.window());
+    rig.server.control.lose(&rig.term);
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .server
+        .panels
+        .inactive_spaces()
+        .unwrap()
+        .contains(&rig.home)));
+    rig.unused.advance(WATCH_GRACE.0);
+    assert!(wait_until(ANSWER_WAIT, || !rig.store.is_watched(&rig.home)));
+
+    // A space is listed again with a terminal in it, and its watch takes a while.
+    let watch = rig.stall.stall_watch(&rig.home);
+    let term = rig.server.spawn_terminal();
+    rig.server.wait_terminal_in_space(&term, &rig.home);
+    assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", None);
+    window.held(PANEL, ThreadHold::PanelUnavailable);
+    watch.release();
+    window.held(PANEL, ThreadHold::NoAgent);
+    rig.stays_at(0);
+}
+
+#[test]
+fn a_watch_gets_every_thread() {
+    let rig = rig();
+    rig.create(named("other", markdown("two")));
+    let mut window = rig.window();
+    window.ask(PANEL, "first", None);
+    window.ask("other", "second", None);
+    for _ in 0..2 {
+        // `watch_panels` fails on a thread that comes before the panels.
+        let mut late = rig.window();
+        late.held(PANEL, ThreadHold::NoAgent);
+        late.held("other", ThreadHold::NoAgent);
+    }
+    // The same connection watching again is sent them again.
+    window.threads.clear();
+    window
+        .client
+        .send(&ClientMessage::WatchLayout(combine_protocol::WatchLayout {
+            request: RequestId(900),
+            space: rig.home.0.clone(),
+        }));
+    window.held(PANEL, ThreadHold::NoAgent);
+    window.held("other", ThreadHold::NoAgent);
+}
+
+#[test]
+fn a_request_needs_a_watched_panel() {
+    let rig = rig();
+    let unwatched = |panel: &str| {
+        (
+            ErrorCode::InvalidRequest,
+            format!("the connection doesn't watch that space{panel}"),
+        )
+    };
+    let mut idle = Window {
+        client: WireClient::open(&rig.server.socket).0,
+        space: rig.home.0.clone(),
+        threads: BTreeMap::new(),
+        requests: 1,
+    };
+    assert_eq!(idle.send(PANEL, "why?", None, None), Err(unwatched("")));
+    assert_eq!(
+        idle.act(PANEL, ThreadAction::Close { id: 1 }),
+        Err(unwatched(""))
+    );
+
+    let mut window = rig.window();
+    assert_eq!(
+        window.send("nothing", "why?", None, None),
+        Err((
+            ErrorCode::UnknownPanel,
+            "the space has no panel nothing".to_owned()
+        ))
+    );
+    rig.server.panels.close(&rig.home, PANEL).unwrap();
+    assert_eq!(
+        window.send(PANEL, "why?", None, None),
+        Err((
+            ErrorCode::UnknownPanel,
+            "the panel checks can't be read now".to_owned()
+        ))
+    );
+    rig.create(named("other", markdown("two")));
+    assert_eq!(
+        window.send("other", "", None, None).unwrap_err().0,
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(thread_files(&rig.threads_dir()), 0);
+}
+
+#[test]
+fn a_request_that_cant_be_stored_isnt_typed() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    let folder = rig.threads_dir().join(rig.home.sha256_hex());
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 1));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    rig.set(&rig.term, AgentState::Idle);
+    let thread = window.held(PANEL, ThreadHold::NotSaved);
+    assert_eq!(deliveries(&thread), [Queued]);
+    rig.stays_at(0);
+
+    // The daemon stops with the folder still unwritable: the disk has the message as queued.
+    rig.stop();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    rig.server.restart();
+    let mut window = rig.window();
+    window.delivered(PANEL, &[Sent]);
+    rig.stays_at(1);
+
+    // Writable again while the daemon runs: the request goes by itself.
+    rig.set(&rig.term, AgentState::Blocked);
+    window.ask(PANEL, "again", None);
+    window.held(PANEL, ThreadHold::Blocked);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    rig.set(&rig.term, AgentState::Idle);
+    window.held(PANEL, ThreadHold::NotSaved);
+    rig.stays_at(1);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    window.delivered(PANEL, &[Sent, Sent]);
+    rig.stays_at(2);
+}
+
+#[test]
+fn a_queued_write_is_kept_through_shutdown() {
+    let mut rig = rig();
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", None);
+    let folder = rig.threads_dir().join(rig.home.sha256_hex());
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 1));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.ask(PANEL, "kept", None);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    rig.server.restart();
+    let thread = rig.window().held(PANEL, ThreadHold::NoAgent);
+    assert_eq!(texts(&thread), ["why?", "kept"]);
+}

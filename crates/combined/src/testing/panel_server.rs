@@ -19,6 +19,7 @@ use super::{
     MemoryScratchStore, ScriptedLinesEngine, ShortTempDir, WireClient,
 };
 use crate::adapters::fs::data_dir::DataDir;
+use crate::adapters::fs::thread_store::FsThreadStore;
 use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use crate::core::{
     DeliveryView, EventRead, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
@@ -473,6 +474,7 @@ fn launch_server(
     let layout_timing = config.layout_timing;
     let callers = fixtures.callers.clone();
     let audit = fixtures.audit.clone();
+    let threads = data_dir.threads();
     let server = rpc::spawn(
         socket,
         move || {
@@ -509,6 +511,7 @@ fn launch_server(
             )
             .unwrap();
             parts.caller_identity = Some(callers);
+            parts.threads = Arc::new(FsThreadStore::new(threads));
             parts.mcp_audit = audit;
             if let Some(clock) = unused_clock {
                 parts.unused_clock = clock;

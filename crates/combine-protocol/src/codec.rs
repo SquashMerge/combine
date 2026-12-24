@@ -31,6 +31,7 @@ use crate::plugin_management::{PluginManagement, PluginManagementResult};
 use crate::plugins::SpacePlugins;
 use crate::results::LATER_PAGES_MAX;
 use crate::space_management::{SpaceManagement, SpaceManagementResult};
+use crate::threads::{PanelThreadAction, PanelThreadDone, PanelThreadPush, SendPanelRequest};
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
@@ -274,6 +275,12 @@ impl sealed::Sealed for ClientMessage {
                     "reopen_panel" => Self::ReopenPanel(parse::<ReopenPanel>(text)?),
                     "end_terminal" => Self::EndTerminal(parse::<EndTerminal>(text)?),
                     "send_prompt" => Self::SendPrompt(parse::<SendPrompt>(text)?),
+                    "send_panel_request" => {
+                        Self::SendPanelRequest(parse::<SendPanelRequest>(text)?)
+                    }
+                    "panel_thread_action" => {
+                        Self::PanelThreadAction(parse::<PanelThreadAction>(text)?)
+                    }
                     "paste_image" => Self::PasteImage(parse::<PasteImage>(text)?),
                     "remove_terminal" => Self::RemoveTerminal(parse::<RemoveTerminal>(text)?),
                     "end_subscription" => Self::EndSubscription(parse::<EndSubscription>(text)?),
@@ -397,6 +404,8 @@ impl sealed::Sealed for DaemonMessage {
                     "panel_reopened" => Self::PanelReopened(parse::<PanelReopened>(text)?),
                     "terminal_ended" => Self::TerminalEnded(parse::<TerminalEnded>(text)?),
                     "prompt_sent" => Self::PromptSent(parse::<PromptSent>(text)?),
+                    "panel_thread_done" => Self::PanelThreadDone(parse::<PanelThreadDone>(text)?),
+                    "panel_thread" => Self::PanelThread(parse::<PanelThreadPush>(text)?),
                     "image_pasted" => Self::ImagePasted(parse::<ImagePasted>(text)?),
                     "terminal_removed" => Self::TerminalRemoved(parse::<TerminalRemoved>(text)?),
                     "subscription_ended" => {

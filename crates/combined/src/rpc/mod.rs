@@ -19,7 +19,7 @@ use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
     AgentInbox, CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine,
-    Monotonic, PluginHost, ProjectDirs, ScratchStore, WallClock,
+    Monotonic, PluginHost, ProjectDirs, ScratchStore, ThreadStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -144,6 +144,8 @@ pub struct ServerParts {
     /// Where spaces' `layout.json` files are read and written.
     pub file_store: Arc<dyn FileStore>,
     pub layout_timing: LayoutTiming,
+    /// Where the request threads of panels are kept.
+    pub threads: Arc<dyn ThreadStore>,
     /// Checks the folders a spawn would start in.
     pub project_dirs: Box<dyn ProjectDirs>,
     pub host_directories: Arc<dyn HostDirectories>,
