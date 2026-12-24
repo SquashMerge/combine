@@ -4,6 +4,7 @@ import { View } from '../../../src/renderers/view/View';
 import type { FocusPlace, ViewSites } from '../../../src/renderers/view/viewSites';
 import { forgetPanelView, PanelSites } from '../../../src/panels/panelViewMemory';
 import type { HostId } from '../../../src/model/ids';
+import { focusGivenBack } from '../../../src/renderers/view/viewEvents';
 import { emptySite } from '../../../src/model/panelView';
 import { diffBox, geometry } from '../../support/viewGeometry';
 
@@ -660,4 +661,65 @@ it('42: gives a tree row\'s focus to nothing once the list is drawn empty', () =
   drawn.rerender(draw(2, records));
   settle(sized);
   expect(document.activeElement).toBe(document.body);
+});
+
+/** Hands the tree's focus to a newer draw, which has no width at first when it is drawn hidden. */
+function treeRefresh(hidden: boolean) {
+  const sized = geometry({
+    height: HEIGHT, clamp: true, line: lineHeight, size: (_index, each) => laidOut(each), box: 1_200,
+  });
+  const records = files(6, 5).map((each) => ({ ...each, id: each.path }));
+  const draw = newer(FILE);
+  const drawn = render(draw(1, records));
+  settle(sized);
+  act(() => screen.getAllByRole('treeitem').at(-1)!.focus());
+  const label = document.activeElement!.getAttribute('aria-label');
+  const back: boolean[] = [];
+  const heard = () => { back.push(focusGivenBack() !== null); };
+  document.addEventListener('focusin', heard);
+  if (hidden) sized.dimensions.box = 0;
+  drawn.rerender(draw(2, records));
+  settle(sized);
+  const meanwhile = document.activeElement;
+  sized.dimensions.box = 1_200;
+  settle(sized);
+  document.removeEventListener('focusin', heard);
+  return { label, back, meanwhile };
+}
+
+it('42: gives the focus back to the tree as no act of the user', () => {
+  const { label, back } = treeRefresh(false);
+  expect(document.activeElement!.getAttribute('role')).toBe('treeitem');
+  expect(document.activeElement!.getAttribute('aria-label')).toBe(label);
+  expect(back).toEqual([true]);
+});
+
+it('42: waits for the width before it gives the focus back to the tree', () => {
+  const { label, back, meanwhile } = treeRefresh(true);
+  expect(meanwhile).toBe(document.body);
+  expect(document.activeElement!.getAttribute('aria-label')).toBe(label);
+  expect(back).toEqual([true]);
+});
+
+it('comes back to a file chosen in the tree and then folded, as the one the tree marks', () => {
+  const sized = geometry({
+    height: HEIGHT, clamp: true, line: lineHeight, size: (_index, each) => laidOut(each), box: 1_200,
+  });
+  const marked = () => screen.getAllByRole('treeitem').filter((each) => each.getAttribute('aria-current') === 'true')
+    .map((each) => each.getAttribute('aria-label')!.split(',')[0]);
+  const { site, draw } = remembered(files(12, 40));
+  const drawn = draw();
+  settle(sized);
+  fireEvent.click(screen.getAllByRole('treeitem').find((each) => each.getAttribute('aria-label')!.startsWith('file-5.ts'))!);
+  settle(sized);
+  act(() => { header(5).querySelector('button')!.click(); });
+  settle(sized);
+  expect(marked()).toEqual(['file-5.ts']);
+  expect(site().read()!.place).toMatchObject({ key: 'src/file-5.ts', index: 5, offset: 0 });
+  expect(site().read()!.place!.line).toBeUndefined();
+  drawn.unmount();
+  draw();
+  settle(sized);
+  expect(offsetOf(header(5))).toBe(0);
+  expect(marked()).toEqual(['file-5.ts']);
 });

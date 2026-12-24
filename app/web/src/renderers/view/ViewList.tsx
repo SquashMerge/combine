@@ -628,8 +628,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const shownRows = drawn.selected !== -1 && inView(drawn.selected) ? [drawn.selected] : [];
     const first = rowAt(drawn.offsets, top);
     for (let at = first; at < drawn.items.length && inView(at); at += 1) shownRows.push(at);
-    const line = lineInSight();
-    const index = line !== null && line.index < drawn.items.length ? line.index
+    // A folded file with its header at the top is the one read, as the tree says, not the next one's line.
+    const file = fill ? files[first] : null;
+    const folded = file != null && openSteps(folds, diffKey(diffs[first]![0]!), file) === 0;
+    const line = folded ? null : lineInSight();
+    const index = folded ? first : line !== null && line.index < drawn.items.length ? line.index
       : shownRows.find((at) => drawn.rowKeys[at] !== null) ?? shownRows[0] ?? first;
     return {
       key: drawn.rowKeys[index] ?? null, index, offset: drawn.offsets[index]! - top, order: drawn.rowKeys,

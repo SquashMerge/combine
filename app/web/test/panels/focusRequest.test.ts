@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FocusRequest } from '../../src/panels/focusRequest';
+import { giveBackFocus } from '../../src/renderers/view/viewEvents';
 
 let host: HTMLElement;
 let inside: HTMLInputElement;
@@ -69,6 +70,25 @@ describe('FocusRequest (#295)', () => {
     other.focus();
     expect(request.pending).toBe(true);
     expect(request.claim(host)).toBe(true);
+  });
+
+  it('stays while a refreshed list gives its focus back, and takes it from there', () => {
+    const row = document.createElement('input');
+    document.body.append(row);
+    row.focus();
+    const request = new FocusRequest();
+    // The refresh replaces the row, and the new one gets the focus.
+    row.remove();
+    giveBackFocus(other);
+    expect(request.pending).toBe(true);
+    expect(request.claim(host)).toBe(true);
+  });
+
+  it('lapses when the user moves the focus on after it was given back', () => {
+    const request = new FocusRequest();
+    giveBackFocus(other);
+    inside.focus();
+    expect(request.pending).toBe(false);
   });
 
   it('may take the focus from inside the panel it is for', () => {
