@@ -8,7 +8,7 @@ import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelecti
 import { useCopiedList } from './diffCopy';
 import {
   columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, lastLine,
-  lineOnScreen, nearWindow, offsetWithin, openSteps, parsedFile, stepsFor, useSelectionEnds,
+  lineOnScreen, nearWindow, offsetWithin, openSteps, parsedFile, RENAME_HEADER_HEIGHT, stepsFor, useSelectionEnds,
 } from './diffList';
 import type { DiffFolds, DiffRowValue, Near, Reading } from './diffList';
 import { isPiece, pieceKey } from './pieces';
@@ -755,7 +755,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const key = diffKey(diffs[index]![0]!);
     const { line } = place;
     const steps = openSteps(restored, key, file);
-    if (own && line === undefined) return true;
+    // With no line there is no telling whether the file changed, so only a place in its header holds.
+    if (own && line === undefined && place.offset > -RENAME_HEADER_HEIGHT) return true;
     if (!own || line === undefined || steps === 0 || parsedFile(file).id !== line.id) {
       reading.current = null;
       hold.current!.offset = 0;
