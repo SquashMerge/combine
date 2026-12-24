@@ -18,8 +18,8 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
-    CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine, PluginHost,
-    ProjectDirs, ScratchStore, WallClock,
+    AgentInbox, CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine,
+    PluginHost, ProjectDirs, ScratchStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -86,8 +86,8 @@ pub struct ServeOptions {
     pub events: EventLimits,
     /// Event delivery's bounds: starting values (SPEC, Space events).
     pub delivery: DeliveryLimits,
-    /// Test builds only: further agent `app` values event delivery accepts besides
-    /// `VERIFIED_APPS`.
+    /// Test builds only: further agent `app` values Describe and typed events accept, besides
+    /// the programs `core::AGENT_PROGRAMS` verifies.
     #[cfg(feature = "test-support")]
     pub extra_verified_apps: Vec<String>,
     /// Test builds only: counts each `events/stream` a channel's tool thread hands to the server
@@ -169,6 +169,8 @@ pub struct ServerParts {
     pub streams: Option<StreamParts>,
     /// Runs the `combine` beside the daemon for the app's plugin requests.
     pub plugin_host: Arc<dyn PluginHost>,
+    /// Hands events to agents' own inboxes.
+    pub agent_inbox: Arc<dyn AgentInbox>,
 }
 
 /// Counters the server keeps for whoever started it.

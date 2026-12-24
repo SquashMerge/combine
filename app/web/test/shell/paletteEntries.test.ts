@@ -12,7 +12,7 @@ import {
   buildPaletteEntries,
   runPaletteAction,
 } from '../../src/shell/paletteEntries';
-import { HOST_A, HOST_B, agent, host, snapshot, space, terminal } from '../support/snapshots';
+import { HOST_A, HOST_B, agent, host, snapshot, session, space, terminal } from '../support/snapshots';
 
 const connected = { kind: 'connected' } as const;
 const failed = { kind: 'failed', message: 'boom', detail: null } as const;
@@ -645,8 +645,8 @@ describe('paletteEntries', () => {
         [`stop-events:${spaceKeyId(alpha)}:t2:${at}`, 'Stop events: second', 'mac alpha make'],
       ]);
       expect(entries.map((entry) => entry.action)).toEqual([
-        { kind: 'stop-events', space: alpha, terminalId: 't1', session: SESSION },
-        { kind: 'stop-events', space: alpha, terminalId: 't2', session: SESSION },
+        { kind: 'stop-events', space: alpha, target: 't1', session: SESSION },
+        { kind: 'stop-events', space: alpha, target: 't2', session: SESSION },
       ]);
       const focus = buildPaletteEntries(subscribedListing(), null, null, alpha).find((entry) =>
         entry.id.startsWith('terminal:'),
@@ -662,6 +662,31 @@ describe('paletteEntries', () => {
       expect(stops(buildPaletteEntries(listing(), null, null, alpha))).toEqual([]);
     });
 
+    it('stop_events_is_listed_for_each_session_with_no_terminal', () => {
+      const listed = space(HOST_A, '/src/alpha', [terminal('t1', 'first', 'sh', 'running', null, 'inbox')], 'alpha', [
+        session('s12', 'Fix the build'),
+        session('s13'),
+      ]);
+      const elsewhere = space(HOST_A, '/src/zed', [], 'zed', [session('s14', 'Other space')]);
+      const shown = snapshot([host('mac', HOST_A, connected, [listed, elsewhere], { id: 'herdr-core', instance: 'core-a' })]);
+      const entries = stops(buildPaletteEntries(shown, null, null, alpha));
+      expect(entries.map((entry) => [entry.id, entry.label, entry.detail])).toEqual([
+        [`stop-events:${spaceKeyId(alpha)}:t1:${at}`, 'Stop events: first', 'mac alpha sh'],
+        [`stop-events:${spaceKeyId(alpha)}:session:s12:${at}`, 'Stop events: Fix the build (OpenCode)', 'mac alpha'],
+        [`stop-events:${spaceKeyId(alpha)}:session:s13:${at}`, 'Stop events: OpenCode session', 'mac alpha'],
+      ]);
+      expect(entries[1]?.action).toEqual({
+        kind: 'stop-events',
+        space: alpha,
+        target: { session: 's12' },
+        session: SESSION,
+      });
+      expect(entries[1]?.group).toBe(entries[0]?.group);
+      const [live] = shown.hosts;
+      const kept = snapshot([{ ...(live as HostView), spacesLive: false }]);
+      expect(stops(buildPaletteEntries(kept, null, null, alpha))).toEqual([]);
+    });
+
     it('run_palette_action_stop_events_calls_onStopEvents', () => {
       const calls: unknown[] = [];
       const handlers = {
@@ -670,9 +695,9 @@ describe('paletteEntries', () => {
         onRetryHost: () => undefined,
         onStopEvents: (...args: unknown[]) => calls.push(args),
       };
-      runPaletteAction({ kind: 'stop-events', space: alpha, terminalId: 't1' as never, session: SESSION }, handlers, 'key');
+      runPaletteAction({ kind: 'stop-events', space: alpha, target: 't1' as never, session: SESSION }, handlers, 'key');
       runPaletteAction(
-        { kind: 'stop-events', space: alpha, terminalId: 't1' as never, session: SESSION },
+        { kind: 'stop-events', space: alpha, target: 't1' as never, session: SESSION },
         { onSelectSpace: () => undefined, onSelectTerminal: () => undefined, onRetryHost: () => undefined },
       );
       expect(calls).toEqual([[alpha, 't1', SESSION]]);

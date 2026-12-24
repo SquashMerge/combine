@@ -3624,6 +3624,8 @@ fn snapshot_row_proof_and_watch_scope_are_per_connection() {
                 terminal_id: None,
                 terminal_socket: None,
                 cwd: Some(cwd),
+                agent_socket: None,
+                agent_program: None,
             },
         })
     };

@@ -496,6 +496,27 @@ it('uses the current column policy and hands focus off only when a control goes 
   live.dispose();
 });
 
+it('lets a header that is not sortable take focus but not the tab stop, fresh or after a policy change', async () => {
+  const projection = projected([NAME], [row(plain('First'))]);
+  let sortable = false;
+  const { root, live } = await mountPresented(projection, {
+    cell: () => undefined,
+    column: () => ({ filterable: false, ...(sortable ? { compare: () => 0 } : {}) }),
+  });
+  const header = within(root).getByRole('columnheader', { name: /Name/ });
+  // Unlike a fresh row (#410), a header is built as a tab stop, so the attribute is always there.
+  expect(header.getAttribute('tabindex')).toBe('-1');
+  header.focus();
+  expect(document.activeElement).toBe(header);
+  sortable = true;
+  live.update(projection);
+  expect(header.getAttribute('tabindex')).toBe('0');
+  sortable = false;
+  live.update(projection);
+  expect(header.getAttribute('tabindex')).toBe('-1');
+  live.dispose();
+});
+
 it('keeps the current original label under a native rename and drops settings for a removed column', async () => {
   const other: Column = { ...NAME, id: 'other' };
   const projection = projected([NAME, other], [row(plain('A'), plain('B'))]);

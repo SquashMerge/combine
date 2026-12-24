@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('highlight.js/lib/core', () => ({
   default: {
     registerLanguage: vi.fn(),
+    registerAliases: vi.fn(),
     getLanguage: vi.fn(() => ({})),
     highlight: vi.fn(() => ({
       value: '<img src=x onerror=alert(1)><script>alert(1)</script>',

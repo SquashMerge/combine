@@ -79,7 +79,9 @@ impl FileMark {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
     pub space: SpaceId,
-    /// Relative to `<space>/.workspace/`, as for [`FileStore::read`].
+    /// Relative to `<space>/.workspace/`, as for [`FileStore::read`]; or `panels/`
+    /// (`PANELS_ENTRIES`), which says only that the folder's entries changed and isn't a path
+    /// `read` takes.
     pub path: String,
 }
 

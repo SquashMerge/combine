@@ -1,6 +1,7 @@
 //! Plain data shared by core, ports and adapters. No I/O.
 
 mod agent;
+mod agent_session;
 mod cli_settings;
 mod content_hash;
 mod event_trigger;
@@ -22,6 +23,7 @@ pub use agent::{
     cut_json, json_len, AgentKind, AgentState, AgentStatus, APP_MAX_BYTES, MSG_MAX_BYTES,
     STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES, WORD_MAX_BYTES,
 };
+pub use agent_session::{AgentSession, Foreground, InboxTarget};
 pub use cli_settings::{
     parse_host_settings, valid_mcp_tool, ArgWord, CliEntry, EntryState, HostSettings, McpLaunch,
     McpServer, McpTransport, NotFoundExit, OutputFormat, SettingsError, SettingsErrorKind, Slot,

@@ -278,6 +278,8 @@ fn space_management_wire_placeholder_is_correlated() {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(folder.into()),
+            agent_socket: None,
+            agent_program: None,
         },
     }));
     assert!(matches!(

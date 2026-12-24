@@ -33,16 +33,20 @@ pub struct TerminalInfo {
     /// Always present on the wire.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub agent: Option<AgentInfo>,
-    /// `null` when no subscription types into the terminal. Always present on the wire.
+    /// `null` when no subscription delivers to the terminal's agent. Always present on the wire.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub subscribed: Option<SubscriptionDelivery>,
+    /// Why Describe can't reach the terminal's agent, in the daemon's words (version 24):
+    /// `null` when it can, with no agent status and once exited. Always present on the wire.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub prompt_refusal: Option<String>,
     /// What the client calls the terminal: its `name` label, else the tab part of its `where`
     /// label, else the file name of `argv[0]`, else its ID, made one plain line and cut to 64
     /// characters by the daemon. Required.
     pub name: String,
 }
 
-/// The delivery of the event subscription that types into a terminal.
+/// The delivery of the event subscription of a terminal's agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionDelivery {
@@ -50,6 +54,8 @@ pub enum SubscriptionDelivery {
     Prompt,
     /// Reserved for streamed delivery (#176); no daemon sends it yet.
     Stream,
+    /// Events go to the agent's own inbox (version 24).
+    Inbox,
 }
 
 /// What an agent program says it is doing.
@@ -124,6 +130,20 @@ pub struct SpaceInfo {
     /// folder's last path part, made one plain line and cut to 64 characters by the daemon.
     /// Required (version 16).
     pub name: String,
+    /// The space's subscribed agent sessions that are matched to no terminal (version 24).
+    /// Required.
+    pub sessions: Vec<SessionInfo>,
+}
+
+/// One subscribed agent session with no terminal. `id` is the daemon's own name for it, not the
+/// harness's session ID; `agent` is the program's name, and `title` the session's, one plain line
+/// of at most 64 characters, `null` when it has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub agent: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub title: Option<String>,
 }
 
 /// The backend that owns the host's terminals. `id` names the kind of

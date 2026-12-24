@@ -124,7 +124,8 @@ impl WireClient {
         self.send(&ClientMessage::EndSubscription(EndSubscription {
             request,
             space: space.to_owned(),
-            terminal,
+            terminal: Some(terminal),
+            session: None,
         }));
     }
 

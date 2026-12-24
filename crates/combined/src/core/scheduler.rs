@@ -1469,6 +1469,8 @@ pub struct Scheduler {
     /// since it was last compared: a selection turn was released or closed, or a client target
     /// changed. `take_wire_changes` compares them.
     client_checks: BTreeSet<SpaceId>,
+    /// The spaces of the last `take_wire_changes` where only these connections' views changed.
+    client_changed: BTreeMap<SpaceId, Vec<ConnectionId>>,
     /// The spaces where a page run ended, or a pending page was dropped, since the last call to
     /// [`Scheduler::take_page_ends`].
     page_ends: BTreeSet<SpaceId>,
@@ -1899,6 +1901,7 @@ impl Scheduler {
             wire_changed: BTreeSet::new(),
             client_announced: BTreeMap::new(),
             client_checks: BTreeSet::new(),
+            client_changed: BTreeMap::new(),
             page_ends: BTreeSet::new(),
             listing_changed: BTreeSet::new(),
             inactive: BTreeSet::new(),
@@ -4356,12 +4359,19 @@ impl Scheduler {
     /// The spaces whose announcements changed since the last call: what the space announces,
     /// or what its dependent panels show a selection client (see [`Scheduler::note_clients`]).
     pub fn take_wire_changes(&mut self) -> Vec<SpaceId> {
+        self.client_changed.clear();
         let mut spaces = std::mem::take(&mut self.client_checks);
         spaces.extend(self.wire_changed.iter().cloned());
         for space in &spaces {
             self.note_clients(space);
         }
         std::mem::take(&mut self.wire_changed).into_iter().collect()
+    }
+
+    /// For a space `take_wire_changes` just returned: the connections whose views differ from
+    /// their last `panels`, when nothing else of it changed. `None` when the space itself did.
+    pub fn take_client_changes(&mut self, space: &SpaceId) -> Option<Vec<ConnectionId>> {
+        self.client_changed.remove(space)
     }
 
     /// The spaces where a page run ended with any outcome, or where a pending page was dropped
@@ -4546,7 +4556,7 @@ impl Scheduler {
     }
 
     /// Compares what the space's dependent panels show each connection with what its last
-    /// `panels` offered; the space is marked changed when any differs. A space already marked
+    /// `panels` offered; the space is marked changed for those that differ. A space already marked
     /// is offered anew by that push. During a selection turn nothing is compared: the space is
     /// checked again once the turn ends, so a view that passes unsent is never pushed.
     fn note_clients(&mut self, space: &SpaceId) {
@@ -4560,20 +4570,23 @@ impl Scheduler {
             self.client_checks.insert(space.clone());
             return;
         }
-        let changed = self
+        let changed: Vec<ConnectionId> = self
             .client_announced
             .iter()
             .filter(|(_, (offered_space, _))| offered_space == space)
-            .any(|(&connection, (_, offered))| {
+            .filter(|(&connection, (_, offered))| {
                 // What a client is shown never depends on the clock, so any instant will do.
                 let shown = self.dependent_only(
                     space,
                     self.client_announcements(space, connection, Millis(0)),
                 );
                 &shown != offered
-            });
-        if changed {
+            })
+            .map(|(&connection, _)| connection)
+            .collect();
+        if !changed.is_empty() {
             self.wire_changed.insert(space.clone());
+            self.client_changed.insert(space.clone(), changed);
         }
     }
 

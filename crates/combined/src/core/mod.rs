@@ -1,5 +1,6 @@
 //! Daemon core: spaces, attachment logs, ownership and the driver; no I/O.
 
+mod agent_programs;
 mod caller;
 mod canonical;
 mod config;
@@ -46,7 +47,11 @@ mod trust;
 
 pub use crate::model::SelectionContext;
 
-pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
+pub use agent_programs::{
+    agent_program, describe_refusal, events_refusal, unknown_session_refusal, AgentProgram,
+    AGENT_PROGRAMS,
+};
+pub use caller::{ignores_claim, resolve_caller, CallSource, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};
 pub use config::{ConfigError, CoreConfig, EVENT_OVERHEAD};
 pub use driver::{Driver, MAX_QUEUED_COMMANDS};
@@ -59,12 +64,11 @@ pub use event_bus::{
 pub(crate) use event_bus::{check_mcp_emit, CheckedPluginEvent, EventAttribution};
 pub use event_delivery::{
     check_patterns, check_prompt_text, escape_text, event_from, event_line, one_line_json,
-    pattern_matches, prompt_header, prompt_timeout_message, prompt_unverified_message,
-    unverified_app_message, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport,
-    DeliveryView, EventDelivery, PatternRefusal, PromptRefusal, PromptStart, SendTicket, SlotView,
-    SubscribeRefusal, SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX,
-    PATTERN_MAX_BYTES, SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD,
-    VERIFIED_APPS,
+    pattern_matches, prompt_header, prompt_timeout_message, DeliveryEffect, DeliveryFacts,
+    DeliveryLimits, DeliveryReport, DeliveryResult, DeliveryView, EventDelivery, PatternRefusal,
+    PromptRefusal, PromptStart, SendTicket, SendTo, SlotView, SubscribeNote, SubscribeRefusal,
+    SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES,
+    SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD,
 };
 pub use event_projection::{
     parse_topics_param, projection_line, render, select, Projection, ProjectionInput,

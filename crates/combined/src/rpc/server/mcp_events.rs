@@ -82,6 +82,11 @@ impl Server {
                 return Ok(Err(EventStreamRefusal::UnknownTopic));
             }
         }
+        // A session takes pushes or prompts, not both, by the channel that subscribed it,
+        // whether or not it is linked to a terminal.
+        if self.delivery.has_session_from(conn) {
+            return Ok(Err(EventStreamRefusal::PromptActive));
+        }
         let subscribed = spec
             .filter
             .own

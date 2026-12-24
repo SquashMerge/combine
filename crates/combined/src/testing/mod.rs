@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! The in-memory fakes, for tests: the TerminalBackend, the file store, the scratch store, the
 //! wall clock, the diagram check, the caller identity, the CLI source runner, the settings file,
-//! the host trust, a loader engine that parks its runs and the monotonic clock. Also the pieces the test crates
+//! the host trust, the agent inbox, a loader engine that parks its runs and the monotonic clock. Also the pieces the test crates
 //! share: scratch directories, a wire client, and an in-process daemon wired to the fakes
 //! ([`PanelServer`]).
 //!
@@ -13,6 +13,7 @@
 mod caller_identity;
 mod control;
 mod diagram_check;
+mod fake_agent_inbox;
 mod fake_attachment;
 mod fake_backend;
 mod file_store;
@@ -33,6 +34,7 @@ use crate::ports::{AttachOptions, Capabilities};
 pub use caller_identity::FakeCallerIdentity;
 pub use control::FakeControl;
 pub use diagram_check::{FakeAnswer, FakeDiagramCheck, FakeHold};
+pub use fake_agent_inbox::{FakeAgentInbox, FakeCheck, FakeDelivery};
 pub use fake_backend::FakeBackend;
 pub use file_store::MemoryFileStore;
 pub use host_trust::FixedHostTrust;

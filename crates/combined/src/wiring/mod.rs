@@ -25,7 +25,8 @@ use crate::core::{
 };
 use crate::mcp_server::StderrAudit;
 use crate::ports::{
-    FileStore, McpProcessSpawner, NoHostTrust, NoPluginHost, TerminalBackend, ViewCheck, WallClock,
+    AgentInbox, FileStore, McpProcessSpawner, NoAgentInbox, NoHostTrust, NoPluginHost,
+    TerminalBackend, ViewCheck, WallClock,
 };
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
@@ -45,6 +46,7 @@ pub mod config;
 pub mod diagram;
 pub mod fd_limit;
 pub mod ids;
+mod inbox;
 pub mod loader;
 pub mod panels;
 pub mod plugins;
@@ -261,6 +263,7 @@ pub fn server_parts_with_panels(
         scheduler: SchedulerSettings::production(),
         streams: None,
         plugin_host: Arc::new(NoPluginHost),
+        agent_inbox: Arc::new(NoAgentInbox),
     })
 }
 
@@ -459,6 +462,7 @@ struct Startup {
     config_dir: Option<PathBuf>,
     settings: Option<PathBuf>,
     home: Option<PathBuf>,
+    agent_inbox: Arc<dyn AgentInbox>,
     mcp_spawner: Arc<dyn McpProcessSpawner>,
     #[cfg(feature = "test-support")]
     mcp_https_fixture: Option<crate::adapters::sources::HttpsFixture>,
@@ -497,6 +501,7 @@ impl Startup {
             config_dir: config::config_dir(config_flag, env),
             settings: config::settings_path(config_flag, env),
             home: env.home.clone(),
+            agent_inbox: inbox::build(env),
             mcp_spawner,
             #[cfg(feature = "test-support")]
             mcp_https_fixture,
@@ -522,6 +527,7 @@ impl Startup {
             config_dir,
             settings,
             home,
+            agent_inbox,
             mcp_spawner,
             #[cfg(feature = "test-support")]
             mcp_https_fixture,
@@ -579,6 +585,7 @@ impl Startup {
             )?;
             parts.caller_identity = backend::caller_identity(&resolved.backend);
             parts.plugin_host = plugin_host;
+            parts.agent_inbox = agent_inbox;
             parts.streams = Some(StreamParts {
                 runner: wiring.streams,
                 lane: loader::build_lane(wall),

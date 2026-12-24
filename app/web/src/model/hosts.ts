@@ -32,8 +32,8 @@ export interface AgentView {
   turn: DecimalU64;
 }
 
-/** How an event subscription delivers into a terminal. */
-export type SubscriptionDelivery = 'prompt' | 'stream';
+/** How an event subscription delivers to a terminal's agent. */
+export type SubscriptionDelivery = 'prompt' | 'stream' | 'inbox';
 
 export interface TerminalSummary {
   id: TermId;
@@ -42,8 +42,17 @@ export interface TerminalSummary {
   state: TerminalState;
   /** `null` when the program has made no report, so the row shows no agent badge. */
   agent: AgentView | null;
-  /** The delivery of the subscription that types into the terminal, `null` when none does. */
+  /** The delivery of the subscription of the terminal's agent, `null` when it has none. */
   subscribed: SubscriptionDelivery | null;
+  /** The daemon's reason Describe can't reach the terminal's agent, `null` when it can or there is no agent. */
+  promptRefusal: string | null;
+}
+
+/** A subscribed agent session that is matched to no terminal. */
+export interface SessionView {
+  id: string;
+  agent: string;
+  title: string | null;
 }
 
 export interface SpaceView {
@@ -51,6 +60,7 @@ export interface SpaceView {
   /** What the rail calls the space: the daemon's name for it (herdr's space name, else the folder's). */
   name: string;
   terminals: TerminalSummary[];
+  sessions: SessionView[];
 }
 
 /** The backend that owns a host's terminals. `instance` tells one backend of that kind from another. */
@@ -170,8 +180,8 @@ function parseAgent(value: unknown, what: string): AgentView | null {
 }
 
 function parseSubscribed(value: unknown, what: string): SubscriptionDelivery | null {
-  if (value === null || value === 'prompt' || value === 'stream') return value;
-  throw new ModelError(`${what} must be null, "prompt" or "stream"`);
+  if (value === null || value === 'prompt' || value === 'stream' || value === 'inbox') return value;
+  throw new ModelError(`${what} must be null, "prompt", "stream" or "inbox"`);
 }
 
 function parseTerminal(value: unknown, what: string): TerminalSummary {
@@ -187,6 +197,16 @@ function parseTerminal(value: unknown, what: string): TerminalSummary {
     state: state as TerminalState,
     agent: parseAgent(r['agent'], `${what}.agent`),
     subscribed: parseSubscribed(r['subscribed'], `${what}.subscribed`),
+    promptRefusal: nullableStr(r['promptRefusal'], `${what}.promptRefusal`),
+  };
+}
+
+function parseSession(value: unknown, what: string): SessionView {
+  const r = asRecord(value, what);
+  return {
+    id: str(r['id'], `${what}.id`),
+    agent: str(r['agent'], `${what}.agent`),
+    title: nullableStr(r['title'], `${what}.title`),
   };
 }
 
@@ -202,6 +222,7 @@ function parseSpace(value: unknown, what: string): SpaceView {
     terminals: array(r['terminals'], `${what}.terminals`).map((t, i) =>
       parseTerminal(t, `${what}.terminals[${i}]`),
     ),
+    sessions: array(r['sessions'], `${what}.sessions`).map((s, i) => parseSession(s, `${what}.sessions[${i}]`)),
   };
 }
 

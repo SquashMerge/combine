@@ -904,7 +904,9 @@ function settlePages(decision: Decision): Decision {
       ...pages,
       announced: sameList(pages.announced, announced) ? pages.announced : [...announced],
       held: pages.held.filter((page) => listed(page.resultId)),
-      gone: pages.gone.filter(listed),
+      // A refusal counts only under the target generation it was made for: the daemon refuses a pull
+      // once its target has moved on, though the page is kept.
+      gone: pages.goneUnder === announcement.targetGeneration ? pages.gone.filter(listed) : [],
       awaiting: pages.awaiting !== null && reachedPage(announced, pages.awaiting) ? null : pages.awaiting,
     };
   }
@@ -913,7 +915,7 @@ function settlePages(decision: Decision): Decision {
   if (named && state.connected && pages.pulling === null && plugin.fetching === null && plugin.rendering === null) {
     const next = pages.announced.find((id) => !pages.held.some((page) => page.resultId === id) && !pages.gone.includes(id));
     if (next !== undefined) {
-      pages = { ...pages, pulling: { token: nextToken, resultId: next } };
+      pages = { ...pages, pulling: { token: nextToken, resultId: next, targetGeneration: announcement.targetGeneration } };
       effects.push({ kind: 'fetchPage', token: nextToken, resultId: next });
       nextToken += 1;
     }
@@ -970,7 +972,7 @@ function pageFetched(state: DataState, token: number, content: PanelResultConten
   const pages = pagesOf(state.plugin);
   const drawn = state.plugin.drawn;
   if (pages.pulling?.token !== token || drawn === null) return { state, effects: [] };
-  const { resultId } = pages.pulling;
+  const { resultId, targetGeneration } = pages.pulling;
   const matches = content.resultId === resultId
     && content.descriptorHash === drawn.announcement.descriptorHash
     && content.kindHash === (drawn.kind?.hash ?? null);
@@ -979,7 +981,7 @@ function pageFetched(state: DataState, token: number, content: PanelResultConten
       ...pages,
       pulling: null,
       held: matches ? [...pages.held, { resultId, result: content.result }] : pages.held,
-      gone: matches ? pages.gone : [...pages.gone, resultId],
+      ...(matches ? {} : { gone: [...pages.gone, resultId], goneUnder: targetGeneration }),
     }),
     effects: [],
   };
@@ -1001,10 +1003,12 @@ function pageFetchFailed(state: DataState, token: number, code: string | null, m
   }
   const pages = pagesOf(state.plugin);
   if (pages.pulling?.token !== token) return { state, effects: [] };
-  const { resultId } = pages.pulling;
+  const { resultId, targetGeneration } = pages.pulling;
   return {
     state: withPages(state, {
-      ...pages, pulling: null, gone: code === 'superseded' ? pages.gone : [...pages.gone, resultId],
+      ...pages,
+      pulling: null,
+      ...(code === 'superseded' ? {} : { gone: [...pages.gone, resultId], goneUnder: targetGeneration }),
     }),
     effects: [],
   };

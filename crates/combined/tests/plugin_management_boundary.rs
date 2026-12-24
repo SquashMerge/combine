@@ -46,6 +46,8 @@ fn an_mcp_connection_cannot_manage_plugins() {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(server.space.0.clone()),
+            agent_socket: None,
+            agent_program: None,
         },
     }));
     assert!(matches!(channel.recv(), DaemonMessage::McpOpened(_)));

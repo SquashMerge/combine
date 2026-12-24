@@ -179,6 +179,19 @@ For HTTPS, set `bearer_env` to the exact variable name the daemon should read. U
 
 Stdio uses the approved executable, arguments, working directory and environment overrides. On macOS an executable script needs a shebang; there's no shell fallback. The stdio launcher is not supported on Linux; HTTPS is available there.
 
+## Events sent to agents' inboxes
+
+For an agent that subscribed to space events, the daemon reaches the agent's own inbox. It reads these only then, and only files its own user owns:
+
+| Agent | Reads | Connects to |
+| --- | --- | --- |
+| Claude Code (macOS) | `$CLAUDE_CONFIG_DIR/sessions/<pid>.json`, else `~/.claude/sessions/<pid>.json` | the session's message socket, a Unix socket |
+| OpenCode | `$XDG_STATE_HOME/opencode/service.json`, else `~/.local/state/opencode/service.json` | the local HTTP service that file names, on the loopback address |
+
+The variables are the daemon's own, and only absolute paths count. A daemon run by launchd doesn't see those set in your shell, so set them in the plist's `EnvironmentVariables` if your agents use them. The password in OpenCode's service file is sent only to that service and is never logged.
+
+Each delivery writes a `combined: event delivery` line to the log with `route=inbox` or `route=typed` and a `result`. `queued` is OpenCode accepting the events. `written` means every byte reached Claude Code's socket, not that the agent read them. `not_delivered` has a `reason`, such as `session_file`, `connect` or `service_file`; `unknown` means the events may or may not have arrived, and they aren't sent again. A `not_delivered` reason that lasts is logged once, until the result changes.
+
 ## Check that no network port is open
 
 ```sh
@@ -186,7 +199,7 @@ lsof -nP -a -p "$(pgrep -x combined)" -iTCP
 lsof -a -p "$(pgrep -x combined)" -U    # lists combined.sock
 ```
 
-The first has no `LISTEN` rows. An idle daemon has no network socket; a daemon calling an approved HTTPS source can have an outbound TCP connection. The second lists `combined.sock` and the daemon's other Unix sockets (its connections to herdr-core, its clients' connections and the runtime's internal socket pair), none of them a network socket.
+The first has no `LISTEN` rows. An idle daemon has no network socket; a daemon calling an approved HTTPS source can have an outbound TCP connection, and one delivering events to OpenCode has a connection to OpenCode's service on the loopback address. The second lists `combined.sock` and the daemon's other Unix sockets (its connections to herdr-core, its clients' connections and the runtime's internal socket pair), none of them a network socket.
 
 ## Exit codes
 

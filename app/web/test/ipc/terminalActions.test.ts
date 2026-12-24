@@ -141,6 +141,25 @@ describe('createTauriTerminalActionPort', () => {
       hostId,
       space: '/work',
       terminal,
+      session: null,
+      expected: SESSION,
+    });
+  });
+
+  it('end_subscription names a session in place of a terminal', async () => {
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() =>
+        reply({ ...fixture['subscription_ended'], terminal: null, session: 's12', request: '15' }),
+      );
+      return '15';
+    });
+    const port = createTauriTerminalActionPort();
+    await expect(port.endSubscription(hostId, '/work', { session: 's12' }, SESSION)).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith('end_subscription', {
+      hostId,
+      space: '/work',
+      terminal: null,
+      session: 's12',
       expected: SESSION,
     });
   });

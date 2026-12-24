@@ -6,6 +6,7 @@ import {
   type ConnectionState,
   type HostView,
   type HostsSnapshot,
+  type SessionView,
   type SpaceView,
   type SubscriptionDelivery,
   type TerminalSummary,
@@ -28,8 +29,9 @@ export function terminal(
   state: TerminalSummary['state'] = 'idle',
   agent: AgentView | null = null,
   subscribed: SubscriptionDelivery | null = null,
+  promptRefusal: string | null = null,
 ): TerminalSummary {
-  return { id: id as TermId, name, command, state, agent, subscribed };
+  return { id: id as TermId, name, command, state, agent, subscribed, promptRefusal };
 }
 
 export function agent(state: AgentView['state'], over: Partial<AgentView> = {}): AgentView {
@@ -42,8 +44,13 @@ export function space(
   path: string,
   terminals: TerminalSummary[] = [],
   name: string = path.split('/').filter((part) => part !== '').pop() ?? '/',
+  sessions: SessionView[] = [],
 ): SpaceView {
-  return { key: { hostId, path }, name, terminals };
+  return { key: { hostId, path }, name, terminals, sessions };
+}
+
+export function session(id: string, title: string | null = null, agent = 'OpenCode'): SessionView {
+  return { id, agent, title };
 }
 
 export function host(

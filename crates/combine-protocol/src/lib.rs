@@ -109,6 +109,6 @@ pub use space_management::{
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};
 pub use terminals::{
-    AgentInfo, AgentKind, AgentState, BackendInfo, SpaceInfo, SpaceKind, SubscriptionDelivery,
-    TerminalInfo, TerminalState,
+    AgentInfo, AgentKind, AgentState, BackendInfo, SessionInfo, SpaceInfo, SpaceKind,
+    SubscriptionDelivery, TerminalInfo, TerminalState,
 };

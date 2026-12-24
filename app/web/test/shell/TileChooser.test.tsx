@@ -7,6 +7,7 @@ import {
   ALREADY_OPEN,
   type DescribeOption,
   type ExistingTerminalRow,
+  describeOption,
   describeRequest,
 } from '../../src/model/tileChooser';
 import type { ActionSession } from '../../src/model/terminalActions';
@@ -14,6 +15,7 @@ import { TileChooser } from '../../src/shell/TileChooser';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
 import { focusAsAPressDoes } from '../support/focusAsAPressDoes';
+import { agent, terminal } from '../support/snapshots';
 
 const HOST = 'host-1' as HostId;
 const SPACE: SpaceKey = { hostId: HOST, path: '/work' };
@@ -25,6 +27,7 @@ const AGENT = {
   state: 'running' as const,
   agent: null,
   subscribed: null,
+  promptRefusal: null,
 };
 const ENABLED: DescribeOption = { enabled: true, agent: AGENT, session: SESSION, label: 'claude' };
 
@@ -153,6 +156,17 @@ describe('TileChooser choices', () => {
     expect(screen.getByRole('dialog').textContent).toContain('Add to this tile');
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(document.activeElement).toBe(option('describe'));
+  });
+
+  it("shows why Describe can't reach the agent", () => {
+    const reason = "Combine can't type a prompt into Codex yet. Describe works with Claude Code.";
+    const codex = terminal('hc:codex', 'codex', 'codex', 'running', agent('idle'), null, reason);
+    mount({ describe: describeOption(true, [codex], { terminal: codex, session: SESSION }, 'mac', 1) });
+    const el = option('describe');
+    expect(isDisabled(el)).toBe(true);
+    expect(document.getElementById(el.getAttribute('aria-describedby') ?? '')?.textContent).toBe(reason);
+    fireEvent.click(el);
+    expect(screen.queryByRole('textbox')).toBeNull();
   });
 
   it('the_plugin_option_is_enabled_with_no_plugins', () => {

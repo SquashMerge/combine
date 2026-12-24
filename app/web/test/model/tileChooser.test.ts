@@ -46,6 +46,14 @@ describe('describeOption', () => {
     expect(NO_FOCUSED_AGENT).toBe('Click an agent terminal first');
   });
 
+  it('refuses_the_remembered_agent_in_the_daemons_words_after_the_other_reasons', () => {
+    const refused = { ...claude, promptRefusal: 'why not' };
+    const lastRefused: LastAgent = { ...last, terminal: refused };
+    expect(describeOption(true, [refused], lastRefused, 'mac', 1)).toEqual({ enabled: false, reason: 'why not' });
+    expect(describeOption(false, [refused], lastRefused, 'mac', 1)).toEqual({ enabled: false, reason: NO_PROMPT_PORT });
+    expect(describeOption(true, [shell], lastRefused, 'mac', 1)).toEqual({ enabled: false, reason: NO_AGENT_TERMINAL });
+  });
+
   it('labels_the_agent_with_the_host_only_when_several_hosts_are_configured', () => {
     expect(describeOption(true, [claude], last, 'mac', 1)).toEqual({
       enabled: true,

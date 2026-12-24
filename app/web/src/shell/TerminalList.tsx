@@ -2,6 +2,7 @@ import { useId, useRef } from 'react';
 import { type Seen, agentBadge, seenTurn, terminalKey } from '../model/agent';
 import {
   type HostView,
+  type SubscriptionDelivery,
   type SpaceView,
   type TerminalSummary,
   isConnected,
@@ -47,7 +48,32 @@ const ACTION_WORDING = {
   remove: { label: 'Remove terminal', glyph: '×' },
 } as const;
 
-/** A space's terminals, nested under its row in the left column. */
+const SESSION_TOOLTIP =
+  "Gets this space's events in its inbox; not matched to a terminal. Stop it from the command palette.";
+
+function EventsMark({ delivery, id }: { delivery: SubscriptionDelivery; id?: string }) {
+  const words =
+    delivery === 'inbox'
+      ? "Combine sends events to this agent's inbox"
+      : 'Combine types events here';
+  return (
+    <span
+      id={id}
+      className="events-mark"
+      data-events-mark={delivery}
+      role="img"
+      aria-label={words}
+      title={words}
+    >
+      ↯
+    </span>
+  );
+}
+
+/**
+ * A space's terminals, nested under its row in the left column, then a row for each subscribed
+ * agent session matched to none of them.
+ */
 export function TerminalList({
   host,
   space,
@@ -70,7 +96,8 @@ export function TerminalList({
   const dimmed = isConnected(host) ? 'false' : 'true';
   const name = space.name;
   const live = isLive(host);
-  if (space.terminals.length === 0) {
+  const sessions = live ? space.sessions : [];
+  if (space.terminals.length === 0 && sessions.length === 0) {
     return <p className="space-terminals">No terminals in this space.</p>;
   }
   return (
@@ -89,7 +116,8 @@ export function TerminalList({
         // focus to it in the same render that marks it busy, and a disabled button can't take it.
         const busyNow =
           host.hostId !== null && busy?.has(terminalKey(host.hostId, terminal.id)) === true;
-        const marked = live && terminal.subscribed !== null;
+        const delivery = live ? terminal.subscribed : null;
+        const marked = delivery !== null;
         const markId = `${markIds}-${terminal.id}`;
         return (
           <li
@@ -123,18 +151,7 @@ export function TerminalList({
                 </span>
               )}
             </button>
-            {marked && (
-              <span
-                id={markId}
-                className="events-mark"
-                data-events-mark={terminal.subscribed ?? undefined}
-                role="img"
-                aria-label="Combine types events here"
-                title="Combine types events here"
-              >
-                ↯
-              </span>
-            )}
+            {delivery !== null && <EventsMark id={markId} delivery={delivery} />}
             {action !== null && wording !== null && session !== null && (
               <button
                 // A new session or action (End becoming Remove when the program exits) replaces the
@@ -169,6 +186,14 @@ export function TerminalList({
           </li>
         );
       })}
+      {sessions.map((listed) => (
+        <li key={`session:${listed.id}`} className="session-row" title={SESSION_TOOLTIP}>
+          <span className="name">
+            {listed.title === null ? `${listed.agent} session` : `${listed.agent}: ${listed.title}`}
+          </span>
+          <EventsMark delivery="inbox" />
+        </li>
+      ))}
     </ul>
   );
 }
