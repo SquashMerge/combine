@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { LayoutNode, LayoutOp } from '../../src/model/layout';
+import { oneTab } from '../support/memoryLayoutPort';
+import type { LayoutNode, LayoutOp, LayoutTab } from '../../src/model/layout';
 import {
   EDGE_ZONE_FRACTION,
   MOVE_TOO_LARGE_NOTICE,
@@ -40,7 +41,7 @@ const at = (tileId: string, zone: DropZone): DropTarget => ({ tile: tileId, zone
 const slot = (tileId: string, index: number): DropTarget => ({ tile: tileId, zone: 'tab', index });
 
 function plan(root: LayoutNode, source: DragSource, target: DropTarget): MovePlan {
-  const outcome = planMove(root, source, target, 'new');
+  const outcome = planMove(oneTab(root), source, target, 'new');
   if (outcome.kind !== 'move') throw new Error(`expected a move, got ${outcome.kind}`);
   return outcome;
 }
@@ -240,25 +241,25 @@ describe('planMove for a tab', () => {
 
   it('no-ops: own position, own center, own sole edge', () => {
     const root = split(tile('S', ['a', 'b', 'c']), tile('L', ['z']));
-    expect(moveKind(root, tab('S', 'b'), slot('S', 1))).toBe('none');
-    expect(moveKind(root, tab('S', 'b'), slot('S', 2))).toBe('none');
-    expect(moveKind(root, tab('S', 'b'), slot('S', 0))).toBe('move');
-    expect(moveKind(root, tab('S', 'b'), slot('S', 3))).toBe('move');
-    expect(moveKind(root, tab('S', 'b'), at('S', 'center'))).toBe('none');
+    expect(moveKind(oneTab(root), tab('S', 'b'), slot('S', 1))).toBe('none');
+    expect(moveKind(oneTab(root), tab('S', 'b'), slot('S', 2))).toBe('none');
+    expect(moveKind(oneTab(root), tab('S', 'b'), slot('S', 0))).toBe('move');
+    expect(moveKind(oneTab(root), tab('S', 'b'), slot('S', 3))).toBe('move');
+    expect(moveKind(oneTab(root), tab('S', 'b'), at('S', 'center'))).toBe('none');
     for (const zone of ['left', 'right', 'top', 'bottom'] as const) {
-      expect(moveKind(root, tab('L', 'z'), at('L', zone))).toBe('none');
+      expect(moveKind(oneTab(root), tab('L', 'z'), at('L', zone))).toBe('none');
     }
   });
 
   it('refuses slots outside the strip', () => {
-    expect(moveKind(two, tab('S', 'a'), slot('T', -1))).toBe('none');
-    expect(moveKind(two, tab('S', 'a'), slot('T', 0.5))).toBe('none');
+    expect(moveKind(oneTab(two), tab('S', 'a'), slot('T', -1))).toBe('none');
+    expect(moveKind(oneTab(two), tab('S', 'a'), slot('T', 0.5))).toBe('none');
   });
 
   it('a slot past the end is stale: the tile has lost a tab', () => {
-    expect(moveKind(two, tab('S', 'a'), slot('T', 3))).toBe('stale');
-    expect(moveKind(two, tab('S', 'a'), slot('S', 4))).toBe('stale');
-    expect(moveKind(two, whole('S', 'a'), slot('T', 3))).toBe('stale');
+    expect(moveKind(oneTab(two), tab('S', 'a'), slot('T', 3))).toBe('stale');
+    expect(moveKind(oneTab(two), tab('S', 'a'), slot('S', 4))).toBe('stale');
+    expect(moveKind(oneTab(two), whole('S', 'a'), slot('T', 3))).toBe('stale');
   });
 
   it('a non-shown tab moves like any other', () => {
@@ -279,17 +280,17 @@ describe('planMove for a tab', () => {
   });
 
   it('is stale when the tab, or a tile, is gone', () => {
-    expect(moveKind(two, tab('S', 'zzz'), at('T', 'center'))).toBe('stale');
-    expect(moveKind(two, tab('T', 'a'), at('S', 'center'))).toBe('stale');
-    expect(moveKind(two, tab('gone', 'a'), at('T', 'center'))).toBe('stale');
-    expect(moveKind(two, tab('S', 'a'), at('gone', 'center'))).toBe('stale');
-    expect(moveKind(two, tab('S', 'a'), slot('gone', 0))).toBe('stale');
+    expect(moveKind(oneTab(two), tab('S', 'zzz'), at('T', 'center'))).toBe('stale');
+    expect(moveKind(oneTab(two), tab('T', 'a'), at('S', 'center'))).toBe('stale');
+    expect(moveKind(oneTab(two), tab('gone', 'a'), at('T', 'center'))).toBe('stale');
+    expect(moveKind(oneTab(two), tab('S', 'a'), at('gone', 'center'))).toBe('stale');
+    expect(moveKind(oneTab(two), tab('S', 'a'), slot('gone', 0))).toBe('stale');
   });
 
   it('plans against the tree it is given', () => {
     const moved = split(tile('S', ['b', 'c']), tile('T', ['x', 'y', 'a']));
-    expect(moveKind(moved, tab('S', 'a'), at('T', 'center'))).toBe('stale');
-    expect(moveKind(two, tab('S', 'a'), at('T', 'center'))).toBe('move');
+    expect(moveKind(oneTab(moved), tab('S', 'a'), at('T', 'center'))).toBe('stale');
+    expect(moveKind(oneTab(two), tab('S', 'a'), at('T', 'center'))).toBe('move');
   });
 });
 
@@ -374,24 +375,24 @@ describe('planMove for a whole tile', () => {
   it('dropped onto itself, in any zone or slot, is a no-op', () => {
     const zones = (['left', 'right', 'top', 'bottom', 'center'] as const).map((zone) => at('S', zone));
     for (const target of [...zones, slot('S', 0), slot('S', 2)]) {
-      expect(moveKind(two, whole('S', 'a'), target)).toBe('none');
+      expect(moveKind(oneTab(two), whole('S', 'a'), target)).toBe('none');
     }
   });
 
   it('an empty tile has nothing to move', () => {
     const root = split(tile('S', []), tile('T', ['x']));
-    expect(moveKind(root, whole('S', 'a'), at('T', 'center'))).toBe('none');
+    expect(moveKind(oneTab(root), whole('S', 'a'), at('T', 'center'))).toBe('none');
   });
 
   it('is stale when a tile is gone or the shown tab left the tile', () => {
-    expect(moveKind(two, whole('gone', 'a'), at('T', 'center'))).toBe('stale');
-    expect(moveKind(two, whole('S', 'a'), at('gone', 'center'))).toBe('stale');
-    expect(moveKind(two, whole('S', 'x'), at('T', 'center'))).toBe('stale');
+    expect(moveKind(oneTab(two), whole('gone', 'a'), at('T', 'center'))).toBe('stale');
+    expect(moveKind(oneTab(two), whole('S', 'a'), at('gone', 'center'))).toBe('stale');
+    expect(moveKind(oneTab(two), whole('S', 'x'), at('T', 'center'))).toBe('stale');
   });
 
   it('rebuilding the same arrangement still sends its batch', () => {
     const root = split(tile('T', ['x']), tile('S', ['a']), 'h');
-    expect(moveKind(root, whole('S', 'a'), at('T', 'right'))).toBe('move');
+    expect(moveKind(oneTab(root), whole('S', 'a'), at('T', 'right'))).toBe('move');
   });
 });
 
@@ -410,17 +411,17 @@ describe('op cap is the plan op count', () => {
     const root = tabsOf(count);
     const shown = which === 'last' ? `p${String(count)}` : 'p1';
     const target = where === 'slot' ? slot('T', 0) : at('T', where);
-    const outcome = planMove(root, whole('S', shown), target, 'new');
+    const outcome = planMove(oneTab(root), whole('S', shown), target, 'new');
     expect(outcome.kind).toBe(kind);
     if (outcome.kind === 'move') expect(outcome.ops).toHaveLength(ops);
-    expect(moveKind(root, whole('S', shown), target)).toBe(kind);
+    expect(moveKind(oneTab(root), whole('S', shown), target)).toBe(kind);
   });
 });
 
 describe('moveTargets', () => {
   it('lists each tile in tree order with its zones, omitting no-ops', () => {
     const root = split(split(tile('A', ['a1']), tile('B', ['b1', 'b2'])), tile('C', []), 'v');
-    const groups = moveTargets(root, tab('A', 'a1'));
+    const groups = moveTargets(oneTab(root), tab('A', 'a1'));
     expect(groups.map((g) => [g.tile, g.number, g.shown, g.current])).toEqual([
       ['A', 1, 'a1', true],
       ['B', 2, 'b1', false],
@@ -447,14 +448,14 @@ describe('moveTargets', () => {
   it("adds one place left and right to the source tile's group, omitted at the ends", () => {
     const root = split(tile('S', ['a', 'b', 'c']), tile('T', ['x']));
     const label = (panel: string) =>
-      moveTargets(root, tab('S', panel))[0]?.options.filter((o) => o.target.zone === 'shift');
+      moveTargets(oneTab(root), tab('S', panel))[0]?.options.filter((o) => o.target.zone === 'shift');
     expect(label('b')?.map((o) => [o.label, o.target])).toEqual([
       ['One place left', { tile: 'S', zone: 'shift', by: -1 }],
       ['One place right', { tile: 'S', zone: 'shift', by: 1 }],
     ]);
     expect(label('a')?.map((o) => o.label)).toEqual(['One place right']);
     expect(label('c')?.map((o) => o.label)).toEqual(['One place left']);
-    const own = moveTargets(root, tab('S', 'b'))[0]?.options.map((o) => o.label);
+    const own = moveTargets(oneTab(root), tab('S', 'b'))[0]?.options.map((o) => o.label);
     expect(own).toEqual([
       'New tile on the left',
       'New tile on the right',
@@ -466,7 +467,7 @@ describe('moveTargets', () => {
   });
 
   it('a tile source has no place options and omits its own tile', () => {
-    const groups = moveTargets(two, whole('S', 'a'));
+    const groups = moveTargets(oneTab(two), whole('S', 'a'));
     expect(groups[0]?.options).toEqual([]);
     expect(groups[1]?.options.map((o) => o.label)).toEqual([
       'New tile on the left',
@@ -479,7 +480,7 @@ describe('moveTargets', () => {
 
   it('lists a too-large option disabled with the notice', () => {
     const root = split(tile('S', names(30)), tile('T', ['x']));
-    const options = moveTargets(root, whole('S', 'p1'))[1]?.options ?? [];
+    const options = moveTargets(oneTab(root), whole('S', 'p1'))[1]?.options ?? [];
     expect(options.map((o) => [o.label, o.disabled])).toEqual([
       ['New tile on the left', MOVE_TOO_LARGE_NOTICE],
       ['New tile on the right', MOVE_TOO_LARGE_NOTICE],
@@ -490,12 +491,12 @@ describe('moveTargets', () => {
   });
 
   it('uses the stored tab choice for the shown tab', () => {
-    const groups = moveTargets(two, tab('S', 'a'), { T: 'y' });
+    const groups = moveTargets(oneTab(two), tab('S', 'a'), { T: 'y' });
     expect(groups[1]?.shown).toBe('y');
   });
 
   it('heads a group with its number, shown tab label and current marker', () => {
-    const groups = moveTargets(split(tile('A', ['a1', 'a2']), tile('B', [])), tab('A', 'a1'));
+    const groups = moveTargets(oneTab(split(tile('A', ['a1', 'a2']), tile('B', []))), tab('A', 'a1'));
     expect(moveGroupHeading(groups[0] as never, 'Notes')).toBe('Tile 1: Notes (current)');
     expect(moveGroupHeading(groups[1] as never, null)).toBe('Tile 2: empty');
   });
@@ -503,31 +504,101 @@ describe('moveTargets', () => {
 
 describe('hasMoveTarget', () => {
   it('is true when another tile exists', () => {
-    expect(hasMoveTarget(two, tab('S', 'a'))).toBe(true);
-    expect(hasMoveTarget(two, whole('S', 'a'))).toBe(true);
+    expect(hasMoveTarget(oneTab(two), tab('S', 'a'))).toBe(true);
+    expect(hasMoveTarget(oneTab(two), whole('S', 'a'))).toBe(true);
   });
 
   it('is true for a tab of a multi-tab lone tile, false for a sole tab or a lone tile drag', () => {
-    expect(hasMoveTarget(tile('S', ['a', 'b']), tab('S', 'a'))).toBe(true);
-    expect(hasMoveTarget(tile('S', ['a']), tab('S', 'a'))).toBe(false);
-    expect(hasMoveTarget(tile('S', ['a', 'b']), whole('S', 'a'))).toBe(false);
+    expect(hasMoveTarget(oneTab(tile('S', ['a', 'b'])), tab('S', 'a'))).toBe(true);
+    expect(hasMoveTarget(oneTab(tile('S', ['a'])), tab('S', 'a'))).toBe(false);
+    expect(hasMoveTarget(oneTab(tile('S', ['a', 'b'])), whole('S', 'a'))).toBe(false);
   });
 });
 
 describe('currentSource', () => {
   it('keeps a tab only while its tile holds it', () => {
-    expect(currentSource(two, tab('S', 'a'), {})).toEqual(tab('S', 'a'));
-    expect(currentSource(two, tab('T', 'a'), {})).toBeNull();
-    expect(currentSource(two, tab('gone', 'a'), {})).toBeNull();
+    expect(currentSource(oneTab(two), tab('S', 'a'), {})).toEqual(tab('S', 'a'));
+    expect(currentSource(oneTab(two), tab('T', 'a'), {})).toBeNull();
+    expect(currentSource(oneTab(two), tab('gone', 'a'), {})).toBeNull();
   });
 
   it('keeps a tile with the tab picked with it, else the one it shows now', () => {
-    expect(currentSource(two, whole('S', 'b'), { S: 'c' })).toEqual(whole('S', 'b'));
-    expect(currentSource(two, whole('S', 'x'), { S: 'c' })).toEqual(whole('S', 'c'));
+    expect(currentSource(oneTab(two), whole('S', 'b'), { S: 'c' })).toEqual(whole('S', 'b'));
+    expect(currentSource(oneTab(two), whole('S', 'x'), { S: 'c' })).toEqual(whole('S', 'c'));
   });
 
   it('drops a tile that is gone or empty', () => {
-    expect(currentSource(two, whole('gone', 'a'), {})).toBeNull();
-    expect(currentSource(tile('S', []), whole('S', 'a'), {})).toBeNull();
+    expect(currentSource(oneTab(two), whole('gone', 'a'), {})).toBeNull();
+    expect(currentSource(oneTab(tile('S', [])), whole('S', 'a'), {})).toBeNull();
+  });
+});
+
+describe('moves between layout tabs', () => {
+  const PIN = '.terminal/core/term-1';
+  const tabs = (first: LayoutNode, second: LayoutNode): LayoutTab[] => [
+    { id: 'main', name: null, root: first },
+    { id: 'lt-1', name: 'Review', root: second },
+  ];
+  const center = (id: string) => at(id, 'center');
+
+  it('does not offer a terminal to a layout tab that holds it', () => {
+    const held = tabs(split(tile('S', [PIN, 'a']), tile('T', ['x'])), tile('R', [PIN]));
+    expect(moveKind(held, tab('S', PIN), center('R'))).toBe('none');
+    expect(moveKind(held, tab('S', PIN), at('R', 'left'))).toBe('none');
+    expect(moveKind(held, tab('S', PIN), center('T'))).toBe('move');
+    expect(moveTargets(held, tab('S', PIN)).map((group) => group.tile)).toEqual(['S', 'T']);
+  });
+
+  it('keeps the source tab\'s only tile, empty, when its only tab leaves', () => {
+    const only = tabs(tile('S', ['a']), tile('R', ['x']));
+    expect(planMove(only, tab('S', 'a'), center('R'), 'new')).toMatchObject({
+      ops: [{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'R', index: 1 }],
+      requires: [{ tile: 'S', panel: 'a' }],
+    });
+    expect(planMove(only, whole('S', 'a'), center('R'), 'new')).toMatchObject({
+      ops: [{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'R', index: 1 }],
+    });
+  });
+
+  it('closes an emptied source tile that is not its tab\'s only one', () => {
+    const two = tabs(split(tile('S', ['a']), tile('T', ['x'])), tile('R', []));
+    expect(planMove(two, tab('S', 'a'), center('R'), 'new')).toMatchObject({
+      ops: [{ op: 'move_panel', panel: 'a' }, { op: 'close_tile', tile: 'S' }],
+    });
+  });
+
+  it('leaves a whole tile\'s copy behind, to go with the tile or be removed from a tab\'s only one', () => {
+    const closing = tabs(split(tile('S', ['a', PIN], PIN), tile('T', ['x'])), tile('R', [PIN]));
+    expect(planMove(closing, whole('S', PIN), center('R'), 'new')).toMatchObject({
+      ops: [
+        { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'R', index: 1 },
+        { op: 'close_tile', tile: 'S' },
+      ],
+      shows: { tile: 'R', panel: 'a' },
+    });
+    const staying = tabs(tile('S', ['a', PIN, 'b'], PIN), tile('R', [PIN]));
+    expect(planMove(staying, whole('S', PIN), center('R'), 'new')).toMatchObject({
+      ops: [
+        { op: 'move_panel', panel: 'a', index: 1 },
+        { op: 'move_panel', panel: 'b', index: 2 },
+        { op: 'remove_panel', panel: PIN, tile: 'S' },
+      ],
+      shows: { tile: 'R', panel: 'b' },
+    });
+    expect(moveKind(tabs(tile('S', [PIN]), tile('R', [PIN])), whole('S', PIN), center('R'))).toBe('none');
+  });
+
+  it('offers every tab, the shown one first, with tiles numbered in their own tab', () => {
+    const three: LayoutTab[] = [
+      ...tabs(split(tile('S', ['a', 'b']), tile('T', ['x'])), tile('R', ['y'])),
+      { id: 'lt-2', name: null, root: tile('U', []) },
+    ];
+    const groups = moveTargets(three, tab('S', 'a'), {}, 'lt-1');
+    expect(groups.map((group) => moveGroupHeading(group, group.shown))).toEqual([
+      'Review, tile 1: y',
+      'Tab 1, tile 1: a (current)',
+      'Tab 1, tile 2: x',
+      'Tab 3, tile 1: empty',
+    ]);
   });
 });

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRules, srcRoot } from '../support/css';
 import type { LayoutTab } from '../../src/model/layout';
+import { SCROLL_REPEAT_MS } from '../../src/shell/useLayoutTabDrag';
 import { LayoutTabs, SHOWN_TAB_ID, TAB_PANEL_ID } from '../../src/shell/LayoutTabs';
 
 const tab = (id: string, name: string | null = null): LayoutTab => ({
@@ -268,6 +269,32 @@ describe('LayoutTabs: reordering', () => {
     expect(onMove.mock.calls).toEqual([['main', 2, ['main', 'lt-1', 'lt-2']]]);
     expect(onChoose).not.toHaveBeenCalled();
     expect(line()).toBeNull();
+  });
+
+  it('a drag held over an arrow scrolls the strip and takes no drop there', () => {
+    const { onMove } = draw();
+    layOut();
+    const list = screen.getByRole('tablist');
+    Object.defineProperties(list, {
+      clientWidth: { configurable: true, value: 300 },
+      scrollWidth: { configurable: true, value: 600 },
+      // jsdom has no scrolling.
+      scrollLeft: { configurable: true, writable: true, value: 0 },
+    });
+    fireEvent.scroll(list);
+    const arrow = screen.getByRole('button', { name: 'Show later tabs' });
+    arrow.getBoundingClientRect = () => rect(300, 40);
+    vi.useFakeTimers();
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(320));
+    expect(line()).toBeNull();
+    act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS));
+    expect(list.scrollLeft).toBe(150);
+    fireEvent.pointerUp(label('Tab 1'), at(320, 0));
+    act(() => void vi.advanceTimersByTime(SCROLL_REPEAT_MS * 3));
+    expect(list.scrollLeft).toBe(150);
+    expect(onMove).not.toHaveBeenCalled();
+    vi.useRealTimers();
   });
 
   it('Escape, a drop outside the strip and a drop in place move nothing', () => {

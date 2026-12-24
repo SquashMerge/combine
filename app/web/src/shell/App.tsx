@@ -302,7 +302,7 @@ interface DetailShowing {
  * that is nowhere. `step`: the label, then the terminal only if this viewer owns it or nobody does.
  * `none`: the focus stays where it is.
  */
-type LayoutSwitch = 'choose' | 'step' | 'palette' | 'none';
+type LayoutSwitch = 'choose' | 'step' | 'palette' | 'hold' | 'none';
 
 /**
  * The focus a tab's label takes once the next layout is drawn: `choose` as a click on it, `label`
@@ -1760,7 +1760,8 @@ export function App({
   const moveSource =
     movePicker !== null && layout.snapshot !== null && shownLayoutTab !== null && layoutEditable
     && selected !== null && sameSpace(movePicker.space, selected)
-      ? currentSource(shownLayoutTab.root, movePicker.source, restoredTiles?.activeTabs ?? NO_TABS)
+      && shownTiles?.has(movePicker.source.tile) === true
+      ? currentSource(layout.snapshot.tabs, movePicker.source, restoredTiles?.activeTabs ?? NO_TABS)
       : null;
   const shownMovePicker = movePicker === null || moveSource === null ? null : { ...movePicker, source: moveSource };
   const moveDropped = movePicker !== null && shownMovePicker === null;
@@ -2032,9 +2033,8 @@ export function App({
     const { space } = shownMovePicker;
     const current = layout.currentSnapshot(space);
     if (current === null || current.readOnly) return false;
-    const { root } = shownTabOf(space, current.tabs);
-    const source = currentSource(root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS);
-    if (source === null || moveKind(root, source, target) !== 'move') return false;
+    const source = currentSource(current.tabs, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS);
+    if (source === null || moveKind(current.tabs, source, target) !== 'move') return false;
     moveTo(source, target, {
       onApplied: (tile) => setMoveFocus({ space: spaceKeyId(space), tile }),
       onRefused: () => giveFocusTo(null, opener),
@@ -2045,7 +2045,10 @@ export function App({
   useEffect(() => {
     if (moveFocus === null) return;
     setMoveFocus(null);
-    if (moveFocus.space === selectedId) giveFocusTo(null, addButtonOf(moveFocus.tile));
+    if (moveFocus.space !== selectedId) return;
+    // A tile of a hidden layout tab has no + to take it: the shown tab's focused tile's does.
+    const shownTile = restoredTiles === null ? null : addButtonOf(restoredTiles.focusedTile);
+    giveFocusTo(null, addButtonOf(moveFocus.tile) ?? shownTile);
   }, [moveFocus, selectedId]);
 
   const openMovePicker = useCallback(
@@ -2618,10 +2621,10 @@ export function App({
       canMove: {
         tab:
           focusedId !== null && panel !== null &&
-          hasMoveTarget(root, { kind: 'tab', tile: focusedId, panel }),
+          hasMoveTarget(shownLayout.tabs, { kind: 'tab', tile: focusedId, panel }),
         tile:
           focusedId !== null && panel !== null &&
-          hasMoveTarget(root, { kind: 'tile', tile: focusedId, shown: panel }),
+          hasMoveTarget(shownLayout.tabs, { kind: 'tile', tile: focusedId, shown: panel }),
       },
       editable: layoutEditable,
     };
@@ -3014,6 +3017,11 @@ export function App({
           onAddPanel={(tile) => selected !== null && openChooser(selected, tile, enterDown.current)}
           onClose={layout.close}
           onMove={moveTo}
+          tabTile={(tab) => focusedTileOf(
+            selected === null ? undefined : storedSpaceState(statesRef.current.get(selected.hostId), selected.path),
+            tab,
+          )}
+          onHoldTab={(tab) => switchLayoutTab(tab, 'hold')}
           onSetRatio={layout.setRatio}
           terminalPort={terminalPort}
           terminalTabs={terminalTabs}
@@ -3255,7 +3263,12 @@ export function App({
       {shownMovePicker !== null && layout.snapshot !== null && shownLayoutTab !== null && (
         <MovePicker
           source={shownMovePicker.source}
-          groups={moveTargets(shownLayoutTab.root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS)}
+          groups={moveTargets(
+            layout.snapshot.tabs,
+            shownMovePicker.source,
+            restoredTiles?.activeTabs ?? NO_TABS,
+            shownLayoutTab.id,
+          )}
           nameOf={tabName}
           keyHeld={shownMovePicker.keyHeld}
           onPick={pickMove}

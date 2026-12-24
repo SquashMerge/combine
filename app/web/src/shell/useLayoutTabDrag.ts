@@ -2,6 +2,48 @@ import { type MouseEvent, type PointerEvent, type RefObject, useEffect, useRef, 
 import { type Rect, slotPreview, tabSlotAt } from '../model/tileDrop';
 import { SPACE_DRAG_THRESHOLD_PX } from './useSpaceDrag';
 
+/** How often a drag held over one of the strip's arrows scrolls it. */
+export const SCROLL_REPEAT_MS = 300;
+
+/** A drag's hold over the strip's arrows. */
+export interface ArrowHold {
+  /**
+   * Notes where the pointer is, and says whether it is on an arrow of `root`. While it stays on one,
+   * the strip scrolls and `onScrolled` is told, since the tabs then lie elsewhere under the pointer.
+   */
+  over: (root: Element | null, x: number, y: number) => boolean;
+  stop: () => void;
+}
+
+export function holdOverArrows(onScrolled: () => void): ArrowHold {
+  let held: HTMLElement | null = null;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const stop = (): void => {
+    clearInterval(timer);
+    held = null;
+  };
+  const over: ArrowHold['over'] = (root, x, y) => {
+    const arrow = [...(root?.querySelectorAll<HTMLElement>('.layout-tab-arrow') ?? [])].find((element) => {
+      const { left, top, width, height } = element.getBoundingClientRect();
+      return width > 0 && height > 0 && x >= left && x <= left + width && y >= top && y <= top + height;
+    }) ?? null;
+    if (arrow !== held) {
+      stop();
+      if (arrow !== null) {
+        held = arrow;
+        timer = setInterval(() => {
+          // An arrow goes once nothing is left out of view on its side.
+          if (arrow.isConnected) arrow.click();
+          else stop();
+          onScrolled();
+        }, SCROLL_REPEAT_MS);
+      }
+    }
+    return arrow !== null;
+  };
+  return { over, stop };
+}
+
 /** One press on a tab's label, from its pointer down until its pointer goes up or is cancelled. */
 interface Gesture {
   id: string;
@@ -13,6 +55,7 @@ interface Gesture {
   /** The drag was cancelled; the gesture lasts until its pointer goes up, so its click is still the drag's. */
   cancelled: boolean;
   captured: boolean;
+  arrows: ArrowHold;
   detach: () => void;
 }
 
@@ -90,6 +133,7 @@ export function useLayoutTabDrag({ strip, list, ids, enabled, onDrop }: Options)
   const finish = (current: Gesture): void => {
     if (gesture.current !== current) return;
     gesture.current = null;
+    current.arrows.stop();
     current.detach();
     releaseCapture(current);
     setDrag(null);
@@ -107,6 +151,7 @@ export function useLayoutTabDrag({ strip, list, ids, enabled, onDrop }: Options)
     }
     if (current.cancelled) return;
     current.cancelled = true;
+    current.arrows.stop();
     releaseCapture(current);
     setDrag(null);
   };
@@ -130,6 +175,12 @@ export function useLayoutTabDrag({ strip, list, ids, enabled, onDrop }: Options)
   const start = (id: string, event: PointerEvent<HTMLElement>): void => {
     if (gesture.current !== null) finish(gesture.current);
     swallow.current = false;
+    const last = { x: event.clientX, y: event.clientY };
+    /** Draws the drag with the pointer where it was last seen. An arrow takes no drop. */
+    const draw = (): void => {
+      const onArrow = current.arrows.over(strip.current, last.x, last.y);
+      setDrag({ id: current.id, line: onArrow ? null : (targetAt(current.id, last.x, last.y)?.line ?? null) });
+    };
     const current: Gesture = {
       id,
       pointer: event.pointerId,
@@ -139,6 +190,9 @@ export function useLayoutTabDrag({ strip, list, ids, enabled, onDrop }: Options)
       moved: false,
       cancelled: false,
       captured: false,
+      arrows: holdOverArrows(() => {
+        if (gesture.current === current) draw();
+      }),
       detach: () => undefined,
     };
     const onMove = (move: globalThis.PointerEvent): void => {
@@ -165,11 +219,15 @@ export function useLayoutTabDrag({ strip, list, ids, enabled, onDrop }: Options)
           }
         }
       }
-      setDrag({ id: current.id, line: targetAt(current.id, move.clientX, move.clientY)?.line ?? null });
+      last.x = move.clientX;
+      last.y = move.clientY;
+      draw();
     };
     const onUp = (up: globalThis.PointerEvent): void => {
       if (up.pointerId !== current.pointer) return;
-      const target = current.moved && !current.cancelled ? targetAt(current.id, up.clientX, up.clientY) : null;
+      const target = current.moved && !current.cancelled && !current.arrows.over(strip.current, up.clientX, up.clientY)
+        ? targetAt(current.id, up.clientX, up.clientY)
+        : null;
       finish(current);
       if (target !== null) latest.current.onDrop(current.id, target.index, latest.current.ids);
     };
