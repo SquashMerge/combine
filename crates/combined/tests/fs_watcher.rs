@@ -494,8 +494,7 @@ fn reported(rx: &mut UnboundedReceiver<FileChange>, space: &SpaceId) -> bool {
 }
 
 /// The production watcher: a space that is no longer watched reports neither by event nor by
-/// check, its neighbour still does, and once watched again it reports the edit made in between
-/// and later ones.
+/// check, its neighbour still does, and once watched again it reports later edits.
 #[test]
 fn an_unwatched_space_is_silent_until_it_is_watched_again() {
     let (_a, space) = scratch_space();
@@ -524,10 +523,6 @@ fn an_unwatched_space_is_silent_until_it_is_watched_again() {
     assert_reported(&mut rx, &neighbour, &beside);
 
     watcher.watch(&space).unwrap();
-    assert!(
-        change_after(&mut rx, &space, "settings.json", || {}),
-        "the edit made in between was never reported"
-    );
     assert_reported(&mut rx, &space, &workspace);
     assert_reported(&mut rx, &neighbour, &beside);
 }
@@ -589,7 +584,7 @@ fn unwatching_a_deleted_project_leaves_nothing_and_it_can_return() {
         while rx.try_recv().is_ok() {}
         fs::create_dir_all(&workspace).unwrap();
         watcher.watch(&space).unwrap();
-        followed(&watcher, &mut rx, &space, true, "back");
+        assert!(watcher.is_armed(&space), "{noticed}");
         assert_reported(&mut rx, &space, &workspace);
     }
 }

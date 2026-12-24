@@ -10,13 +10,14 @@ mod mcp_support;
 mod panel_support;
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{
     ClientMessage, LayoutOp, McpCaller, MutateLayout, PanelState, RequestId, TermId, UnwatchLayout,
 };
+use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{
     LayoutTiming, PanelCreate, PanelTiming, PanelUpdate, LAYOUT_FILE, SCRATCH_TTL_MS, WATCH_GRACE,
 };
@@ -122,18 +123,8 @@ fn unwatched_rig(
         store.write_quiet(&home, path, text.as_bytes().to_vec());
     }
     before(&stall, &home);
-    let away = server.dir.path().join("away");
-    std::fs::create_dir_all(away.join(".git")).unwrap();
-    let term = server.spawn_terminal();
-    server.control.set_group(
-        &term,
-        Some(TermGroup {
-            key: "sp1".to_owned(),
-            space_name: Some("app".to_owned()),
-            tab_name: Some("shell".to_owned()),
-        }),
-    );
-    server.wait_terminal_in_space(&term, &home);
+    let away = folder(&server, "away");
+    let term = terminal_at_home(&server);
     Rig {
         server,
         store,
@@ -144,6 +135,28 @@ fn unwatched_rig(
         away,
         others: Cell::new(0),
     }
+}
+
+/// A terminal in the daemon's project folder, once it is listed there.
+fn terminal_at_home(server: &PanelServer) -> TermId {
+    let term = server.spawn_terminal();
+    server.control.set_group(
+        &term,
+        Some(TermGroup {
+            key: "sp1".to_owned(),
+            space_name: Some("app".to_owned()),
+            tab_name: Some("shell".to_owned()),
+        }),
+    );
+    server.wait_terminal_in_space(&term, &server.space);
+    term
+}
+
+/// Another project folder.
+fn folder(server: &PanelServer, name: &str) -> PathBuf {
+    let dir = server.dir.path().join(name);
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    dir
 }
 
 fn wait_watched(rig: &Rig, watched: bool) {
@@ -640,6 +653,100 @@ fn an_edit_between_the_reads_and_the_watch_is_seen() {
     assert_eq!(rig.source("note"), "one");
     hold.release();
     rig.wait_source("note", "late");
+}
+
+/// The real store: a panel made during the rest, and gone again between the return's read and its
+/// watch, leaves the disk as it was at the last check before the rest. It must not stay served.
+#[test]
+fn a_panel_gone_before_the_return_is_watched_is_not_served() {
+    for (before, gone) in [
+        (None, ""),
+        (Some(""), "panels"),
+        (Some("panels"), "panels/new"),
+    ] {
+        let stall = Arc::new(StallingStore::new(Arc::new(FsFileStore::without_events())));
+        let clock = Arc::new(FakeMonotonic::new(1_000));
+        let server = PanelServer::start_with_backend(
+            PanelServerConfig {
+                served: Some(stall.clone()),
+                unused_clock: Some(clock.clone()),
+                ..config()
+            },
+            FakeConfig::default(),
+        );
+        let home = server.space.clone();
+        let workspace = Path::new(&home.0).join(".workspace");
+        assert!(!workspace.exists());
+        if let Some(before) = before {
+            std::fs::create_dir_all(workspace.join(before)).unwrap();
+        }
+        let away = folder(&server, "away");
+        let term = terminal_at_home(&server);
+        let served = || match server.panels.list(&home) {
+            Ok(list) => list.panels.iter().any(|panel| panel.id == "new"),
+            Err(_) => false,
+        };
+        assert!(wait_until(ANSWER_WAIT, || server
+            .panels
+            .list(&home)
+            .is_ok()));
+        // One check of the files, which then has the disk as it is before the rest.
+        std::thread::sleep(Duration::from_millis(1_200));
+
+        let stop = stall.stall_unwatch(&home);
+        let away = SpaceId(away.to_str().unwrap().to_owned());
+        server.control.set_foreground_cwd(&term, Some(&away.0));
+        server.wait_terminal_in_space(&term, &away);
+        assert!(wait_until(ANSWER_WAIT, || server
+            .panels
+            .inactive_spaces()
+            .unwrap()
+            .contains(&home)));
+        clock.advance(GRACE);
+        assert!(wait_until(ANSWER_WAIT, || stall.entered()));
+        stop.release();
+        let panel = workspace.join("panels/new");
+        std::fs::create_dir_all(&panel).unwrap();
+        std::fs::write(
+            panel.join("panel.json"),
+            r#"{"version":1,"renderer":"markdown"}"#,
+        )
+        .unwrap();
+        std::fs::write(panel.join("content.md"), "new").unwrap();
+
+        let watch = stall.stall_watch(&home);
+        server.control.set_foreground_cwd(&term, Some(&home.0));
+        assert!(wait_until(ANSWER_WAIT, || stall.entered() && served()));
+        std::fs::remove_dir_all(workspace.join(gone)).unwrap();
+        watch.release();
+        assert!(
+            wait_until(ANSWER_WAIT, || !served()),
+            "the panel stayed served, with {gone:?} gone"
+        );
+    }
+}
+
+/// The layout too is read when the space is used, not only once it is watched.
+#[test]
+fn a_return_reads_the_layout_before_its_watch() {
+    let rig = rig();
+    let layout = rig.layout_revision();
+    let seen = rig.events().len();
+    rig.rest();
+    rig.edit(
+        LAYOUT_FILE,
+        &LAYOUT.replace(r#""active":"note""#, r#""active":"two""#),
+    );
+    let hold = rig.stall.stall_watch(&rig.home);
+    rig.come_back();
+    assert!(wait_until(ANSWER_WAIT, || rig.stall.entered()));
+    assert!(
+        wait_until(ANSWER_WAIT, || rig.events().len() > seen),
+        "the layout waited for the watch"
+    );
+    hold.release();
+    assert_eq!(rig.events_after(seen), ["layout.changed"]);
+    assert_eq!(rig.layout_revision(), layout + 1);
 }
 
 /// The stop and the start run in the order asked, so a use while the stop runs ends watched.

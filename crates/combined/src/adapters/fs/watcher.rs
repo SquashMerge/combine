@@ -111,7 +111,7 @@ fn workspace_spellings(space: &SpaceId) -> Vec<PathBuf> {
 pub struct WatchRoots {
     spaces: Vec<WatchedSpace>,
     /// What [`SpaceWatcher::watch`] found on disk when it added each space, until [`poll`] takes
-    /// it. It stays when the space is no longer watched, since nothing has compared with it yet.
+    /// it.
     baselines: BTreeMap<SpaceId, Seen>,
 }
 
@@ -144,7 +144,7 @@ impl WatchRoots {
             arm_error: None,
         });
         if let Some(baseline) = baseline {
-            self.baselines.entry(space.clone()).or_insert(baseline);
+            self.baselines.insert(space.clone(), baseline);
         }
         true
     }
@@ -153,6 +153,7 @@ impl WatchRoots {
     fn remove(&mut self, space: &SpaceId) -> bool {
         let before = self.spaces.len();
         self.spaces.retain(|watched| &watched.space != space);
+        self.baselines.remove(space);
         self.spaces.len() < before
     }
 }
@@ -552,9 +553,8 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
 
 /// Checks every watched space's `.workspace/` against the check before, and sends what changed.
 /// `seen` is the re-arm thread's own record of the last check of each space; a space seen for
-/// the first time is compared with what [`SpaceWatcher::watch`] found when it added it. The
-/// record of a space no longer watched is kept, so a space watched again is compared with what
-/// was there when its checks stopped, and only a change in between is reported, once. The roots' lock is held only to read the spaces, never across a stat.
+/// the first time, or again after a stop, is compared with what [`SpaceWatcher::watch`] found when
+/// it added it. The roots' lock is held only to read the spaces, never across a stat.
 ///
 /// Another `.workspace/`, or one that came or went, is settled first ([`settle_and_report`]):
 /// nothing else reports one created where none was watched. So is one whose watch doesn't match
@@ -572,10 +572,10 @@ fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>)
             .collect();
         (spaces, std::mem::take(&mut roots.baselines))
     };
-    for (space, baseline) in baselines {
-        // An older record is of the checks before the space was watched again.
-        seen.entry(space).or_insert(baseline);
-    }
+    seen.retain(|space, _| spaces.contains(space));
+    // An older record is of the checks before the space was watched again. The caller has read
+    // the space since, so a change back to that record must be reported too.
+    seen.extend(baselines);
     for space in spaces {
         let served = shared.served.of(&space);
         let before = seen.get(&space);
@@ -631,6 +631,9 @@ struct Shared {
     /// Told each path just after notify accepted a watch on it.
     #[cfg(test)]
     on_register: Option<OnRegister>,
+    /// Told each path just after notify refused it.
+    #[cfg(test)]
+    on_refusal: Option<OnRegister>,
 }
 
 impl Shared {
@@ -656,7 +659,12 @@ impl Shared {
     fn register(&self, watcher: &mut RecommendedWatcher, path: &Path) -> notify::Result<()> {
         self.unregister(watcher, path);
         let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        watcher.watch(path, RecursiveMode::Recursive)?;
+        let watched = watcher.watch(path, RecursiveMode::Recursive);
+        #[cfg(test)]
+        if let (Err(_), Some(on_refusal)) = (&watched, &self.on_refusal) {
+            on_refusal(path);
+        }
+        watched?;
         #[cfg(test)]
         if let Some(on_register) = &self.on_register {
             on_register(path);
@@ -795,15 +803,20 @@ fn arm(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Result<b
                 (Some(before), Some(after)) if before == after => Ok(before),
                 _ => continue,
             },
-            Err(_)
-                if matches!(
-                    std::fs::symlink_metadata(&workspace),
-                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(error) => Err(error),
+            Err(error) => match std::fs::symlink_metadata(&workspace) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(false);
+                }
+                // It was missing when notify looked and has appeared since. A link that leads
+                // nowhere stays missing to notify.
+                Ok(found)
+                    if matches!(error.kind, notify::ErrorKind::PathNotFound)
+                        && (!found.is_symlink() || (shared.identify)(&workspace).is_some()) =>
+                {
+                    continue;
+                }
+                _ => Err(error),
+            },
         };
         let mut roots = shared.roots();
         let Some(watched) = roots
@@ -1043,6 +1056,8 @@ impl SpaceWatcher {
             registered: Mutex::new(Vec::new()),
             #[cfg(test)]
             on_register: None,
+            #[cfg(test)]
+            on_refusal: None,
         });
         let (rearm, requests) = mpsc::channel();
         let handler_shared = Arc::clone(&shared);
@@ -1072,8 +1087,9 @@ impl SpaceWatcher {
     /// never been added, so a later call tries again, and the error is returned. A call for a
     /// space whose `.workspace/` failed to arm after it appeared tries that arm again. What is on
     /// disk when the space is added is what the first check compares with, so a change made once
-    /// this returns is reported. A space watched again after [`SpaceWatcher::unwatch`] is compared
-    /// with the last check before that instead, so the first check reports what changed since.
+    /// this returns is reported, and a caller that reads the space then misses nothing. That goes
+    /// for a space watched again after [`SpaceWatcher::unwatch`] too: what changed in between is
+    /// for the caller to read.
     pub fn watch(&self, space: &SpaceId) -> notify::Result<()> {
         let spellings = workspace_spellings(space);
         let baseline = self
@@ -1351,6 +1367,7 @@ mod tests {
             arms: AtomicU64::new(0),
             registered: Mutex::new(Vec::new()),
             on_register: None,
+            on_refusal: None,
         };
         assert!(shared.roots().add(&space));
         let watcher = notify::recommended_watcher(|_: notify::Result<Event>| {}).unwrap();
@@ -2601,6 +2618,7 @@ mod tests {
             arms: AtomicU64::new(0),
             registered: Mutex::new(Vec::new()),
             on_register: None,
+            on_refusal: None,
         });
         let handler = Arc::clone(&shared);
         let notify = notify::recommended_watcher(move |_: notify::Result<Event>| {
@@ -2635,59 +2653,66 @@ mod tests {
         }
     }
 
+    /// The caller reads the space once it is watched again, so what changed before that is not
+    /// reported, and anything after it is, though the disk is then as it was at the last check
+    /// before the stop.
     #[test]
-    fn a_space_watched_again_reports_once_what_changed_in_between() {
-        type Edit = fn(&Path);
-        let cases: [(&str, Edit, &[&str]); 5] = [
-            ("nothing", |_| {}, &[]),
-            (
-                "a file, twice",
-                |at| {
-                    std::fs::write(at.join(LAYOUT_FILE), "one").unwrap();
-                    std::fs::write(at.join(LAYOUT_FILE), "three").unwrap();
-                },
-                &["layout.json"],
-            ),
-            (
-                "a panel",
-                |at| std::fs::remove_dir_all(at.join("panels/p")).unwrap(),
-                &["panels"],
-            ),
-            (
-                "another folder",
-                |at| {
-                    std::fs::rename(at, at.with_file_name("old")).unwrap();
-                    std::fs::create_dir(at).unwrap();
-                },
-                &EVERYTHING,
-            ),
-            (
-                "no folder",
-                |at| std::fs::remove_dir_all(at).unwrap(),
-                &EVERYTHING,
-            ),
-        ];
-        for (what, edit, expected) in cases {
-            // Unwatched after its first check, and before it.
-            for checked in [true, false] {
-                let mut idle = idle(Box::new(folder_id), |_| {});
-                let space = idle.space.clone();
-                idle.watcher.watch(&space).unwrap();
-                if checked {
-                    assert!(idle.polled().is_empty());
-                }
-                idle.watcher.unwatch(&space);
-                assert!(!idle.watcher.is_armed(&space));
-                assert_eq!(idle.registrations(), (0, 0), "{what}");
-                edit(&idle.workspace);
-                assert!(idle.polled().is_empty(), "{what}: checked while unwatched");
-
-                idle.watcher.watch(&space).unwrap();
-                assert_eq!(idle.watcher.is_armed(&space), idle.workspace.exists());
-                assert_eq!(idle.polled(), expected, "{what}, checked: {checked}");
-                assert!(idle.polled().is_empty(), "{what}: reported twice");
+    fn a_space_watched_again_reports_what_changes_from_then_on() {
+        // Stopped after its first check, and before it.
+        for checked in [true, false] {
+            let mut idle = idle(Box::new(folder_id), |_| {});
+            let space = idle.space.clone();
+            let panels = idle.workspace.join("panels");
+            std::fs::remove_dir_all(&panels).unwrap();
+            idle.watcher.watch(&space).unwrap();
+            if checked {
+                assert!(idle.polled().is_empty());
             }
+            idle.watcher.unwatch(&space);
+            assert!(!idle.watcher.is_armed(&space));
+            assert_eq!(idle.registrations(), (0, 0));
+            std::fs::create_dir_all(panels.join("new")).unwrap();
+            std::fs::write(idle.workspace.join(LAYOUT_FILE), "one").unwrap();
+            assert!(idle.polled().is_empty(), "checked while unwatched");
+
+            idle.watcher.watch(&space).unwrap();
+            assert!(idle.watcher.is_armed(&space));
+            std::fs::remove_dir_all(&panels).unwrap();
+            assert_eq!(idle.polled(), ["panels"], "checked: {checked}");
+            assert!(idle.polled().is_empty(), "reported twice");
+
+            idle.watcher.unwatch(&space);
+            std::fs::remove_dir_all(&idle.workspace).unwrap();
+            idle.watcher.watch(&space).unwrap();
+            assert!(!idle.watcher.is_armed(&space));
+            assert!(idle.polled().is_empty(), "gone before it was watched");
         }
+    }
+
+    /// notify refuses a missing folder, and the folder appears before the refusal is looked
+    /// into: it is there to be watched, so that is no failure.
+    #[test]
+    fn a_workspace_that_appears_while_it_is_refused_is_watched() {
+        let mut rig = rig();
+        let workspace = rig.workspace.clone();
+        rig.shared.on_refusal = Some(Box::new(move |_| {
+            let _ = std::fs::create_dir(&workspace);
+        }));
+        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
+        assert!(armed(&rig));
+        assert_eq!(registrations(&rig), (1, 1));
+
+        // A link that leads nowhere is there too, but notify can't watch it.
+        let mut rig = rig_with(Box::new(folder_id));
+        let link = rig.workspace.clone();
+        rig.shared.on_refusal = Some(Box::new(move |_| {
+            let _ = std::os::unix::fs::symlink("nowhere", &link);
+        }));
+        assert!(
+            arm(&rig.shared, &rig.cell, &rig.space).is_err(),
+            "the dead link was taken as watched"
+        );
+        assert!(rig.shared.arm_error(&rig.space).is_some());
     }
 
     #[test]

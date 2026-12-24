@@ -229,10 +229,10 @@ impl Stall {
     }
 }
 
-/// A [`MemoryFileStore`] whose next read or listing of a chosen path blocks its thread, with a
+/// A file store, mostly a [`MemoryFileStore`], whose next read or listing of a chosen path blocks its thread, with a
 /// record of every call it saw.
 pub struct StallingStore {
-    inner: Arc<MemoryFileStore>,
+    inner: Arc<dyn FileStore>,
     slots: Mutex<Vec<StallSlot>>,
     entered: AtomicBool,
     log: Mutex<Vec<StoreOp>>,
@@ -241,7 +241,7 @@ pub struct StallingStore {
 }
 
 impl StallingStore {
-    pub fn new(inner: Arc<MemoryFileStore>) -> StallingStore {
+    pub fn new<S: FileStore + 'static>(inner: Arc<S>) -> StallingStore {
         StallingStore {
             inner,
             slots: Mutex::new(Vec::new()),
@@ -423,6 +423,10 @@ impl FileStore for StallingStore {
     async fn unwatch(&self, space: &SpaceId) {
         self.block_if_stalled(StallKind::Unwatch, space, "");
         self.inner.unwatch(space).await;
+    }
+
+    fn served_panels(&self, space: &SpaceId, ids: &[String]) {
+        self.inner.served_panels(space, ids);
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {

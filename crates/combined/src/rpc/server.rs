@@ -6133,8 +6133,8 @@ impl Server {
         let resumed = !changes.resume.is_empty();
         for space in changes.resume {
             // The reads are asked for before anything that uses the space is answered. The
-            // watch then reports what changed since the pause, so an edit that lands between a
-            // read and the watch is seen too.
+            // files are read again once the watch is in place (`apply_watch_setup`), so an edit
+            // that lands between a read and the watch is seen too.
             for file in [
                 SpaceFile::Settings.path(),
                 SpaceFile::Lock.path(),
@@ -6444,16 +6444,17 @@ impl Server {
         }
     }
 
-    /// Reports what a watch setup found. A space watched for the first time is read again,
-    /// since an edit made while the watch was being set up raised no event: the layout here, and
-    /// its settings and lock in `watched` if this is the space's first watch. A recovery already
-    /// re-reads the layout and the panels.
+    /// Reports what a watch setup found. A space watched for the first time, or again
+    /// after a pause, is read again, since an edit made before the watch was in place
+    /// raised no event: the layout and the panels here, and its settings and lock in `watched`. A
+    /// recovery already re-reads the layout and the panels.
     fn apply_watch_setup(&mut self, setup: WatchSetup) {
         let ok = setup.result.is_ok();
         let recovered = ok && self.unwatched.contains_key(&setup.space);
         self.watched(&setup.space, setup.result);
         if ok && !recovered {
             self.layouts.apply_change(&setup.space);
+            self.panel_change(setup.space, PANELS_DIR.to_string());
         }
     }
 
@@ -10325,6 +10326,37 @@ mod tests {
                 assert_eq!(rig.server.setup_work, closed.then_some(stop));
                 assert_eq!(rig.server.ever_watched.contains(&rig.space), !closed);
             }
+        }
+
+        /// A watch that ended after a pause would mark the space as watched while the stop waits
+        /// behind it, and its next use would then not watch it again.
+        #[tokio::test]
+        async fn a_space_whose_watch_is_running_or_queued_is_not_paused() {
+            let mut rig = Rig::new().await;
+            rig.drain_panels().await;
+            let clock = Arc::new(FakeMonotonic::new(0));
+            rig.server.unused_clock = clock.clone();
+            let watch = SetupWork::Watch(rig.space.clone());
+            let other = SetupWork::Watch(SpaceId("/other".to_owned()));
+            rig.server.setup_queue.clear();
+            rig.server.setup_running = Some(Box::pin(std::future::pending()));
+            rig.server.setup_work = Some(watch.clone());
+            rig.server.terminals.apply_list(&[]);
+            rig.server.mark_active_spaces();
+            clock.advance(crate::core::WATCH_GRACE.0);
+            rig.server.mark_active_spaces();
+            assert!(rig.server.setup_queue.is_empty(), "paused under its watch");
+            rig.server.setup_work = Some(other);
+            rig.server.setup_queue.push_back(watch.clone());
+            rig.server.mark_active_spaces();
+            assert_eq!(rig.server.setup_queue, [watch], "paused behind its watch");
+            assert!(rig.server.ever_watched.contains(&rig.space));
+            rig.server.setup_queue.clear();
+            rig.server.mark_active_spaces();
+            assert_eq!(
+                rig.server.setup_queue,
+                [SetupWork::Unwatch(rig.space.clone())]
+            );
         }
 
         /// The pass that sees a space used again has its panels' reads under way when it ends, so

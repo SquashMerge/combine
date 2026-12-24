@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! An in-memory [`FileStore`] with one revision counter per space.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -23,8 +23,6 @@ struct SpaceFiles {
     fallback: BTreeMap<String, Vec<u8>>,
     read_only: bool,
     watched: bool,
-    /// The paths changed since the space was unwatched; none before its first watch.
-    unreported: Option<BTreeSet<String>>,
     write_counts: BTreeMap<String, u64>,
     remove_counts: BTreeMap<String, u64>,
     read_counts: BTreeMap<String, u64>,
@@ -51,9 +49,7 @@ impl State {
         let Some(entry) = self.spaces.get_mut(space) else {
             return;
         };
-        if let Some(unreported) = &mut entry.unreported {
-            unreported.insert(path.to_string());
-        } else if entry.watched {
+        if entry.watched {
             let _ = self.changes.send(FileChange {
                 space: space.clone(),
                 path: path.to_string(),
@@ -459,9 +455,6 @@ impl FileStore for MemoryFileStore {
             return Err(error.clone());
         }
         entry.watched = true;
-        for path in entry.unreported.take().unwrap_or_default() {
-            state.notify(space, &path);
-        }
         Ok(())
     }
 
@@ -469,9 +462,7 @@ impl FileStore for MemoryFileStore {
         let mut state = self.state();
         let entry = state.spaces.entry(space.clone()).or_default();
         entry.unwatch_count += 1;
-        if std::mem::take(&mut entry.watched) {
-            entry.unreported = Some(BTreeSet::new());
-        }
+        entry.watched = false;
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {

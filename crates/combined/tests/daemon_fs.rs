@@ -785,10 +785,10 @@ fn store_contract_change_on_outside_write() {
     assert!(poll_change(&mut memory_changes).is_some());
 }
 
-/// Watched again after an unwatch, a space reports a file edited in between once, however often,
-/// and nothing when nothing changed.
+/// Watched again after an unwatch, a space reports what changes from then on: what changed in
+/// between is for the caller to read.
 #[test]
-fn store_contract_watched_again_reports_what_changed_in_between() {
+fn store_contract_watched_again_reports_only_later_changes() {
     let scratch = ShortTempDir::new();
     let fs_space = space(&scratch, "work");
     fs::create_dir_all(Path::new(&fs_space.0).join(".workspace")).unwrap();
@@ -816,15 +816,13 @@ fn store_contract_watched_again_reports_what_changed_in_between() {
                 .collect::<Vec<_>>()
         };
         assert!(taken().is_empty(), "written before it was ever watched");
-        for (edits, expected) in [(0, &[][..]), (2, &[LAYOUT][..]), (0, &[][..])] {
-            block_on(store.unwatch(space));
-            for edit in 0..edits {
-                write(&format!("edit {edit}"));
-            }
-            assert!(taken().is_empty(), "reported while unwatched");
-            block_on(store.watch(space)).unwrap();
-            assert_eq!(taken(), expected);
-        }
+        block_on(store.unwatch(space));
+        write("in between");
+        assert!(taken().is_empty(), "reported while unwatched");
+        block_on(store.watch(space)).unwrap();
+        assert!(taken().is_empty(), "written before it was watched again");
+        write("later on");
+        assert_eq!(taken(), [LAYOUT]);
     }
 }
 

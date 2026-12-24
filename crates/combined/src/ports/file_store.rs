@@ -204,8 +204,8 @@ pub trait FileStore: Send + Sync {
         max_entries: usize,
     ) -> Result<Option<DirListing>, StoreError>;
     /// Starts reporting changes under the space's `.workspace/` on [`FileStore::changes`]. A
-    /// space watched again after [`FileStore::unwatch`] also gets the changes made in between,
-    /// each path once however often it changed.
+    /// change made before this returns, or since an [`FileStore::unwatch`], may go unreported, so
+    /// the caller reads what it holds of the space again afterwards.
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError>;
     /// Stops reporting changes of the space, until it is watched again. A change noticed just
     /// before may still arrive. A space that isn't watched, or whose folder is gone, is no
