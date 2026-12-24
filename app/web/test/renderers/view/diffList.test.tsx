@@ -562,3 +562,158 @@ it('34: gives the same list below the root its cap, no toolbar and no scroller i
   fireEvent.click(header(0));
   expect(header(0).getAttribute('aria-expanded')).toBe('false');
 });
+
+const focused = () => document.activeElement as HTMLElement;
+const region = (index: number) => row(index).querySelector<HTMLElement>('[role="region"]')!;
+const label = () => focused().getAttribute('aria-label');
+/** As `sizes`, with a box for every line too. */
+const laid = () => geometry({ height: HEIGHT, line: () => 18, size: (_index, item) => laidOut(item) });
+
+/** Down from the first file's `Patch` box. */
+function enter() {
+  act(() => region(0).focus());
+  key(region(0), 'ArrowDown');
+}
+
+it('38: moves over the lines with the arrows, Home and End, which are no tab stops', () => {
+  laid();
+  const patch = '@@ -1 +1 @@\n-one\n+two\n@@ -9 +9 @@\n-three\n+four\n';
+  render(show([file(0, 1, { patch }), file(1)]));
+  expect([...lineRows(row(0))].filter((each) => each.tabIndex === -1)).toHaveLength(4);
+  expect([...lineRows()].some((each) => each.getAttribute('tabindex') === '0')).toBe(false);
+  enter();
+  expect(label()).toBe('Changed, old line 1: one');
+  expect(key(focused(), 'ArrowUp')).toBe(false);
+  expect(label()).toBe('Changed, old line 1: one');
+  key(focused(), 'ArrowDown');
+  key(focused(), 'ArrowDown');
+  // Past the fold line, which is no line.
+  expect(label()).toBe('Changed, old line 9: three');
+  key(focused(), 'End');
+  expect(label()).toBe('Changed, new line 9: four');
+  key(focused(), 'ArrowDown');
+  expect(label()).toBe('Changed, new line 9: four');
+  key(focused(), 'Home');
+  expect(label()).toBe('Changed, old line 1: one');
+});
+
+it('38: mounts the chunk of a line far from the focused one, and keeps it mounted', () => {
+  laid();
+  render(show([file(0, 400)]));
+  enter();
+  key(focused(), 'End');
+  expect(label()).toBe('Added, line 400: line 400');
+  const last = focused();
+  scroll(1);
+  expect(last.isConnected).toBe(true);
+  key(last, 'Home');
+  expect(label()).toBe('Added, line 1: line 1');
+});
+
+it('38: scrolls sideways from the box and from a line, eight characters at a time', () => {
+  laid();
+  const moved: number[] = [];
+  render(show([file(0, 3, { patch: added(3, 'long'.repeat(200)) })]));
+  const strip = row(0).querySelector<HTMLElement>('.combine-view__diff-scroll')!;
+  let left = 0;
+  Object.defineProperty(strip, 'scrollLeft', { get: () => left, set: (to: number) => { left = to; moved.push(to); } });
+  act(() => region(0).focus());
+  expect(key(region(0), 'ArrowRight')).toBe(false);
+  enter();
+  key(focused(), 'ArrowRight');
+  key(focused(), 'ArrowLeft');
+  expect(moved).toEqual([58, 116, 58]);
+  expect(row(0).querySelector('h3 > button')!.getAttribute('aria-expanded')).toBe('true');
+});
+
+it('38: returns from a line to its file with Escape, and claims it', () => {
+  laid();
+  render(show([file(0)]));
+  const bubbled = vi.fn();
+  viewport().parentElement!.addEventListener('keydown', bubbled);
+  enter();
+  expect(key(focused(), 'Escape')).toBe(false);
+  expect(focused()).toBe(row(0));
+  act(() => region(0).focus());
+  expect(key(region(0), 'Escape')).toBe(true);
+});
+
+it('38: puts focus on the file when a refresh removes the focused line', () => {
+  laid();
+  const { rerender } = render(show([file(0, 5)]));
+  enter();
+  key(focused(), 'End');
+  const line = focused();
+  rerender(show([file(0, 2)]));
+  expect(line.isConnected).toBe(false);
+  expect(focused()).toBe(row(0));
+});
+
+it('38: outside a list, puts focus on the diff box when a refresh removes the focused line', () => {
+  laid();
+  const { rerender } = render(show([file(0, 5)], FILE));
+  const box = () => document.querySelector<HTMLElement>('[role="region"]')!;
+  act(() => box().focus());
+  key(box(), 'ArrowDown');
+  key(focused(), 'End');
+  rerender(show([file(0, 2)], FILE));
+  expect(focused()).toBe(box());
+});
+
+it('38: takes no focus when a refresh changes a diff nothing is focused in', () => {
+  laid();
+  const { rerender } = render(show([file(0, 5)]));
+  rerender(show([file(0, 2)]));
+  expect(focused()).toBe(document.body);
+});
+
+it('38: extends a selection with Shift-click by hand, within a file and into another, both ways', () => {
+  laid();
+  render(show([file(0, 4, { patch: added(4, 'first') }), file(1, 3, { patch: added(3, 'second') })]));
+  const text = (index: number, line = 0) => row(index).querySelectorAll('.combine-view__diff-text')[line]!.firstChild!;
+  const selection = document.getSelection()!;
+  const shift = (to: Node, offset: number) => {
+    document.caretPositionFromPoint = () => ({ offsetNode: to, offset }) as unknown as CaretPosition;
+    return fireEvent.mouseDown(to.parentElement!, { shiftKey: true, button: 0 });
+  };
+  const ends = () => [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset];
+  for (const [from, to] of [[[0, 0], [0, 3]], [[0, 3], [0, 0]], [[0, 0], [1, 2]], [[1, 2], [0, 0]]] as const) {
+    selection.collapse(text(from[0], from[1]), 2);
+    // Stopped, so the press focuses nothing.
+    expect(shift(text(to[0], to[1]), 4)).toBe(false);
+    expect(ends()).toEqual([text(from[0], from[1]), 2, text(to[0], to[1]), 4]);
+  }
+  // With nothing selected there is nothing to extend, and a plain press is the browser's.
+  selection.removeAllRanges();
+  expect(shift(text(0), 1)).toBe(true);
+  selection.collapse(text(0), 0);
+  expect(fireEvent.mouseDown(text(0, 1).parentElement!, { button: 0 })).toBe(true);
+  delete (document as { caretPositionFromPoint?: unknown }).caretPositionFromPoint;
+  selection.removeAllRanges();
+});
+
+it('38: keeps the focus on its line, not its row number, across the change of columns', () => {
+  const layout = geometry({ height: HEIGHT, width: 700, line: () => 18, size: (_index, item) => laidOut(item) });
+  const patch = `@@ -1,6 +1,6 @@\n${'-old\n'.repeat(3)}${'+new\n'.repeat(3)} a\n b\n c\n`;
+  render(show([file(0, 6, { patch })]));
+  const wide = (width: number) => {
+    layout.dimensions.width = width;
+    layout.notify();
+    layout.notify();
+  };
+  enter();
+  for (let step = 0; step < 7; step += 1) key(focused(), 'ArrowDown');
+  expect(label()).toBe('Line 5: b');
+  wide(1000);
+  expect(label()).toBe('Line 5: b');
+  wide(700);
+  expect(label()).toBe('Line 5: b');
+  // A removed line shares its row with an added one in two columns, and is still the one kept.
+  key(focused(), 'Home');
+  key(focused(), 'ArrowDown');
+  const removed = label();
+  wide(1000);
+  expect(label()).toContain('old line 2: old');
+  wide(700);
+  expect(label()).toBe(removed);
+});

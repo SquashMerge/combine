@@ -1,10 +1,10 @@
 /** What a list that draws diffs keeps for them, and what every diff on the page shares. */
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import type { FocusEvent, KeyboardEvent, RefObject } from 'react';
 import type { LinePlace } from '../../model/panelView';
 import type { BoundDiff, BoundNode } from './binder';
 import { CHUNK_ROWS, displayRows, isLarge, lineCount, parseDiff, STEP_ROWS } from './diffModel';
-import type { Columns, DiffFile, DisplayRow } from './diffModel';
+import type { Columns, DiffFile, DiffLine, DisplayRow } from './diffModel';
 import { ViewSitesContext } from './viewSites';
 
 export const LINE_HEIGHT = 18;
@@ -277,8 +277,28 @@ export function useSelectionEnds(
 const sideOf = (node: Node | null): string | undefined =>
   (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-side]')?.dataset.side;
 
+/**
+ * Shift-click on a diff's line. A press there focuses what has a tabindex, which drops the
+ * selection, so the press is stopped and the selection extended to where it landed.
+ */
+function extendByHand(event: MouseEvent): void {
+  const selection = document.getSelection();
+  const diffOf = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)
+    ?.closest('.combine-view__diff-lines');
+  const to = diffOf(event.target as Node | null);
+  if (event.button !== 0 || !selection?.anchorNode || !to) return;
+  // WebKit's only has the older call.
+  const caret = document.caretPositionFromPoint?.(event.clientX, event.clientY);
+  const range = caret ? null : document.caretRangeFromPoint?.(event.clientX, event.clientY);
+  const node = caret?.offsetNode ?? range?.startContainer;
+  if (!node || diffOf(node) !== to) return;
+  event.preventDefault();
+  selection.extend(node, caret?.offset ?? range!.startOffset);
+}
+
 /** A press on one side of a two-column diff makes the other unselectable until the next press. */
 function pressSide(event: Event): void {
+  if (event instanceof MouseEvent && event.shiftKey) extendByHand(event);
   const side = sideOf(event.target instanceof Node ? event.target : null);
   const root = document.documentElement;
   if (side === undefined) delete root.dataset.diffSide;
@@ -343,6 +363,132 @@ export function useDiffCopy(): void {
       delete document.documentElement.dataset.diffSide;
     };
   }, []);
+}
+
+const lineAt = (lines: HTMLElement | null, index: number) => lines
+  ?.querySelector(`:scope > [data-chunk="${Math.floor(index / CHUNK_ROWS)}"]`)
+  ?.children[index % CHUNK_ROWS] as HTMLElement | undefined;
+
+/** Focus without the browser's own centring: the line's scroll margins keep it clear of the header. */
+function focusLine(line: HTMLElement): void {
+  line.focus({ preventScroll: true });
+  line.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+}
+
+/** The first mounted line below the file's header. */
+function firstLineInSight(lines: HTMLElement): HTMLElement | undefined {
+  const edge = lines.closest('.combine-view__diff')?.querySelector('h3')?.getBoundingClientRect().bottom ?? 0;
+  return [...lines.querySelectorAll<HTMLElement>(LINE_ROWS)]
+    .find((line) => line.getBoundingClientRect().bottom > edge + 0.5);
+}
+
+/** Eight characters of the lines: the sign column is two. */
+function eightColumns(lines: HTMLElement): number {
+  const sign = lines.querySelector('.combine-view__diff-sign')?.getBoundingClientRect().width;
+  return sign ? sign * 4 : 58;
+}
+
+/** Whether a display row draws the line. */
+const draws = (row: DisplayRow | undefined, line: DiffLine) => row?.type === 'line' && (row.old === line || row.new === line);
+
+/**
+ * The keys of a diff's lines, which are focusable but not tab stops. `chunks` must stay mounted:
+ * the one with the focused line, and the one with a line about to be focused.
+ */
+export function useLineKeys({ lines, strip, shown, toRow }: {
+  lines: RefObject<HTMLElement | null>;
+  strip: RefObject<HTMLElement | null>;
+  shown: readonly DisplayRow[];
+  /** Takes the focus back from the lines. */
+  toRow: () => void;
+}) {
+  /** The focused line, and the row it was in when focused. */
+  const [held, setHeld] = useState<{ line: DiffLine; index: number } | null>(null);
+  const [wanted, setWanted] = useState<number | null>(null);
+  const holding = useRef<Element | null>(null);
+  // The other layout puts the line in another row; a replaced file has it in none.
+  const found = held === null ? -1 : shown.findIndex((row) => draws(row, held.line));
+  const focused = held === null ? null : found < 0 ? held.index : found;
+
+  useLayoutEffect(() => {
+    if (wanted !== null) {
+      const line = lineAt(lines.current, wanted);
+      setWanted(null);
+      if (line) focusLine(line);
+      return;
+    }
+    const element = holding.current;
+    if (element === null) return;
+    const now = found < 0 ? undefined : lineAt(lines.current, found);
+    if (now && now !== element && (document.activeElement === element || document.activeElement === document.body)) {
+      // No scrolling: the list is keeping the line being read where it was.
+      now.focus({ preventScroll: true });
+      return;
+    }
+    if (element.isConnected) return;
+    holding.current = null;
+    setHeld(null);
+    if (document.activeElement === null || document.activeElement === document.body) toRow();
+  });
+
+  const onFocus = (event: FocusEvent<HTMLElement>) => {
+    const line = event.target;
+    const chunk = line.parentElement;
+    if (!line.matches(LINE_ROWS) || chunk?.dataset.chunk === undefined) return;
+    holding.current = line;
+    const index = Number(chunk.dataset.chunk) * CHUNK_ROWS + [...chunk.children].indexOf(line);
+    const row = shown[index];
+    if (row?.type !== 'line') return;
+    // A row with both sides keeps the one that was focused, for the way back to one column.
+    setHeld((old) => ({ line: old !== null && draws(row, old.line) ? old.line : (row.new ?? row.old)!, index }));
+  };
+  const onBlur = (event: FocusEvent<HTMLElement>) => {
+    // An element removed while focused isn't a blur of anyone's.
+    if (event.target !== holding.current || !event.target.isConnected) return;
+    holding.current = null;
+    setHeld(null);
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const { key, target, currentTarget } = event;
+    if (event.defaultPrevented || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
+      || event.nativeEvent.isComposing || !(target instanceof HTMLElement) || lines.current === null) return;
+    const region = target === currentTarget;
+    if (!region && !target.matches(LINE_ROWS)) return;
+    const claim = () => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      claim();
+      if (strip.current) strip.current.scrollLeft += (key === 'ArrowLeft' ? -1 : 1) * eightColumns(lines.current);
+      return;
+    }
+    if (region) {
+      if (key !== 'ArrowDown' && key !== 'ArrowUp') return;
+      claim();
+      const line = firstLineInSight(lines.current);
+      if (line) focusLine(line);
+      return;
+    }
+    if (key === 'Escape') {
+      claim();
+      toRow();
+      return;
+    }
+    const step = key === 'ArrowDown' || key === 'Home' ? 1 : key === 'ArrowUp' || key === 'End' ? -1 : 0;
+    if (step === 0 || focused === null) return;
+    claim();
+    let at = key === 'Home' ? 0 : key === 'End' ? shown.length - 1 : focused + step;
+    while (at >= 0 && at < shown.length && shown[at]!.type !== 'line') at += step;
+    if (at < 0 || at >= shown.length) return;
+    const line = lineAt(lines.current, at);
+    if (line) focusLine(line);
+    else setWanted(at);
+  };
+
+  const chunks = [focused, wanted].flatMap((at) => (at === null ? [] : [Math.floor(at / CHUNK_ROWS)]));
+  return { chunks, onKeyDown, onFocus, onBlur };
 }
 
 const WRAP = 'M1.5 3h11M1.5 7h8.5a2 2 0 0 1 0 4H7.5M9 9.5L7.5 11 9 12.5';

@@ -20,6 +20,7 @@ const RENDERER_LIBRARIES = ['pele', 'markdown-it', 'highlight.js', 'dompurify'];
 const RENDERERS = [
   'renderers/mermaid/render.ts',
   'renderers/markdown/render.ts',
+  'renderers/markdown/diffColour.ts',
   'renderers/records/render.ts',
 ];
 

@@ -50,6 +50,9 @@ interface RecordsOptions {
 
 const loadRecords = () => import('./records/render');
 
+/** The colouring of a diff's lines, with the highlighter, loaded when a diff first has lines. */
+export const loadDiffColour = () => import('./markdown/diffColour');
+
 export type RecordsTableFactory = typeof drawViewTable;
 
 /** Loads the table factory and its stylesheet through the records entry. */

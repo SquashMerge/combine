@@ -2,8 +2,11 @@
  * Draws the real View in a real layout engine and prints what jsdom can't show: that a file's header
  * sticks, that columns line up, that copied text is only code and that the modal has one scroller;
  * in two columns that pairs are level, that the line being read stays put across the layout's width
- * and wrap, and that both sides scroll sideways together.
- * The patches are made up.
+ * and wrap, and that both sides scroll sideways together; that syntax colour arriving changes no
+ * height, that marks show and that a focused line stays clear of the header.
+ *
+ * `diff.html?timing` runs the timing instead: how long the parts take, on large made-up patches.
+ * Run it on a quiet machine. The patches are made up.
  */
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -11,7 +14,9 @@ import '../../src/shell/fonts';
 import '../../src/shell/tokens.css';
 import '../../src/shell/shell.css';
 import '../../src/panels/dataPanel.css';
+import { colourLines } from '../../src/renderers/markdown/diffColour';
 import { View } from '../../src/renderers/view/View';
+import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
 interface Check {
   name: string;
@@ -155,7 +160,8 @@ async function copy(): Promise<Check> {
   const stage = await show(BARE, RECORDS);
   const texts = all(fileRow(stage, 0), '.combine-view__diff-text').slice(0, 4);
   const selection = document.getSelection()!;
-  selection.setBaseAndExtent(texts[0]!.firstChild!, 0, texts[3]!.firstChild!, texts[3]!.textContent!.length);
+  // By child, not by character: colour splits a line into spans.
+  selection.setBaseAndExtent(texts[0]!, 0, texts[3]!, texts[3]!.childNodes.length);
   let written = '';
   const event = new Event('copy', { bubbles: true, cancelable: true });
   Object.defineProperty(event, 'clipboardData', { value: { setData: (_type: string, data: string) => { written = data; } } });
@@ -482,8 +488,344 @@ async function upWrapped(width: number): Promise<Check> {
   };
 }
 
+/** Source with every kind of colour, long enough in places to wrap. `salt` makes it new. */
+function source(salt: string, count: number) {
+  const body = Array.from({ length: count }, (_, at) => {
+    const tail = at % 4 === 0 ? ' and a long trailing remark that goes on'.repeat(4) : '';
+    if (at % 10 === 3) {
+      return `-const before_${salt}_${at}: number = ${at}; // was${tail}\n+const after_${salt}_${at}: number = ${at + 1}; // now${tail}`;
+    }
+    return ` export function ${salt}_${at}(value: string) { return value + "text ${at}"; } /* note${tail} */`;
+  });
+  return {
+    path: `src/example/colour/${salt}.ts`,
+    patch: [`@@ -1,${count} +1,${count} @@`, ...body, ''].join('\n'),
+  };
+}
+
+const textNode = (element: Node): Node => (element.firstChild === null ? element : textNode(element.firstChild));
+const coloured = (stage: ParentNode) => all(stage, '.combine-view__diff-text [class*="hljs-"]').length;
+const boxes = (stage: ParentNode) => all(stage, '.combine-view__diff-row')
+  .map((row) => { const box = row.getBoundingClientRect(); return `${Math.round(box.top * 10)}:${box.height}`; });
+
+/** Colour puts spans in the lines: the rows are measured with them and with the same text in one. */
+async function colourHeights(width: number, wrapped: boolean): Promise<Check> {
+  const stage = await show(BARE, [source(`h${width}${wrapped ? 'w' : ''}`, 80)], false, width);
+  if (wrapped) await toggleWrap(stage);
+  await settleLayout();
+  const spans = coloured(stage);
+  const marks = all(stage, '.combine-view__diff-mark').length;
+  const before = boxes(stage);
+  for (const text of all(stage, '.combine-view__diff-text')) text.textContent = text.textContent;
+  const after = boxes(stage);
+  const differ = before.flatMap((box, at) => (box === after[at] ? [] : [{ at, coloured: box, plain: after[at] }]));
+  return {
+    name: `colour and marks change no row's height at ${width}px, wrap ${wrapped ? 'on' : 'off'}`,
+    pass: spans > 0 && marks > 0 && differ.length === 0,
+    measured: { layout: layouts(stage), rows: before.length, spans, marks, differ: differ.slice(0, 3) },
+  };
+}
+
+/** The colour of a file not coloured before arrives after its first draw, under a selection too. */
+async function lateColour(): Promise<Check> {
+  const stage = await show(BARE, [source('first', 30)]);
+  const next = [source('late', 100)];
+  const panel = (records: readonly unknown[]) => (
+    <div key={drawn} style={{ width: NARROW, height: 520, display: 'flex', flexDirection: 'column' }}>
+      <section className="data-panel" data-fill="true">
+        <div className="data-panel-content" data-fill="true">
+          <View view={BARE} records={records} nowMs={0} zone={0} />
+        </div>
+      </section>
+    </div>
+  );
+  drawn += 1;
+  flushSync(() => root.render(panel(next)));
+  const list = () => one(host, '.combine-view__list-scroll');
+  const text = textNode(one(host, '.combine-view__diff-text'));
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(text, 0, text, 6);
+  const held = selection.toString();
+  const before = { spans: coloured(host), top: list().scrollTop, height: list().scrollHeight };
+  await settleLayout();
+  const during = { spans: coloured(host), selected: selection.toString() };
+  selection.removeAllRanges();
+  await settleLayout();
+  const after = { spans: coloured(host), top: list().scrollTop, height: list().scrollHeight };
+  return {
+    name: 'late colour waits for a selection, and moves and resizes nothing',
+    pass: before.spans === 0 && during.spans === 0 && during.selected === held && after.spans > 0
+      && after.top === before.top && after.height === before.height,
+    measured: { before, during, held, after },
+  };
+}
+
+async function markStyle(): Promise<Check> {
+  const stage = await show(BARE, [source('mark', 20)]);
+  await settleLayout();
+  const mark = one(stage, '.combine-view__diff-mark');
+  // A changed word inside a comment, which a tinted row otherwise quietens.
+  const quiet = all(stage, '.combine-view__diff-mark.hljs-comment');
+  const style = getComputedStyle(mark);
+  const measured = {
+    background: style.backgroundColor, shadow: style.boxShadow, color: style.color,
+    text: getComputedStyle(one(stage, '.combine-view__diff')).color,
+    inComments: [...new Set(quiet.map((each) => getComputedStyle(each).color))],
+  };
+  return {
+    name: 'a mark has its own background and underline, and the text colour',
+    pass: measured.background !== 'rgba(0, 0, 0, 0)' && measured.shadow.includes('inset') && measured.color === measured.text
+      && measured.inComments.join() === measured.text,
+    measured,
+  };
+}
+
+const press = (name: string) => {
+  document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }));
+};
+
+/** Arrows over the lines, down past the panel and back up under the header. */
+async function lineFocus(width: number): Promise<Check> {
+  const stage = await show(BARE, RECORDS, false, width);
+  const list = await midFile(stage);
+  const file = fileRow(stage, 1);
+  one(file, '[role="region"]').focus();
+  const hidden: unknown[] = [];
+  const moved = new Set<string>();
+  for (const [name, times] of [['ArrowDown', 40], ['ArrowUp', 60]] as const) {
+    for (let step = 0; step < times; step += 1) {
+      press(name);
+      await new Promise<void>((done) => { requestAnimationFrame(() => setTimeout(done, 10)); });
+      const line = document.activeElement as HTMLElement;
+      moved.add(line.getAttribute('aria-label') ?? line.className);
+      const box = line.getBoundingClientRect();
+      const top = one(file, 'h3').getBoundingClientRect().bottom;
+      const bottom = list.getBoundingClientRect().bottom;
+      if (box.top < top - 0.6 || box.bottom > bottom + 0.6) hidden.push({ name, step, box: [box.top, box.bottom], top, bottom });
+    }
+  }
+  press('Escape');
+  return {
+    name: `a line focused by the arrows stays clear of the header, at ${width}px; Escape returns to the file`,
+    pass: hidden.length === 0 && moved.size > 30 && document.activeElement === file,
+    measured: { lines: moved.size, hidden: hidden.slice(0, 3), active: document.activeElement?.className },
+  };
+}
+
+/**
+ * A press as near to a real one as a page can make: the events in order, and what the engine does
+ * on a press it was not stopped from, which is to focus the nearest thing that can be.
+ */
+function pressAt(target: HTMLElement, clientX: number, clientY: number, shiftKey: boolean) {
+  const init = { bubbles: true, cancelable: true, shiftKey, button: 0, clientX, clientY, detail: 1 };
+  const kept = target.dispatchEvent(new MouseEvent('mousedown', init));
+  if (kept) {
+    target.closest<HTMLElement>('[tabindex]')?.focus();
+    const caret = document.caretRangeFromPoint(clientX, clientY)!;
+    if (!shiftKey) document.getSelection()!.collapse(caret.startContainer, caret.startOffset);
+  }
+  target.dispatchEvent(new MouseEvent('mouseup', init));
+  target.dispatchEvent(new MouseEvent('click', init));
+}
+
+/** Click a line, Shift-click another: down, up, and into another file, in one and two columns. */
+async function shiftClick(width: number): Promise<Check> {
+  const stage = await show(BARE, [record(1, 8), record(2, 8)], false, width);
+  await settleLayout();
+  const text = (index: number, line: number) => all(fileRow(stage, index),
+    '.combine-view__diff-code:not([data-side="old"]) > .combine-view__diff-text')[line]!;
+  const press = (element: HTMLElement, shift: boolean) => {
+    const box = element.getBoundingClientRect();
+    pressAt(element, box.left + 40, box.top + 9, shift);
+  };
+  const selection = document.getSelection()!;
+  const seen: unknown[] = [];
+  let pass = true;
+  for (const [name, from, to] of [['down', [0, 0], [0, 3]], ['up', [0, 3], [0, 0]], ['across', [0, 1], [1, 2]]] as const) {
+    selection.removeAllRanges();
+    press(text(from[0], from[1]), false);
+    press(text(to[0], to[1]), true);
+    const characters = selection.toString().length;
+    const ends = [fileRow(stage, from[0]).contains(selection.anchorNode), fileRow(stage, to[0]).contains(selection.focusNode),
+      text(to[0], to[1]).parentElement!.parentElement!.contains(selection.focusNode)];
+    pass &&= characters > 40 && ends.every(Boolean);
+    seen.push({ name, characters, ends });
+  }
+  selection.removeAllRanges();
+  return {
+    name: `Shift-click extends a selection down, up and into another file, at ${width}px`,
+    pass, measured: { layout: layouts(stage), seen },
+  };
+}
+
+const frame = () => new Promise<void>((done) => { requestAnimationFrame(() => setTimeout(done, 0)); });
+const round = (ms: number) => Math.round(ms * 10) / 10;
+
+/** Runs after the frame now being drawn has been painted. */
+const afterPaint = () => new Promise<void>((done) => {
+  const channel = new MessageChannel();
+  channel.port1.onmessage = () => done();
+  channel.port2.postMessage(null);
+});
+const nextFrame = () => new Promise<void>((done) => { requestAnimationFrame(() => done()); });
+/** Lets what the last step left to do be done before the next is timed. */
+const settleFrame = () => nextFrame().then(afterPaint);
+
+/**
+ * From an act at the start of a frame, through React's render and the layout, to that frame's
+ * paint, or to the paint of the first frame that has what the act asked for. No wait for the first
+ * frame is counted.
+ */
+async function painted(act: () => void, there: () => boolean): Promise<{ ms: number; frames: number }> {
+  await nextFrame();
+  const from = performance.now();
+  flushSync(act);
+  await afterPaint();
+  let frames = 1;
+  for (; !there() && frames < 30; frames += 1) {
+    await nextFrame();
+    await afterPaint();
+  }
+  return { ms: there() ? round(performance.now() - from) : Infinity, frames };
+}
+
+/** One file at about the loader's cap, one character to a line. */
+const CAPPED = {
+  path: 'src/example/capped.ts',
+  patch: ['@@ -0,0 +1,28000 @@', ...Array.from({ length: 28_000 }, () => '+x'), ''].join('\n'),
+};
+const CROWD = Array.from({ length: 300 }, (_, file) => ({
+  path: `src/example/crowd/file-${file}.ts`,
+  patch: ['@@ -0,0 +1,100 @@', ...Array.from({ length: 100 }, (_, at) => `+let a${at} = ${file};`), ''].join('\n'),
+}));
+const LONG = {
+  path: 'src/example/long.ts',
+  patch: ['@@ -0,0 +1,450 @@', ...Array.from({ length: 450 }, (_, at) => `+const s${at} = "${'long '.repeat(36)}";`), '']
+    .join('\n'),
+};
+
+const lineNumbers = () => all(host, '.combine-view__diff-row[data-new-line]');
+const chunkIds = () => all(host, '.combine-view__diff-chunk').map((chunk) => chunk.dataset.chunk!);
+
+function draw(records: readonly unknown[]) {
+  drawn += 1;
+  flushSync(() => root.render(null));
+  return painted(() => root.render(
+    <div key={drawn} style={{ width: WIDE, height: 520, display: 'flex', flexDirection: 'column' }}>
+      <section className="data-panel" data-fill="true">
+        <div className="data-panel-content" data-fill="true">
+          <View view={BARE} records={records} nowMs={0} zone={0} />
+        </div>
+      </section>
+    </div>,
+  ), () => host.querySelector('h3') !== null);
+}
+
+/**
+ * Scrolls an opened file through by its scroll position, timing each step that mounts a chunk. React
+ * renders a scroll in a task of its own, not at once, so the work is timed to that task and the
+ * layout after it, and the next frame's paint is added: all of the work and none of the waiting.
+ */
+async function mounts(times: number[], step: number, steps: number) {
+  const list = one(host, '.combine-view__list-scroll');
+  for (let at = 0; at < steps; at += 1) {
+    const before = new Set(chunkIds());
+    await nextFrame();
+    const from = performance.now();
+    list.scrollTop += step;
+    list.dispatchEvent(new Event('scroll'));
+    // Task by task until the chunk is there; a step that mounts none gives up.
+    let added = 0;
+    while (added === 0 && performance.now() - from < 50) {
+      await afterPaint();
+      added = chunkIds().filter((id) => !before.has(id)).length;
+    }
+    void host.offsetHeight;
+    const rendered = performance.now() - from;
+    await nextFrame();
+    const painting = performance.now();
+    await afterPaint();
+    // A step that mounts more than one counts each as its share.
+    for (let chunk = 0; chunk < added; chunk += 1) times.push(round((rendered + performance.now() - painting) / added));
+    await settleFrame();
+  }
+}
+
+async function timing() {
+  const checks: Check[] = [];
+  const add = (name: string, ms: number, target: number, more: object = {}) => {
+    checks.push({ name, pass: ms <= target, measured: { ms, target, ...more } });
+  };
+  for (const [name, records] of [['the capped file', [CAPPED]], ['300 files', CROWD], ['long lines', [LONG]]] as const) {
+    const from = performance.now();
+    for (const each of records) parseDiff(each.patch, false);
+    add(`parse: ${name}`, round(performance.now() - from), 100);
+  }
+  const crowd = await draw(CROWD);
+  add('first draw: 300 files', crowd.ms, 100, { frames: crowd.frames, lines: lineNumbers().length });
+  await settleLayout();
+  const chunkTimes: number[] = [];
+  for (const [name, each] of [['the capped file', CAPPED], ['long lines', LONG]] as const) {
+    const first = await draw([each]);
+    add(`first draw: ${name}`, first.ms, 100, { frames: first.frames });
+    await settleLayout();
+    const header = one(host, 'h3 > button');
+    if (header.getAttribute('aria-expanded') === 'false') {
+      const open = await painted(() => header.click(), () => lineNumbers().length > 0);
+      add(`opening a file: ${name}`, open.ms, 100, { frames: open.frames, lines: lineNumbers().length });
+      await settleLayout();
+    }
+    const more = host.querySelector<HTMLElement>('.combine-view__diff-more');
+    if (more) {
+      const height = () => one(host, '.combine-view__diff-lines').getBoundingClientRect().height;
+      const before = height();
+      const next = await painted(() => more.click(), () => height() > before);
+      add(`opening a step: ${name}`, next.ms, 100, { frames: next.frames, height: [before, height()] });
+      // Every step the file has, up to ten, so the scroll goes through a large opened file.
+      for (let step = 0; step < 8; step += 1) {
+        flushSync(() => host.querySelector<HTMLElement>('.combine-view__diff-more')?.click());
+        await settle();
+      }
+    }
+    await settleLayout();
+    one(host, '.combine-view__list-scroll').scrollTop = 0;
+    await settleLayout();
+    await mounts(chunkTimes, 900, 100);
+  }
+  const sorted = [...chunkTimes].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)] ?? Infinity;
+  add('mounting a chunk, median', median, 16, { mounts: sorted.length });
+  add('mounting a chunk, worst', sorted.at(-1) ?? Infinity, 50, { mounts: sorted.length });
+
+  // One task colours one piece: the densest sources of the size it may have.
+  const full = (line: string) => line.repeat(Math.ceil(COLOUR_PIECE_CHARACTERS / line.length))
+    .slice(0, COLOUR_PIECE_CHARACTERS - 1);
+  const dense: [string, string][] = [
+    ['typescript', 'const a = f("b", 1); // c\n'], ['typescript', 'x\n'], ['rust', 'let a: u8 = f("b", 1); // c\n'],
+    ['json', '{"a": [1, true, "b"]},\n'], ['bash', 'a="$b" && echo ${c} # d\n'], ['python', 'def a(b="c"): return 1\n'],
+    ['yaml', 'a: [1, "b"] # c\n'], ['javascript', 'const a = `b ${c}`;\n'], ['toml', 'a = "b" # c\n'],
+    // Unbroken runs, as long as a coloured line may be.
+    ['toml', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`], ['typescript', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`],
+    // A dotted key that runs on from line to line.
+    ['toml', `${'a.'.repeat(COLOUR_LINE_CHARACTERS / 2)}\n`],
+  ];
+  const tasks = dense.map(([language, line], at) => {
+    const source = `${full(line)}${at % 10}`;
+    const from = performance.now();
+    colourLines(source, language);
+    return { language, line: line.trim().slice(0, 40), ms: round(performance.now() - from) };
+  });
+  add('one highlight task', Math.max(...tasks.map((task) => task.ms)), 50, { characters: COLOUR_PIECE_CHARACTERS, tasks });
+  flushSync(() => root.render(null));
+  return checks;
+}
+
 async function run() {
   await document.fonts.load('12px "JetBrains Mono"');
+  if (location.search === '?timing') {
+    report(await timing().catch((error: unknown) => [{ name: 'the timing threw', pass: false, measured: String(error) }]));
+    return;
+  }
   const checks: Check[] = [];
   for (const check of [
     () => sticky('the header is at the top of the scroller mid-file', BARE),
@@ -496,6 +838,9 @@ async function run() {
     () => openAbove(4, 0, 'press'), () => openAbove(2, 36, 'press'),
     () => openAbove(4, 0, 'Right'), () => openAbove(2, 36, 'Right'), moreAtTheButton, pixels,
     () => upWrapped(NARROW), () => upWrapped(WIDE),
+    () => colourHeights(NARROW, false), () => colourHeights(NARROW, true),
+    () => colourHeights(WIDE, false), () => colourHeights(WIDE, true),
+    lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), () => shiftClick(NARROW), () => shiftClick(WIDE),
   ]) {
     try {
       checks.push(await check());
@@ -503,6 +848,10 @@ async function run() {
       checks.push({ name: 'a check threw', pass: false, measured: String(error) });
     }
   }
+  report(checks);
+}
+
+function report(checks: Check[]) {
   const result = { pass: checks.every((check) => check.pass), userAgent: navigator.userAgent, checks };
   document.getElementById('result')!.textContent = JSON.stringify(result, null, 2);
 }
