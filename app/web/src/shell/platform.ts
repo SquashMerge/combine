@@ -10,3 +10,8 @@ export function isMacPlatform(): boolean {
 export function shortcutLabel(key: string): string {
   return isMacPlatform() ? `⌘${key}` : `Ctrl+${key}`;
 }
+
+/** What a request box says sends it. */
+export function sendHint(): string {
+  return `${isMacPlatform() ? shortcutLabel('↩') : 'Ctrl+Enter'} sends`;
+}

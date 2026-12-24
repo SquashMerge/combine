@@ -7,12 +7,23 @@
  * It is a store the drawn threads subscribe to, so that a keystroke redraws one thread and not the
  * window.
  */
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { PanelPort } from '../ipc/port';
 import type { HostsSnapshot, TerminalSummary } from '../model/hosts';
 import type { DecimalU64, TermId } from '../model/ids';
 import { type LastAgents, currentLastAgent } from '../model/lastAgent';
-import type { PanelThread, ThreadAction, ThreadTerminal } from '../model/panelThreads';
+import {
+  EMPTY_THREAD_ENTRY,
+  type PanelThreads,
+  type RowChoice,
+  type ThreadAction,
+  type ThreadChoice,
+  type ThreadControls,
+  type ThreadEntry,
+  type ThreadSpace,
+  draftOf,
+  draftTarget,
+} from '../model/panelThreads';
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
@@ -20,74 +31,13 @@ import { type ActionSession, actionSessionOf } from '../model/terminalActions';
 /** How long after a watch is answered a thread the host didn't push again is kept. */
 export const THREAD_SWEEP_MS = 1_000;
 
-/** A row's pick. `byUser` tells a pick from the default it was shown with. */
-export interface RowChoice extends ThreadChoice {
-  byUser: boolean;
-}
-
-/** The agent picked for a panel; a `null` terminal is the entry that names none. */
-export interface ThreadChoice {
-  terminal: TermId | null;
-  /** The backend instance the terminal ID was picked from: another one may reuse it. */
-  instance: string | null;
-}
-
-export interface ThreadEntry {
-  thread: PanelThread | null;
-  /** By request ID, when that request last changed here. */
-  changed: Readonly<Record<string, { at: number; seen: string }>>;
-  /** Which arrival this thread is, for the sweep after a watch. */
-  arrival: number;
-  open: boolean;
-  expanded: boolean;
-  /** The rows in the order they had when the list was opened. */
-  order: readonly DecimalU64[];
-  /** One draft for a new request and one for each question, by `draftTarget`. */
-  drafts: Readonly<Record<string, string>>;
-  /** The request whose question the box answers, or `null` for a new request. */
-  replyTo: DecimalU64 | null;
-  /** The box's agent. */
-  choice: ThreadChoice | null;
-  /** By request ID, the agent of that row. */
-  rows: Readonly<Record<string, RowChoice>>;
-  /** The panel was removed while its box held text, which is all that is left of it. */
-  gone: boolean;
-  /** A send or an action is out: the panel's thread buttons are off and the text is read-only. */
-  out: boolean;
-  error: string | null;
-  /** The user asked for the box and it hasn't taken the focus yet. */
-  wantsFocus: boolean;
-  /** The request the user's own send stored, until the open list has scrolled to it. */
-  scrollTo: DecimalU64 | null;
-}
-
-const EMPTY: ThreadEntry = {
-  thread: null,
-  changed: {},
-  arrival: 0,
-  open: false,
-  expanded: false,
-  order: [],
-  drafts: {},
-  replyTo: null,
-  choice: null,
-  rows: {},
-  gone: false,
-  out: false,
-  error: null,
-  wantsFocus: false,
-  scrollTo: null,
-};
-
-/** What the box is writing: the answer to a question, or a new request. */
-export const draftTarget = (entry: ThreadEntry): string => entry.replyTo ?? '';
-
-export const draftOf = (entry: ThreadEntry): string => entry.drafts[draftTarget(entry)] ?? '';
+/** The threads as the shell holds them, with the whole store. */
+export type ShellThreads = PanelThreads<ThreadStore>;
 
 const keyOf = (space: SpaceKey, panel: string): string => JSON.stringify([space.hostId, space.path, panel]);
 const spacePrefix = (space: SpaceKey): string => `${JSON.stringify([space.hostId, space.path]).slice(0, -1)},`;
 
-export class ThreadStore {
+export class ThreadStore implements ThreadControls {
   private readonly entries = new Map<string, ThreadEntry>();
   private readonly listeners = new Set<() => void>();
   private readonly sweeps = new Map<string, { hostId: string; timer: ReturnType<typeof setTimeout> }>();
@@ -111,7 +61,7 @@ export class ThreadStore {
   };
 
   entry(space: SpaceKey, panel: string): ThreadEntry {
-    return this.entries.get(keyOf(space, panel)) ?? EMPTY;
+    return this.entries.get(keyOf(space, panel)) ?? EMPTY_THREAD_ENTRY;
   }
 
   receive(event: PanelsEvent): void {
@@ -170,7 +120,7 @@ export class ThreadStore {
       return;
     }
     const replyTo = target === '' ? null : (target as DecimalU64);
-    this.write(key, { ...EMPTY, open: true, replyTo, drafts: { [target]: text }, gone: true });
+    this.write(key, { ...EMPTY_THREAD_ENTRY, open: true, replyTo, drafts: { [target]: text }, gone: true });
   }
 
   drawn(space: SpaceKey, panel: string, tile: string | undefined): void {
@@ -356,27 +306,6 @@ export class ThreadStore {
   }
 }
 
-/** A terminal of the space that a request can be sent to. */
-export interface ThreadAgentOption {
-  id: TermId;
-  name: string;
-}
-
-/** What a space offers its threads now. */
-export interface ThreadSpace {
-  terminals: ThreadTerminal[];
-  agents: ThreadAgentOption[];
-  /** What a send is bound to, or `null` while the host's list isn't live. */
-  session: ActionSession | null;
-  instance: string | null;
-  lastAgent: TermId | null;
-}
-
-export interface PanelThreads {
-  store: ThreadStore;
-  space: (space: SpaceKey) => ThreadSpace;
-}
-
 type IdleSince = Map<string, { turn: DecimalU64; since: number }>;
 
 const idleKey = (hostId: string, terminal: TermId): string => `${hostId}\n${terminal}`;
@@ -403,7 +332,7 @@ export function usePanelThreads(
   port: PanelPort | undefined,
   snapshot: HostsSnapshot | null,
   lastAgents: LastAgents,
-): PanelThreads | undefined {
+): ShellThreads | undefined {
   const [store] = useState(() => new ThreadStore(port));
   const [idle] = useState<IdleSince>(() => new Map());
 
@@ -449,18 +378,3 @@ export function usePanelThreads(
     };
   }, [idle, lastAgents, port, snapshot, store]);
 }
-
-/** A panel's entry, redrawing the caller when it changes. */
-export function useThreadEntry(
-  threads: PanelThreads | undefined,
-  space: SpaceKey | null,
-  panel: string | null,
-): ThreadEntry {
-  const read = useCallback(
-    () => (threads === undefined || space === null || panel === null ? EMPTY : threads.store.entry(space, panel)),
-    [panel, space, threads],
-  );
-  return useSyncExternalStore(threads?.store.subscribe ?? subscribeToNothing, read);
-}
-
-const subscribeToNothing = (): (() => void) => () => undefined;

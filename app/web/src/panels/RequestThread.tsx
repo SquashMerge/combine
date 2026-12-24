@@ -3,32 +3,53 @@
  * behind it and the box that asks. Nothing here opens or takes the focus but by the user's click.
  * What the user and the agent wrote is drawn as plain text, never as markup.
  */
-import { Fragment, type KeyboardEvent, useEffect, useLayoutEffect, useReducer, useRef } from 'react';
+import {
+  Fragment,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import type { DecimalU64, TermId } from '../model/ids';
 import {
+  EMPTY_THREAD_ENTRY,
   IDLE_UNANSWERED_MS,
   REQUEST_MAX_BYTES,
   type PanelRequest,
   type PanelThread,
+  type PanelThreads,
   type RequestView,
+  type RowChoice,
   type ThreadButton,
+  type ThreadChoice,
+  type ThreadEntry,
+  type ThreadSpace,
   type ThreadTerminal,
   appName,
+  draftOf,
   isUnfinished,
   requestView,
   waitingRequests,
 } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
-import { isMacPlatform, shortcutLabel } from '../shell/platform';
-import {
-  type PanelThreads,
-  type RowChoice,
-  type ThreadChoice,
-  type ThreadEntry,
-  type ThreadSpace,
-  draftOf,
-  useThreadEntry,
-} from '../shell/usePanelThreads';
+
+/** A panel's entry, redrawing the caller when it changes. */
+export function useThreadEntry(
+  threads: PanelThreads | undefined,
+  space: SpaceKey | null,
+  panel: string | null,
+): ThreadEntry {
+  const read = useCallback(
+    () => (threads === undefined || space === null || panel === null ? EMPTY_THREAD_ENTRY : threads.store.entry(space, panel)),
+    [panel, space, threads],
+  );
+  return useSyncExternalStore(threads?.store.subscribe ?? subscribeToNothing, read);
+}
+
+const subscribeToNothing = (): (() => void) => () => undefined;
 
 /** Why buttons are off while the host is connected but its terminal list isn't live yet. */
 const NOT_LIVE = 'Reconnecting';
@@ -314,6 +335,7 @@ interface BoxProps extends AskProps {
   entry: ThreadEntry;
   offered: ThreadSpace;
   offline: string | null;
+  sendHint: string;
   /** An answer to `request` is out. */
   onAnswerSent: (request: string, call: Promise<boolean>) => void;
   /** The focus was in the box as it went. */
@@ -322,7 +344,7 @@ interface BoxProps extends AskProps {
   onDiscard: (() => void) | undefined;
 }
 
-function Box({ threads, space, panel, title, entry, offered, offline, onAnswerSent, onLeftFocused, onDiscard }: BoxProps) {
+function Box({ threads, space, panel, title, entry, offered, offline, sendHint, onAnswerSent, onLeftFocused, onDiscard }: BoxProps) {
   const { store } = threads;
   const field = useRef<HTMLTextAreaElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -422,7 +444,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, onAnswerSe
             >
               Send
             </button>
-            <span className="request-hint">{isMacPlatform() ? `${shortcutLabel('↩')} sends` : 'Ctrl+Enter sends'}</span>
+            <span className="request-hint">{sendHint}</span>
           </div>
           {terminal === null && none !== null && <p className="request-note">The request waits until an agent is chosen.</p>}
           {typeof terminal === 'string' && waiting > 0 && (
@@ -469,13 +491,15 @@ interface RequestThreadProps extends AskProps {
   title: string;
   /** Why the host can't be reached now, or `null`. */
   offline: string | null;
+  /** How the box says which keys send. */
+  sendHint: string;
   /** The line carries its own Ask button and is always drawn, where there is no tile bar. */
   asks?: boolean;
   /** The tile it is drawn in. */
   tile?: string | undefined;
 }
 
-export function RequestThread({ threads, space, panel, title, offline, asks = false, tile }: RequestThreadProps) {
+export function RequestThread({ threads, space, panel, title, offline, sendHint, asks = false, tile }: RequestThreadProps) {
   const { store } = threads;
   const entry = useThreadEntry(threads, space, panel);
   const offered = threads.space(space);
@@ -668,6 +692,7 @@ export function RequestThread({ threads, space, panel, title, offline, asks = fa
           entry={entry}
           offered={offered}
           offline={offline}
+          sendHint={sendHint}
           onAnswerSent={expectChange}
           onDiscard={asks ? undefined : () => {
             const owner = section.current === null ? null : ownerOf(section.current);

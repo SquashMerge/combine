@@ -5,9 +5,10 @@ import { isUnfinished } from '../model/panelThreads';
 import type { PanelSummary } from '../model/panels';
 import type { JsonObject } from '../model/records';
 import { DataPanel } from '../panels/DataPanel';
-import { RemovedText, RequestThread } from '../panels/RequestThread';
+import { RemovedText, RequestThread, useThreadEntry } from '../panels/RequestThread';
 import { useGlobalShortcut } from './useGlobalShortcut';
-import { type PanelThreads, useThreadEntry } from './usePanelThreads';
+import { sendHint } from './platform';
+import type { ShellThreads } from './usePanelThreads';
 
 /** What Tab can stop on: the drawn panel's controls (a table's filter, a log's scroller) and the buttons. */
 const TABBABLE = 'a[href], button, input, select, textarea, [tabindex]';
@@ -31,7 +32,7 @@ interface RecordsModalProps {
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
   /** The request threads, drawn under the panel. */
-  threads?: PanelThreads | undefined;
+  threads?: ShellThreads | undefined;
   /** The panel's stored table view state: undefined while the client state is unknown, null when none. */
   storedTable?: unknown;
   /** Stores the panel's table view state, or removes it with null. */
@@ -192,7 +193,7 @@ export function RecordsModal({
           <RemovedText threads={threads} space={spaceKey} panel={removed} />
         )}
         {threads !== undefined && (
-          <RequestThread threads={threads} space={spaceKey} panel={panel.id} title={title} offline={null} asks />
+          <RequestThread threads={threads} space={spaceKey} panel={panel.id} title={title} offline={null} sendHint={sendHint()} asks />
         )}
         <div className="records-modal-footer">
           {(waiting > 0 || pinBlocked !== null || actionError !== null) && (

@@ -114,7 +114,9 @@ import { busyKey, busyPanelsOf } from './busyPanels';
 import { type CloseOpener, type CloseQuestion, questionStillMatches } from './closeQuestion';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
-import { draftOf, usePanelThreads, useThreadEntry } from './usePanelThreads';
+import { draftOf } from '../model/panelThreads';
+import { useThreadEntry } from '../panels/RequestThread';
+import { usePanelThreads } from './usePanelThreads';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
 import { DetailModal } from './DetailModal';
 import {

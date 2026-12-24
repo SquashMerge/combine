@@ -31,7 +31,8 @@ import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
 import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
-import type { PanelThreads } from './usePanelThreads';
+import { sendHint } from './platform';
+import type { ShellThreads } from './usePanelThreads';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
 
@@ -133,7 +134,7 @@ interface TileTreeProps {
   panelPort?: PanelPort;
   openUrlPort?: OpenUrlPort;
   /** The request threads of the space's panels, drawn under each. */
-  threads?: PanelThreads | undefined;
+  threads?: ShellThreads | undefined;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
   onPinPanel?: (panel: string) => void;
   /** Asked for by the Review and approve button of an untrusted plugin panel. */
@@ -659,6 +660,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           {...drawn}
           tile={node.id}
           title={tabLabel(list, drawn.panel)}
+          sendHint={sendHint()}
           offline={offlineTitle ?? (panels?.connected === false ? 'Reconnecting' : null)}
         />
       )}

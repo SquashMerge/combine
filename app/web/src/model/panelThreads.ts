@@ -4,6 +4,8 @@
  */
 import type { TerminalSummary } from './hosts';
 import { type DecimalU64, type TermId, ModelError, asRecord, parseDecimalU64, parseTermId } from './ids';
+import type { SpaceKey } from './space';
+import type { ActionSession } from './terminalActions';
 
 const PHASES = ['open', 'working', 'waiting', 'done', 'error', 'closed'] as const;
 const HOLDS = [
@@ -339,4 +341,108 @@ export function requestView(
 ): RequestView {
   const shown = onlineView(request, thread, terminals, nowMs);
   return offline === null ? shown : { ...shown, note: offline, disabled: true };
+}
+
+/** A row's pick. `byUser` tells a pick from the default it was shown with. */
+export interface RowChoice extends ThreadChoice {
+  byUser: boolean;
+}
+
+/** The agent picked for a panel; a `null` terminal is the entry that names none. */
+export interface ThreadChoice {
+  terminal: TermId | null;
+  /** The backend instance the terminal ID was picked from: another one may reuse it. */
+  instance: string | null;
+}
+
+export interface ThreadEntry {
+  thread: PanelThread | null;
+  /** By request ID, when that request last changed here. */
+  changed: Readonly<Record<string, { at: number; seen: string }>>;
+  /** Which arrival this thread is, for the sweep after a watch. */
+  arrival: number;
+  open: boolean;
+  expanded: boolean;
+  /** The rows in the order they had when the list was opened. */
+  order: readonly DecimalU64[];
+  /** One draft for a new request and one for each question, by `draftTarget`. */
+  drafts: Readonly<Record<string, string>>;
+  /** The request whose question the box answers, or `null` for a new request. */
+  replyTo: DecimalU64 | null;
+  /** The box's agent. */
+  choice: ThreadChoice | null;
+  /** By request ID, the agent of that row. */
+  rows: Readonly<Record<string, RowChoice>>;
+  /** The panel was removed while its box held text, which is all that is left of it. */
+  gone: boolean;
+  /** A send or an action is out: the panel's thread buttons are off and the text is read-only. */
+  out: boolean;
+  error: string | null;
+  /** The user asked for the box and it hasn't taken the focus yet. */
+  wantsFocus: boolean;
+  /** The request the user's own send stored, until the open list has scrolled to it. */
+  scrollTo: DecimalU64 | null;
+}
+
+/** The entry of a panel nothing is known about. */
+export const EMPTY_THREAD_ENTRY: ThreadEntry = {
+  thread: null,
+  changed: {},
+  arrival: 0,
+  open: false,
+  expanded: false,
+  order: [],
+  drafts: {},
+  replyTo: null,
+  choice: null,
+  rows: {},
+  gone: false,
+  out: false,
+  error: null,
+  wantsFocus: false,
+  scrollTo: null,
+};
+
+/** What the box is writing: the answer to a question, or a new request. */
+export const draftTarget = (entry: ThreadEntry): string => entry.replyTo ?? '';
+
+export const draftOf = (entry: ThreadEntry): string => entry.drafts[draftTarget(entry)] ?? '';
+
+/** A terminal of the space that a request can be sent to. */
+export interface ThreadAgentOption {
+  id: TermId;
+  name: string;
+}
+
+/** What a space offers its threads now. */
+export interface ThreadSpace {
+  terminals: ThreadTerminal[];
+  agents: ThreadAgentOption[];
+  /** What a send is bound to, or `null` while the host's list isn't live. */
+  session: ActionSession | null;
+  instance: string | null;
+  lastAgent: TermId | null;
+}
+
+/** What a drawn thread reads and does; the store that holds the entries is the shell's. */
+export interface ThreadControls {
+  subscribe: (listener: () => void) => () => void;
+  entry: (space: SpaceKey, panel: string) => ThreadEntry;
+  drawn: (space: SpaceKey, panel: string, tile: string | undefined) => void;
+  discard: (space: SpaceKey, panel: string) => void;
+  scrolled: (space: SpaceKey, panel: string) => void;
+  open: (space: SpaceKey, panel: string, choice: ThreadChoice, replyTo?: DecimalU64 | null) => void;
+  close: (space: SpaceKey, panel: string) => void;
+  focused: (space: SpaceKey, panel: string) => void;
+  toggle: (space: SpaceKey, panel: string, order: readonly DecimalU64[]) => void;
+  setDraft: (space: SpaceKey, panel: string, draft: string) => void;
+  choose: (space: SpaceKey, panel: string, choice: ThreadChoice) => void;
+  chooseRow: (space: SpaceKey, panel: string, request: DecimalU64, choice: RowChoice) => void;
+  send: (space: SpaceKey, panel: string, terminal: TermId | null, expected: ActionSession) => Promise<boolean>;
+  act: (space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession) => Promise<boolean>;
+}
+
+export interface PanelThreads<Store extends ThreadControls = ThreadControls> {
+  store: Store;
+  space: (space: SpaceKey) => ThreadSpace;
 }

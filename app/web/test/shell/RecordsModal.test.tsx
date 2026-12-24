@@ -5,7 +5,7 @@ import type { PanelContent, PanelSummary } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { RecordsModal } from '../../src/shell/RecordsModal';
 import type { PanelRequest } from '../../src/model/panelThreads';
-import { ThreadStore, type PanelThreads } from '../../src/shell/usePanelThreads';
+import { ThreadStore, type ShellThreads } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const HOST = 'host-1' as HostId;
@@ -369,7 +369,7 @@ describe('RecordsModal requests', () => {
   function mountWithThreads() {
     const port = new MemoryPanelPort();
     const store = new ThreadStore(port);
-    const threads: PanelThreads = {
+    const threads: ShellThreads = {
       store,
       space: () => ({
         terminals: [], agents: [], lastAgent: null, instance: 'core-a',

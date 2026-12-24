@@ -1,10 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
-import type { HoldReason, PanelRequest, PanelThread, ThreadMessage, ThreadPhase, ThreadTerminal } from '../../src/model/panelThreads';
+import type { HoldReason, PanelRequest, PanelThread, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
 import type { SpaceKey } from '../../src/model/space';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
-import { THREAD_SWEEP_MS, ThreadStore, type PanelThreads, type ThreadSpace } from '../../src/shell/usePanelThreads';
+import { sendHint } from '../../src/shell/platform';
+import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const SPACE: SpaceKey = { hostId: 'host-1' as HostId, path: '/work' };
@@ -46,11 +47,11 @@ function mount({ offline = null, asks = false }: { offline?: string | null; asks
     instance: 'core-a',
     lastAgent: T9,
   };
-  const threads: PanelThreads = { store, space: () => offered };
+  const threads: ShellThreads = { store, space: () => offered };
   const tree = (why: string | null) => (
     <div className="tile">
       {!asks && <AskButton threads={threads} space={SPACE} panel="p" />}
-      <RequestThread threads={threads} space={SPACE} panel="p" title="Flow" offline={why} asks={asks} />
+      <RequestThread threads={threads} space={SPACE} panel="p" title="Flow" sendHint={sendHint()} offline={why} asks={asks} />
     </div>
   );
   const view = render(tree(offline));
@@ -850,11 +851,11 @@ describe('the focus', () => {
     const port = new MemoryPanelPort();
     const store = new ThreadStore(port);
     const offered: ThreadSpace = { terminals: [], agents: [], session: null, instance: null, lastAgent: null };
-    const threads: PanelThreads = { store, space: () => offered };
+    const threads: ShellThreads = { store, space: () => offered };
     render(
       <div className="tile">
         <AskButton threads={threads} space={SPACE} panel="p" disabledTitle="Host disconnected" />
-        <RequestThread threads={threads} space={SPACE} panel="p" title="Flow" offline="Host disconnected" />
+        <RequestThread threads={threads} space={SPACE} panel="p" title="Flow" sendHint={sendHint()} offline="Host disconnected" />
       </div>,
     );
     act(() => store.receive({
