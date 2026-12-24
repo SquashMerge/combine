@@ -12,7 +12,7 @@ import { TileTree } from '../../src/shell/TileTree';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
 import { installIntersectionObserver } from '../support/fakeIntersectionObserver';
 import { fakeXtermFactory } from '../support/fakeXterm';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_ID, MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { host, snapshot, space } from '../support/snapshots';
@@ -30,13 +30,13 @@ function layout(panels: string[], active: string | null = panels[0] ?? null): La
   return {
     space: '/work',
     layoutRevision: '1' as DecimalU64,
-    root: {
+    tabs: oneTab({
       type: 'split',
       dir: 'h',
       ratio: 0.5,
       a: { type: 'tile', id: 't1', panels, active },
       b: { type: 'tile', id: 't2', panels: [], active: null },
-    },
+    }),
     readOnly: false,
     error: null,
     dropped: null,

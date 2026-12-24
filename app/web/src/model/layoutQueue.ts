@@ -4,7 +4,7 @@ import {
   type LayoutSnapshot,
   SPLIT_RATIO,
   type SplitDirection,
-  layoutTiles,
+  allTiles,
   opsTilesHeld,
 } from './layout';
 
@@ -158,7 +158,7 @@ export class LayoutQueue {
   }
 
   /**
-   * Adds `next` to the tile, then removes `previous`. Sent only while the tile still holds
+   * Adds `next` to the tile, then removes `previous` from that tile only. Sent only while the tile still holds
    * `previous`: once another client has moved it, or closed the tile, the batch would remove
    * `previous` from wherever it went now, or put `next` in the first tile. `outcome.onApplied` runs
    * once the daemon has applied this re-pin, and `outcome.onRefused` if it is given up on.
@@ -167,7 +167,7 @@ export class LayoutQueue {
     this.enqueue(
       [
         { op: 'add_panel', panel: next, tile },
-        { op: 'remove_panel', panel: previous },
+        { op: 'remove_panel', panel: previous, tile },
       ],
       [{ tile, panel: previous }],
       outcome.onRefused,
@@ -183,12 +183,12 @@ export class LayoutQueue {
     this.enqueue([{ op: 'set_ratio', leaves, ratio }], [], onRefused);
   }
 
-  movePanelTo(panel: string, toTile: string, index: number): void {
-    this.enqueue([{ op: 'move_panel', panel, toTile, index }]);
+  movePanelTo(panel: string, fromTile: string, toTile: string, index: number): void {
+    this.enqueue([{ op: 'move_panel', panel, fromTile, toTile, index }]);
   }
 
-  removePanel(panel: string): void {
-    this.enqueue([{ op: 'remove_panel', panel }]);
+  removePanel(panel: string, tile: string): void {
+    this.enqueue([{ op: 'remove_panel', panel, tile }]);
   }
 
   onSnapshot(request: DecimalU64 | null, snapshot: LayoutSnapshot): void {
@@ -277,7 +277,7 @@ export class LayoutQueue {
   private resend(intent: Intent): void {
     const { held } = this;
     if (held === null) return;
-    const tiles = layoutTiles(held.root);
+    const tiles = allTiles(held.tabs);
     const holds = ({ tile, panel, exactly }: LayoutRequirement): boolean => {
       const found = tiles.get(tile);
       return (
@@ -296,7 +296,7 @@ export class LayoutQueue {
       intent.onRefused?.();
       return;
     }
-    if (ops === 'stale' || !opsTilesHeld(ops, tiles)) {
+    if (ops === 'stale' || !opsTilesHeld(ops, held.tabs)) {
       this.refuse(intent, STALE_NOTICE);
       return;
     }

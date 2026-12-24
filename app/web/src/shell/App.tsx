@@ -49,8 +49,9 @@ import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
 import { type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive } from '../model/hosts';
 import {
-  type LayoutNode,
   type LayoutSnapshot,
+  type LayoutTab,
+  firstRoot,
   firstTileId,
   type SplitDirection,
   layoutTiles,
@@ -292,8 +293,8 @@ interface FocusInputs {
   unsettled: ReadonlyMap<string, TermId>;
   layout: LayoutSnapshot | null;
   offline: boolean;
-  /** The layout root the daemon's changes were last judged against (see `newlyActiveTiles`). */
-  before: { space: string; root: LayoutNode } | null;
+  /** The layout tabs the daemon's changes were last judged against (see `newlyActiveTiles`). */
+  before: { space: string; tabs: LayoutTab[] } | null;
   layoutSession: number;
 }
 
@@ -306,14 +307,14 @@ function focusStateOf(inputs: FocusInputs): FocusState {
   const { selected, snapshot, states, unsettled, layout, offline, before, layoutSession } = inputs;
   const selectedId = selected === null ? null : spaceKeyId(selected);
   const host = selected === null ? undefined : snapshot?.hosts.find((candidate) => candidate.hostId === selected.hostId);
-  const tiles = layout === null ? null : layoutTiles(layout.root);
+  const tiles = layout === null ? null : layoutTiles(firstRoot(layout.tabs));
   let shown: FocusState['shown'] = () => undefined;
   if (selected !== null && selectedId !== null && layout !== null && tiles !== null) {
     const space = host?.spaces.find((candidate) => candidate.key.path === selected.path);
     const stored = states.get(selected.hostId);
     const activeTerminal = space === undefined ? null : spaceActiveTerminal(stored, space, unsettled.get(selectedId));
     const ctx = terminalTabsOf(snapshot, selected, activeTerminal);
-    const fronted = before !== null && before.space === selectedId ? newlyActiveTiles(before.root, layout.root) : [];
+    const fronted = before !== null && before.space === selectedId ? newlyActiveTiles(before.tabs, layout.tabs) : [];
     const spaceState = storedSpaceState(stored, selected.path);
     const terminalIds = new Set<string>(space?.terminals.map((terminal) => terminal.id) ?? []);
     const { activeTabs } = restoreSpaceState(
@@ -321,7 +322,7 @@ function focusStateOf(inputs: FocusInputs): FocusState {
       tiles,
       terminalIds,
     );
-    if (ctx !== null) shown = (tile) => shownTerminal(layout.root, tile, activeTabs, ctx)?.id ?? null;
+    if (ctx !== null) shown = (tile) => shownTerminal(firstRoot(layout.tabs), tile, activeTabs, ctx)?.id ?? null;
   }
   return {
     selectedId,
@@ -555,7 +556,7 @@ export function App({
   // its number: a failed pin turns the panel persistent and then back to scratch.
   const modalShowings = useRef(new Map<string, number>());
   const nextShowing = useRef(0);
-  const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
+  const previousRoot = useRef<{ space: string; tabs: LayoutTab[] } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const busyTerminalsRef = useRef<ReadonlySet<string>>(new Set());
   const lastAgentsRef = useRef<LastAgents>(lastAgents);
@@ -1023,7 +1024,7 @@ export function App({
       .find((host) => host.hostId === selected.hostId)
       ?.spaces.find((candidate) => candidate.key.path === selected.path);
     const terminalIds = new Set<string>(space?.terminals.map((terminal) => terminal.id) ?? []);
-    const { root } = shownLayout;
+    const root = firstRoot(shownLayout.tabs);
     const result = restoreSpaceState(
       storedSpaceState(states.get(selected.hostId), selected.path),
       layoutTiles(root),
@@ -1041,7 +1042,7 @@ export function App({
     if (shownLayout === null || restoredTiles === null || selected === null || terminalTabs === null) {
       return null;
     }
-    const tile = layoutTiles(shownLayout.root).get(restoredTiles.focusedTile);
+    const tile = layoutTiles(firstRoot(shownLayout.tabs)).get(restoredTiles.focusedTile);
     if (tile === undefined) return null;
     const panel = shownTab({ id: restoredTiles.focusedTile, ...tile }, restoredTiles.activeTabs);
     const entry = panel === null ? null : terminalTabEntry(panel, terminalTabs);
@@ -1060,7 +1061,7 @@ export function App({
       return null;
     }
     const ids = new Set<string>();
-    for (const tile of layoutTiles(layout.snapshot.root).values()) {
+    for (const tile of layoutTiles(firstRoot(layout.snapshot.tabs)).values()) {
       for (const panel of tile.panels) ids.add(panel);
     }
     for (const panel of list.panels) {
@@ -1253,7 +1254,7 @@ export function App({
       return;
     }
     if (intent.target !== null || shownLayout === null || restoredTiles === null || terminalTabs === null) return;
-    const target = spaceFocusTarget(shownLayout.root, restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
+    const target = spaceFocusTarget(firstRoot(shownLayout.tabs), restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
     if (target === null) intent.request.cancel();
     else if (target !== 'wait') updateFocusIntent(intent.request, (current) => ({ ...current, target }));
   }, [focusIntent, focusState, shownLayout, restoredTiles, terminalTabs, updateFocusIntent]);
@@ -1298,7 +1299,7 @@ export function App({
   // A split's new tile is only a proposed ID until the daemon's layout holds it; placing into it
   // before then would reach the daemon as a tile that doesn't exist yet.
   const pickerTileAcknowledged =
-    shownPicker !== null && layout.snapshot !== null && layoutTiles(layout.snapshot.root).has(shownPicker.tile);
+    shownPicker !== null && layout.snapshot !== null && layoutTiles(firstRoot(layout.snapshot.tabs)).has(shownPicker.tile);
   const pickerWaiting = shownPicker !== null && shownPicker.awaitingSplit && !pickerTileAcknowledged;
   useEffect(() => {
     if (pickerTileAcknowledged) {
@@ -1310,7 +1311,7 @@ export function App({
   const shownChooser =
     chooser !== null && layoutEditable && selected !== null && sameSpace(chooser.space, selected) ? chooser : null;
   const chooserTileAcknowledged =
-    shownChooser !== null && layout.snapshot !== null && layoutTiles(layout.snapshot.root).has(shownChooser.tile);
+    shownChooser !== null && layout.snapshot !== null && layoutTiles(firstRoot(layout.snapshot.tabs)).has(shownChooser.tile);
   const chooserWaiting = shownChooser !== null && shownChooser.awaitingSplit && !chooserTileAcknowledged;
   // The chooser's Existing terminals: the selected space's terminals, against the shown layout, and
   // the session whose live list showed them (null when the list isn't a live one), which a pick
@@ -1335,7 +1336,7 @@ export function App({
   // The move picker is dropped, as a Cancel, on the same terms, and once its source is gone.
   const moveSource =
     movePicker !== null && layout.snapshot !== null && layoutEditable && selected !== null && sameSpace(movePicker.space, selected)
-      ? currentSource(layout.snapshot.root, movePicker.source, restoredTiles?.activeTabs ?? NO_TABS)
+      ? currentSource(firstRoot(layout.snapshot.tabs), movePicker.source, restoredTiles?.activeTabs ?? NO_TABS)
       : null;
   const shownMovePicker = movePicker === null || moveSource === null ? null : { ...movePicker, source: moveSource };
   const moveDropped = movePicker !== null && shownMovePicker === null;
@@ -1361,11 +1362,11 @@ export function App({
     const next = layout.snapshot;
     if (next === null || selected === null || selectedId === null) return;
     const before = previousRoot.current;
-    previousRoot.current = { space: selectedId, root: next.root };
-    const named = before !== null && before.space === selectedId ? newlyActiveTiles(before.root, next.root) : [];
+    previousRoot.current = { space: selectedId, tabs: next.tabs };
+    const named = before !== null && before.space === selectedId ? newlyActiveTiles(before.tabs, next.tabs) : [];
     const wanted = pendingFocus.current;
     const landed =
-      wanted !== null && wanted.space === selectedId ? tileHolding(next.root, wanted.panel) : null;
+      wanted !== null && wanted.space === selectedId ? tileHolding(firstRoot(next.tabs), wanted.panel) : null;
     if (named.length === 0 && landed === null) return;
     const change = (state: ClientSpaceState): ClientSpaceState => {
       const cleared = withoutActiveTabs(state, named);
@@ -1425,18 +1426,18 @@ export function App({
   );
 
   const closePanel = useCallback(
-    (space: SpaceKey, panel: string, opener: CloseOpener = 'pointer') => {
+    (space: SpaceKey, tile: string | null, panel: string, opener: CloseOpener = 'pointer') => {
       if (!layoutEditable) return;
       if (isTerminalTab(panel)) {
         // A terminal tab is only ever taken out of the layout; the terminal itself is never closed.
         if (terminalTabs !== null && terminalTabEntry(panel, terminalTabs)?.kind === 'pending') return;
-        layout.removePanel(panel);
+        if (tile !== null) layout.removePanel(panel, tile);
         return;
       }
       const entry = panelEntry(panelList, panel);
       const label = tabLabel(panelList, panel);
       if (entry.kind === 'missing' || entry.kind === 'skipped') {
-        layout.removePanel(panel);
+        if (tile !== null) layout.removePanel(panel, tile);
         return;
       }
       if (entry.kind === 'loading') return;
@@ -1453,6 +1454,15 @@ export function App({
       });
     },
     [layout, layoutEditable, panelList, terminalTabs],
+  );
+
+  // The palette closes what a drawn tile shows, so the copy in that tile is the one that goes.
+  const closeShownPanel = useCallback(
+    (space: SpaceKey, panel: string, opener: CloseOpener) => {
+      const tile = shownLayout === null ? null : tileHolding(firstRoot(shownLayout.tabs), panel);
+      closePanel(space, tile, panel, opener);
+    },
+    [closePanel, shownLayout],
   );
 
   const pinPanel = useCallback(
@@ -1491,9 +1501,9 @@ export function App({
       const focusedId = restoredTiles?.focusedTile ?? null;
       sendPanelAction({ kind: 'pin' }, space, panel, tabLabel(panelList, panel), () => {
         const current = layout.currentSnapshot(space);
-        if (current === null || current.readOnly || tileHolding(current.root, panel) !== null) return;
+        if (current === null || current.readOnly || tileHolding(firstRoot(current.tabs), panel) !== null) return;
         pendingFocus.current = { space: spaceKeyId(space), panel };
-        if (focusedId !== null && layoutTiles(current.root).has(focusedId)) {
+        if (focusedId !== null && layoutTiles(firstRoot(current.tabs)).has(focusedId)) {
           layout.addPanelTo(panel, focusedId);
         } else {
           layout.addPanel(panel);
@@ -1521,7 +1531,7 @@ export function App({
             // The layout the daemon sent before its answer may not have rendered yet. A panel it
             // already holds is shown and focused at once; otherwise the focus follows the layout.
             const current = layout.currentSnapshot(space);
-            const holder = current === null ? null : tileHolding(current.root, panel);
+            const holder = current === null ? null : tileHolding(firstRoot(current.tabs), panel);
             if (holder === null) return;
             if (pendingFocus.current === wanted) pendingFocus.current = null;
             changeSpaceState(space, (state) => ({
@@ -1598,8 +1608,9 @@ export function App({
     const { space } = shownMovePicker;
     const current = layout.currentSnapshot(space);
     if (current === null || current.readOnly) return false;
-    const source = currentSource(current.root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS);
-    if (source === null || moveKind(current.root, source, target) !== 'move') return false;
+    const root = firstRoot(current.tabs);
+    const source = currentSource(root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS);
+    if (source === null || moveKind(root, source, target) !== 'move') return false;
     moveTo(source, target, {
       onApplied: (tile) => setMoveFocus({ space: spaceKeyId(space), tile }),
       onRefused: () => giveFocusTo(null, opener),
@@ -1637,11 +1648,11 @@ export function App({
       const tab = instance === null ? null : terminalTabId(instance, id);
       if (tab === null) return;
       const focusedId = restoredTiles.focusedTile;
-      const focusedData = layoutTiles(live.root).get(focusedId);
+      const focusedData = layoutTiles(firstRoot(live.tabs)).get(focusedId);
       if (focusedData === undefined) return;
       const shown = shownTab({ id: focusedId, ...focusedData }, restoredTiles.activeTabs);
       if (shown === ACTIVE_TERMINAL_TAB) return;
-      const holder = tileHolding(live.root, tab);
+      const holder = tileHolding(firstRoot(live.tabs), tab);
       if (holder !== null) {
         changeSpaceState(space, (state) => ({
           ...state,
@@ -1686,7 +1697,7 @@ export function App({
       if (shownLayout === null || restoredTiles === null || terminalTabs === null) return;
       const instance = terminalTabs.backend?.instance ?? null;
       if (instance === null) return;
-      const shown = shownTerminal(shownLayout.root, tile, restoredTiles.activeTabs, terminalTabs);
+      const shown = shownTerminal(firstRoot(shownLayout.tabs), tile, restoredTiles.activeTabs, terminalTabs);
       if (shown === null || !terminalTabs.spaceTerminals.some((terminal) => terminal.id === shown.id)) return;
       const next = noteFocusedTerminal(lastAgentsRef.current, selected, shown, instance);
       if (next === lastAgentsRef.current) return;
@@ -1860,10 +1871,11 @@ export function App({
   const showActiveTerminalHere = useCallback(
     (space: SpaceKey, tile: string) => {
       if (shownLayout === null || selectedId === null || spaceKeyId(space) !== selectedId) return;
-      const holder = tileHolding(shownLayout.root, ACTIVE_TERMINAL_TAB);
+      const root = firstRoot(shownLayout.tabs);
+      const holder = tileHolding(root, ACTIVE_TERMINAL_TAB);
       // A holder that is already this tile, perhaps as a hidden tab, is only shown.
       if (holder === null) layout.addPanelTo(ACTIVE_TERMINAL_TAB, tile);
-      else if (holder !== tile) layout.movePanelTo(ACTIVE_TERMINAL_TAB, tile, layoutTiles(shownLayout.root).get(tile)?.panels.length ?? 0);
+      else if (holder !== tile) layout.movePanelTo(ACTIVE_TERMINAL_TAB, holder, tile, layoutTiles(root).get(tile)?.panels.length ?? 0);
       changeSpaceState(space, (state) => ({
         ...state,
         focusedTile: tile,
@@ -2149,7 +2161,8 @@ export function App({
     if (selected === null || shownLayout === null || !hostConnected) return null;
     if (layout.panels === null || !layout.panels.connected || panelList === null) return null;
     const tiles = new Map<string, string>();
-    const all = layoutTiles(shownLayout.root);
+    const root = firstRoot(shownLayout.tabs);
+    const all = layoutTiles(root);
     for (const [id, tile] of all) {
       for (const panel of tile.panels) tiles.set(panel, id);
     }
@@ -2179,10 +2192,10 @@ export function App({
       canMove: {
         tab:
           focusedId !== null && panel !== null &&
-          hasMoveTarget(shownLayout.root, { kind: 'tab', tile: focusedId, panel }),
+          hasMoveTarget(root, { kind: 'tab', tile: focusedId, panel }),
         tile:
           focusedId !== null && panel !== null &&
-          hasMoveTarget(shownLayout.root, { kind: 'tile', tile: focusedId, shown: panel }),
+          hasMoveTarget(root, { kind: 'tile', tile: focusedId, shown: panel }),
       },
       editable: layoutEditable,
     };
@@ -2190,7 +2203,7 @@ export function App({
 
   const modalQueue = useMemo(() => {
     if (selectedId === null || shownLayout === null) return [];
-    const inLayout = new Set([...layoutTiles(shownLayout.root).values()].flatMap((tile) => tile.panels));
+    const inLayout = new Set([...layoutTiles(firstRoot(shownLayout.tabs)).values()].flatMap((tile) => tile.panels));
     let seen = firstSeen.current.get(selectedId);
     if (seen === undefined) {
       seen = new Map();
@@ -2543,7 +2556,7 @@ export function App({
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}
-          onCloseTab={(_tile, panel, opener) => selected !== null && closePanel(selected, panel, opener)}
+          onCloseTab={(tile, panel, opener) => selected !== null && closePanel(selected, tile, panel, opener)}
           onPinPanel={(panel) => selected !== null && pinPanel(selected, panel)}
           onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
           {...(pluginManagementPort === undefined ? {} : {
@@ -2576,7 +2589,7 @@ export function App({
         onRetryHost={retry}
         panels={palettePanels}
         onShowPanel={showPanel}
-        onClosePanel={closePanel}
+        onClosePanel={closeShownPanel}
         onPinPanel={pinPanel}
         onReopenPanel={reopenPanel}
         onShowActiveTerminal={showActiveTerminalHere}
@@ -2727,7 +2740,7 @@ export function App({
             // already holds the panel takes the focus and shows it at once; otherwise the focus
             // follows the layout.
             const current = layout.currentSnapshot(space);
-            const holder = current === null ? null : tileHolding(current.root, panel);
+            const holder = current === null ? null : tileHolding(firstRoot(current.tabs), panel);
             if (holder === null) return;
             if (pendingFocus.current === wanted) pendingFocus.current = null;
             changeSpaceState(space, (state) => ({
@@ -2751,7 +2764,7 @@ export function App({
       {shownMovePicker !== null && layout.snapshot !== null && (
         <MovePicker
           source={shownMovePicker.source}
-          groups={moveTargets(layout.snapshot.root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS)}
+          groups={moveTargets(firstRoot(layout.snapshot.tabs), shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS)}
           nameOf={tabName}
           keyHeld={shownMovePicker.keyHeld}
           onPick={pickMove}

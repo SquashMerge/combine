@@ -203,9 +203,8 @@ pub const MAX_WIRE_OPS: usize = 32;
 /// The file a space's layout lives in, relative to `<space>/.workspace/`.
 pub const LAYOUT_FILE: &str = "layout.json";
 
-/// The wire form of a space's layout for its clients. Only the first tab's tile tree is
-/// projected, without unknown keys. It fails only on a layout without tabs or a ratio the wire
-/// can't carry, which a validated layout never holds.
+/// The wire form of a space's layout for its clients: every tab, without unknown keys. It fails
+/// only on a ratio the wire can't carry, which a validated layout never holds.
 pub fn layout_snapshot(
     space: &SpaceId,
     status: &SpaceLayoutStatus,
@@ -213,7 +212,18 @@ pub fn layout_snapshot(
     Ok(wire::LayoutSnapshot {
         space: space.0.clone(),
         layout_revision: status.layout_revision.0,
-        root: wire_node(&status.layout.tabs.first().ok_or(LayoutError::NoTabs)?.root)?,
+        tabs: status
+            .layout
+            .tabs
+            .iter()
+            .map(|tab| {
+                Ok(wire::LayoutTab {
+                    id: tab.id.as_str().to_string(),
+                    name: tab.name.clone(),
+                    root: wire_node(&tab.root)?,
+                })
+            })
+            .collect::<Result<_, LayoutError>>()?,
         read_only: status.read_only,
         error: status.error.clone(),
         dropped: status.dropped.as_ref().map(dropped_notice),
@@ -269,6 +279,7 @@ pub fn ops_from_wire(ops: Vec<wire::LayoutOp>) -> Result<Vec<LayoutOp>, String> 
 fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
     let tile = |id: String| TileId::new(id).map_err(|e| format!("invalid tile ID: {e}"));
     let panel = |id: String| PanelId::new(id).map_err(|e| format!("invalid panel ID: {e}"));
+    let tab = |id: String| LayoutTabId::new(id).map_err(|e| format!("invalid tab ID: {e}"));
     Ok(match op {
         wire::LayoutOp::SetActive { tile: t, panel: p } => LayoutOp::SetActive {
             tile: tile(t)?,
@@ -280,11 +291,12 @@ fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
         },
         wire::LayoutOp::MovePanel {
             panel: p,
+            from_tile,
             to_tile,
             index,
         } => LayoutOp::MovePanel {
             panel: panel(p)?,
-            from: None,
+            from: Some(tile(from_tile)?),
             to_tile: tile(to_tile)?,
             index: usize::try_from(index).unwrap_or(usize::MAX),
         },
@@ -312,9 +324,22 @@ fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
             tile: t.map(tile).transpose()?,
             activate: true,
         },
-        wire::LayoutOp::RemovePanel { panel: p } => LayoutOp::RemovePanel {
+        wire::LayoutOp::RemovePanel { panel: p, tile: t } => LayoutOp::RemovePanel {
             panel: panel(p)?,
-            tile: None,
+            tile: Some(tile(t)?),
+        },
+        wire::LayoutOp::AddTab { new_tab, new_tile } => LayoutOp::AddTab {
+            new_tab: tab(new_tab)?,
+            new_tile: tile(new_tile)?,
+        },
+        wire::LayoutOp::RenameTab { tab: id, name } => LayoutOp::RenameTab {
+            tab: tab(id)?,
+            name,
+        },
+        wire::LayoutOp::CloseTab { tab: id } => LayoutOp::CloseTab { tab: tab(id)? },
+        wire::LayoutOp::MoveTab { tab: id, index } => LayoutOp::MoveTab {
+            tab: tab(id)?,
+            index: usize::try_from(index).unwrap_or(usize::MAX),
         },
     })
 }

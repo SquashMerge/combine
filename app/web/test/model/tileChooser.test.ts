@@ -21,6 +21,7 @@ import {
   UNPINNABLE,
 } from '../../src/model/tileChooser';
 import { agent, terminal } from '../support/snapshots';
+import { oneTab } from '../support/memoryLayoutPort';
 
 describe('herdrOption', () => {
   it('is_disabled_without_a_spawn_port', () => {
@@ -106,13 +107,13 @@ describe('pinTarget', () => {
   const layout = (over: Partial<LayoutSnapshot> = {}): LayoutSnapshot => ({
     space: '/work',
     layoutRevision: '1' as DecimalU64,
-    root: {
+    tabs: oneTab({
       type: 'split',
       dir: 'h',
       ratio: 0.5,
       a: { type: 'tile', id: 't1', panels: ['.terminal/core-a/hc:t9'], active: null },
       b: { type: 'tile', id: 't2', panels: [], active: null },
-    },
+    }),
     readOnly: false,
     error: null,
     dropped: null,
@@ -142,13 +143,13 @@ describe('existingTerminalRows', () => {
   const held: LayoutSnapshot = {
     space: '/work',
     layoutRevision: '1' as DecimalU64,
-    root: {
+    tabs: oneTab({
       type: 'split',
       dir: 'h',
       ratio: 0.5,
       a: { type: 'tile', id: 't1', panels: ['.terminal/core-a/hc:t9', '.active-terminal'], active: null },
       b: { type: 'tile', id: 't2', panels: [], active: null },
-    },
+    }),
     readOnly: false,
     error: null,
     dropped: null,

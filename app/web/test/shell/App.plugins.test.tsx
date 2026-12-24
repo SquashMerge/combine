@@ -15,7 +15,7 @@ import contract from '../fixtures/ipc-contract.json';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { holdDetailActivations, MemoryPanelPort, type HeldDetail } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -60,9 +60,9 @@ async function answer(result: object) {
 
 const tileLayout: LayoutSnapshot = {
   space: PATH, layoutRevision: '1' as DecimalU64, readOnly: false, error: null, dropped: null,
-  root: { type: 'split', dir: 'h', ratio: 0.5,
+  tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
     a: { type: 'tile', id: 'left', panels: ['a'], active: 'a' },
-    b: { type: 'tile', id: 'right', panels: [], active: null } },
+    b: { type: 'tile', id: 'right', panels: [], active: null } }),
 };
 
 function summary(state: PanelState, unapproved: boolean): PanelSummary {

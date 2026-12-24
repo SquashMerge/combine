@@ -7,7 +7,7 @@ import { OFFLINE_NOTICE, OFFLINE_TITLE } from '../../src/shell/offlineLayout';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
 
@@ -22,13 +22,13 @@ function layout(readOnly = false): LayoutSnapshot {
   return {
     space: PATH,
     layoutRevision: '3' as DecimalU64,
-    root: {
+    tabs: oneTab({
       type: 'split',
       dir: 'h',
       ratio: 0.5,
       a: { type: 'tile', id: 't1', panels: ['p1', 'p2'], active: 'p1' },
       b: { type: 'tile', id: 't2', panels: ['p3'], active: null },
-    },
+    }),
     readOnly,
     error: null,
     dropped: null,
@@ -237,13 +237,13 @@ describe('App with a placed panel', () => {
       layoutPort.push(HOST_A, {
         ...placed,
         layoutRevision: '4' as DecimalU64,
-        root: {
+        tabs: oneTab({
           type: 'split',
           dir: 'h',
           ratio: 0.5,
           a: { type: 'tile', id: 't1', panels: ['p1', 'p2', 'p9'], active: 'p9' },
           b: { type: 'tile', id: 't2', panels: ['p3'], active: null },
-        },
+        }),
       }),
     );
     await waitFor(() => expect(selectedTab('t1')).toBe('p9'));
@@ -279,7 +279,7 @@ describe('App dropping a stored active tab', () => {
       layoutPort.push(HOST_A, {
         space: BETA,
         layoutRevision: '1' as DecimalU64,
-        root: { type: 'tile', id: 't1', panels: ['p7', 'p2'], active: 'p7' },
+        tabs: oneTab({ type: 'tile', id: 't1', panels: ['p7', 'p2'], active: 'p7' }),
         readOnly: false,
         error: null,
         dropped: null,
@@ -323,7 +323,7 @@ describe('App with tile IDs that name inherited properties', () => {
   function inherited(): LayoutSnapshot {
     return {
       ...layout(),
-      root: {
+      tabs: oneTab({
         type: 'split',
         dir: 'h',
         ratio: 0.5,
@@ -335,7 +335,7 @@ describe('App with tile IDs that name inherited properties', () => {
           a: { type: 'tile', id: 'constructor', panels: ['p1', 'p2'], active: 'p1' },
           b: { type: 'tile', id: 'toString', panels: [], active: null },
         },
-      },
+      }),
     };
   }
 

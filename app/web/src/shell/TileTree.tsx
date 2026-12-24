@@ -4,7 +4,7 @@ import { useTileDrag, type TileDrag } from './useTileDrag';
 import { type DragSource, type DropTarget, moveKind } from '../model/tileDrop';
 import type { Dict } from '../model/dict';
 import type { TermId } from '../model/ids';
-import { type LayoutNode, type LayoutSnapshot, type SplitDirection, layoutTiles, shownTab } from '../model/layout';
+import { type LayoutNode, type LayoutSnapshot, type SplitDirection, firstRoot, layoutTiles, shownTab } from '../model/layout';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import { type SpaceKey } from '../model/space';
@@ -612,18 +612,19 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
 
 export function TileTree({ layout, notice, relatedNotice, error, actionError = null, onMove, ...rest }: TileTreeProps) {
   const main = useRef<HTMLElement>(null);
+  const root = firstRoot(layout.tabs);
   const drag = useTileDrag({
     layout: main,
     enabled: onMove !== undefined && (rest.offline ?? null) === null && !layout.readOnly,
-    kindOf: (source, target) => moveKind(layout.root, source, target),
+    kindOf: (source, target) => moveKind(root, source, target),
     onDrop: (source, target) => onMove?.(source, target),
   });
   const preview = drag.drag?.preview ?? null;
   const dropped = layout.dropped?.message ?? null;
   const offline = rest.offline ?? null;
   const openTabs = useMemo(
-    () => new Set([...layoutTiles(layout.root).values()].flatMap((tile) => tile.panels)),
-    [layout.root],
+    () => new Set([...layoutTiles(root).values()].flatMap((tile) => tile.panels)),
+    [root],
   );
   return (
     <main
@@ -668,8 +669,8 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
         <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
       )}
       <Node
-        node={layout.root}
-        closable={layout.root.type === 'split'}
+        node={root}
+        closable={root.type === 'split'}
         openTabs={openTabs}
         readOnly={layout.readOnly}
         drag={drag}

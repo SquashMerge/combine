@@ -18,7 +18,7 @@ import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { holdDetailActivations, MemoryPanelPort, type HeldDetail } from '../support/memoryPanelPort';
 import { MemoryTerminalPort, attachedEvent, cursor, gapEvent, startedEvent } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
@@ -298,9 +298,9 @@ function result(panel: string, id: string, records: JsonObject[], extra: Record<
 const ROW = { title: 'Selected issue', ref: { id: '7', backend: 'linear' } };
 const tileLayout: LayoutSnapshot = {
   space: PATH, layoutRevision: '1' as DecimalU64, readOnly: false, error: null, dropped: null,
-  root: { type: 'split', dir: 'h', ratio: 0.5,
+  tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
     a: { type: 'tile', id: 'left', panels: ['a'], active: 'a' },
-    b: { type: 'tile', id: 'right', panels: ['b'], active: 'b' } },
+    b: { type: 'tile', id: 'right', panels: ['b'], active: 'b' } }),
 };
 
 function applied(panels: MemoryPanelPort, mutation: SelectionMutation, valueJson: string | null = mutation.valueJson) {
@@ -439,7 +439,7 @@ describe('App placed GitHub followers', () => {
     const app = await mount({ panels, initial: saved({}) });
     const placements = [source.kind, ...followers.map(({ kind }) => kind)];
     const root = placements.map(tile).reduceRight((b, a) => ({ type: 'split', dir: 'h', ratio: 0.5, a, b }));
-    act(() => app.layout.push(HOST_A, { ...tileLayout, root }));
+    act(() => app.layout.push(HOST_A, { ...tileLayout, tabs: oneTab(root) }));
 
     const envelopeShape = shippedShape('envelope');
     const placed = placements.map((kind, index) => {
@@ -676,9 +676,9 @@ describe('App private detail from the committed row', () => {
     const kindCount = panels.kindSends.length;
     act(() => app.layout.push(HOST_A, {
       ...tileLayout, layoutRevision: '2' as DecimalU64,
-      root: { type: 'split', dir: 'h', ratio: 0.5,
+      tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
         a: { type: 'tile', id: 'left', panels: [], active: null },
-        b: { type: 'tile', id: 'right', panels: ['b', 'a'], active: 'a' } },
+        b: { type: 'tile', id: 'right', panels: ['b', 'a'], active: 'a' } }),
     }));
     await waitFor(() => expect(panels.resultSends[resultCount]).toMatchObject({ panel: 'a', resultId: '10' }));
     await act(async () => panels.resultSends[resultCount]!.resolve(result('a', '10', [ROW])));
@@ -741,9 +741,9 @@ describe('App private detail from the committed row', () => {
 
   it('uses the supplied PR detail set from a real PR list and does not switch an inactive local tab', async () => {
     measureRows();
-    const layout: LayoutSnapshot = { ...tileLayout, root: {
+    const layout: LayoutSnapshot = { ...tileLayout, tabs: oneTab({
       type: 'tile', id: 'left', panels: ['a', 'pinned'], active: 'a',
-    } };
+    }) };
     const pr = { ...firstRecord, title: 'Fix issue badges', author: 'contributor',
       checks: { state: 'success' }, review: { state: 'approved' } };
     const app = await detailSource({ kind: shippedKind('pr-list'), records: [pr], layout });
@@ -1158,9 +1158,9 @@ describe('App private detail from the committed row', () => {
       const initial = saved({});
       initial.spaces[PATH] = { ...initial.spaces[PATH]!, focusedTile: 'left', activeTerminal: 'term-1' as TermId };
       const app = await mount({ panels, terminals: true, terminalPort, fake, initial });
-      act(() => app.layout.push(HOST_A, { ...tileLayout, root: { type: 'split', dir: 'h', ratio: 0.5,
+      act(() => app.layout.push(HOST_A, { ...tileLayout, tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
         a: { type: 'tile', id: 'left', panels: [ACTIVE_TERMINAL_TAB], active: ACTIVE_TERMINAL_TAB },
-        b: { type: 'tile', id: 'right', panels: ['a'], active: 'a' } } }));
+        b: { type: 'tile', id: 'right', panels: ['a'], active: 'a' } }) }));
       app.authority(null, true, [summary('a', '10')]);
       let stream = await waitFor(() => {
         expect(terminalPort.streams[0]?.commands('attach')).toHaveLength(1);
@@ -1543,7 +1543,7 @@ describe('complete space replacement coordination', () => {
       },
     });
     act(() => app.layout.push(HOST_A, {
-      ...tileLayout, root: { type: 'tile', id: 'left', panels: ['rec'], active: 'rec' },
+      ...tileLayout, tabs: oneTab({ type: 'tile', id: 'left', panels: ['rec'], active: 'rec' }),
     }));
     app.authority(null, true, [entry]);
     await waitFor(() => expect(screen.getByRole('separator', { name: 'Resize Name' })).toBeTruthy());
@@ -1717,10 +1717,10 @@ describe('D2 placed Jira detail follows GitHub PR rows', () => {
       }
     }
 
-    act(() => app.layout.push(HOST_A, { ...tileLayout, root: { type: 'split', dir: 'h', ratio: 0.5,
+    act(() => app.layout.push(HOST_A, { ...tileLayout, tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
       a: { type: 'tile', id: 'left', panels: [prPanel], active: prPanel },
       b: { type: 'tile', id: 'right', panels: [jiraPanel], active: jiraPanel },
-    } }));
+    }) }));
     app.authority(null, true, [pr.entry, { ...populated.entry, state: 'fetching',
       plugin: { ...populated.entry.plugin, announcement: null },
     }]);

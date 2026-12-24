@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
-import type { LayoutEvent, LayoutSnapshot, SplitDirection } from '../model/layout';
+import { type LayoutEvent, type LayoutSnapshot, type SplitDirection, firstRoot } from '../model/layout';
 import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE } from '../model/layoutQueue';
 import {
   type PanelList,
@@ -64,7 +64,7 @@ export interface SpaceLayoutView {
   /** Puts the panel in a tile of the daemon's choosing. */
   addPanel: (panel: string) => void;
   /** Takes the panel out of every tile. */
-  removePanel: (panel: string) => void;
+  removePanel: (panel: string, tile: string) => void;
   /**
    * Puts the panel in the named tile. `outcome.onApplied` runs once the daemon has applied it, and
    * `outcome.onRefused` if it is given up on, discarded on a disconnect, or can't be sent.
@@ -80,7 +80,7 @@ export interface SpaceLayoutView {
   /** Sets the ratio of the split over the tiles; `onRefused` runs if the change is given up on. */
   setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
   /** Moves the panel to the tile at the index. */
-  movePanelTo: (panel: string, toTile: string, index: number) => void;
+  movePanelTo: (panel: string, fromTile: string, toTile: string, index: number) => void;
   /**
    * Drops a tab or a tile on a target, as one batch planned against the newest layout received, and
    * returns what the plan came to. A stale or too large plan sends nothing and says why. With no
@@ -562,7 +562,7 @@ export function useSpaceLayout(
   );
   const close = useCallback((tile: string) => queue.current?.close(tile), []);
   const addPanel = useCallback((panel: string) => queue.current?.addPanel(panel), []);
-  const removePanel = useCallback((panel: string) => queue.current?.removePanel(panel), []);
+  const removePanel = useCallback((panel: string, tile: string) => queue.current?.removePanel(panel, tile), []);
   const addPanelTo = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
     const current = queue.current;
     if (current === null) outcome.onRefused?.();
@@ -582,20 +582,21 @@ export function useSpaceLayout(
     [],
   );
   const movePanelTo = useCallback(
-    (panel: string, toTile: string, index: number) => queue.current?.movePanelTo(panel, toTile, index),
+    (panel: string, fromTile: string, toTile: string, index: number) =>
+      queue.current?.movePanelTo(panel, fromTile, toTile, index),
     [],
   );
 
   const move = useCallback(
     (source: DragSource, target: DropTarget, outcome: MoveResult = {}): MoveOutcome['kind'] => {
       const current = queue.current;
-      const root = heldRef.current?.snapshot.root;
-      if (current === null || root === undefined) {
+      const snapshot = heldRef.current?.snapshot;
+      if (current === null || snapshot === undefined) {
         outcome.onRefused?.();
         return 'none';
       }
       const newTile = current.nextTileId();
-      const plan = planMove(root, source, target, newTile);
+      const plan = planMove(firstRoot(snapshot.tabs), source, target, newTile);
       if (plan.kind === 'move') {
         const { shows } = plan;
         // Changes queued ahead of this one can empty the source or lengthen the destination, so
@@ -603,7 +604,7 @@ export function useSpaceLayout(
         // change to a read-only layout, so a move checks that here.
         const replan: Replan = (sentAgainst) => {
           if (sentAgainst.readOnly) return 'stale';
-          const again = planMove(sentAgainst.root, source, target, newTile);
+          const again = planMove(firstRoot(sentAgainst.tabs), source, target, newTile);
           if (again.kind === 'move') return again.ops;
           return again.kind === 'none' ? 'none' : 'stale';
         };

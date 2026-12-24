@@ -430,13 +430,13 @@ fn decoding_stays_within_its_allocation_bounds() {
     );
 
     let full_layout = full_control_frame(
-        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"root":{"type":"tile","id":"a","active":null,"panels":["#,
+        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"tabs":[{"id":"t","name":null,"root":{"type":"tile","id":"a","active":null,"panels":["#,
         |_| r#""p","#.to_owned(),
-        r#""p"]}}"#,
+        r#""p"]}}]}"#,
     );
     for (result, usage) in decode_both::<DaemonMessage>("full layout", &full_layout) {
         match result {
-            Ok(DaemonMessage::Layout(layout)) => match layout.layout.root {
+            Ok(DaemonMessage::Layout(layout)) => match &layout.layout.tabs[0].root {
                 LayoutNode::Tile { panels, .. } => assert!(panels.len() > 100_000),
                 other => panic!("expected a tile, got {other:?}"),
             },
@@ -449,9 +449,9 @@ fn decoding_stays_within_its_allocation_bounds() {
     // Live bytes, not the largest allocation: an unknown key is skipped, never stored, and a
     // list of tiny IDs costs a `String` each.
     let nested_unknown = full_control_frame(
-        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"root":{"type":"split","dir":"h","ratio":0.5,"a":{"type":"tile","id":"a","panels":[],"active":null,"#,
+        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"tabs":[{"id":"t","name":null,"root":{"type":"split","dir":"h","ratio":0.5,"a":{"type":"tile","id":"a","panels":[],"active":null,"#,
         |i| format!(r#""u{i}":0,"#),
-        r#""last":0},"b":{"type":"tile","id":"b","panels":[],"active":null}}}"#,
+        r#""last":0},"b":{"type":"tile","id":"b","panels":[],"active":null}}}]}"#,
     );
     let op_unknown = full_control_frame(
         r#"{"type":"mutate_layout","request":1,"space":"s","base_layout_revision":0,"ops":[{"op":"close_tile","tile":"a","#,
@@ -512,7 +512,7 @@ fn decoding_stays_within_its_allocation_bounds() {
     let panel_ops = full_control_frame(
         r#"{"type":"mutate_layout","request":1,"space":"s","base_layout_revision":0,"ops":["#,
         |_| r#"{"op":"add_panel","panel":"p","tile":"t"},"#.to_owned(),
-        r#"{"op":"remove_panel","panel":"p"}]"#,
+        r#"{"op":"remove_panel","panel":"p","tile":"t"}]"#,
     );
     match ClientMessage::decode(&panel_ops) {
         Ok((ClientMessage::MutateLayout(mutate), _)) => assert!(mutate.ops.len() > 10_000),
@@ -658,9 +658,9 @@ fn escaped_unknown_keys_stay_within_the_live_bound() {
     // An escaped key in a nested known struct of a daemon message.
     // measured: largest 1048390, live 1048410
     let nested = one_long_value(
-        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"root":{"type":"tile","id":"a","panels":[],"active":null,"\n"#,
+        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"tabs":[{"id":"t","name":null,"root":{"type":"tile","id":"a","panels":[],"active":null,"\n"#,
         b"k",
-        r#"":0}}"#,
+        r#"":0}}]}"#,
     );
     let usage = bounded::<DaemonMessage>("nested key", &nested, frame_cap, 2 * frame_cap);
     assert!(usage.retained <= SLACK as isize, "nested key: {usage:?}");

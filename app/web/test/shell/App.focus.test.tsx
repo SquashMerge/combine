@@ -10,7 +10,7 @@ import { App } from '../../src/shell/App';
 import { type FakeXterm, fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
 import {
@@ -72,7 +72,7 @@ function tile(id: string, panels: string[], active: string | null = panels[0] ??
 }
 
 function layoutOf(path: string, root: LayoutNode, revision = '1'): LayoutSnapshot {
-  return { space: path, layoutRevision: revision as DecimalU64, root, readOnly: false, error: null, dropped: null };
+  return { space: path, layoutRevision: revision as DecimalU64, tabs: oneTab(root), readOnly: false, error: null, dropped: null };
 }
 
 const followActive = (path: string, revision = '1') => layoutOf(path, tile('main', [ACTIVE_TERMINAL_TAB]), revision);

@@ -9,7 +9,7 @@ import { App } from '../../src/shell/App';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort, defaultLayoutSnapshot } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, defaultLayoutSnapshot, oneTab } from '../support/memoryLayoutPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, session, snapshot, space, terminal } from '../support/snapshots';
@@ -63,7 +63,7 @@ function stored(): ClientState {
 }
 
 function layoutOf(root: LayoutNode): LayoutSnapshot {
-  return { space: PATH, layoutRevision: '1' as DecimalU64, root, readOnly: false, error: null, dropped: null };
+  return { space: PATH, layoutRevision: '1' as DecimalU64, tabs: oneTab(root), readOnly: false, error: null, dropped: null };
 }
 
 async function mountApp({
@@ -598,7 +598,7 @@ describe('App terminal actions', () => {
     await screen.findByTestId('terminal-panel');
     fireEvent.click(document.querySelector('[data-tile-id="t1"] button.tab-close') as Element);
     await act(async () => {});
-    expect(mutations(layoutPort)).toEqual([[{ op: 'remove_panel', panel: pinned }]]);
+    expect(mutations(layoutPort)).toEqual([[{ op: 'remove_panel', panel: pinned, tile: 't1' }]]);
     expect(actions.calls).toEqual([]);
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });

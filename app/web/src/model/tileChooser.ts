@@ -1,6 +1,6 @@
 import type { TerminalSummary } from './hosts';
 import type { TermId } from './ids';
-import { type LayoutSnapshot, layoutTiles } from './layout';
+import { type LayoutSnapshot, firstRoot, layoutTiles } from './layout';
 import type { LastAgent } from './lastAgent';
 import { type ActionSession, sameSession } from './terminalActions';
 import { terminalTabId } from './terminalTabs';
@@ -91,7 +91,7 @@ export function pinTarget(
   terminal: TermId,
 ): PinTarget {
   if (layout === null || layout.readOnly || instance === null) return { kind: 'fallback' };
-  const tiles = layoutTiles(layout.root);
+  const tiles = layoutTiles(firstRoot(layout.tabs));
   if (!tiles.has(tile)) return { kind: 'fallback' };
   const tab = terminalTabId(instance, terminal);
   if (tab === null) return { kind: 'fallback' };
@@ -120,7 +120,7 @@ export function existingTerminalRows(
   instance: string | null,
 ): ExistingTerminalRow[] {
   const held = new Set<string>();
-  if (layout !== null) for (const tile of layoutTiles(layout.root).values()) for (const panel of tile.panels) held.add(panel);
+  if (layout !== null) for (const tile of layoutTiles(firstRoot(layout.tabs)).values()) for (const panel of tile.panels) held.add(panel);
   return spaceTerminals.map((terminal) => {
     const tab = instance === null ? null : terminalTabId(instance, terminal.id);
     const reason = tab === null ? UNPINNABLE : held.has(tab) ? ALREADY_OPEN : null;

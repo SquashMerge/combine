@@ -162,7 +162,7 @@ describe('a tab strip wrapped onto two rows', () => {
 describe('planMove for a tab', () => {
   it('edge split: splits the target and moves the tab into the new tile', () => {
     const p = plan(two, tab('S', 'b'), at('T', 'right'));
-    expect(p.ops).toEqual([SPLIT_NEW('T', 'h', null), { op: 'move_panel', panel: 'b', toTile: 'new', index: 0 }]);
+    expect(p.ops).toEqual([SPLIT_NEW('T', 'h', null), { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'new', index: 0 }]);
     expect(p.requires).toEqual([{ tile: 'S', panel: 'b' }]);
     expect(p.shows).toEqual({ tile: 'new', panel: 'b' });
   });
@@ -176,7 +176,7 @@ describe('planMove for a tab', () => {
     const p = plan(root, tab('S', 'a'), at('T', 'bottom'));
     expect(p.ops).toEqual([
       SPLIT_NEW('T', 'v', null),
-      { op: 'move_panel', panel: 'a', toTile: 'new', index: 0 },
+      { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'new', index: 0 },
       { op: 'close_tile', tile: 'S' },
     ]);
     expect(p.requires).toEqual([{ tile: 'S', exactly: ['a'] }]);
@@ -191,7 +191,7 @@ describe('planMove for a tab', () => {
 
   it('center appends at the end of the target', () => {
     const p = plan(two, tab('S', 'a'), at('T', 'center'));
-    expect(p.ops).toEqual([{ op: 'move_panel', panel: 'a', toTile: 'T', index: 2 }]);
+    expect(p.ops).toEqual([{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'T', index: 2 }]);
     expect(p.shows).toEqual({ tile: 'T', panel: 'a' });
   });
 
@@ -199,7 +199,7 @@ describe('planMove for a tab', () => {
     const root = split(tile('S', ['a']), tile('T', ['x']));
     const p = plan(root, tab('S', 'a'), at('T', 'center'));
     expect(p.ops).toEqual([
-      { op: 'move_panel', panel: 'a', toTile: 'T', index: 1 },
+      { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'T', index: 1 },
       { op: 'close_tile', tile: 'S' },
     ]);
     expect(p.requires).toEqual([{ tile: 'S', exactly: ['a'] }]);
@@ -207,7 +207,7 @@ describe('planMove for a tab', () => {
 
   it('slot into another tile requires that tile exactly', () => {
     const p = plan(two, tab('S', 'a'), slot('T', 1));
-    expect(p.ops).toEqual([{ op: 'move_panel', panel: 'a', toTile: 'T', index: 1 }]);
+    expect(p.ops).toEqual([{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'T', index: 1 }]);
     expect(p.requires).toEqual([
       { tile: 'S', panel: 'a' },
       { tile: 'T', exactly: ['x', 'y'] },
@@ -227,15 +227,15 @@ describe('planMove for a tab', () => {
   it('reorder: the daemon index is post-removal', () => {
     const root = tile('S', ['a', 'b', 'c', 'd']);
     const right = plan(root, tab('S', 'a'), slot('S', 3));
-    expect(right.ops).toEqual([{ op: 'move_panel', panel: 'a', toTile: 'S', index: 2 }]);
+    expect(right.ops).toEqual([{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'S', index: 2 }]);
     expect(right.requires).toEqual([{ tile: 'S', exactly: ['a', 'b', 'c', 'd'] }]);
     expect(right.shows).toEqual({ tile: 'S', panel: 'a' });
     const end = plan(root, tab('S', 'a'), slot('S', 4));
-    expect(end.ops).toEqual([{ op: 'move_panel', panel: 'a', toTile: 'S', index: 3 }]);
+    expect(end.ops).toEqual([{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'S', index: 3 }]);
     const left = plan(root, tab('S', 'c'), slot('S', 0));
-    expect(left.ops).toEqual([{ op: 'move_panel', panel: 'c', toTile: 'S', index: 0 }]);
+    expect(left.ops).toEqual([{ op: 'move_panel', panel: 'c', fromTile: 'S', toTile: 'S', index: 0 }]);
     const back = plan(root, tab('S', 'd'), slot('S', 1));
-    expect(back.ops).toEqual([{ op: 'move_panel', panel: 'd', toTile: 'S', index: 1 }]);
+    expect(back.ops).toEqual([{ op: 'move_panel', panel: 'd', fromTile: 'S', toTile: 'S', index: 1 }]);
   });
 
   it('no-ops: own position, own center, own sole edge', () => {
@@ -265,7 +265,7 @@ describe('planMove for a tab', () => {
     const root = split(tile('S', ['a', 'b'], 'a'), tile('T', ['x']));
     const p = plan(root, tab('S', 'b'), at('T', 'center'));
     expect(p.shows).toEqual({ tile: 'T', panel: 'b' });
-    expect(p.ops).toEqual([{ op: 'move_panel', panel: 'b', toTile: 'T', index: 1 }]);
+    expect(p.ops).toEqual([{ op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'T', index: 1 }]);
   });
 
   it('rebuilding the same arrangement still sends its batch', () => {
@@ -273,7 +273,7 @@ describe('planMove for a tab', () => {
     const p = plan(root, tab('S', 'a'), at('T', 'right'));
     expect(p.ops).toEqual([
       SPLIT_NEW('T', 'h', null),
-      { op: 'move_panel', panel: 'a', toTile: 'new', index: 0 },
+      { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'new', index: 0 },
       { op: 'close_tile', tile: 'S' },
     ]);
   });
@@ -310,7 +310,7 @@ describe('left and top', () => {
   ] as const)('%s splits with the new tile first', (zone, dir) => {
     expect(plan(two, tab('S', 'a'), at('T', zone)).ops).toEqual([
       FIRST('T', dir, null),
-      { op: 'move_panel', panel: 'a', toTile: 'new', index: 0 },
+      { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'new', index: 0 },
     ]);
     expect(plan(two, tab('S', 'a'), at('S', zone)).ops).toEqual([FIRST('S', dir, 'a')]);
     expect(plan(two, whole('S', 'c'), at('T', zone)).ops[0]).toEqual(FIRST('T', dir, null));
@@ -328,9 +328,9 @@ describe('planMove for a whole tile', () => {
     const p = plan(two, whole('S', 'b'), at('T', 'bottom'));
     expect(p.ops).toEqual([
       SPLIT_NEW('T', 'v', null),
-      { op: 'move_panel', panel: 'a', toTile: 'new', index: 0 },
-      { op: 'move_panel', panel: 'b', toTile: 'new', index: 1 },
-      { op: 'move_panel', panel: 'c', toTile: 'new', index: 2 },
+      { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'new', index: 0 },
+      { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'new', index: 1 },
+      { op: 'move_panel', panel: 'c', fromTile: 'S', toTile: 'new', index: 2 },
       { op: 'set_active', tile: 'new', panel: 'b' },
       { op: 'close_tile', tile: 'S' },
     ]);
@@ -347,9 +347,9 @@ describe('planMove for a whole tile', () => {
   it('into a tile: the moves are appended after its tabs', () => {
     const p = plan(two, whole('S', 'a'), at('T', 'center'));
     expect(p.ops).toEqual([
-      { op: 'move_panel', panel: 'a', toTile: 'T', index: 2 },
-      { op: 'move_panel', panel: 'b', toTile: 'T', index: 3 },
-      { op: 'move_panel', panel: 'c', toTile: 'T', index: 4 },
+      { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'T', index: 2 },
+      { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'T', index: 3 },
+      { op: 'move_panel', panel: 'c', fromTile: 'S', toTile: 'T', index: 4 },
       { op: 'set_active', tile: 'T', panel: 'a' },
       { op: 'close_tile', tile: 'S' },
     ]);
@@ -360,9 +360,9 @@ describe('planMove for a whole tile', () => {
   it('into a slot: the moves start at the slot and the target is required exactly', () => {
     const p = plan(two, whole('S', 'c'), slot('T', 1));
     expect(p.ops).toEqual([
-      { op: 'move_panel', panel: 'a', toTile: 'T', index: 1 },
-      { op: 'move_panel', panel: 'b', toTile: 'T', index: 2 },
-      { op: 'move_panel', panel: 'c', toTile: 'T', index: 3 },
+      { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'T', index: 1 },
+      { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'T', index: 2 },
+      { op: 'move_panel', panel: 'c', fromTile: 'S', toTile: 'T', index: 3 },
       { op: 'close_tile', tile: 'S' },
     ]);
     expect(p.requires).toEqual([

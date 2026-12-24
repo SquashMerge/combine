@@ -10,7 +10,7 @@ import { TileTree } from '../../src/shell/TileTree';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import {
   HOST_ID,
   MemoryTerminalPort,
@@ -51,7 +51,7 @@ function layoutOf(root: LayoutNode, revision = '1'): LayoutSnapshot {
   return {
     space: PATH,
     layoutRevision: revision as DecimalU64,
-    root,
+    tabs: oneTab(root),
     readOnly: false,
     error: null,
     dropped: null,

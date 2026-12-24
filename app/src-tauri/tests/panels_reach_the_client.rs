@@ -120,7 +120,7 @@ fn a_panel_created_in_core_reaches_the_client() {
     assert_eq!((layout_host, request), (host.clone(), Some(watch)));
     assert_eq!(snapshot.space, space.0);
     assert_eq!(
-        snapshot.root,
+        snapshot.tabs[0].root,
         LayoutNode::Tile {
             id: "main".to_string(),
             panels: vec!["doc".to_string()],

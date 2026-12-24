@@ -197,7 +197,7 @@ fn a_late_client_sees_the_placed_tab() {
     let (layout, panels) = watch_panels(&mut client, &rig.space, 1);
     let mut tiles = Vec::new();
     collect(
-        &serde_json::to_value(&layout.layout.root).unwrap(),
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
         &mut tiles,
     );
     assert_eq!(tiles, vec![tile("main", &[FOLLOW, "d1"], Some("d1"))]);

@@ -487,7 +487,7 @@ impl Draw {
 
 fn assert_inactive_tab(layout: &LayoutSnapshot, follower: &str) {
     assert!(
-        matches!(&layout.root, LayoutNode::Tile { panels, active, .. }
+        matches!(&layout.tabs[0].root, LayoutNode::Tile { panels, active, .. }
         if active.as_deref() == Some("list") && panels.iter().any(|panel| panel == follower))
     );
 }
@@ -1016,7 +1016,7 @@ fn related_ref_ordinary_route() {
                 10,
             );
             assert!(
-                matches!(&draw.layout.root, LayoutNode::Tile { active: actual, .. } if actual.as_deref() == Some(active))
+                matches!(&draw.layout.tabs[0].root, LayoutNode::Tile { active: actual, .. } if actual.as_deref() == Some(active))
             );
         } else if installed {
             place_detail(
@@ -1109,7 +1109,7 @@ fn related_ref_ordinary_route() {
                 }
                 DaemonMessage::Layout(layout) => {
                     assert!(
-                        matches!(&layout.layout.root, LayoutNode::Tile { active: actual, .. } if actual.as_deref() == Some(active))
+                        matches!(&layout.layout.tabs[0].root, LayoutNode::Tile { active: actual, .. } if actual.as_deref() == Some(active))
                     );
                     None
                 }
@@ -3421,6 +3421,7 @@ fn unresolved_detail_role_only_gates_when_reads_could_match() {
         if let Some(panel) = remove {
             ops.push(LayoutOp::RemovePanel {
                 panel: panel.to_owned(),
+                tile: "main".to_owned(),
             });
         }
         if let Some(panel) = add {
@@ -3444,9 +3445,11 @@ fn unresolved_detail_role_only_gates_when_reads_could_match() {
             }
             _ => None,
         });
-        assert!(matches!(&draw.layout.root, LayoutNode::Tile { panels, .. }
+        assert!(
+            matches!(&draw.layout.tabs[0].root, LayoutNode::Tile { panels, .. }
             if add.is_none_or(|id| panels.iter().any(|panel| panel == id))
-                && remove.is_none_or(|id| panels.iter().all(|panel| panel != id))));
+                && remove.is_none_or(|id| panels.iter().all(|panel| panel != id)))
+        );
     };
     place(&mut draw, 3, Some("other"), None);
     let shown = manifest(&mut draw.owner, &space, "other", 4);
@@ -4588,7 +4591,7 @@ impl D2Space {
             DaemonMessage::Layout(reply) if reply.request == Some(request) => {
                 assert_eq!(reply.layout.space, space);
                 assert_eq!(reply.layout.error, None);
-                assert_eq!(reply.layout.root, self.layout);
+                assert_eq!(reply.layout.tabs[0].root, self.layout);
                 Some(())
             }
             DaemonMessage::Error(error) if error.request == Some(request) => {

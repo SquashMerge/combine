@@ -7,9 +7,10 @@ import { STALE_NOTICE } from '../../src/model/layoutQueue';
 import { MOVE_TOO_LARGE_NOTICE } from '../../src/model/tileDrop';
 import { App } from '../../src/shell/App';
 import { applyLayoutOps } from '../support/applyLayoutOps';
+import { firstRoot } from '../../src/model/layout';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -63,7 +64,7 @@ function layoutOf(root: LayoutNode, revision = '1'): LayoutSnapshot {
   return {
     space: PATH,
     layoutRevision: revision as DecimalU64,
-    root,
+    tabs: oneTab(root),
     readOnly: false,
     error: null,
     dropped: null,
@@ -155,6 +156,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** What the daemon makes of a move's ops on a one-tab layout. */
+const applied = (root: LayoutNode, ops: readonly LayoutOp[]): LayoutNode =>
+  firstRoot(applyLayoutOps(oneTab(root), ops));
+
 describe('App drag and drop', () => {
   it('tab to right edge splits the target', async () => {
     const { layoutPort, clientStatePort } = await mountApp();
@@ -162,7 +167,7 @@ describe('App drag and drop', () => {
     expect(sentOps(layoutPort)).toEqual([
       [
         { op: 'split_tile', tile: 'T', dir: 'h', newTile: 't-new', ratio: 0.5, panel: null },
-        { op: 'move_panel', panel: 'b', toTile: 't-new', index: 0 },
+        { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 't-new', index: 0 },
       ],
     ]);
     expect(focusedTile()).toBe('S');
@@ -182,7 +187,7 @@ describe('App drag and drop', () => {
     expect(sentOps(layoutPort)).toEqual([
       [
         { op: 'split_tile', tile: 'T', dir: 'h', newTile: 't-new', ratio: 0.5, panel: null, newFirst: true },
-        { op: 'move_panel', panel: 'b', toTile: 't-new', index: 0 },
+        { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 't-new', index: 0 },
       ],
     ]);
     await reply(layoutPort, split(tile('S', ['a']), split(tile('t-new', ['b']), tile('T', ['x']))));
@@ -195,7 +200,7 @@ describe('App drag and drop', () => {
     expect(sentOps(layoutPort)).toEqual([
       [
         { op: 'split_tile', tile: 'S', dir: 'v', newTile: 't-new', ratio: 0.5, panel: null },
-        { op: 'move_panel', panel: 'x', toTile: 't-new', index: 0 },
+        { op: 'move_panel', panel: 'x', fromTile: 'T', toTile: 't-new', index: 0 },
         { op: 'close_tile', tile: 'T' },
       ],
     ]);
@@ -215,7 +220,7 @@ describe('App drag and drop', () => {
   it('center appends', async () => {
     const { layoutPort } = await mountApp();
     await dragTab('a', 0, 0, center(1));
-    expect(sentOps(layoutPort)).toEqual([[{ op: 'move_panel', panel: 'a', toTile: 'T', index: 1 }]]);
+    expect(sentOps(layoutPort)).toEqual([[{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'T', index: 1 }]]);
     await reply(layoutPort, split(tile('S', ['b']), tile('T', ['x', 'a'])));
     expect(tabsOf('T')).toEqual([
       ['x', false],
@@ -227,7 +232,7 @@ describe('App drag and drop', () => {
   it('reorder', async () => {
     const { layoutPort } = await mountApp();
     await dragTab('b', 0, 1, slotAt(0, 0));
-    expect(sentOps(layoutPort)).toEqual([[{ op: 'move_panel', panel: 'b', toTile: 'S', index: 0 }]]);
+    expect(sentOps(layoutPort)).toEqual([[{ op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'S', index: 0 }]]);
     await reply(layoutPort, split(tile('S', ['b', 'a'], 'a'), tile('T', ['x'])));
     expect(tabsOf('S')).toEqual([
       ['b', true],
@@ -252,8 +257,8 @@ describe('App drag and drop', () => {
     expect(sentOps(layoutPort)).toEqual([
       [
         { op: 'split_tile', tile: 'T', dir: 'h', newTile: 't-new', ratio: 0.5, panel: null },
-        { op: 'move_panel', panel: 'a', toTile: 't-new', index: 0 },
-        { op: 'move_panel', panel: 'b', toTile: 't-new', index: 1 },
+        { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 't-new', index: 0 },
+        { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 't-new', index: 1 },
         { op: 'set_active', tile: 't-new', panel: 'a' },
         { op: 'close_tile', tile: 'S' },
       ],
@@ -293,7 +298,7 @@ describe('App drag and drop', () => {
     await refuse(layoutPort, 'stale_layout', 'stale');
     act(() => layoutPort.push(HOST_A, layoutOf(TWO, '2')));
     await act(async () => {});
-    const ops = [{ op: 'move_panel', panel: 'b', toTile: 'T', index: 1 }];
+    const ops = [{ op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'T', index: 1 }];
     expect(mutations(layoutPort)).toEqual([
       { base: '1', ops },
       { base: '2', ops },
@@ -397,7 +402,7 @@ describe('App drag and drop', () => {
       'into the same tile',
       center(1),
       [
-        { op: 'move_panel', panel: 'b', toTile: 'T', index: 2 },
+        { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'T', index: 2 },
         { op: 'close_tile', tile: 'S' },
       ],
       tile('T', ['x', 'a', 'b'], 'b'),
@@ -409,10 +414,10 @@ describe('App drag and drop', () => {
     await dragTab('a', 0, 0, center(1));
     await dragTab('b', 0, 1, to);
     expect(mutations(layoutPort)).toHaveLength(1);
-    const after = applyLayoutOps(TWO, sentOps(layoutPort)[0] ?? []);
+    const after = applied(TWO, sentOps(layoutPort)[0] ?? []);
     await reply(layoutPort, after);
     expect(sentOps(layoutPort).slice(1)).toEqual(second.length === 0 ? [] : [second]);
-    expect(applyLayoutOps(after, second)).toEqual(result);
+    expect(applied(after, second)).toEqual(result);
     expect(notices()).toEqual([]);
   });
 
@@ -425,10 +430,10 @@ describe('App drag and drop', () => {
     await act(async () => {});
     const retry = sentOps(layoutPort)[1] ?? [];
     expect(retry).toEqual([
-      { op: 'move_panel', panel: 'b', toTile: 'T', index: 1 },
+      { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'T', index: 1 },
       { op: 'close_tile', tile: 'S' },
     ]);
-    expect(applyLayoutOps(changed, retry)).toEqual(tile('T', ['x', 'b'], 'b'));
+    expect(applied(changed, retry)).toEqual(tile('T', ['x', 'b'], 'b'));
     expect(notices()).toEqual([]);
   });
 
@@ -473,7 +478,7 @@ describe('App drag and drop', () => {
     await act(async () => {});
     expect(document.querySelector('.tile-drop-preview')).toBeNull();
     expect(sentOps(layoutPort)).toEqual(
-      end === 'Escape' ? [] : [[{ op: 'move_panel', panel: 'b', toTile: 'T', index: 1 }]],
+      end === 'Escape' ? [] : [[{ op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'T', index: 1 }]],
     );
   });
 

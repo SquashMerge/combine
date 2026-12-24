@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn layout_events_reach_the_layout_sink() {
         use super::super::testing::LayoutEvent;
-        use combine_protocol::{LayoutNode, LayoutSnapshot};
+        use combine_protocol::{LayoutNode, LayoutSnapshot, LayoutTab};
 
         let dir = ShortTempDir::new();
         let (sink, snapshots) = RecordingSink::new();
@@ -716,11 +716,15 @@ mod tests {
         let snapshot = LayoutSnapshot {
             space: "/work".to_string(),
             layout_revision: 2,
-            root: LayoutNode::Tile {
-                id: "t1".to_string(),
-                panels: Vec::new(),
-                active: None,
-            },
+            tabs: vec![LayoutTab {
+                id: "main".to_string(),
+                name: None,
+                root: LayoutNode::Tile {
+                    id: "t1".to_string(),
+                    panels: Vec::new(),
+                    active: None,
+                },
+            }],
             read_only: false,
             error: None,
             dropped: None,

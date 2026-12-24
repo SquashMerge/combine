@@ -168,7 +168,7 @@ fn expect_push_with_ratio(client: &WireClient, ratio: f64) {
     loop {
         match client.recv_within(ANSWER_WAIT) {
             Some(DaemonMessage::Layout(push))
-                if push.request.is_none() && ratio_of(&push.layout.root) == ratio =>
+                if push.request.is_none() && ratio_of(&push.layout.tabs[0].root) == ratio =>
             {
                 return
             }

@@ -14,7 +14,7 @@ import {
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { MemoryPanelPort, loadPanelsEventFixture } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
@@ -55,7 +55,7 @@ function tiles(count: number): LayoutNode {
 }
 
 function layoutOf(root: LayoutNode): LayoutSnapshot {
-  return { space: PATH, layoutRevision: '1' as DecimalU64, root, readOnly: false, error: null, dropped: null };
+  return { space: PATH, layoutRevision: '1' as DecimalU64, tabs: oneTab(root), readOnly: false, error: null, dropped: null };
 }
 
 function hostsPortOf(): MemoryHostsPort {

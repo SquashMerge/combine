@@ -9,7 +9,7 @@ import type { PanelSummary, PanelsEvent } from '../../src/model/panels';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -22,7 +22,7 @@ const split = (a: LayoutNode, b: LayoutNode): LayoutNode => ({ type: 'split', di
 const TWO = split(tile('S', ['a', 'b']), tile('T', ['x']));
 
 function layoutOf(root: LayoutNode, revision = '1', readOnly = false): LayoutSnapshot {
-  return { space: PATH, layoutRevision: revision as DecimalU64, root, readOnly, error: null, dropped: null };
+  return { space: PATH, layoutRevision: revision as DecimalU64, tabs: oneTab(root), readOnly, error: null, dropped: null };
 }
 
 function summary(id: string): PanelSummary {
@@ -137,7 +137,7 @@ async function dragTo(element: Element, [fromX, fromY]: [number, number], [x, y]
 }
 
 const MOVED = split(tile('S', ['b']), tile('T', ['x', 'a']));
-const MOVE_A: LayoutOp[] = [{ op: 'move_panel', panel: 'a', toTile: 'T', index: 1 }];
+const MOVE_A: LayoutOp[] = [{ op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 'T', index: 1 }];
 
 describe('App move picker', () => {
   it('pick moves and focuses +', async () => {
@@ -161,8 +161,8 @@ describe('App move picker', () => {
     expect(sentOps(layoutPort)).toEqual([
       [
         { op: 'split_tile', tile: 'T', dir: 'v', newTile: 't-new', ratio: 0.5, panel: null },
-        { op: 'move_panel', panel: 'a', toTile: 't-new', index: 0 },
-        { op: 'move_panel', panel: 'b', toTile: 't-new', index: 1 },
+        { op: 'move_panel', panel: 'a', fromTile: 'S', toTile: 't-new', index: 0 },
+        { op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 't-new', index: 1 },
         { op: 'set_active', tile: 't-new', panel: 'a' },
         { op: 'close_tile', tile: 'S' },
       ],
@@ -216,7 +216,7 @@ describe('App move picker', () => {
       fireEvent.click(left);
     });
     await act(async () => {});
-    expect(sentOps(layoutPort)).toEqual([[{ op: 'move_panel', panel: 'b', toTile: 'S', index: 0 }]]);
+    expect(sentOps(layoutPort)).toEqual([[{ op: 'move_panel', panel: 'b', fromTile: 'S', toTile: 'S', index: 0 }]]);
   });
 
   it('a queued pick that no longer holds says so and returns the focus', async () => {
