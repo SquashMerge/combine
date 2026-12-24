@@ -166,6 +166,8 @@ function Row({ row, columns, first, colours }: {
           data-new-line={line?.new?.n ?? undefined}
           data-section={row.section === 0 ? undefined : row.section}
           data-first={first ? 'true' : undefined}
+          // The room the chip takes: its text in the lines' font, and 16px of padding and margin.
+          style={line?.chip == null ? undefined : { '--chip': `calc(${line.chip.length}ch + 16px)` } as CSSProperties}
         >
           {columns === 'two' ? (line ? [...cells(line, 'old', colours), ...cells(line, 'new', colours)] : (
             <span className="combine-view__diff-code"><span className="combine-view__diff-text">{rowTexts(row)[0]}</span></span>
@@ -472,9 +474,13 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const left = rows === null ? 0 : rows.length - count;
 
   // The longest line by its columns, raised by what has been measured of the mounted ones.
-  const longest = useMemo(() => shown?.reduce(
-    (most, row) => rowTexts(row).reduce((longer, text) => Math.max(longer, columnsOf(text)), most), 0,
-  ) ?? 0, [shown]);
+  // A chip takes room from the line that draws it, about three columns more than its text.
+  const longest = useMemo(() => shown?.reduce((most, row) => {
+    const chip = row.type === 'line' && row.chip !== null ? row.chip.length + 3 : 0;
+    // Its line is the new one.
+    return rowTexts(row).reduce((longer, text) => Math.max(longer, columnsOf(text)),
+      Math.max(most, chip === 0 || row.type !== 'line' ? 0 : columnsOf(row.new?.text ?? '') + chip));
+  }, 0) ?? 0, [shown]);
   // The widest mounted line seen of these rows.
   const [measured, setMeasured] = useState<{ rows: DisplayRow[] | null; width: number }>({ rows: null, width: 0 });
   const widest = measured.rows === rows ? measured.width : 0;
@@ -494,6 +500,11 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     let seen = 0;
     for (const text of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-text') ?? []) {
       seen = Math.max(seen, text.scrollWidth);
+    }
+    for (const chip of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-chip') ?? []) {
+      const text = chip.parentElement?.querySelector<HTMLElement>(
+        '.combine-view__diff-code:not([data-side="old"]) > .combine-view__diff-text');
+      if (text) seen = Math.max(seen, text.scrollWidth + chip.offsetWidth + 8);
     }
     if (measured.rows !== rows || seen > widest) setMeasured({ rows, width: Math.max(seen, widest) });
   });
