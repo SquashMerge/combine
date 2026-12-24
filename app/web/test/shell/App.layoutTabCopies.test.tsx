@@ -6,6 +6,7 @@ import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
 import { ACTIVE_TERMINAL_TAB, terminalTabId } from '../../src/model/terminalTabs';
 import { App } from '../../src/shell/App';
+import { applyLayoutOps } from '../support/applyLayoutOps';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
