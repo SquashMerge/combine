@@ -551,7 +551,9 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
 /// roots' lock is held only to read the spaces, never across a stat.
 ///
 /// Another `.workspace/`, or one that came or went, is settled first ([`settle`]): nothing else
-/// reports one created where none was watched. Arming it reports everything once the watch is
+/// reports one created where none was watched. So is one that is there but not watched, though it
+/// is the folder the check before found: an event can mark it gone just before it is back. One
+/// that failed to arm waits for the check every [`ARM_RETRY`]. Arming it reports everything once the watch is
 /// in place, so a change made before that is read then, and one made since it was looked at here
 /// is also found by the next check.
 fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>) {
@@ -571,7 +573,8 @@ fn poll(shared: &Shared, cell: &WatcherCell, seen: &mut BTreeMap<SpaceId, Seen>)
         let now = look(&space, before, &served);
         if let Some(before) = before {
             let other = before.workspace.identity() != now.workspace.identity();
-            let reported = other && settle_and_report(shared, cell, &space);
+            let unwatched = matches!(now.workspace, Stamp::Found { .. }) && shared.unarmed(&space);
+            let reported = (other || unwatched) && settle_and_report(shared, cell, &space);
             if !reported {
                 for change in differences(&space, before, &now) {
                     let _ = shared.changes.send(change);
@@ -646,6 +649,13 @@ impl Shared {
             .iter()
             .find(|watched| &watched.space == space)
             .map(|watched| (watched.workspace(), watched.armed))
+    }
+
+    /// Whether `space`'s `.workspace/` isn't watched, for any reason but a failed attempt.
+    fn unarmed(&self, space: &SpaceId) -> bool {
+        self.roots().spaces.iter().any(|watched| {
+            &watched.space == space && watched.armed.is_none() && watched.arm_error.is_none()
+        })
     }
 
     /// The spaces whose watch doesn't match the disk, each with whether an event about its
@@ -1473,7 +1483,7 @@ mod tests {
         sent(&mut rig.changes)
     }
 
-    /// A space whose `.workspace/` holds `layout.json` and the panel `p`, checked once.
+    /// A space whose watched `.workspace/` holds `layout.json` and the panel `p`, checked once.
     fn checked_rig() -> (Rig, BTreeMap<SpaceId, Seen>) {
         let mut rig = rig();
         let folder = rig.workspace.join("panels/p");
@@ -1481,6 +1491,7 @@ mod tests {
         std::fs::write(rig.workspace.join("layout.json"), "{}").unwrap();
         std::fs::write(folder.join("panel.json"), "{}").unwrap();
         std::fs::write(folder.join("content.md"), "one").unwrap();
+        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
         let mut seen = BTreeMap::new();
         assert!(
             polled(&mut rig, &mut seen).is_empty(),
@@ -1609,7 +1620,6 @@ mod tests {
     #[test]
     fn the_check_follows_a_replaced_or_removed_workspace_at_once() {
         let (mut rig, mut seen) = checked_rig();
-        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
         let next = rig.workspace.with_file_name(".workspace-next");
         std::fs::create_dir(&next).unwrap();
         std::fs::rename(&rig.workspace, rig.workspace.with_file_name("old")).unwrap();
@@ -1623,6 +1633,50 @@ mod tests {
         assert!(!armed(&rig));
         assert!(polled(&mut rig, &mut seen).is_empty());
         assert_eq!(rig.shared.registered().len(), 1, "registered twice");
+    }
+
+    #[test]
+    fn a_workspace_moved_away_and_back_between_two_checks_is_armed_at_the_next() {
+        let (mut rig, mut seen) = checked_rig();
+        let found = folder_id(&rig.workspace);
+        let away = rig.workspace.with_file_name("away");
+        std::fs::rename(&rig.workspace, &away).unwrap();
+        // The settle an event asked for finds it gone.
+        assert!(!settle_and_report(&rig.shared, &rig.cell, &rig.space));
+        assert!(!armed(&rig));
+        std::fs::rename(&away, &rig.workspace).unwrap();
+        assert_eq!(folder_id(&rig.workspace), found);
+
+        assert_eq!(polled(&mut rig, &mut seen), EVERYTHING);
+        assert!(armed(&rig));
+        assert!(polled(&mut rig, &mut seen).is_empty());
+        assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_failed_arm_is_not_tried_again_at_every_check() {
+        let mut rig = rig();
+        let mut seen = BTreeMap::new();
+        polled(&mut rig, &mut seen);
+        let lookups = Arc::new(AtomicU64::new(0));
+        rig.shared.identify = {
+            let lookups = Arc::clone(&lookups);
+            Box::new(move |path| {
+                lookups.fetch_add(1, Ordering::SeqCst);
+                folder_id(path)
+            })
+        };
+        // A link to nothing can't be watched.
+        let target = rig.workspace.with_file_name("target");
+        std::os::unix::fs::symlink(target, &rig.workspace).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), EVERYTHING);
+        assert!(rig.shared.arm_error(&rig.space).is_some());
+        let tried = lookups.load(Ordering::SeqCst);
+        assert!(tried > 0);
+        for _ in 0..3 {
+            assert!(polled(&mut rig, &mut seen).is_empty());
+        }
+        assert_eq!(lookups.load(Ordering::SeqCst), tried, "tried again");
     }
 
     #[test]
@@ -1685,38 +1739,35 @@ mod tests {
             std::fs::write(deep.join(format!("{n}.o")), "x").unwrap();
             std::fs::write(project.join(format!("{n}.txt")), "x").unwrap();
         }
+        // Under load FSEvents can drop events and ask for a rescan instead, naming any folder
+        // above the watch. That says nothing of what changed, so it proves nothing either way.
+        let workspace = rig.workspace.clone();
+        let inside = |event: &Event| {
+            event.need_rescan() || event.paths.iter().all(|path| path.starts_with(&workspace))
+        };
         // Later than all of those, and repeated since FSEvents can be slow.
         let (tx, _requests) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut round = 0;
         loop {
+            assert!(Instant::now() < deadline, "the watch reported nothing");
             round += 1;
             std::fs::write(rig.workspace.join(LAYOUT_FILE), format!("{round}")).unwrap();
             if let Ok(event) = raw.recv_timeout(Duration::from_millis(200)) {
                 let event = event.unwrap();
-                assert!(
-                    event
-                        .paths
-                        .iter()
-                        .all(|path| path.starts_with(&rig.workspace)),
-                    "{event:?}"
-                );
+                assert!(inside(&event), "{event:?}");
+                if event.need_rescan() {
+                    continue;
+                }
                 handle(&rig.shared, &tx, Ok(event));
                 if sent(&mut rig.changes).contains(&LAYOUT_FILE.to_string()) {
                     break;
                 }
             }
-            assert!(Instant::now() < deadline, "the watch reported nothing");
         }
         for event in raw.try_iter() {
             let event = event.unwrap();
-            assert!(
-                event
-                    .paths
-                    .iter()
-                    .all(|path| path.starts_with(&rig.workspace)),
-                "{event:?}"
-            );
+            assert!(inside(&event), "{event:?}");
         }
     }
 
@@ -1731,6 +1782,7 @@ mod tests {
             vec![rig.workspace.clone()],
             Some(baseline)
         ));
+        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
         // Written after the space was added and before its first check.
         std::fs::write(rig.workspace.join("layout.json"), "{}").unwrap();
         let mut seen = BTreeMap::new();
@@ -1795,6 +1847,7 @@ mod tests {
         let panels = rig.workspace.join("panels");
         std::fs::create_dir_all(panels.join("z")).unwrap();
         std::fs::write(panels.join("z/content.md"), "one").unwrap();
+        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
         let mut seen = BTreeMap::new();
         assert!(polled(&mut rig, &mut seen).is_empty());
 
@@ -1823,6 +1876,7 @@ mod tests {
         }
         std::fs::create_dir(panels.join("a000")).unwrap();
         std::fs::write(panels.join("a000/content.md"), "one").unwrap();
+        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
         let mut seen = BTreeMap::new();
         assert!(polled(&mut rig, &mut seen).is_empty());
         std::fs::write(panels.join("a000/content.md"), "two").unwrap();
@@ -1879,6 +1933,7 @@ mod tests {
         // Told it through the store, the check covers it too.
         std::fs::create_dir(panels.join("z")).unwrap();
         rig.shared.served.set(&rig.space, &served);
+        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
         let mut seen = BTreeMap::new();
         assert!(polled(&mut rig, &mut seen).is_empty());
         std::fs::write(panels.join("z/content.md"), "six").unwrap();
