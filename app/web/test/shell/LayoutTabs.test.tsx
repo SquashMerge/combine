@@ -220,7 +220,7 @@ describe('LayoutTabs: reordering', () => {
     const calls = { onChoose, onAdd, onRename, onRenamed, onClose, onMove };
     act(() => label('Review').focus());
     view.rerender(
-      <LayoutTabs tabs={[THREE[1]!, THREE[0]!, THREE[2]!]} shown="lt-1" renaming={null} {...calls} />,
+      <LayoutTabs tabs={[THREE[0]!, THREE[2]!, THREE[1]!]} shown="lt-1" renaming={null} {...calls} />,
     );
     expect(document.activeElement).toBe(label('Review'));
   });
@@ -274,6 +274,18 @@ describe('LayoutTabs: reordering', () => {
     expect(onMove).not.toHaveBeenCalled();
   });
 
+  it('ends the drag once the dragged tab is gone', () => {
+    const { view, onChoose, onAdd, onRename, onRenamed, onClose, onMove } = draw();
+    const calls = { onChoose, onAdd, onRename, onRenamed, onClose, onMove };
+    layOut();
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(280));
+    view.rerender(<LayoutTabs tabs={[THREE[1]!, THREE[2]!]} shown="lt-1" renaming={null} {...calls} />);
+    expect(document.querySelector('.tile-drop-layer')).toBeNull();
+    fireEvent.pointerUp(window, at(280, 0));
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
   it('starts no drag while the tabs are locked', () => {
     const { onMove } = draw({ lockedTitle: 'This layout is read-only' });
     layOut();
@@ -311,6 +323,30 @@ describe('LayoutTabs: tabs out of view and marks', () => {
     fireEvent.click(arrow('earlier')!);
     expect(list.scrollLeft).toBe(0);
     expect(onChoose).not.toHaveBeenCalled();
+  });
+
+  it('keeps both arrows\' room, and scrolls to the tab again for that room and a reorder, not for a scroll', () => {
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = function () {
+      scrolled(this.textContent);
+    };
+    try {
+      const { view, onChoose, onAdd, onRename, onRenamed, onClose, onMove } = draw();
+      const calls = { onChoose, onAdd, onRename, onRenamed, onClose, onMove };
+      scrolled.mockClear();
+      const list = overflow();
+      expect(scrolled.mock.calls).toEqual([['Review×']]);
+      const arrows = () => [...view.container.querySelectorAll<HTMLElement>('.layout-tab-arrow')];
+      expect(arrows().map((each) => each.style.visibility)).toEqual(['hidden', '']);
+      list.scrollLeft = 200;
+      fireEvent.scroll(list);
+      expect(arrows().map((each) => each.style.visibility)).toEqual(['', 'hidden']);
+      expect(scrolled).toHaveBeenCalledTimes(1);
+      view.rerender(<LayoutTabs tabs={[THREE[1]!, THREE[0]!, THREE[2]!]} shown="lt-1" renaming={null} {...calls} />);
+      expect(scrolled).toHaveBeenCalledTimes(2);
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
   });
 
   it('a marked tab says new, and so does the arrow that leads to it', () => {

@@ -146,12 +146,14 @@ function useHiddenTabs(list: RefObject<HTMLDivElement | null>, tabbed: boolean):
 
 interface ArrowProps {
   side: 'earlier' | 'later';
+  /** No tab is out of view on this side: the arrow keeps its room, unseen. */
+  idle: boolean;
   marked: boolean;
   list: RefObject<HTMLDivElement | null>;
 }
 
 /** Scrolls the strip to tabs out of view. It switches nothing and takes no focus. */
-function Arrow({ side, marked, list }: ArrowProps) {
+function Arrow({ side, idle, marked, list }: ArrowProps) {
   const name = `Show ${side} tabs`;
   return (
     <button
@@ -160,6 +162,7 @@ function Arrow({ side, marked, list }: ArrowProps) {
       tabIndex={-1}
       aria-label={name}
       title={name}
+      style={idle ? { visibility: 'hidden' } : undefined}
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => {
         const element = list.current;
@@ -238,17 +241,21 @@ export function LayoutTabs({
   // The one tab the Tab key reaches: the focused one while the focus is in the strip.
   const stop = focused !== null && tabs.some((tab) => tab.id === focused) ? focused : shown;
 
+  const full = tabs.length >= MAX_LAYOUT_TABS;
+  const addTitle = lockedTitle ?? (full ? FULL_TITLE : 'New tab');
+  const tabbed = keepTabs || showsTabs(tabs, renaming);
+  const [hidden, measure] = useHiddenTabs(list, tabbed);
+  // Both arrows keep their room while either side has tabs out of view, so scrolling never resizes
+  // the list.
+  const overflowing = tabbed && (hidden.earlier || hidden.later);
+
+  // Not on which arrow shows: that changes as the user scrolls, which this would undo.
   useEffect(() => {
     const label = [...(list.current?.querySelectorAll<HTMLElement>('[data-layout-tab]') ?? [])]
       .find((element) => element.dataset.layoutTab === stop);
     // jsdom has no scrolling.
     label?.parentElement?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [stop, tabs.length]);
-
-  const full = tabs.length >= MAX_LAYOUT_TABS;
-  const addTitle = lockedTitle ?? (full ? FULL_TITLE : 'New tab');
-  const tabbed = keepTabs || showsTabs(tabs, renaming);
-  const [hidden, measure] = useHiddenTabs(list, tabbed);
+  }, [stop, order, overflowing]);
 
   function onLabelKey(event: KeyboardEvent, tab: string, index: number): void {
     ignoreRepeatedEnter(event);
@@ -284,7 +291,7 @@ export function LayoutTabs({
 
   return (
     <div ref={strip} className="layout-tabs" data-single={tabbed ? undefined : 'true'}>
-      {tabbed && hidden.earlier && <Arrow side="earlier" marked={hidden.earlierNew} list={list} />}
+      {overflowing && <Arrow side="earlier" idle={!hidden.earlier} marked={hidden.earlierNew} list={list} />}
       {tabbed && (
         <div
           ref={list}
@@ -350,7 +357,7 @@ export function LayoutTabs({
                         disabled={locked}
                         tabIndex={tab.id === stop ? 0 : -1}
                         onKeyDown={ignoreRepeatedEnter}
-                      onClick={(event) => onClose(tab.id, event.detail === 0 ? 'key' : 'pointer')}
+                        onClick={(event) => onClose(tab.id, event.detail === 0 ? 'key' : 'pointer')}
                       >
                         ×
                       </button>
@@ -362,7 +369,7 @@ export function LayoutTabs({
           })}
         </div>
       )}
-      {tabbed && hidden.later && <Arrow side="later" marked={hidden.laterNew} list={list} />}
+      {overflowing && <Arrow side="later" idle={!hidden.later} marked={hidden.laterNew} list={list} />}
       {/* One button in both shapes of the strip, so a rename that ends doesn't replace it. */}
       <button
         type="button"

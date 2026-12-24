@@ -1399,9 +1399,12 @@ export function App({
   }, [layout.snapshot, layout.layoutSession, selectedId, shownTabId]);
   const shownTabMarks = tabMarks.get(selectedId ?? '') ?? NO_TAB_MARKS;
   const marked = useMemo(() => markedTabs(shownTabMarks, panelList), [shownTabMarks, panelList]);
-  // Says each newly marked tab once.
+  // What was said of one space is old news on the way back to it.
+  useEffect(() => setAnnouncement(null), [selectedId]);
+  // Says each newly marked tab once. With no panel list yet, nothing is known to be marked or not.
   const spokenMarks = useRef<{ space: string | null; tabs: ReadonlySet<string> }>({ space: null, tabs: new Set() });
   useEffect(() => {
+    if (panelList === null) return;
     const before = spokenMarks.current;
     spokenMarks.current = { space: selectedId, tabs: marked };
     if (selectedId === null || before.space !== selectedId) return;
@@ -1410,11 +1413,16 @@ export function App({
     if (added.length > 0) {
       setAnnouncement({ space: selectedId, text: added.map((label) => `An agent added a panel to ${label}`).join('. ') });
     }
-  }, [marked, selectedId, shownLayout]);
+  }, [marked, panelList, selectedId, shownLayout]);
 
-  function notePlaced(space: SpaceKey, panel: string): void {
+  /** Notes a panel this window is placing; the result forgets it, for a placing that is refused. */
+  function notePlaced(space: SpaceKey, panel: string): () => void {
     const id = spaceKeyId(space);
-    placedHere.current.set(id, (placedHere.current.get(id) ?? new Set<string>()).add(panel));
+    const placed = placedHere.current.get(id) ?? new Set<string>();
+    placedHere.current.set(id, placed.add(panel));
+    return () => {
+      placed.delete(panel);
+    };
   }
 
   // A rename or a close question ends, with nothing sent, once its tab or the right to change it goes.
@@ -1550,6 +1558,8 @@ export function App({
     movingTab.current.add(id);
     const label = layoutTabLabel(target, order.indexOf(tab));
     setPanelActionError(null);
+    // Cleared, so that the same sentence again is a change, which is read out.
+    setAnnouncement(null);
     layout.moveTab(tab, index, order, {
       onApplied: () => {
         movingTab.current.delete(id);
@@ -1923,8 +1933,8 @@ export function App({
         const shown = shownTabOf(space, current.tabs);
         if (panelHolder(current.tabs, shown.id, panel) !== null) return;
         pendingFocus.current = { space: spaceKeyId(space), panel, layoutTab: shown.id };
-        notePlaced(space, panel);
-        layout.addPanelTo(panel, focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shown));
+        const tile = focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shown);
+        layout.addPanelTo(panel, tile, { onRefused: notePlaced(space, panel) });
       }, failInModal(space, panel));
     },
     [failInModal, layout, layoutEditable, panelList, sendPanelAction, shownTabOf],
@@ -1940,6 +1950,7 @@ export function App({
       pendingFocus.current = wanted;
       setPanelActionError(null);
       setBusyActions((current) => new Set(current).add(key));
+      const forgetPlaced = notePlaced(space, panel);
       panelPort
         .reopenPanel(space.hostId, space.path, panel, tile)
         .then(
@@ -1955,6 +1966,7 @@ export function App({
             focusInLayout(space, current.tabs, holder, panel);
           },
           (cause: unknown) => {
+            forgetPlaced();
             if (pendingFocus.current === wanted) pendingFocus.current = null;
             if (!mounted.current || selectedIdRef.current !== wanted.space) return;
             setPanelActionError(`Couldn't reopen ${label}: ${errorText(cause)}`);
@@ -1982,8 +1994,8 @@ export function App({
       if (tile === null) {
         if (!layoutEditable) return;
         pendingFocus.current = { space: selectedId, panel, layoutTab: shownLayoutTab.id };
-        notePlaced(space, panel);
-        layout.addPanelTo(panel, focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shownLayoutTab));
+        const focused = focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shownLayoutTab);
+        layout.addPanelTo(panel, focused, { onRefused: notePlaced(space, panel) });
         return;
       }
       // The user named this panel, so a hidden tab that holds it is shown.
@@ -2071,7 +2083,6 @@ export function App({
         return;
       }
       pendingFocus.current = { space: spaceKeyId(space), panel: tab, layoutTab };
-      notePlaced(space, tab);
       if (focusedData.panels.length === 0) layout.addPanelTo(tab, focusedId);
       else layout.openBeside(focusedId, tab);
     },

@@ -116,6 +116,10 @@ export function useLayoutTabDrag({ strip, list, ids, enabled, onDrop }: Options)
   useEffect(() => {
     if (!enabled && gesture.current !== null) finishRef.current(gesture.current);
   }, [enabled]);
+  // Another window may close the dragged tab.
+  useEffect(() => {
+    if (gesture.current !== null && !ids.includes(gesture.current.id)) finishRef.current(gesture.current);
+  }, [ids]);
   useEffect(
     () => () => {
       if (gesture.current !== null) finishRef.current(gesture.current);

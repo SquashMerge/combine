@@ -6,7 +6,9 @@ import { type ClientSpaceState, type ClientState, defaultClientState, emptySpace
 import type { BackendView, HostsSnapshot, TerminalSummary } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
-import type { DetailView, PanelResultContent, PanelSummary, SpacePlugins } from '../../src/model/panels';
+import {
+  type ClosedPanel, type DetailView, PanelRequestError, type PanelResultContent, type PanelSummary, type SpacePlugins,
+} from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { ACTIVE_TERMINAL_TAB, terminalTabId } from '../../src/model/terminalTabs';
 import '../../src/renderers/records/render';
@@ -99,7 +101,11 @@ async function mountApp({
   state = stored(),
   panels = new MemoryPanelPort(),
   summaries = PANELS,
-}: { tabs?: LayoutTab[]; state?: ClientState; panels?: MemoryPanelPort; summaries?: PanelSummary[] } = {}) {
+  closedPanels = [],
+}: {
+  tabs?: LayoutTab[]; state?: ClientState; panels?: MemoryPanelPort; summaries?: PanelSummary[];
+  closedPanels?: ClosedPanel[];
+} = {}) {
   panels.autoAnswer((panel) => ({
     space: ALPHA, id: panel, revision: '1' as DecimalU64, renderer: 'markdown', source: `# ${panel}`, state: 'validated',
     error: null,
@@ -134,10 +140,18 @@ async function mountApp({
   act(() => layoutPort.push(HOST_A, layoutOf(tabs)));
   act(() => panels.emit({
     kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: watch,
-    list: { space: ALPHA, panels: summaries, closedPanels: [], skipped: [], error: null },
+    list: { space: ALPHA, panels: summaries, closedPanels, skipped: [], error: null },
   }));
   await act(async () => {});
-  return { hostsPort, layoutPort, terminalPort, clientStatePort, spawnPort, panels, fake };
+  /** The panel list again, as the newest watch is answered. */
+  const list = async (next: PanelSummary[]) => {
+    act(() => panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: watch,
+      list: { space: ALPHA, panels: next, closedPanels: [], skipped: [], error: null },
+    }));
+    await act(async () => {});
+  };
+  return { hostsPort, layoutPort, terminalPort, clientStatePort, spawnPort, panels, fake, list };
 }
 
 type Mounted = Awaited<ReturnType<typeof mountApp>>;
@@ -1256,5 +1270,82 @@ describe('App layout tabs: the mark', () => {
     input.remove();
     await press(reviewTab());
     expect(reviewTab().textContent).toBe('Review');
+  });
+});
+
+describe('App layout tabs: what is said and what counts as placed here', () => {
+  const byAgent: PanelSummary = { ...summary('p9'), createdBy: { type: 'agent', slot: null } };
+  const inReview = [MAIN, layoutTab('lt-1', split(tile('r1', ['p3']), tile('r2', ['p9']), 0.75), 'Review')];
+  const inMain = [layoutTab('main', split(tile('t1', ['p1']), tile('t2', ['p2', 'p9']), 0.25)), REVIEW];
+  const announced = () => document.querySelector('[aria-live="polite"]')?.textContent;
+  const tabNamed = (name: RegExp) => within(strip()).getByRole('tab', { name });
+
+  it('says nothing again on returning to a space', async () => {
+    const app = await mountApp({ summaries: [...PANELS, byAgent] });
+    await push(app, inReview);
+    expect(announced()).toBe('An agent added a panel to Review');
+    const select = async (name: string, watches: number) => {
+      await press(screen.getByRole('button', { name }));
+      await waitFor(() => expect(app.layoutPort.calls.filter((call) => call.kind === 'watch')).toHaveLength(watches));
+    };
+    await select('beta', 2);
+    act(() => app.layoutPort.push(HOST_A, { ...layoutOf([layoutTab('main', tile('b1'))]), space: BETA }));
+    await select('alpha', 3);
+    await push(app, inReview, '3');
+    expect(announced()).toBe('');
+    await app.list([...PANELS, byAgent]);
+    expect(tabNamed(/Review/).textContent).toBe('Review new');
+    expect(announced()).toBe('');
+  });
+
+  it('a second move that reads the same is said again', async () => {
+    const app = await mountApp();
+    const moveRight = () => fireEvent.keyDown(stripTab('Tab 1'), { key: 'ArrowRight', altKey: true });
+    moveRight();
+    await reply(app, [REVIEW, MAIN]);
+    await push(app, TWO, '3');
+    expect(announced()).toBe('Tab 1 moved to place 2 of 2');
+    moveRight();
+    await act(async () => {});
+    expect(announced()).toBe('');
+  });
+
+  it('a panel this window shows is not marked, and one whose placing is refused is', async () => {
+    for (const refused of [false, true]) {
+      const app = await mountApp({ summaries: [...PANELS, byAgent] });
+      openPalette();
+      await choose('p9');
+      if (refused) {
+        const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+        act(() => app.layoutPort.emit({
+          kind: 'error', hostId: HOST_A, request: String(request) as DecimalU64, code: 'invalid_request', message: 'no',
+        }));
+        await push(app, inReview);
+        expect(tabNamed(/Review/).textContent).toBe('Review new');
+      } else {
+        await press(stripTab('Review'));
+        await push(app, inMain);
+        expect(tabNamed(/Tab 1/).textContent).toBe('Tab 1');
+      }
+      cleanup();
+    }
+  });
+
+  it('a panel this window reopens is not marked, and one whose reopen fails is', async () => {
+    for (const refused of [false, true]) {
+      const app = await mountApp({ closedPanels: [{ id: 'p9', title: null, renderer: 'markdown' }] });
+      openPalette();
+      await choose('p9');
+      const [action] = app.panels.actions;
+      expect(action?.kind).toBe('reopen');
+      if (refused) await act(async () => action!.reject(new PanelRequestError(null, 'no')));
+      else await press(stripTab('Review'));
+      if (refused) await push(app, inReview);
+      else await push(app, inMain);
+      await app.list([...PANELS, byAgent]);
+      const [name, text] = refused ? [/Review/, 'Review new'] as const : [/Tab 1/, 'Tab 1'] as const;
+      expect(tabNamed(name).textContent).toBe(text);
+      cleanup();
+    }
   });
 });
