@@ -5182,7 +5182,7 @@ fn a_private_retry_is_single_use_while_its_run_is_held() {
     assert_eq!(draw.engine.runs(), slot + 3);
 }
 
-/// Places a detail panel in the layout tab `lt-1`, after the first tab, which makes it if need be.
+/// Adds a detail panel to the tile `t-1`, in the later layout tab `lt-1`.
 fn place_in_later_tab(draw: &mut Draw, panel: &str, plugin: &str, request: u64) {
     let space = draw.server.space.0.clone();
     draw.server.store.write_outside(
@@ -5340,6 +5340,45 @@ fn a_detail_panel_in_the_shown_later_tab_takes_the_row() {
     draw.tab = Some("lt-1");
     draw.row(3, 0);
     assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Pinned);
+}
+
+#[test]
+fn a_detail_panel_placed_in_the_named_tab_closes_the_popup() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    place_detail(
+        &mut draw,
+        "detail",
+        "github@2/pr-detail",
+        json!({}),
+        "list",
+        41,
+    );
+    snapshot(&draw.owner, 3, |state| state.views.is_empty());
+}
+
+#[test]
+fn a_detail_panel_in_the_shown_later_tab_takes_a_related_link() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    let body = linked_record(
+        &draw.value,
+        true,
+        json!([link("pull_request", github_ref(9))]),
+        json!([]),
+    );
+    let source = publish_private_source(&mut draw, body);
+    let mut request = source.locator(&draw.server.space.0, 20, RelatedDetailList::Detail, 0);
+    request.layout_tab = Some("lt-1".to_owned());
+    draw.owner
+        .send(&ClientMessage::SelectRelatedDetail(request));
+    assert_eq!(
+        related_receipt(&draw.owner, 20, "selected_pr", &github_ref(9)),
+        DetailOutcome::Pinned
+    );
 }
 
 #[test]
