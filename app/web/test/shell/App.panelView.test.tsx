@@ -995,3 +995,40 @@ describe('a diff across tabs', () => {
     app.unmount();
   });
 });
+
+describe('the focus in a diff whose layout tab goes', () => {
+  // A refresh gives a diff its focus back (#464); a diff in a tab no longer shown must not get it.
+  it.each([
+    ['row', 'step', 'Tab 2'], ['line', 'step', 'Tab 2'], ['row', 'closed elsewhere', null], ['line', 'closed elsewhere', null],
+  ] as const)('is not given back: a %s, %s', async (what, how, label) => {
+    vi.restoreAllMocks();
+    const layout = layOut();
+    const app = await mount({ drawing: 'diff', root: tile('t1', ['rec']), others: ['other'] });
+    const second = { id: 'lt-1', name: null, root: tile('t2', ['other']) };
+    const push = async (revision: string, tabs: { id: string; name: null; root: LayoutNode }[]) => {
+      act(() => app.layouts.push(HOST_A, {
+        space: PATH, layoutRevision: revision as DecimalU64, readOnly: false, error: null, dropped: null, tabs,
+      }));
+      await flush();
+    };
+    const calm = async () => { for (let i = 0; i < 4; i += 1) { await tick(50); act(() => settle(layout)); } };
+    await push('2', [{ id: 'main', name: null, root: tile('t1', ['rec']) }, second]);
+    await calm();
+    act(() => (what === 'row' ? fileRow(1) : lineAt(0, 3)!).focus());
+    expect(panel().contains(document.activeElement)).toBe(true);
+    if (how === 'step') {
+      fireEvent.keyDown(document.activeElement!, { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true });
+      await flush();
+    } else await push('3', [second]);
+    const kept = () => {
+      expect(panel()).toBeNull();
+      expect(document.activeElement).toBe(label === null ? document.body : screen.getByRole('tab', { name: label }));
+    };
+    await calm();
+    kept();
+    await app.refresh(range(1, 40));
+    await calm();
+    kept();
+    app.unmount();
+  });
+});

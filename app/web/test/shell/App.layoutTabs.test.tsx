@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   type ClientSpaceState, type ClientState, defaultClientState, emptySpaceState, parseClientState,
 } from '../../src/model/clientState';
@@ -1585,6 +1585,11 @@ describe('App layout tabs: the Find bar', () => {
     const marks = new Map<string, unknown>();
     vi.stubGlobal('CSS', { ...globalThis.CSS, highlights: marks });
     vi.stubGlobal('Highlight', class extends Set<Range> { priority = 0; constructor(...r: Range[]) { super(r); } });
+    const measure = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
+    onTestFinished(() => {
+      if (measure === undefined) Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+      else Object.defineProperty(Range.prototype, 'getBoundingClientRect', measure);
+    });
     Range.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }) as DOMRect;
     const app = await mountApp({ state: stored({ focusedTile: 't1' }) });
     await waitFor(() => expect(document.querySelectorAll('.combine-markdown').length).toBe(2));
