@@ -12263,6 +12263,86 @@ mod tests {
             assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "9");
         }
 
+        /// #289: a held related link keeps the tab named at the click, and is held to the layout
+        /// the reread finds.
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_keeps_the_layout_tab_it_named() {
+            let main = || TileId::new("main").unwrap();
+            let other = || TileId::new("t-1").unwrap();
+            for (case, from, to, expected) in [
+                ("moved in", other(), main(), DetailOutcome::Pinned),
+                ("moved out", main(), other(), DetailOutcome::Opened),
+            ] {
+                let (mut rig, owner, mut writer, mut source) = related_writer_draw().await;
+                // A follower of the linked issue: the plugin's detail panel, declared as one.
+                rig.trust.install(Scope::Host, &[
+                    ("plugin.json", r#"{"version":1,"name":"github","release":"2.0.0",
+                        "detail_panels":[{"source":"list","targets":["issue-detail"]}],"panels":{
+                        "list":{"title":"Issues","kind":"combine@1/issue-list","loader":"l.js"},
+                        "issue-detail":{"title":"Issue detail","kind":"combine@1/issue-detail","loader":"l.js"}}}"#),
+                    ("l.js", "export default () => [];"),
+                ]);
+                rig.server.reread_host_trust();
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                let panel = PanelId::new("inspector").unwrap();
+                let change = |rig: &mut Rig, request: u64, ops: Vec<LayoutOp>| {
+                    let now = rig.server.clock.now();
+                    let revision = rig
+                        .server
+                        .layouts
+                        .status(&rig.space)
+                        .unwrap()
+                        .layout_revision;
+                    rig.server
+                        .layouts
+                        .mutate(owner, &rig.space, request, revision, ops, now)
+                        .unwrap();
+                };
+                change(
+                    &mut rig,
+                    8,
+                    vec![
+                        LayoutOp::AddTab {
+                            new_tab: crate::model::LayoutTabId::new("lt-1").unwrap(),
+                            new_tile: other(),
+                        },
+                        LayoutOp::AddPanel {
+                            panel: panel.clone(),
+                            tile: Some(from.clone()),
+                            activate: true,
+                        },
+                    ],
+                );
+                rig.server.queue_layouts();
+                rig.store
+                    .write_outside(&rig.space, "panels/inspector/panel.json", b"{}".to_vec());
+                let listing = rig.store.list_dir(&rig.space, PANELS_DIR, 100).await;
+                rig.server.apply_lane_outcome(LaneOutcome::Listed {
+                    space: rig.space.clone(),
+                    listing,
+                });
+                read_plugin(&mut rig, "inspector", "github@2/issue-detail");
+                source.layout_tab = Some("main".to_owned());
+                hold_related(&mut rig, owner, &mut writer, &source).await;
+                change(
+                    &mut rig,
+                    9,
+                    vec![LayoutOp::MovePanel {
+                        panel,
+                        from: Some(from),
+                        to_tile: to,
+                        index: 0,
+                    }],
+                );
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                assert_eq!(writer_receipt(&messages, 3).0, expected, "{case}");
+                let opened = expected == DetailOutcome::Opened;
+                assert_eq!(!openings(&messages).is_empty(), opened, "{case}");
+            }
+        }
+
         /// Starts a layout reread and clicks the first row as request 3: the row is selected at
         /// once, and the answer that would open its detail waits.
         async fn click_during_reread(
@@ -17002,6 +17082,43 @@ mod tests {
                     0
                 );
             }
+        }
+
+        // #289: the placement requirement outlives the park.
+        #[tokio::test]
+        async fn a_parked_agents_create_still_needs_a_placement() {
+            let mut rig = Rig::new().await;
+            rig.ready();
+            let space = SpaceId("/elsewhere".to_owned());
+            let (reply, mut answer) = oneshot::channel();
+            rig.server.panel_call(PanelCall::Create {
+                space: space.clone(),
+                create: PanelCreate {
+                    id: Some("quiet".to_owned()),
+                    lifetime: Lifetime::Persistent,
+                    body: PanelBody::Static(Renderer::Markdown),
+                    title: None,
+                    idempotency_key: None,
+                    created_by: None,
+                    placement: None,
+                    content: "x".to_owned(),
+                },
+                needs_placement: true,
+                reply,
+            });
+            assert!(rig.server.parked_create.is_some());
+            rig.drain_panels().await;
+            let answer = answer.try_recv().unwrap();
+            assert!(
+                matches!(
+                    answer,
+                    Err(PanelApiError::InvalidField {
+                        field: "placement",
+                        ..
+                    })
+                ),
+                "{answer:?}"
+            );
         }
 
         #[tokio::test]

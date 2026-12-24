@@ -2,7 +2,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type ClientSpaceState, type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
+import {
+  type ClientSpaceState, type ClientState, defaultClientState, emptySpaceState, parseClientState,
+} from '../../src/model/clientState';
 import type { BackendView, HostsSnapshot, TerminalSummary } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
@@ -1493,5 +1495,122 @@ describe('App layout tabs: what is said and what counts as placed here', () => {
     await press(stripTab('Review'));
     await push(app, inMain);
     expect(tabNamed(/Tab 1/).textContent).toBe('Tab 1');
+  });
+});
+
+// #289, the criteria's paths that cross the strip, the palette and client state.
+describe('App layout tabs: read-only, the palette and a restart', () => {
+  it('a read-only layout switches by click and shortcut, and offers no change', async () => {
+    const app = await mountApp();
+    await push(app, TWO, '2', { readOnly: true });
+    await press(stripTab('Review'));
+    expect(drawnTiles()).toEqual(['r1', 'r2']);
+    expect(written(app)?.shownTab).toBe('lt-1');
+    fireEvent.keyDown(window, { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true });
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    expect(newTabButton().disabled).toBe(true);
+    expect(newTabButton().title).toBe('This layout is read-only');
+    expect(closeTabButton('Review').disabled).toBe(true);
+    fireEvent.keyDown(stripTab('Review'), { key: 'F2' });
+    fireEvent.doubleClick(stripTab('Review'));
+    fireEvent.keyDown(stripTab('Review'), { key: 'Delete' });
+    fireEvent.keyDown(stripTab('Review'), { key: 'ArrowLeft', altKey: true });
+    await act(async () => {});
+    expect(renameField()).toBeNull();
+    expect(question()).toBeNull();
+    openPalette();
+    expect(optionNamed('Go to tab: Review')).toBeDefined();
+    for (const name of ['New tab', 'Rename tab…', 'Close tab…']) expect(optionNamed(name)).toBeUndefined();
+    expect(mutations(app)).toEqual([]);
+  });
+
+  it('Close tab in the palette asks about the shown tab and closes that one', async () => {
+    const app = await mountApp({ state: stored({ shownTab: 'lt-1' }) });
+    openPalette();
+    await choose('Close tab…');
+    expect(question()?.textContent).toContain('Close tab "Review"?');
+    await press(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Close tab' }));
+    expect(mutations(app)).toEqual([[{ op: 'close_tab', tab: 'lt-1' }]]);
+    await reply(app, [MAIN]);
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+  });
+
+  it('a panel shown or reopened from the palette goes to the shown tab\'s focused tile', async () => {
+    const app = await mountApp({
+      state: stored({ shownTab: 'lt-1', focusedTile: 'r2' }),
+      closedPanels: [{ id: 'p9', title: null, renderer: 'markdown' }],
+    });
+    openPalette();
+    await choose('p4');
+    expect(mutations(app)).toEqual([[{ op: 'add_panel', panel: 'p4', tile: 'r2' }]]);
+    openPalette();
+    await choose('p9');
+    expect(app.panels.actions).toMatchObject([{ kind: 'reopen', panel: 'p9', tile: 'r2' }]);
+  });
+
+  it('a restarted app shows the tab it showed, with every tab\'s focus', async () => {
+    const first = await mountApp();
+    await focusTile('t2');
+    await press(stripTab('Review'));
+    await focusTile('r2');
+    const file = parseClientState(JSON.parse(JSON.stringify(first.clientStatePort.stored(HOST_A))));
+    cleanup();
+    await mountApp({ state: file });
+    expect(drawnTiles()).toEqual(['r1', 'r2']);
+    expect(focusedTile()).toBe('r2');
+    await press(stripTab('Tab 1'));
+    expect(focusedTile()).toBe('t2');
+  });
+
+  it('a rename in flight when the host goes is given up with no error, and not sent again', async () => {
+    const app = await mountApp();
+    fireEvent.doubleClick(stripTab('Review'));
+    fireEvent.change(renameField()!, { target: { value: 'Logs' } });
+    fireEvent.keyDown(renameField()!, { key: 'Enter' });
+    await act(async () => {});
+    expect(mutations(app)).toHaveLength(1);
+    await goOffline(app);
+    act(() => app.hostsPort.setConnection('mac', { kind: 'connected' }));
+    await waitFor(() => expect(app.layoutPort.calls.filter((call) => call.kind === 'watch')).toHaveLength(2));
+    await push(app, TWO);
+    expect(mutations(app)).toHaveLength(1);
+    expect(document.querySelector('.panel-action-error')).toBeNull();
+    expect(stripTab('Review')).not.toBeNull();
+  });
+});
+
+describe('App layout tabs: the Find bar', () => {
+  it('a step closes the bar with its marks, and Cmd+F then finds in the new tab', async () => {
+    const marks = new Map<string, unknown>();
+    vi.stubGlobal('CSS', { ...globalThis.CSS, highlights: marks });
+    vi.stubGlobal('Highlight', class extends Set<Range> { priority = 0; constructor(...r: Range[]) { super(r); } });
+    Range.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }) as DOMRect;
+    const app = await mountApp({ state: stored({ focusedTile: 't1' }) });
+    await waitFor(() => expect(document.querySelectorAll('.combine-markdown').length).toBe(2));
+    const find = () => screen.queryByRole<HTMLInputElement>('textbox', { name: 'Find' });
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'f', metaKey: true });
+    expect(find()?.closest('[data-tile-id]')?.getAttribute('data-tile-id')).toBe('t1');
+    fireEvent.change(find()!, { target: { value: 'p' } });
+    expect(marks.size).toBe(2);
+    fireEvent.keyDown(find()!, { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true });
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['r1', 'r2']);
+    expect(find()).toBeNull();
+    expect(marks.size).toBe(0);
+    expect(document.activeElement).toBe(stripTab('Review'));
+    await waitFor(() => expect(document.querySelectorAll('.combine-markdown').length).toBe(1));
+    fireEvent.keyDown(document.activeElement!, { key: 'f', metaKey: true });
+    expect(find()?.closest('[data-tile-id]')?.getAttribute('data-tile-id')).toBe('r1');
+    fireEvent.change(find()!, { target: { value: 'p3' } });
+    expect(marks.size).toBe(2);
+    fireEvent.keyDown(find()!, { key: 'Escape' });
+    expect(find()).toBeNull();
+    expect(document.activeElement).toBe(stripTab('Review'));
+    // A Markdown panel that no tile focuses, or a tab with none, leaves the key alone.
+    await focusTile('r2');
+    fireEvent.keyDown(document.body, { key: 'f', metaKey: true });
+    expect(find()).toBeNull();
+    expect(app.layoutPort.calls.filter((c) => c.kind === 'mutate')).toEqual([]);
   });
 });

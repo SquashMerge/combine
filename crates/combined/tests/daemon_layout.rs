@@ -1114,3 +1114,64 @@ fn a_client_add_panel_without_a_tile_uses_the_stored_placement() {
     );
     assert_eq!(tile_panels(&added.tabs[0].root, "main"), Some(Vec::new()));
 }
+
+// #289: a layout.json as v0.1.0 wrote it stays version 1 through an edit, becomes version 2 with
+// its tree intact when a tab is added, and is version 1 again once that tab is closed.
+#[test]
+fn a_released_file_is_edited_gains_a_tab_and_returns_to_version_1() {
+    let env = Env::new(PROMPT);
+    let root = |ratio: f64| {
+        json!({ "type": "split", "dir": "h", "ratio": ratio, "on_split": 1,
+            "a": { "type": "tile", "id": "main", "panels": [".active-terminal"],
+                "active": ".active-terminal", "on_tile": "kept" },
+            "b": { "type": "tile", "id": "side", "panels": ["p"], "active": "p" } })
+    };
+    let released = json!({ "version": 1, "root": root(0.5), "on_file": { "kept": true } });
+    env.store
+        .write_outside(&env.space, LAYOUT_FILE, released.to_string().into_bytes());
+    let mut client = env.client();
+    let opened = env.watch(&mut client, 1);
+    assert_eq!(opened.error, None);
+    assert_eq!(opened.tabs.len(), 1);
+    assert_eq!(
+        (opened.tabs[0].id.as_str(), &opened.tabs[0].name),
+        ("main", &None)
+    );
+
+    env.mutate(&mut client, 2, opened.layout_revision, vec![set_ratio(0.3)]);
+    let edited = json!({ "version": 1, "root": root(0.3), "on_file": { "kept": true } });
+    wait_file(&env, &edited);
+
+    env.mutate(
+        &mut client,
+        3,
+        opened.layout_revision + 1,
+        vec![
+            LayoutOp::AddTab {
+                new_tab: "lt-1".to_string(),
+                new_tile: "t-1".to_string(),
+            },
+            LayoutOp::RenameTab {
+                tab: "lt-1".to_string(),
+                name: Some("Review".to_string()),
+            },
+        ],
+    );
+    wait_file(
+        &env,
+        &json!({ "version": 2, "on_file": { "kept": true }, "tabs": [
+            { "id": "main", "root": root(0.3) },
+            { "id": "lt-1", "name": "Review", "root": file_tile("t-1", &[".active-terminal"]) },
+        ] }),
+    );
+
+    env.mutate(
+        &mut client,
+        4,
+        opened.layout_revision + 2,
+        vec![LayoutOp::CloseTab {
+            tab: "lt-1".to_string(),
+        }],
+    );
+    wait_file(&env, &edited);
+}
