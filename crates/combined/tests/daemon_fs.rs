@@ -1510,3 +1510,10 @@ fn store_contract_other_non_regular_files_are_refused() {
         ))
     );
 }
+
+#[test]
+fn panel_threads_live_in_the_data_dir() {
+    let scratch = ShortTempDir::new();
+    let dir = open(&scratch);
+    assert_eq!(dir.threads(), dir.path().join("threads"));
+}

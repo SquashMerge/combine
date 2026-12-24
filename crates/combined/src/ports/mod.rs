@@ -1,4 +1,4 @@
-//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the agent inbox and the monotonic clock.
+//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the agent inbox, the thread store and the monotonic clock.
 
 mod agent_inbox;
 mod backend;
@@ -18,6 +18,7 @@ mod scratch_store;
 mod settings_watch;
 mod source_runner;
 mod stream_runner;
+mod thread_store;
 mod view_check;
 mod wall_clock;
 
@@ -80,5 +81,6 @@ pub use stream_runner::{
     reaches_read_max, read_cut, StreamCommand, StreamEnd, StreamLine, StreamRunner, StreamSink,
     STREAM_LINE_READ_MAX_BYTES, STREAM_READ_CHUNK_BYTES,
 };
+pub use thread_store::{NoThreadStore, ThreadStore};
 pub use view_check::{ViewCheck, ViewCheckError, ViewDiagnostic};
 pub use wall_clock::WallClock;
