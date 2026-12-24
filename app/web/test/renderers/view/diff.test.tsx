@@ -335,7 +335,7 @@ it.each([
   // Both are in the sixth column, so nothing is left for a seventh.
   expect([styled(row.querySelector('.combine-view__diff-chip')!, 'grid-column'), styled(code, 'grid-column')])
     .toEqual(['6', '6']);
-  // The code ends where the chip starts, wrapped or scrolled.
+  // The code ends where the chip starts. The manual page checks this row wrapped too.
   expect(row.style.getPropertyValue('--chip')).toBe(`calc(${chip.length}ch + 16px)`);
   expect([styled(code, 'padding-inline-end'), styled(code, 'clip-path')])
     .toEqual(['var(--chip)', 'inset(0 var(--chip) 0 0)']);
