@@ -179,7 +179,9 @@ function wholeRows(rows: readonly DisplayRow[], columns: Columns, side: string |
       copied.push(...whole(row, columns, 'old'));
       added.push(...whole(row, columns, 'new'));
     } else if (row.type !== 'note') {
-      copied.push(...added, ...whole(row, 'one', side));
+      // One at a time: a block can have more lines than a call takes arguments.
+      for (const line of added) copied.push(line);
+      copied.push(...whole(row, 'one', side));
       added = [];
     }
   }

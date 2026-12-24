@@ -634,6 +634,17 @@ it('30: copies two columns with no side to go by as one column does', () => {
   expect(texts).toEqual(Array(2).fill([...each, ...each].join('\n')));
 });
 
+it('30: copies a block with more lines than a call takes arguments', () => {
+  geometry({ height: HEIGHT, width: 1_000, size: (_index, element) => laidOut(element) });
+  const lines = 200_000;
+  const patch = `@@ -1 +1,${lines + 1} @@\n${'+x\n'.repeat(lines)} end\n`;
+  render(show([file(0, lines, { patch }), file(1, 1)]));
+  const path = (index: number) => header(index).querySelector('.combine-view__diff-path')!.firstChild!;
+  select(path(0), path(1), 0, 1);
+  // Compared as one text: a list this long takes the assertion seconds.
+  expect(copied(viewport()) === `${'x\n'.repeat(lines)}end`).toBe(true);
+});
+
 it('30: copies only the lines opened when the selection ends on the button for more', () => {
   sizes();
   render(show([file(0, 600), file(1, 3)]));
