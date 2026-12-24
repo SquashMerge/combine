@@ -375,9 +375,12 @@ function focusLine(line: HTMLElement): void {
   line.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
 }
 
-/** The first mounted line below the file's header. */
+/** The first mounted line in sight: below the file's header, or the top of what scrolls it. */
 function firstLineInSight(lines: HTMLElement): HTMLElement | undefined {
-  const edge = lines.closest('.combine-view__diff')?.querySelector('h3')?.getBoundingClientRect().bottom ?? 0;
+  const edge = Math.max(...[
+    lines.closest('.combine-view__diff')?.querySelector('h3')?.getBoundingClientRect().bottom,
+    lines.closest('.combine-view__diff-body[data-own], .combine-view__list-scroll')?.getBoundingClientRect().top,
+  ].map((at) => at ?? 0));
   return [...lines.querySelectorAll<HTMLElement>(LINE_ROWS)]
     .find((line) => line.getBoundingClientRect().bottom > edge + 0.5);
 }
