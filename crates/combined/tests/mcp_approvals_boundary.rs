@@ -318,6 +318,8 @@ fn exercise_registry(
     assert!(kind["definition"].is_object());
     assert_eq!(kind["kind_hash"], issue_list["kind_hash"]);
 
+    call("list_tiles", json!({}));
+
     assert_eq!(covered, names);
     assert_no_approval_routes(wire, approvals);
 }

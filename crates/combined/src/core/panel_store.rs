@@ -2829,6 +2829,7 @@ impl PanelStore {
     /// After a live retry has been answered, `placement` checks that the new panel has a tile to
     /// go in; `guard` checks prospective plugin membership after the remaining validation. Both
     /// run before allocating either identity or producing any store effect.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_guarded(
         &mut self,
         space: &SpaceId,

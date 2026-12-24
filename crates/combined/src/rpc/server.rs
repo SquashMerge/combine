@@ -353,7 +353,7 @@ impl ManagementLane {
     }
 }
 
-const PLACEMENT_REQUIRED: &str = "placement is required: ask the user where to put the panel, then pass that tile's ID. list_tiles lists this space's tabs and tiles";
+const PLACEMENT_REQUIRED: &str = "is required: ask the user where to put the panel, then pass that tile's ID. list_tiles lists this space's tabs and tiles";
 
 /// An agent's new panel needs a tile of the space's layout to go in.
 fn check_placement(
@@ -374,7 +374,7 @@ fn check_placement(
         Ok(())
     } else {
         Err(refused(format!(
-            "placement names no tile in this space ({id}): ask the user where to put the panel. list_tiles lists this space's tabs and tiles"
+            "names no tile in this space ({id}): ask the user where to put the panel. list_tiles lists this space's tabs and tiles"
         )))
     }
 }

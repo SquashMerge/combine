@@ -1522,7 +1522,7 @@ fn legacy_replies_are_byte_identical() {
     let instructions = instructions_of_initialize().to_string();
     assert_eq!(
         instructions_of_initialize(),
-        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated."
+        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID."
     );
     assert_eq!(
         initialize,
