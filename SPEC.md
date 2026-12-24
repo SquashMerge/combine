@@ -1,10 +1,15 @@
-# Combine — Spec (rev 167)
+# Combine — Spec (rev 168)
 
 Updated 2026-12-24
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 167 (#469: unused spaces are no longer watched):**
+
+- **Unused spaces rest.** A space nothing has used for 10 minutes is no longer watched or checked; one closed in Combine stops as soon as nothing uses its folder. An open MCP channel also keeps its caller's folder in use. What the daemon holds in memory stays, and work under way goes on (Watching).
+- **Coming back.** The next use reads the layout, settings, lock and panels at once, watches the space, then reads them once more. An MCP channel's panel calls wait for the first panel reads, and unchanged files cause no event. This closes #469.
 
 **Changes from rev 166 (#289: layout tabs):**
 
