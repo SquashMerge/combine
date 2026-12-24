@@ -47,7 +47,7 @@ let active: Active | null = null;
 let suppressed: Element | null = null;
 /** Where the pointer was last seen. */
 let pointer = { x: 0, y: 0 };
-/** The pointer rests over what a refresh drew anew, with a dismissed tooltip given back: it is on no new node. */
+/** The node of a dismissed tooltip was drawn anew under a pointer that rests: it is on no new node. */
 let resting = false;
 let keyboard = true;
 let holders = 0;
@@ -193,7 +193,11 @@ function onMouseMove(event: Event): void {
 function onMouseOver(event: Event): void {
   // A browser also says so when a new element comes under a pointer that didn't move.
   onMouseMove(event);
-  if (resting) return;
+  if (resting) {
+    // The dismissal is the new node's now.
+    suppressed = hovered(event.target) ?? suppressed;
+    return;
+  }
   if (active?.trigger === 'focus' && active.element !== undefined) return;
   const next = hovered(event.target);
   if (suppressed !== null && (next === null || !within(suppressed, next))) suppressed = null;
@@ -252,9 +256,9 @@ function onFocusIn(event: Event): void {
     }
     return;
   }
-  resting = false;
   if (!keyboard) return;
   suppressed = null;
+  resting = false;
   const target = event.target;
   const next = resolve(target);
   if (next === null || !(target instanceof Element)) {
@@ -333,7 +337,10 @@ export function registerViewTooltip(
   return () => {
     if (sites.get(site) === entry) sites.delete(site);
     if (active?.site === site || active?.key === site) clear();
-    if (suppressed === site) suppressed = null;
+    if (suppressed === site) {
+      suppressed = null;
+      resting = true;
+    }
   };
 }
 

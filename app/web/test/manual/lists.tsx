@@ -11,6 +11,18 @@ import '../../src/panels/dataPanel.css';
 import { PanelSites } from '../../src/panels/panelViewMemory';
 import type { HostId } from '../../src/model/ids';
 import { View } from '../../src/renderers/view/View';
+import { defaultClientState, emptySpaceState } from '../../src/model/clientState';
+import type { DecimalU64 } from '../../src/model/ids';
+import type { PanelSummary } from '../../src/model/panels';
+import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
+import { App } from '../../src/shell/App';
+import { fakeXtermFactory } from '../support/fakeXterm';
+import { MemoryClientStatePort } from '../support/memoryClientStatePort';
+import { MemoryHostsPort } from '../support/memoryHostsPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { HOST_A, host as hostView, snapshot, space } from '../support/snapshots';
 
 interface Check {
   name: string;
@@ -82,6 +94,7 @@ async function widths(name: string, view: unknown, kept: boolean, steps: readonl
     const { box, list } = await show(view, steps[0]!, kept);
     if (jump) { list.scrollTop = place * 220; await settle(); } else await scrollDown(list, place);
     const start = atTop(list);
+    if (start.index === 0) throw new Error('the list did not scroll: is the stylesheet there?');
     const moved: (number | null)[] = [];
     for (const width of steps.slice(1)) {
       box.style.width = `${width}px`;
@@ -121,6 +134,94 @@ async function hidden(how: 'display' | 'height'): Promise<Check> {
   return {
     name: `a list hidden by ${how}, narrowed and shown again is at the same row`,
     pass: seen.every(({ moved }) => moved !== null && Math.abs(moved) < 1.1),
+    measured: seen,
+  };
+}
+
+const u64 = (value: number) => String(value) as DecimalU64;
+const HASH = 'ab'.repeat(32);
+let spaces = 0;
+
+/** The app with one list panel beside an empty tile, and a way to push another ratio, as another window does. */
+async function app(ratio: number) {
+  spaces += 1;
+  const path = `/src/space-${spaces}`;
+  const panels = new MemoryPanelPort();
+  const layouts = new MemoryLayoutPort();
+  const native = u64(7);
+  let request = u64(0);
+  layouts.onWatch = (_host, _space, id) => { request = id; };
+  drawn += 1;
+  flushSync(() => root.render(
+    <div key={drawn} style={{ width: 1_100, height: 560 }}>
+      <App port={new MemoryHostsPort(snapshot([hostView('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, path)])]))}
+        clientStatePort={new MemoryClientStatePort(new Map([[HOST_A, {
+          ...defaultClientState(), lastSpace: { spaceId: path, selectedAtMs: u64(1) }, spaces: { [path]: emptySpaceState(path) },
+        }]]))}
+        layoutPort={layouts} panelPort={panels} terminalPort={new MemoryTerminalPort()} createAdapter={fakeXtermFactory().factory} />
+    </div>,
+  ));
+  await settle();
+  let revision = 0;
+  const push = (next: number) => {
+    revision += 1;
+    layouts.push(HOST_A, {
+      space: path, layoutRevision: u64(revision), readOnly: false, error: null, dropped: null,
+      tabs: oneTab({ type: 'split', dir: 'h', ratio: next,
+        a: { type: 'tile', id: 'left', panels: ['a'], active: 'a' }, b: { type: 'tile', id: 'right', panels: [], active: null } }),
+    });
+  };
+  push(ratio);
+  const panel: PanelSummary = {
+    id: 'a', title: 'a', renderer: 'records', revision: u64(1), state: 'validated', error: null, lifetime: 'persistent', createdBy: null,
+    plugin: {
+      reference: 'a@1/list', kind: { id: 'a/list', hash: HASH }, manifestHash: 'manifest', refresh: { policy: 'manual', intervalSecs: null },
+      announcement: {
+        resultId: u64(1), generation: u64(1), targetGeneration: u64(1), descriptorHash: 'descriptor', recordType: 'plugin/items@1',
+        bytes: 10, records: RECORDS.length, errors: 0, recordsCapped: false, asOfMs: 1, finishedMs: 1, mark: 'current', freshPublication: true,
+      },
+    },
+  };
+  panels.emit({
+    kind: 'list', hostId: HOST_A, nativeSession: native, request,
+    list: { space: path, panels: [panel], closedPanels: [], skipped: [], error: null },
+  });
+  await settle();
+  panels.resultSends[0]!.resolve({
+    space: path, panel: 'a', resultId: u64(1), descriptorHash: 'descriptor', kindHash: HASH,
+    descriptor: parseDescriptor({ record_type: 'plugin/items@1' })!,
+    result: parseResult({ records: RECORDS as unknown as JsonObject[], page: { next_cursor: null, truncated: false } })!,
+    appended: u64(0), linesDropped: u64(0),
+  });
+  await settle();
+  panels.kindSends[0]!.resolve({
+    record: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, body: { type: 'string' } } },
+    paging: { mode: 'append', key: '/id' }, view: LIST,
+  });
+  await settle();
+  const list = host.querySelector<HTMLElement>('.combine-view__list-scroll');
+  if (list === null) throw new Error(`no list: ${host.textContent}`);
+  return { list, push };
+}
+
+/** The ratio of a split changed in one step from outside, which draws the list again in the same commit. */
+async function pushed(): Promise<Check> {
+  const seen = [];
+  for (const [from, to] of [[0.6, 0.3], [0.3, 0.6], [0.7, 0.45]] as const) {
+    for (const steps of [6, 14, 20, 30, 40]) {
+      const { list, push } = await app(from);
+      await scrollDown(list, steps);
+      const start = atTop(list);
+      const width = list.clientWidth;
+      push(to);
+      await settle();
+      seen.push({ from, to, steps, widths: [width, list.clientWidth], start, moved: movedBy(list, start),
+        end: list.scrollTop >= list.scrollHeight - list.clientHeight - 1 });
+    }
+  }
+  return {
+    name: 'a split ratio pushed from outside leaves the row at the top',
+    pass: seen.every(({ widths: [was, is], start, moved, end }) => was !== is && start.index > 0 && (end || (moved !== null && Math.abs(moved) < 1.1))),
     measured: seen,
   };
 }
@@ -210,7 +311,7 @@ async function diffs(kept: boolean, place: number, number: number): Promise<Chec
 
 async function run() {
   const checks: Check[] = [];
-  const all: (() => Promise<Check>)[] = [table];
+  const all: (() => Promise<Check>)[] = [pushed, table];
   for (const kept of [true, false]) {
     for (const [place, line] of [[2_000, 12], [6_000, 3], [9_000, 6]] as const) all.push(() => diffs(kept, place, line));
   }

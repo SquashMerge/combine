@@ -135,3 +135,44 @@ it('comes back to its row when it was narrowed while hidden', () => {
   list.settle();
   expect(offsetOf(85)).toBe(-9);
 });
+
+/** The last row, taller than it is placed by, hangs over the end, which a browser counts as content. */
+function overhang(): void {
+  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
+    const rows = this.classList.contains('combine-view__list-scroll') ? this.firstElementChild as HTMLElement : null;
+    return rows === null ? 0 : parseFloat(rows.style.height) + 60;
+  });
+}
+
+it('takes the browser shortening the scroll for no act of the user while the last row hangs over the end', () => {
+  const sites = panelSites().view((at) => `k${at}`);
+  const list = show(sites);
+  readTo(list, 85);
+  overhang();
+  for (const width of [300, 420, 240]) {
+    list.widen(width);
+    expect(offsetOf(85), `${width}px`).toBe(-9);
+    expect(sites.site('')!.read()!.place).toMatchObject({ key: 'k/85', offset: -9 });
+  }
+});
+
+it('stores a selected row in view as the place at a new width, not the row it holds at the top', () => {
+  const sites = panelSites().view((at) => `k${at}`);
+  const list = show(sites, 'Row 86');
+  readTo(list, 85);
+  expect(sites.site('')!.read()!.place!.key).toBe('k/86');
+  list.widen(380);
+  expect(offsetOf(85)).toBe(-9);
+  expect(sites.site('')!.read()!.place).toMatchObject({ key: 'k/86', offset: offsetOf(86) });
+});
+
+it('leaves a list nobody moved so when the browser shortens its scroll', () => {
+  const sites = panelSites().view((at) => `k${at}`);
+  const list = show(sites, 'Row 85');
+  expect(viewport().scrollTop).toBeGreaterThan(2_000);
+  expect(sites.site('')!.read()!.moved).toBe(false);
+  overhang();
+  list.widen(300);
+  list.widen(240);
+  expect(sites.site('')!.read()!.moved).toBe(false);
+});

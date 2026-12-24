@@ -827,4 +827,53 @@ describe('a newer draw of a list with the focus', () => {
       paths.push('b');
     }
   });
+
+  const text = () => second().querySelector<HTMLElement>('.combine-view__text')!;
+  /** The pointer over `element`, where it rested or `by` pixels on. */
+  const over = (element: Element, by = 0) => fireEvent.mouseOver(element, { clientX: 10 + by, clientY: 40 });
+
+  it.each([
+    ['a click', () => fireEvent.mouseDown(text())],
+    ['Escape', () => fireEvent.keyDown(document.body, { key: 'Escape' })],
+  ])('keeps a tooltip dismissed with %s under the pointer away at every refresh', (_name, dismiss) => {
+    geometry();
+    const drawn = render(draw(1));
+    vi.useFakeTimers();
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
+    dismiss();
+    for (const result of [2, 3, 4]) {
+      drawn.rerender(draw(result));
+      over(text());
+      advance(VIEW_TOOLTIP_DELAY_MS);
+      expect(tooltip()).toBeNull();
+    }
+    // A step on the same node, then another node and back.
+    over(text(), 1);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()).toBeNull();
+    over(document.querySelector('.combine-view__text')!, 2);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('a');
+    over(text(), 1);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
+  });
+
+  it('ends the dismissal under a resting pointer when the focus moves', () => {
+    geometry();
+    const drawn = render(draw(1));
+    vi.useFakeTimers();
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    drawn.rerender(draw(2));
+    keyboardFocus(document.querySelector<HTMLElement>('.combine-view__list-item')!);
+    expect(tooltip()?.textContent).toBe('a');
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
+  });
 });

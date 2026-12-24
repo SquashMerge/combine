@@ -723,3 +723,21 @@ it('comes back to a file chosen in the tree and then folded, as the one the tree
   expect(offsetOf(header(5))).toBe(0);
   expect(marked()).toEqual(['file-5.ts']);
 });
+
+it('keeps the line of a diff without a row key through a newer draw, and starts another diff there at its top', () => {
+  const sized = sizes();
+  const sites = new PanelSites('host' as HostId, '/work', 'panel', () => undefined);
+  const draw = (result: number, records: readonly unknown[]) => (
+    <View key={result} view={LIST} records={records} nowMs={0} zone={0}
+      sites={{ site: () => sites.site('kind', ''), keyAt: () => null }} />
+  );
+  const drawn = render(draw(1, files(4)));
+  settle(sized);
+  const at = read(sized, 1, 62);
+  drawn.rerender(draw(2, files(4)));
+  settle(sized);
+  expect(offsetOf(lineAt(1, 62))).toBe(at);
+  drawn.rerender(draw(3, [file(0), file(1, 100, 'a1a1a1a..c2c2c2c'), file(2)]));
+  settle(sized);
+  expect(offsetOf(header(1))).toBe(0);
+});

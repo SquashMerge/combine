@@ -750,10 +750,11 @@ describe('an unpaged list', () => {
   });
 
   it('one_nobody_moved_starts_a_newer_draw_as_a_new_one', async () => {
-    const panel = mount({}, UNPAGED_KIND);
-    await panel.pull(range(1, 40));
+    const panel = mount({ held: 30 }, UNPAGED_KIND);
+    await panel.pull(range(1, 20));
     const before = await drawnList();
-    panel.show({ held: 30, resultId: '20' });
+    expect(before.scrollTop).toBe(0);
+    panel.show({ resultId: '20' });
     await panel.pull(range(1, 40));
     await waitFor(() => expect(list()).not.toBe(before));
     expect(inView(30)).toBe(true);

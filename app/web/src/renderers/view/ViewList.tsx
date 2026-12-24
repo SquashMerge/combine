@@ -584,6 +584,18 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const contentHeight = (host: HTMLElement) => Math.max(total, host.scrollHeight);
 
   /**
+   * The scroll a browser clamping to the content's end leaves, the one nearest to where the list is:
+   * a last row taller than it is placed by may hang over the end by now, or have done so then.
+   */
+  function endOf(host: HTMLElement): number {
+    const after = pageEnd == null ? undefined : host.lastElementChild?.getBoundingClientRect();
+    const rows = host.firstElementChild!.getBoundingClientRect().top;
+    const ends = [after === undefined ? total : Math.max(total, after.bottom - rows), contentHeight(host)]
+      .map((end) => Math.max(0, end - host.clientHeight));
+    return Math.abs(host.scrollTop - ends[0]!) <= Math.abs(host.scrollTop - ends[1]!) ? ends[0]! : ends[1]!;
+  }
+
+  /**
    * A drawn row of a list of diffs isn't the height it is placed by: it has just mounted more, and
    * may overlap the next until it is measured. No line is read off the screen then.
    */
@@ -693,11 +705,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     // A browser may drop the scroll of a hidden list: what it has when it shows is no one's act.
     const cause = !position.sized ? 'clamp' : scrollCause(
       { top: position.seen, left: 0 },
-      { top, left: 0, maxTop: Math.max(0, contentHeight(host) - host.clientHeight), maxLeft: 0 },
+      { top, left: 0, maxTop: endOf(host), maxLeft: 0 },
     );
     position.sized = true;
     // A row held in place would undo even one pixel. The end of shorter content is the browser's.
-    const atEnd = top < position.seen && top >= contentHeight(host) - host.clientHeight;
+    const atEnd = top < position.seen && top >= endOf(host);
     const small = hold.current !== null && !atEnd && Math.abs(top - position.seen) >= 1;
     if (cause === 'same' && !small && !atEnd) return;
     position.seen = top;
@@ -990,7 +1002,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     owed.current = false;
     if (line === null || geometry.height === 0 || items.length === 0) return top;
     // A browser clamping to shorter content isn't a scroll of anyone's.
-    const end = contentHeight(host) - host.clientHeight;
+    const end = endOf(host);
     const scrolled = host.scrollTop < line.at && Math.abs(host.scrollTop - end) <= 1 ? 0 : host.scrollTop - line.at;
     line.offset -= scrolled;
     line.rowOffset -= scrolled;
@@ -1060,7 +1072,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     // Rows whose new height isn't known yet can make the content so short that the browser moved the
     // scroll. The rows are kept from where it was before.
     const clamped = before !== null && before.offsets !== offsets && position.sized && scrollTop < geometry.top
-      && scrollTop >= contentHeight(host) - host.clientHeight - 1;
+      && scrollTop >= endOf(host) - 1;
     const readTop = clamped ? geometry.top : scrollTop;
     const keyboard = keyboardReveal.current;
     const destination = keyboard?.top === readTop ? positions.get(keyboard.at) : undefined;
@@ -1119,7 +1131,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
         hold.current = { at: items[found.index]!.at, offset: found.by === 'top' ? 0 : position.spot.offset };
         if (files[found.index] != null && found.by !== 'top') {
           readRow = found.index;
-          fromTop = !restoreLine(found.index, found.by === 'key', position.spot, drawnFolds);
+          fromTop = !restoreLine(found.index, found.by === 'key' || position.spot.key === null, position.spot, drawnFolds);
           restored = true;
         }
         if (returning && pending !== 'arriving') arrived = found;
