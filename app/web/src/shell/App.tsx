@@ -2744,7 +2744,8 @@ export function App({
     if (gesture.via === 'enter') enterFence.current = true;
     let sent = false;
     let latest: readonly DetailView[] | undefined;
-    const owner = panelPort.beginDetail(scope, gesture.source, (views) => {
+    const source = shownLayoutTab === null ? gesture.source : { ...gesture.source, layoutTab: shownLayoutTab.id };
+    const owner = panelPort.beginDetail(scope, source, (views) => {
       latest = views;
       if (views.length === 0 && activeDetail.current === owner && relatedSources.current.has(owner)) {
         // The daemon retired the old handle, not the related intent waiting on its own receipt.

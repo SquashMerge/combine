@@ -350,6 +350,8 @@ export interface DetailRowOrigin {
 export interface DetailSource extends DetailRowOrigin {
   sourcePanel: string;
   targetGeneration?: DecimalU64;
+  /** The layout tab the window shows: only a detail panel in it counts as visible. */
+  layoutTab?: string;
 }
 
 export interface RelatedDetailSource {
@@ -357,6 +359,7 @@ export interface RelatedDetailSource {
   firstResultId: DecimalU64;
   targetGeneration?: DecimalU64;
   related: { list: 'detail' | 'record'; index: number; sourceActivation?: DecimalU64 };
+  layoutTab?: string;
 }
 
 export interface DetailView {

@@ -328,6 +328,8 @@ struct Draw {
     first: ResultAnnouncement,
     value: Value,
     key: &'static str,
+    /// The layout tab the window shows, as its rows name it.
+    tab: Option<&'static str>,
 }
 
 impl Draw {
@@ -462,6 +464,7 @@ impl Draw {
             first,
             value: values[0].clone(),
             key,
+            tab: None,
         }
     }
 
@@ -471,7 +474,7 @@ impl Draw {
     }
 
     fn row_message(&self, id: u64, index: u16, value: &Value) -> ClientMessage {
-        ClientMessage::SelectDetailRow(SelectDetailRow::new(
+        let mut row = SelectDetailRow::new(
             RequestId(id),
             self.server.space.0.clone(),
             self.key.to_owned(),
@@ -481,7 +484,9 @@ impl Draw {
             self.first.result_id,
             index,
             self.first.target_generation,
-        ))
+        );
+        row.layout_tab = self.tab.map(str::to_owned);
+        ClientMessage::SelectDetailRow(row)
     }
 }
 
@@ -5137,4 +5142,185 @@ fn a_private_retry_is_single_use_while_its_run_is_held() {
         PanelRefreshRequestedOutcome::Ignored
     );
     assert_eq!(draw.engine.runs(), slot + 3);
+}
+
+/// Places a detail panel in the layout tab `lt-1`, after the first tab, which makes it if need be.
+fn place_in_later_tab(draw: &mut Draw, panel: &str, plugin: &str, request: u64) {
+    let space = draw.server.space.0.clone();
+    draw.server.store.write_outside(
+        &draw.server.space,
+        &format!("panels/{panel}/panel.json"),
+        json!({"version":1,"plugin":plugin})
+            .to_string()
+            .into_bytes(),
+    );
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Panels(panels)
+            if panels.panels.iter().any(|item| {
+                item.id == panel
+                    && item
+                        .plugin
+                        .as_ref()
+                        .is_some_and(|plugin| plugin.manifest_hash.is_some())
+            }) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    let mut ops = Vec::new();
+    if draw.layout.tabs.iter().all(|tab| tab.id != "lt-1") {
+        ops.push(LayoutOp::AddTab {
+            new_tab: "lt-1".to_owned(),
+            new_tile: "t-1".to_owned(),
+        });
+    }
+    ops.push(LayoutOp::AddPanel {
+        panel: panel.to_owned(),
+        tile: Some("t-1".to_owned()),
+    });
+    draw.owner.send(&ClientMessage::MutateLayout(MutateLayout {
+        request: RequestId(request),
+        space,
+        base_layout_revision: draw.layout.layout_revision,
+        ops,
+    }));
+    draw.layout = receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Layout(reply) if reply.request == Some(RequestId(request)) => {
+            Some(reply.layout)
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+            panic!("{error:?}")
+        }
+        _ => None,
+    });
+    assert_eq!(draw.layout.tabs[1].id, "lt-1");
+}
+
+/// A pull request list with a checks panel in the later tab.
+fn draw_beside_a_later_follower() -> Draw {
+    let mut draw = Draw::open(
+        "github",
+        "github@2/pull-requests",
+        json!({}),
+        json!({}),
+        github_ref(7),
+        true,
+    );
+    place_in_later_tab(&mut draw, "checks", "github@2/checks", 40);
+    draw
+}
+
+/// Approves the popup's Diff view, draws its first page and asks for the next one.
+fn page_the_diff(draw: &mut Draw, activation: u64, handle: &str) {
+    let space = draw.server.space.0.clone();
+    let diff = |path: &str, cursor: Option<&str>| {
+        json!({
+            "type":"combine/diff@1", "records":[{
+                "path":path, "status":"Added", "binary":false, "additions":1, "deletions":0,
+                "patch":"@@ -0,0 +1 @@\n+text\n", "truncated":false
+            }], "page":{"next_cursor":cursor,"truncated":false}
+        })
+    };
+    let shown = manifest(&mut draw.owner, &space, handle, 30);
+    let slot = draw.engine.runs();
+    approve(&mut draw.owner, &space, handle, shown.manifest_hash, 31);
+    assert!(draw.engine.wait_for_runs(slot + 1));
+    held_result(&draw.engine, slot, diff("a.txt", Some("second")));
+    snapshot(&draw.owner, activation, |state| {
+        state
+            .views
+            .get(2)
+            .is_some_and(|view| view.plugin.announcement.is_some())
+    });
+    draw.owner.send(&ClientMessage::RequestPage(RequestPage {
+        request: RequestId(32),
+        space,
+        panel: handle.to_owned(),
+        cursor: "second".to_owned(),
+    }));
+    assert!(draw.engine.wait_for_runs(slot + 2));
+    held_result(&draw.engine, slot + 1, diff("second.txt", None));
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PageRequested(reply) if reply.request == RequestId(32) => {
+            assert!(
+                matches!(reply.outcome, PageRequestedOutcome::Published { .. }),
+                "{reply:?}"
+            );
+            Some(())
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(32)) => panic!("{error:?}"),
+        _ => None,
+    });
+}
+
+#[test]
+fn a_hidden_tabs_detail_panel_lets_a_row_open_and_page_the_popup() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    page_the_diff(&mut draw, 3, &opened.views[2].panel);
+}
+
+#[test]
+fn a_hidden_tabs_detail_panel_lets_a_related_link_open_and_page_the_popup() {
+    let mut draw = Draw::open(
+        "github",
+        "github@2/issues",
+        json!({}),
+        json!({}),
+        github_ref(7),
+        false,
+    );
+    place_in_later_tab(&mut draw, "checks", "github@2/checks", 40);
+    draw.tab = Some("main");
+    let body = linked_record(
+        &draw.value,
+        false,
+        json!([link("pull_request", github_ref(9))]),
+        json!([]),
+    );
+    let source = publish_private_source(&mut draw, body);
+    let space = draw.server.space.0.clone();
+    let mut request = source.locator(&space, 20, RelatedDetailList::Detail, 0);
+    request.layout_tab = Some("main".to_owned());
+    draw.owner
+        .send(&ClientMessage::SelectRelatedDetail(request));
+    assert_eq!(
+        related_receipt(&draw.owner, 20, "selected_pr", &github_ref(9)),
+        DetailOutcome::Opened
+    );
+    let opened = snapshot(&draw.owner, 20, |state| !state.views.is_empty());
+    page_the_diff(&mut draw, 20, &opened.views[2].panel);
+}
+
+#[test]
+fn a_detail_panel_in_the_shown_later_tab_takes_the_row() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("lt-1");
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Pinned);
+}
+
+#[test]
+fn a_popup_stays_when_another_layout_tab_changes() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    place_in_later_tab(&mut draw, "detail", "github@2/pr-detail", 41);
+    page_the_diff(&mut draw, 3, &opened.views[2].panel);
+}
+
+#[test]
+fn a_row_that_names_no_tab_counts_every_tab_and_an_unknown_tab_holds_none() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Pinned);
+    draw.tab = Some("lt-gone");
+    draw.row(4, 0);
+    assert_eq!(outcome(&draw.owner, 4), DetailOutcome::Opened);
 }

@@ -656,16 +656,19 @@ describe('App layout tabs: a detail popup still pending', () => {
     plugin: { reference: 'linear@1/issue-detail', kind: null, manifestHash: null, refresh: null, announcement: null },
   }];
 
-  /** A records panel in `main`, with a row clicked and its popup not yet open. */
-  async function clickRow(beforeClick: () => Promise<void> = async () => {}, arms = 1) {
+  /** A records panel in the first tab, or in the later one shown, with a row clicked and its popup not yet open. */
+  async function clickRow({ shownTab = 'main', beforeClick = async () => {}, arms = 1 }: {
+    shownTab?: string; beforeClick?: () => Promise<void>; arms?: number;
+  } = {}) {
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(120);
     vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     const panels = new MemoryPanelPort();
     const owners = holdDetailActivations(panels);
+    const holding = (id: string, tileId: string) => layoutTab(id, tile(tileId, id === shownTab ? ['a'] : []));
     const app = await mountApp({
-      tabs: [layoutTab('main', tile('t1', ['a'])), layoutTab('lt-1', tile('r1'))], panels, summaries: [listPanel],
+      tabs: [holding('main', 't1'), holding('lt-1', 'r1')], state: stored({ shownTab }), panels, summaries: [listPanel],
     });
     await waitFor(() => expect(panels.resultSends).toHaveLength(1));
     const result: PanelResultContent = {
@@ -690,6 +693,11 @@ describe('App layout tabs: a detail popup still pending', () => {
     await act(async () => owner.adoption?.());
   }
 
+  it('names the layout tab shown when the row was clicked', async () => {
+    const { owner } = await clickRow({ shownTab: 'lt-1' });
+    expect(owner.source).toMatchObject({ sourcePanel: 'a', layoutTab: 'lt-1' });
+  });
+
   it('opens when nothing is switched', async () => {
     const { app, owner } = await clickRow();
     await answer(app, owner);
@@ -697,10 +705,13 @@ describe('App layout tabs: a detail popup still pending', () => {
   });
 
   it('arms no popup for a row behind the close question of a tab', async () => {
-    await clickRow(async () => {
-      await press(closeTabButton('Tab 1'));
-      expect(question()).not.toBeNull();
-    }, 0);
+    await clickRow({
+      beforeClick: async () => {
+        await press(closeTabButton('Tab 1'));
+        expect(question()).not.toBeNull();
+      },
+      arms: 0,
+    });
   });
 
   it('never opens after a palette switch', async () => {

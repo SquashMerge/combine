@@ -709,6 +709,21 @@ pub struct SelectDetailRow {
         skip_serializing_if = "Option::is_none"
     )]
     pub target_generation: Option<u64>,
+    /// The layout tab the clicking window shows (#289): only a detail panel in it counts as visible.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub layout_tab: Option<String>,
+}
+
+fn validate_layout_tab(tab: Option<&str>) -> Result<(), &'static str> {
+    if tab.is_some_and(|tab| tab.is_empty() || tab.len() > 256 || tab.chars().any(char::is_control))
+    {
+        return Err("layout_tab must be 1 to 256 bytes with no control character");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -741,6 +756,7 @@ impl SelectDetailRow {
             row_result_id,
             row_index,
             target_generation,
+            layout_tab: None,
         }
     }
 
@@ -752,7 +768,7 @@ impl SelectDetailRow {
         if self.row_index >= 1000 {
             return Err("row_index must be less than 1000");
         }
-        Ok(())
+        validate_layout_tab(self.layout_tab.as_deref())
     }
 }
 
@@ -774,6 +790,13 @@ pub struct SelectRelatedDetail {
     pub target_generation: Option<u64>,
     #[serde(deserialize_with = "related_locator")]
     pub related: RelatedDetailLocator,
+    /// As on `SelectDetailRow`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub layout_tab: Option<String>,
 }
 
 fn related_locator<'de, D: serde::Deserializer<'de>>(
@@ -825,6 +848,7 @@ impl SelectRelatedDetail {
             first_result_id,
             target_generation,
             related,
+            layout_tab: None,
         }
     }
 
@@ -832,7 +856,7 @@ impl SelectRelatedDetail {
         if self.related.index >= 32 {
             return Err("related index must be less than 32");
         }
-        Ok(())
+        validate_layout_tab(self.layout_tab.as_deref())
     }
 }
 
