@@ -73,6 +73,7 @@ import {
   withFocusedTile,
   withShownTab,
 } from '../model/layoutTabs';
+import { type LayoutTabMarks, NO_TAB_MARKS, markedTabs, nextTabMarks, withoutTabMarks } from '../model/layoutTabMarks';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
 import { findViewRows, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
@@ -298,9 +299,10 @@ interface DetailShowing {
  * How the layout tab is switched, which decides what takes the focus. `choose`, a click on its label
  * or Enter or Space there: the label, then its focused tile's terminal, as a click on a space.
  * `palette`: never a terminal; the palette puts the focus back itself, and the label takes it only if
- * that is nowhere. `none`: the focus stays where it is.
+ * that is nowhere. `step`: the label, then the terminal only if this viewer owns it or nobody does.
+ * `none`: the focus stays where it is.
  */
-type LayoutSwitch = 'choose' | 'palette' | 'none';
+type LayoutSwitch = 'choose' | 'step' | 'palette' | 'none';
 
 /**
  * The focus a tab's label takes once the next layout is drawn: `choose` as a click on it, `label`
@@ -623,6 +625,14 @@ export function App({
   const [sentName, setSentName] = useState<{ space: string; tab: string } | null>(null);
   const [closingTab, setClosingTab] = useState<CloseTabQuestion | null>(null);
   const [tabNotice, setTabNotice] = useState<{ space: string; text: string } | null>(null);
+  // Each space's arrivals in hidden tabs: the ref is read as layouts come, the state is drawn.
+  const tabMarksRef = useRef(new Map<string, LayoutTabMarks>());
+  const [tabMarks, setTabMarks] = useState<ReadonlyMap<string, LayoutTabMarks>>(new Map());
+  // Data panels this window has put in a tile: their arrival is no news to it.
+  const placedHere = useRef(new Map<string, Set<string>>());
+  const [announcement, setAnnouncement] = useState<{ space: string; text: string } | null>(null);
+  // The spaces with a tab move sent and unanswered: a second would be planned on the old order.
+  const movingTab = useRef(new Set<string>());
   // When each space's scratch records panel first waited for the modal, so the newest opens first.
   const firstSeen = useRef(new Map<string, FirstSeen>());
   // Each time a panel starts waiting for the records modal it gets a new number, keyed by
@@ -723,7 +733,9 @@ export function App({
   // Each request is also a choice that may take input once it has completed (#311). The selection
   // count fences it: any later selection, a newer request in any tile or a space or terminal chosen
   // another way (`endChoices`), ends every earlier choice.
-  const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false) => {
+  const requestFocus = useCallback((
+    space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false, takesInput = true,
+  ) => {
     if (activeDetail.current !== null) return;
     competeWithDetail();
     focusIntentRef.current?.request.cancel();
@@ -739,7 +751,7 @@ export function App({
     const request: FocusRequest = new FocusRequest(() => {
       if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
       setFocusIntent((current) => (current?.request === request ? null : current));
-    }, stands, latest);
+    }, stands, latest, takesInput);
     const intent: FocusIntent = {
       space: spaceKeyId(space),
       target,
@@ -1331,10 +1343,11 @@ export function App({
         : { space: id, session: layout.currentLayoutSession(), tab, label: layoutTabLabel(target, index) };
       changeSpaceState(space, (state) => withShownTab(state, tabs, tab));
       if (how === 'palette') setPendingTabFocus({ space: id, tab, how: 'if-nowhere' });
-      if (how === 'choose') {
+      setAnnouncement(null);
+      if (how === 'choose' || how === 'step') {
         // WebKit doesn't focus a clicked button, and the request lapses once the focus moves on.
         layoutTabElement(tab)?.focus();
-        requestFocus(space, null);
+        requestFocus(space, null, false, how === 'choose');
       }
     },
     [changeSpaceState, endTabChoices, layout, requestFocus, shownLayout],
@@ -1368,6 +1381,41 @@ export function App({
       ? null
       : { space: selectedId, text: `${before.label} was closed in another window or by a file change. Showing ${label}.` });
   }, [layout.snapshot, layout.layoutSession, selectedId, shownTabId, endTabChoices]);
+
+  // Notes what arrived in the hidden tabs of a live layout, and forgets the tab now shown.
+  useLayoutEffect(() => {
+    if (selectedId === null || shownTabId === null) return;
+    const before = tabMarksRef.current.get(selectedId) ?? NO_TAB_MARKS;
+    const live = layout.snapshot;
+    const placed = placedHere.current.get(selectedId) ?? new Set<string>();
+    const next = live === null
+      ? withoutTabMarks(before, shownTabId)
+      : nextTabMarks(before, live.tabs, layout.layoutSession, shownTabId, placed);
+    for (const panel of placed) {
+      if (next.held.has(panel)) placed.delete(panel);
+    }
+    tabMarksRef.current.set(selectedId, next);
+    setTabMarks(new Map(tabMarksRef.current));
+  }, [layout.snapshot, layout.layoutSession, selectedId, shownTabId]);
+  const shownTabMarks = tabMarks.get(selectedId ?? '') ?? NO_TAB_MARKS;
+  const marked = useMemo(() => markedTabs(shownTabMarks, panelList), [shownTabMarks, panelList]);
+  // Says each newly marked tab once.
+  const spokenMarks = useRef<{ space: string | null; tabs: ReadonlySet<string> }>({ space: null, tabs: new Set() });
+  useEffect(() => {
+    const before = spokenMarks.current;
+    spokenMarks.current = { space: selectedId, tabs: marked };
+    if (selectedId === null || before.space !== selectedId) return;
+    const added = (shownLayout?.tabs ?? []).flatMap((tab, index) =>
+      marked.has(tab.id) && !before.tabs.has(tab.id) ? [layoutTabLabel(tab, index)] : []);
+    if (added.length > 0) {
+      setAnnouncement({ space: selectedId, text: added.map((label) => `An agent added a panel to ${label}`).join('. ') });
+    }
+  }, [marked, selectedId, shownLayout]);
+
+  function notePlaced(space: SpaceKey, panel: string): void {
+    const id = spaceKeyId(space);
+    placedHere.current.set(id, (placedHere.current.get(id) ?? new Set<string>()).add(panel));
+  }
 
   // A rename or a close question ends, with nothing sent, once its tab or the right to change it goes.
   const editableTabs = layoutEditable && layout.snapshot !== null ? layout.snapshot.tabs : null;
@@ -1489,6 +1537,28 @@ export function App({
       onRefused: (message) => {
         sent.delete(tab);
         reportTabError(space, `close ${layoutTabLabel(target, index)}`, message);
+      },
+    });
+  }
+
+  function moveLayoutTab(tab: string, index: number, order: readonly string[]): void {
+    const editable = editableTab(tab);
+    if (editable === null || order.indexOf(tab) === index) return;
+    const { space, target } = editable;
+    const id = spaceKeyId(space);
+    if (movingTab.current.has(id)) return;
+    movingTab.current.add(id);
+    const label = layoutTabLabel(target, order.indexOf(tab));
+    setPanelActionError(null);
+    layout.moveTab(tab, index, order, {
+      onApplied: () => {
+        movingTab.current.delete(id);
+        if (!mounted.current || selectedIdRef.current !== id) return;
+        setAnnouncement({ space: id, text: `${label} moved to place ${index + 1} of ${order.length}` });
+      },
+      onRefused: (message) => {
+        movingTab.current.delete(id);
+        reportTabError(space, `move ${label}`, message);
       },
     });
   }
@@ -1853,6 +1923,7 @@ export function App({
         const shown = shownTabOf(space, current.tabs);
         if (panelHolder(current.tabs, shown.id, panel) !== null) return;
         pendingFocus.current = { space: spaceKeyId(space), panel, layoutTab: shown.id };
+        notePlaced(space, panel);
         layout.addPanelTo(panel, focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shown));
       }, failInModal(space, panel));
     },
@@ -1911,6 +1982,7 @@ export function App({
       if (tile === null) {
         if (!layoutEditable) return;
         pendingFocus.current = { space: selectedId, panel, layoutTab: shownLayoutTab.id };
+        notePlaced(space, panel);
         layout.addPanelTo(panel, focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shownLayoutTab));
         return;
       }
@@ -1999,6 +2071,7 @@ export function App({
         return;
       }
       pendingFocus.current = { space: spaceKeyId(space), panel: tab, layoutTab };
+      notePlaced(space, tab);
       if (focusedData.panels.length === 0) layout.addPanelTo(tab, focusedId);
       else layout.openBeside(focusedId, tab);
     },
@@ -2596,6 +2669,25 @@ export function App({
   }, []);
   useGlobalShortcut(',', settingsShortcut);
 
+  // Cmd+Shift+[ and ] step along the layout tabs, wrapping. A dialog, the palette, a rename or a
+  // drag keeps the tab.
+  function stepLayoutTab(by: 1 | -1): void {
+    const space = selectedRef.current;
+    if (space === null || shownLayout === null || modalOpen || settingsOpen || shownRenaming !== null) return;
+    if (document.querySelector('.palette-backdrop, [data-dragging="true"]') !== null) return;
+    const tabs = layout.currentSnapshot(space)?.tabs ?? shownLayout.tabs;
+    if (tabs.length < 2) return;
+    const shown = shownTabOf(space, tabs).id;
+    const next = tabs[(tabs.findIndex((tab) => tab.id === shown) + by + tabs.length) % tabs.length];
+    if (next !== undefined) switchLayoutTab(next.id, 'step');
+  }
+  const stepRef = useRef(stepLayoutTab);
+  stepRef.current = stepLayoutTab;
+  const previousTabShortcut = useCallback(() => stepRef.current(-1), []);
+  const nextTabShortcut = useCallback(() => stepRef.current(1), []);
+  useGlobalShortcut('BracketLeft', previousTabShortcut, { shift: true, code: true });
+  useGlobalShortcut('BracketRight', nextTabShortcut, { shift: true, code: true });
+
   function armDetail(
     scope: DetailScope, request: Extract<ViewSelectionChange, { reason: 'gesture' }> | RelatedRefChange,
   ): ArmedRelatedDetail | undefined {
@@ -2886,6 +2978,9 @@ export function App({
               lockedTitle={offline !== null ? OFFLINE_TITLE[offline] : shownLayout.readOnly ? READ_ONLY_TITLE : undefined}
               renaming={shownRenaming}
               keepTabs={sentName?.space === selectedId}
+              marked={marked}
+              announcement={announcement?.space === selectedId ? announcement.text : ''}
+              onMove={moveLayoutTab}
               onChoose={(tab) => switchLayoutTab(tab, 'choose')}
               onAdd={() => addLayoutTab('strip')}
               onRename={startRename}

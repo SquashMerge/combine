@@ -12,7 +12,7 @@ const THREE = [tab('main'), tab('lt-1', 'Review'), tab('lt-2')];
 
 function draw(over: Partial<Parameters<typeof LayoutTabs>[0]> = {}) {
   const calls = {
-    onChoose: vi.fn(), onAdd: vi.fn(), onRename: vi.fn(), onRenamed: vi.fn(), onClose: vi.fn(),
+    onChoose: vi.fn(), onAdd: vi.fn(), onRename: vi.fn(), onRenamed: vi.fn(), onClose: vi.fn(), onMove: vi.fn(),
   };
   const view = render(<LayoutTabs tabs={THREE} shown="lt-1" renaming={null} {...calls} {...over} />);
   return { ...calls, view };
@@ -189,5 +189,145 @@ describe('LayoutTabs: rename', () => {
     expect(field().value).toBe('a'.repeat(63));
     fireEvent.change(field(), { target: { value: `${'a'.repeat(61)}😀` } });
     expect(field().value).toBe('a'.repeat(61));
+  });
+});
+
+describe('LayoutTabs: reordering', () => {
+  const press = (name: string, key: string, init: object = {}) =>
+    fireEvent.keyDown(label(name), { key, altKey: true, ...init });
+
+  it('Alt and an arrow move the focused tab one place, once per press, and stop at the ends', () => {
+    const { onMove } = draw();
+    expect(label('Review').getAttribute('aria-keyshortcuts')).toBe('Alt+ArrowLeft Alt+ArrowRight');
+    act(() => label('Review').focus());
+    expect(press('Review', 'ArrowRight')).toBe(false);
+    expect(onMove.mock.calls).toEqual([['lt-1', 2, ['main', 'lt-1', 'lt-2']]]);
+    press('Review', 'ArrowRight', { repeat: true });
+    press('Tab 1', 'ArrowLeft');
+    press('Tab 3', 'ArrowRight');
+    expect(onMove).toHaveBeenCalledTimes(1);
+  });
+
+  it('moves nothing while the tabs are locked', () => {
+    const { onMove } = draw({ lockedTitle: 'This layout is read-only' });
+    expect(press('Review', 'ArrowRight')).toBe(false);
+    expect(onMove).not.toHaveBeenCalled();
+    expect(label('Review').hasAttribute('aria-keyshortcuts')).toBe(false);
+  });
+
+  it('keeps the focus on a tab that another order moves', () => {
+    const { view, onChoose, onAdd, onRename, onRenamed, onClose, onMove } = draw();
+    const calls = { onChoose, onAdd, onRename, onRenamed, onClose, onMove };
+    act(() => label('Review').focus());
+    view.rerender(
+      <LayoutTabs tabs={[THREE[1]!, THREE[0]!, THREE[2]!]} shown="lt-1" renaming={null} {...calls} />,
+    );
+    expect(document.activeElement).toBe(label('Review'));
+  });
+
+  const rect = (left: number, width: number): DOMRect =>
+    ({ left, top: 0, width, height: 32, right: left + width, bottom: 32, x: left, y: 0, toJSON: () => ({}) });
+
+  /** Tabs 100 px wide from x = 0, in a strip 400 px wide. */
+  function layOut(): void {
+    const list = screen.getByRole('tablist');
+    list.getBoundingClientRect = () => rect(0, 300);
+    list.parentElement!.getBoundingClientRect = () => rect(0, 400);
+    [...list.children].forEach((wrap, index) => {
+      (wrap as HTMLElement).getBoundingClientRect = () => rect(index * 100, 100);
+    });
+  }
+
+  const at = (x: number, buttons = 1) => ({ pointerId: 1, button: 0, buttons, clientX: x, clientY: 16 });
+  const line = () => document.querySelector<HTMLElement>('.tile-drop-preview');
+
+  it('a drag shows where the tab would land, drops it there and chooses nothing', () => {
+    const { onMove, onChoose } = draw();
+    layOut();
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(53));
+    expect(line()).toBeNull();
+    fireEvent.pointerMove(label('Tab 1'), at(280));
+    expect(label('Tab 1').getAttribute('data-dragging')).toBe('true');
+    expect(line()?.style.width).toBe('2px');
+    fireEvent.pointerUp(label('Tab 1'), at(280, 0));
+    fireEvent.click(label('Tab 1'), { detail: 1 });
+    expect(onMove.mock.calls).toEqual([['main', 2, ['main', 'lt-1', 'lt-2']]]);
+    expect(onChoose).not.toHaveBeenCalled();
+    expect(line()).toBeNull();
+  });
+
+  it('Escape, a drop outside the strip and a drop in place move nothing', () => {
+    const { onMove } = draw();
+    layOut();
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(280));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(label('Tab 1').hasAttribute('data-dragging')).toBe(false);
+    fireEvent.pointerUp(label('Tab 1'), at(280, 0));
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(280));
+    fireEvent.pointerUp(label('Tab 1'), { ...at(280, 0), clientY: 200 });
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(90));
+    fireEvent.pointerUp(label('Tab 1'), at(90, 0));
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it('starts no drag while the tabs are locked', () => {
+    const { onMove } = draw({ lockedTitle: 'This layout is read-only' });
+    layOut();
+    fireEvent.pointerDown(label('Tab 1'), at(50));
+    fireEvent.pointerMove(label('Tab 1'), at(280));
+    fireEvent.pointerUp(label('Tab 1'), at(280, 0));
+    expect(onMove).not.toHaveBeenCalled();
+  });
+});
+
+describe('LayoutTabs: tabs out of view and marks', () => {
+  const arrow = (side: 'earlier' | 'later') =>
+    screen.queryByRole('button', { name: `Show ${side} tabs` });
+
+  /** A list 100 px wide over 300 px of tabs. */
+  function overflow(): HTMLElement {
+    const list = screen.getByRole('tablist');
+    Object.defineProperty(list, 'clientWidth', { configurable: true, value: 100 });
+    Object.defineProperty(list, 'scrollWidth', { configurable: true, value: 300 });
+    fireEvent.scroll(list);
+    return list;
+  }
+
+  it('an arrow shows only for the side with tabs out of view, scrolls there and switches nothing', () => {
+    const { onChoose } = draw();
+    expect(arrow('later')).toBeNull();
+    const list = overflow();
+    expect(arrow('earlier')).toBeNull();
+    expect(arrow('later')!.tabIndex).toBe(-1);
+    expect(fireEvent.mouseDown(arrow('later')!)).toBe(false);
+    fireEvent.click(arrow('later')!);
+    expect(list.scrollLeft).toBe(72);
+    fireEvent.scroll(list);
+    expect(arrow('earlier')).not.toBeNull();
+    fireEvent.click(arrow('earlier')!);
+    expect(list.scrollLeft).toBe(0);
+    expect(onChoose).not.toHaveBeenCalled();
+  });
+
+  it('a marked tab says new, and so does the arrow that leads to it', () => {
+    const { view } = draw({ marked: new Set(['lt-2']) });
+    const marked = screen.getByRole('tab', { name: /Tab 3/ });
+    expect(marked.textContent).toBe('Tab 3 new');
+    expect(marked.title).toBe('Tab 3. An agent added a panel here');
+    const list = screen.getByRole('tablist');
+    list.getBoundingClientRect = () => ({ left: 0, right: 100 }) as DOMRect;
+    marked.parentElement!.getBoundingClientRect = () => ({ left: 200, right: 300 }) as DOMRect;
+    overflow();
+    expect(arrow('later')!.textContent).toBe('›new');
+    expect(view.container.querySelectorAll('.layout-tab-mark')).toHaveLength(2);
+  });
+
+  it('says what it is given in a polite live region', () => {
+    const { view } = draw({ announcement: 'Review moved to place 2 of 3' });
+    expect(view.container.querySelector('[aria-live="polite"]')?.textContent).toBe('Review moved to place 2 of 3');
   });
 });

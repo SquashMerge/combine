@@ -9,7 +9,8 @@
  * back before the terminal is ready. Taking the focus also needs the window to have it, and
  * the focus to be where the request found it, on the page body or nowhere, or already in the panel.
  * Only a user action makes one, so nothing automatic ever moves the focus this way. The same
- * choice takes input from another viewer (#311) while it stands (see `chosen`).
+ * choice takes input from another viewer (#311) while it stands (see `chosen`), unless it was made
+ * not to: a step along the layout tabs (#289) only takes the focus of a terminal this viewer owns.
  */
 export class FocusRequest {
   private live = true;
@@ -28,6 +29,8 @@ export class FocusRequest {
     private readonly onEnd: () => void = () => undefined,
     private readonly stands: () => boolean = () => true,
     private readonly latest: () => boolean = () => true,
+    /** False: the panel focuses the terminal only once this viewer owns it, and never takes it. */
+    readonly takesInput: boolean = true,
   ) {
     this.origin = document.activeElement;
     document.addEventListener('pointerdown', this.lapse, true);

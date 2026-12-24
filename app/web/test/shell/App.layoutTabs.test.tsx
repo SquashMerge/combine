@@ -688,6 +688,14 @@ describe('App layout tabs: a detail popup still pending', () => {
     expect(screen.queryByTestId('detail-modal')).toBeNull();
   });
 
+  it('never opens after a shortcut step', async () => {
+    const { app, owner } = await clickRow();
+    fireEvent.keyDown(window, { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true });
+    await act(async () => {});
+    await answer(app, owner);
+    expect(screen.queryByTestId('detail-modal')).toBeNull();
+  });
+
   it('never opens after a click on another tab', async () => {
     const { app, owner } = await clickRow();
     fireEvent.click(stripTab('Tab 2'), { detail: 1 });
@@ -1118,5 +1126,135 @@ describe('App layout tabs: the strip', () => {
     await beta([layoutTab('main', tile('b1')), layoutTab('lt-9', tile('b2'))], '1');
     await beta([layoutTab('lt-9', tile('b2'))], '2');
     expect(notices()).toEqual(['Tab 1 was closed in another window or by a file change. Showing Tab 1.']);
+  });
+});
+
+/** Cmd+Shift+] or [, as WebKit reports it: the shifted character, and the physical key. */
+const step = (by: 1 | -1, init: object = {}) =>
+  fireEvent.keyDown(window, {
+    key: by === 1 ? '}' : '{', code: by === 1 ? 'BracketRight' : 'BracketLeft', metaKey: true, shiftKey: true, ...init,
+  });
+
+describe('App layout tabs: stepping with the shortcuts', () => {
+  const TERMS = [layoutTab('main', tile('t1', [pin('term-1')])), layoutTab('lt-1', tile('r1', [pin('term-2')]), 'Review')];
+  const sent = (stream: MemoryTerminalStream, op: string) => stream.sent.filter((command) => command.op === op);
+
+  it('steps both ways, wraps, and acts once for a held key', async () => {
+    const empty = layoutTab('lt-2', tile('n1'), 'Empty');
+    await mountApp({ tabs: [MAIN, REVIEW, empty] });
+    expect(step(-1)).toBe(false);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['n1']);
+    expect(document.activeElement).toBe(stripTab('Empty'));
+    step(1);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    expect(step(1, { repeat: true })).toBe(false);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+  });
+
+  it('keeps the tab while the palette, a rename or a question is open', async () => {
+    await mountApp();
+    openPalette();
+    step(1);
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    fireEvent.keyDown(stripTab('Review'), { key: 'F2' });
+    await act(async () => {});
+    step(1);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    fireEvent.keyDown(renameField()!, { key: 'Escape' });
+    await act(async () => {});
+    await press(closeTabButton('Review'));
+    expect(question()).not.toBeNull();
+    step(1);
+    await act(async () => {});
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+  });
+
+  it('focuses the label, then the terminal once this viewer has claimed it from nobody', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const app = await mountApp({ tabs: TERMS });
+    await goLive(await streams(app, 1), 7);
+    step(1);
+    await act(async () => {});
+    const second = await streams(app, 2);
+    sizeTerminals();
+    act(() => {
+      second.emit(attachedEvent(1, 8));
+      second.emit(ownershipEvent(8, 4, null));
+      second.emit(startedEvent(cursor(8, 1, 0)));
+    });
+    await act(async () => {});
+    expect(document.activeElement).toBe(stripTab('Review'));
+    expect(app.fake.instances.at(-1)?.focused).toBe(false);
+    expect(sent(second, 'requestOwnership')).toEqual([{ op: 'requestOwnership', attachment: '8', ifVacant: '4' }]);
+    act(() => second.emit(ownershipEvent(8, 5, 8)));
+    await act(async () => {});
+    expect(app.fake.instances.at(-1)?.focused).toBe(true);
+  });
+
+  it('leaves the focus on the label of a tab whose terminal another viewer holds, and takes nothing', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const app = await mountApp({ tabs: TERMS });
+    await goLive(await streams(app, 1), 7);
+    step(1);
+    await act(async () => {});
+    const second = await streams(app, 2);
+    await goLive(second, 8, 99);
+    expect(document.activeElement).toBe(stripTab('Review'));
+    expect(app.fake.instances.at(-1)?.focused).toBe(false);
+    expect(sent(second, 'requestOwnership')).toEqual([]);
+    expect(sent(second, 'focus')).toEqual([]);
+  });
+});
+
+describe('App layout tabs: reordering', () => {
+  const moveRight = (name: string) => fireEvent.keyDown(stripTab(name), { key: 'ArrowRight', altKey: true });
+  const announced = () => document.querySelector('[aria-live="polite"]')?.textContent;
+
+  it('sends one move at a time, keeps the focus on the moved tab and says its place', async () => {
+    const app = await mountApp();
+    act(() => stripTab('Tab 1').focus());
+    moveRight('Tab 1');
+    moveRight('Tab 1');
+    expect(mutations(app)).toEqual([[{ op: 'move_tab', tab: 'main', index: 1 }]]);
+    await reply(app, [REVIEW, MAIN]);
+    expect(document.activeElement).toBe(stripTab('Tab 2'));
+    expect(announced()).toBe('Tab 1 moved to place 2 of 2');
+  });
+
+  it('says which tab a refused move was', async () => {
+    const app = await mountApp();
+    moveRight('Tab 1');
+    const request = app.layoutPort.calls.filter((call) => call.kind !== 'unwatch').length;
+    act(() => app.layoutPort.emit({
+      kind: 'error', hostId: HOST_A, request: String(request) as DecimalU64, code: 'invalid_request', message: 'no',
+    }));
+    await act(async () => {});
+    expect(document.querySelector('.panel-action-error')?.textContent).toBe("Couldn't move Tab 1: no");
+  });
+});
+
+describe('App layout tabs: the mark', () => {
+  const byAgent: PanelSummary = { ...summary('p9'), createdBy: { type: 'agent', slot: null } };
+  const placed = [MAIN, layoutTab('lt-1', split(tile('r1', ['p3']), tile('r2', ['p9']), 0.75), 'Review')];
+  const reviewTab = () => screen.getByRole('tab', { name: /Review/ });
+
+  it('marks a hidden tab an agent places into, without switching or moving the focus', async () => {
+    const app = await mountApp({ summaries: [...PANELS, byAgent] });
+    const input = fieldOutsideTiles();
+    expect(reviewTab().textContent).toBe('Review');
+    await push(app, placed);
+    expect(reviewTab().textContent).toBe('Review new');
+    expect(drawnTiles()).toEqual(['t1', 't2']);
+    expect(document.activeElement).toBe(input);
+    expect(document.querySelector('[aria-live="polite"]')?.textContent).toBe('An agent added a panel to Review');
+    input.remove();
+    await press(reviewTab());
+    expect(reviewTab().textContent).toBe('Review');
   });
 });
