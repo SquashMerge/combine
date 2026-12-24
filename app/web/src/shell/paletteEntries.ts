@@ -332,7 +332,7 @@ export function buildPaletteEntries(
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
-  const entries: PaletteEntry[] = panels === null ? [] : [...panelActionEntries(panels), ...layoutTabEntries(panels)];
+  const entries: PaletteEntry[] = panels === null ? [] : [...layoutTabEntries(panels), ...panelActionEntries(panels)];
   if (addTerminal !== null) {
     entries.push({
       id: `add-terminal:${spaceKeyId(addTerminal)}`,

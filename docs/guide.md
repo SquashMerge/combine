@@ -70,7 +70,7 @@ When an agent adds a panel to a tab you aren't looking at, the tab says **new** 
 
 Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar's icon buttons to add a panel (`+`), split right, split down or close a tile (hover one for its name). A tab's × appears when you point at the tab or give it keyboard focus. Drag split dividers to resize (double-click resets to 50/50). An agent asks you where to put a panel before making it, unless you asked for it from a tile with **Describe…**: name the tab and the place, such as "top right of Review".
 
-To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
+To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, unless it is its tab's only tile, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
 
 ### Panel lifetimes
 
@@ -350,7 +350,7 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **Layout tabs** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Move along the tabs, then show one |
 | **Layout tabs** | `F2`, `Delete` or `Backspace` | Rename or close the focused tab |
 | **Layout tabs** | `Alt+←` / `Alt+→` | Move the focused tab |
-| **App** | `Cmd+Shift+[` / `Cmd+Shift+]` (macOS) | Previous / next layout tab |
+| **App** | `Cmd+Shift+[` / `Cmd+Shift+]` (macOS) / `Ctrl+Shift+[` / `Ctrl+Shift+]` (Linux) | Previous / next layout tab |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
 | **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables, type-ahead also matches the first visible text column; in View lists, the first text in each item) |
 | **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |

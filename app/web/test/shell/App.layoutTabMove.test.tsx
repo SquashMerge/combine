@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { flushSync } from 'react-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
 import type { BackendView, HostsSnapshot } from '../../src/model/hosts';
@@ -573,14 +574,23 @@ describe('App layout tabs: a drag whose layout goes', () => {
     expect(document.body.textContent).toContain("Layout changed elsewhere; your change wasn't applied.");
   });
 
-  it('ends at a shortcut step, which leaves the tab held over shown', async () => {
-    await mountApp();
+  it('goes on at a tab shortcut, which steps nothing', async () => {
+    const app = await mountApp();
     drag('p1', onLabel(1));
     wait(HOLD_SWITCH_MS);
-    act(() => void fireEvent.keyDown(window, { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true }));
-    await act(async () => {});
-    expect(shield()).toBeNull();
-    expect(drawnTiles()).toEqual(['r1', 'r2']);
+    // A browser lets React redraw between two listeners of one key; jsdom doesn't by itself.
+    const redraw = () => flushSync(() => {});
+    window.addEventListener('keydown', redraw, true);
+    for (const [key, code] of [['{', 'BracketLeft'], ['}', 'BracketRight']] as const) {
+      expect(fireEvent.keyDown(document.body, { key, code, metaKey: true, shiftKey: true })).toBe(false);
+      await act(async () => {});
+      expect(shield()).not.toBeNull();
+      expect(drawnTiles()).toEqual(['r1', 'r2']);
+    }
+    window.removeEventListener('keydown', redraw, true);
+    move(center(0));
+    await release(center(0));
+    expect(mutations(app)).toHaveLength(1);
   });
 
   it('sends nothing, and says so, once the source left its tile during a hold', async () => {

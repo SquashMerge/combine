@@ -57,7 +57,7 @@ import {
   allTiles,
   layoutTiles,
   newlyActiveTiles,
-  shownTab,
+  shownPanel,
   tabOfTile,
   tileHolding,
 } from '../model/layout';
@@ -1147,7 +1147,7 @@ export function App({
     }
     const tile = layoutTiles(shownLayoutTab.root).get(restoredTiles.focusedTile);
     if (tile === undefined) return null;
-    const panel = shownTab({ id: restoredTiles.focusedTile, ...tile }, restoredTiles.activeTabs);
+    const panel = shownPanel({ id: restoredTiles.focusedTile, ...tile }, restoredTiles.activeTabs);
     const entry = panel === null ? null : terminalTabEntry(panel, terminalTabs);
     if (entry === null || (entry.kind !== 'follow-active' && entry.kind !== 'pinned')) return null;
     return entry.terminal === null ? null : terminalKey(selected.hostId, entry.terminal.id);
@@ -2083,7 +2083,7 @@ export function App({
       const focusedId = restoredTiles.focusedTile;
       const focusedData = layoutTiles(root).get(focusedId);
       if (focusedData === undefined) return;
-      const shown = shownTab({ id: focusedId, ...focusedData }, restoredTiles.activeTabs);
+      const shown = shownPanel({ id: focusedId, ...focusedData }, restoredTiles.activeTabs);
       if (shown === ACTIVE_TERMINAL_TAB) return;
       const holder = panelHolder(live.tabs, layoutTab, tab);
       if (holder !== null) {
@@ -2603,7 +2603,7 @@ export function App({
     const panel =
       focusedId === null || focusedTileData === undefined
         ? null
-        : shownTab({ id: focusedId, ...focusedTileData }, restoredTiles?.activeTabs ?? NO_TABS);
+        : shownPanel({ id: focusedId, ...focusedTileData }, restoredTiles?.activeTabs ?? NO_TABS);
     const terminalEntry =
       panel === null || terminalTabs === null ? null : terminalTabEntry(panel, terminalTabs);
     return {
@@ -2642,7 +2642,9 @@ export function App({
       tabMemory = emptyClosedWithTab();
       closedWithTab.current.set(selectedId, tabMemory);
     }
-    const inLayout = noteLayoutTabs(tabMemory, shownLayout.tabs);
+    const inLayout = noteLayoutTabs(
+      tabMemory, shownLayout.tabs, layout.panels?.authoritative === true ? panelList : null,
+    );
     let seen = firstSeen.current.get(selectedId);
     if (seen === undefined) {
       seen = new Map();
@@ -2660,7 +2662,7 @@ export function App({
       }
     }
     return recordsModalQueue(panelList, inLayout, seen);
-  }, [selectedId, shownLayout, panelList, now]);
+  }, [selectedId, shownLayout, layout.panels?.authoritative, panelList, now]);
   // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
   // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
   const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;

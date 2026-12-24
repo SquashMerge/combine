@@ -18,15 +18,22 @@ export function emptyClosedWithTab(): ClosedWithTab {
 
 /**
  * Notes the newest layout's tabs and returns the panels the modal doesn't open for: those in a tile
- * of any tab, and those a tab held when it went, until a tile holds them again.
+ * of any tab, and those a tab held when it went, until a tile holds them again. A panel `list`, an
+ * authoritative one, no longer has is forgotten, so another that takes its ID starts afresh.
  */
-export function noteLayoutTabs(memory: ClosedWithTab, tabs: readonly LayoutTab[]): ReadonlySet<string> {
+export function noteLayoutTabs(
+  memory: ClosedWithTab, tabs: readonly LayoutTab[], list: PanelList | null,
+): ReadonlySet<string> {
   const next = new Map(tabs.map((tab) => [tab.id, tabPanels(tab)]));
   const inLayout = new Set([...next.values()].flat());
   for (const [id, panels] of memory.tabs) {
     if (!next.has(id)) for (const panel of panels) memory.closed.add(panel);
   }
   for (const panel of inLayout) memory.closed.delete(panel);
+  if (list !== null) {
+    const live = new Set(list.panels.filter((panel) => panel.state !== 'removed').map((panel) => panel.id));
+    for (const panel of memory.closed) if (!live.has(panel)) memory.closed.delete(panel);
+  }
   memory.tabs = next;
   return new Set([...inLayout, ...memory.closed]);
 }

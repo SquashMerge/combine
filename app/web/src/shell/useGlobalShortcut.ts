@@ -6,6 +6,16 @@ interface ShortcutOptions {
   code?: boolean;
 }
 
+/** Whether the event is the shortcut `listenForShortcut` takes for `key`. */
+export function isShortcut(event: KeyboardEvent, key: string, { shift = false, code = false }: ShortcutOptions = {}): boolean {
+  if (event.altKey || event.shiftKey !== shift) return false;
+  const mac = isMacPlatform();
+  const primary = mac ? event.metaKey : event.ctrlKey;
+  const other = mac ? event.ctrlKey : event.metaKey;
+  if (!primary || other) return false;
+  return code ? event.code === key : event.key.toLowerCase() === key || event.code === `Key${key.toUpperCase()}`;
+}
+
 /**
  * Calls `onTrigger` on the platform's primary modifier and `key`, with no other modifier: Cmd on
  * macOS, Ctrl elsewhere. Matched by `key`, or for a letter also by its physical key (`KeyK`), so
@@ -20,15 +30,7 @@ export function listenForShortcut(
   { shift = false, code = false }: ShortcutOptions = {},
 ): () => void {
   function onKeyDown(event: KeyboardEvent) {
-    if (event.altKey || event.shiftKey !== shift) return;
-    const mac = isMacPlatform();
-    const primary = mac ? event.metaKey : event.ctrlKey;
-    const other = mac ? event.ctrlKey : event.metaKey;
-    if (!primary || other) return;
-    const matches = code
-      ? event.code === key
-      : event.key.toLowerCase() === key || event.code === `Key${key.toUpperCase()}`;
-    if (!matches) return;
+    if (!isShortcut(event, key, { shift, code })) return;
     if (shift && event.repeat) event.preventDefault();
     else if (onTrigger() !== false) event.preventDefault();
   }

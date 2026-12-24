@@ -1,6 +1,6 @@
 import type { Dict } from './dict';
 import type { TermId } from './ids';
-import { type LayoutNode, layoutTiles, shownTab } from './layout';
+import { type LayoutNode, layoutTiles, shownPanel } from './layout';
 import { type TerminalTabsContext, terminalTabEntry } from './terminalTabs';
 
 /** A terminal as one tile shows it: where a user action's focus request puts the keyboard focus (#295). */
@@ -23,7 +23,7 @@ export function spaceFocusTarget(
 ): TerminalFocusTarget | 'wait' | null {
   const tile = layoutTiles(root).get(focusedTile);
   if (tile === undefined) return null;
-  const tab = shownTab({ id: focusedTile, ...tile }, activeTabs);
+  const tab = shownPanel({ id: focusedTile, ...tile }, activeTabs);
   const entry = tab === null ? null : terminalTabEntry(tab, ctx);
   if (entry === null) return null;
   switch (entry.kind) {

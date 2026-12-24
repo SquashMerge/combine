@@ -407,6 +407,28 @@ describe('useSpaceLayout move', () => {
     expect(onApplied.mock.calls).toEqual([[{ tile: 'T', panel: 'b' }]]);
   });
 
+  it('reports what the plan it sent shows, where a copy arrived before the move left', async () => {
+    const pin = '.terminal/core-a/term-1';
+    const tile = (id: string, panels: string[]) => ({ type: 'tile' as const, id, panels, active: panels[0] ?? null });
+    const across = (revision: string, held: string[]): LayoutSnapshot => ({
+      ...layout('/src/one', revision),
+      tabs: [...oneTab(tile('S', [pin, 'p'])), { id: 'lt-1', name: null, root: tile('T', held) }],
+    });
+    const { port, view } = await watching(across('1', []));
+    const onApplied = vi.fn();
+    act(() => {
+      view.result.current.addPanelTo('n', 'T');
+      view.result.current.move({ kind: 'tile', tile: 'S', shown: pin }, { tile: 'T', zone: 'center' }, { onApplied });
+    });
+    await settle();
+    // Another window pinned the same terminal there while the first change was out.
+    act(() => port.push(HOST_A, across('2', ['n', pin]), '2' as DecimalU64));
+    await settle();
+    expect(mutations(port)).toHaveLength(2);
+    act(() => port.push(HOST_A, across('3', ['n', pin, 'p']), '3' as DecimalU64));
+    expect(onApplied.mock.calls).toEqual([[{ tile: 'T', panel: 'p' }]]);
+  });
+
   it('plans against the newest layout received, not the one rendered', async () => {
     const { port, view } = await watching();
     act(() => {

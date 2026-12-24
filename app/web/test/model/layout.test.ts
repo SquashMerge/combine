@@ -17,7 +17,7 @@ import {
   opTiles,
   opsTilesHeld,
   parseLayoutEvent,
-  shownTab,
+  shownPanel,
   tileHolding,
 } from '../../src/model/layout';
 import { loadLayoutEventFixture, oneTab } from '../support/memoryLayoutPort';
@@ -229,14 +229,14 @@ describe('shownTab', () => {
   const tile = { id: 't1', panels: ['a', 'b'], active: 'b' };
 
   it('prefers the stored choice, then the tile active tab, then its first panel', () => {
-    expect(shownTab(tile, { t1: 'a' })).toBe('a');
-    expect(shownTab(tile, {})).toBe('b');
-    expect(shownTab({ ...tile, active: null }, {})).toBe('a');
-    expect(shownTab({ id: 't1', panels: [], active: null }, {})).toBeNull();
+    expect(shownPanel(tile, { t1: 'a' })).toBe('a');
+    expect(shownPanel(tile, {})).toBe('b');
+    expect(shownPanel({ ...tile, active: null }, {})).toBe('a');
+    expect(shownPanel({ id: 't1', panels: [], active: null }, {})).toBeNull();
   });
 
   it.each(INHERITED)('reads only own entries for tile %s', (id) => {
-    expect(shownTab({ id, panels: ['a'], active: null }, {})).toBe('a');
+    expect(shownPanel({ id, panels: ['a'], active: null }, {})).toBe('a');
   });
 });
 

@@ -624,15 +624,17 @@ export function useSpaceLayout(
       const planIn = (held: LayoutSnapshot): MoveOutcome => planMove(held.tabs, source, target, newTile);
       const plan = planIn(snapshot);
       if (plan.kind === 'move') {
-        const { shows } = plan;
+        let { shows } = plan;
         // Changes queued ahead of this one can empty the source or lengthen the destination, so
         // the ops are planned again against the layout they are sent with. The daemon takes a
         // change to a read-only layout, so a move checks that here.
         const replan: Replan = (sentAgainst) => {
           if (sentAgainst.readOnly) return 'stale';
           const again = planIn(sentAgainst);
-          if (again.kind === 'move') return again.ops;
-          return again.kind === 'none' ? 'none' : 'stale';
+          if (again.kind !== 'move') return again.kind === 'none' ? 'none' : 'stale';
+          // What the destination shows depends on what it already holds.
+          shows = again.shows;
+          return again.ops;
         };
         current.enqueue(plan.ops, plan.requires, outcome.onRefused, () => outcome.onApplied?.(shows), replan);
       } else if (plan.kind === 'stale') {

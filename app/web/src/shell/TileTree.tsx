@@ -5,7 +5,7 @@ import { useTileDrag, type TileDrag } from './useTileDrag';
 import { type DragSource, type DropTarget, moveKind } from '../model/tileDrop';
 import type { Dict } from '../model/dict';
 import type { TermId } from '../model/ids';
-import { type LayoutNode, type LayoutSnapshot, type LayoutTab, type SplitDirection, firstTileId, layoutTiles, shownTab } from '../model/layout';
+import { type LayoutNode, type LayoutSnapshot, type LayoutTab, type SplitDirection, firstTileId, layoutTiles, shownPanel } from '../model/layout';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import { type SpaceKey, spaceKeyId } from '../model/space';
@@ -382,7 +382,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   // An offline layout disables the tab controls with its reason; a read-only layout disables × and Pin.
   const tabLocked = offline !== null || readOnly;
   const tabLockTitle = offlineTitle ?? (readOnly ? READ_ONLY_TITLE : undefined);
-  const active = shownTab(node, activeTabs);
+  const active = shownPanel(node, activeTabs);
   const focused = focusedTile === node.id;
   const list = panels?.list ?? null;
   // A tab ID that starts with `.` is a terminal tab, whatever the panel list says.

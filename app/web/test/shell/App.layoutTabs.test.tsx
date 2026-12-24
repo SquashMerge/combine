@@ -974,6 +974,19 @@ describe('App layout tabs: the strip', () => {
     expect(optionNamed('s1')).toBeDefined();
   });
 
+  it('a new records panel that takes a closed tab\'s panel ID opens the modal', async () => {
+    const scratch: PanelSummary = { ...summary('s1'), renderer: 'records', lifetime: 'scratch' };
+    const app = await mountApp({
+      tabs: [MAIN, layoutTab('lt-1', tile('r1', ['s1']), 'Review')], summaries: [...PANELS, scratch],
+    });
+    await press(closeTabButton('Review'));
+    await press(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Close tab' }));
+    await reply(app, [MAIN]);
+    await app.list(PANELS);
+    await app.list([...PANELS, scratch]);
+    expect(document.getElementById('records-modal-title')).not.toBeNull();
+  });
+
   it('a scratch records panel a hidden tab holds opens no modal', async () => {
     const scratch: PanelSummary = { ...summary('s1'), renderer: 'records', lifetime: 'scratch' };
     await mountApp({ tabs: [MAIN, layoutTab('lt-1', tile('r1', ['s1']))], summaries: [...PANELS, scratch] });

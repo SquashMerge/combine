@@ -7,7 +7,7 @@ import {
   type SplitDirection,
   allTiles,
   layoutTiles,
-  shownTab,
+  shownPanel,
   tabOfTile,
 } from './layout';
 import type { LayoutRequirement } from './layoutQueue';
@@ -474,7 +474,7 @@ export function moveTargets(
         tile: id,
         tab: tabLabel,
         number,
-        shown: shownTab({ id, ...info }, activeTabs),
+        shown: shownPanel({ id, ...info }, activeTabs),
         current: id === source.tile,
         options,
       });
@@ -502,6 +502,6 @@ export function currentSource(
   if (info === undefined) return null;
   if (source.kind === 'tab') return info.panels.includes(source.panel) ? source : null;
   if (info.panels.includes(source.shown)) return source;
-  const shown = shownTab({ id: source.tile, ...info }, activeTabs);
+  const shown = shownPanel({ id: source.tile, ...info }, activeTabs);
   return shown === null ? null : { ...source, shown };
 }

@@ -1863,6 +1863,7 @@ Every machine that runs agents runs a daemon that listens only on a local Unix s
   | `layout` | the snapshot's `root` is replaced by `tabs`, 1 to 16 `{ id, name, root }`; `name` is always sent, `null` when the tab has none |
   | `move_panel` | adds `from_tile`, required |
   | `remove_panel` | adds `tile`, required |
+  | `select_detail_row`, row and related forms | adds `layout_tab`, optional |
   | `mutate_layout` | new ops `add_tab`, `rename_tab`, `close_tab` and `move_tab` |
 
   A missing required field makes the frame malformed. No decoder limit is added: the daemon sends only a validated layout, and the frame cap bounds what a client reads.
@@ -2297,7 +2298,7 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
 - **Placement afterwards.** A left or top drop on the first tile in tree order makes the new tile the first, so a panel that isn't an agent's, placed with no `placement`, then goes there. A whole tile dropped on an edge gets a new ID, so a stored `placement` naming the old one falls back to the first tile; an agent's create still waiting for that tile stays out of the layout (View panels, Placement).
 - **Too large.** A batch holds 32 ops, counted on the planned batch. A tile with more tabs than fit shows the preview and, on release, "This tile has too many tabs to move in one change. Move some of its tabs first.", and sends nothing.
 - **Preview.** While dragging, an overlay fills the half of the tile an edge drop would take, or all of it for the center, or draws a line at the place in the tab strip. A no-op draws none. The dragged tab, or tile bar, is dimmed. The overlay changes no layout, and it follows a layout that changes under a still pointer.
-- **Cancel.** Escape cancels the drag and goes no further; any other key but a modifier cancels it and acts as usual; a pointer cancel or the window losing the focus cancels it. A release outside every tile sends nothing. The click that a drag's release makes does nothing. A drag also ends, with nothing sent, when the space changes or the shown layout tab is closed under it, here or elsewhere.
+- **Cancel.** Escape cancels the drag and goes no further; the layout tab steps (`Cmd+Shift+[` and `]`) do nothing and leave it going; any other key but a modifier cancels it and acts as usual; a pointer cancel or the window losing the focus cancels it. A release outside every tile sends nothing. The click that a drag's release makes does nothing. A drag also ends, with nothing sent, when the space changes or the shown layout tab is closed under it, here or elsewhere.
 - **Release.** The drag ends when the primary button is released, and drops there, though another button is still down. A release that wasn't seen (a later move or another button's release shows the primary button up) sends nothing.
 - **Terminals don't see it.** While a drag is active a transparent layer over the window takes the pointer, so no terminal gets its mouse reports.
 - **Dialogs.** A dialog that opens by itself during a drag doesn't end it or take focus; the release drops where the preview shows, and Escape cancels the drag.

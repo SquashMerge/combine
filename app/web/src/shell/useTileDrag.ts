@@ -21,6 +21,7 @@ import {
   zonePreview,
 } from '../model/tileDrop';
 import { type ArrowHold, holdOverArrows } from './useLayoutTabDrag';
+import { isShortcut } from './useGlobalShortcut';
 
 /** Keys that only modify another one, so pressing them leaves a drag going. */
 const MODIFIER_KEYS: ReadonlySet<string> = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock']);
@@ -439,6 +440,9 @@ export function useTileDrag(options: Options): TileDrag {
     };
     const onKeyDown = (key: KeyboardEvent): void => {
       if (MODIFIER_KEYS.has(key.key) || !current.moved || current.cancelled) return;
+      // The layout tab steps do nothing during a drag. Cancelling here would redraw before the
+      // shortcut's listener looks for the drag, and it would step.
+      if (['BracketLeft', 'BracketRight'].some((code) => isShortcut(key, code, { shift: true, code: true }))) return;
       // The Escape is the drag's: nothing under it closes or acts on it. Any other key goes on.
       if (key.key === 'Escape') {
         key.preventDefault();

@@ -95,16 +95,25 @@ describe('noteLayoutTabs', () => {
 
   it('keeps the panels of a closed tab out of the modal until a tile holds them again', () => {
     const memory = emptyClosedWithTab();
-    expect([...noteLayoutTabs(memory, [tab('main', 'a'), tab('lt-1', 'b', 'c')])].sort()).toEqual(['a', 'b', 'c']);
-    expect([...noteLayoutTabs(memory, [tab('main', 'a', 'c')])].sort()).toEqual(['a', 'b', 'c']);
+    expect([...noteLayoutTabs(memory, [tab('main', 'a'), tab('lt-1', 'b', 'c')], null)].sort()).toEqual(['a', 'b', 'c']);
+    expect([...noteLayoutTabs(memory, [tab('main', 'a', 'c')], null)].sort()).toEqual(['a', 'b', 'c']);
     expect([...memory.closed]).toEqual(['b']);
-    expect([...noteLayoutTabs(memory, [tab('main', 'b')])].sort()).toEqual(['b']);
-    expect([...noteLayoutTabs(memory, [tab('main')])]).toEqual([]);
+    expect([...noteLayoutTabs(memory, [tab('main', 'b')], null)].sort()).toEqual(['b']);
+    expect([...noteLayoutTabs(memory, [tab('main')], null)]).toEqual([]);
+  });
+
+  it('forgets a closed tab\'s panel once the list no longer has it', () => {
+    const memory = emptyClosedWithTab();
+    noteLayoutTabs(memory, [tab('main'), tab('lt-1', 'b')], list(panel('b')));
+    expect([...noteLayoutTabs(memory, [tab('main')], list(panel('b')))]).toEqual(['b']);
+    expect([...noteLayoutTabs(memory, [tab('main')], null)]).toEqual(['b']);
+    expect([...noteLayoutTabs(memory, [tab('main')], list())]).toEqual([]);
+    expect([...noteLayoutTabs(memory, [tab('main')], list(panel('b')))]).toEqual([]);
   });
 
   it('a panel taken out of a tab that stays is the modal\'s again', () => {
     const memory = emptyClosedWithTab();
-    noteLayoutTabs(memory, [tab('main', 'a')]);
-    expect([...noteLayoutTabs(memory, [tab('main')])]).toEqual([]);
+    noteLayoutTabs(memory, [tab('main', 'a')], null);
+    expect([...noteLayoutTabs(memory, [tab('main')], null)]).toEqual([]);
   });
 });

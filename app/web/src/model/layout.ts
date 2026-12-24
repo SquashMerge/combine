@@ -258,7 +258,7 @@ export function opsTilesHeld(ops: readonly LayoutOp[], tabs: readonly LayoutTab[
 }
 
 /** The tab a tile shows: the stored choice, else the tile's own active tab, else its first. */
-export function shownTab(
+export function shownPanel(
   tile: { id: string; panels: readonly string[]; active: string | null },
   activeTabs: Readonly<Dict<string>>,
 ): string | null {
