@@ -63,6 +63,7 @@ function extendByHand(event: MouseEvent): void {
     else extendTo(move);
   }, options);
   document.addEventListener('mouseup', stopDrag, options);
+  window.addEventListener('blur', stopDrag, options);
 }
 
 /** A press on one side of a two-column diff makes the other unselectable until the next press. */

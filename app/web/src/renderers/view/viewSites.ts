@@ -1,5 +1,6 @@
 import { createContext } from 'react';
 import type { LinePlace, SiteAccess } from '../../model/panelView';
+import type { FocusTooltip } from './viewEvents';
 import type { TableToolbarSlot } from '../../model/tableSession';
 
 /** Where the focus was in a list that a newer draw replaces. */
@@ -13,6 +14,7 @@ export interface FocusPlace {
   line: LinePlace | undefined;
   /** On this row of the file tree instead. */
   tree: string | undefined;
+  tooltip: FocusTooltip;
 }
 
 /** What the panel drawing a View keeps for its tables and lists across its draws. */

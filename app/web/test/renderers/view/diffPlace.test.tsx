@@ -609,3 +609,55 @@ it('13: holds a stored place through one pixel that shorter content takes', () =
   settle(sized);
   expect(viewport().scrollTop).toBe(30 * 28 + 10);
 });
+
+/** Draws of one list, a new one for each `result`, as a panel makes them. */
+function newer(item: unknown) {
+  const focused = new Map<string, FocusPlace>();
+  return (result: number, records: readonly { id: string }[]) => (
+    <View key={result} view={{ node: 'list', item }} records={records} nowMs={0} zone={0}
+      sites={{ site: () => undefined, keyAt: (at) => records[Number(at.slice(1))]!.id, focused }} />
+  );
+}
+
+it('42: takes no focus from an input opened in the same commit', () => {
+  const sized = sizes();
+  const draw = newer({ node: 'text', value: '/id' });
+  const drawn = render(<>{draw(1, [{ id: 'a' }, { id: 'b' }])}</>);
+  settle(sized);
+  act(() => row(1).focus());
+  drawn.rerender(<>{draw(2, [{ id: 'a' }, { id: 'b' }])}<input autoFocus /></>);
+  settle(sized);
+  expect(document.activeElement).toBe(document.querySelector('input'));
+});
+
+it('42: focuses the row that stands in for one that is gone, not the lines in it', () => {
+  const sized = sizes();
+  const draw = newer({ node: 'diff', patch: '/patch' });
+  const { patch } = file(0, 5);
+  const [a, b] = [{ id: 'a', patch }, { id: 'b', patch }];
+  const drawn = render(draw(1, [a, b]));
+  settle(sized);
+  for (const selector of ['[role="region"]', '.combine-view__diff-row[data-new-line]']) {
+    act(() => row(0).querySelector<HTMLElement>(selector)!.focus());
+    expect(document.activeElement).not.toBe(row(0));
+    drawn.rerender(draw(selector.length, [b]));
+    expect(document.activeElement).toBe(row(0));
+    drawn.rerender(draw(0, [a, b]));
+    settle(sized);
+  }
+});
+
+it('42: gives a tree row\'s focus to nothing once the list is drawn empty', () => {
+  const sized = geometry({ height: HEIGHT, box: 1_200, line: lineHeight, size: (_index, item) => laidOut(item) });
+  const draw = newer(FILE);
+  const records = files(4, 5).map((each) => ({ ...each, id: each.path }));
+  const drawn = render(draw(1, records));
+  settle(sized);
+  act(() => screen.getAllByRole('treeitem').at(-1)!.focus());
+  expect(document.activeElement!.getAttribute('role')).toBe('treeitem');
+  drawn.rerender(draw(2, []));
+  settle(sized);
+  drawn.rerender(draw(2, records));
+  settle(sized);
+  expect(document.activeElement).toBe(document.body);
+});

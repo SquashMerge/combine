@@ -5,6 +5,7 @@ import type { BoundDiff } from './binder';
 import { CHEVRON_FOLDED, CHEVRON_OPEN, countsOf, DiffIcon, fileLabel, isRename, isViewed, ViewedIcon } from './diffList';
 import { treeRows } from './diffTreeRows';
 import type { TreeRow } from './diffTreeRows';
+import { giveBackFocus } from './viewEvents';
 
 /** As the stylesheet sets it: the tree scrolls by it without measuring. */
 const ROW_HEIGHT = 24;
@@ -150,23 +151,25 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
   }, [current, reveal]);
 
   /** A row to focus at the next draw, since it wasn't drawn. */
-  const wanted = useRef<string | null>(null);
-  function focusRow(at: number): void {
+  const wanted = useRef<{ key: string; back: boolean } | null>(null);
+  function focusRow(at: number, back = false): void {
     const key = rows[at]?.key;
     if (key === undefined) return;
     reveal(at);
     const element = [...tree.current?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []]
       .find((each) => each.dataset.treeKey === key);
-    if (element !== undefined) element.focus({ preventScroll: true });
-    else if (wanted.current !== key) {
-      wanted.current = key;
+    if (element !== undefined) {
+      if (back) giveBackFocus(element);
+      else element.focus({ preventScroll: true });
+    } else if (wanted.current?.key !== key) {
+      wanted.current = { key, back };
       setFocused(key);
     }
   }
   useLayoutEffect(() => {
     if (wanted.current !== null) {
-      const at = rows.findIndex((row) => row.key === wanted.current);
-      focusRow(at);
+      const { key, back } = wanted.current;
+      focusRow(rows.findIndex((row) => row.key === key), back);
       wanted.current = null;
     } else if (held.current && focused !== null && focusedRow === -1 && document.activeElement === document.body) {
       // The focused row went with its file: the tab stop takes the focus.
@@ -177,7 +180,7 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
   useLayoutEffect(() => {
     if (refocus === undefined || document.activeElement !== document.body) return;
     const at = rows.findIndex((row) => row.key === refocus);
-    focusRow(at === -1 ? activeRow : at);
+    focusRow(at === -1 ? activeRow : at, true);
   }, [refocus]);
 
   const rowOf = (target: EventTarget): number => {

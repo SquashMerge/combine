@@ -15,10 +15,10 @@ import {
 import type { DiffFolds, DiffRowValue, Near, Reading } from './diffList';
 import { DiffTree, showsTree, TREE_WIDTH } from './DiffTree';
 import { isPiece, pieceKey } from './pieces';
-import { useViewTooltipOn } from './tooltip';
+import { focusTooltip, useViewTooltipOn } from './tooltip';
 import {
-  claimViewEvent, dispatchViewEvent, offersRowDetail, plainViewKey, registerViewRows, updateViewVisibility, useViewBoundary, useViewEvents,
-  useVisibilitySite, viewElementIsLive, viewPointerTrigger, ViewBindingContext, ViewInteractionContext,
+  claimViewEvent, dispatchViewEvent, giveBackFocus, offersRowDetail, plainViewKey, registerViewRows, updateViewVisibility, useViewBoundary,
+  useViewEvents, useVisibilitySite, viewElementIsLive, viewPointerTrigger, ViewBindingContext, ViewInteractionContext,
 } from './viewEvents';
 import { normalizeViewKey } from './viewInteraction';
 import type { SelectionValue } from './viewInteraction';
@@ -511,7 +511,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const host = viewport.current;
     const focused = host?.ownerDocument.activeElement;
     if (host === null || !(focused instanceof HTMLElement)) return null;
-    const none = { key: null, file: undefined, index: 0, lines: false, line: undefined, tree: undefined };
+    const none = { key: null, file: undefined, index: 0, lines: false, line: undefined, tree: undefined, tooltip: focusTooltip(focused) };
     const tree = frame.current?.contains(focused) ? focused.dataset.treeKey : undefined;
     if (tree !== undefined) return { ...none, tree };
     const row = directRow(host.firstElementChild as HTMLElement, focused);
@@ -538,10 +538,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     }
     if (place.tree !== undefined) {
       // The tree is drawn once the width is known, and takes the focus itself.
-      if (frameWidth === 0) return;
-      if (!treeShown) focusRow(other);
-      setRefocus(null);
-      return;
+      if (fill && frameWidth === 0) return;
+      if (treeShown) {
+        setRefocus(null);
+        return;
+      }
     }
     const index = refocusIndex === -1 ? other : refocusIndex;
     // The active row is mounted, and in the same draw the block with the line.
@@ -553,9 +554,12 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const file = [...row?.querySelectorAll<HTMLElement>('.combine-view__diff') ?? []]
       .find((each) => each.dataset.key === place.file);
     const { line } = place;
-    const target = line === undefined ? place.lines ? file?.querySelector<HTMLElement>('.combine-view__diff-body') : null
+    // The row that stands in for one that is gone has the focus itself.
+    const target = refocusIndex === -1 ? null
+      : line === undefined ? place.lines ? file?.querySelector<HTMLElement>('.combine-view__diff-body') : null
       : file?.dataset.id === line.id ? findLine(row!, place.file!, line) : null;
-    (target ?? row)?.focus(NO_SCROLL);
+    const to = target ?? row;
+    if (to !== null) giveBackFocus(to, refocusIndex === -1 ? undefined : place.tooltip);
     setRefocus(null);
   }
 

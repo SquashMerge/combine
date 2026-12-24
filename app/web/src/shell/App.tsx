@@ -61,7 +61,7 @@ import {
 } from '../model/layout';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
-import { findViewRows, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
+import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
@@ -607,11 +607,14 @@ export function App({
       canvasAtGesture.current = canvasAtPointer.current || focusIntentRef.current?.request.pending === true;
       canvasAtPointer.current = false;
     }
+    function onFocusIn() {
+      if (focusGivenBack() === null) competeWithDetail();
+    }
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('keyup', onKeyUp, true);
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('click', onClick, true);
-    document.addEventListener('focusin', competeWithDetail, true);
+    document.addEventListener('focusin', onFocusIn, true);
     document.addEventListener('wheel', competeWithDetail, { capture: true, passive: true });
     window.addEventListener('blur', onBlur);
     return () => {
@@ -619,7 +622,7 @@ export function App({
       document.removeEventListener('keyup', onKeyUp, true);
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('click', onClick, true);
-      document.removeEventListener('focusin', competeWithDetail, true);
+      document.removeEventListener('focusin', onFocusIn, true);
       document.removeEventListener('wheel', competeWithDetail, true);
       window.removeEventListener('blur', onBlur);
     };

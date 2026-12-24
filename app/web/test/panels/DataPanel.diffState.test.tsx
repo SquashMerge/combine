@@ -484,3 +484,17 @@ it('42: keeps the focus on its row of the tree through a refresh', async () => {
   await refresh(panel, '20', [file(9), ...range(0, 5)]);
   expect(focused()).toBe(treeRow(3));
 });
+
+it('42: gives the focus of a tree that is gone to the file being read, far down the list', async () => {
+  sized.dimensions.box = 1_200;
+  const panel = mount();
+  await panel.pull(range(0, 30));
+  choose(20);
+  read(20, 40);
+  focus(treeRow(20)!);
+  // Too narrow for the tree by the time the newer draw measures it.
+  sized.dimensions.box = 700;
+  await refresh(panel, '20', range(0, 30));
+  expect(screen.queryAllByRole('treeitem')).toEqual([]);
+  expect(focused()).toBe(rowNamed(20));
+});

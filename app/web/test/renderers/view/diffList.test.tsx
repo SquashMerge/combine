@@ -891,6 +891,34 @@ it('38: goes on extending as a Shift-press is dragged, until the button is let g
   selection.removeAllRanges();
 });
 
+it.each(['another press', 'the last diff going', 'the window losing the focus'])('38: ends a Shift-drag at %s', (ending) => {
+  laid();
+  const drawn = render(show([file(0, 4, { patch: added(4, 'first') })]));
+  const text = (line: number) => row(0).querySelectorAll('.combine-view__diff-text')[line]!.firstChild!;
+  // Lines that are there whatever is drawn.
+  const other = document.body.appendChild(document.createElement('div'));
+  other.className = 'combine-view__diff-lines';
+  other.innerHTML = '<p>from</p><p>second</p>';
+  const [from, second] = [...other.children].map((each) => each.firstChild!);
+  const selection = document.getSelection()!;
+  const at = (type: 'mouseDown' | 'mouseMove', to: Node) => {
+    document.caretPositionFromPoint = () => ({ offsetNode: to, offset: 2 }) as unknown as CaretPosition;
+    fireEvent[type](to.parentElement!, { shiftKey: type === 'mouseDown', button: 0, buttons: 1 });
+  };
+  selection.collapse(from!, 0);
+  at('mouseDown', text(1));
+  at('mouseMove', second!);
+  expect(selection.focusNode).toBe(second);
+  if (ending === 'another press') fireEvent.mouseDown(header(0), { button: 0, buttons: 1 });
+  else if (ending === 'the last diff going') drawn.unmount();
+  else fireEvent.blur(window);
+  at('mouseMove', from!);
+  expect(selection.focusNode).toBe(second);
+  delete (document as { caretPositionFromPoint?: unknown }).caretPositionFromPoint;
+  selection.removeAllRanges();
+  other.remove();
+});
+
 it('38: goes between a file and its lines by Tab without scrolling, and leaves the other stops to the browser', () => {
   laid();
   const section = { node: 'list', item: { node: 'section', title: '/path', collapsible: true, children: [FILE] } };

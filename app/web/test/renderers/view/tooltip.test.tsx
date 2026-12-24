@@ -745,3 +745,50 @@ describe('placeViewTooltip', () => {
     expect(placeViewTooltip({ left: 0, top: 5, bottom: 295 }, size, view).top).toBe(4);
   });
 });
+
+describe('a newer draw of a list with the focus', () => {
+  const paths = ['a', 'b'];
+  const focused = new Map();
+  // Another View is there throughout, as the newer one is in a panel, which prepares it hidden.
+  const draw = (result: number) => (
+    <>
+      <View key={result} view={{ node: 'list', item: { node: 'text', value: '/t', tooltip: '/t' } }} nowMs={0} zone={0}
+        records={paths.map((t) => ({ t }))} sites={{ site: () => undefined, keyAt: (at) => paths[Number(at.slice(1))]!, focused }} />
+      <View key="other" view={{ node: 'text', value: 'other' }} records={[]} nowMs={0} zone={0} />
+    </>
+  );
+  const second = () => document.querySelectorAll<HTMLElement>('.combine-view__list-item')[1]!;
+
+  it('keeps a tooltip dismissed with Escape away, until the focus moves', () => {
+    geometry();
+    const drawn = render(draw(1));
+    keyboardFocus(second());
+    expect(tooltip()?.textContent).toBe('b');
+    fireEvent.keyDown(second(), { key: 'Escape' });
+    for (const result of [2, 3]) {
+      drawn.rerender(draw(result));
+      expect(document.activeElement).toBe(second());
+      expect(tooltip()).toBeNull();
+    }
+    // Nor does the pointer already on the row bring it back.
+    vi.useFakeTimers();
+    hover(second());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()).toBeNull();
+    fireEvent.keyDown(second(), { key: 'ArrowUp' });
+    expect(tooltip()?.textContent).toBe('a');
+  });
+
+  it('keeps one that is shown, and shows none for a clicked row', () => {
+    geometry();
+    const drawn = render(draw(1));
+    keyboardFocus(second());
+    drawn.rerender(draw(2));
+    expect(tooltip()?.textContent).toBe('b');
+    fireEvent.mouseDown(second());
+    fireEvent.keyDown(document.body, { key: 'Shift' });
+    drawn.rerender(draw(3));
+    expect(document.activeElement).toBe(second());
+    expect(tooltip()).toBeNull();
+  });
+});
