@@ -273,6 +273,15 @@ function paired(file: number) {
   return { path: `src/example/pairs/file-${file}.ts`, patch: ['@@ -1,120 +1,120 @@', ...body, ''].join('\n') };
 }
 
+/** A file whose endings changed: every row is a pair with a chip, short and long ones. */
+const CHIPS = {
+  path: 'docs/endings.txt',
+  patch: ['@@ -1,30 +1,30 @@', ...Array.from({ length: 30 }, (_, at) => {
+    const text = at % 3 === 1 ? Array.from({ length: 60 }, (__, word) => `word${word}`).join(' ') : `line ${at + 1}`;
+    return `-${text}\r\n+${text}`;
+  }), ''].join('\n'),
+};
+
 const PAIRS = [paired(1), paired(2), paired(3)];
 
 const layouts = (stage: ParentNode) => [...new Set(all(stage, '.combine-view__diff').map((file) => file.dataset.layout))];
@@ -305,6 +314,39 @@ async function level(wrapped: boolean): Promise<Check> {
     name: `both sides of a pair are level, wrap ${wrapped ? 'on' : 'off'}`,
     pass: rows.length > 20 && uneven.length === 0 && (wrapped ? tall > 0 : tall === 0),
     measured: { layouts: layouts(stage), rows: rows.length, tallRows: tall, uneven: uneven.slice(0, 3) },
+  };
+}
+
+/** A row with a chip has the columns of any other, and its code ends where the chip starts. */
+async function chips(wrapped: boolean): Promise<Check> {
+  const stage = await show(BARE, [CHIPS], false, WIDE);
+  if (wrapped) await toggleWrap(stage);
+  const box = (row: HTMLElement, part: string) => one(row, part).getBoundingClientRect();
+  const side = (row: HTMLElement, name: string) => box(row, `.combine-view__diff-code[data-side="${name}"]`);
+  const bad: unknown[] = [];
+  const rows = all(fileRow(stage, 0), '.combine-view__diff-row');
+  for (const row of rows) {
+    const [old, next, chip] = [side(row, 'old'), side(row, 'new'), box(row, '.combine-view__diff-chip')];
+    const height = row.getBoundingClientRect().height;
+    const code = one(row, '.combine-view__diff-code[data-side="new"]');
+    const end = next.right - parseFloat(getComputedStyle(code).paddingRight);
+    // Wrapped, the chip holds a place on the first line only; unwrapped, the code is cut before it.
+    const textOf = (name: string) => one(row, `.combine-view__diff-code[data-side="${name}"] > .combine-view__diff-text`);
+    const range = document.createRange();
+    range.selectNodeContents(textOf('new'));
+    const covered = wrapped && [...range.getClientRects()]
+      .some((text) => text.top < chip.bottom - 0.5 && text.right > chip.left + 0.5);
+    const room = wrapped ? 0 : chip.left - end;
+    if (!near(next.right, row.getBoundingClientRect().right) || !near(next.width, old.width) || !near(old.top, next.top)
+      || covered || room < 0 || chip.right > next.right + 0.5 || chip.height > 18.5
+      || (wrapped ? height > textOf('old').getBoundingClientRect().height + 18.5 : height > 18.5)) {
+      bad.push({ old, next, chip, height, room });
+    }
+  }
+  return {
+    name: `rows with a chip keep their columns, wrap ${wrapped ? 'on' : 'off'}`,
+    pass: rows.length > 20 && bad.length === 0,
+    measured: { layouts: layouts(stage), rows: rows.length, bad: bad.slice(0, 3) },
   };
 }
 
@@ -1097,7 +1139,7 @@ async function run() {
     ancestors, columns, heights, copy, sideways, fold, modal,
     () => foldAllFromHeader('fold one file from under its header, then all: the file stays at the top', true),
     () => foldAllFromHeader('fold all with a header exactly at the top: the file stays at the top', false),
-    () => level(false), () => level(true), () => kept(false), () => kept(true),
+    () => level(false), () => chips(false), () => level(true), () => chips(true), () => kept(false), () => kept(true),
     () => together(WIDE), () => together(NARROW), stripFocus, windowWidth,
     () => openAbove(4, 0, 'press'), () => openAbove(2, 36, 'press'),
     () => openAbove(4, 0, 'Right'), () => openAbove(2, 36, 'Right'), moreAtTheButton, pixels,

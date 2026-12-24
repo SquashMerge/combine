@@ -183,6 +183,7 @@
 
 /* A focused line stays clear of the header above and the sideways strip below. */
 .combine-view__diff-row {
+  --chip: 0px;
   scroll-margin-block: 28px 10px;
 }
 
@@ -298,6 +299,19 @@
   grid-column: 6;
   justify-self: end;
   align-self: start;
+  /* The lines' font, so the room left for it can be counted in its own characters. */
+  font-family: var(--font-mono);
+}
+
+/* The chip shares the new side's column, so the code there is placed by name, ends where the chip
+   starts and, scrolled, is cut there: the cell's own overflow reaches under it. */
+.combine-view__diff[data-layout="two"] .combine-view__diff-row > [data-side="new"].combine-view__diff-code {
+  grid-column: 6;
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row[style*="--chip"] > [data-side="new"].combine-view__diff-code {
+  padding-inline-end: var(--chip);
+  clip-path: inset(0 var(--chip) 0 0);
 }
 
 .combine-view__diff[data-layout="two"] .combine-view__diff-row > .combine-view__diff-code:only-child {
@@ -370,6 +384,19 @@
   display: block;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+/* Wrapped, only the first line has to end before the chip: a float there holds its place. */
+.combine-view__diff[data-wrap][data-layout="two"] .combine-view__diff-row[style*="--chip"] > [data-side="new"].combine-view__diff-code {
+  padding-inline-end: 4px;
+  clip-path: none;
+}
+
+.combine-view__diff[data-wrap][data-layout="two"] .combine-view__diff-row[style*="--chip"] > [data-side="new"].combine-view__diff-code::before {
+  content: "";
+  float: right;
+  inline-size: calc(var(--chip) - 4px);
+  block-size: 18px;
 }
 
 .combine-view__diff-fold {
@@ -597,6 +624,18 @@
 
 .combine-view__list-item[data-file]:is([aria-current="true"], [tabindex="0"]) .combine-view__diff-header {
   box-shadow: inset 2px 0 0 var(--lavender);
+}
+
+/* A file's row shows its focus on the header, which would cover the row's own outline. Clear, not
+   removed, so that forced colours still draw it. */
+.combine-view__list-item[data-file]:focus-visible {
+  outline-color: transparent;
+}
+
+.combine-view__list-item[data-file]:focus-visible .combine-view__diff-header,
+.combine-view__list-item[data-file]:focus-visible .combine-view__diff:not([data-path]) {
+  outline: 2px solid var(--lavender);
+  outline-offset: -2px;
 }
 
 .combine-view__diff-node:focus-visible,
