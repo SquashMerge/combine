@@ -7,7 +7,7 @@ import {
   compareDecimalU64,
   parseDecimalU64,
 } from './ids';
-import { PANEL_VIEW_KEY } from './panelView';
+import { PANEL_VIEW_KEY, withoutFolds } from './panelView';
 import type { JsonObject } from './records';
 
 /**
@@ -309,8 +309,13 @@ export function withBoundedPanelView(
   value: JsonObject | null,
 ): ClientSpaceState {
   const next = withPanelView(state, panelId, PANEL_VIEW_KEY, value);
-  if (value === null || storedBytes({ ...host, spaces: dictWith(host.spaces, path, next) }) <= VIEW_FILE_MAX_BYTES) {
-    return next;
+  const fits = (space: ClientSpaceState) =>
+    storedBytes({ ...host, spaces: dictWith(host.spaces, path, space) }) <= VIEW_FILE_MAX_BYTES;
+  if (value === null || fits(next)) return next;
+  const shorter = withoutFolds(value);
+  if (shorter !== null && shorter !== value) {
+    const without = withPanelView(state, panelId, PANEL_VIEW_KEY, shorter);
+    if (fits(without)) return without;
   }
   return withPanelView(state, panelId, PANEL_VIEW_KEY, null);
 }

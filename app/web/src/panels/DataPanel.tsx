@@ -14,6 +14,7 @@ import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession, type TableToolbarSlot } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
+import { fillsPanel } from '../renderers/view/diffList';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
 import { STATE_KEY } from '../renderers/view/schema';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
@@ -1137,7 +1138,8 @@ function DataPanelInstance({
   const lines = view.content && emitProblem?.isLive() === true
     ? [...view.lines, { text: `Couldn't emit the event: ${emitProblem.message}`, alert: true }] : view.lines;
   return (
-    <section className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}>
+    <section className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}
+      data-fill={view.content && shown != null && fillsPanel(shown.kind.definition.view) ? 'true' : undefined}>
       {view.word !== null && !onTable && (
         <p className="data-panel-header">
           <StateGlyph shape={view.glyph} />
@@ -1228,7 +1230,6 @@ function DataPanelInstance({
           paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
             ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
           sites={sitesOf(draw.kind.hash)}
-          privateView={privateView}
         />
       ))}
       <div

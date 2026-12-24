@@ -1,16 +1,23 @@
-import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { emptySite, resolvePlace, scrollCause, selectionReveal, withKeptTop } from '../../model/panelView';
-import type { RowPlace } from '../../model/panelView';
+import type { DiffView, LinePlace, RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
-import type { BoundItem, BoundNode } from './binder';
+import type { BoundDiff, BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
+import { useCopiedList } from './diffCopy';
+import {
+  columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, lastLine,
+  lineOnScreen, nearWindow, offsetWithin, openSteps, parsedFile, RENAME_HEADER_HEIGHT, stepsFor, useSelectionEnds,
+} from './diffList';
+import type { DiffFolds, DiffRowValue, Near, Reading } from './diffList';
 import { isPiece, pieceKey } from './pieces';
 import { useViewTooltipOn } from './tooltip';
 import {
   claimViewEvent, dispatchViewEvent, offersRowDetail, plainViewKey, registerViewRows, updateViewVisibility, useViewBoundary, useViewEvents,
   useVisibilitySite, viewElementIsLive, viewPointerTrigger, ViewBindingContext, ViewInteractionContext,
 } from './viewEvents';
+import { normalizeViewKey } from './viewInteraction';
 import type { SelectionValue } from './viewInteraction';
 import { ViewSitesContext } from './viewSites';
 
@@ -30,7 +37,8 @@ function shows(node: BoundNode): unknown {
     case 'list': return [node.node, node.items.map(({ item }) => shows(item))];
     case 'table': return [node.node, node.columns.map(({ label }) => label),
       node.rows.map(({ cells }) => cells.map(shows))];
-    case 'diff': return ['diff', node.patch, node.truncated === true];
+    case 'diff': return ['diff', node.patch, node.truncated === true, node.path, node.old_path, node.status,
+      node.additions, node.deletions, node.binary === true];
     default: return [node.node, node.text];
   }
 }
@@ -53,6 +61,8 @@ function rowAt(offsets: readonly number[], top: number): number {
 
 interface Geometry {
   width: number;
+  /** The border-box width, which a scrollbar doesn't change. */
+  frame: number;
   height: number;
   top: number;
   measured: ReadonlyMap<string, { key: string; height: number }>;
@@ -61,7 +71,7 @@ interface Geometry {
 function useGeometry(
   viewport: { current: HTMLDivElement | null }, keys: ReadonlyMap<string, string>,
 ) {
-  const [geometry, setGeometry] = useState<Geometry>({ width: 0, height: 0, top: 0, measured: new Map() });
+  const [geometry, setGeometry] = useState<Geometry>({ width: 0, frame: 0, height: 0, top: 0, measured: new Map() });
   const observer = useRef<ResizeObserver | null>(null);
   const observed = useRef(new Set<Element>());
   const measure = useRef<() => void>(() => {});
@@ -71,6 +81,7 @@ function useGeometry(
       const host = viewport.current;
       if (host === null) return;
       const { clientWidth: width, clientHeight: height, scrollTop: top } = host;
+      const frame = host.offsetWidth || width;
       const boxes = new Map<string, { key: string; height: number }>();
       if (observer.current !== null && width > 0 && height > 0) {
         for (const row of observed.current) {
@@ -98,8 +109,10 @@ function useGeometry(
           }
         }
         const knownWidth = width || old.width;
-        if (measured === undefined && old.width === knownWidth && old.height === height && old.top === top) return old;
-        return { width: knownWidth, height, top, measured: measured ?? old.measured };
+        const knownFrame = frame || old.frame;
+        if (measured === undefined && old.width === knownWidth && old.frame === knownFrame && old.height === height
+          && old.top === top) return old;
+        return { width: knownWidth, frame: knownFrame, height, top, measured: measured ?? old.measured };
       });
     };
   }, [keys, viewport]);
@@ -148,7 +161,19 @@ function reveal(offsets: readonly number[], index: number, top: number, height: 
   return Math.max(Math.min(start, end), Math.min(top, Math.max(start, end)));
 }
 
-function ListRow({ item, record, index, count, active, selected, top, children }: {
+/** What a row of a list that draws diffs passes down to them. */
+interface RowDiffs {
+  width: number | null;
+  near: Near | null;
+  folds: DiffFolds;
+  setSteps: DiffRowValue['setSteps'];
+  sideways: Map<string, number>;
+  wrap: boolean;
+  reading: DiffRowValue['reading'];
+  movedSideways: DiffRowValue['movedSideways'];
+}
+
+function ListRow({ item, record, index, count, active, selected, top, diffs, file, folded, children }: {
   item: BoundItem;
   record: unknown;
   index: number;
@@ -156,6 +181,10 @@ function ListRow({ item, record, index, count, active, selected, top, children }
   active: boolean;
   selected: boolean;
   top: number;
+  diffs: RowDiffs | undefined;
+  /** The diff this row draws alone, when it has a path to be named by. */
+  file: BoundDiff | undefined;
+  folded: boolean;
   children: ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
@@ -163,6 +192,18 @@ function ListRow({ item, record, index, count, active, selected, top, children }
   const visibility = useVisibilitySite();
   useViewTooltipOn(row, () => item.item.tooltip ?? '');
   useLayoutEffect(() => { updateViewVisibility(visibility, row.current, item.on, interaction, record); });
+  const { width, near, folds, setSteps, sideways, wrap, reading, movedSideways } = diffs ?? {};
+  const from = near?.from;
+  const to = near?.to;
+  const fileRow = file !== undefined;
+  // Replaced only when something a diff draws from changes, so most scrolling redraws no file.
+  const context = useMemo((): DiffRowValue | undefined => (
+    width === undefined || folds === undefined || setSteps === undefined || sideways === undefined
+      || wrap === undefined || reading === undefined || movedSideways === undefined ? undefined : {
+      active, fileRow, width, folds, setSteps, sideways, wrap, reading, movedSideways,
+      near: from === undefined || to === undefined ? null : { from, to },
+    }
+  ), [active, fileRow, width, from, to, folds, setSteps, sideways, wrap, reading, movedSideways]);
   return (
     <li
       ref={row}
@@ -176,11 +217,25 @@ function ListRow({ item, record, index, count, active, selected, top, children }
       aria-current={selected ? 'true' : undefined}
       tabIndex={active ? 0 : -1}
       style={{ top }}
+      data-file={file === undefined ? undefined : 'true'}
+      aria-label={file === undefined ? undefined : fileLabel(file, folded)}
     >
-      <ViewBindingContext.Provider value={record}>{children}</ViewBindingContext.Provider>
+      <ViewBindingContext.Provider value={record}>
+        <DiffRowContext.Provider value={context}>{children}</DiffRowContext.Provider>
+      </ViewBindingContext.Provider>
     </li>
   );
 }
+
+/** The key a diff's folds, sideways offset and reading line are kept under. */
+const diffKey = (diff: { node: BoundDiff; path: string }) => diff.node.path || diff.path;
+
+const foldsFrom = (kept: DiffView | undefined): DiffFolds => ({
+  ...(kept?.all === undefined ? {} : { all: kept.all }),
+  files: new Map(kept?.folds),
+});
+
+const linePlace = ({ id, side, n, section, offset }: LinePlace): LinePlace => ({ id, side, n, section, offset });
 
 export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd }: {
   /** The list's node path in the View, which names what the panel keeps for it. */
@@ -196,17 +251,41 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const selection = interaction?.selection;
   const viewport = useViewBoundary<HTMLDivElement>();
   useViewTooltipOn(viewport, () => tooltip ?? '');
-  const keys = useMemo(() => new Map(items.map(({ at, item }) => [at, JSON.stringify(shows(item))])), [items]);
+  const diffs = useMemo(
+    () => items.map(({ item }, index) => diffsIn(item, `${path}/items/${index}/item`)), [items, path],
+  );
+  const drawsDiffs = diffs.some((found) => found.length > 0);
+  const files = useMemo(() => items.map(({ item }) => fileNodeOf(item)), [items]);
+  /** A root list of files fills its panel, under a toolbar. */
+  const fill = path === '' && items.length > 0 && files.every((file) => file !== null);
+  const context = useContext(ViewSitesContext);
+  // A list inside a list item keeps nothing: its path names a row by its position.
+  const memory = path.includes('/items/') ? undefined : context?.sites.site(path);
+  // Folds and wrap are stored for a list that fills its panel; elsewhere they last while it is mounted.
+  const [folds, setFolds] = useState(() => foldsFrom(memory?.read()?.diff));
+  const [wrap, setWrap] = useState(() => memory?.read()?.diff?.wrap === true);
+  const [sideways] = useState(() => new Map<string, number>());
+  /** The line in sight, held where it is while heights change. */
+  const reading = useRef<Reading | null>(null);
+  /** The line wasn't mounted when it was to be held, so it is held at the next draw too. */
+  const owed = useRef(false);
+  const keys = useMemo(() => new Map(items.map(({ at, item }, index) => {
+    const steps = diffs[index]!.map((diff) => openSteps(folds, diffKey(diff), diff.node));
+    return [at, JSON.stringify(steps.length === 0 ? shows(item) : [shows(item), steps, wrap])];
+  })), [items, diffs, folds, wrap]);
   const positions = useMemo(() => new Map(items.map(({ at }, index) => [at, index])), [items]);
   const { geometry, measureAttached, readViewport } = useGeometry(viewport, keys);
   const offsets = useMemo(() => {
     const next = [0];
-    for (const { at } of items) {
+    items.forEach(({ at }, index) => {
       const box = geometry.measured.get(at);
-      next.push(next[next.length - 1]! + (box !== undefined && box.key === keys.get(at) ? box.height : ESTIMATE));
-    }
+      const file = files[index];
+      next.push(next[index]! + (box !== undefined && box.key === keys.get(at) ? box.height
+        : file == null ? ESTIMATE : estimateHeight(file, openSteps(folds, file.path || diffs[index]![0]!.path, file),
+          geometry.frame)));
+    });
     return next;
-  }, [geometry.measured, items, keys]);
+  }, [geometry.measured, geometry.frame, items, keys, files, diffs, folds]);
   const selected = useMemo(
     () => items.findIndex(({ at }) => matchesViewSelection(records, selection, at)), [items, records, selection],
   );
@@ -219,10 +298,13 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const to = Math.min(items.length, geometry.height === 0 ? UNMEASURED_ROWS
     : lowerBound(offsets, top + geometry.height) + OVERSCAN);
   const mounted = Array.from({ length: to - from }, (_, index) => from + index);
-  if (items.length > 0 && (activeIndex < from || activeIndex >= to)) {
-    mounted.push(activeIndex);
-    mounted.sort((a, b) => a - b);
+  // Rows outside the window that stay mounted: the active one, and those holding a selection's ends.
+  const held = useSelectionEnds(viewport, 'data-view-index', drawsDiffs);
+  useCopiedList(viewport, items);
+  for (const index of [activeIndex, ...held]) {
+    if (index < items.length && (index < from || index >= to) && !mounted.includes(index)) mounted.push(index);
   }
+  mounted.sort((a, b) => a - b);
   const drawnItems = mounted.map((index) => ({ index, child: drawItem(items[index]!.item, index) }));
   // DrawNode already names a child by the View path, not by its position in the DOM.
   // Remove the variable item segment to recover the same collection site in later draws.
@@ -241,9 +323,6 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   } | null>(null);
   const finishRestore = useRef(() => {});
   const heldReveals = useRef(0);
-  const context = useContext(ViewSitesContext);
-  // A list inside a list item keeps nothing: its path names a row by its position.
-  const memory = path.includes('/items/') ? undefined : context?.sites.site(path);
   const rowKeys = useMemo(
     () => items.map(({ at }) => context?.root === path ? context.sites.keyAt(at) : null), [items, context, path],
   );
@@ -268,11 +347,80 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     };
   });
   /** The row placed at a kept offset, held there until the user or a new input moves the list. */
-  const hold = useRef<{ at: string; offset: number } | null>(null);
+  const hold = useRef<{ at: string; offset: number; line?: LinePlace | undefined; left?: number } | null>(null);
   const previous = useRef<{
     offsets: number[]; items: readonly BoundItem[]; height: number; rowKeys: readonly (string | null)[];
     selected: number; selection: typeof selection; records: typeof records;
   } | null>(null);
+
+  /** A row to put back under the top edge once its height has changed, this far into it. */
+  const pinned = useRef<{ at: string; delta: number } | null>(null);
+  const changeSteps = useRef<DiffRowValue['setSteps']>(() => {});
+  const setSteps = useCallback<DiffRowValue['setSteps']>(
+    (key, steps, file) => changeSteps.current(key, steps, file), [],
+  );
+  const stripMoved = useRef<DiffRowValue['movedSideways']>(() => {});
+  const movedSideways = useCallback(() => stripMoved.current(), []);
+
+  /** A file folded with its header at the top edge, stuck there or not, keeps it there. */
+  function pinStuck(index: number, file: HTMLElement): void {
+    const host = viewport.current;
+    const row = file.closest('li');
+    const at = items[index]?.at;
+    if (host === null || row === null || at === undefined) return;
+    const delta = offsetWithin(file, row);
+    if (host.scrollTop >= offsets[index]! + delta) pinned.current = { at, delta };
+  }
+
+  function folding(): void {
+    hold.current = null;
+    keyboardReveal.current = null;
+    act();
+  }
+
+  /** Stores the folds that differ from how a file starts, and the wrap. */
+  function keepDiffs(next: DiffFolds, wrapped: boolean): void {
+    if (!fill || memory === undefined) return;
+    const base: DiffFolds = { ...next, files: new Map() };
+    const nodes = new Map(diffs.flat().map((diff) => [diffKey(diff), diff.node]));
+    const kept = [...next.files].filter(([key, steps]) => {
+      const node = nodes.get(key);
+      return node === undefined || steps !== openSteps(base, key, node);
+    });
+    const diff: DiffView = {
+      ...(wrapped ? { wrap: true as const } : {}),
+      ...(next.all === undefined ? {} : { all: next.all }),
+      ...(kept.length === 0 ? {} : { folds: kept }),
+    };
+    const { diff: _old, ...site } = memory.read() ?? emptySite();
+    memory.write(Object.keys(diff).length === 0 ? site : { ...site, diff }, null);
+  }
+
+  function toggleWrap(): void {
+    folding();
+    setWrap(!wrap);
+    keepDiffs(folds, !wrap);
+  }
+
+  const anyOpen = diffs.some((found) => found.some(({ node }) => node.path && openSteps(folds, node.path, node) > 0));
+
+  function foldAll(): void {
+    const host = viewport.current;
+    if (host === null) return;
+    folding();
+    // The first visible file stays: its header at the top, or as much of its title as was in view.
+    const first = rowAt(offsets, host.scrollTop);
+    const row = host.querySelector<HTMLElement>(`:scope > ul > li[data-view-index="${first}"]`);
+    const file = row?.querySelector<HTMLElement>('.combine-view__diff');
+    const at = items[first]?.at;
+    if (row && file && at !== undefined) {
+      pinned.current = { at, delta: Math.min(offsetWithin(file, row), Math.max(0, host.scrollTop - offsets[first]!)) };
+    }
+    const next: DiffFolds = { all: anyOpen ? 'folded' : 'open', files: new Map() };
+    reading.current = null;
+    setFolds(next);
+    keepDiffs(next, wrap);
+  }
 
   function adopt(index: number): void {
     const at = items[index]?.at;
@@ -302,7 +450,40 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
 
   const contentHeight = (host: HTMLElement) => Math.max(total, host.scrollHeight);
 
-  /** The row being read, as last laid out: the selected row if it is in view, else the first with a key. */
+  /**
+   * A drawn row of a list of diffs isn't the height it is placed by: it has just mounted more, and
+   * may overlap the next until it is measured. No line is read off the screen then.
+   */
+  function unmeasured(): boolean {
+    const host = viewport.current;
+    const drawn = previous.current;
+    if (!drawsDiffs || host === null || drawn === null || typeof ResizeObserver === 'undefined') return false;
+    return [...host.querySelectorAll<HTMLElement>(':scope > ul > li')].some((row) => {
+      const index = Number(row.dataset.viewIndex);
+      const height = row.getBoundingClientRect().height;
+      return height > 0 && index < items.length
+        && Math.abs(Math.max(ESTIMATE, height) - (offsets[index + 1]! - offsets[index]!)) > 0.5;
+    });
+  }
+
+  /** The first line in sight and the row it is in. None at the very top, which stays the top. */
+  function lineInSight(): Reading | null {
+    const host = viewport.current;
+    if (!drawsDiffs || host === null || previous.current === null || host.scrollTop < 1 || unmeasured()) return null;
+    const { top, height } = host.getBoundingClientRect();
+    for (const row of host.querySelectorAll<HTMLElement>(':scope > ul > li')) {
+      const box = row.getBoundingClientRect();
+      if (box.bottom <= top || box.top >= top + height) continue;
+      const line = lineOnScreen(row, top, top + height);
+      if (line !== null) {
+        return { ...line, index: Number(row.dataset.viewIndex), rowOffset: box.top - top, at: host.scrollTop };
+      }
+    }
+    return null;
+  }
+
+  /** The row being read, as last laid out: the selected row if it is in view, else the first with a key. A
+   * list of diffs reads the file its first line in sight is in. */
   function onScreen(): RowPlace | null {
     const host = viewport.current;
     const drawn = previous.current;
@@ -314,9 +495,13 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const shownRows = drawn.selected !== -1 && inView(drawn.selected) ? [drawn.selected] : [];
     const first = rowAt(drawn.offsets, top);
     for (let at = first; at < drawn.items.length && inView(at); at += 1) shownRows.push(at);
-    const index = shownRows.find((at) => drawn.rowKeys[at] !== null) ?? shownRows[0] ?? first;
+    const line = lineInSight();
+    const index = line !== null && line.index < drawn.items.length ? line.index
+      : shownRows.find((at) => drawn.rowKeys[at] !== null) ?? shownRows[0] ?? first;
     return {
-      key: drawn.rowKeys[index] ?? null, index, offset: drawn.offsets[index]! - top, left: 0, order: drawn.rowKeys,
+      key: drawn.rowKeys[index] ?? null, index, offset: drawn.offsets[index]! - top, order: drawn.rowKeys,
+      left: line === null ? 0 : sideways.get(line.key) ?? 0,
+      ...(line === null ? {} : { line: linePlace(line) }),
       ...(top < 1 ? { top: true as const } : {}),
     };
   }
@@ -326,22 +511,35 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const held = hold.current;
     const index = held === null ? undefined : positions.get(held.at);
     if (held === null || index === undefined) return null;
-    return { key: rowKeys[index] ?? null, index, offset: held.offset, left: 0, order: rowKeys };
+    return {
+      key: rowKeys[index] ?? null, index, offset: held.offset, left: held.left ?? 0, order: rowKeys,
+      ...(held.line === undefined ? {} : { line: held.line }),
+    };
   }
 
   function record(place: RowPlace | null): void {
     position.spot = place;
     position.dirty = false;
-    memory?.write({ ...emptySite(), place, moved: position.moved }, null);
+    memory?.write({ ...emptySite(), ...memory.read(), place, moved: position.moved }, null);
   }
 
   /**
    * The user scrolled, pressed or clicked: what is on screen is now the position. A list returning
-   * to one is back, unless rows are still arriving around the user's row.
+   * to one is back, unless rows are still arriving around the user's row. With `keepLine`, the
+   * heights have just changed, so the line read before them stays, unless the scroll went far.
    */
-  function act(): void {
+  function act(keepLine = false): void {
     const host = viewport.current;
-    if (memory === undefined || host === null || !host.isConnected || host.clientHeight === 0) return;
+    if (host === null || !host.isConnected || host.clientHeight === 0) return;
+    // Kept by the list itself, so a list with nothing to store, as in the records modal, has it too.
+    const line = reading.current;
+    const far = line !== null && Math.abs(host.scrollTop - line.at) >= host.clientHeight;
+    if (!keepLine || line === null || far) {
+      // Unmeasured rows give no line: the one read before them stays, unless it was left behind.
+      if (!unmeasured()) reading.current = lineInSight();
+      else if (far) reading.current = null;
+    }
+    if (memory === undefined) return;
     position.moved = true;
     position.placed = true;
     if (memory.returning() && !(memory.pending() === 'arriving' && previous.current?.items.length !== 0)) memory.back();
@@ -349,9 +547,9 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   }
 
   /** Compares the scroll with where this list left it: a scroll of the user's ends a hold and is an act. */
-  function readScroll(): void {
+  function readScroll(keepLine = false): void {
     const host = viewport.current;
-    if (memory === undefined || host === null || !host.isConnected || host.clientHeight === 0) return;
+    if ((memory === undefined && !drawsDiffs) || host === null || !host.isConnected || host.clientHeight === 0) return;
     const top = host.scrollTop;
     // A browser may drop the scroll of a hidden list: what it has when it shows is no one's act.
     const cause = !position.sized ? 'clamp' : scrollCause(
@@ -363,7 +561,30 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     position.seen = top;
     if (cause === 'user') {
       hold.current = null;
-      act();
+      act(keepLine);
+    }
+  }
+
+  /**
+   * Before a file's steps change. A file whose header is in sight keeps it where it is, so no
+   * line in or below that file is held. Lines added at a button keep the line above the button,
+   * unless a line above them is being read.
+   */
+  function holdFile(index: number, key: string, more: boolean, file: HTMLElement): void {
+    const host = viewport.current;
+    const line = reading.current;
+    if (host === null) return;
+    const { top, height } = host.getBoundingClientRect();
+    if (more) {
+      if (line !== null && (line.index < index || line.key === key)) return;
+      const above = lastLine(file, top);
+      reading.current = above === null ? null : {
+        ...above, index, at: host.scrollTop,
+        rowOffset: file.closest('li')!.getBoundingClientRect().top - top,
+      };
+    } else {
+      const box = file.getBoundingClientRect();
+      if (line !== null && line.index >= index && box.bottom > top && box.top < top + height) reading.current = null;
     }
   }
 
@@ -384,21 +605,74 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (item === undefined) return;
     hold.current = null;
     if (origin === 'keyboard') adopt(next);
-    scrollTo(host, reveal(offsets, next, host.scrollTop, host.clientHeight));
+    // A click in a list of files adopts its row and leaves the reader where they are.
+    if (!fill || origin === 'keyboard') scrollTo(host, reveal(offsets, next, host.scrollTop, host.clientHeight));
     keyboardReveal.current = origin === 'keyboard' ? { at: item.at, top: host.scrollTop } : null;
     if (origin === 'keyboard') act();
     readViewport();
     focusPending.current = !focusRow(next);
   }
 
+  useLayoutEffect(() => {
+    changeSteps.current = (key, steps, file) => {
+      const row = file.closest('li');
+      if (row === null) return;
+      folding();
+      const index = Number(row.dataset.viewIndex);
+      const node = diffs[index]?.find((diff) => diffKey(diff) === key)?.node;
+      const before = node === undefined ? 0 : openSteps(folds, key, node);
+      holdFile(index, key, before > 0 && steps > before, file);
+      if (steps === 0) {
+        pinStuck(index, file);
+        if (reading.current?.key === key) reading.current = null;
+      }
+      // What is in sight after this is where the user reads, though the scroll may not move.
+      position.dirty = true;
+      const changed = new Map(folds.files);
+      // The newest fold is last, so the oldest is what a full store drops.
+      changed.delete(key);
+      const next = { ...folds, files: changed.set(key, steps) };
+      setFolds(next);
+      keepDiffs(next, wrap);
+    };
+    stripMoved.current = () => {
+      hold.current = null;
+      act();
+    };
+  });
+
+  /** Left and Right fold and unfold a file row, as Enter and Space do where the row has no click. */
+  function fileKey(event: KeyboardEvent, index: number, row: HTMLElement): boolean {
+    const item = items[index]!;
+    const file = files[index];
+    const name = normalizeViewKey(event);
+    if (file == null || !file.path || name === null || Object.hasOwn(item.on?.key ?? {}, name)) return false;
+    const steps = openSteps(folds, file.path, file);
+    const clicks = item.on?.click !== undefined || file.on?.click !== undefined;
+    const next = name === 'ArrowLeft' ? 0
+      : name === 'ArrowRight' ? Math.max(1, steps)
+      : (name === 'Enter' || name === 'Space') && !clicks ? Number(steps === 0)
+      : null;
+    if (next === null) return false;
+    typeAhead.reset();
+    claimViewEvent(event);
+    const drawn = row.querySelector<HTMLElement>('.combine-view__diff');
+    if (next !== steps && drawn !== null) setSteps(file.path, next, drawn);
+    return true;
+  }
+
   const track = useViewEvents<HTMLUListElement>((event) => {
     const list = viewport.current?.firstElementChild;
-    if (!(list instanceof HTMLElement) || interaction?.enabled() === false) return;
+    if (!(list instanceof HTMLElement)) return;
     const row = directRow(list, event.target);
     if (row === null) return;
     const index = Number(row.dataset.viewIndex);
     const item = items[index];
     if (item === undefined || item.at !== row.dataset.viewAt) return;
+    // Folding changes only what is shown, so it works on greyed content too, as the header button does.
+    if (event instanceof KeyboardEvent && event.target === row && plainViewKey(event)
+      && fileKey(event, index, row)) return;
+    if (interaction?.enabled() === false) return;
     if (event instanceof MouseEvent) {
       const trigger = viewPointerTrigger(event);
       if (trigger === null) return;
@@ -413,7 +687,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
         && row.dataset.viewAt === item.at && viewElementIsLive(row)) {
         typeAhead.reset();
         if (focusFirst) {
-          if (heldReveals.current === before && viewport.current !== null) {
+          if (!fill && heldReveals.current === before && viewport.current !== null) {
             const host = viewport.current;
             scrollTo(host, reveal(offsets, index, host.scrollTop, host.clientHeight));
             readViewport();
@@ -472,6 +746,73 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     }
   });
 
+  /**
+   * A stored line is looked for in the diff it was read in; any other starts at its top. False when
+   * the file is shown from its top instead of where the place says.
+   */
+  function restoreLine(index: number, own: boolean, place: RowPlace, restored: DiffFolds): boolean {
+    const file = files[index]!;
+    const key = diffKey(diffs[index]![0]!);
+    const { line } = place;
+    const steps = openSteps(restored, key, file);
+    // With no line there is no telling whether the file changed, so only a place in its header holds.
+    if (own && line === undefined && place.offset > -RENAME_HEADER_HEIGHT) return true;
+    if (!own || line === undefined || steps === 0 || parsedFile(file).id !== line.id) {
+      reading.current = null;
+      hold.current!.offset = 0;
+      return false;
+    }
+    reading.current = { ...line, key, index, rowOffset: place.offset, at: viewport.current!.scrollTop };
+    hold.current = { ...hold.current!, line, left: place.left };
+    sideways.set(key, place.left);
+    // A file already drawn has read its strip before this; one drawn later reads the map.
+    const strip = viewport.current!.querySelector<HTMLElement>(
+      `:scope > ul > li[data-view-index="${index}"] .combine-view__diff-scroll`,
+    );
+    if (strip !== null) strip.scrollLeft = place.left;
+    return true;
+  }
+
+  /**
+   * The scroll that puts the line being read back where it was, less what was scrolled since it
+   * was read. A file whose diff changed, or that is gone, is shown from its top. `restored` are the
+   * folds as this draw leaves them.
+   */
+  function holdLine(host: HTMLElement, top: number, refreshed: boolean, restored: DiffFolds): number {
+    const line = reading.current;
+    owed.current = false;
+    if (line === null || geometry.height === 0 || items.length === 0) return top;
+    // A browser clamping to shorter content isn't a scroll of anyone's.
+    const end = contentHeight(host) - host.clientHeight;
+    const scrolled = host.scrollTop < line.at && Math.abs(host.scrollTop - end) <= 1 ? 0 : host.scrollTop - line.at;
+    line.offset -= scrolled;
+    line.rowOffset -= scrolled;
+    line.at = host.scrollTop;
+    // Its own row first: a custom View can list one path twice.
+    const drawsIt = (found: typeof diffs[number] | undefined) => found?.some((diff) => diffKey(diff) === line.key) === true;
+    const index = drawsIt(diffs[line.index]) ? line.index : diffs.findIndex(drawsIt);
+    const gone = () => {
+      reading.current = null;
+      hold.current = null;
+      return offsets[Math.min(index === -1 ? line.index : index, items.length - 1)]!;
+    };
+    if (index === -1) return refreshed ? gone() : top;
+    const node = diffs[index]!.find((diff) => diffKey(diff) === line.key)!.node;
+    const steps = openSteps(restored, line.key, node);
+    if (refreshed && (steps === 0 || parsedFile(node).id !== line.id)) return gone();
+    if (steps === 0) return top;
+    line.index = index;
+    const row = host.querySelector(`:scope > ul > li[data-view-index="${index}"]`);
+    const width = fill ? geometry.frame : row?.querySelector<HTMLElement>('.combine-view__diff')?.offsetWidth ?? 0;
+    const needed = stepsFor(node, line, columnsAt(width));
+    if (needed > steps) setFolds({ ...restored, files: new Map(restored.files).set(line.key, needed) });
+    const element = row === null ? null : findLine(row, line.key, line);
+    owed.current = element === null;
+    if (element === null) return refreshed ? offsets[index]! - line.rowOffset : top;
+    const moved = element.getBoundingClientRect().top - host.getBoundingClientRect().top - line.offset;
+    return Math.abs(moved) < 1 ? host.scrollTop : host.scrollTop + moved;
+  }
+
   useLayoutEffect(() => {
     const host = viewport.current;
     if (host === null) return;
@@ -480,15 +821,28 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       memory.leave();
       position.sized = false;
     }
-    readScroll();
+    const refreshed = before !== null && before.records !== records;
+    /** Rows, their heights or the panel changed; any other draw is a scroll, or nothing. */
+    const changed = refreshed
+      || (before !== null && (before.offsets !== offsets || before.height !== geometry.height));
+    const loose = unmeasured();
+    readScroll(changed || loose);
     const returning = memory?.returning() === true;
     const returned = memory?.returned() === true;
+    /** The folds to restore a line by: late stored ones aren't drawn yet. */
+    let drawnFolds = folds;
     // What the user moved is what the memory holds, moved here or in the records modal. A list
     // returning takes it, and one handed a new sites object, which brings stored state that arrived
     // late.
     if (returning || position.seeded !== context?.sites) {
+      const late = position.seeded !== context?.sites;
       position.seeded = context?.sites;
       const now = memory?.read();
+      if (late && now?.diff !== undefined) {
+        drawnFolds = foldsFrom(now.diff);
+        setFolds(drawnFolds);
+        setWrap(now.diff.wrap === true);
+      }
       if (now?.moved === true) {
         position.spot = now.place;
         position.moved = true;
@@ -525,6 +879,12 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const laidOut = memory !== undefined && geometry.height > 0 && host.clientHeight > 0;
     position.dirty ||= before === null || (before.rowKeys !== rowKeys && (before.items.length !== items.length
       || items.some(({ at }, index) => before.items[index]?.at !== at || before.rowKeys[index] !== rowKeys[index])));
+    /** The row a returning list found its file in, which becomes the active one. */
+    let readRow: number | undefined;
+    /** A stored line was just taken up. */
+    let restored = false;
+    /** The file arrived at is shown from its top: the stored place isn't what is on screen. */
+    let fromTop = false;
     /** The row a returning list is back at, once no more rows are arriving. */
     let arrived: ReturnType<typeof resolvePlace> = null;
     if (laidOut && items.length > 0 && !seek && position.spot !== null && (returning || !position.placed)) {
@@ -536,6 +896,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       } else if (returning || found.by !== 'index') {
         // A newer draw with only an index to go by starts as any new list does.
         hold.current = { at: items[found.index]!.at, offset: found.by === 'top' ? 0 : position.spot.offset };
+        if (files[found.index] != null && found.by !== 'top') {
+          readRow = found.index;
+          fromTop = !restoreLine(found.index, found.by === 'key', position.spot, drawnFolds);
+          restored = true;
+        }
         if (returning && pending !== 'arriving') arrived = found;
       }
     }
@@ -558,7 +923,9 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       // Rows measured above it move the held row; follow it instead of revealing the selection.
       nextTop = offsets[positions.get(held.at)!]! - held.offset;
       keyboardReveal.current = null;
-    } else if (revealHeld) {
+    } else if (revealHeld && !(fill && offsets[selected]! < nextTop + geometry.height
+      && offsets[selected + 1]! > nextTop)) {
+      // A list of files never moves for a row already in view: a file is taller than the panel.
       nextTop = reveal(offsets, selected, nextTop, geometry.height);
       keyboardReveal.current = null;
     } else if (destination !== undefined && (before?.offsets !== offsets || before.height !== geometry.height)) {
@@ -566,6 +933,15 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       // while they settle, unless the viewport has since moved away from our own scroll.
       nextTop = reveal(offsets, destination, nextTop, geometry.height);
     }
+    const pin = pinned.current;
+    pinned.current = null;
+    // A selection just shown, a key's move and a pinned header each say where the list is.
+    if (pin !== null || revealHeld || destination !== undefined) reading.current = null;
+    // Held only when something moved under it: a scroll the list didn't make is never undone.
+    const holding = changed || loose || restored || owed.current || hold.current?.line !== undefined;
+    if (holding) nextTop = holdLine(host, nextTop, refreshed, drawnFolds);
+    const pinnedIndex = pin === null ? undefined : positions.get(pin.at);
+    if (pin !== null && pinnedIndex !== undefined) nextTop = offsets[pinnedIndex]! + pin.delta;
     const scrollHeight = pageEnd == null ? total : Math.max(total, host.scrollHeight);
     nextTop = Math.max(0, Math.min(nextTop, scrollHeight - geometry.height));
     if (nextTop !== scrollTop) scrollTo(host, nextTop);
@@ -588,13 +964,24 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
         memory.back();
         // A row returned to keeps its own offset, which this height may not have let it reach.
         record(arrived.by === 'top' || position.spot === null ? onScreen()
+          : fromTop ? heldPlace()
           : { ...position.spot, key: rowKeys[arrived.index] ?? null, index: arrived.index, order: rowKeys });
-      } else if (!returning && position.dirty) {
+      } else if (!returning && position.dirty && !loose) {
         // A new selection shown is where the user now reads.
         record(freshlyShown ? onScreen() : withKeptTop(heldPlace() ?? onScreen(), memory.read()));
       }
     }
-    if (items.length > 0) adopt(activeIndex);
+    // The line is read again after any other draw, but not while a place is being held: its rows
+    // may not have settled.
+    if (hold.current === null && !loose) {
+      if (holding) reading.current ??= lineInSight();
+      else reading.current = lineInSight();
+    }
+    if (reading.current !== null) reading.current.at = host.scrollTop;
+    // A jump is recorded before the lines it lands on are mounted.
+    if (laidOut && !returning && hold.current === null && reading.current !== null && position.moved
+      && position.spot !== null && position.spot.line === undefined) record(onScreen());
+    if (items.length > 0) adopt(readRow ?? activeIndex);
     const focused = lastFocus.current;
     if (focused !== null && !host.contains(focused)) {
       lastFocus.current = null;
@@ -651,52 +1038,68 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   }, []);
 
   return (
-    <div className="combine-view__list-scroll" data-testid="view-list" data-view-rows="" ref={viewport} onScroll={(event) => {
-      if (event.target !== event.currentTarget) return;
-      readScroll();
-      if (keyboardReveal.current?.top !== event.currentTarget.scrollTop) keyboardReveal.current = null;
-      readViewport();
-    }}>
-      <ul
-        className="combine-view__list"
-        role="list"
-        ref={track}
-        style={{ height: total }}
-        onFocus={(event) => {
-          const row = directRow(event.currentTarget, event.target);
-          if (row === null) return;
-          if (event.nativeEvent.target !== row || row.dataset.viewAt !== keyboardReveal.current?.at) {
-            keyboardReveal.current = null;
-          }
-          lastFocus.current = event.target;
-          adopt(Number(row.dataset.viewIndex));
-        }}
-        onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget) && event.target.isConnected) {
-            lastFocus.current = null;
-            keyboardReveal.current = null;
-          }
-        }}
-      >
-        {drawnItems.map(({ index, child }) => {
-          const item = items[index]!;
-          return (
-            <ListRow
-              key={item.at}
-              item={item}
-              record={resolvePointer(records, item.at)}
-              index={index}
-              count={items.length}
-              selected={index === selected}
-              active={index === activeIndex}
-              top={offsets[index]!}
-            >
-              {child}
-            </ListRow>
-          );
-        })}
-      </ul>
-      {pageEnd}
-    </div>
+    <>
+      {fill && (
+        <DiffToolbar path={path} count={items.length} open={anyOpen} wrap={wrap} onWrap={toggleWrap}
+          onFoldAll={foldAll} />
+      )}
+      <div className="combine-view__list-scroll" data-testid="view-list" data-view-rows="" data-fill={fill || undefined}
+        ref={viewport} onScroll={(event) => {
+        if (event.target !== event.currentTarget) return;
+        readScroll();
+        if (keyboardReveal.current?.top !== event.currentTarget.scrollTop) keyboardReveal.current = null;
+        readViewport();
+      }}>
+        <ul
+          className="combine-view__list"
+          role="list"
+          ref={track}
+          style={{ height: total }}
+          onFocus={(event) => {
+            const row = directRow(event.currentTarget, event.target);
+            if (row === null) return;
+            if (event.nativeEvent.target !== row || row.dataset.viewAt !== keyboardReveal.current?.at) {
+              keyboardReveal.current = null;
+            }
+            lastFocus.current = event.target;
+            adopt(Number(row.dataset.viewIndex));
+          }}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget) && event.target.isConnected) {
+              lastFocus.current = null;
+              keyboardReveal.current = null;
+            }
+          }}
+        >
+          {drawnItems.map(({ index, child }) => {
+            const item = items[index]!;
+            const file = files[index];
+            const named = file?.path ? file : undefined;
+            return (
+              <ListRow
+                key={item.at}
+                item={item}
+                record={resolvePointer(records, item.at)}
+                index={index}
+                count={items.length}
+                selected={index === selected}
+                active={index === activeIndex}
+                top={offsets[index]!}
+                diffs={diffs[index]!.length === 0 ? undefined : {
+                  width: fill ? geometry.frame : null,
+                  near: nearWindow(top, geometry.height, offsets[index]!, offsets[index + 1]! - offsets[index]!),
+                  folds, setSteps, sideways, wrap, reading, movedSideways,
+                }}
+                file={named}
+                folded={named !== undefined && openSteps(folds, named.path!, named) === 0}
+              >
+                {child}
+              </ListRow>
+            );
+          })}
+        </ul>
+        {pageEnd}
+      </div>
+    </>
   );
 }

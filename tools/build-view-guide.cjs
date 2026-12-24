@@ -118,7 +118,7 @@ function renderGuide() {
       '- Use `related_ref: true` instead of `url` and `optional` for a separate Ref control. It binds the original index (0–31) of an item of `/links`, `/issue/links` or `/pull_request/links` in the first record, not a Ref value or an authored pointer. Missing Refs are omitted; malformed or unsupported Refs are inert. Only an eligible detail draw can follow the Ref, and only on a trusted click or Enter. This is not a `select` or `emit` action.',
       '- Omitted controls do not bind their `label` or `tooltip`. GitHub issue and pull request Refs require `github.com`, and Linear issue Refs require `linear.app`. Jira issue configuration and final Ref admission are checked by the daemon.',
       '- When offering both actions for an entry, use two sibling `link` pieces with distinct labels so it is clear which opens the browser and which opens the related detail.',
-      '- `diff` draws one file’s unified patch. `patch` expects a string (absent or null gives no patch text). `truncated` shows the file marker only when it resolves to boolean `true`; it is not the result’s `page.truncated`.',
+      '- `diff` draws one file’s unified patch. `patch` expects a string (absent or null gives no patch text). `truncated` shows the file marker only when it resolves to boolean `true`; it is not the result’s `page.truncated`. `path` (with `old_path`, `status`, `additions`, `deletions` and `binary`) draws the file header.',
       tooltip,
     ].filter(Boolean).join('\n'),
     '## Collections and fields',

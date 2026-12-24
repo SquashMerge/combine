@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  storedBytes,
   type ClientSpaceState,
   type ClientState,
   type LayoutTiles,
@@ -344,6 +345,20 @@ describe('the host file limit', () => {
     expect(bytes).toBeLessThanOrEqual(786_432);
     // The limit refused the entry, not something far below it.
     expect(bytes).toBeGreaterThan(786_432 - Buffer.byteLength(JSON.stringify(entry, null, 2)) * 2);
+  });
+
+  it('28: stores an entry without its folds before dropping it at the limit', () => {
+    const folds = Array.from({ length: 150 }, (_, i) => [`src/path/${i}`, 0]);
+    const entry = { version: 1, kind: 'k', sites: { '': { query: 'q', diff: { wrap: true, folds } } } };
+    const filler = { version: 1, text: 'x'.repeat(1_000) };
+    let space = stored();
+    const host = (): ClientState => ({ ...defaultClientState(), spaces: { '/work/a': space } });
+    // Fills the file until less than the folds' size is left.
+    for (let i = 0; storedBytes(host()) < 786_432 - 3_000; i += 1) space = withPanelView(space, `filled-${i}`, 'view', filler);
+    const next = withBoundedPanelView(host(), '/work/a', space, 'p1', entry);
+    expect(panelViewOf(next, 'p1', 'view')).toEqual({
+      version: 1, kind: 'k', sites: { '': { query: 'q', diff: { wrap: true } } },
+    });
   });
 
   it('removes a stored entry rather than replace it past the limit', () => {

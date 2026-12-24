@@ -102,6 +102,12 @@
   min-height: 0;
 }
 
+/* A list of files fills what the content has, and Load more stays below it. */
+.data-panel-content[data-fill]:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+
 .data-panel-content[hidden] {
   display: none;
 }

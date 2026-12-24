@@ -94,19 +94,25 @@
           {
             "at": "/0",
             "item": {
-              "node": "section",
-              "title": "src/edit.ts",
-              "collapsible": false,
-              "children": [{ "node": "diff", "patch": "@@ -1 +1 @@\n-old\n+new\n", "truncated": true }]
+              "node": "diff",
+              "patch": "@@ -1 +1 @@\n-old\n+new\n",
+              "truncated": true,
+              "path": "src/edit.ts",
+              "status": "Modified",
+              "additions": 1,
+              "deletions": 1
             }
           },
           {
             "at": "/1",
             "item": {
-              "node": "section",
-              "title": "logo.png",
-              "collapsible": false,
-              "children": [{ "node": "diff", "patch": "" }]
+              "node": "diff",
+              "patch": "",
+              "path": "logo.png",
+              "status": "Added",
+              "additions": 0,
+              "deletions": 0,
+              "binary": true
             }
           }
         ]
