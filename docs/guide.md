@@ -103,7 +103,17 @@ Combine ships six built-in starter kinds:
 | `combine@1/pr-list` | Pull request table (ID, Title, State, Author, Assignees, Checks, Review, Updated) | Sets `selected_pr` |
 | `combine@1/pr-detail` | Pull request fields, Markdown body, comments, links | Reads `selected_pr` |
 | `combine@1/checks` | Check runs table (Name, State, Subject, Finished) | Reads `selected_pr` |
-| `combine@1/diff` | Per-file unified diff with collapsible unchanged runs and local paging | Reads `selected_pr` |
+| `combine@1/diff` | Files with their changes, in one or two columns | Reads `selected_pr` |
+
+### Reading a diff
+
+Each file has a header with its path, status and line counts. It stays at the top while you read the file; click it to fold the file. Added, removed and changed lines have their own background and sign (`+`, `−`, `~`), and on a changed line the words that differ are marked. A wide panel shows old and new side by side; a narrow one shows one column.
+
+- **Long diffs:** large files start folded, and an open one shows 500 lines at a time, with a button for more.
+- **Long lines:** scroll them sideways, or turn on **Wrap long lines** in the toolbar.
+- **Copying:** select code and copy it. Line numbers and signs are left out, and in two columns you get the side you started on. A long selection holds every line between its ends, folded files too. A line starting with `⋯` stands for lines the diff doesn't have. Select-all also picks up headers and notes, and only the lines near the screen.
+- **Colour:** code is coloured by the file's type. It is added as you reach each part; extremely long lines stay plain, and code that begins partway through a comment or a string can be coloured wrongly.
+- **Coming back:** a panel showing a list of files remembers your place, what you folded and the wrap setting.
 
 ### The Plugins screen
 
@@ -323,6 +333,11 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |
 | **View tables & lists** | `Escape` | Clear the selection, where the View supports clearing it |
 | **Tables** | `Cmd+C` / `Ctrl+C` | Copy the focused row's visible columns (tab-separated) |
+| **Diffs** | `←` / `→` on a file, or `Enter` / `Space` | Fold or unfold the file |
+| **Diffs** | `Tab`, then `↓` or `↑` | Go into the file's lines |
+| **Diffs** | `↑` / `↓` / `Home` / `End` on a line | Move by line |
+| **Diffs** | `←` / `→` on a line | Scroll long lines sideways |
+| **Diffs** | `Escape` on a line | Go back to the file (a popup stays open) |
 | **Detail popup** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Switch tabs (**Detail**, **Checks**, **Diff**) |
 | **Dialogs & popups** | `Escape` | Close the active dialog, picker, palette or detail popup |
 | **Terminals (macOS)** | `Cmd+V` or `Ctrl+V` | Paste an image from the clipboard into the host terminal folder when no plain text is on the clipboard |
