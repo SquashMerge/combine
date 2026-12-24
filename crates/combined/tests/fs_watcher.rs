@@ -437,6 +437,49 @@ fn rearm_never_registers_a_path_twice() {
         assert_reported(&mut rx, &space, &workspace);
         fs::remove_dir_all(&workspace).unwrap();
         followed(&watcher, &mut rx, &space, false, "removed");
+        assert!(watcher.watched_paths().is_empty());
+    }
+}
+
+/// The production watcher again, with cycles quicker than the check and of many lengths, so a
+/// folder comes and goes at any point of a check or of an event's delivery.
+#[test]
+fn quick_cycles_end_watched_as_the_disk_is() {
+    let (_scratch, space) = scratch_space();
+    let workspace = Path::new(&space.0).join(".workspace");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let watcher = SpaceWatcher::new(tx).unwrap();
+    watcher.watch(&space).unwrap();
+    for present in [false, true] {
+        for cycle in 0..40u64 {
+            fs::create_dir(&workspace).unwrap();
+            std::thread::sleep(Duration::from_millis(cycle * 7 % 60));
+            fs::remove_dir_all(&workspace).unwrap();
+            std::thread::sleep(Duration::from_millis(cycle * 11 % 40));
+        }
+        // Seen, whatever became of the cycles, and then gone if it should be.
+        fs::create_dir(&workspace).unwrap();
+        followed_state(&watcher, &space, true, "present");
+        assert_reported(&mut rx, &space, &workspace);
+        if present {
+            assert_eq!(watcher.watched_paths(), std::slice::from_ref(&workspace));
+        } else {
+            // The arm's own report has gone out by now, so only the removal's is left to see.
+            std::thread::sleep(Duration::from_millis(100));
+            while rx.try_recv().is_ok() {}
+            fs::remove_dir_all(&workspace).unwrap();
+            followed(&watcher, &mut rx, &space, false, "removed");
+            assert!(watcher.watched_paths().is_empty());
+        }
+    }
+}
+
+/// Waits until `space`'s `.workspace/` is watched, or not, as `armed` says.
+fn followed_state(watcher: &SpaceWatcher, space: &SpaceId, armed: bool, what: &str) {
+    let deadline = Instant::now() + SOON;
+    while watcher.is_armed(space) != armed {
+        assert!(Instant::now() < deadline, "{what}: not followed");
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

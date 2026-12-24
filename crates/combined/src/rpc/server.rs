@@ -4259,6 +4259,7 @@ impl Server {
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
+        displace_held(state, |_| true);
         displace_detail(state);
         state.mcp = Some(link);
         state.management.close();
@@ -12394,6 +12395,51 @@ mod tests {
                 place(&|message| answers_related(message, 3))
                     < place(&|message| matches!(message, DaemonMessage::SelectionCleared(_)))
             );
+        }
+
+        #[tokio::test]
+        async fn details_held_by_a_reread_are_answered_before_the_connection_turns_mcp() {
+            for linked in [false, true] {
+                let (mut rig, owner, mut writer) = if linked {
+                    let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                    hold_related(&mut rig, owner, &mut writer, &source).await;
+                    (rig, owner, writer)
+                } else {
+                    let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                    click_during_reread(&mut rig, owner, &mut writer, result).await;
+                    (rig, owner, writer)
+                };
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::McpOpen(McpOpen {
+                        request: RequestId(4),
+                        caller: combine_protocol::McpCaller {
+                            terminal_id: None,
+                            terminal_socket: None,
+                            cwd: Some(rig.space.0.clone()),
+                            agent_socket: None,
+                            agent_program: None,
+                        },
+                    }),
+                ));
+                assert!(rig.server.conns[&owner].mcp.is_some());
+                assert!(rig.server.conns[&owner].detail.held.is_empty());
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                let place = |found: &dyn Fn(&DaemonMessage) -> bool| {
+                    messages.iter().position(found).expect("answered")
+                };
+                assert!(
+                    place(&|message| answers_related(message, 3))
+                        < place(&|message| matches!(message, DaemonMessage::McpOpened(_)))
+                );
+                if linked {
+                    assert_writer_error(&messages, 3, ErrorCode::InvalidRequest);
+                } else {
+                    assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+                }
+                assert!(openings(&messages).is_empty());
+            }
         }
 
         #[tokio::test]

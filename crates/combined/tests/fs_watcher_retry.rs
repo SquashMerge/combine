@@ -159,14 +159,16 @@ fn child_retries_a_failed_late_arm_under_steady_requests() {
     assert!(!watcher.is_armed(&failing));
     set_soft_limit(RAISED_LIMIT);
 
-    // Another space's `.workspace/` comes and goes faster than the retry interval.
+    // Events name another space's `.workspace/` faster than the retry interval, and each has
+    // the watcher look at it. Its mode changes: a removed one is no longer watched, so its
+    // return would bring no event.
     let workspace = Path::new(&busy.0).join(".workspace");
     let deadline = Instant::now() + RETRY * 5;
     while Instant::now() < deadline && !watcher.is_armed(&failing) {
-        let _ = fs::remove_dir_all(&workspace);
-        std::thread::sleep(Duration::from_millis(100));
-        let _ = fs::create_dir(&workspace);
-        std::thread::sleep(Duration::from_millis(100));
+        for mode in [0o700, 0o755] {
+            chmod(&workspace, mode);
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     assert!(
         watcher.is_armed(&failing),
