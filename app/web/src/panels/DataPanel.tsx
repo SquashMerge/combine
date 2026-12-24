@@ -1126,6 +1126,7 @@ function DataPanelInstance({
       kept = {
         site: (path) => sites.current?.site(hash, path),
         keyAt: (at) => rowKeys.current[Number(at.slice(1))] ?? null,
+        focused: new Map(),
         status: host,
       };
       viewSites.current.set(hash, kept);

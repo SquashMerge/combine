@@ -7,6 +7,7 @@ import type { BoundDiff, BoundNode } from './binder';
 import { CHUNK_ROWS, displayRows, isLarge, lineCount, parseDiff, STEP_ROWS, viewedMark } from './diffModel';
 import type { Columns, DiffFile, DiffLine, DisplayRow } from './diffModel';
 import { ViewSitesContext } from './viewSites';
+import type { FocusPlace } from './viewSites';
 
 export const LINE_HEIGHT = 18;
 export const HEADER_HEIGHT = 28;
@@ -77,6 +78,8 @@ export interface DiffRowValue {
   wrap: boolean;
   /** The line being read, whose chunk stays mounted. */
   reading: RefObject<Reading | null>;
+  /** Where the focus is about to go in this row, whose chunk is mounted for it. */
+  refocus: FocusPlace | undefined;
   /** A strip was scrolled, which changes what is kept of the place. */
   movedSideways(): void;
 }
@@ -134,7 +137,7 @@ export function stepsFor(node: BoundDiff, line: LinePlace, columns: Columns): nu
 
 const LINE_ROWS = '.combine-view__diff-row[data-old-line], .combine-view__diff-row[data-new-line]';
 
-function seenLine(file: HTMLElement, line: HTMLElement, hostTop: number): SeenLine | null {
+export function seenLine(file: HTMLElement, line: HTMLElement, hostTop: number): SeenLine | null {
   const { id, key } = file.dataset;
   if (!id || key === undefined) return null;
   const side = line.dataset.newLine === undefined ? 'old' : 'new';
@@ -334,6 +337,24 @@ const lineAt = (lines: HTMLElement | null, index: number) => lines
   ?.querySelector(`:scope > [data-chunk="${Math.floor(index / CHUNK_ROWS)}"]`)
   ?.children[index % CHUNK_ROWS] as HTMLElement | undefined;
 
+/** Whether the first Tab from a list's row goes into its file's lines, with no other stop between. */
+export function linesAreNext(row: Element, lines: Element): boolean {
+  return row.querySelector('button:not([tabindex="-1"]), a[href], summary, input, select, textarea, [tabindex="0"]') === lines;
+}
+
+/**
+ * Focuses what Tab would, without the browser scrolling to its start. False when it is out of
+ * sight: the browser brings it in then.
+ */
+export function tabTo(target: HTMLElement): boolean {
+  const scroller = target.closest('.combine-view__list-scroll');
+  if (scroller === null) return false;
+  const [box, view] = [target.getBoundingClientRect(), scroller.getBoundingClientRect()];
+  if (box.bottom <= view.top || box.top >= view.bottom) return false;
+  target.focus({ preventScroll: true });
+  return true;
+}
+
 /** Focus without the browser's own centring: the line's scroll margins keep it clear of the header. */
 function focusLine(line: HTMLElement): void {
   line.focus({ preventScroll: true });
@@ -419,6 +440,16 @@ export function useLineKeys({ lines, strip, shown, toRow }: {
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     const { key, target, currentTarget } = event;
+    if (key === 'Tab' && event.shiftKey && !event.defaultPrevented && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      const row = currentTarget.closest<HTMLElement>('li.combine-view__list-item');
+      const back = target !== currentTarget ? (target as Element).matches(LINE_ROWS) ? currentTarget : null
+        : row !== null && linesAreNext(row, currentTarget) ? row : null;
+      if (back !== null && tabTo(back)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
     if (event.defaultPrevented || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
       || event.nativeEvent.isComposing || !(target instanceof HTMLElement) || lines.current === null) return;
     const region = target === currentTarget;

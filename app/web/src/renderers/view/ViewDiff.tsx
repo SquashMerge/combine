@@ -397,7 +397,8 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   // Nothing is parsed until the file first comes near the viewport.
   const entered = useRef(false);
   if (!folded && near !== null && near.to > near.from && near.to > bodyTop) entered.current ||= near.from < bodyTop + estimate;
-  if (!folded && read !== null) entered.current = true;
+  const wanted = listed?.refocus?.file === key ? listed.refocus.line : undefined;
+  if (!folded && (read !== null || wanted !== undefined)) entered.current = true;
   const parse = entered.current && !folded && node.patch !== '';
   const file = useMemo(() => (parse ? parsedFile(node) : null), [parse, node]);
   const rows = useMemo(
@@ -443,12 +444,14 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     toRow: () => (alone ? body.current?.focus({ preventScroll: true }) : focusRow()),
   });
   const readAt = read !== null && shown !== null ? lineIndex(shown, read) : -1;
+  const wantedAt = wanted !== undefined && shown !== null && file?.id === wanted.id ? lineIndex(shown, wanted) : -1;
+  const wantedChunk = wantedAt < 0 ? -1 : Math.floor(wantedAt / CHUNK_ROWS);
   const readChunk = readAt < 0 ? -1 : Math.floor(readAt / CHUNK_ROWS);
 
   const content: ReactElement[] = [];
   let gap = 0;
   chunks.forEach((chunk, index) => {
-    const mounted = index === readChunk || keys.chunks.includes(index) || held.includes(index) || (near !== null && near.to > near.from
+    const mounted = index === readChunk || index === wantedChunk || keys.chunks.includes(index) || held.includes(index) || (near !== null && near.to > near.from
       && chunk.top < near.to - bodyTop && chunk.top + chunk.height > near.from - bodyTop);
     if (!mounted) {
       gap += chunk.height;

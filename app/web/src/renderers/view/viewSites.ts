@@ -1,6 +1,19 @@
 import { createContext } from 'react';
-import type { SiteAccess } from '../../model/panelView';
+import type { LinePlace, SiteAccess } from '../../model/panelView';
 import type { TableToolbarSlot } from '../../model/tableSession';
+
+/** Where the focus was in a list that a newer draw replaces. */
+export interface FocusPlace {
+  /** The row's key, its first diff's or the focused one's, and its position where it has neither. */
+  key: string | null;
+  file: string | undefined;
+  index: number;
+  /** On the lines' region, and the line in it. */
+  lines: boolean;
+  line: LinePlace | undefined;
+  /** On this row of the file tree instead. */
+  tree: string | undefined;
+}
 
 /** What the panel drawing a View keeps for its tables and lists across its draws. */
 export interface ViewSites {
@@ -8,6 +21,8 @@ export interface ViewSites {
   site(path: string): SiteAccess | undefined;
   /** The key of the panel record drawn at this pointer. */
   keyAt(at: string): string | null;
+  /** Where the focus was in the lists this draw replaces, by node path. Emptied once it is drawn. */
+  focused?: Map<string, FocusPlace>;
   /** The panel's status slot, for the table that draws the panel's records. */
   status?: TableToolbarSlot;
 }

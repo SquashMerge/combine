@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { View } from '../../../src/renderers/view/View';
-import type { ViewSites } from '../../../src/renderers/view/viewSites';
+import type { FocusPlace, ViewSites } from '../../../src/renderers/view/viewSites';
 import { forgetPanelView, PanelSites } from '../../../src/panels/panelViewMemory';
 import type { HostId } from '../../../src/model/ids';
+import { emptySite } from '../../../src/model/panelView';
 import { diffBox, geometry } from '../../support/viewGeometry';
 
 const FILE = { node: 'diff', patch: '/patch', path: '/path' };
@@ -413,6 +414,55 @@ it.each([
   expect(parseFloat(row(0).style.top) - viewport().scrollTop).toBe(expected);
 });
 
+it('13: never pulls back a scroll of one pixel after a stored place with no line', () => {
+  const sized = sizes();
+  const first = remembered(files(40, 4));
+  const drawn = first.draw();
+  settle(sized);
+  const folds = Array.from({ length: 40 }, (_, index) => [`src/file-${index}.ts`, 0] as const);
+  scroll(parseFloat(row(3).style.top) + 10);
+  const left = first.site().read()!;
+  const { line: _line, ...place } = left.place!;
+  drawn.unmount();
+  first.site().write({ ...left, diff: { folds }, place: { ...place, key: 'src/file-3.ts', index: 3, offset: -10 } }, null);
+  first.draw();
+  settle(sized);
+  scroll(viewport().scrollTop);
+  let at = viewport().scrollTop;
+  expect(at).toBe(3 * 28 + 10);
+  for (const by of [1, 1, 1, -1, -1]) {
+    at += by;
+    scroll(viewport().scrollTop + by);
+    settle(sized);
+    expect(viewport().scrollTop).toBe(at);
+  }
+});
+
+it('4: keeps the line when its rows move further than what is mounted near the screen', () => {
+  const sized = sizes(NARROW);
+  // One block of 400 changed pairs: 800 rows in one column, 400 in two.
+  const numbered = (sign: string) => Array.from({ length: 400 }, (_, i) => `${sign}text ${i + 1}`);
+  const block = { path: 'src/block.ts', patch: ['index 1111111..2222222 100644', '@@ -1,400 +1,400 @@',
+    ...numbered('-'), ...numbered('+'), ''].join('\n') };
+  render(show([block, file(1)]));
+  settle(sized);
+  fireEvent.click(header(0).querySelector('button')!);
+  settle(sized);
+  fireEvent.click(row(0).querySelector('.combine-view__diff-more')!);
+  settle(sized);
+  for (let pass = 0; pass < 3; pass += 1) {
+    scroll(28 + 500 * 18 - 28);
+    settle(sized);
+  }
+  const at = offsetOf(lineAt(0, 101));
+  expect(at).toBe(28);
+  // Line 101 goes from row 500 to row 100, five screens up, whose block isn't near the old place.
+  widen(sized, WIDE);
+  expect(offsetOf(lineAt(0, 101))).toBe(at);
+  widen(sized, NARROW);
+  expect(offsetOf(lineAt(0, 101))).toBe(at);
+});
+
 it('13: opens a large file at its line when the stored state arrives with new records', () => {
   const sized = sizes();
   const large = () => [file(0, 1_200), ...files(4).slice(1)];
@@ -510,4 +560,52 @@ it('7: moves what is in sight by exactly each step up through files not yet meas
     expect(offsetOf(lineAt(seen.file, seen.n)) - seen.top, `step ${step}, ${seen.file}:${seen.n}`).toBe(80);
   }
   expect(files.size).toBeGreaterThan(3);
+});
+
+it('42: keeps the focus on the row of a plain list, by its key, when a panel draws a newer one', async () => {
+  const sized = sizes();
+  const focused = new Map<string, FocusPlace>();
+  const draw = (result: number, paths: readonly string[]) => (
+    <View key={result} view={{ node: 'list', item: { node: 'text', value: '/path' } }} nowMs={0} zone={0}
+      records={paths.map((path) => ({ path }))}
+      sites={{ site: () => undefined, keyAt: (at) => paths[Number(at.slice(1))]!, focused }} />
+  );
+  const drawn = render(draw(1, ['a', 'b', 'c']));
+  settle(sized);
+  act(() => row(1).focus());
+  drawn.rerender(draw(2, ['new', 'a', 'b', 'c']));
+  expect([document.activeElement, row(2).tabIndex]).toEqual([row(2), 0]);
+  drawn.rerender(draw(3, ['new', 'a', 'c']));
+  expect(document.activeElement).toBe(row(0));
+  await act(async () => row(0).blur());
+  drawn.rerender(draw(4, ['a', 'c']));
+  expect(document.activeElement).toBe(document.body);
+  // Away and back isn't a newer draw: nothing takes the focus then.
+  act(() => row(0).focus());
+  drawn.rerender(<div />);
+  await act(async () => undefined);
+  drawn.rerender(draw(5, ['a', 'c']));
+  expect(document.activeElement).toBe(document.body);
+});
+
+it('13: holds a stored place through one pixel that shorter content takes', () => {
+  let last = 29;
+  const sized = geometry({ width: NARROW, height: HEIGHT, clamp: true, line: lineHeight,
+    size: (index) => index === 39 ? last : 28 });
+  const saved = remembered(files(40, 4));
+  const folds = Array.from({ length: 40 }, (_, index) => [`src/file-${index}.ts`, 0] as const);
+  saved.site().write({ ...emptySite(), moved: true, diff: { folds },
+    place: { key: 'src/file-30.ts', index: 30, offset: -10, left: 0 } }, null);
+  saved.draw();
+  settle(sized);
+  expect(viewport().scrollTop).toBe(40 * 28 + 1 - HEIGHT);
+  last = 28;
+  settle(sized);
+  scroll(viewport().scrollTop);
+  settle(sized);
+  expect(viewport().scrollTop).toBe(40 * 28 - HEIGHT);
+  // Room for it now.
+  last = 900;
+  settle(sized);
+  expect(viewport().scrollTop).toBe(30 * 28 + 10);
 });

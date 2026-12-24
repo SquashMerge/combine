@@ -393,3 +393,94 @@ it('33: comes back at the file chosen in the tree, after a tab switch and a rest
     forgetPanelView(HOST, SPACE, PANEL);
   }
 });
+
+const focused = () => document.activeElement as HTMLElement;
+const focus = (element: HTMLElement) => act(() => element.focus());
+
+/** Another result, with a file added before the others. */
+async function refresh(panel: ReturnType<typeof mount>, resultId: string, records: JsonObject[]) {
+  panel.show({ resultId });
+  await panel.pull(records);
+}
+
+it('42: keeps the focus on the file, or on what is in it, through a refresh', async () => {
+  const panel = mount();
+  await panel.pull(range(0, 5));
+  focus(row(1));
+  await refresh(panel, '20', [file(9), ...range(0, 5)]);
+  expect(focused()).toBe(rowNamed(1));
+  expect(rowNamed(1).tabIndex).toBe(0);
+  focus(rowNamed(1).querySelector<HTMLElement>('[role="region"]')!);
+  await refresh(panel, '30', range(0, 5));
+  expect(focused()).toBe(rowNamed(1).querySelector('[role="region"]'));
+});
+
+it.each([0, 1])('42: keeps the focus on its line of file %i through a refresh, in sight or not, and scrolls nothing', async (at) => {
+  const panel = mount();
+  await panel.pull(range(0, 12));
+  read(at, 40);
+  focus(lineAt(at, 45)!);
+  await refresh(panel, '20', range(0, 12));
+  expect(focused()).toBe(lineAt(at, 45));
+  expect(offsetOf(at, 40)).toBe(28);
+  // Read on, far from the focused line.
+  read(8, 30);
+  expect(focused()).toBe(lineAt(at, 45));
+  await refresh(panel, '30', range(0, 12));
+  expect(focused()).toBe(lineAt(at, 45));
+  expect(offsetOf(8, 30)).toBe(28);
+  expect(rowNamed(at).tabIndex).toBe(0);
+  fireEvent.keyDown(focused(), { key: 'ArrowDown' });
+  settle();
+  expect(focused()).toBe(lineAt(at, 46));
+});
+
+it.each([
+  ['the file whose lines changed', [file(0), file(1, 'a1a1a1a..c2c2c2c'), file(2)], 'src/file-1.ts'],
+  ['a file still there when its own is gone', [file(0), file(2)], 'src/file-'],
+])('42: puts the focus on %s after a refresh', async (_name, records, label) => {
+  const panel = mount();
+  await panel.pull(range(0, 2));
+  read(1, 5);
+  focus(lineAt(1, 5)!);
+  await refresh(panel, '20', records);
+  expect(focused().matches('li')).toBe(true);
+  expect(focused().getAttribute('aria-label')).toContain(label);
+});
+
+it('42: keeps the focus on a file of a later page', async () => {
+  const panel = mount({ later: ['11'] });
+  await panel.pull(range(0, 2), 'c2');
+  await panel.pull(range(3, 5));
+  focus(rowNamed(4));
+  panel.show({ resultId: '20', later: ['21'] });
+  await panel.pull(range(0, 2), 'c3');
+  await panel.pull(range(3, 5));
+  expect(focused()).toBe(rowNamed(4));
+});
+
+it('42: takes no focus the list did not have, nor any after the panel was away', async () => {
+  const field = document.body.appendChild(document.createElement('input'));
+  const panel = mount();
+  await panel.pull(range(0, 5));
+  await refresh(panel, '20', range(0, 5));
+  expect(focused()).toBe(document.body);
+  focus(field);
+  await refresh(panel, '30', range(0, 5));
+  expect(focused()).toBe(field);
+  focus(row(1));
+  panel.unmount();
+  const back = mount({ resultId: '30' });
+  await back.pull(range(0, 5));
+  expect(focused()).toBe(document.body);
+  field.remove();
+});
+
+it('42: keeps the focus on its row of the tree through a refresh', async () => {
+  sized.dimensions.box = 1_200;
+  const panel = mount();
+  await panel.pull(range(0, 5));
+  focus(treeRow(3)!);
+  await refresh(panel, '20', [file(9), ...range(0, 5)]);
+  expect(focused()).toBe(treeRow(3));
+});

@@ -77,7 +77,7 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
   );
 });
 
-export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, current, held, onCollapse, onShow, onView }: {
+export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, current, held, refocus, onCollapse, onShow, onView }: {
   /** The list's files; null and a file without a path have no row. */
   files: readonly (BoundDiff | null)[];
   viewed: ReadonlySet<string>;
@@ -87,6 +87,8 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
   current: number;
   /** Set while the tree has the focus, so the list can take it if the tree goes. */
   held: RefObject<boolean>;
+  /** The row the focus was on in the tree this one replaces. */
+  refocus?: string | undefined;
   onCollapse(path: string, collapsed: boolean): void;
   onShow(index: number): void;
   onView(index: number): void;
@@ -171,6 +173,12 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
       focusRow(activeRow);
     }
   });
+
+  useLayoutEffect(() => {
+    if (refocus === undefined || document.activeElement !== document.body) return;
+    const at = rows.findIndex((row) => row.key === refocus);
+    focusRow(at === -1 ? activeRow : at);
+  }, [refocus]);
 
   const rowOf = (target: EventTarget): number => {
     const element = target instanceof Element ? target.closest('[role="treeitem"]') : null;

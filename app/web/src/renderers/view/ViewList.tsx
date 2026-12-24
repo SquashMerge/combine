@@ -8,8 +8,9 @@ import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelecti
 import { useCopiedList } from './diffCopy';
 import {
   columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, isViewed, lastLine,
-  lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openSteps, parsedFile, readUnstoredMarks, RENAME_HEADER_HEIGHT, stepsFor, useSelectionEnds,
-  withViewed, writeUnstoredMarks,
+  linesAreNext, lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openSteps, parsedFile, readUnstoredMarks,
+  RENAME_HEADER_HEIGHT,
+  seenLine, stepsFor, tabTo, useSelectionEnds, withViewed, writeUnstoredMarks,
 } from './diffList';
 import type { DiffFolds, DiffRowValue, Near, Reading } from './diffList';
 import { DiffTree, showsTree, TREE_WIDTH } from './DiffTree';
@@ -22,6 +23,7 @@ import {
 import { normalizeViewKey } from './viewInteraction';
 import type { SelectionValue } from './viewInteraction';
 import { ViewSitesContext } from './viewSites';
+import type { FocusPlace } from './viewSites';
 
 const ESTIMATE = 28;
 const OVERSCAN = 10;
@@ -190,6 +192,7 @@ interface RowDiffs {
   sideways: Map<string, number>;
   wrap: boolean;
   reading: DiffRowValue['reading'];
+  refocus: DiffRowValue['refocus'];
   movedSideways: DiffRowValue['movedSideways'];
 }
 
@@ -213,7 +216,7 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   const visibility = useVisibilitySite();
   useViewTooltipOn(row, () => item.item.tooltip ?? '');
   useLayoutEffect(() => { updateViewVisibility(visibility, row.current, item.on, interaction, record); });
-  const { width, near, folds, setSteps, toggleViewed, sideways, wrap, reading, movedSideways } = diffs ?? {};
+  const { width, near, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways } = diffs ?? {};
   const from = near?.from;
   const to = near?.to;
   const fileRow = file !== undefined;
@@ -221,10 +224,10 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   const context = useMemo((): DiffRowValue | undefined => (
     width === undefined || folds === undefined || setSteps === undefined || sideways === undefined
       || wrap === undefined || reading === undefined || movedSideways === undefined ? undefined : {
-      active, fileRow, width, folds, setSteps, toggleViewed, sideways, wrap, reading, movedSideways,
+      active, fileRow, width, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
       near: from === undefined || to === undefined ? null : { from, to },
     }
-  ), [active, fileRow, width, from, to, folds, setSteps, toggleViewed, sideways, wrap, reading, movedSideways]);
+  ), [active, fileRow, width, from, to, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways]);
   return (
     <li
       ref={row}
@@ -359,6 +362,12 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const rowKeys = useMemo(
     () => items.map(({ at }) => context?.root === path ? context.sites.keyAt(at) : null), [items, context, path],
   );
+  /** Where the focus was in the list this one replaces, until it is given back. */
+  const [refocus, setRefocus] = useState<FocusPlace | null>(null);
+  const refocusIndex = refocus === null || refocus.tree !== undefined ? -1
+    : refocus.key !== null ? rowKeys.indexOf(refocus.key)
+    : refocus.file !== undefined ? diffs.findIndex((found) => found.some((diff) => diffKey(diff) === refocus.file))
+    : refocus.index < items.length ? refocus.index : -1;
   /** What the list knows of its position, in the words a table uses. */
   const [position] = useState(() => {
     const kept = memory?.read();
@@ -497,6 +506,59 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     return document.activeElement === row;
   }
 
+  /** The focus in this list, for the list that replaces it. */
+  function focusPlace(): FocusPlace | null {
+    const host = viewport.current;
+    const focused = host?.ownerDocument.activeElement;
+    if (host === null || !(focused instanceof HTMLElement)) return null;
+    const none = { key: null, file: undefined, index: 0, lines: false, line: undefined, tree: undefined };
+    const tree = frame.current?.contains(focused) ? focused.dataset.treeKey : undefined;
+    if (tree !== undefined) return { ...none, tree };
+    const row = directRow(host.firstElementChild as HTMLElement, focused);
+    if (row === null) return null;
+    const index = Number(row.dataset.viewIndex);
+    const file = focused.closest<HTMLElement>('.combine-view__diff') ?? row.querySelector<HTMLElement>('.combine-view__diff');
+    const region = focused.closest('.combine-view__diff-body');
+    const line = region === null || file === null || !focused.matches('.combine-view__diff-row') ? null
+      : seenLine(file, focused, 0);
+    return {
+      ...none, key: previous.current?.rowKeys[index] ?? null, file: file?.dataset.key, index,
+      lines: focused === region || line !== null, line: line === null ? undefined : linePlace(line),
+    };
+  }
+
+  /**
+   * Gives the focus to what had it in the list before this one, scrolling nothing. When its row is
+   * gone, the row at `other` has it.
+   */
+  function giveFocusBack(host: HTMLElement, place: FocusPlace, other: number): void {
+    if (host.ownerDocument.activeElement !== host.ownerDocument.body) {
+      setRefocus(null);
+      return;
+    }
+    if (place.tree !== undefined) {
+      // The tree is drawn once the width is known, and takes the focus itself.
+      if (frameWidth === 0) return;
+      if (!treeShown) focusRow(other);
+      setRefocus(null);
+      return;
+    }
+    const index = refocusIndex === -1 ? other : refocusIndex;
+    // The active row is mounted, and in the same draw the block with the line.
+    if (activeIndex !== index && index < items.length) {
+      adopt(index);
+      return;
+    }
+    const row = host.querySelector<HTMLElement>(`:scope > ul > li[data-view-index="${index}"]`);
+    const file = [...row?.querySelectorAll<HTMLElement>('.combine-view__diff') ?? []]
+      .find((each) => each.dataset.key === place.file);
+    const { line } = place;
+    const target = line === undefined ? place.lines ? file?.querySelector<HTMLElement>('.combine-view__diff-body') : null
+      : file?.dataset.id === line.id ? findLine(row!, place.file!, line) : null;
+    (target ?? row)?.focus(NO_SCROLL);
+    setRefocus(null);
+  }
+
   function matchingRef(held: SelectionValue): number {
     return selection === undefined ? -1 : items.findIndex(({ at }) => /^\/\d+$/.test(at)
       && matchesViewSelection(records, { ...selection, held }, at));
@@ -620,9 +682,12 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       { top, left: 0, maxTop: Math.max(0, contentHeight(host) - host.clientHeight), maxLeft: 0 },
     );
     position.sized = true;
-    if (cause === 'same') return;
+    // A row held in place would undo even one pixel. The end of shorter content is the browser's.
+    const atEnd = top < position.seen && top >= contentHeight(host) - host.clientHeight;
+    const small = hold.current !== null && !atEnd && Math.abs(top - position.seen) >= 1;
+    if (cause === 'same' && !small && !atEnd) return;
     position.seen = top;
-    if (cause === 'user') {
+    if (cause === 'user' || (cause === 'same' && small)) {
       hold.current = null;
       act(keepLine);
     }
@@ -762,6 +827,13 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const file = files[index];
     const name = normalizeViewKey(event);
     if (file == null || !file.path || name === null || Object.hasOwn(item.on?.key ?? {}, name)) return false;
+    if (name === 'Tab') {
+      const lines = row.querySelector<HTMLElement>('.combine-view__diff-body');
+      if (lines === null || !linesAreNext(row, lines) || !tabTo(lines)) return false;
+      typeAhead.reset();
+      claimViewEvent(event);
+      return true;
+    }
     if (name === 'v' && fill) {
       typeAhead.reset();
       claimViewEvent(event);
@@ -1103,7 +1175,13 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     // A jump is recorded before the lines it lands on are mounted.
     if (laidOut && !returning && hold.current === null && reading.current !== null && position.moved
       && position.spot !== null && position.spot.line === undefined) record(onScreen());
-    if (items.length > 0) adopt(readRow ?? activeIndex);
+    // The row the focus goes to is the active one, whatever is being read.
+    if (items.length > 0) adopt(refocusIndex === -1 ? readRow ?? activeIndex : activeIndex);
+    if (refocus !== null) giveFocusBack(host, refocus, readRow ?? activeIndex);
+    else if (before === null) {
+      const left = context?.sites.focused?.get(path);
+      if (left !== undefined) setRefocus(left);
+    }
     const focused = lastFocus.current;
     if (focused !== null && !host.contains(focused)) {
       lastFocus.current = null;
@@ -1133,6 +1211,19 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     // This draw took up a hold, or ended one, after the tree was drawn.
     if (treeShown && fileRead() !== drawnRead) redraw({});
   });
+
+  // A panel draws a newer result as a new list, which takes the focus in the same commit or not at all.
+  const leaveFocus = useRef(() => {});
+  useLayoutEffect(() => {
+    leaveFocus.current = () => {
+      const kept = path.includes('/items/') ? undefined : context?.sites.focused;
+      const place = kept === undefined ? null : focusPlace();
+      if (kept === undefined || place === null) return;
+      kept.set(path, place);
+      queueMicrotask(() => kept.delete(path));
+    };
+  });
+  useLayoutEffect(() => () => leaveFocus.current(), []);
 
   useLayoutEffect(() => {
     const host = viewport.current;
@@ -1226,6 +1317,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
                 width: fill ? geometry.frame : null,
                 near: nearWindow(top, geometry.height, offsets[index]!, offsets[index + 1]! - offsets[index]!),
                 folds, setSteps, toggleViewed: fill ? toggleViewed : undefined, sideways, wrap, reading, movedSideways,
+                refocus: index === refocusIndex ? refocus! : undefined,
               }}
               file={named}
               folded={named !== undefined && openSteps(folds, named.path!, named) === 0}
@@ -1251,7 +1343,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       <div className="combine-view__diff-frame" data-fill={fill || undefined} ref={frame}>
         {treeShown && (
           <DiffTree files={files} viewed={folds.viewed} collapsed={collapsed} current={drawnRead} held={treeFocus}
-            onCollapse={onTree.collapse} onShow={onTree.show} onView={onTree.view} />
+            refocus={refocus?.tree} onCollapse={onTree.collapse} onShow={onTree.show} onView={onTree.view} />
         )}
         {scroller}
       </div>
