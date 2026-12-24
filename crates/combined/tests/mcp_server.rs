@@ -24,7 +24,9 @@ use combined::mcp_server::{
     tool_error_code, McpAudit, McpOptions, McpServer, PanelApi, MCP_MAX_DEPTH, MODERN_VERSIONS,
     PROTOCOL_VERSIONS, PROTOCOL_VERSION_MAX_BYTES, TOOL_NAMES,
 };
-use combined::model::{Lifetime, PanelBody, SpaceId, SpaceLayout, ViewPanelFile};
+use combined::model::{
+    Lifetime, PanelBody, PluginPanelFile, PluginRef, SpaceId, SpaceLayout, ViewPanelFile,
+};
 use mcp_era::{assert_era, params_in, Era};
 use serde_json::{json as value, Value};
 
@@ -39,6 +41,7 @@ struct Fake {
     renders: Vec<ClientRender>,
     dropped: Option<DroppedNotice>,
     layout: Result<SpaceLayout, PanelApiError>,
+    unplaced: bool,
     refresh_refusal: Option<combined::core::SelectionRefreshRefusal>,
     calls: Mutex<Vec<&'static str>>,
     created: Mutex<Vec<PanelCreate>>,
@@ -60,6 +63,7 @@ impl Fake {
             renders: Vec::new(),
             dropped: None,
             layout: Ok(default_layout()),
+            unplaced: false,
             refresh_refusal: None,
             calls: Mutex::new(Vec::new()),
             created: Mutex::new(Vec::new()),
@@ -108,6 +112,9 @@ impl PanelApi for Fake {
     fn layout(&self) -> Result<SpaceLayout, PanelApiError> {
         self.note("layout");
         self.layout.clone()
+    }
+    fn is_placed(&self, _: &str) -> Result<bool, PanelApiError> {
+        Ok(!self.unplaced)
     }
     fn refresh_selected(
         &self,
@@ -1958,7 +1965,37 @@ fn a_layout_that_never_loads_is_refused() {
     assert!(is_error);
     assert_eq!(result["error"]["code"], "space_loading");
     assert!(started.elapsed() >= Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(api.calls().len() > 1, "{:?}", api.calls());
+}
+
+#[test]
+fn a_plugin_panel_in_no_tile_carries_a_placement_note() {
+    let (server, _) = server();
+    let mut api = Fake::new();
+    let mut created = view("p", 1, PanelState::Validated, Lifetime::Persistent);
+    created.file.body = PanelBody::Plugin(PluginPanelFile {
+        reference: PluginRef::parse("combine@1/events").unwrap(),
+        params: Default::default(),
+    });
+    api.create = Ok(created.clone());
+    api.status = Box::new(move || Ok(created.clone()));
+    api.unplaced = true;
+
+    let (result, is_error) = tool(
+        Era::Legacy,
+        &server,
+        &api,
+        "create_panel",
+        r#"{"plugin":"combine@1/events","params":{"topics":"agent/*"},"placement":"main"}"#,
+    );
+
+    assert!(!is_error, "{result}");
+    assert_eq!(result["plugin"]["ref"], "combine@1/events");
+    assert_eq!(
+        result["placement_note"],
+        "the panel isn't in a tile now; the user can show it from the command palette"
+    );
 }
 
 #[test]

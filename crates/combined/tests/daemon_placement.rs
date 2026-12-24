@@ -487,6 +487,28 @@ fn a_create_before_the_first_layout_read_waits() {
 }
 
 #[test]
+fn a_create_goes_in_a_tile_of_a_later_tab() {
+    let (rig, mut wire) = rig_and_wire(PROMPT);
+    let two_tabs = r#"{"version":2,"tabs":[
+        {"id":"main","root":{"type":"tile","id":"main","panels":[],"active":null}},
+        {"id":"lt-1","root":{"type":"tile","id":"review","panels":[],"active":null}}]}"#;
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, two_tabs.as_bytes().to_vec());
+
+    let mut args = markdown_args("p");
+    args["placement"] = json!("review");
+    let created = wire.tool("create_panel", args);
+
+    assert!(!created.is_error, "{created:?}");
+    assert_eq!(created.body.get("placement_note"), None);
+    let placed = || {
+        let layout: Value = serde_json::from_slice(&rig.bytes(LAYOUT_FILE)?).unwrap();
+        Some(layout["tabs"][1]["root"]["panels"].clone())
+    };
+    assert!(wait_until(ANSWER_WAIT, || placed() == Some(json!(["p"]))));
+}
+
+#[test]
 fn a_create_over_an_unusable_layout_is_refused() {
     let (rig, mut wire) = rig_and_wire(PROMPT);
     let invalid = b"{ not json".to_vec();
