@@ -6459,18 +6459,21 @@ impl Server {
     /// pause, is read again, since an edit made before the watch was in place raised no event: the
     /// layout and the panels here, and its settings and lock in `watched`. A recovery already
     /// re-reads the layout and the panels, and panels whose first listing waited for this watch
-    /// haven't been read yet.
+    /// haven't been read yet. A setup for a space that is watched already, as a client's first
+    /// `watch_layout` asks for, doesn't list its panels again: the watch has reported their
+    /// changes all along.
     fn apply_watch_setup(&mut self, setup: WatchSetup) {
         let unlisted = self.panel_watch.as_ref() == Some(&setup.space);
         if unlisted {
             self.panel_watch = None;
         }
         let ok = setup.result.is_ok();
+        let first = !self.ever_watched.contains(&setup.space);
         let recovered = ok && self.unwatched.contains_key(&setup.space);
         self.watched(&setup.space, setup.result);
         if ok && !recovered {
             self.layouts.apply_change(&setup.space);
-            if !unlisted {
+            if first && !unlisted {
                 self.panel_change(setup.space, PANELS_DIR.to_string());
             }
         }
