@@ -12,7 +12,7 @@ use combined::adapters::fs::watcher::{classify, SpaceWatcher, WatchRoots};
 use combined::model::SpaceId;
 use combined::ports::{FileChange, FileStore};
 use daemon_support::ShortTempDir;
-use futures::StreamExt;
+use futures::stream::{BoxStream, StreamExt};
 use notify::event::Flag;
 use notify::event::{
     AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
@@ -463,18 +463,101 @@ fn every_store_call_on_a_workspace_no_check_sees_is_reported() {
             assert!(found, "{call}");
             fs::remove_dir_all(&workspace).unwrap();
 
-            for path in [
-                "layout.json",
-                "panels",
-                "settings.json",
-                "plugins.lock.json",
-            ] {
-                let change = tokio::time::timeout(Duration::from_secs(10), changes.next()).await;
-                let change = change.unwrap_or_else(|_| panic!("{call}: {path} not reported"));
-                assert_eq!(change.unwrap().path, path, "{call}");
-            }
+            everything_reported(&mut changes, call).await;
         });
     }
+}
+
+async fn everything_reported(changes: &mut BoxStream<'static, FileChange>, what: &str) {
+    for path in [
+        "layout.json",
+        "panels",
+        "settings.json",
+        "plugins.lock.json",
+    ] {
+        let change = tokio::time::timeout(Duration::from_secs(10), changes.next()).await;
+        let change = change.unwrap_or_else(|_| panic!("{what}: {path} not reported"));
+        assert_eq!(change.unwrap().path, path, "{what}");
+    }
+}
+
+/// A `.workspace/` that is there only while a call runs, one a write made included, and one that
+/// is away only while a call runs: the same is there as the call starts and as it ends (#483).
+#[test]
+fn a_workspace_that_comes_or_goes_only_during_a_call_is_reported() {
+    let cases = [
+        ("read", false),
+        ("list", false),
+        ("write", false),
+        ("write_project", false),
+        ("read", true),
+        ("list", true),
+        ("remove_file", true),
+        ("remove_dir", true),
+    ];
+    for (call, away) in cases {
+        let what = format!("{call}, away: {away}");
+        let (_dir, space) = scratch_space();
+        let workspace = Path::new(&space.0).join(".workspace");
+        let aside = workspace.with_file_name("aside");
+        let make = |workspace: &Path| {
+            fs::create_dir_all(workspace.join("panels")).unwrap();
+            fs::write(workspace.join("layout.json"), "{}").unwrap();
+        };
+        if away {
+            make(&workspace);
+        }
+        let store = FsFileStore::without_events();
+        store.on_call({
+            let (workspace, writes) = (workspace.clone(), call.starts_with("write"));
+            move |_, ending| match (away, ending) {
+                (true, false) => fs::rename(&workspace, &aside).unwrap(),
+                (true, true) => fs::rename(&aside, &workspace).unwrap(),
+                (false, false) if writes => {}
+                (false, false) => make(&workspace),
+                (false, true) => fs::remove_dir_all(&workspace).unwrap(),
+            }
+        });
+        runtime().block_on(async {
+            let mut changes = store.changes();
+            store.watch(&space).await.unwrap();
+            let layout = "layout.json";
+            // Whether the call found the folder.
+            let found = match call {
+                "read" => store.read(&space, layout, 9).await.unwrap().is_some(),
+                "list" => store.list_dir(&space, "panels", 9).await.unwrap().is_some(),
+                "write" => store.write(&space, layout, vec![1]).await.is_ok(),
+                "write_project" => store.write_project(&space, layout, vec![1]).await.is_ok(),
+                "remove_file" => store.remove_file(&space, layout).await.is_err(),
+                _ => store.remove_dir(&space, "panels").await.is_err(),
+            };
+            assert_eq!(found, !away, "{what}");
+            assert_eq!(workspace.join("panels").exists(), away, "{what}");
+            everything_reported(&mut changes, &what).await;
+        });
+    }
+}
+
+/// A call whose space or path is refused looks at no `.workspace/`: a relative space would name
+/// one under the daemon's own folder.
+#[test]
+fn a_refused_call_notes_no_workspace() {
+    let (_dir, space) = scratch_space();
+    let store = FsFileStore::without_events();
+    store.on_call(|space, _| panic!("noted {space:?}"));
+    runtime().block_on(async {
+        for (space, path) in [
+            (&SpaceId("relative".into()), "panels"),
+            (&space, "../panels"),
+        ] {
+            assert!(store.read(space, path, 9).await.is_err());
+            assert!(store.list_dir(space, path, 9).await.is_err());
+            assert!(store.write(space, path, vec![1]).await.is_err());
+            assert!(store.write_project(space, path, vec![1]).await.is_err());
+            assert!(store.remove_file(space, path).await.is_err());
+            assert!(store.remove_dir(space, path).await.is_err());
+        }
+    });
 }
 
 /// The production watcher, with real events and the check: a folder made again and again is

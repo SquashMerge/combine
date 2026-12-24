@@ -303,50 +303,83 @@ impl ServedPanels {
     }
 }
 
+/// Called as each call of the file store starts and as it ends: `true` at its end, just before the
+/// `.workspace/` there then is noted.
+#[cfg(feature = "test-support")]
+type CallHook = Arc<dyn Fn(&SpaceId, bool) + Send + Sync>;
+
 /// Which `.workspace/` the file store's calls since the last check found, by space, shared as
 /// [`ServedPanels`] is. The daemon reads some time after a report, so it can read a `.workspace/`
 /// that came after one check and goes before the next. Neither check sees that one, so
 /// [`poll`] compares what the calls found with what is there (#483).
 #[derive(Clone, Default)]
-pub(super) struct FoldersUsed(Arc<Mutex<BTreeMap<SpaceId, Vec<Stamp>>>>);
+pub(super) struct FoldersUsed {
+    found: Arc<Mutex<BTreeMap<SpaceId, Vec<Stamp>>>>,
+    #[cfg(feature = "test-support")]
+    hook: Arc<Mutex<Option<CallHook>>>,
+}
 
 impl FoldersUsed {
-    /// Notes the `.workspace/` there now and the one there when the guard is dropped: the call
-    /// read one of them, or a third that came between, and then the two differ.
-    pub(super) fn reading(&self, space: &SpaceId) -> FolderUse {
-        let mut reading = self.writing(space);
-        reading.before = Some(workspace_identity(space));
-        reading
-    }
-
-    /// Notes only the `.workspace/` there when the guard is dropped: a write may have made it.
-    pub(super) fn writing(&self, space: &SpaceId) -> FolderUse {
+    /// Notes what a call on `space` finds, from the check of its folders on. The caller has
+    /// accepted the space and the path.
+    pub(super) fn start(&self, space: &SpaceId) -> FolderUse {
+        #[cfg(feature = "test-support")]
+        self.call_hook(space, false);
         FolderUse {
             used: self.clone(),
             space: space.clone(),
-            before: None,
+            checked: None,
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<SpaceId, Vec<Stamp>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.found.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn set_hook(&self, hook: CallHook) {
+        *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    #[cfg(feature = "test-support")]
+    fn call_hook(&self, space: &SpaceId, ending: bool) {
+        let hook = self
+            .hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(space, ending);
+        }
     }
 }
 
-/// A call of the file store under way. Its folders are noted as it ends, before the daemon has
-/// the outcome, so a report they cause always follows the read it corrects.
+/// A call of the file store under way. It uses the `.workspace/` its check of the folders found,
+/// or one that took its place since, so it notes the one checked and the one there as it ends,
+/// before the daemon has the outcome: a report they cause always follows the call it corrects.
+/// One that takes the checked one's place and gives it back before the call ends is missed, as
+/// the file store's checks aren't race-free either.
 pub(super) struct FolderUse {
     used: FoldersUsed,
     space: SpaceId,
-    before: Option<Stamp>,
+    checked: Option<Stamp>,
+}
+
+impl FolderUse {
+    /// Notes what the call's own stat of `.workspace/` found.
+    pub(super) fn checked(&mut self, found: &std::io::Result<std::fs::Metadata>) {
+        self.checked = Some(Stamp::of(found).identity());
+    }
 }
 
 impl Drop for FolderUse {
     fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        self.used.call_hook(&self.space, true);
         let after = workspace_identity(&self.space);
         let mut used = self.used.lock();
         let found = used.entry(self.space.clone()).or_default();
-        for folder in self.before.take().into_iter().chain([after]) {
+        for folder in self.checked.take().into_iter().chain([after]) {
             if !found.contains(&folder) {
                 found.push(folder);
             }
@@ -1738,7 +1771,7 @@ mod tests {
         let mut seen = BTreeMap::new();
         assert!(polled(&mut rig, &mut seen).is_empty());
         make(&rig);
-        drop(rig.shared.used.reading(&rig.space));
+        drop(rig.shared.used.start(&rig.space));
         std::fs::remove_dir_all(&rig.workspace).unwrap();
         assert_eq!(polled(&mut rig, &mut seen), EVERYTHING, "came and went");
         assert!(polled(&mut rig, &mut seen).is_empty(), "came and went");
@@ -1750,7 +1783,7 @@ mod tests {
             if replaced {
                 make(&rig);
             }
-            drop(rig.shared.used.reading(&rig.space));
+            drop(rig.shared.used.start(&rig.space));
             if replaced {
                 std::fs::remove_dir_all(&rig.workspace).unwrap();
             }
@@ -1760,7 +1793,7 @@ mod tests {
         }
     }
 
-    /// The call may have used the `.workspace/` there as it began, or the one there as it ended.
+    /// The call may have used the `.workspace/` it checked, or the one there as it ended.
     #[test]
     fn a_workspace_that_goes_or_comes_during_a_read_is_reported() {
         for goes in [true, false] {
@@ -1770,7 +1803,8 @@ mod tests {
             if goes {
                 make(&rig);
             }
-            let read = rig.shared.used.reading(&rig.space);
+            let mut read = rig.shared.used.start(&rig.space);
+            read.checked(&std::fs::symlink_metadata(&rig.workspace));
             if goes {
                 std::fs::remove_dir_all(&rig.workspace).unwrap();
                 drop(read);
@@ -1789,13 +1823,13 @@ mod tests {
     #[test]
     fn a_read_that_was_reported_or_is_right_reports_nothing() {
         let (mut rig, mut seen) = checked_rig();
-        drop(rig.shared.used.reading(&rig.space));
+        drop(rig.shared.used.start(&rig.space));
         assert!(polled(&mut rig, &mut seen).is_empty());
 
-        drop(rig.shared.used.reading(&rig.space));
+        drop(rig.shared.used.start(&rig.space));
         std::fs::remove_dir_all(&rig.workspace).unwrap();
         assert_eq!(evented(&mut rig, &mut seen), EVERYTHING);
-        drop(rig.shared.used.reading(&rig.space));
+        drop(rig.shared.used.start(&rig.space));
         assert!(polled(&mut rig, &mut seen).is_empty());
     }
 

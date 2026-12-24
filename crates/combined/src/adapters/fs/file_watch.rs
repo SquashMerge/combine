@@ -38,7 +38,8 @@ pub(super) enum Stamp {
 }
 
 impl Stamp {
-    fn of(found: io::Result<std::fs::Metadata>) -> Stamp {
+    /// What a stat that was already made found.
+    pub(super) fn of(found: &io::Result<std::fs::Metadata>) -> Stamp {
         match found {
             Ok(metadata) => Stamp::Found {
                 dev: metadata.dev(),
@@ -55,12 +56,12 @@ impl Stamp {
 
     /// Stats `path`, following a symlink as a read through the path does.
     pub(super) fn follow(path: &Path) -> Stamp {
-        Stamp::of(std::fs::metadata(path))
+        Stamp::of(&std::fs::metadata(path))
     }
 
     /// Stats `path` itself: a symlink is stamped as the link, not as what it names.
     pub(super) fn lstat(path: &Path) -> Stamp {
-        Stamp::of(std::fs::symlink_metadata(path))
+        Stamp::of(&std::fs::symlink_metadata(path))
     }
 
     /// Whether the stat found a directory. Stamped with [`Stamp::lstat`], a symlink to one is
