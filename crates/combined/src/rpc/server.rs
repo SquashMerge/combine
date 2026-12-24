@@ -1524,12 +1524,12 @@ struct ClientAnswer {
 
 /// A reply to a panel call, held until the call's file work has run.
 enum PanelAnswer {
-    /// The answer to a close or remove, which becomes an error when the panel's scratch folder
-    /// couldn't be deleted.
     Responded(
         oneshot::Sender<Result<Result<Responded, RespondError>, PanelApiError>>,
         Result<Result<Responded, RespondError>, PanelApiError>,
     ),
+    /// The answer to a close or remove, which becomes an error when the panel's scratch folder
+    /// couldn't be deleted.
     Ended(
         SpaceId,
         oneshot::Sender<Result<PanelView, PanelApiError>>,

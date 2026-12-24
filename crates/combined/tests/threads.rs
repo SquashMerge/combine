@@ -643,6 +643,35 @@ fn no_name_can_shape_the_header() {
     }
 }
 
+#[test]
+fn a_blank_answer_has_no_text() {
+    for blank in ["", "   ", "\n\t\n", "\u{1b}\r\u{7}"] {
+        let answer = |phase| Response {
+            text: Some(blank.to_owned()),
+            ..answer_of(phase, &[1])
+        };
+        for phase in [
+            ResponsePhase::Reply,
+            ResponsePhase::NeedsReply,
+            ResponsePhase::Error,
+        ] {
+            let mut thread = sent();
+            let before = thread.clone();
+            assert!(
+                matches!(
+                    respond(&mut thread, &answer(phase), 200),
+                    Err(ThreadRefusal::Text(_))
+                ),
+                "{blank:?} {phase:?}"
+            );
+            assert_eq!(thread, before);
+        }
+        let mut thread = sent();
+        respond(&mut thread, &answer(ResponsePhase::Done), 200).unwrap();
+        assert_eq!(request(&thread, 1).messages.len(), 1, "{blank:?}");
+    }
+}
+
 const SHARED_CASES: &str = include_str!("../../../app/web/test/fixtures/diff-quotes.json");
 
 fn quoted(text: &str, changed: bool) -> QuotedLine {

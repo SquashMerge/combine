@@ -720,8 +720,8 @@ fn agent_text(response: &Response) -> Result<Option<String>, ThreadRefusal> {
     let text = response
         .text
         .as_deref()
-        .filter(|text| !text.is_empty())
-        .map(clean_agent_text);
+        .map(clean_agent_text)
+        .filter(|text| !text.trim().is_empty());
     match (response.phase, &text) {
         (ResponsePhase::Start, Some(_)) => refuse("is refused with start"),
         (ResponsePhase::Reply | ResponsePhase::NeedsReply | ResponsePhase::Error, None) => {
