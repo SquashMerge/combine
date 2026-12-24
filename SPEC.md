@@ -1,10 +1,16 @@
-# Combine — Spec (rev 168)
+# Combine — Spec (rev 169)
 
 Updated 2026-12-24
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 168 (#445, #452, #474: lists keep their place):**
+
+- **A new width.** When a list gets narrower or wider, the row at its top keeps its offset until the user acts, also when its tile was narrowed while hidden.
+- **Refreshing in place.** An unpaged list the user moved keeps its position, by index, when it is refreshed. A table in a list's row is kept by the row's key.
+- **Small things.** A chosen file that is folded stays the file being read. A refresh under a resting pointer doesn't bring a dismissed tooltip back, and focus a refreshed list gives back doesn't end a pending terminal focus request.
 
 **Changes from rev 167 (#469: unused spaces are no longer watched):**
 
