@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { KindDraw } from '../../../src/panels/dataPanelMachine';
 import { KindResultView } from '../../../src/panels/KindResultView';
@@ -234,6 +234,20 @@ it.each([
   const { container } = draw({ path: 'x', additions: 0, deletions: 0, ...record });
   expect(container.querySelector('.combine-view__diff-additions, .combine-view__diff-deletions')).toBeNull();
   expect(screen.getByRole('button', { name: `x, ${said}` })).toBeTruthy();
+});
+
+it('33: takes the first line in sight by its keys where a diff has no header', () => {
+  draw({ patch: patch('@@ -0,0 +1,30 @@', ...Array.from({ length: 30 }, (_, i) => `+line ${i + 1}`)) }, { view: DIFF });
+  const region = screen.getByRole('region', { name: 'Patch' });
+  // The panel starts 200px down the window, and is scrolled by five lines.
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this === region) return new DOMRect(0, 200, 640, 360);
+    const n = Number(this.dataset.newLine);
+    return n ? new DOMRect(0, 200 + (n - 6) * 18, 640, 18) : new DOMRect();
+  });
+  act(() => region.focus());
+  fireEvent.keyDown(region, { key: 'ArrowDown' });
+  expect((document.activeElement as HTMLElement).dataset.newLine).toBe('6');
 });
 
 it('33: gives a diff outside a list without a path no header or toolbar, and a capped region of its own', () => {
