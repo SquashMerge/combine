@@ -4226,6 +4226,13 @@ impl Scheduler {
                 "the scheduler cannot admit a run".to_owned(),
             ));
         }
+        // Refreshing local changes means the reviews beside them too; each run ends by itself.
+        if self.reads_locally(&TargetKey::shared(&key)) {
+            let reviews = (space.clone(), REVIEWS_HANDLE.to_owned());
+            if self.refreshable(&reviews).is_ok() {
+                self.admit_shared(&reviews, Priority::Jump, Cause::Request);
+            }
+        }
         self.pump(now);
         let entry = self.panel(&key).ok_or(RefreshRefusal::NotPluginPanel)?;
         Ok(Refreshed {

@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ChangesReviews, ClientMessage, ClosePanel, DaemonMessage, ErrorCode, GetPanelResult,
-    PanelState, PanelSummary, RequestId, RequestPage, ResultAnnouncement, ResultMark,
-    SendPanelRequest, UnwatchLayout, REVIEWS_HANDLE,
+    PanelRefreshProvenance, PanelState, PanelSummary, RequestId, RequestPage, RequestPanelRefresh,
+    ResultAnnouncement, ResultMark, SendPanelRequest, UnwatchLayout, REVIEWS_HANDLE,
 };
 use combined::adapters::git::{default_programs, GitConfig, GitLocalChanges};
 use combined::model::{parse_trust_file, ChangeStatus, ChangedFile, ChangesError, Scope};
@@ -765,6 +765,36 @@ fn an_approved_view_runs_beside_the_changes() {
     let view = shown.view.unwrap();
     assert_eq!(view.title, "Reviews");
     assert_eq!(view.state, PanelState::Validated);
+}
+
+#[test]
+fn refreshing_the_changes_refreshes_the_reviews() {
+    let (git, mut world, first) = running();
+    let reads = git.reads().len();
+    world.refresh("local");
+    assert!(world.engine.wait_for_runs(2), "an agent's refresh");
+    wait_for("the changes were read again", || git.reads().len() > reads);
+    world.finish(1, &review("b.rs"));
+    let shown = told(&world, |told| {
+        has_result(told) && result_of(told) != result_of(&first)
+    });
+    assert_eq!(reviewed_paths(&mut world, &shown), ["b.rs"]);
+
+    let entry = world.watch_entry("local", |entry| announcement(entry).is_some());
+    let drawn = announcement(&entry).unwrap();
+    let request = world.request();
+    world
+        .client
+        .send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+            request,
+            space: world.space.0.clone(),
+            panel: "local".to_owned(),
+            result_id: Some(drawn.result_id),
+            revision: None,
+            target_generation: drawn.target_generation,
+            provenance: PanelRefreshProvenance::Gesture,
+        }));
+    assert!(world.engine.wait_for_runs(3), "the app's Refresh");
 }
 
 #[test]
