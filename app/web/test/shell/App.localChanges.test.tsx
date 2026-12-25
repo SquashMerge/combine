@@ -1,13 +1,14 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
-import type { DecimalU64 } from '../../src/model/ids';
+import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
 import type { DiffAnchor, PanelThread } from '../../src/model/panelThreads';
 import type { PanelSummary, ResultAnnouncement, ScalarValue } from '../../src/model/panels';
 import type { JsonObject } from '../../src/model/records';
 import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { App } from '../../src/shell/App';
+import { sameDiff } from '../../src/shell/usePanelThreads';
 import {
   type Layout, file, files, foldButton, isOpen, layOut, lineAt, offsetOf, read, row, settle,
 } from '../support/diffPanel';
@@ -285,4 +286,105 @@ it('188: all fields of a changed file, by Cmd+I and from the palette', async () 
   press('Enter');
   expect(sheet()).toBeNull();
   expect(screen.getByText('The panel has no record to show more of now.')).toBeTruthy();
+});
+
+describe('after a commit', () => {
+  const first = file(0, 8);
+  /** The commit has the line, and its text is now on another one, which is new. */
+  const edited = { ...first, patch: 'index b1b1b1b..f6f6f6f 100644\n@@ -40,2 +40,3 @@\n above\n+line 3\n below\n' };
+  const COMMITTED = { base: 'HEAD', commit: 'c0c0c0c5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b3' };
+  const BEFORE = { base: 'HEAD' };
+  const anchor: DiffAnchor = {
+    type: 'diff', path: first.path, side: 'new', section: 0, start: 3, end: 3, blob: 'b1b1b1b',
+    lines: [{ text: 'line 3', changed: false, cut: false }], subject: changesSubject({ ...CHANGES, ...BEFORE }), lost: false,
+  };
+  const request = (id: string, over: Partial<PanelThread['requests'][number]> = {}): PanelThread['requests'][number] => ({
+    id: id as DecimalU64, origin: 'user', reached: true, phase: 'open', progress: null, createdMs: 1, updatedMs: 1, anchor,
+    messages: [{ from: 'user', text: `sent ${id}`, atMs: 1, queuedMs: 1, delivery: 'sent' }], ...over,
+  });
+  const card = (id: string) => document.querySelector(`[data-comment="${id}"]`);
+  const listed = (id: string) => document.querySelector(`.request-list [data-request="${id}"]`)!;
+
+  it('a comment in any state is outdated, and is back on its line with its base', async () => {
+    const app = await mount([CHANGES_PANEL]);
+    app.settings('HEAD');
+    await app.publish(changesAnnouncement('10', BEFORE), [first]);
+    app.push({
+      agent: { terminal: 'term-1' as TermId, app: 'codex' }, hold: null, otherApp: null,
+      drafts: [{ id: '1' as DecimalU64, text: 'Why?', anchor, createdMs: 1, updatedMs: 1 }],
+      requests: [request('2'), request('3', { phase: 'waiting', messages: [
+        ...request('3').messages, { from: 'agent', text: 'Which?', atMs: 2, kind: 'question', by: null },
+      ] }), request('4', { phase: 'done' })],
+    });
+    await click(screen.getByRole('button', { name: 'Show requests' }));
+    const there = () => ['1', '2', '3', '4'].map((id) => card(id)?.textContent.includes('Outdated'));
+    expect(there()).toEqual([false, false, false, false]);
+
+    await app.publish(changesAnnouncement('20', COMMITTED), [edited]);
+    // A finished one is only in the list then.
+    expect(there()).toEqual([true, true, true, undefined]);
+    for (const id of ['1', '2', '3', '4']) {
+      expect(listed(id).textContent).toContain('new line 3');
+      expect(listed(id).textContent).toContain('Outdated');
+      expect(listed(id).querySelector('.request-diff, [class*="quote"]')?.textContent).toContain('line 3');
+    }
+    await click(screen.getByRole('button', { name: /^Send 1/ }));
+    const sent = app.port.threadActions.at(-1)!;
+    expect(sent.action).toMatchObject({ type: 'send_drafts', drafts: [{ id: '1', place: { type: 'lost' } }] });
+    await act(async () => sent.resolve());
+
+    await app.publish(changesAnnouncement('30', BEFORE), [{ ...first, patch: first.patch.replace('b1b1b1b', 'e5e5e5e') }]);
+    expect(there()).toEqual([false, false, false, false]);
+  });
+
+  it('a new base with the same files is told apart too', async () => {
+    const app = await mount([CHANGES_PANEL]);
+    app.settings('HEAD');
+    app.push({ agent: null, hold: null, otherApp: null, requests: [],
+      drafts: [{ id: '1' as DecimalU64, text: 'Why?', anchor, createdMs: 1, updatedMs: 1 }] });
+    await app.publish(changesAnnouncement('10', BEFORE), [edited]);
+    await click(screen.getByRole('button', { name: 'Show requests' }));
+    expect(listed('1').textContent).not.toContain('Outdated');
+    await app.publish(changesAnnouncement('20', COMMITTED), [edited]);
+    expect(listed('1').textContent).toContain('Outdated');
+  });
+
+  it('the same files compared with another base are another diff', () => {
+    const drawn = { files: [], subject: SUBJECT, complete: true };
+    expect(sameDiff(drawn, { ...drawn, subject: { ...SUBJECT } })).toBe(true);
+    expect(sameDiff(drawn, { ...drawn, subject: changesSubject({ ...CHANGES, ...COMMITTED }) })).toBe(false);
+  });
+
+  it.each(['send', 'close'])('a comment being written keeps its words and is on no line: %s', async (then) => {
+    const app = await mount([CHANGES_PANEL]);
+    app.settings('HEAD');
+    await app.publish(changesAnnouncement('10', BEFORE), [first]);
+    const line = row(0).querySelector<HTMLElement>('.combine-view__diff-row[data-new-line="3"]')!;
+    act(() => line.focus());
+    await act(async () => { fireEvent.keyDown(line, { key: 'c' }); });
+    fireEvent.change(field(), { target: { value: 'Why?' } });
+    expect(document.querySelector('[data-picked]')).not.toBeNull();
+    const box = field();
+    await app.publish(changesAnnouncement('20', COMMITTED), [edited]);
+    expect(field()).toBe(box);
+    expect(box.value).toBe('Why?');
+    expect(document.activeElement).toBe(box);
+    expect(document.querySelector('[data-picked]')).toBeNull();
+
+    if (then === 'close') {
+      app.list([changesSummary(changesAnnouncement('20', COMMITTED), { lifetime: 'scratch' })]);
+      fireEvent.click(screen.getByRole('button', { name: 'Close panel Local changes' }), { detail: 1 });
+      expect(screen.getByRole('alertdialog').textContent).toMatch(/1 comment/);
+      return;
+    }
+    await click(screen.getByRole('button', { name: 'Add comment' }));
+    const { draft, resolve } = app.port.threadDrafts[0]!;
+    expect(draft).toMatchObject({ text: 'Why?', anchor });
+    await act(async () => resolve('1' as DecimalU64));
+    // Not to the line that only has the same text.
+    expect(document.activeElement).toBe(row(0));
+    app.push({ agent: null, hold: null, otherApp: null, requests: [],
+      drafts: [{ id: '1' as DecimalU64, text: 'Why?', anchor, createdMs: 1, updatedMs: 1 }] });
+    expect(card('1')!.textContent).toContain('Outdated');
+  });
 });

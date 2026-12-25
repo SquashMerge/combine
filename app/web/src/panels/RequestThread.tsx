@@ -332,8 +332,8 @@ function Words({ anchor }: { anchor: CommentAnchor }) {
 }
 
 /** Gives the focus back to where the comment was opened from: false where that is gone. */
-function focusCommented(owner: Element, { anchor, by, id }: CommentBox): boolean {
-  if (anchor.type === 'diff') return focusPicked(owner, anchor, by);
+function focusCommented(owner: Element, { anchor, by, id }: CommentBox, place: CommentPlace | null): boolean {
+  if (anchor.type === 'diff') return focusPicked(owner, anchor, by, place?.at === 'outdated');
   const from = by === 'key' ? owner.querySelector<HTMLElement>('.view-panel-find-bar input')
     : id === null ? null : owner.querySelector<HTMLElement>(`[data-comment-mark~="${id}"]`);
   from?.focus({ preventScroll: true });
@@ -979,7 +979,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     leftFocused.current = null;
     if (owner !== null && (document.activeElement === null || document.activeElement === document.body)) {
       const lines = commented.current;
-      if (lines === null || !focusCommented(owner, lines)) focusFallback(owner);
+      if (lines === null || !focusCommented(owner, lines, store.place(space, panel, lines.anchor))) focusFallback(owner);
     }
   });
 

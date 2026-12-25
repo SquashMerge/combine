@@ -97,7 +97,7 @@ export type DiffPlace =
       /**
        * `other`: a diff of something else. `unloaded` and `gone`: no such file, yet or any more.
        * `hidden`: the same file version, but the diff has no longer all the lines. `outdated`: the
-       * lines changed, or can't be told from others.
+       * lines changed, can't be told from others, or were in a diff with another base.
        */
       at: 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated';
     };
@@ -140,6 +140,8 @@ export function locate(anchor: DiffAnchor, { files, subject, complete }: DrawnDi
   const lost: Located = { node: nodes[0]!, place: { at: 'outdated' } };
   // A review thread that was found nowhere has no version, and its quote alone may be a twin's.
   if (anchor.about != null && anchor.blob === null) return lost;
+  // Compared with another base, the same text is mostly on other lines (#504).
+  if (anchor.subject?.label !== subject?.label) return lost;
   const quoted = anchor.lines;
   if (quoted.length !== end - start + 1 || quoted.some(({ cut }) => cut)) return lost;
   let moved: Located | undefined;

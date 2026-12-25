@@ -143,6 +143,15 @@ describe('placeOf, by the first rule that holds', () => {
     expect(place({ ...lines, about }, [again])).toMatchObject({ at: 'moved' });
   });
 
+  it('6a: compared with another base, only the same blob keeps its lines, until the base is back', () => {
+    const base = (label: string) => ({ subject: { id: SUBJECT.id, label } });
+    const moved = later('1a2b3c4..7777777');
+    expect(place(lines, [moved], base(SUBJECT.label))).toMatchObject({ at: 'moved' });
+    expect(place(lines, [moved], base('acme/widgets#12 (7e7e7e7)'))).toEqual({ at: 'outdated' });
+    expect(place(lines, [DIFF], base('acme/widgets#12 (7e7e7e7)'))).toMatchObject({ at: 'here', start: 12 });
+    expect(place(lines, [], base('acme/widgets#12 (7e7e7e7)'))).toEqual({ at: 'gone' });
+  });
+
   it('7: lines found twice, a cut quote, and a range past the quote are outdated', () => {
     const twice = later('1a2b3c4..7777777', (each) => [...each, '@@ -60,0 +61,2 @@', '+const min = 0;', '+use(max);']);
     expect(place(lines, [twice])).toEqual({ at: 'outdated' });

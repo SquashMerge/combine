@@ -221,9 +221,9 @@ export function usePicking({ node, equals, file, rows, comments }: {
 
 /**
  * Gives the focus back once the box is done with these lines: to the line, if a key picked it and it
- * is still on the page, else to its file's row. False where the file isn't mounted.
+ * is still on the page and not `outdated`, else to its file's row. False where the file isn't mounted.
  */
-export function focusPicked(panel: ParentNode, anchor: DiffAnchor, by: Picking['by']): boolean {
+export function focusPicked(panel: ParentNode, anchor: DiffAnchor, by: Picking['by'], outdated = false): boolean {
   const roots = [...panel.querySelectorAll<HTMLElement>('.combine-view__diff[data-path]')]
     .filter(({ dataset }) => dataset.path === anchor.path)
     .flatMap((root) => {
@@ -236,7 +236,7 @@ export function focusPicked(panel: ParentNode, anchor: DiffAnchor, by: Picking['
   if (roots.length === 0) return false;
   const { place, node } = locate(anchor, { files: roots.map((each) => each.node), subject: anchor.subject, complete: true });
   const { root, item } = roots.find((each) => each.node === node) ?? roots[0]!;
-  const line = by === 'key' && (place.at === 'here' || place.at === 'moved')
+  const line = by === 'key' && !outdated && (place.at === 'here' || place.at === 'moved')
     ? findLine(item, root.dataset.key!, { side: place.side, n: place.start, section: place.section }) : null;
   // A review thread's button opened the box, and gets the focus back.
   const url = by === 'key' ? anchor.about?.url : undefined;
