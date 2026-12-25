@@ -1535,7 +1535,7 @@ pub fn json_len(text: &str) -> usize {
         .sum()
 }
 
-const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1";
+const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1, combine/object@1";
 
 fn refuse(detail: String) -> ManifestError {
     fail(ManifestErrorKind::Panel, detail)

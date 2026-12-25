@@ -9,7 +9,7 @@ use combined::core::{
 };
 use serde_json::{json, Value};
 
-const SHIPPED: [(&str, &str); 10] = [
+const SHIPPED: [(&str, &str); 11] = [
     ("row", include_str!("../src/core/records/schemas/row.json")),
     (
         "issue",
@@ -39,6 +39,10 @@ const SHIPPED: [(&str, &str); 10] = [
     (
         "diff",
         include_str!("../src/core/records/schemas/diff.json"),
+    ),
+    (
+        "object",
+        include_str!("../src/core/records/schemas/object.json"),
     ),
     (
         "envelope",
@@ -84,6 +88,7 @@ fn the_registry_holds_the_types_in_order() {
         "combine/issue_detail@1",
         "combine/pull_request_detail@1",
         "combine/diff@1",
+        "combine/object@1",
     ];
     assert_eq!(RecordType::ALL.len(), names.len());
     for (at, record_type) in RecordType::ALL.into_iter().enumerate() {
@@ -97,7 +102,7 @@ fn the_registry_holds_the_types_in_order() {
         );
         assert_eq!(
             record_type.record_max_bytes_override(),
-            (at >= 6).then_some(262_144),
+            (6..9).contains(&at).then_some(262_144),
             "{}",
             names[at]
         );
@@ -117,6 +122,7 @@ fn the_registry_holds_the_types_in_order() {
             (false, false, false),
             (false, false, true),
             (false, false, true),
+            (false, false, false),
             (false, false, false),
         ]
     );
@@ -928,7 +934,7 @@ fn descriptor_checks_follow_the_manifest_rules() {
     );
     assert_eq!(
         DescriptorRefusal::UnknownType.message(),
-        "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1 and combine/diff@1"
+        "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1 and combine/object@1"
     );
 
     let row = |columns| DescriptorSpec {
@@ -1073,6 +1079,7 @@ fn descriptor_checks_follow_the_manifest_rules() {
         RecordType::IssueDetail,
         RecordType::PullRequestDetail,
         RecordType::Diff,
+        RecordType::Object,
     ] {
         assert!(Descriptor::check(&spec(ty.name())).is_ok());
         let mut declaration = DescriptorSpec {

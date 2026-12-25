@@ -28,10 +28,11 @@ pub enum RecordType {
     IssueDetail,
     PullRequestDetail,
     Diff,
+    Object,
 }
 
 impl RecordType {
-    pub const ALL: [RecordType; 9] = [
+    pub const ALL: [RecordType; 10] = [
         RecordType::Row,
         RecordType::Issue,
         RecordType::PullRequest,
@@ -41,6 +42,7 @@ impl RecordType {
         RecordType::IssueDetail,
         RecordType::PullRequestDetail,
         RecordType::Diff,
+        RecordType::Object,
     ];
 
     /// The registry name, such as `combine/row@1`.
@@ -55,6 +57,7 @@ impl RecordType {
             RecordType::IssueDetail => "combine/issue_detail@1",
             RecordType::PullRequestDetail => "combine/pull_request_detail@1",
             RecordType::Diff => "combine/diff@1",
+            RecordType::Object => "combine/object@1",
         }
     }
 
@@ -75,6 +78,7 @@ impl RecordType {
             RecordType::IssueDetail => "issue_detail",
             RecordType::PullRequestDetail => "pull_request_detail",
             RecordType::Diff => "diff",
+            RecordType::Object => "object",
         }
     }
 
@@ -98,6 +102,7 @@ impl RecordType {
             RecordType::IssueDetail => include_str!("schemas/issue_detail.json"),
             RecordType::PullRequestDetail => include_str!("schemas/pull_request_detail.json"),
             RecordType::Diff => include_str!("schemas/diff.json"),
+            RecordType::Object => include_str!("schemas/object.json"),
         }
     }
 
@@ -189,6 +194,7 @@ fn build() -> Result<RecordTypeRegistry, SchemaError> {
             Schema::load(RecordType::IssueDetail.schema_text())?,
             Schema::load(RecordType::PullRequestDetail.schema_text())?,
             Schema::load(RecordType::Diff.schema_text())?,
+            Schema::load(RecordType::Object.schema_text())?,
         ],
         envelope: Schema::load(RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT)?,
     })
