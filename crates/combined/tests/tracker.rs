@@ -607,6 +607,78 @@ fn done_items_are_dropped() {
     assert!(rig.item(open).is_some() && rig.item(old).is_none());
 }
 
+/// The clock may have been set back since the others were finished.
+#[test]
+fn the_item_being_finished_stays() {
+    for by in [DoneBy::Agent, DoneBy::User] {
+        let mut rig = Rig::new();
+        rig.now = 1_000_000;
+        let last = rig.add("Last", Todo).id;
+        for _ in 0..DONE_ITEMS_MAX {
+            let id = rig.add("One", Todo).id;
+            rig.finish(id).unwrap();
+        }
+        rig.now = 1;
+        match by {
+            DoneBy::Agent => rig.update(last, status(Done)),
+            DoneBy::User => rig.finish(last),
+        }
+        .unwrap();
+        assert!(rig.item(last).is_some());
+        assert_eq!(rig.tracker.items().len(), DONE_ITEMS_MAX);
+    }
+}
+
+#[test]
+fn done_items_make_way_by_age() {
+    let long = |status| ItemFields {
+        detail: Some(Some("x".repeat(2_000))),
+        links: Some(vec![
+            url(&format!("https://e.com/{}", "a".repeat(2_000)));
+            5
+        ]),
+        ..fields("Long", status)
+    };
+    let mut rig = Rig::new();
+    let done: Vec<u64> = (0..3)
+        .map(|_| rig.add_in("/done", None, long(Todo)).unwrap().id)
+        .collect();
+    // Finished in another order than added.
+    for at in [1, 2, 0] {
+        rig.now += 1;
+        rig.finish(done[at]).unwrap();
+    }
+    let mut gone = Vec::new();
+    let mut added = 0;
+    while gone.len() < 3 {
+        let name = format!("/{}", added / OPEN_ITEMS_SPACE_MAX);
+        rig.add_in(&name, None, long(Todo)).unwrap();
+        added += 1;
+        for id in &done {
+            if rig.item(*id).is_none() && !gone.contains(id) {
+                gone.push(*id);
+            }
+        }
+    }
+    assert_eq!(gone, [done[1], done[2], done[0]]);
+
+    // Finished with more text than there is room for, an item doesn't make way for itself.
+    let mut rig = Rig::new();
+    let small = rig.add("Small", Todo).id;
+    let mut added = 0;
+    let mut fill = |rig: &mut Rig| {
+        added += 1;
+        rig.add_in(&format!("/{}", added / 40), None, long(Todo))
+    };
+    while fill(&mut rig).is_ok() {}
+    let longer = ItemFields {
+        detail: Some(Some("\\".repeat(2_000))),
+        ..long(Done)
+    };
+    let refusal = rig.refused(|rig| rig.update(small, longer));
+    assert_eq!(refusal, TrackerRefusal::TooLarge);
+}
+
 #[test]
 fn the_owner_passes_on_when_gone() {
     let (first, second) = (agent("t1"), agent("t2"));

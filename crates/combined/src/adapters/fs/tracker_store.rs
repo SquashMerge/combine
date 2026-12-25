@@ -2,11 +2,13 @@
 //!
 //! One thread writes, always the newest state, so quick changes make few writes and the daemon
 //! never waits for the disk. A write that fails is tried again each [`RETRY_EVERY`], and once
-//! more when the store is dropped. A symlink in the file's place is neither read nor replaced.
+//! more when the store is dropped. A symlink in the file's place is neither read nor replaced, and
+//! a file that can't be used is moved aside before anything is written.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -30,6 +32,8 @@ pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct FsTrackerStore {
     path: PathBuf,
     log: Log,
+    /// The file can't be used and is still in its place.
+    unmoved: Arc<AtomicBool>,
     states: Option<Sender<Vec<TrackerItem>>>,
     writer: Option<JoinHandle<()>>,
 }
@@ -41,27 +45,37 @@ impl FsTrackerStore {
 
     pub fn with_log(path: PathBuf, log: Log) -> Self {
         let (states, queued) = mpsc::channel();
-        let (file, say) = (path.clone(), Arc::clone(&log));
+        let unmoved = Arc::new(AtomicBool::new(false));
+        let file = TrackerFile {
+            path: path.clone(),
+            unmoved: Arc::clone(&unmoved),
+        };
+        let say = Arc::clone(&log);
         let writer = thread::spawn(move || write_newest(&file, &say, &queued));
         FsTrackerStore {
             path,
             log,
+            unmoved,
             states: Some(states),
             writer: Some(writer),
         }
     }
 
-    /// Moves a file that can't be used out of the way, so the next write doesn't lose it.
+    /// Moves a file that can't be used out of the way. While that fails nothing is written, which
+    /// would lose it.
     fn set_aside(&self, why: &str) {
-        let aside = self.path.with_extension("unreadable.json");
+        let aside = aside(&self.path);
         match fs::rename(&self.path, &aside) {
             Ok(()) => (self.log)(&format!(
                 "the tracker starts empty: {why}; its file is kept as {}",
                 aside.display()
             )),
-            Err(error) => (self.log)(&format!(
-                "the tracker starts empty: {why}; its file can't be renamed: {error}"
-            )),
+            Err(error) => {
+                self.unmoved.store(true, Ordering::SeqCst);
+                (self.log)(&format!(
+                    "the tracker starts empty: {why}; it isn't saved until its file can be renamed: {error}"
+                ));
+            }
         }
     }
 }
@@ -107,7 +121,18 @@ impl TrackerStore for FsTrackerStore {
     }
 }
 
-fn write_newest(path: &Path, log: &Log, states: &Receiver<Vec<TrackerItem>>) {
+/// Where the writer writes.
+struct TrackerFile {
+    path: PathBuf,
+    unmoved: Arc<AtomicBool>,
+}
+
+/// Where a file that can't be used goes.
+fn aside(path: &Path) -> PathBuf {
+    path.with_extension("unreadable.json")
+}
+
+fn write_newest(file: &TrackerFile, log: &Log, states: &Receiver<Vec<TrackerItem>>) {
     let mut unsaved: Option<Vec<TrackerItem>> = None;
     let mut failing = false;
     loop {
@@ -120,7 +145,7 @@ fn write_newest(path: &Path, log: &Log, states: &Receiver<Vec<TrackerItem>>) {
             unsaved = Some(states.try_iter().last().unwrap_or(state));
         }
         if let Some(items) = &unsaved {
-            match write(path, items) {
+            match file.write(items) {
                 Ok(()) => {
                     unsaved = None;
                     failing = false;
@@ -139,13 +164,19 @@ fn write_newest(path: &Path, log: &Log, states: &Receiver<Vec<TrackerItem>>) {
     }
 }
 
-fn write(path: &Path, items: &[TrackerItem]) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::other("its file isn't a regular file"))
+impl TrackerFile {
+    fn write(&self, items: &[TrackerItem]) -> io::Result<()> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::other("its file isn't a regular file"))
+            }
+            Ok(_) if self.unmoved.load(Ordering::SeqCst) => {
+                fs::rename(&self.path, aside(&self.path))?;
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+        self.unmoved.store(false, Ordering::SeqCst);
+        write_atomic(&self.path, &encode_items(items), 0o600)
     }
-    write_atomic(path, &encode_items(items), 0o600)
 }

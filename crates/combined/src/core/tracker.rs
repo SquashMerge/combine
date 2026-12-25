@@ -96,7 +96,7 @@ impl Tracker {
             revision: u64::from(!items.is_empty()),
             items,
         };
-        drop_done(&mut tracker.items, now_ms);
+        drop_done(&mut tracker.items, now_ms, None);
         tracker
     }
 
@@ -159,7 +159,7 @@ impl Tracker {
         };
         let mut items = self.items.clone();
         items.push(item.clone());
-        make_room(&mut items)?;
+        make_room(&mut items, None)?;
         item.id = ids.take_id();
         if let Some(last) = items.last_mut() {
             last.id = item.id;
@@ -220,9 +220,9 @@ impl Tracker {
         }
         let mut items = self.items.clone();
         items[at] = item.clone();
-        drop_done(&mut items, call.now_ms);
+        drop_done(&mut items, call.now_ms, Some(id));
         if grew {
-            make_room(&mut items)?;
+            make_room(&mut items, Some(id))?;
         }
         self.replace(items);
         Ok(item)
@@ -244,7 +244,7 @@ impl Tracker {
         set_status(&mut item, ItemStatus::Done, DoneBy::User, now_ms);
         let mut items = self.items.clone();
         items[at] = item.clone();
-        drop_done(&mut items, now_ms);
+        drop_done(&mut items, now_ms, Some(id));
         self.replace(items);
         Ok(item)
     }
@@ -296,7 +296,7 @@ impl Tracker {
 
     fn expire(&mut self, now_ms: u64) {
         let before = self.items.len();
-        drop_done(&mut self.items, now_ms);
+        drop_done(&mut self.items, now_ms, None);
         self.revision += u64::from(self.items.len() != before);
     }
 
@@ -320,20 +320,25 @@ fn set_status(item: &mut TrackerItem, status: ItemStatus, by: DoneBy, now_ms: u6
     item.status_ms = now_ms;
 }
 
-/// Drops the done items past their time, and the oldest past their number.
-fn drop_done(items: &mut Vec<TrackerItem>, now_ms: u64) {
+/// Drops the done items past their time, and the oldest past their number. `kept` is the item a
+/// call changes: it stays, whatever its times say.
+fn drop_done(items: &mut Vec<TrackerItem>, now_ms: u64, kept: Option<u64>) {
     items.retain(|item| {
-        item.done.is_none() || now_ms.saturating_sub(item.status_ms) < DONE_ITEM_MAX_AGE_MS
+        item.done.is_none()
+            || Some(item.id) == kept
+            || now_ms.saturating_sub(item.status_ms) < DONE_ITEM_MAX_AGE_MS
     });
     while items.iter().filter(|item| item.done.is_some()).count() > DONE_ITEMS_MAX {
-        drop_oldest_done(items);
+        if !drop_oldest_done(items, kept) {
+            return;
+        }
     }
 }
 
 /// Whether there was one.
-fn drop_oldest_done(items: &mut Vec<TrackerItem>) -> bool {
+fn drop_oldest_done(items: &mut Vec<TrackerItem>, kept: Option<u64>) -> bool {
     let oldest = (0..items.len())
-        .filter(|at| items[*at].done.is_some())
+        .filter(|at| items[*at].done.is_some() && Some(items[*at].id) != kept)
         .min_by_key(|at| (items[*at].status_ms, items[*at].id));
     if let Some(at) = oldest {
         items.remove(at);
@@ -341,10 +346,10 @@ fn drop_oldest_done(items: &mut Vec<TrackerItem>) -> bool {
     oldest.is_some()
 }
 
-/// Drops done items, the oldest first, until all fit.
-fn make_room(items: &mut Vec<TrackerItem>) -> Result<(), TrackerRefusal> {
+/// Drops done items but `kept`, the oldest first, until all fit.
+fn make_room(items: &mut Vec<TrackerItem>, kept: Option<u64>) -> Result<(), TrackerRefusal> {
     while encode_items(items).len() > TRACKER_MAX_BYTES {
-        if !drop_oldest_done(items) {
+        if !drop_oldest_done(items, kept) {
             return Err(TrackerRefusal::TooLarge);
         }
     }

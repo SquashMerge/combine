@@ -45,6 +45,14 @@ fn store(path: &Path) -> (FsTrackerStore, mpsc::Receiver<String>) {
     (store, log)
 }
 
+fn wait_written(path: &Path, wanted: &[u8]) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while fs::read(path).ok().as_deref() != Some(wanted) {
+        assert!(Instant::now() < until, "the newest state isn't written");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn load(path: &Path) -> (Vec<TrackerItem>, Vec<String>) {
     let (store, log) = store(path);
     let items = store.load();
@@ -100,6 +108,47 @@ fn a_bad_file_doesnt_stop_the_daemon() {
 }
 
 #[test]
+fn saving_goes_on_once_a_symlink_is_gone() {
+    let scratch = ShortTempDir::new();
+    let (_data, path) = data_dir(&scratch);
+    let target = scratch.path().join("target.json");
+    fs::write(&target, b"kept").unwrap();
+    symlink(&target, &path).unwrap();
+    let (store, log) = store(&path);
+    store.load();
+    store.put(&[item(1)]);
+    for _ in 0..2 {
+        log.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+    fs::remove_file(&path).unwrap();
+    wait_written(&path, &encode_items(&[item(1)]));
+    assert_eq!(fs::read(&target).unwrap(), b"kept");
+}
+
+/// A broken file that can't be moved aside isn't written over.
+#[test]
+fn a_bad_file_that_cant_be_moved_is_kept() {
+    let scratch = ShortTempDir::new();
+    let (data, path) = data_dir(&scratch);
+    let aside = data.path().join("tracker.unreadable.json");
+    fs::create_dir(&aside).unwrap();
+    fs::write(&path, b"broken").unwrap();
+    let (store, log) = store(&path);
+    assert_eq!(store.load(), []);
+    store.put(&[item(1)]);
+    let said = |part: &str| {
+        let line = log.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(line.contains(part), "{line}");
+    };
+    said("isn't saved until");
+    said("cannot save the tracker");
+    assert_eq!(fs::read(&path).unwrap(), b"broken");
+    fs::remove_dir(&aside).unwrap();
+    wait_written(&path, &encode_items(&[item(1)]));
+    assert_eq!(fs::read(&aside).unwrap(), b"broken");
+}
+
+#[test]
 fn a_failed_write_is_tried_again() {
     let scratch = ShortTempDir::new();
     let (data, path) = data_dir(&scratch);
@@ -116,11 +165,7 @@ fn a_failed_write_is_tried_again() {
     assert!(!path.exists());
     writable(0o700);
     let newest = encode_items(&[item(2)]);
-    let until = Instant::now() + Duration::from_secs(30);
-    while fs::read(&path).ok().as_ref() != Some(&newest) {
-        assert!(Instant::now() < until, "the newest state isn't written");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_written(&path, &newest);
     drop(store);
     assert_eq!(log.iter().count(), 0);
     assert_eq!(load(&path).0, [item(2)]);
