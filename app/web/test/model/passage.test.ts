@@ -195,6 +195,23 @@ describe('12a: steps that end alike', () => {
     expect(where(after, await doc(['One.', 'Done when green.', next, 'Two.', 'Try it by hand.'], ends))).toBe('lost');
   });
 
+  it('two alike on both sides are told apart by nothing, also once one is rewritten', async () => {
+    const next = 'Ask the owner before anything is deleted from the shared folder.';
+    const drawn = (second = 'Done when green.') =>
+      doc([suite, 'Done when green.', 'One.'], [suite, second, next], [suite, 'Done when green.', next], ['Four.', 'Done when green.', next]);
+    const anchor = done(await drawn(), 1);
+    expect(anchor.only).toEqual({ text: false, before: false, after: false, both: false });
+    expect(where(anchor, await drawn())).toBe('lost');
+    expect(where(anchor, await drawn('Try it by hand.'))).toBe('lost');
+  });
+
+  it('two neighbours that name different places name none', async () => {
+    const next = 'Ask the owner before anything is deleted from the shared folder.';
+    const anchor = done(await doc([NEAR, 'Done when green.', next], ['Other.', 'Done when green.']), 0);
+    expect(anchor.only).toEqual({ text: false, before: true, after: true, both: true });
+    expect(where(anchor, await doc([NEAR, 'Done when green.', 'One.'], ['Two.', 'Done when green.', next]))).toBe('lost');
+  });
+
   it('one that was removed leaves its neighbour to the one after it', async () => {
     const next = 'Ask the owner before anything is deleted from the shared folder.';
     const drawn = await doc([NEAR], ['Done when green.', next], ['Done when green.', next]);

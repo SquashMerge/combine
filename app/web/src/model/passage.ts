@@ -170,7 +170,9 @@ function wordsAt(anchor: PassageAnchor, { text: all }: DrawnNote): number | unde
   const left = before + text;
   const right = cut ? text : text + after;
   const both = single(between(anchor, all));
-  if (both !== undefined) return (only.before || !once(all, left)) && (only.after || !once(all, right)) ? both : undefined;
+  if (both !== undefined) {
+    return only.both && (only.before || !once(all, left)) && (only.after || !once(all, right)) ? both : undefined;
+  }
   if (only.text || !once(all, text)) {
     const byBefore = only.before && tells(before) ? single(places(all, left)) : undefined;
     const byAfter = !cut && only.after && tells(after) ? single(places(all, right)) : undefined;
