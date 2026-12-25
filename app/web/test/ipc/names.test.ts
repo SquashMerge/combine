@@ -6,6 +6,8 @@ import {
   CLIENT_STATE_COMMAND,
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
+  LIST_FILES_COMMAND,
+  OPEN_FILE_COMMAND,
   DETAIL_MODAL_CALL_COMMAND,
   CSP_PROBE_REPORT_COMMAND,
   ACT_ON_PANEL_THREAD_COMMAND,
@@ -98,6 +100,8 @@ const contract = JSON.parse(
     pinPanel: string;
     reopenPanel: string;
     createAndPlace: string;
+    openFile: string;
+    listFiles: string;
     saveSetting: string;
     setSelection: string;
     detailModalCall: string;
@@ -156,6 +160,8 @@ it('matches the shared ipc contract fixture', () => {
   expect(PIN_PANEL_COMMAND).toBe(contract.commands.pinPanel);
   expect(REOPEN_PANEL_COMMAND).toBe(contract.commands.reopenPanel);
   expect(CREATE_AND_PLACE_COMMAND).toBe(contract.commands.createAndPlace);
+  expect(OPEN_FILE_COMMAND).toBe(contract.commands.openFile);
+  expect(LIST_FILES_COMMAND).toBe(contract.commands.listFiles);
   expect(SAVE_SETTING_COMMAND).toBe(contract.commands.saveSetting);
   expect(SET_SELECTION_COMMAND).toBe(contract.commands.setSelection);
   expect(DETAIL_MODAL_CALL_COMMAND).toBe(contract.commands.detailModalCall);

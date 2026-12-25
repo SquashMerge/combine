@@ -106,3 +106,45 @@
   align-self: flex-end;
   color: var(--text-muted);
 }
+
+.file-picker-filter {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 10px;
+}
+
+/* One line is kept for the note, and the list keeps its height, so the dialog stays put. */
+.file-picker-note {
+  min-height: 20px;
+}
+
+/* An error stands in the note's place. */
+.panel-params-error + .file-picker-note:empty {
+  display: none;
+}
+
+.file-picker-list {
+  flex: 0 1 320px;
+  min-height: 80px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.file-picker-list li {
+  padding: 6px 10px;
+  border-left: 2px solid transparent;
+  cursor: pointer;
+}
+
+.file-picker-list li[aria-selected="true"] {
+  background: var(--surface);
+  border-left-color: var(--lavender);
+}
+
+.file-picker-list li[aria-disabled="true"] {
+  color: var(--text-muted);
+  cursor: default;
+}

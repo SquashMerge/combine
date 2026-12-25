@@ -28,6 +28,7 @@ export type PaletteAction =
   | { kind: 'move-panel'; space: SpaceKey; tile: string; panel: string }
   | { kind: 'move-tile'; space: SpaceKey; tile: string }
   | { kind: 'add-panel'; space: SpaceKey; tile: string }
+  | { kind: 'open-file'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
@@ -63,6 +64,8 @@ export interface PaletteHandlers {
   onMoveTile?: (space: SpaceKey, tile: string, opener: CloseOpener) => void;
   /** Opens the panel picker for the tile; `opener` says whether Enter ran the entry. */
   onAddPanel?: (space: SpaceKey, tile: string, opener: CloseOpener) => void;
+  /** Opens the file picker for the tile. */
+  onOpenFile?: (space: SpaceKey, tile: string) => void;
   /** `origin` is the session of the list the entry was built from, which the action must still match. */
   onEndTerminal?: (
     space: SpaceKey,
@@ -149,6 +152,13 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
       label: 'Add panel…',
       ...described(['in ', { code: folder }]),
       action: { kind: 'add-panel', space, tile: focusedTile },
+    });
+    entries.push({
+      id: `open-file:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Open file…',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'open-file', space, tile: focusedTile },
     });
   }
   if (focusedTile !== null && focused?.panel !== ACTIVE_TERMINAL_TAB) {
@@ -438,6 +448,9 @@ export function runPaletteAction(
       return;
     case 'add-panel':
       handlers.onAddPanel?.(action.space, action.tile, opener);
+      return;
+    case 'open-file':
+      handlers.onOpenFile?.(action.space, action.tile);
       return;
     case 'add-terminal':
       handlers.onAddTerminal?.(action.space);

@@ -87,8 +87,11 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
+| **Project file** | **Open file…** in the command palette, or agent (`show_file`) | A Markdown file of your project, in the same form as a note. The panel follows the file as it is saved; closing or removing the panel never changes the file |
 
 When an agent updates a Markdown note, the block you are reading stays where it is, and the blocks that changed get a bar on their left for 2 seconds. A note you left at the top stays at the top. Switch tabs or spaces and come back, and the note is where you left it, until you quit the app.
+
+To open a Markdown file of your project, run **Open file…** from the command palette. Type part of its name and press `Enter`, or type a path that isn't in the list, such as one in a hidden folder. The file opens in the focused tile; if it is open already, Combine shows it where it is.
 
 To find text in a Markdown note, click the note and press `Cmd+F` (macOS) or `Ctrl+F` (Linux). Every match is marked, and the search starts from the part you are reading. Press `Enter` for the next match, `Shift+Enter` for the previous one, and `Escape` to close. The search ignores case. If the note changes while you search, the matches are updated and the note doesn't move.
 

@@ -563,6 +563,20 @@ impl Core {
                 Some(create.request),
                 None,
             ),
+            ClientMessage::OpenFile(open) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(open.request),
+                None,
+            ),
+            ClientMessage::ListFiles(list) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(list.request),
+                None,
+            ),
             ClientMessage::SaveSetting(save) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

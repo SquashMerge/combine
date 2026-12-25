@@ -135,6 +135,7 @@ import { MovePicker } from './MovePicker';
 import { OFFLINE_TITLE, offlineReason } from './offlineLayout';
 import { type PalettePanels, sessionName } from './paletteEntries';
 import { Notices } from './Notices';
+import { FilePicker } from './FilePicker';
 import { PanelPicker } from './PanelPicker';
 import { SettingsDialog } from './SettingsDialog';
 import { TileChooser } from './TileChooser';
@@ -583,7 +584,9 @@ export function App({
   const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(new Set());
   const [confirmClose, setConfirmClose] = useState<ConfirmClose | null>(null);
   const [confirmEnd, setConfirmEnd] = useState<ConfirmEnd | null>(null);
+  // The panel picker or the file picker: one at a time, on the same terms.
   const [picker, setPicker] = useState<{
+    kind: 'panel' | 'file';
     space: SpaceKey;
     tile: string;
     keyHeld: boolean;
@@ -2181,10 +2184,39 @@ export function App({
     (space: SpaceKey, tile: string, keyHeld: boolean, awaitingSplit: boolean, opener: Element | null) => {
       if (panelPort === undefined || !layoutEditable || selectedId === null) return;
       if (spaceKeyId(space) !== selectedId) return;
-      setPicker({ space, tile, keyHeld, awaitingSplit, opener });
+      setPicker({ kind: 'panel', space, tile, keyHeld, awaitingSplit, opener });
     },
     [layoutEditable, panelPort, selectedId],
   );
+
+  // Opens the file picker for a tile, on the same terms. The palette's Open file… calls it.
+  const openFilePicker = useCallback(
+    (space: SpaceKey, tile: string) => {
+      if (panelPort === undefined || !layoutEditable || selectedId === null) return;
+      if (spaceKeyId(space) !== selectedId) return;
+      setChooser(null);
+      setPicker({ kind: 'file', space, tile, keyHeld: false, awaitingSplit: false, opener: null });
+    },
+    [layoutEditable, panelPort, selectedId],
+  );
+
+  /**
+   * A picker's panel is placed: the picker closes and the panel takes the tile focus. The layout the
+   * daemon sent before its reply may not have rendered yet: a tile that already holds the panel takes
+   * the focus and shows it at once, and is returned; otherwise the focus follows the layout.
+   */
+  function panelPlaced(space: SpaceKey, layoutTab: string, panel: string): string | null {
+    const wanted = { space: spaceKeyId(space), panel, layoutTab };
+    pendingFocus.current = wanted;
+    setPicker(null);
+    const current = layout.currentSnapshot(space);
+    if (current === null) return null;
+    const holder = panelHolder(current.tabs, layoutTab, panel);
+    if (holder === null) return null;
+    if (pendingFocus.current === wanted) pendingFocus.current = null;
+    focusInLayout(space, current.tabs, holder, panel);
+    return holder;
+  }
 
   // Opens the tile chooser for a tile, on the picker's terms.
   const openChooser = useCallback(
@@ -3160,6 +3192,7 @@ export function App({
         addTerminal={addTerminalSpace}
         onAddTerminal={openAddTerminal}
         onAddPanel={(space, tile, opener) => openChooser(space, tile, opener === 'key' && enterDown.current)}
+        onOpenFile={openFilePicker}
         terminalActions={terminalActionSpace}
         onEndTerminal={askEnd}
         onRemoveTerminal={removeTerminal}
@@ -3312,7 +3345,30 @@ export function App({
           {...(promptPort === undefined ? {} : { promptPort })}
         />
       )}
-      {shownPicker !== null && shownLayoutTab !== null && panelPort !== undefined && (
+      {shownPicker?.kind === 'file' && shownLayoutTab !== null && panelPort !== undefined && (
+        <FilePicker
+          key={`${spaceKeyId(shownPicker.space)}/${shownPicker.tile}`}
+          hostId={shownPicker.space.hostId}
+          space={shownPicker.space.path}
+          tile={shownPicker.tile}
+          opener={shownPicker.opener}
+          port={panelPort}
+          onOpened={(panel) => {
+            const { space } = shownPicker;
+            const holder = panelPlaced(space, shownLayoutTab.id, panel);
+            // The user named this file, so a hidden tab that holds its panel is shown.
+            const tabs = layout.currentSnapshot(space)?.tabs ?? [];
+            const tab = holder === null ? null : tabOfTile(tabs, holder);
+            if (holder !== null && tab !== null && tab.id !== shownLayoutTab.id) {
+              switchLayoutTab(tab.id, 'palette');
+              focusInLayout(space, tabs, holder, panel);
+            }
+            return holder;
+          }}
+          onClose={() => setPicker(null)}
+        />
+      )}
+      {shownPicker?.kind === 'panel' && shownLayoutTab !== null && panelPort !== undefined && (
         <PanelPicker
           key={`${spaceKeyId(shownPicker.space)}/${shownPicker.tile}`}
           hostId={shownPicker.space.hostId}
@@ -3323,21 +3379,7 @@ export function App({
           keyHeld={shownPicker.keyHeld}
           opener={shownPicker.opener}
           waiting={pickerWaiting ? 'Waiting for the new tile to be created…' : null}
-          onPlaced={(panel) => {
-            const { space } = shownPicker;
-            const wanted = { space: spaceKeyId(space), panel, layoutTab: shownLayoutTab.id };
-            pendingFocus.current = wanted;
-            setPicker(null);
-            // The layout the daemon sent before its reply may not have rendered yet: a tile that
-            // already holds the panel takes the focus and shows it at once; otherwise the focus
-            // follows the layout.
-            const current = layout.currentSnapshot(space);
-            if (current === null) return;
-            const holder = panelHolder(current.tabs, wanted.layoutTab, panel);
-            if (holder === null) return;
-            if (pendingFocus.current === wanted) pendingFocus.current = null;
-            focusInLayout(space, current.tabs, holder, panel);
-          }}
+          onPlaced={(panel) => void panelPlaced(shownPicker.space, shownLayoutTab.id, panel)}
           onClose={() => setPicker(null)}
           {...(pluginManagementPort === undefined ? {} : {
             onOpenPlugins: () => {

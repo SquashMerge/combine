@@ -164,6 +164,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::ExecutionManifest(_)
             | DaemonMessage::PanelApproved(_)
             | DaemonMessage::PanelCreated(_)
+            | DaemonMessage::Files(_)
             | DaemonMessage::SettingSaved(_)
             | DaemonMessage::SelectionSet(_)
             | DaemonMessage::DetailRowSelected(_)

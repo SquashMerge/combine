@@ -572,6 +572,20 @@ fn decoding_stays_within_its_allocation_bounds() {
         2 * frame_cap,
     );
 
+    // Version 24. The daemon's own listing holds at most 5,000 paths; a frame of empty ones is the
+    // most a client can be made to hold.
+    let files = full_control_frame(
+        r#"{"type":"files","request":1,"space":"s","truncated":false,"files":["#,
+        |_| r#""","#.to_owned(),
+        r#"""]"#,
+    );
+    match DaemonMessage::decode(&files) {
+        Ok((DaemonMessage::Files(list), _)) => assert!(list.files.len() > 300_000),
+        other => panic!("expected files, got {other:?}"),
+    }
+    // measured: largest 12582912, live 18874374
+    bounded::<DaemonMessage>("files", &files, 16 * frame_cap, 32 * frame_cap);
+
     let param = r#"{"name":"p","type":"string","title":null,"description":null,"required":false,"default":null,"enum":null,"const":null,"minimum":null,"maximum":null,"min_length":null,"max_length":null,"pattern":null,"format":null,"setting":null}"#;
     let panel_type = format!(
         r#"{{"reference":"a@1/b","panel_type":"b","title":"B","produces":"combine/issue@1","params":[{param}]}}"#

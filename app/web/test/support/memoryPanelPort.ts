@@ -22,6 +22,7 @@ import {
   type PanelResultContent,
   type PanelsChanged,
   type PanelsEvent,
+  type ProjectFiles,
   type RenderReport,
   type ScalarValue,
   type SpacePlugins,
@@ -121,6 +122,25 @@ export interface CreateSend {
   reject: (error: PanelRequestError) => void;
 }
 
+/** One `open_file` call, left unanswered until the test settles it. */
+export interface OpenSend {
+  hostId: HostId;
+  space: string;
+  path: string;
+  tile: string | null;
+  /** Answers with the panel's ID. */
+  resolve: (panel: string) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
+/** One `list_files` call, left unanswered until the test settles it. */
+export interface ListSend {
+  hostId: HostId;
+  space: string;
+  resolve: (files: ProjectFiles) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
 /** One `save_setting` call, left unanswered until the test settles it. */
 export interface SaveSend {
   hostId: HostId;
@@ -213,6 +233,8 @@ export class MemoryPanelPort implements PanelPort {
   readonly manifestSends: ManifestSend[] = [];
   readonly actions: PanelAction[] = [];
   readonly creates: CreateSend[] = [];
+  readonly opens: OpenSend[] = [];
+  readonly lists: ListSend[] = [];
   readonly saves: SaveSend[] = [];
   readonly reports: { hostId: HostId; report: RenderReport }[] = [];
   reportResult = true;
@@ -358,6 +380,18 @@ export class MemoryPanelPort implements PanelPort {
   ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       this.creates.push({ hostId, space, plugin, params, title, tile, resolve, reject });
+    });
+  }
+
+  openFile(hostId: HostId, space: string, path: string, tile: string | null): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      this.opens.push({ hostId, space, path, tile, resolve, reject });
+    });
+  }
+
+  listFiles(hostId: HostId, space: string): Promise<ProjectFiles> {
+    return new Promise<ProjectFiles>((resolve, reject) => {
+      this.lists.push({ hostId, space, resolve, reject });
     });
   }
 
@@ -586,6 +620,7 @@ export type PanelsFixture = Record<
   | 'pinned'
   | 'reopened'
   | 'created'
+  | 'files'
   | 'settingSaved'
   | 'spacePlugins'
   | 'append'

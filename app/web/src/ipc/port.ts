@@ -18,6 +18,7 @@ import type {
   PanelRefreshRequest,
   PanelResultContent,
   PanelsEvent,
+  ProjectFiles,
   RenderReport,
   ScalarValue,
   SelectionMutation,
@@ -259,6 +260,10 @@ export interface PanelPort {
     title: string | null,
     tile: string | null,
   ): Promise<string>;
+  /** Opens the project's Markdown file `path` in its one panel, placed in `tile`, or where the daemon decides when null; a panel already in a tile stays there. Resolves with the panel's ID, new or not; rejects with PanelRequestError. */
+  openFile(hostId: HostId, space: string, path: string, tile: string | null): Promise<string>;
+  /** The project's Markdown files, for the user to choose from; rejects with PanelRequestError. */
+  listFiles(hostId: HostId, space: string): Promise<ProjectFiles>;
   /** Saves a space setting, as it was shown: `expected` is the value the form saw (null for a key not set). Resolves when the daemon says it is saved, with `approved` false when its approval was not recorded; rejects with PanelRequestError (code `setting_conflict` when the file moved on, `read_only` when Combine cannot write the project's files). */
   saveSetting(
     hostId: HostId,

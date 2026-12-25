@@ -6,15 +6,17 @@ mod daemon_support;
 mod panel_support;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, FollowedFile, GetPanel, GetPanelResult, Panel,
-    PanelPart, PanelState, PanelSummary, Panels, RequestId,
+    ClientMessage, DaemonMessage, ErrorCode, Files, FollowedFile, GetPanel, GetPanelResult,
+    ListFiles, OpenFile, Panel, PanelPart, PanelState, PanelSummary, Panels, RequestId,
 };
 use combined::core::{PanelCreate, LAYOUT_FILE};
 use combined::model::{FollowedPath, PanelBody};
+use combined::ports::StoreError;
 use daemon_support::{wait_until, WireClient};
 use panel_support::{markdown, named, next_panels, watch_panels, PanelRig, ANSWER_WAIT};
 use serde_json::Value;
@@ -408,5 +410,290 @@ fn a_file_is_shown_up_to_two_mebibytes() {
     assert_eq!(
         over.file,
         file(Some("the file is larger than 2,097,152 bytes"))
+    );
+}
+
+/// A daemon with two empty tiles, and a client that watches the space.
+fn opener() -> (PanelRig, WireClient) {
+    let rig = PanelRig::new();
+    rig.spawn_terminal();
+    write(&rig, "one");
+    two_tiles(&rig, "");
+    rig.wait_panels_served();
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    (rig, client)
+}
+
+fn send_open(
+    rig: &PanelRig,
+    client: &mut WireClient,
+    request: u64,
+    path: &str,
+    tile: Option<&str>,
+) {
+    client.send(&ClientMessage::OpenFile(OpenFile {
+        request: RequestId(request),
+        space: rig.space.0.clone(),
+        path: path.to_owned(),
+        tile: tile.map(str::to_owned),
+    }));
+}
+
+/// The answer to an open: the panel's ID, or the refusal's code and text.
+fn opened(client: &WireClient, request: u64) -> Result<String, (ErrorCode, String)> {
+    loop {
+        match client.recv() {
+            DaemonMessage::PanelCreated(made) if made.request == RequestId(request) => {
+                return Ok(made.panel)
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                return Err((error.code, error.message))
+            }
+            _ => {}
+        }
+    }
+}
+
+fn wait_tiles(rig: &PanelRig, main: &[&str], side: &[&str]) {
+    let expected = [serde_json::json!(main), serde_json::json!(side)];
+    assert!(
+        wait_until(ANSWER_WAIT, || tiles(rig).as_ref() == Some(&expected)),
+        "{:?}",
+        tiles(rig)
+    );
+}
+
+#[test]
+fn opening_an_open_file_moves_nothing() {
+    let (rig, mut client) = opener();
+    send_open(&rig, &mut client, 5, PLAN, Some("side"));
+    let id = opened(&client, 5).unwrap();
+    wait_tiles(&rig, &[], &[&id]);
+    let (view, _) = rig.wait_state(&id, PanelState::Validated);
+    assert_eq!(
+        view.file.created_by,
+        Some(combine_protocol::CreatedBy::User)
+    );
+    let writes = rig.write_count(LAYOUT_FILE);
+
+    // The same file, written as a person may type it.
+    let absolute = plan(&rig).to_str().unwrap().to_owned();
+    for (request, path) in [(6, "./docs/plan.md"), (7, absolute.as_str())] {
+        send_open(&rig, &mut client, request, path, Some("main"));
+        assert_eq!(opened(&client, request), Ok(id.clone()));
+    }
+    std::thread::sleep(QUIET);
+    wait_tiles(&rig, &[], &[&id]);
+    assert_eq!(rig.write_count(LAYOUT_FILE), writes);
+    assert_eq!(rig.list_ids(), [id]);
+}
+
+#[test]
+fn opening_an_unplaced_file_places_it() {
+    let (rig, mut client) = opener();
+    send_open(&rig, &mut client, 5, PLAN, Some("side"));
+    let id = opened(&client, 5).unwrap();
+    wait_tiles(&rig, &[], &[&id]);
+    two_tiles(&rig, "");
+    wait_tiles(&rig, &[], &[]);
+    std::thread::sleep(QUIET);
+    send_open(&rig, &mut client, 6, PLAN, Some("main"));
+    assert_eq!(opened(&client, 6), Ok(id.clone()));
+    wait_tiles(&rig, &[&id], &[]);
+}
+
+#[test]
+fn opening_a_closed_file_shows_its_panel_in_the_tile() {
+    let (rig, mut client) = opener();
+    send_open(&rig, &mut client, 5, PLAN, Some("side"));
+    let id = opened(&client, 5).unwrap();
+    let (view, _) = rig.wait_state(&id, PanelState::Validated);
+    client.send(&ClientMessage::ClosePanel(combine_protocol::ClosePanel {
+        request: RequestId(6),
+        space: rig.space.0.clone(),
+        panel: id.clone(),
+        revision: view.revision,
+    }));
+    wait_tiles(&rig, &[], &[]);
+    send_open(&rig, &mut client, 7, PLAN, Some("main"));
+    assert_eq!(opened(&client, 7), Ok(id.clone()));
+    wait_tiles(&rig, &[&id], &[]);
+}
+
+/// `link.md`, a link to the plan.
+fn link(rig: &PanelRig) {
+    symlink(PLAN, PathBuf::from(&rig.space.0).join("link.md")).unwrap();
+}
+
+#[test]
+fn another_path_to_an_open_file_shows_its_panel() {
+    let (rig, mut client) = opener();
+    link(&rig);
+    send_open(&rig, &mut client, 5, PLAN, Some("side"));
+    let id = opened(&client, 5).unwrap();
+    wait_tiles(&rig, &[], &[&id]);
+    send_open(&rig, &mut client, 6, "link.md", Some("main"));
+    assert_eq!(opened(&client, 6), Ok(id.clone()));
+    wait_tiles(&rig, &[], &[&id]);
+
+    let (view, _) = rig.wait_state(&id, PanelState::Validated);
+    client.send(&ClientMessage::ClosePanel(combine_protocol::ClosePanel {
+        request: RequestId(7),
+        space: rig.space.0.clone(),
+        panel: id.clone(),
+        revision: view.revision,
+    }));
+    wait_tiles(&rig, &[], &[]);
+    send_open(&rig, &mut client, 8, "link.md", Some("main"));
+    assert_eq!(opened(&client, 8), Ok(id.clone()));
+    wait_tiles(&rig, &[&id], &[]);
+    assert_eq!(rig.list_ids(), [id]);
+}
+
+/// Both look for their file before either has a panel.
+#[test]
+fn two_paths_to_one_file_opened_at_once_make_one_panel() {
+    let (rig, mut client) = opener();
+    link(&rig);
+    fs::write(PathBuf::from(&rig.space.0).join("other.md"), "other").unwrap();
+    send_open(&rig, &mut client, 5, "other.md", Some("main"));
+    let other = opened(&client, 5).unwrap();
+    let mut second = rig.client();
+    watch_panels(&mut second, &rig.space, 1);
+    send_open(&rig, &mut client, 6, PLAN, Some("main"));
+    send_open(&rig, &mut second, 6, "link.md", Some("side"));
+    let id = opened(&client, 6).unwrap();
+    assert_ne!(id, other);
+    assert_eq!(opened(&second, 6), Ok(id));
+    assert_eq!(rig.list_ids().len(), 2);
+}
+
+#[test]
+fn two_opens_of_one_file_make_one_panel() {
+    let (rig, mut client) = opener();
+    let mut other = rig.client();
+    watch_panels(&mut other, &rig.space, 1);
+    send_open(&rig, &mut client, 5, PLAN, Some("main"));
+    send_open(&rig, &mut other, 6, PLAN, Some("side"));
+    let id = opened(&client, 5).unwrap();
+    // Both answers wait for the first save.
+    let file = format!("panels/{id}/panel.json");
+    assert!(rig.bytes(&file).is_some());
+    assert_eq!(opened(&other, 6), Ok(id.clone()));
+    assert_eq!(rig.list_ids(), [id]);
+    assert_eq!(rig.write_count(&file), 1);
+}
+
+#[test]
+fn a_failed_open_leaves_no_panel() {
+    let (rig, mut client) = opener();
+    rig.store
+        .fail_writes(&rig.space, Some(StoreError::Unavailable("full".to_owned())));
+    send_open(&rig, &mut client, 5, PLAN, Some("main"));
+    let (code, message) = opened(&client, 5).unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidRequest);
+    assert!(message.starts_with("the panel wasn't created"), "{message}");
+    assert!(wait_until(ANSWER_WAIT, || rig.list_ids().is_empty()));
+    rig.store.fail_writes(&rig.space, None);
+    std::thread::sleep(QUIET);
+    assert!(rig.list_ids().is_empty());
+    wait_tiles(&rig, &[], &[]);
+}
+
+#[test]
+fn an_open_never_removes_a_panel_it_didnt_make() {
+    let (rig, mut client) = opener();
+    rig.store
+        .fail_writes(&rig.space, Some(StoreError::Unavailable("full".to_owned())));
+    // An agent's create keeps its panel though its save fails, and tries again.
+    rig.create(file_panel("plan")).unwrap();
+    send_open(&rig, &mut client, 5, PLAN, Some("main"));
+    assert_eq!(opened(&client, 5), Ok("plan".to_owned()));
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.list_ids(), ["plan"]);
+}
+
+#[test]
+fn an_open_is_refused_with_its_reason() {
+    let (rig, mut client) = opener();
+    let refusal = |client: &mut WireClient, request, path: &str, tile| {
+        send_open(&rig, client, request, path, tile);
+        opened(client, request).unwrap_err()
+    };
+    for (request, path, why) in [
+        (5, "notes.txt", "only .md and .markdown files can be shown"),
+        (6, "../plan.md", "the path leads outside the project"),
+        (7, "/etc/plan.md", "the path leads outside the project"),
+        (8, ".git/plan.md", "the path leads into .git"),
+    ] {
+        assert_eq!(
+            refusal(&mut client, request, path, None),
+            (ErrorCode::InvalidRequest, why.to_owned())
+        );
+    }
+    let (code, why) = refusal(&mut client, 9, PLAN, Some(""));
+    assert_eq!(code, ErrorCode::InvalidRequest);
+    assert!(why.starts_with("the tile ID isn't valid: "), "{why}");
+    // A connection that watches no space opens nothing in it.
+    let mut stranger = rig.client();
+    assert_eq!(
+        refusal(&mut stranger, 5, PLAN, None),
+        (
+            ErrorCode::InvalidRequest,
+            "the connection isn't watching that space".to_owned()
+        )
+    );
+    assert!(rig.list_ids().is_empty());
+}
+
+fn listed(
+    client: &mut WireClient,
+    request: u64,
+    space: &str,
+) -> Result<Files, (ErrorCode, String)> {
+    client.send(&ClientMessage::ListFiles(ListFiles {
+        request: RequestId(request),
+        space: space.to_owned(),
+    }));
+    loop {
+        match client.recv() {
+            DaemonMessage::Files(files) if files.request == RequestId(request) => return Ok(files),
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                return Err((error.code, error.message))
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_client_lists_the_projects_markdown_files() {
+    let (rig, mut client) = opener();
+    fs::write(plan(&rig).with_file_name("notes.txt"), "no").unwrap();
+    fs::write(PathBuf::from(&rig.space.0).join("README.md"), "yes").unwrap();
+    // One listing after another is no overlap.
+    for request in [5, 6] {
+        assert_eq!(
+            listed(&mut client, request, &rig.space.0),
+            Ok(Files {
+                request: RequestId(request),
+                space: rig.space.0.clone(),
+                files: vec!["README.md".to_owned(), PLAN.to_owned()],
+                truncated: false,
+            })
+        );
+    }
+    let mut stranger = rig.client();
+    assert_eq!(
+        listed(&mut stranger, 5, &rig.space.0).unwrap_err(),
+        (
+            ErrorCode::InvalidRequest,
+            "the connection isn't watching that space".to_owned()
+        )
+    );
+    assert_eq!(
+        listed(&mut client, 7, "/no/such/space").unwrap_err().0,
+        ErrorCode::UnknownSpace
     );
 }

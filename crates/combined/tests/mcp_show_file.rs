@@ -189,6 +189,25 @@ fn an_open_file_answers_without_placement() {
     assert_eq!(tiles(&rig), json!([[id], []]));
 }
 
+/// A link, and on a disk that ignores case other letters, name the file whose panel is open.
+#[test]
+fn another_path_to_an_open_file_answers_with_its_panel() {
+    let (rig, mut wire) = rig_and_wire();
+    let made = ok(wire.tool("show_file", json!({"path": PLAN, "placement": "main"})));
+    let root = PathBuf::from(&rig.space.0);
+    std::os::unix::fs::symlink(PLAN, root.join("link.md")).unwrap();
+    let mut others = vec!["link.md"];
+    if root.join("DOCS/PLAN.MD").exists() {
+        others.push("DOCS/PLAN.MD");
+    }
+    for path in others {
+        // Without a placement, a file that has no panel is refused.
+        let answered = ok(wire.tool("show_file", json!({ "path": path })));
+        assert_eq!(answered["panel"], made["panel"], "{path}");
+    }
+    assert_eq!(rig.list_ids().len(), 1);
+}
+
 /// Matrix row 42.
 #[test]
 fn an_unplaced_file_panel_says_so() {
@@ -213,6 +232,27 @@ fn an_unplaced_file_panel_says_so() {
     assert_eq!(placed["panel"], id);
     assert_eq!(placed.get("placement_note"), None);
     wait_tiles(&rig, json!([[], [id]]));
+}
+
+/// After a restart over a broken layout nothing tells where the user has the panel.
+#[test]
+fn a_panel_is_not_called_unplaced_while_the_layout_is_unusable() {
+    let (mut rig, mut wire) = rig_and_wire();
+    let made = ok(wire.tool("show_file", json!({"path": PLAN, "placement": "main"})));
+    let id = made["panel"].clone();
+    wait_tiles(&rig, json!([[id], []]));
+    drop(wire);
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, b"{".to_vec());
+    rig.restart();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+    wire.wait_loaded();
+    rig.wait_state(id.as_str().unwrap(), PanelState::Validated);
+
+    let answered = ok(wire.tool("show_file", json!({"path": PLAN})));
+
+    assert_eq!(answered["panel"], id);
+    assert_eq!(answered.get("placement_note"), None, "{answered}");
 }
 
 /// After a restart the panels can be read before the layout is.

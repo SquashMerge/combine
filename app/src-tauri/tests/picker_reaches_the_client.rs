@@ -1,5 +1,6 @@
 //! The panel picker reaches the client through the hosts service: the watch answer is followed by
-//! the space's plugin listing, a `create_and_place` is answered with the panel made, and a
+//! the space's plugin listing, a `create_and_place` is answered with the panel made, a
+//! `list_files` with the project's Markdown files, an `open_file` with the file's panel, and a
 //! `save_setting` with its saving or a `setting_conflict`. In-process daemon on the fake backend;
 //! no ssh, no network listener and no herdr-core.
 
@@ -20,8 +21,8 @@ use combine_app::hosts::panels::PanelReply;
 use combine_app::hosts::service::{HostsService, ServiceDeps, SnapshotSink};
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_protocol::{
-    ClientMessage, CreateAndPlace, CreateParams, ErrorCode, HostId, PluginAvailability, RequestId,
-    SaveSetting, ScalarValue, WatchLayout,
+    ClientMessage, CreateAndPlace, CreateParams, ErrorCode, HostId, ListFiles, OpenFile,
+    PluginAvailability, RequestId, SaveSetting, ScalarValue, WatchLayout,
 };
 use support::{write_hosts, PanelEvent, PluginDaemon, RecordingPanels, ScratchDir};
 
@@ -81,6 +82,7 @@ fn reply_to(events: &Receiver<PanelEvent>, request: RequestId, what: &str) -> Pa
         };
         let answered = match &reply {
             PanelReply::Created(created) => created.request == request,
+            PanelReply::Files(files) => files.request == request,
             PanelReply::SettingSaved(saved) => saved.request == request,
             PanelReply::Error { request: asked, .. } => *asked == request,
             _ => false,
@@ -92,7 +94,7 @@ fn reply_to(events: &Receiver<PanelEvent>, request: RequestId, what: &str) -> Pa
 }
 
 #[test]
-fn the_listing_a_creation_and_a_saved_setting_reach_the_client() {
+fn the_listings_a_creation_an_open_and_a_saved_setting_reach_the_client() {
     let scratch = ScratchDir::new();
     let mut daemon = PluginDaemon::start(&scratch, HOST, "p");
     let client_dir = scratch.path.join("client");
@@ -170,6 +172,36 @@ fn the_listing_a_creation_and_a_saved_setting_reach_the_client() {
     };
     assert_eq!(created.space, space);
     assert!(!created.panel.is_empty());
+
+    std::fs::create_dir_all(std::path::Path::new(&space).join("docs")).expect("a folder");
+    std::fs::write(std::path::Path::new(&space).join("docs/plan.md"), "# Plan").expect("a file");
+    let list = outbound
+        .send(&host, RequestKind::Panel, |request| {
+            ClientMessage::ListFiles(ListFiles {
+                request,
+                space: space.clone(),
+            })
+        })
+        .expect("send the listing");
+    let PanelReply::Files(listed) = reply_to(&events, RequestId(list.0), "the files") else {
+        panic!("the listing must be answered with files");
+    };
+    assert_eq!(listed.files, ["docs/plan.md"]);
+    let open = outbound
+        .send(&host, RequestKind::Panel, |request| {
+            ClientMessage::OpenFile(OpenFile {
+                request,
+                space: space.clone(),
+                path: listed.files[0].clone(),
+                tile: None,
+            })
+        })
+        .expect("send the open");
+    let PanelReply::Created(opened) = reply_to(&events, RequestId(open.0), "the open") else {
+        panic!("the open must be answered with panel_created");
+    };
+    assert_eq!(opened.space, space);
+    assert_ne!(opened.panel, created.panel);
 
     let save = |value: &str, expected: Option<&str>| {
         outbound

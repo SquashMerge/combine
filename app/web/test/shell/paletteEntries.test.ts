@@ -269,6 +269,7 @@ describe('paletteEntries', () => {
         'close-panel',
         'pin-panel',
         'add-panel',
+        'open-file',
         'show-active-terminal',
         'switch-space',
         'switch-space',
@@ -311,32 +312,45 @@ describe('paletteEntries', () => {
       expect(calls).toEqual([['tile-1', 'key']]);
     });
 
+    it('offers Open file for the focused tile and runs it on its handler', () => {
+      const entry = (p: PalettePanels) => buildPaletteEntries(sample(), p).find((e) => e.action.kind === 'open-file');
+      const action = { kind: 'open-file', space: alpha, tile: 'tile-1' } as const;
+      expect(entry(panels())).toMatchObject({ label: 'Open file…', detail: 'in alpha', action });
+      expect(entry(panels({ focused: null, focusedTile: null }))).toBeUndefined();
+      const calls: string[] = [];
+      const base = { onSelectSpace: () => {}, onSelectTerminal: () => {}, onRetryHost: () => {} };
+      runPaletteAction(action, { ...base, onOpenFile: (_space, tile) => calls.push(tile) }, 'key');
+      runPaletteAction(action, base);
+      expect(calls).toEqual(['tile-1']);
+    });
+
     const moveEntries = (p: PalettePanels) =>
       buildPaletteEntries(sample(), p).filter((e) => e.action.kind === 'move-panel' || e.action.kind === 'move-tile');
 
     it('offers Move panel to… and Move tile to… after the other panel actions', () => {
       const entries = buildPaletteEntries(sample(), panels({ canMove: { tab: true, tile: true } }));
-      expect(entries.map((e) => e.action.kind).slice(0, 6)).toEqual([
+      expect(entries.map((e) => e.action.kind).slice(0, 7)).toEqual([
         'close-panel',
         'pin-panel',
         'add-panel',
+        'open-file',
         'show-active-terminal',
         'move-panel',
         'move-tile',
       ]);
-      expect(entries[4]).toMatchObject({
+      expect(entries[5]).toMatchObject({
         id: `move-panel:${spaceKeyId(alpha)}:tile-1:wip`,
         label: 'Move panel to…',
         detail: 'Wip in alpha',
         action: { kind: 'move-panel', space: alpha, tile: 'tile-1', panel: 'wip' },
       });
-      expect(entries[5]).toMatchObject({
+      expect(entries[6]).toMatchObject({
         id: `move-tile:${spaceKeyId(alpha)}:tile-1`,
         label: 'Move tile to…',
         detail: 'in alpha',
         action: { kind: 'move-tile', space: alpha, tile: 'tile-1' },
       });
-      expect(entries[4]?.group).toBe(entries[0]?.group);
+      expect(entries[5]?.group).toBe(entries[0]?.group);
     });
 
     it("names a terminal tab by its label in Move panel to…", () => {
@@ -397,6 +411,7 @@ describe('paletteEntries', () => {
       expect(kinds).not.toContain('close-panel');
       expect(kinds).not.toContain('pin-panel');
       expect(kinds).not.toContain('add-panel');
+      expect(kinds).not.toContain('open-file');
       expect(entries.filter((e) => e.action.kind === 'show-panel').map((e) => e.label)).toEqual(['Notes', 'Wip']);
     });
 

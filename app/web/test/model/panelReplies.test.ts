@@ -304,6 +304,17 @@ describe('PanelReplies', () => {
     });
   });
 
+  it('waitFiles resolves with the files, and rejects any other reply', async () => {
+    const replies = new PanelReplies();
+    const listed = replies.waitFiles('h1', req(1));
+    replies.onEvent({ kind: 'files', hostId: 'h1', request: req(1), space: '/work', files: ['a.md'], truncated: true });
+    await expect(listed).resolves.toEqual({ files: ['a.md'], truncated: true });
+    replies.onEvent(done('closed', 2));
+    await expect(replies.waitFiles('h1', req(2))).rejects.toMatchObject({
+      message: 'The host sent an unexpected reply.',
+    });
+  });
+
   it('waitCreated and waitSettingSaved reject with the daemon code of an error', async () => {
     const replies = new PanelReplies();
     const created = replies.waitCreated('h1', req(1));

@@ -263,6 +263,33 @@ pub struct CreateAndPlace {
     pub tile: Option<String>,
 }
 
+/// Opens a Markdown file of the project in a panel and places the panel. `path` is relative to the
+/// project's folder, or absolute and under it. A file has at most one open panel: when it has one
+/// already, that panel is the answer, and one that is in a tile stays there. `tile` is required and
+/// may be `null`; it is the placement hint, as in `create_and_place`. The file needn't exist yet.
+/// The daemon answers `panel_created` carrying this `request`, or an `error` with
+/// `invalid_request` (a path a panel can't show, a malformed tile ID, a space the connection
+/// doesn't watch, a panel that couldn't be written, or one closed or changed meanwhile),
+/// `unknown_space` or `panel_limit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFile {
+    pub request: RequestId,
+    pub space: String,
+    pub path: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub tile: Option<String>,
+}
+
+/// Asks for the project's Markdown files, for a person to choose from. The daemon answers `files`
+/// carrying this `request`, or an `error` with `invalid_request` (a space the connection doesn't
+/// watch, a listing of this connection still running, or a project folder that can't be read) or
+/// `unknown_space`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFiles {
+    pub request: RequestId,
+    pub space: String,
+}
+
 /// Saves one space setting, compare before replace. `expected` is the value the client showed
 /// for `key`, or `null` when the key was absent: the daemon refuses with `setting_conflict` when
 /// the file holds another. The daemon answers `setting_saved` carrying this `request` once the
@@ -1090,6 +1117,8 @@ pub enum ClientMessage {
     GetExecutionManifest(GetExecutionManifest),
     ApprovePanel(ApprovePanel),
     CreateAndPlace(CreateAndPlace),
+    OpenFile(OpenFile),
+    ListFiles(ListFiles),
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
     SelectDetailRow(SelectDetailRow),
@@ -1150,6 +1179,8 @@ impl ClientMessage {
             Self::GetExecutionManifest(_) => "get_execution_manifest",
             Self::ApprovePanel(_) => "approve_panel",
             Self::CreateAndPlace(_) => "create_and_place",
+            Self::OpenFile(_) => "open_file",
+            Self::ListFiles(_) => "list_files",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
             Self::SelectDetailRow(_) | Self::SelectRelatedDetail(_) => "select_detail_row",

@@ -108,6 +108,17 @@ pub enum CreateLanding {
     Lost,
 }
 
+/// How an opened file's panel stands ([`PanelStore::open_landing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenLanding {
+    /// Open, and in its file.
+    Landed,
+    /// Open, with its first write still to land.
+    Writing,
+    /// Closed, gone or showing something else.
+    Gone,
+}
+
 /// A request to make a panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelCreate {
@@ -3306,6 +3317,22 @@ impl PanelStore {
         }
     }
 
+    /// How the panel `id` that an open of `path` found or made stands, whatever its revision: the
+    /// file's text may have changed since.
+    pub fn open_landing(&self, space: &SpaceId, id: &str, path: &FollowedPath) -> OpenLanding {
+        let rec = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id))
+            .filter(|rec| rec.live())
+            .filter(|rec| matches!(&rec.file.body, PanelBody::File(shown) if shown == path));
+        match rec {
+            None => OpenLanding::Gone,
+            Some(rec) if rec.is_create_save() => OpenLanding::Writing,
+            Some(_) => OpenLanding::Landed,
+        }
+    }
+
     /// Whether the panel is, or was last known to be, a plugin panel: live, closed or removed.
     pub fn is_plugin_panel(&self, space: &SpaceId, id: &str) -> bool {
         let Some(state) = self.spaces.get(space) else {
@@ -3360,6 +3387,14 @@ impl PanelStore {
         self.spaces
             .get(space)
             .map(SpaceState::followed_files)
+            .unwrap_or_default()
+    }
+
+    /// The paths of the space's file panels, those of live panels before those of closed ones.
+    pub fn file_panel_paths(&self, space: &SpaceId) -> Vec<FollowedPath> {
+        self.spaces
+            .get(space)
+            .map(SpaceState::file_panel_paths)
             .unwrap_or_default()
     }
 

@@ -380,13 +380,25 @@ pub struct PanelApproved {
     pub manifest_hash: String,
 }
 
-/// The panel is created and placed, answering a `create_and_place` with that `request`. `panel`
-/// is the daemon-made panel ID. It is control traffic.
+/// The panel is created and placed, answering a `create_and_place` or an `open_file` with that
+/// `request`. `panel` is the panel's ID; after an `open_file` it may be a panel that was there
+/// before. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelCreated {
     pub request: RequestId,
     pub space: String,
     pub panel: String,
+}
+
+/// The project's Markdown files, answering a `list_files` with that `request`. Each path is relative
+/// to the project's folder, those in shallower folders first. `truncated` is true when a bound left
+/// files out, or may have. It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Files {
+    pub request: RequestId,
+    pub space: String,
+    pub files: Vec<String>,
+    pub truncated: bool,
 }
 
 /// The setting is saved, answering a `save_setting` with that `request`. `approved` is false
@@ -1141,6 +1153,7 @@ pub enum DaemonMessage {
     ExecutionManifest(ExecutionManifest),
     PanelApproved(PanelApproved),
     PanelCreated(PanelCreated),
+    Files(Files),
     SettingSaved(SettingSaved),
     SelectionSet(SelectionSet),
     DetailRowSelected(DetailRowSelected),
@@ -1197,6 +1210,7 @@ impl DaemonMessage {
             Self::ExecutionManifest(_) => "execution_manifest",
             Self::PanelApproved(_) => "panel_approved",
             Self::PanelCreated(_) => "panel_created",
+            Self::Files(_) => "files",
             Self::SettingSaved(_) => "setting_saved",
             Self::SelectionSet(_) => "selection_set",
             Self::DetailRowSelected(_) => "detail_row_selected",
@@ -1256,7 +1270,7 @@ impl DaemonMessage {
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`, `space_management_result`, `plugin_management_result`,
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
-    /// `panel_created`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
+    /// `panel_created`, `files`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
     /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
     /// `prompt_sent`, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
     /// of output.
