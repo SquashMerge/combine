@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import {
@@ -44,6 +44,7 @@ function mount(first: { summary: PanelSummary; settings?: SettingsListing | null
   const rendered = render(element());
   return {
     port,
+    unmount: () => rendered.unmount(),
     show(next: Partial<typeof shown>) {
       shown = { ...shown, ...next };
       rendered.rerender(element());
@@ -292,5 +293,153 @@ describe('Refresh', () => {
     panel.show({ connected: false, settings: null });
     fireEvent.click(refresh);
     expect(panel.port.refreshRequests).toHaveLength(1);
+  });
+});
+
+const reject = async (run: (error: PanelRequestError) => void, code = 'busy', message = 'The host is busy') => {
+  await act(async () => run(new PanelRequestError(code, message)));
+};
+const resolve = async (run: (answer: { approved: boolean }) => void) => {
+  await act(async () => run({ approved: true }));
+};
+const alerts = () => screen.queryAllByRole('alert').map((each) => each.textContent);
+const refreshButton = () => within(bar()).getByRole('button', { name: 'Refresh' });
+/** A newer result of the folder, drawn. */
+async function newer(panel: Awaited<ReturnType<typeof drawn>>, id: string, changes: Partial<ResultChanges> = {}) {
+  panel.show({ summary: changesSummary(changesAnnouncement(id, changes)) });
+  await panel.pull([file(1, 5)]);
+}
+const choose = (name: RegExp) => {
+  fireEvent.click(base());
+  fireEvent.click(item(name));
+};
+
+describe('what the bar says goes with what it was about', () => {
+  it('a refused refresh is said until a newer result, and a new press', async () => {
+    const panel = await drawn();
+    fireEvent.click(refreshButton());
+    await reject(panel.port.refreshRequests[0]!.reject);
+    expect(alerts()).toEqual(["Couldn't refresh: The host is busy"]);
+    fireEvent.click(refreshButton());
+    expect(alerts()).toEqual([]);
+    await reject(panel.port.refreshRequests[1]!.reject);
+    await newer(panel, '20');
+    expect(alerts()).toEqual([]);
+  });
+
+  it('a refresh a newer result called off says nothing', async () => {
+    const panel = await drawn();
+    fireEvent.click(refreshButton());
+    await newer(panel, '20');
+    await reject(panel.port.refreshRequests[0]!.reject, 'busy', 'The panel refresh was cancelled.');
+    expect(alerts()).toEqual([]);
+  });
+
+  it('the old base\'s details don\'t stand beside a new one', async () => {
+    const panel = await drawn({ doing: 'merge' });
+    panel.show({ settings: settings('release/2') });
+    expect(base().textContent).toBe('Compared with release/2');
+    expect(details()).toBeUndefined();
+  });
+
+  it('a saved value gives way to the next listing', async () => {
+    const panel = await drawn();
+    choose(/Last commit/);
+    await resolve(panel.port.saves[0]!.resolve);
+    panel.show({ settings: settings('theirs') });
+    expect(base().textContent).toBe('Compared with theirs');
+  });
+
+  it('a listing that came before the answer is what holds', async () => {
+    const panel = await drawn();
+    choose(/Last commit/);
+    panel.show({ settings: settings('theirs') });
+    await resolve(panel.port.saves[0]!.resolve);
+    expect(base().textContent).toBe('Compared with theirs');
+  });
+
+  it('a conflict names the value that replaced yours, until that changes or the menu opens', async () => {
+    const panel = await drawn();
+    choose(/Last commit/);
+    await reject(panel.port.saves[0]!.reject, 'setting_conflict');
+    panel.show({ connected: false, settings: null });
+    expect(alerts()).toEqual(["The base was changed elsewhere, so yours wasn't saved."]);
+    panel.show({ connected: true, settings: settings('other') });
+    expect(alerts()).toEqual(["The base was changed elsewhere, so yours wasn't saved. It is now other."]);
+    panel.show({ settings: settings('fourth') });
+    expect(alerts()).toEqual([]);
+    choose(/Last commit/);
+    await reject(panel.port.saves[1]!.reject, 'setting_conflict');
+    fireEvent.click(base());
+    expect(alerts()).toEqual([]);
+  });
+
+  it('the dialog expects the value it opened over, and after a conflict the newer one', async () => {
+    const panel = await drawn();
+    openDialog('mine');
+    panel.show({ settings: settings('theirs') });
+    fireEvent.submit(screen.getByRole('dialog'));
+    expect(panel.port.saves[0]).toMatchObject({ value: 'mine', expected: null });
+    await reject(panel.port.saves[0]!.reject, 'setting_conflict');
+    fireEvent.submit(screen.getByRole('dialog'));
+    expect(panel.port.saves[1]).toMatchObject({ value: 'mine', expected: 'theirs' });
+  });
+
+  it('the dialog and its text come back with the panel, without taking the focus', async () => {
+    const first = await drawn();
+    openDialog('release/2');
+    first.unmount();
+    await drawn();
+    expect(field().value).toBe('release/2');
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    cleanup();
+    await drawn();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe('the bar keeps the focus and the keys', () => {
+  it('goes to Retry when a read fails and Refresh gives way', async () => {
+    const panel = await drawn();
+    refreshButton().focus();
+    panel.show({ summary: failed('failed', 'There is no branch or commit "gone" here.') });
+    expect(within(bar()).queryByRole('button', { name: 'Refresh' })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Retry' }));
+  });
+
+  it('closes a menu that can no longer be used', async () => {
+    const panel = await drawn();
+    fireEvent.click(base());
+    panel.show({ connected: false });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(base());
+  });
+
+  it('closes the menu on Tab, and keeps its Escape from the app', async () => {
+    await drawn();
+    fireEvent.click(base());
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    fireEvent.click(base());
+    const heard = vi.fn();
+    document.addEventListener('keydown', heard);
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    document.removeEventListener('keydown', heard);
+    expect(heard).not.toHaveBeenCalled();
+  });
+
+  it('leaves the focus elsewhere when a save closes the dialog, and makes one save at a time', async () => {
+    const panel = await drawn();
+    openDialog('mine');
+    fireEvent.submit(screen.getByRole('dialog'));
+    fireEvent.submit(screen.getByRole('dialog'));
+    expect(panel.port.saves).toHaveLength(1);
+    const elsewhere = document.body.appendChild(document.createElement('button'));
+    elsewhere.focus();
+    await resolve(panel.port.saves[0]!.resolve);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
   });
 });

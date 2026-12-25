@@ -1,17 +1,24 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
+import type { HostId } from '../model/ids';
 import type { GitOperation, ResultChanges, ScalarValue, SettingsListing } from '../model/panels';
 import { CHANGES_BASE_SETTING } from '../model/builtInPanels';
 import { PanelRequestError } from '../model/panels';
 import { displayCell } from '../model/records';
 import { shownError } from './dataPanelView';
+import { keepTypedBase, typedBase } from './panelViewMemory';
 
 export interface ChangesBarProps {
+  hostId: HostId;
+  space: string;
+  panelId: string;
   connected: boolean;
   /** The space's settings as the host last listed them; null until it has. */
   settings: SettingsListing | null;
   /** What the drawn result compares; null while none is drawn. */
   changes: ResultChanges | null;
+  /** The drawn result, so that what was said about an earlier one goes. */
+  resultId: string | null;
   /** How many files are shown when the rest was left out for its size; null when nothing was. */
   firstFiles: number | null;
   /** Saves the base. `expected` is the value shown, null for a setting that isn't there. */
@@ -66,30 +73,42 @@ function blockedBy(connected: boolean, settings: SettingsListing | null): string
   return null;
 }
 
-type Failure = { kind: 'conflict'; from: SettingsListing | null } | { kind: 'failed'; message: string };
+type Failure =
+  /** `was` is the value the save expected; `now` the one that had replaced it, once listed. */
+  | { kind: 'conflict'; was: ScalarValue; now?: { value: ScalarValue; name: string } }
+  | { kind: 'failed'; message: string };
 
 /**
  * The line above a Local changes panel's files: what they are compared with, and what git is in the
  * middle of. The base is a setting of the space, so its button works before the first result and
  * after a failed one, when a wrong base has to be put right.
  */
-export function ChangesBar({ connected, settings, changes, firstFiles, save, refresh }: ChangesBarProps) {
+export function ChangesBar({
+  hostId, space, panelId, connected, settings, changes, resultId, firstFiles, save, refresh,
+}: ChangesBarProps) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
-  const [open, setOpen] = useState<'menu' | 'dialog' | null>(null);
-  const [text, setText] = useState('');
+  const [restored] = useState(() => typedBase(hostId, space, panelId));
+  const [open, setOpen] = useState<'menu' | 'dialog' | null>(restored === undefined ? null : 'dialog');
+  const [text, setText] = useState(restored?.text ?? '');
+  // What the dialog's save expects: the value it opened over, until a conflict has named another.
+  const expected = useRef<{ value: ScalarValue | null } | null>(
+    restored === undefined ? null : { value: restored.expected });
+  // Only a press opens a dialog into the focus: one shown again leaves it where the user is.
+  const focusDialog = useRef(false);
+  const lostRefresh = useRef(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [refreshProblem, setRefreshProblem] = useState<string | null>(null);
   // A save that was answered before the host listed the settings again.
   const [saved, setSaved] = useState<{ value: string; over: SettingsListing | null } | null>(null);
-  const latest = useRef(settings);
+  const drawn = useRef(resultId);
   useLayoutEffect(() => {
-    latest.current = settings;
-  }, [settings]);
+    drawn.current = resultId;
+  }, [resultId]);
 
   useEffect(() => {
     mounted.current = true;
@@ -112,7 +131,8 @@ export function ChangesBar({ connected, settings, changes, firstFiles, save, ref
 
   // The menu takes the focus when it is opened, on the choice that holds, and the dialog in its field.
   useEffect(() => {
-    if (open === 'dialog') {
+    if (open === 'dialog' && focusDialog.current) {
+      focusDialog.current = false;
       field.current?.focus();
       field.current?.select();
     }
@@ -132,6 +152,46 @@ export function ChangesBar({ connected, settings, changes, firstFiles, save, ref
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
   }, [open]);
 
+  useEffect(() => {
+    keepTypedBase(hostId, space, panelId,
+      open === 'dialog' ? { text, expected: expected.current === null ? held : expected.current.value } : null);
+  }, [hostId, space, panelId, open, text, held]);
+
+  // A refusal was about the result then shown, over the connection then there.
+  const offered = refresh !== null;
+  useEffect(() => {
+    setRefreshProblem(null);
+  }, [resultId, connected, offered]);
+
+  // A conflict names the value that replaced the one expected, and goes once that changes too.
+  useEffect(() => {
+    if (failure?.kind !== 'conflict' || !known) return;
+    if (failure.now === undefined) {
+      if (value !== failure.was) setFailure({ ...failure, now: { value, name: nameOf(value, null) } });
+    } else if (value !== failure.now.value) {
+      setFailure(null);
+    }
+  }, [failure, known, value]);
+
+  // A menu of choices that can't be made closes; the dialog stays, for what was typed.
+  useEffect(() => {
+    if (blocked !== null && open === 'menu') close();
+  }, [blocked, open]);
+
+  // Refresh gives way to Retry when a read fails: the focus goes there, not to the page.
+  const refreshButton = useCallback((node: HTMLButtonElement | null) => {
+    if (node === null) return;
+    return () => {
+      if (document.activeElement === node) lostRefresh.current = true;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (!lostRefresh.current) return;
+    lostRefresh.current = false;
+    const retry = root.current?.closest('.data-panel')?.querySelector<HTMLElement>('.data-panel-retry');
+    (retry ?? button.current)?.focus();
+  });
+
   /** Closes the menu or dialog. The focus goes back to the button only if it was in there. */
   function close() {
     const inside = root.current?.querySelector('.changes-popover')?.contains(document.activeElement) === true;
@@ -139,26 +199,29 @@ export function ChangesBar({ connected, settings, changes, firstFiles, save, ref
     if (inside) button.current?.focus();
   }
 
-  async function choose(next: string) {
+  async function choose(next: string, over: ScalarValue | null = held) {
     if (blocked !== null || saving) return;
     if (next === value) {
       setFailure(null);
       close();
       return;
     }
-    const over = settings;
+    const before = settings;
     setSaving(true);
     setFailure(null);
     try {
-      await save(next, held);
+      await save(next, over);
       if (!mounted.current) return;
-      // A newer listing already says what the host holds, which may be another window's choice.
-      if (latest.current === over) setSaved({ value: next, over });
+      // Shown only until a newer listing says what the host holds, even one that came before this.
+      setSaved({ value: next, over: before });
       close();
     } catch (error) {
       if (!mounted.current) return;
-      setFailure(error instanceof PanelRequestError && error.code === 'setting_conflict'
-        ? { kind: 'conflict', from: over }
+      const conflict = error instanceof PanelRequestError && error.code === 'setting_conflict';
+      // The user has been told of the other value: the next press saves over it.
+      if (conflict) expected.current = null;
+      setFailure(conflict
+        ? { kind: 'conflict', was: over ?? AUTOMATIC }
         : { kind: 'failed', message: shownError(error instanceof Error ? error.message : String(error)) });
       if (open === 'menu') close();
     } finally {
@@ -183,8 +246,8 @@ export function ChangesBar({ connected, settings, changes, firstFiles, save, ref
 
   const problem = failure === null ? null
     : failure.kind === 'failed' ? `Couldn't change what is compared: ${failure.message}`
-      : settings !== failure.from && name !== null
-        ? `The base was changed elsewhere, so yours wasn't saved. It is now ${name}.`
+      : failure.now !== undefined
+        ? `The base was changed elsewhere, so yours wasn't saved. It is now ${failure.now.name}.`
         : "The base was changed elsewhere, so yours wasn't saved.";
   const problemLine: ReactNode = problem === null ? null
     : <p id={`${id}-problem`} className="data-panel-error" role="alert">{problem}</p>;
@@ -212,6 +275,7 @@ export function ChangesBar({ connected, settings, changes, firstFiles, save, ref
           title={blocked ?? (name === null ? undefined : `Compared with ${name}`)}
           onClick={() => {
             if (blocked !== null) return;
+            setFailure(null);
             setOpen(open === null ? 'menu' : null);
           }}>
           <span className="changes-base-name">{name === null ? 'Compared with…' : `Compared with ${name}`}</span>
@@ -220,12 +284,13 @@ export function ChangesBar({ connected, settings, changes, firstFiles, save, ref
           </svg>
         </button>
         {refresh !== null && (
-          <button type="button" className="changes-refresh" aria-disabled={connected ? undefined : 'true'}
+          <button ref={refreshButton} type="button" className="changes-refresh" aria-disabled={connected ? undefined : 'true'}
             onClick={() => {
               if (!connected) return;
               setRefreshProblem(null);
+              const about = resultId;
               refresh().catch((error: unknown) => {
-                if (!mounted.current) return;
+                if (!mounted.current || drawn.current !== about) return;
                 setRefreshProblem(shownError(error instanceof Error ? error.message : String(error)));
               });
             }}>
@@ -249,6 +314,8 @@ export function ChangesBar({ connected, settings, changes, firstFiles, save, ref
             if (blocked !== null || saving) return;
             setText(custom ? String(value) : '');
             setFailure(null);
+            expected.current = { value: held };
+            focusDialog.current = true;
             setOpen('dialog');
           })}
         </div>
@@ -257,7 +324,7 @@ export function ChangesBar({ connected, settings, changes, firstFiles, save, ref
         <form className="changes-popover changes-dialog" role="dialog" aria-labelledby={`${id}-label`}
           onSubmit={(event) => {
             event.preventDefault();
-            if (!cannotSave) void choose(typed);
+            if (!cannotSave) void choose(typed, expected.current === null ? held : expected.current.value);
           }}>
           <label id={`${id}-label`} htmlFor={`${id}-field`}>Compare with a branch, tag or commit</label>
           <input ref={field} id={`${id}-field`} type="text" value={text} readOnly={saving} spellCheck={false}

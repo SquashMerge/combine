@@ -1022,7 +1022,15 @@ function DataPanelInstance({
         controller.abort();
         return false;
       })
-        .finally(() => { drawRequests.current.delete(pending); }).then(() => undefined);
+        .then(
+          () => undefined,
+          (cause: unknown) => {
+            // A newer draw or a lost host called it off, which is no refusal to report.
+            if (controller.signal.aborted || !pending.isLive()) return;
+            throw cause;
+          },
+        )
+        .finally(() => { drawRequests.current.delete(pending); });
     }
     const reoffer = state.plugin.emitReoffer?.draw === shown ? state.plugin.emitReoffer : undefined;
     const emitScope = reoffer === undefined ? scope : reofferScopes.current.get(reoffer);
@@ -1171,6 +1179,10 @@ function DataPanelInstance({
       data-fill={view.content && shown != null && fillsPanel(shown.kind.definition.view) ? 'true' : undefined}>
       {changesBar && (
         <ChangesBar
+          hostId={hostId}
+          space={space}
+          panelId={panelId}
+          resultId={drawn?.resultId ?? null}
           connected={connected}
           settings={settings}
           changes={view.content ? drawn?.announcement.changes ?? null : null}
