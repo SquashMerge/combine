@@ -2173,7 +2173,7 @@ describe('comments, after review', () => {
 describe('16: comments on a text or a diagram', () => {
   const placeButton = (at: Element) => at.querySelector<HTMLButtonElement>('.request-place button');
   const passage = (text: string, over: Partial<PassageAnchor> = {}): PassageAnchor => ({
-    type: 'passage', file: null, start: 1, end: 1, text, cut: false, before: '', after: '', only: true, lost: false, ...over,
+    type: 'passage', file: null, start: 1, end: 1, text, cut: false, before: '', after: '', only: { text: true, before: true, after: true }, lost: false, ...over,
   });
   const part: PartAnchor = { type: 'part', kind: 'node', id: 'B', text: 'Retry?', cut: false, lost: false };
   /** A text of one paragraph a line. */

@@ -12,8 +12,8 @@ use std::time::Duration;
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{add_draft, add_request, decode_thread, encode_thread, sha256_hex};
 use combined::model::{
-    AboutThread, Anchor, DiffAnchor, DiffSide, PartAnchor, PartKind, PassageAnchor, QuotedLine,
-    Said, SpaceId, Subject, Thread,
+    AboutThread, Anchor, DiffAnchor, DiffSide, Only, PartAnchor, PartKind, PassageAnchor,
+    QuotedLine, Said, SpaceId, Subject, Thread,
 };
 use combined::ports::ThreadStore;
 use daemon_support::ShortTempDir;
@@ -264,7 +264,11 @@ fn a_thread_file_keeps_passages_and_parts() {
             cut: true,
             before: "again. ".to_owned(),
             after: String::new(),
-            only: false,
+            only: Only {
+                text: false,
+                before: true,
+                after: false,
+            },
             lost: false,
         });
         add_draft(&mut commented, id, "why?", passage, None, id).unwrap();

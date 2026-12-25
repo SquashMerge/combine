@@ -600,6 +600,10 @@ fn check_passage(passage: &PassageAnchor) -> Result<(), ThreadRefusal> {
     {
         return refuse("the text around a passage is at most 60 characters and 240 bytes a side");
     }
+    let only = passage.only;
+    if only.text && !(only.before && only.after) {
+        return refuse("a text that stood once stood once with what is around it too");
+    }
     check_drawn(&passage.text)
 }
 
@@ -1662,8 +1666,9 @@ fn left_out(count: u64, more: bool) -> String {
     format!("| … {count}{more} {comments} not shown\n")
 }
 
-/// What one reviewer wrote, in at most `max_bytes`. Its later lines start with `>`, as no name, count or line of a diff does, so that none of them
-/// reads as another person's, as Combine's or as code. `None` when not even its first character fits.
+/// What one reviewer wrote, in at most `max_bytes`. Its later lines start with `>`, as no name,
+/// count or line of a diff does, so that none of them reads as another person's, as Combine's or
+/// as code. `None` when not even its first character fits.
 fn said_text(said: &Said, max_bytes: usize, dollar: Dollar) -> Option<String> {
     let start = format!(
         "| {}: ",

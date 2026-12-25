@@ -53,9 +53,10 @@ describe('11: the lines of a selection', () => {
     const drawn = await note(`${'x'.repeat(70)}\n\nWe *wait*\nlonger.\n\n${'😀'.repeat(70)}`, 'docs/plan.md');
     expect(on(drawn, 'We wait longer')).toEqual({
       type: 'passage', file: 'docs/plan.md', start: 3, end: 4, text: 'We wait longer', cut: false,
-      before: `${'x'.repeat(59)}\n`, after: `.\n${'😀'.repeat(58)}`, only: true, lost: false,
+      before: `${'x'.repeat(59)}\n`, after: `.\n${'😀'.repeat(58)}`, lost: false,
+      only: { text: true, before: true, after: true },
     });
-    expect(on(await note('one\n\none'), 'one').only).toBe(false);
+    expect(on(await note('one\n\none'), 'one').only).toEqual({ text: false, before: false, after: true });
   });
 
   it('leaves out white space at its ends, and is none when it is nothing else', async () => {
@@ -94,7 +95,7 @@ describe('12: finding a passage again', () => {
   it('twice, by both neighbours, by one of them, or not at all', async () => {
     const twice = await doc(NEAR, 'We wait.', NEXT, 'Between.', 'We wait.', 'End.');
     const anchor = on(twice, 'We wait.');
-    expect(anchor.only).toBe(false);
+    expect(anchor.only).toEqual({ text: false, before: true, after: true });
     expect(where(anchor, twice)).toBe('found 3-3 "We wait."');
     expect(where(on(twice, 'We wait.', 'We wait.', 1), twice)).toBe('found 9-9 "We wait."');
     expect(where(anchor, await doc(NEAR, 'We wait.', 'Another.', 'Between.', 'We wait.', 'End.'))).toBe('found 3-3 "We wait."');

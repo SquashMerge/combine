@@ -536,13 +536,12 @@ mod tests {
     /// The web parses each of these words; a new one has to be added on both sides.
     #[test]
     fn a_passage_and_a_part_cross_as_the_protocol_has_them() {
-        for anchor in [
-            json!({
-                "type": "passage", "file": null, "start": 41, "end": 43, "text": "We wait.",
-                "cut": false, "before": "again. ", "after": " The cap", "only": true, "lost": false,
-            }),
-            json!({"type": "part", "kind": "node", "id": "B", "text": "", "cut": false, "lost": true}),
-        ] {
+        let contract = contract();
+        let anchors = contract["panelThreadDrawnAnchors"]
+            .as_array()
+            .expect("the fixture has them");
+        assert_eq!(anchors.len(), 2);
+        for anchor in anchors {
             let draft = ThreadDraft {
                 id: 41,
                 text: "Why?".into(),
@@ -560,7 +559,7 @@ mod tests {
                 push(Some(thread)),
             ));
             let crossed = event.pointer("/thread/drafts/0/anchor");
-            assert_eq!(crossed, Some(&anchor), "{event}");
+            assert_eq!(crossed, Some(anchor), "{event}");
         }
     }
 

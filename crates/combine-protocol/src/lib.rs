@@ -117,7 +117,7 @@ pub use terminals::{
     SubscriptionDelivery, TerminalInfo, TerminalState,
 };
 pub use threads::{
-    AboutThread, Anchor, DiffAnchor, DiffSide, DraftPlace, DraftSend, PanelThread,
+    AboutThread, Anchor, DiffAnchor, DiffSide, DraftPlace, DraftSend, Only, PanelThread,
     PanelThreadAction, PanelThreadDone, PanelThreadPush, PartAnchor, PartKind, PassageAnchor,
     QuotedLine, Said, SavePanelDraft, SendPanelRequest, Subject, ThreadAction, ThreadAgent,
     ThreadDelivery, ThreadDraft, ThreadHold, ThreadMessage, ThreadOrigin, ThreadPhase,

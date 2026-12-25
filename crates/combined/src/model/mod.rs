@@ -83,7 +83,7 @@ pub use terminal::{
     GROUP_KEY_MAX_BYTES,
 };
 pub use thread::{
-    AboutThread, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, PanelPresence,
+    AboutThread, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, Only, PanelPresence,
     PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind, RequestOrigin,
     RequestPhase, Said, Subject, Thread, ThreadAgent, ThreadMessage,
 };

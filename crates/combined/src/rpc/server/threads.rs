@@ -23,7 +23,7 @@ use crate::core::{
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
-    AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace,
+    AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, Only,
     PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
     RequestOrigin, RequestPhase, Said, SpaceId, Subject, TermState, Thread, ThreadAgent,
     ThreadMessage,
@@ -968,7 +968,11 @@ fn wire_anchor(anchor: &Anchor) -> wire::Anchor {
             cut: passage.cut,
             before: passage.before.clone(),
             after: passage.after.clone(),
-            only: passage.only,
+            only: wire::Only {
+                text: passage.only.text,
+                before: passage.only.before,
+                after: passage.only.after,
+            },
             lost: passage.lost,
         }),
         Anchor::Part(part) => wire::Anchor::Part(wire::PartAnchor {
@@ -1036,7 +1040,11 @@ fn model_anchor(anchor: wire::Anchor) -> Anchor {
             cut: passage.cut,
             before: passage.before,
             after: passage.after,
-            only: passage.only,
+            only: Only {
+                text: passage.only.text,
+                before: passage.only.before,
+                after: passage.only.after,
+            },
             lost: passage.lost,
         }),
         wire::Anchor::Part(part) => Anchor::Part(PartAnchor {

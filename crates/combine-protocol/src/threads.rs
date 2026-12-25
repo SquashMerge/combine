@@ -86,7 +86,7 @@ struct FlatAnchor {
     cut: Option<bool>,
     before: Option<String>,
     after: Option<String>,
-    only: Option<bool>,
+    only: Option<Only>,
     kind: Option<PartKind>,
     id: Option<String>,
 }
@@ -168,10 +168,18 @@ pub struct PassageAnchor {
     /// The drawn text around it, by which one of several alike is known.
     pub before: String,
     pub after: String,
-    /// The text stood in one place only when it was picked.
-    pub only: bool,
+    pub only: Only,
     /// It wasn't found when the comment was sent. A client sends `false`.
     pub lost: bool,
+}
+
+/// What stood in one place only when a passage was picked: its text, that text after `before`, and
+/// that text before `after`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Only {
+    pub text: bool,
+    pub before: bool,
+    pub after: bool,
 }
 
 /// A part of a Mermaid diagram.

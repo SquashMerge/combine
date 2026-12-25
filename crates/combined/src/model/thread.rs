@@ -94,10 +94,18 @@ pub struct PassageAnchor {
     /// The drawn text around it.
     pub before: String,
     pub after: String,
-    /// The text stood in one place only when it was picked.
-    pub only: bool,
+    pub only: Only,
     /// It was looked for at the send and not found.
     pub lost: bool,
+}
+
+/// What stood in one place only when a passage was picked: its text, that text after `before`, and
+/// that text before `after`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Only {
+    pub text: bool,
+    pub before: bool,
+    pub after: bool,
 }
 
 /// A part of a Mermaid diagram.

@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AboutThread, Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend,
-    ErrorCode, PanelThread, PanelThreadAction, PartAnchor, PartKind, PassageAnchor, QuotedLine,
-    Renderer, ReopenPanel, RequestId, Said, SavePanelDraft, SendPanelRequest, TermId, ThreadAction,
-    ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
+    ErrorCode, Only, PanelThread, PanelThreadAction, PartAnchor, PartKind, PassageAnchor,
+    QuotedLine, Renderer, ReopenPanel, RequestId, Said, SavePanelDraft, SendPanelRequest, TermId,
+    ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -1896,7 +1896,11 @@ fn passage() -> PassageAnchor {
         cut: false,
         before: "Try again. ".to_owned(),
         after: String::new(),
-        only: true,
+        only: Only {
+            text: true,
+            before: true,
+            after: true,
+        },
         lost: false,
     }
 }

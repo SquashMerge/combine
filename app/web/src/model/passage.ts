@@ -112,20 +112,28 @@ function single<T>(found: Iterable<T>): T | undefined {
   return only;
 }
 
+const once = (text: string, needle: string): boolean => single(places(text, needle)) !== undefined;
+
 /** The anchor of the text from `from` up to `to`; `null` when that is only white space. */
 export function passageAt(note: DrawnNote, from: number, to: number): PassageAnchor | null {
   const { text, file } = note;
   const [start, end] = trimmed(text, Math.max(0, from), Math.min(text.length, to));
   if (start === end) return null;
-  const whole = text.slice(start, end);
-  const kept = startOf(whole.split('\n', TEXT_MAX_LINES).join('\n'), TEXT_MAX_BYTES);
+  const all = text.slice(start, end);
+  const kept = startOf(all.split('\n', TEXT_MAX_LINES).join('\n'), TEXT_MAX_BYTES);
   const { first, last } = rangeAt(note, start, end);
   // No character is more than two units long.
   const before = [...text.slice(Math.max(0, start - 2 * NEIGHBOUR_CHARACTERS), start)].slice(-NEIGHBOUR_CHARACTERS);
   const after = [...text.slice(end, end + 2 * NEIGHBOUR_CHARACTERS)].slice(0, NEIGHBOUR_CHARACTERS);
   return {
-    type: 'passage', file, start: first, end: last, text: kept, cut: kept.length < whole.length,
-    before: before.join(''), after: after.join(''), only: single(places(text, kept)) !== undefined, lost: false,
+    type: 'passage', file, start: first, end: last, text: kept, cut: kept.length < all.length,
+    before: before.join(''), after: after.join(''), lost: false,
+    only: {
+      text: once(text, kept),
+      before: once(text, before.join('') + kept),
+      // What follows one kept only by its start doesn't touch it.
+      after: once(text, kept.length < all.length ? kept : kept + after.join('')),
+    },
   };
 }
 
@@ -149,7 +157,7 @@ function wordsAt({ text, before, after, cut, only }: PassageAnchor, note: DrawnN
     if (left && (cut || right)) both.push(at);
     if ((left && byBefore) || (right && byAfter)) one.push(at);
   }
-  return single(both) ?? single(one) ?? (only ? single(places(all, text)) : undefined);
+  return single(both) ?? single(one) ?? (only.text ? single(places(all, text)) : undefined);
 }
 
 /** Where a passage kept only by its start ends: at what stood after it, else as many lines on as it had. */

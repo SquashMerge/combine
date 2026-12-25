@@ -101,10 +101,17 @@ export interface PassageAnchor {
   /** The drawn text around it. */
   before: string;
   after: string;
-  /** The text stood in one place only when it was picked. */
-  only: boolean;
+  /** What stood in one place only when it was picked. */
+  only: Only;
   /** It wasn't found when the comment was sent. */
   lost: boolean;
+}
+
+/** The text, that text after `before`, and that text before `after`. */
+export interface Only {
+  text: boolean;
+  before: boolean;
+  after: boolean;
 }
 
 /** A part of a Mermaid diagram. */
@@ -268,6 +275,11 @@ function parseAbout(value: unknown, what: string): AboutThread {
   };
 }
 
+function parseOnly(value: unknown, what: string): Only {
+  const r = asRecord(value, what);
+  return { text: flag(r['text'], `${what}.text`), before: flag(r['before'], `${what}.before`), after: flag(r['after'], `${what}.after`) };
+}
+
 function parseAnchor(value: unknown, what: string): CommentAnchor {
   const r = asRecord(value, what);
   const type = word(['diff', 'passage', 'part'] as const, r['type'], `${what}.type`);
@@ -287,7 +299,7 @@ function parseAnchor(value: unknown, what: string): CommentAnchor {
     cut,
     before: str(r['before'], `${what}.before`),
     after: str(r['after'], `${what}.after`),
-    only: flag(r['only'], `${what}.only`),
+    only: parseOnly(r['only'], `${what}.only`),
     lost,
   };
 }

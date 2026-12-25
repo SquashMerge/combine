@@ -9,7 +9,7 @@ use combined::core::{
     OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
 use combined::model::{
-    AboutThread, AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, DraftPlace,
+    AboutThread, AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, DraftPlace, Only,
     PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
     RequestPhase, Said, SpaceId, Subject, Thread, ThreadAgent, ThreadMessage,
 };
@@ -736,7 +736,11 @@ fn passage() -> PassageAnchor {
         cut: false,
         before: "and then tries again. ".to_owned(),
         after: " The cap is one minute.".to_owned(),
-        only: true,
+        only: Only {
+            text: true,
+            before: true,
+            after: true,
+        },
         lost: false,
     }
 }
@@ -1521,6 +1525,8 @@ fn a_passage_has_limits() {
         on(&|at| at.text = format!("x{}", "\n".repeat(39))),
         on(&|at| at.before = "é".repeat(60)),
         on(&|at| at.after = "\u{1f600}".repeat(60)),
+        on(&|at| at.only.text = false),
+        on(&|at| (at.only.text, at.only.before) = (false, false)),
         on(&|at| (at.before, at.after) = (String::new(), String::new())),
         of(&|at| at.id = "$".to_owned() + &"p".repeat(504)),
         of(&|at| at.text = String::new()),
@@ -1545,6 +1551,8 @@ fn a_passage_has_limits() {
         on(&|at| at.text = format!("x{}", "\n".repeat(40))),
         on(&|at| at.before = "x".repeat(61)),
         on(&|at| at.after = "x".repeat(61)),
+        on(&|at| at.only.before = false),
+        on(&|at| at.only.after = false),
         of(&|at| at.id = String::new()),
         of(&|at| at.id = "$".to_owned() + &"p".repeat(505)),
         of(&|at| at.id = "[".repeat(86)),

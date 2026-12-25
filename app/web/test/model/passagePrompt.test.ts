@@ -18,7 +18,7 @@ describe('1, 2: a comment on a passage or a part is written as the daemon writes
 
   it.each(shared.dollars.cases)('writes `$` in $text for the program that reads it', ({ text, escaped }) => {
     const passage: PassageAnchor = {
-      type: 'passage', file: `${text}.md`, start: 1, end: 1, text, cut: false, before: text, after: text, only: true, lost: false,
+      type: 'passage', file: `${text}.md`, start: 1, end: 1, text, cut: false, before: text, after: text, only: { text: true, before: true, after: true }, lost: false,
     };
     const part: PartAnchor = { type: 'part', kind: 'node', id: text, text, cut: false, lost: false };
     for (const [skills, typed] of [[true, escaped], [false, text]] as const) {
