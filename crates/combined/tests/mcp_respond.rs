@@ -31,6 +31,15 @@ use serde_json::{json, Value};
 const APP: &str = "combinetest";
 const PANEL: &str = "checks";
 
+/// A key of its own for each new comment or request.
+fn new_key() -> String {
+    static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "{:032x}",
+        KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 struct Rig {
     server: PanelServer,
     store: Arc<MemoryFileStore>,
@@ -239,6 +248,7 @@ impl Window {
                 text: text.to_owned(),
                 terminal: terminal.cloned(),
                 reply_to: None,
+                key: Some(new_key()),
             }));
         self.reply(request).unwrap().unwrap()
     }
@@ -281,6 +291,7 @@ impl Window {
                     lost: false,
                 }))),
                 text: text.to_owned(),
+                key: Some(new_key()),
             }));
         self.reply(request).unwrap().unwrap()
     }

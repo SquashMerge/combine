@@ -89,9 +89,15 @@ export type DraftPlace =
 
 /** A new comment on `anchor`, or with `id` new text for that draft, which keeps its lines. */
 export type NewPanelDraft = { space: string; panel: string; text: string } & (
-  | { anchor: DiffAnchor; id?: never }
-  | { id: DecimalU64; anchor?: never }
+  | { anchor: DiffAnchor; id?: never; key: string }
+  | { id: DecimalU64; anchor?: never; key?: never }
 );
+
+/** What a save or send stored. `sent`: nothing, since it had been sent already. */
+export interface StoredThreadEntry {
+  id: DecimalU64;
+  sent: boolean;
+}
 
 export interface PanelRequest {
   id: DecimalU64;
@@ -127,6 +133,8 @@ export interface NewPanelRequest {
   text: string;
   terminal?: TermId;
   replyTo?: DecimalU64;
+  /** A new request's key: the host stores one request per key, so a send can be made again. */
+  key?: string;
 }
 
 /**
@@ -499,6 +507,10 @@ export interface ThreadChoice {
   instance: string | null;
 }
 
+/** A key for a new comment or request: 32 hex digits. */
+export const newKey = (): string =>
+  [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+
 export interface ThreadEntry {
   thread: PanelThread | null;
   /** By request ID, when that request last changed here. */
@@ -530,6 +542,8 @@ export interface ThreadEntry {
   wantsFocus: boolean;
   /** The request the user's own send stored, until the open list has scrolled to it. */
   scrollTo: DecimalU64 | null;
+  /** The key of the request being asked, kept until the host has it. */
+  askKey: string | null;
 }
 
 /** How lines were picked, which says where the focus goes back to once the box is done. */
@@ -540,8 +554,8 @@ export interface CommentBox {
   anchor: DiffAnchor;
   id: DecimalU64 | null;
   by: PickedBy;
-  /** The drafts there were as a save was tried: another with this text and these lines is that save, stored. */
-  before: readonly DecimalU64[] | null;
+  /** Sent with every save of it as a new comment, so that the host stores it once. */
+  key: string;
   /** The words an edit opened with: left as they are, it changes nothing. */
   opened?: string;
 }
@@ -565,6 +579,7 @@ export const EMPTY_THREAD_ENTRY: ThreadEntry = {
   error: null,
   wantsFocus: false,
   scrollTo: null,
+  askKey: null,
 };
 
 /** The key of a comment's text among the drafts. */

@@ -229,11 +229,12 @@ pub use terminal_actions::{
 };
 pub use terminal_list::{Departure, ListChange, TerminalList};
 pub use threads::{
-    add_draft, add_request, answer_question, close_request, decode_thread, edit_draft,
-    encode_thread, finish_send, hold, oldest_queued, other_program, release, remove, respond,
-    restore_thread, send_drafts, take_prompt, Batch, Hold, HoldFacts, Responded, Response,
-    ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS,
-    OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_MAX_BYTES,
+    add_draft, add_request, answer_question, close_request, comment_sent, decode_thread,
+    edit_draft, encode_thread, finish_send, hold, keyed, oldest_queued, other_program, release,
+    remove, respond, restore_thread, rewrite_draft, send_drafts, set_key, take_prompt, Batch, Hold,
+    HoldFacts, Keyed, Responded, Response, ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX,
+    FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES,
+    THREAD_MAX_BYTES,
 };
 pub use trust::{
     agent_approval, creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind,

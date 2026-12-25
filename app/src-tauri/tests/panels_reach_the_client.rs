@@ -472,6 +472,7 @@ fn a_panel_request_to_a_changed_session_is_refused() {
             text.to_string(),
             None,
             None,
+            Some("0123456789abcdef0123456789abcdef".to_string()),
         )
     };
     let close = |expected: &ExpectedSession, id: u64| {
@@ -501,6 +502,7 @@ fn a_panel_request_to_a_changed_session_is_refused() {
             "Why?".to_string(),
             None,
             None,
+            Some("0123456789abcdef0123456789abcdef".to_string()),
         ),
         Err(SessionSendError::Send(SendError::Unencodable(_)))
     ));
@@ -582,6 +584,7 @@ fn a_draft_to_a_changed_session_is_refused() {
             None,
             Some(anchor.clone()),
             "Why this?".to_string(),
+            Some("0123456789abcdef0123456789abcdef".to_string()),
         )
     };
     for expected in &stale {

@@ -251,6 +251,7 @@ pub fn add_request(
         created_ms: now_ms,
         updated_ms: now_ms,
         anchor: None,
+        key: None,
     });
     commit(thread, next, &[id], true)
 }
@@ -277,6 +278,7 @@ pub fn add_draft(
         anchor,
         created_ms: now_ms,
         updated_ms: now_ms,
+        key: None,
     });
     commit_draft(thread, next, true)
 }
@@ -288,6 +290,17 @@ pub fn edit_draft(
     text: &str,
     now_ms: u64,
 ) -> Result<(), ThreadRefusal> {
+    rewrite_draft(thread, id, text, None, now_ms)
+}
+
+/// New text for a draft, and with `anchor` new lines too.
+pub fn rewrite_draft(
+    thread: &mut Thread,
+    id: u64,
+    text: &str,
+    anchor: Option<Anchor>,
+    now_ms: u64,
+) -> Result<(), ThreadRefusal> {
     check_user_text(text)?;
     let mut next = thread.clone();
     let draft = next
@@ -295,24 +308,73 @@ pub fn edit_draft(
         .iter_mut()
         .find(|draft| draft.id == id)
         .ok_or(ThreadRefusal::UnknownDraft(id))?;
-    let grows = text.len() > draft.text.len();
+    let mut grows = text.len() > draft.text.len();
     draft.text = text.to_owned();
+    if let Some(mut anchor) = anchor {
+        check_anchor(&anchor)?;
+        let Anchor::Diff(diff) = &mut anchor;
+        diff.lost = false;
+        grows |= anchor != draft.anchor;
+        draft.anchor = anchor;
+    }
     draft.updated_ms = now_ms;
     commit_draft(thread, next, grows)
 }
 
+/// What a client's key, or the number of a comment, already names in a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keyed {
+    Draft(u64),
+    /// A request: a comment that was sent, or a request made by its key.
+    Sent(u64),
+}
+
+/// What the thread holds under `key`.
+pub fn keyed(thread: &Thread, key: &str) -> Option<Keyed> {
+    let is = |stored: &Option<String>| stored.as_deref() == Some(key);
+    let draft = thread.drafts.iter().find(|draft| is(&draft.key));
+    let sent = thread.requests.iter().find(|request| is(&request.key));
+    draft
+        .map(|draft| Keyed::Draft(draft.id))
+        .or_else(|| sent.map(|request| Keyed::Sent(request.id)))
+}
+
+/// Whether comment `id` was sent.
+pub fn comment_sent(thread: &Thread, id: u64) -> bool {
+    thread
+        .requests
+        .iter()
+        .any(|request| request.id == id && request.anchor.is_some())
+}
+
+/// Gives the draft or request `id` the client's key.
+pub fn set_key(thread: &mut Thread, id: u64, key: String) {
+    if let Some(draft) = thread.drafts.iter_mut().find(|draft| draft.id == id) {
+        draft.key = Some(key);
+    } else if let Some(request) = thread.requests.iter_mut().find(|request| request.id == id) {
+        request.key = Some(key);
+    }
+}
+
 /// Turns drafts into queued requests, in the order given: all of them, or none. `agent` is the
-/// terminal the send names.
+/// terminal the send names. A comment already sent is left as it is, and a send of only such
+/// changes nothing, so a send can be made again after a lost reply.
 pub fn send_drafts(
     thread: &mut Thread,
     drafts: &[(u64, DraftPlace)],
     agent: Option<ThreadAgent>,
     now_ms: u64,
 ) -> Result<(), ThreadRefusal> {
+    if !drafts.is_empty() && drafts.iter().all(|(id, _)| comment_sent(thread, *id)) {
+        return Ok(());
+    }
     let mut next = thread.clone();
     bind(&mut next, agent, now_ms);
     let mut sent = Vec::new();
     for (id, place) in drafts {
+        if comment_sent(thread, *id) {
+            continue;
+        }
         if sent.contains(id) {
             return Err(ThreadRefusal::Repeated(*id));
         }
@@ -325,6 +387,7 @@ pub fn send_drafts(
             text,
             mut anchor,
             created_ms,
+            key,
             ..
         } = next.drafts.remove(at);
         place_anchor(&mut anchor, place)?;
@@ -338,6 +401,7 @@ pub fn send_drafts(
             created_ms,
             updated_ms: now_ms,
             anchor: Some(anchor),
+            key,
         });
         sent.push(*id);
     }

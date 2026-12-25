@@ -15,10 +15,10 @@ use futures::stream::FuturesUnordered;
 
 use super::{ConnectionId, Server};
 use crate::core::{
-    add_draft, add_request, answer_question, close_request, edit_draft, finish_send, hold,
-    oldest_queued, other_program, release, remove, respond, restore_thread, send_drafts,
-    take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts, PanelApiError, PromptStart,
-    Responded, Response, SendOutcome, SendTicket, ThreadRefusal,
+    add_draft, add_request, answer_question, close_request, comment_sent, edit_draft, finish_send,
+    hold, keyed, oldest_queued, other_program, release, remove, respond, restore_thread,
+    rewrite_draft, send_drafts, set_key, take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts,
+    Keyed, PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket, ThreadRefusal,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
@@ -537,9 +537,10 @@ impl Server {
             text,
             terminal,
             reply_to,
+            key: named,
         } = message;
         let key = (SpaceId(space), panel);
-        let taken = self.take_request(conn, &key, &text, terminal, reply_to);
+        let taken = self.take_request(conn, &key, &text, terminal, reply_to, named);
         self.answer_thread_call(conn, request, key, taken);
     }
 
@@ -551,9 +552,10 @@ impl Server {
             id,
             anchor,
             text,
+            key: named,
         } = message;
         let key = (SpaceId(space), panel);
-        let taken = self.take_draft(conn, &key, id, anchor, &text).map(Some);
+        let taken = self.take_draft(conn, &key, id, anchor, &text, named);
         self.answer_thread_call(conn, request, key, taken);
     }
 
@@ -565,7 +567,9 @@ impl Server {
             action,
         } = message;
         let key = (SpaceId(space), panel);
-        let taken = self.take_action(conn, &key, action).map(|()| None);
+        let taken = self
+            .take_action(conn, &key, action)
+            .map(|()| Taken::default());
         self.answer_thread_call(conn, request, key, taken);
     }
 
@@ -576,9 +580,21 @@ impl Server {
         text: &str,
         terminal: Option<TermId>,
         reply_to: Option<u64>,
-    ) -> Result<Option<u64>, Refusal> {
+        named: Option<String>,
+    ) -> Result<Taken, Refusal> {
         self.check_watched(conn, &key.0)?;
         self.check_shown(key)?;
+        let named = match reply_to {
+            Some(_) => None,
+            None => Some(client_key(named)?),
+        };
+        // Made already: nothing more is stored or typed.
+        let known = named
+            .as_deref()
+            .and_then(|named| keyed(&self.thread_or_new(key), named));
+        if let Some(Keyed::Sent(id)) = known {
+            return Ok(Taken::sent(id));
+        }
         let agent = terminal
             .clone()
             .map(|terminal| self.thread_agent(&key.0, terminal))
@@ -593,6 +609,9 @@ impl Server {
             None => {
                 let id = self.driver.core_mut().take_id();
                 add_request(&mut thread, id, text, agent, now).map_err(refused)?;
+                if let Some(named) = named {
+                    set_key(&mut thread, id, named);
+                }
                 Some(id)
             }
         };
@@ -601,7 +620,7 @@ impl Server {
             self.threads.held.remove(&terminal);
         }
         self.keep_thread(thread);
-        Ok(id)
+        Ok(Taken { id, sent: false })
     }
 
     fn take_draft(
@@ -611,21 +630,36 @@ impl Server {
         id: Option<u64>,
         anchor: Option<Box<wire::Anchor>>,
         text: &str,
-    ) -> Result<u64, Refusal> {
+        named: Option<String>,
+    ) -> Result<Taken, Refusal> {
         self.check_watched(conn, &key.0)?;
         self.check_shown(key)?;
         let mut thread = self.thread_or_new(key);
         let now = self.wall.now_unix_ms();
         let id = match (id, anchor) {
             (Some(id), None) => {
+                if comment_sent(&thread, id) {
+                    return Ok(Taken::sent(id));
+                }
                 edit_draft(&mut thread, id, text, now).map_err(refused)?;
                 id
             }
             (None, Some(anchor)) => {
                 let anchor = model_anchor(*anchor);
-                let id = self.driver.core_mut().take_id();
-                add_draft(&mut thread, id, text, anchor, now).map_err(refused)?;
-                id
+                let named = client_key(named)?;
+                match keyed(&thread, &named) {
+                    Some(Keyed::Sent(id)) => return Ok(Taken::sent(id)),
+                    Some(Keyed::Draft(id)) => {
+                        rewrite_draft(&mut thread, id, text, Some(anchor), now).map_err(refused)?;
+                        id
+                    }
+                    None => {
+                        let id = self.driver.core_mut().take_id();
+                        add_draft(&mut thread, id, text, anchor, now).map_err(refused)?;
+                        set_key(&mut thread, id, named);
+                        id
+                    }
+                }
             }
             _ => {
                 return Err((
@@ -635,7 +669,10 @@ impl Server {
             }
         };
         self.keep_thread(thread);
-        Ok(id)
+        Ok(Taken {
+            id: Some(id),
+            sent: false,
+        })
     }
 
     fn take_action(
@@ -759,14 +796,15 @@ impl Server {
         conn: ConnectionId,
         request: RequestId,
         (space, panel): ThreadKey,
-        taken: Result<Option<u64>, Refusal>,
+        taken: Result<Taken, Refusal>,
     ) {
         let message = match taken {
-            Ok(id) => DaemonMessage::PanelThreadDone(PanelThreadDone {
+            Ok(Taken { id, sent }) => DaemonMessage::PanelThreadDone(PanelThreadDone {
                 request,
                 space: space.0,
                 panel,
                 id,
+                sent,
             }),
             Err((code, message)) => DaemonMessage::Error(ErrorMessage {
                 code,
@@ -776,6 +814,33 @@ impl Server {
             }),
         };
         self.queue_terminal_out(conn, message);
+    }
+}
+
+/// What a client's thread call is answered with.
+#[derive(Default)]
+struct Taken {
+    id: Option<u64>,
+    sent: bool,
+}
+
+impl Taken {
+    fn sent(id: u64) -> Taken {
+        Taken {
+            id: Some(id),
+            sent: true,
+        }
+    }
+}
+
+/// The key a client gives a new comment or request.
+fn client_key(key: Option<String>) -> Result<String, Refusal> {
+    match key {
+        Some(key) if key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) => Ok(key),
+        _ => Err((
+            ErrorCode::InvalidRequest,
+            "a new comment or request names its key, 32 hex digits".to_owned(),
+        )),
     }
 }
 

@@ -1242,6 +1242,7 @@ mod tests {
                 text: "Rerun\nthe tests".to_string(),
                 terminal: Some(TermId("hc:t8".to_string())),
                 reply_to: None,
+                key: Some("0123456789abcdef0123456789abcdef".to_string()),
             })
         );
         let (request, message) = queued("sendPanelRequest", "answerPanelRequestInvoke");
@@ -1254,6 +1255,7 @@ mod tests {
                 text: "All of them".to_string(),
                 terminal: None,
                 reply_to: Some(9_007_199_254_740_993),
+                key: None,
             })
         );
         let (request, message) = queued("actOnPanelThread", "sendPanelThreadInvoke");
@@ -1282,6 +1284,7 @@ mod tests {
                 id: None,
                 anchor: anchor("savePanelDraftInvoke"),
                 text: "Return early\nonly when max is set.".to_string(),
+                key: Some("0123456789abcdef0123456789abcdef".to_string()),
             })
         );
         let (request, message) = queued("savePanelDraft", "editPanelDraftInvoke");
@@ -1294,6 +1297,7 @@ mod tests {
                 id: Some(9_007_199_254_740_995),
                 anchor: None,
                 text: "Return early.".to_string(),
+                key: None,
             })
         );
         let (request, message) = queued("actOnPanelThread", "closePanelRequestInvoke");

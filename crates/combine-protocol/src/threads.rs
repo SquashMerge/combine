@@ -18,6 +18,10 @@ pub struct SendPanelRequest {
     pub terminal: Option<TermId>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub reply_to: Option<u64>,
+    /// The client's key of a new request, 32 hex digits: one request is stored per key, so that
+    /// the send can be made again after a lost reply. `null` with `reply_to`.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub key: Option<String>,
 }
 
 /// A new comment on lines of a diff, kept unsent, or with `id` new text for one. A new one
@@ -33,6 +37,10 @@ pub struct SavePanelDraft {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub anchor: Option<Box<Anchor>>,
     pub text: String,
+    /// The client's key of a new comment, sent with its `anchor`: 32 hex digits. One comment is
+    /// stored per key, and a save that finds it sets its text and lines. `null` with `id`.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub key: Option<String>,
 }
 
 /// What a comment is about.
@@ -271,6 +279,8 @@ pub struct PanelThreadDone {
     pub panel: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub id: Option<u64>,
+    /// Nothing was stored: the comment, or the request of that key, had been sent already.
+    pub sent: bool,
 }
 
 /// A panel's thread as it is now, pushed to every connection watching its space when it

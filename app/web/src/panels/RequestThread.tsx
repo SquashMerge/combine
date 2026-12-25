@@ -915,8 +915,14 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   };
   const rows = expanded ? inOrder(plain, entry.order) : [];
   const toggle = () => store.toggle(space, panel, listed(thread));
+  // A call that will close the box starts from its field, so that the focus goes back as after Save.
+  const intoBox = (ids: readonly DecimalU64[]) => {
+    const edited = entry.comment?.id;
+    if (edited != null && ids.includes(edited)) section.current?.querySelector('textarea')?.focus();
+  };
   const sendDrafts = (ids: DecimalU64[]) => {
     if (cantSend || offered.session === null || terminal === undefined) return;
+    intoBox(ids);
     const call = store.sendDrafts(space, panel, ids, terminal, offered.session);
     for (const id of ids) expectChange(id, call);
   };
@@ -958,6 +964,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
       onEdit={() => store.edit(space, panel, comment.draft, startingChoice(thread, offered), session.current)}
       onDelete={() => {
         if (offered.session === null) return;
+        intoBox([comment.draft.id]);
         expectChange(comment.id, store.act(space, panel, { type: 'remove', id: comment.id }, offered.session));
       }}
       onSend={() => sendDrafts([comment.id])}

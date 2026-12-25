@@ -40,6 +40,9 @@ pub struct Draft {
     pub anchor: Anchor,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// The client's key of it; the request made from it keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// What a comment is about.
@@ -128,6 +131,8 @@ pub struct PanelRequest {
     /// Set for a comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Anchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// Who wrote a request. `Panel` is text a panel's content generated; nothing makes one yet.

@@ -392,6 +392,7 @@ impl HostsService {
     /// Sends a new request on a panel, or with `reply_to` an answer, through the session
     /// `expected` names.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn send_panel_request(
         &self,
         host_id: &HostId,
@@ -401,6 +402,7 @@ impl HostsService {
         text: String,
         terminal: Option<TermId>,
         reply_to: Option<u64>,
+        key: Option<String>,
     ) -> Result<RequestId, SessionSendError> {
         self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
             ClientMessage::SendPanelRequest(SendPanelRequest {
@@ -410,6 +412,7 @@ impl HostsService {
                 text,
                 terminal,
                 reply_to,
+                key,
             })
         })
     }
@@ -425,6 +428,7 @@ impl HostsService {
         id: Option<u64>,
         anchor: Option<Anchor>,
         text: String,
+        key: Option<String>,
     ) -> Result<RequestId, SessionSendError> {
         self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
             ClientMessage::SavePanelDraft(SavePanelDraft {
@@ -434,6 +438,7 @@ impl HostsService {
                 id,
                 anchor: anchor.map(Box::new),
                 text,
+                key,
             })
         })
     }

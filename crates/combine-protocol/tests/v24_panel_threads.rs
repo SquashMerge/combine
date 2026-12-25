@@ -6,12 +6,11 @@ mod common;
 use combine_protocol::*;
 use common::{client_detail, control_frame, daemon_detail, decode_client, decode_daemon};
 
-const SEND: &str = r#"{"type":"send_panel_request","request":7,"space":"/work","panel":"checks","text":"Rerun the tests","terminal":"hc:t8","reply_to":null}"#;
-const ANSWER: &str = r#"{"type":"send_panel_request","request":8,"space":"/work","panel":"checks","text":"Yes","terminal":null,"reply_to":3}"#;
+const SEND: &str = r#"{"type":"send_panel_request","request":7,"space":"/work","panel":"checks","text":"Rerun the tests","terminal":"hc:t8","reply_to":null,"key":"0123456789abcdef0123456789abcdef"}"#;
+const ANSWER: &str = r#"{"type":"send_panel_request","request":8,"space":"/work","panel":"checks","text":"Yes","terminal":null,"reply_to":3,"key":null}"#;
 const RESEND: &str = r#"{"type":"panel_thread_action","request":9,"space":"/work","panel":"checks","action":{"type":"send","requests":[3,4],"terminal":"hc:t8"}}"#;
 const CLOSE: &str = r#"{"type":"panel_thread_action","request":10,"space":"/work","panel":"checks","action":{"type":"close","id":3}}"#;
-const DONE: &str =
-    r#"{"type":"panel_thread_done","request":7,"space":"/work","panel":"checks","id":3}"#;
+const DONE: &str = r#"{"type":"panel_thread_done","request":7,"space":"/work","panel":"checks","id":3,"sent":false}"#;
 const REMOVED: &str = r#"{"type":"panel_thread","space":"/work","panel":"checks","thread":null}"#;
 const THREAD: &str = r#"{"type":"panel_thread","space":"/work","panel":"checks","thread":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":"panel_unavailable","requests":[{"id":3,"origin":"user","reached":true,"phase":"waiting","progress":null,"messages":[{"from":"user","text":"Rerun","at_ms":1,"queued_ms":2,"delivery":"unsure"},{"from":"agent","text":"Which?","at_ms":3,"kind":"question","by":null}],"created_ms":1,"updated_ms":3,"anchor":null}],"other_app":"claude-code","drafts":[]}}"#;
 
@@ -63,6 +62,9 @@ fn send(request: u64, text: &str, terminal: Option<&str>, reply_to: Option<u64>)
         text: text.into(),
         terminal: terminal.map(|terminal| TermId(terminal.into())),
         reply_to,
+        key: reply_to
+            .is_none()
+            .then(|| "0123456789abcdef0123456789abcdef".into()),
     })
 }
 
@@ -108,6 +110,7 @@ fn the_daemon_messages_round_trip() {
         space: "/work".into(),
         panel: "checks".into(),
         id: Some(3),
+        sent: false,
     });
     let removed = DaemonMessage::PanelThread(PanelThreadPush {
         space: "/work".into(),

@@ -376,22 +376,24 @@ export function createTauriPanelPort(): PanelPort {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });
       return replies.waitSettingSaved(hostId, id);
     },
-    async sendPanelRequest(hostId, { space, panel, text, terminal, replyTo }, expected) {
+    async sendPanelRequest(hostId, { space, panel, text, terminal, replyTo, key }, expected) {
       const id = await send(SEND_PANEL_REQUEST_COMMAND, hostId, {
-        hostId, space, panel, text, terminal: terminal ?? null, replyTo: replyTo ?? null, expected,
+        hostId, space, panel, text, terminal: terminal ?? null, replyTo: replyTo ?? null, key: key ?? null, expected,
       });
       // An answer makes no new request: it stays the one it answers.
-      const stored = (await replies.waitThreadDone(hostId, id)) ?? replyTo;
+      const done = await replies.waitThreadDone(hostId, id);
+      const stored = done.id ?? replyTo;
       if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
-      return stored;
+      return { id: stored, sent: done.sent };
     },
-    async savePanelDraft(hostId, { space, panel, id, anchor, text }, expected) {
+    async savePanelDraft(hostId, { space, panel, id, anchor, text, key }, expected) {
       const request = await send(SAVE_PANEL_DRAFT_COMMAND, hostId, {
-        hostId, space, panel, id: id ?? null, anchor: anchor ?? null, text, expected,
+        hostId, space, panel, id: id ?? null, anchor: anchor ?? null, text, key: key ?? null, expected,
       });
-      const stored = (await replies.waitThreadDone(hostId, request)) ?? id;
+      const done = await replies.waitThreadDone(hostId, request);
+      const stored = done.id ?? id;
       if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
-      return stored;
+      return { id: stored, sent: done.sent };
     },
     async actOnPanelThread(hostId, space, panel, action, expected) {
       const id = await send(ACT_ON_PANEL_THREAD_COMMAND, hostId, { hostId, space, panel, action, expected });

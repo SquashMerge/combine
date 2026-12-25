@@ -334,7 +334,7 @@ describe('the box', () => {
     expect(screen.getByText('The request waits until an agent is chosen.')).toBeTruthy();
     expect(off(sendButton())).toBe(false);
     cmdEnter();
-    expect(app.port.threadRequests[0]?.request).toEqual({ space: '/work', panel: 'p', text: 'Why?' });
+    expect(app.port.threadRequests[0]?.request).toEqual({ space: '/work', panel: 'p', text: 'Why?', key: expect.any(String) });
   });
 
   it.each([
@@ -1494,7 +1494,7 @@ describe('comments in the box', () => {
     await press('Add comment');
     await press('Add comment');
     expect(app.port.threadDrafts).toHaveLength(1);
-    expect(app.port.threadDrafts[0]!.draft).toEqual({ space: '/work', panel: 'p', text: 'Use backoff', anchor: lines(12, { end: 14 }) });
+    expect(app.port.threadDrafts[0]!.draft).toEqual({ space: '/work', panel: 'p', text: 'Use backoff', anchor: lines(12, { end: 14 }), key: expect.stringMatching(/^[0-9a-f]{32}$/) });
     expect(field().readOnly).toBe(true);
     expect([off(screen.getByTestId('comment-save')), off(sendButton())]).toEqual([true, true]);
     await settleCall(() => app.port.threadDrafts[0]!.resolve('7' as DecimalU64));
@@ -1553,7 +1553,7 @@ describe('comments in the box', () => {
     expect(app.port.threadDrafts).toHaveLength(0);
     pick(app, lines(40));
     expect(app.port.threadDrafts.map((call) => call.draft)).toEqual([
-      { space: '/work', panel: 'p', text: 'First', anchor: lines(12, { end: 15 }) },
+      { space: '/work', panel: 'p', text: 'First', anchor: lines(12, { end: 15 }), key: expect.stringMatching(/^[0-9a-f]{32}$/) },
     ]);
     await settleCall(() => app.port.threadDrafts[0]!.resolve('7' as DecimalU64));
     expect(field().value).toBe('');
@@ -1586,7 +1586,7 @@ describe('comments in the box', () => {
     expect(app.port.threadActions).toHaveLength(0);
   });
 
-  it('27: a refused save keeps the box and its text, and a lost one is closed by the draft arriving', async () => {
+  it('27: a refused save keeps the box and its text, and a lost one is saved again under its key', async () => {
     const app = mount();
     pick(app, lines(12));
     type('Keep me');
@@ -1601,10 +1601,10 @@ describe('comments in the box', () => {
     app.redraw(null);
     await press('Add comment');
     await settleCall(() => app.port.threadDrafts[1]!.reject(new Error('connection lost')));
-    // The same words on other lines are not this comment.
-    app.push(holding([draftOn('7', 'Keep me', lines(13))]));
-    expect(field().value).toBe('Keep me');
-    app.push(holding([draftOn('7', 'Keep me', lines(13)), draftOn('8', 'Keep me', lines(12))]));
+    // Saved again as the same comment, which the host stores once.
+    await press('Add comment');
+    expect(app.port.threadDrafts[2]!.draft.key).toBe(app.port.threadDrafts[0]!.draft.key);
+    await settleCall(() => app.port.threadDrafts[2]!.resolve('8' as DecimalU64));
     expect(box()).toBeNull();
   });
 
@@ -1787,7 +1787,8 @@ describe('comments, after review', () => {
   const sentOn = (id: string, text: string, anchor = lines(12)) => request('open', [user('queued', text)], { id: id as DecimalU64, anchor });
   const actions = (app: App_) => app.port.threadActions.map((call) => call.action);
   const saves = (app: App_) => app.port.threadDrafts.map((call) => call.draft);
-  const resolveSave = (app: App_, at: number, id = '1') => settleCall(() => app.port.threadDrafts[at]!.resolve(id as DecimalU64));
+  const resolveSave = (app: App_, at: number, id = '1', sent = false) =>
+    settleCall(() => app.port.threadDrafts[at]!.resolve(id as DecimalU64, sent));
   const lose = (call: { reject: (cause: Error) => void } | undefined) => settleCall(() => call!.reject(new Error('connection lost')));
   const reconnect = (app: App_) => {
     app.offered.session = { connectionNumber: '2' as DecimalU64, instance: 'core-a' };
@@ -1798,70 +1799,34 @@ describe('comments, after review', () => {
     type(text);
   };
 
-  it('a lost save seen stored before the call fails closes the box', async () => {
+  it('after a lost reply, saves again under the same key on any connection', async () => {
     const app = mount();
-    write(app);
-    await press('Add comment');
-    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
-    expect(box()).not.toBeNull();
-    await lose(app.port.threadDrafts[0]);
-    expect(box()).toBeNull();
-  });
-
-  it('after a new connection, saves only once the thread is read again', async () => {
-    const app = mount();
-    app.push(holding([draftOn('9', 'other', lines(3))]));
     write(app);
     await press('Add comment');
     await lose(app.port.threadDrafts[0]);
     reconnect(app);
+    type('Keep me too');
     await press('Add comment');
-    expect(saves(app)).toHaveLength(1);
-    expect(screen.getByRole('alert').textContent).toContain('still being read');
-    // It never arrived.
-    app.push(holding([draftOn('9', 'other', lines(3))]));
-    await press('Add comment');
-    expect(saves(app)).toHaveLength(2);
+    expect(saves(app)[1]).toMatchObject({ key: saves(app)[0]!.key, text: 'Keep me too' });
     expect(saves(app)[1]).not.toHaveProperty('id');
   });
 
-  it('with no thread, saves once the space’s threads have all been read again', async () => {
-    vi.useFakeTimers();
+  it('gives each comment a key of its own', async () => {
     const app = mount();
     write(app);
     await press('Add comment');
-    await lose(app.port.threadDrafts[0]);
-    reconnect(app);
-    await press('Add comment');
-    expect(saves(app)).toHaveLength(1);
-    act(() => app.store.receive({
-      kind: 'list', hostId: 'host-1', nativeSession: '1' as DecimalU64, request: '2' as DecimalU64,
-      list: { space: '/work', panels: [], closedPanels: [], skipped: [], error: 'not read yet' },
-    }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(THREAD_SWEEP_MS); });
-    await press('Add comment');
-    expect(saves(app)).toHaveLength(2);
-  });
-
-  it('words typed after a lost save go to the draft it stored', async () => {
-    const app = mount();
+    await resolveSave(app, 0);
     write(app);
     await press('Add comment');
-    await lose(app.port.threadDrafts[0]);
-    type('Keep me too');
-    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
-    expect(field().value).toBe('Keep me too');
-    await press('Save');
-    expect(saves(app)[1]).toMatchObject({ id: '1', text: 'Keep me too' });
+    expect(saves(app)[1]!.key).not.toBe(saves(app)[0]!.key);
   });
 
-  it('Send now whose save reply is lost leaves one unsent draft, and says why', async () => {
+  it('Send now whose save reply is lost leaves the box, and says why', async () => {
     const app = mount();
     write(app);
     await press('Send now');
     await lose(app.port.threadDrafts[0]);
-    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
-    expect(box()).toBeNull();
+    expect(field().value).toBe('Keep me');
     expect(screen.getByRole('alert').textContent).toContain('connection lost');
     expect(actions(app)).toHaveLength(0);
   });
@@ -1878,30 +1843,23 @@ describe('comments, after review', () => {
     expect(saves(app)[1]).toMatchObject({ id: '1' });
   });
 
-  it.each(['before', 'after'])('Send now whose send reply is lost, seen sent %s the failure, stores nothing more', async (when) => {
+  it.each([
+    ['Keep me', 'Keep me', null],
+    ['Keep me', 'One more thing', 'already sent'],
+  ])('a box whose comment (%s) was sent closes on the next save of "%s"', async (sent, typed, says) => {
     const app = mount();
     write(app);
     await press('Send now');
     await resolveSave(app, 0);
-    if (when === 'before') app.push(holding([], [sentOn('1', 'Keep me')]));
     await lose(app.port.threadActions[0]);
-    if (when === 'after') app.push(holding([], [sentOn('1', 'Keep me')]));
+    type(typed);
+    app.push(holding([], [sentOn('1', sent)]));
+    await press('Send now');
+    await resolveSave(app, 1, '1', true);
     expect(box()).toBeNull();
-    expect([saves(app).length, actions(app).length]).toEqual([1, 1]);
-  });
-
-  it('words typed on a comment sent meanwhile go on as a new one, saying so', async () => {
-    const app = mount();
-    write(app);
-    await press('Send now');
-    await resolveSave(app, 0);
-    await lose(app.port.threadActions[0]);
-    type('One more thing');
-    app.push(holding([], [sentOn('1', 'Keep me')]));
-    expect(screen.getByRole('alert').textContent).toContain('already sent');
-    await press('Add comment');
-    expect(saves(app)[1]).toMatchObject({ text: 'One more thing' });
-    expect(saves(app)[1]).not.toHaveProperty('id');
+    expect(actions(app)).toHaveLength(1);
+    if (says === null) expect(screen.queryByRole('alert')).toBeNull();
+    else expect(screen.getByRole('alert').textContent).toContain(says);
   });
 
   const editing = async (app: App_) => {
@@ -1932,11 +1890,53 @@ describe('comments, after review', () => {
     expect(saves(app)).toHaveLength(0);
   });
 
-  it('a box on a draft another window sent closes', async () => {
+  it('a box left unchanged on a draft another window sent closes with nothing stored', async () => {
     const app = mount();
     await editing(app);
     app.push(holding([], [sentOn('1', 'old words')]));
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
     expect(box()).toBeNull();
+    expect(saves(app)).toHaveLength(0);
+  });
+
+  it('once it has written, an edit put back as it was opened is written again', async () => {
+    const app = mount();
+    await editing(app);
+    type('new words');
+    await press('Save');
+    await lose(app.port.threadDrafts[0]);
+    app.push(holding([draftOn('1', 'new words', lines(12))]));
+    type('old words');
+    await press('Save');
+    expect(saves(app)[1]).toMatchObject({ id: '1', text: 'old words' });
+  });
+
+  it('a draft deleted elsewhere while its save is out is saved as a new one next', async () => {
+    const app = mount();
+    await editing(app);
+    type('new words');
+    await press('Save');
+    app.push(holding([]));
+    await settleCall(() => app.port.threadDrafts[0]!.reject(new Error('there is no draft 1')));
+    await press('Save');
+    expect(saves(app)[1]).toMatchObject({ text: 'new words', key: expect.any(String) });
+    expect(saves(app)[1]).not.toHaveProperty('id');
+  });
+
+  it.each(['Send 2', 'Delete'])('%s gives the focus back when it closes the box', async (how) => {
+    const app = mount();
+    app.push(holding([draftOn('1', 'old words', lines(12)), draftOn('2', 'more', lines(20))]));
+    show();
+    await act(async () => { fireEvent.click(within(draftRows()[0]!).getByRole('button', { name: 'Edit' })); });
+    if (how === 'Send 2') await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide requests' })); });
+    field().blur();
+    const inBox = within(field().closest<HTMLElement>('.request-box')!);
+    const button = how === 'Delete' ? inBox.getByRole('button', { name: 'Delete' })
+      : screen.getAllByRole('button', { name: /^Send 2/ })[0]!;
+    await act(async () => { fireEvent.click(button, { detail: 1 }); });
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(box()).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
   });
 
   it('an edit left as it was opened writes nothing over newer words', async () => {

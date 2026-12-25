@@ -842,7 +842,7 @@ fn serde_error_text_is_capped_before_it_is_kept() {
 #[test]
 fn a_frame_of_small_values_in_a_thread_message_is_bounded() {
     let action = r#"{"type":"panel_thread_action","request":1,"space":"/w","panel":"p","action":"#;
-    let draft = r#"{"type":"save_panel_draft","request":1,"space":"/w","panel":"p","id":null,"text":"t","anchor":"#;
+    let draft = r#"{"type":"save_panel_draft","request":1,"space":"/w","panel":"p","id":null,"key":null,"text":"t","anchor":"#;
     for unit in ["[0],", r#"{"":0},"#] {
         for (case, prefix, tail) in [
             (

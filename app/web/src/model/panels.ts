@@ -285,7 +285,7 @@ export type PanelsChanged =
   | PageRequested
   | SelectionReply
   | { kind: 'thread'; hostId: string; nativeSession: DecimalU64; space: string; panel: string; thread: PanelThread | null }
-  | { kind: 'thread_done'; hostId: string; request: DecimalU64; space: string; panel: string; id: DecimalU64 | null }
+  | { kind: 'thread_done'; hostId: string; request: DecimalU64; space: string; panel: string; id: DecimalU64 | null; sent: boolean }
   | { kind: 'selection_cleared'; hostId: string; nativeSession: DecimalU64; space: string; key: string; reason: 'no_setter' | 'schema_changed' | 'schema_disagreement' };
 
 /** How the daemon answered a `request_page`. */
@@ -1217,6 +1217,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         space: str(r['space'], 'panels event.space'),
         panel: str(r['panel'], 'panels event.panel'),
         id: r['id'] === null ? null : parseDecimalU64(r['id']),
+        sent: r['sent'] === true,
       };
     case 'selection_reply': {
       const base = {
@@ -1409,10 +1410,10 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
-  /** Resolves with the new request's ID, or `null`, when a panel request or thread action is stored. */
-  async waitThreadDone(hostId: HostId | string, request: DecimalU64): Promise<DecimalU64 | null> {
+  /** Resolves when a panel request or thread action is stored: its ID, or `null`, and `sent`. */
+  async waitThreadDone(hostId: HostId | string, request: DecimalU64): Promise<{ id: DecimalU64 | null; sent: boolean }> {
     const event = await this.waitEvent(hostId, request);
-    if (event.kind === 'thread_done') return event.id;
+    if (event.kind === 'thread_done') return { id: event.id, sent: event.sent };
     throw unexpectedReply();
   }
 

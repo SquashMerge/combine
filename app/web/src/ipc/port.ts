@@ -25,7 +25,7 @@ import type {
   RelatedSelectionMutation,
   SelectionReply,
 } from '../model/panels';
-import type { NewPanelDraft, NewPanelRequest, ThreadAction } from '../model/panelThreads';
+import type { NewPanelDraft, NewPanelRequest, StoredThreadEntry, ThreadAction } from '../model/panelThreads';
 import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
@@ -187,12 +187,12 @@ export interface PanelPort {
    * the host has stored it, which says nothing about delivery, and rejects with PanelRequestError.
    * `expected` binds the call to a session as it does for `TerminalActionPort.endTerminal`.
    */
-  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<DecimalU64>;
+  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<StoredThreadEntry>;
   /**
    * Keeps a comment as a draft, or new text for one; resolves with the draft's ID once the host has
    * stored it, on the same terms as `sendPanelRequest`.
    */
-  savePanelDraft(hostId: HostId, draft: NewPanelDraft, expected: ActionSession): Promise<DecimalU64>;
+  savePanelDraft(hostId: HostId, draft: NewPanelDraft, expected: ActionSession): Promise<StoredThreadEntry>;
   /** Picks the agent, sends again or closes a request, sends drafts or removes, on the same terms as `sendPanelRequest`. */
   actOnPanelThread(
     hostId: HostId,

@@ -190,6 +190,7 @@ pub(super) fn thread_done_event(host_id: String, done: PanelThreadDone) -> IpcPa
         space: done.space,
         panel: done.panel,
         id: done.id.map(DecimalU64),
+        sent: done.sent,
     }
 }
 
@@ -256,6 +257,7 @@ pub fn send_panel_request(
     text: String,
     terminal: Option<String>,
     reply_to: Option<DecimalU64>,
+    key: Option<String>,
     expected: ExpectedSession,
 ) -> Result<DecimalU64, String> {
     service
@@ -267,6 +269,7 @@ pub fn send_panel_request(
             text,
             terminal.map(TermId),
             reply_to.map(|id| id.0),
+            key,
         )
         .map(Into::into)
         .map_err(|err| err.to_string())
@@ -284,6 +287,7 @@ pub fn save_panel_draft(
     id: Option<DecimalU64>,
     anchor: Option<Anchor>,
     text: String,
+    key: Option<String>,
     expected: ExpectedSession,
 ) -> Result<DecimalU64, String> {
     service
@@ -295,6 +299,7 @@ pub fn save_panel_draft(
             id.map(|id| id.0),
             anchor,
             text,
+            key,
         )
         .map(Into::into)
         .map_err(|err| err.to_string())
@@ -499,6 +504,7 @@ mod tests {
             space: "/work".into(),
             panel: "issues".into(),
             id: Some(9_007_199_254_740_993),
+            sent: false,
         };
         assert_eq!(
             sent(thread_done_event("host-1".into(), done)),

@@ -578,6 +578,7 @@ pub enum IpcPanelsEvent {
         space: String,
         panel: String,
         id: Option<DecimalU64>,
+        sent: bool,
     },
     DetailModal {
         host_id: String,

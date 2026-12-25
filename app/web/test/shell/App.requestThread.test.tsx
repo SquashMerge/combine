@@ -242,7 +242,7 @@ describe('request threads in the window', () => {
     expect(select().selectedOptions[0]?.textContent).toBe('No agent yet');
     type('Why?');
     cmdEnter();
-    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?' });
+    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', key: expect.any(String) });
   });
 
   it.each([
@@ -278,7 +278,7 @@ describe('request threads in the window', () => {
     type('Why?');
     fireEvent.change(select(), { target: { value: 'term-1' } });
     cmdEnter();
-    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', terminal: 'term-1' });
+    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', terminal: 'term-1', key: expect.any(String) });
     await app.push(thread([request('1', { messages: [mine('queued')], reached: false })]));
     await act(async () => app.panels.threadRequests[0]?.resolve('1' as DecimalU64));
     expect(field().value).toBe('');

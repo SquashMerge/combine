@@ -66,6 +66,20 @@ export function QuitQuestion({ port, store, asked, onAsked }: QuitQuestionProps)
     else onAsked(null);
   }, [asked, onAsked, open, port]);
 
+  // One that goes by itself leaves while the page under it is still inert, so the focus is given
+  // back once the page hears it again.
+  const back = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    if (asked !== null) {
+      back.current = asked.from;
+      return;
+    }
+    const from = back.current;
+    back.current = null;
+    const nowhere = document.activeElement === null || document.activeElement === document.body;
+    if (nowhere && from instanceof HTMLElement && from.isConnected) from.focus();
+  }, [asked]);
+
   if (!open) return null;
   const verb = asked.leave === 'quit' ? 'Quit' : 'Reload';
   return (

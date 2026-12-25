@@ -12,10 +12,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 interface Sample<Args> { args: Args; ack: string }
-type SendArgs = NewPanelRequest & { hostId: HostId; terminal: TermId | null; replyTo: DecimalU64 | null; expected: ActionSession };
+type SendArgs = Omit<NewPanelRequest, 'key'> & { hostId: HostId; terminal: TermId | null; replyTo: DecimalU64 | null; key: string | null; expected: ActionSession };
 type ActArgs = { hostId: HostId; space: string; panel: string; action: ThreadAction; expected: ActionSession };
 
-type DraftArgs = { hostId: HostId; space: string; panel: string; id: DecimalU64 | null; anchor: DiffAnchor | null; text: string; expected: ActionSession };
+type DraftArgs = { hostId: HostId; space: string; panel: string; id: DecimalU64 | null; anchor: DiffAnchor | null; text: string; key: string | null; expected: ActionSession };
 
 // The app backend's tests hold its events and commands to the same file.
 const contract = JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures/ipc-contract.json'), 'utf8')) as {
@@ -105,6 +105,7 @@ it('sends a request and an answer and resolves with the request they belong to',
       space, panel, text,
       ...(terminal === null ? {} : { terminal }),
       ...(replyTo === null ? {} : { replyTo }),
+      ...(sample.args.key === null ? {} : { key: sample.args.key }),
     };
     const settled = vi.fn();
     const sending = port.sendPanelRequest(hostId, request, expected).then(settled);
@@ -113,7 +114,7 @@ it('sends a request and an answer and resolves with the request they belong to',
     expect(settled).not.toHaveBeenCalled();
     done(sample, id);
     await sending;
-    expect(settled).toHaveBeenCalledExactlyOnceWith(stored);
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ id: stored, sent: false });
   }
 });
 
@@ -187,7 +188,7 @@ it('saves a new draft and an edit and resolves with the draft', async () => {
     invoke.mockReset().mockResolvedValue(sample.ack);
     const { hostId, space, panel, id, anchor, text, expected } = sample.args;
     const draft: NewPanelDraft = id === null
-      ? { space, panel, text, anchor: anchor! }
+      ? { space, panel, text, anchor: anchor!, key: sample.args.key! }
       : { space, panel, text, id };
     const settled = vi.fn();
     const saving = port.savePanelDraft(hostId, draft, expected).then(settled);
@@ -196,7 +197,7 @@ it('saves a new draft and an edit and resolves with the draft', async () => {
     expect(settled).not.toHaveBeenCalled();
     done(sample, answered);
     await saving;
-    expect(settled).toHaveBeenCalledExactlyOnceWith(answered);
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ id: answered, sent: false });
   }
 
   const sample = contract.editPanelDraftInvoke;

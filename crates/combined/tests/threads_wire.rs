@@ -12,7 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use combine_protocol::{
     Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend, ErrorCode,
@@ -53,6 +53,15 @@ fn options(send_timeout_ms: u64) -> ServeOptions {
         watch_retry: Duration::from_millis(50),
         ..ServeOptions::default()
     }
+}
+
+/// A key of its own for each new comment or request.
+fn new_key() -> String {
+    static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "{:032x}",
+        KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 struct Rig {
@@ -245,6 +254,8 @@ struct Window {
     space: String,
     threads: BTreeMap<String, Option<PanelThread>>,
     requests: u64,
+    /// The last accepted call found its comment or request sent already.
+    was_sent: bool,
 }
 
 impl Window {
@@ -256,6 +267,7 @@ impl Window {
             space: space.0.clone(),
             threads: BTreeMap::new(),
             requests: 1,
+            was_sent: false,
         }
     }
 
@@ -311,7 +323,8 @@ impl Window {
         loop {
             match self.client.recv() {
                 DaemonMessage::PanelThreadDone(done) if done.request == RequestId(request) => {
-                    return Ok(done.id)
+                    self.was_sent = done.sent;
+                    return Ok(done.id);
                 }
                 DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
                     return Err((error.code, error.message))
@@ -338,6 +351,7 @@ impl Window {
                 text: text.to_owned(),
                 terminal: terminal.cloned(),
                 reply_to,
+                key: reply_to.is_none().then(new_key),
             }));
         self.reply(request)
     }
@@ -375,10 +389,56 @@ impl Window {
                 space: self.space.clone(),
                 panel: panel.to_owned(),
                 id,
+                key: anchor.is_some().then(new_key),
                 anchor: anchor.map(Box::new),
                 text: text.to_owned(),
             }));
         self.reply(request)
+    }
+
+    /// Sends a new comment or request under `key` and reads no reply, as before a lost one.
+    fn post(&mut self, panel: &str, key: &str, text: &str, comment: bool) -> u64 {
+        self.requests += 1;
+        let request = RequestId(self.requests);
+        let message = if comment {
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                id: None,
+                anchor: Some(Box::new(anchor())),
+                text: text.to_owned(),
+                key: Some(key.to_owned()),
+            })
+        } else {
+            ClientMessage::SendPanelRequest(SendPanelRequest {
+                request,
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                text: text.to_owned(),
+                terminal: None,
+                reply_to: None,
+                key: Some(key.to_owned()),
+            })
+        };
+        self.client.send(&message);
+        self.requests
+    }
+
+    /// The same, answered: the number, and whether it was sent already.
+    fn keyed(&mut self, panel: &str, key: &str, text: &str, comment: bool) -> (u64, bool) {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        loop {
+            let request = self.post(panel, key, text, comment);
+            match self.reply(request) {
+                Ok(id) => return (id.unwrap(), self.was_sent),
+                // A restarted daemon refuses until it has read the panel again.
+                Err((ErrorCode::UnknownPanel, _)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(refused) => panic!("{refused:?}"),
+            }
+        }
     }
 
     /// A new draft that is accepted, and its number.
@@ -1493,6 +1553,7 @@ fn a_request_needs_a_watched_panel() {
         space: rig.home.0.clone(),
         threads: BTreeMap::new(),
         requests: 1,
+        was_sent: false,
     };
     assert_eq!(idle.send(PANEL, "why?", None, None), Err(unwatched("")));
     assert_eq!(
@@ -1751,6 +1812,7 @@ fn drafts_need_a_watched_space_and_a_panel_in_sight() {
         space: rig.home.0.clone(),
         threads: BTreeMap::new(),
         requests: 1,
+        was_sent: false,
     };
     let unwatched = idle.save(PANEL, None, Some(anchor()), "why?");
     assert_eq!(unwatched.unwrap_err().0, ErrorCode::InvalidRequest);
@@ -1767,4 +1829,95 @@ fn drafts_need_a_watched_space_and_a_panel_in_sight() {
         window.act("nothing", send).unwrap_err().0,
         ErrorCode::UnknownPanel
     );
+}
+
+#[test]
+fn a_comment_saved_again_after_a_drop_is_stored_once() {
+    let mut rig = rig();
+    let agent = rig.agent(AgentState::Idle);
+    let key = new_key();
+
+    // The connection drops with the save on its way, then again with a second one unread.
+    rig.window().post(PANEL, &key, "first words", true);
+    let mut window = rig.window();
+    window.post(PANEL, &key, "first words", true);
+    let (id, sent) = window.keyed(PANEL, &key, "second words", true);
+    assert!(!sent);
+    let thread = window.wait(PANEL, |thread| {
+        drafts(thread).first().map(|draft| draft.1) == Some("second words")
+    });
+    assert_eq!(drafts(&thread), [(id, "second words")]);
+
+    // The key is on disk with the draft.
+    drop(window);
+    rig.server.restart();
+    let mut window = rig.window();
+    assert_eq!(window.keyed(PANEL, &key, "third words", true), (id, false));
+    let thread = window.wait(PANEL, |thread| {
+        drafts(thread).first().map(|draft| draft.1) == Some("third words")
+    });
+    assert_eq!(drafts(&thread), [(id, "third words")]);
+
+    // A send made again is no error and types nothing more.
+    window.send_drafts(PANEL, &[id], Some(&agent));
+    window.send_drafts(PANEL, &[id], Some(&agent));
+    window.delivered(PANEL, &[Sent]);
+    assert_eq!(window.keyed(PANEL, &key, "late words", true), (id, true));
+    assert_eq!(
+        window.save(PANEL, Some(id), None, "late words"),
+        Ok(Some(id))
+    );
+    assert!(window.was_sent);
+    rig.stays_at(1);
+
+    // And it is on the request made from it.
+    drop(window);
+    rig.server.restart();
+    let mut window = rig.window();
+    assert_eq!(window.keyed(PANEL, &key, "late words", true), (id, true));
+    let thread = window.wait(PANEL, |thread| !thread.requests.is_empty());
+    assert_eq!(texts(&thread), ["third words"]);
+    assert!(thread.drafts.is_empty(), "{:?}", thread.drafts);
+}
+
+#[test]
+fn a_request_asked_again_after_a_drop_is_typed_once() {
+    let mut rig = rig();
+    let agent = rig.agent(AgentState::Idle);
+    let mut window = rig.window();
+    window.ask(PANEL, "an earlier one", Some(&agent));
+    window.delivered(PANEL, &[Sent]);
+
+    let key = new_key();
+    window.post(PANEL, &key, "Rename this step", false);
+    drop(window);
+    let mut window = rig.window();
+    let (id, sent) = window.keyed(PANEL, &key, "Rename this step", false);
+    assert!(sent);
+    rig.set(&agent, AgentState::Working);
+    rig.set(&agent, AgentState::Idle);
+    window.delivered(PANEL, &[Sent, Sent]);
+    drop(window);
+    rig.server.restart();
+    let mut window = rig.window();
+    assert_eq!(
+        window.keyed(PANEL, &key, "Rename this step", false),
+        (id, true)
+    );
+    let thread = window.wait(PANEL, |thread| !thread.requests.is_empty());
+    assert_eq!(thread.requests.len(), 2);
+    rig.stays_at(2);
+}
+
+#[test]
+fn a_new_comment_or_request_names_a_key() {
+    let rig = rig();
+    let mut window = rig.window();
+    for key in ["", "0123", &"g".repeat(32), &"0".repeat(33)] {
+        for comment in [true, false] {
+            let request = window.post(PANEL, key, "why?", comment);
+            let refused = window.reply(request).unwrap_err();
+            assert_eq!(refused.0, ErrorCode::InvalidRequest, "{key:?}");
+        }
+    }
 }
