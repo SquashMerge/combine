@@ -44,7 +44,7 @@ pub(super) fn reviews_owed(
     let sent = state
         .reviews_sent
         .as_ref()
-        .filter(|(watch, _)| *watch == state.watch_generation)
+        .filter(|(watch, _)| *watch == state.selected_watch_generation)
         .map(|(_, sent)| sent);
     let current = layouts
         .watched(conn)

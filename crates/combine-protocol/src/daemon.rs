@@ -598,8 +598,8 @@ impl DetailRowSelected {
     }
 }
 
-/// What fills Reviews beside the Local changes panels of the watched space. Without a `view` or
-/// an `error` there is none.
+/// What fills Reviews beside the Local changes panels of the watched space, sent after each watch
+/// that has one and on each change. Without a `view` or an `error` there is none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangesReviews {
     pub space: String,

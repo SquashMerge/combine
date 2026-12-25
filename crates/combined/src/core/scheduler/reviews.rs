@@ -39,9 +39,9 @@ impl Scheduler {
             let setting = reviews_setting(sp);
             let branch = changes_branch(sp);
             if let Some(held) = self.reviews.get_mut(space) {
-                let moved = held.branch.is_some() && branch.is_some() && held.branch != branch;
+                // A branch first known now may not be the one the view's run started on.
+                let moved = branch.is_some() && held.branch != branch;
                 if setting.as_deref() == Some(held.setting.as_str()) && !moved {
-                    held.branch = branch.or(held.branch.take());
                     continue;
                 }
                 self.drop_reviews(space);

@@ -2656,6 +2656,10 @@ impl Scheduler {
         if slot.key.audience != Audience::Shared {
             return Err(ClientDependent);
         }
+        // The view beside local changes is private, and publishes nothing.
+        if slot.key.panel.1 == REVIEWS_HANDLE {
+            return Err(ForbiddenTopic);
+        }
         let install = slot.emitter_install.as_ref().ok_or(StaleRun)?;
         let (space, id) = &slot.key.panel;
         if self.plugin_events_loading(space) {

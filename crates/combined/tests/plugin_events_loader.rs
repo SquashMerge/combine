@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, GetPanelResult, PageRequestedOutcome, RequestId, RequestPage,
+    REVIEWS_HANDLE,
 };
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
@@ -33,8 +34,9 @@ use combined::ports::{
 };
 use combined::rpc::ServeOptions;
 use combined::testing::{
-    approve_all, wait_until, FakeConfig, FakeMonotonic, FakeSourceRunner, FakeStreamRunner,
-    FakeWallClock, FixedHostTrust, FixedSettings, NoMcpRunner, WireClient, ANSWER_WAIT,
+    approve_all, changed_file, wait_until, FakeConfig, FakeLocalChanges, FakeMonotonic,
+    FakeSourceRunner, FakeStreamRunner, FakeWallClock, FixedHostTrust, FixedSettings, NoMcpRunner,
+    WireClient, ANSWER_WAIT,
 };
 use combined::wiring::loader::build_lane;
 use mcp_era::Era;
@@ -615,6 +617,82 @@ fn the_panel_bucket_persists_across_runs_refills_and_retires_on_removal() {
         "ok,ok,ok,ok,ok",
     );
     assert_eq!(plugin_events(&rig).len(), 11);
+}
+
+#[test]
+fn the_view_beside_local_changes_publishes_nothing() {
+    let trust = Arc::new(FixedHostTrust::new());
+    let view = manifest(
+        "build",
+        "mine",
+        json!({"title":"Mine","kind":"combine@1/branch-review","loader":"load.js"}),
+        json!({"ready":topic(json!({"type":"object"}), &["loader"])}),
+    );
+    let record = serde_json::to_string(&changed_file("placed", "")).unwrap();
+    install(
+        &trust,
+        &view,
+        &format!(
+            r#"export default async ctx => {{
+    const record = {record};
+    record.path = "ok";
+    try {{ await ctx.events.emit("plugin/build/ready", {{}}); }}
+    catch (e) {{ record.path = e.code; }}
+    return {{type:"combine/diff@1",records:[record]}};
+}}"#
+        ),
+    );
+    let git = Arc::new(FakeLocalChanges::default());
+    let rig = PanelRig::with_config(PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        local_changes: Some(git),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    rig.wait_listed(Path::new(&rig.space.0));
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    let mut agent = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+    agent.wait_loaded();
+    let made = agent.tool(
+        "create_panel",
+        json!({"plugin":"combine@1/changes","id":"local","placement":"main"}),
+    );
+    assert!(!made.is_error, "{made:?}");
+    rig.store.write_outside(
+        &rig.space,
+        "settings.json",
+        json!({"version":1,"settings":{"git.reviews":"build@1/mine"}})
+            .to_string()
+            .into_bytes(),
+    );
+    let told = |client: &WireClient| {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let DaemonMessage::ChangesReviews(told) =
+                client.recv_within(left).expect("no changes_reviews")
+            {
+                if let Some(view) = told.view {
+                    return view.plugin;
+                }
+            }
+        }
+    };
+    let asked = loop {
+        if let Some(hash) = told(&client).manifest_hash {
+            break hash;
+        }
+    };
+    trust.approve(&asked, &rig.space.0, REVIEWS_HANDLE, Default::default());
+    let result_id = loop {
+        if let Some(announced) = told(&client).announcement {
+            break announced.result_id;
+        }
+    };
+    let shown = result(&rig, &mut client, 2, REVIEWS_HANDLE, result_id);
+    assert_eq!(shown["records"][0]["path"], "forbidden_topic");
+    assert_eq!(plugin_events(&rig), []);
 }
 
 #[test]

@@ -729,6 +729,20 @@ fn running() -> (Arc<FakeLocalChanges>, World, ChangesReviews) {
     (git, world, shown)
 }
 
+/// The entry of `id` as a fresh watch reads it, once `until` holds of it. A view's messages
+/// may be waiting, which a first watch refuses.
+fn entry_of(world: &mut World, id: &str, until: impl Fn(&PanelSummary) -> bool) -> PanelSummary {
+    let deadline = Instant::now() + ANSWER_WAIT;
+    loop {
+        let found = plugin_support::entry(&world.rewatch().1, id).clone();
+        if until(&found) {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "{id} never matched: {found:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn no_more_runs(world: &World, runs: usize) {
     thread::sleep(plugin_support::QUIET);
     assert_eq!(world.engine.runs(), runs);
@@ -765,6 +779,14 @@ fn an_approved_view_runs_beside_the_changes() {
     let view = shown.view.unwrap();
     assert_eq!(view.title, "Reviews");
     assert_eq!(view.state, PanelState::Validated);
+
+    // Each watch of the space is told again, one of the same space too.
+    while world
+        .next(&world.client, plugin_support::QUIET, |_| Some(()))
+        .is_some()
+    {}
+    world.rewatch();
+    assert!(has_result(&told(&world, |_| true)));
 }
 
 #[test]
@@ -780,7 +802,7 @@ fn refreshing_the_changes_refreshes_the_reviews() {
     });
     assert_eq!(reviewed_paths(&mut world, &shown), ["b.rs"]);
 
-    let entry = world.watch_entry("local", |entry| announcement(entry).is_some());
+    let entry = entry_of(&mut world, "local", |entry| announcement(entry).is_some());
     let drawn = announcement(&entry).unwrap();
     let request = world.request();
     world
@@ -835,7 +857,7 @@ fn no_watcher_no_review_reads() {
         .client
         .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
     no_more_runs(&world, 1);
-    world.watch();
+    world.rewatch();
     // Back again, the view is read at once.
     assert_eq!(result_of(&told(&world, |told| told.view.is_some())), None);
     let shown = answer(&world, 1, "b.rs");
@@ -866,7 +888,9 @@ fn a_second_window_keeps_the_view_running() {
         .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
     no_more_runs(&world, 1);
     other.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
-    watch_panels(&mut world.client, &world.space, 2);
+    // The last watcher has left before anyone comes back.
+    thread::sleep(plugin_support::QUIET);
+    world.rewatch();
     assert!(world.engine.wait_for_runs(2));
 }
 
@@ -973,8 +997,15 @@ fn the_views_name_is_not_a_panels() {
             .unwrap();
     name_in_first_tile(&mut layout, REVIEWS_HANDLE);
     world.write("layout.json", &layout.to_string());
-    let (placed, panels) = world.rewatch();
-    assert!(plugin_support::layout_names(&placed).contains(&REVIEWS_HANDLE.to_owned()));
+    let deadline = Instant::now() + ANSWER_WAIT;
+    let panels = loop {
+        let (placed, panels) = world.rewatch();
+        if plugin_support::layout_names(&placed).contains(&REVIEWS_HANDLE.to_owned()) {
+            break panels;
+        }
+        assert!(Instant::now() < deadline, "the layout was never read");
+        thread::sleep(Duration::from_millis(20));
+    };
     assert!(panels.panels.iter().all(|panel| panel.id != REVIEWS_HANDLE));
 }
 
@@ -1012,7 +1043,7 @@ fn a_missing_view_is_its_own_error() {
     set_reviews(&world, "not a type");
     let named = told(&world, |told| told.error.is_some());
     assert!(named.view.is_none());
-    world.watch_entry("local", |entry| {
+    entry_of(&mut world, "local", |entry| {
         entry.state == PanelState::Validated && entry.error.is_none()
     });
     assert_eq!(world.engine.runs(), 0);
@@ -1027,7 +1058,7 @@ fn a_failed_view_leaves_the_diff() {
     assert!(world.engine.wait_for_runs(1));
     world.finish(0, "not json");
     told(&world, state_is(PanelState::Failed));
-    let entry = world.watch_entry("local", |entry| announcement(entry).is_some());
+    let entry = entry_of(&mut world, "local", |entry| announcement(entry).is_some());
     assert_eq!(entry.error, None);
     let diff = announcement(&entry).unwrap().result_id;
     assert!(world.result("local", diff).is_ok());
@@ -1043,6 +1074,22 @@ fn a_branch_switch_drops_the_old_threads() {
     wait_for("the changes were read", || !git.reads().is_empty());
     git.switch("other");
     // The new branch's view loads while the old one's still runs.
+    assert!(world.engine.wait_for_runs(2));
+    world.finish(0, &review("old.rs"));
+    let shown = answer(&world, 1, "new.rs");
+    assert_eq!(reviewed_paths(&mut world, &shown), ["new.rs"]);
+}
+
+#[test]
+fn a_view_runs_again_once_the_branch_is_known() {
+    let git = scripted("a.rs");
+    git.fail_reads(Some(ChangesError::TookTooLong));
+    let mut world = reviewing(&git);
+    set_reviews(&world, "reviewer@1/mine");
+    approve(&mut world);
+    assert!(world.engine.wait_for_runs(1));
+    // The folder can be read now, and names its branch for the first time.
+    git.fail_reads(None);
     assert!(world.engine.wait_for_runs(2));
     world.finish(0, &review("old.rs"));
     let shown = answer(&world, 1, "new.rs");
@@ -1109,7 +1156,14 @@ fn a_restart_brings_the_view_back_with_the_panel() {
     world.client = world.rig.client();
     watch_panels(&mut world.client, &world.space, 1);
     assert!(world.engine.wait_for_runs(2), "the view runs again");
-    let shown = answer(&world, 1, "a.rs");
-    world.watch_entry("local", |entry| announcement(entry).is_some());
+    entry_of(&mut world, "local", |entry| announcement(entry).is_some());
+    // The first read of the folder names the branch, which may have started another run.
+    thread::sleep(plugin_support::QUIET);
+    for run in 1..world.engine.runs() {
+        world.finish(run, &review("a.rs"));
+    }
+    // Whatever was told before the rewatches is gone, so another one tells it again.
+    world.rewatch();
+    let shown = told(&world, has_result);
     assert_eq!(reviewed_paths(&mut world, &shown), ["a.rs"]);
 }

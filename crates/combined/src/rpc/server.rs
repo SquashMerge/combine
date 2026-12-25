@@ -8638,7 +8638,7 @@ impl Server {
                 conn,
                 state,
             ) {
-                state.reviews_sent = Some((state.watch_generation, message.clone()));
+                state.reviews_sent = Some((state.selected_watch_generation, message.clone()));
                 batch.push(DaemonMessage::ChangesReviews(Box::new(message)));
             }
             if state.plugins_stale && state.watch_unanswered.is_none() && !plugins_answered {
