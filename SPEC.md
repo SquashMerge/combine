@@ -1,4 +1,4 @@
-# Combine — Spec (rev 179)
+# Combine — Spec (rev 180)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev TBD (#368, #472: comment coverage is said, and one path twice in a diff list):**
+**Changes from rev 179 (#368, #472: comment coverage is said, and one path twice in a diff list):**
 
 - **Unknown is blank.** An issue detail without `comments_total` no longer reads as complete. The loader says `comments_coverage`: all comments shown, or more that aren't counted; with neither field the badge is left out (Comment coverage). GitHub, Jira 2.2.0 and Linear 1.1.0 set it, and Linear shows the first comments of a long discussion instead of an error. A daemon from before this refuses a record with the new field.
 - **One path twice.** Where a custom View lists a path twice, each file keeps its own folds and place, and a comment is looked for in all of them.
