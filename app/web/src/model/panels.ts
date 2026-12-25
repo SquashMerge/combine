@@ -3,7 +3,7 @@ import { noteRecordBytes } from './logRetention';
 import { type JsonObject, type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
 import type { MarkedText } from './markedText';
-import { type PanelThread, parsePanelThread } from './panelThreads';
+import { type DiffSubject, type PanelThread, parseDiffSubject, parsePanelThread } from './panelThreads';
 import { type PluginTarget, parsePluginTarget } from './pluginManagement';
 import type { SkippedPanel } from './spawn';
 
@@ -59,6 +59,8 @@ export interface ResultAnnouncement {
    * the daemon holds none: the parser never produces an empty list.
    */
   laterPages?: readonly DecimalU64[];
+  /** What the result is of, when it was loaded for a selection. */
+  subject?: DiffSubject;
 }
 
 /** The most later pages the daemon announces for a result. */
@@ -283,7 +285,7 @@ export type PanelsChanged =
   | PageRequested
   | SelectionReply
   | { kind: 'thread'; hostId: string; nativeSession: DecimalU64; space: string; panel: string; thread: PanelThread | null }
-  | { kind: 'thread_done'; hostId: string; request: DecimalU64; space: string; panel: string; id: DecimalU64 | null }
+  | { kind: 'thread_done'; hostId: string; request: DecimalU64; space: string; panel: string; id: DecimalU64 | null; differs: boolean }
   | { kind: 'selection_cleared'; hostId: string; nativeSession: DecimalU64; space: string; key: string; reason: 'no_setter' | 'schema_changed' | 'schema_disagreement' };
 
 /** How the daemon answered a `request_page`. */
@@ -724,6 +726,7 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
   }
   const targetGeneration = r['targetGeneration'];
   const laterPages = r['laterPages'];
+  const subject = r['subject'];
   return {
     resultId: parseDecimalU64(r['resultId']),
     generation: parseDecimalU64(r['generation']),
@@ -739,6 +742,7 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
     mark,
     freshPublication: omittedFalse(r['freshPublication'], `${what}.freshPublication`),
     ...(laterPages === undefined ? {} : { laterPages: parseLaterPages(laterPages, `${what}.laterPages`) }),
+    ...(subject === undefined ? {} : { subject: parseDiffSubject(subject, `${what}.subject`) }),
   };
 }
 
@@ -1213,6 +1217,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         space: str(r['space'], 'panels event.space'),
         panel: str(r['panel'], 'panels event.panel'),
         id: r['id'] === null ? null : parseDecimalU64(r['id']),
+        differs: r['differs'] === true,
       };
     case 'selection_reply': {
       const base = {
@@ -1332,8 +1337,8 @@ function replyKey(hostId: string, request: DecimalU64): string {
 
 /**
  * Matches each reply to a `get_panel`, `get_panel_result`, `get_kind`, `get_execution_manifest`, `approve_panel`,
- * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting`, `request_page`, `send_panel_request`
- * or `act_on_panel_thread` request to the call that waits for it, whichever of the two comes first.
+ * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting`, `request_page`, `send_panel_request`,
+ * `save_panel_draft` or `act_on_panel_thread` request to the call that waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
   private readonly pending = new Map<string, PendingWait>();
@@ -1405,10 +1410,10 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
-  /** Resolves with the new request's ID, or `null`, when a panel request or thread action is stored. */
-  async waitThreadDone(hostId: HostId | string, request: DecimalU64): Promise<DecimalU64 | null> {
+  /** Resolves when a panel request or thread action is stored: its ID, or `null`, and `differs`. */
+  async waitThreadDone(hostId: HostId | string, request: DecimalU64): Promise<{ id: DecimalU64 | null; differs: boolean }> {
     const event = await this.waitEvent(hostId, request);
-    if (event.kind === 'thread_done') return event.id;
+    if (event.kind === 'thread_done') return { id: event.id, differs: event.differs };
     throw unexpectedReply();
   }
 

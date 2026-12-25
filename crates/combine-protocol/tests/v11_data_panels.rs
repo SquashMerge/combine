@@ -46,6 +46,7 @@ fn plugin_entry() -> PanelSummary {
                 mark: ResultMark::Current,
                 fresh_publication: false,
                 later_pages: Vec::new(),
+                subject: None,
             }),
             selection_empty: false,
             failed_generation: None,

@@ -8,6 +8,7 @@ mod look;
 mod open_url;
 mod panels;
 mod plugin_management;
+mod quit;
 mod space_management;
 mod spawn;
 mod state;

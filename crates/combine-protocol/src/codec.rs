@@ -31,7 +31,9 @@ use crate::plugin_management::{PluginManagement, PluginManagementResult};
 use crate::plugins::SpacePlugins;
 use crate::results::LATER_PAGES_MAX;
 use crate::space_management::{SpaceManagement, SpaceManagementResult};
-use crate::threads::{PanelThreadAction, PanelThreadDone, PanelThreadPush, SendPanelRequest};
+use crate::threads::{
+    PanelThreadAction, PanelThreadDone, PanelThreadPush, SavePanelDraft, SendPanelRequest,
+};
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
@@ -281,6 +283,7 @@ impl sealed::Sealed for ClientMessage {
                     "panel_thread_action" => {
                         Self::PanelThreadAction(parse::<PanelThreadAction>(text)?)
                     }
+                    "save_panel_draft" => Self::SavePanelDraft(parse::<SavePanelDraft>(text)?),
                     "paste_image" => Self::PasteImage(parse::<PasteImage>(text)?),
                     "remove_terminal" => Self::RemoveTerminal(parse::<RemoveTerminal>(text)?),
                     "end_subscription" => Self::EndSubscription(parse::<EndSubscription>(text)?),

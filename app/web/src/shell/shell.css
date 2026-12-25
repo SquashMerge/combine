@@ -112,6 +112,11 @@ button[aria-disabled="true"] {
   color: var(--danger);
 }
 
+/* All that a question over the whole page makes inert. It takes no box. */
+.shell-layers {
+  display: contents;
+}
+
 .shell {
   display: flex;
   height: 100vh;
@@ -1289,6 +1294,52 @@ li[data-dimmed="true"] > .terminal-entry .name {
   overflow: visible;
 }
 
+/* The comments made in a popup (#382): at most 40% of it with the box and the list open. */
+.detail-comments {
+  box-sizing: border-box;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc((100vh - 24px) * 0.4);
+  overflow-y: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--raised);
+  overflow-wrap: anywhere;
+}
+
+.detail-comments p {
+  margin: 0;
+}
+
+.detail-comments.request-line {
+  flex-direction: row;
+}
+
+.detail-comments.request-line,
+.detail-comments > .request-line {
+  align-items: center;
+}
+
+.detail-comments[hidden],
+.detail-comments-left[hidden] {
+  display: none;
+}
+
+.detail-comments-left {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  max-height: 40%;
+  overflow-y: auto;
+}
+
+.detail-comments-left > .detail-comments {
+  max-height: none;
+  padding: 8px 14px;
+  border-top: 0;
+}
+
 /* A list of files is the one scroller; the panel scrolls only when a long alert leaves no room. */
 .detail-modal-body > .data-panel[data-fill] {
   flex: 0 1 auto;
@@ -1445,6 +1496,15 @@ li[data-dimmed="true"] > .terminal-entry .name {
   flex: none;
 }
 
+/* A button that sends is wide: in a narrow tile it goes under the count, and doesn't cut it. */
+.request-line-wraps {
+  flex-wrap: wrap;
+}
+
+.request-line-wraps > .request-summary {
+  flex-basis: 12em;
+}
+
 /* The list alone scrolls, so the line stays at the top and the box at the foot. */
 .request-list {
   display: flex;
@@ -1464,6 +1524,47 @@ li[data-dimmed="true"] > .terminal-entry .name {
   flex: none;
   flex-direction: column;
   gap: 6px;
+}
+
+/* Which lines a comment is on; a long path wraps rather than widening the tile. */
+.request-place {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.request-place > .request-note {
+  margin-left: 8px;
+}
+
+.request-place > button {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+.request-group {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-muted);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.request-drafts {
+  flex: none;
 }
 
 /* What the user and the agent wrote keeps its line breaks. */

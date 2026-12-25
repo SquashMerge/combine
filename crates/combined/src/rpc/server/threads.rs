@@ -8,21 +8,24 @@ use std::sync::Arc;
 
 use combine_protocol::{
     self as wire, DaemonMessage, ErrorCode, ErrorMessage, PanelThreadAction, PanelThreadDone,
-    PanelThreadPush, RequestId, SendPanelRequest, TermId, ThreadAction,
+    PanelThreadPush, RequestId, SavePanelDraft, SendPanelRequest, TermId, ThreadAction,
 };
 use futures::future::{Aborted, BoxFuture, FutureExt};
 use futures::stream::FuturesUnordered;
 
 use super::{ConnectionId, Server};
 use crate::core::{
-    add_request, answer_question, close_request, finish_send, hold, oldest_queued, other_program,
-    release, respond, restore_thread, take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts,
-    PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket, ThreadRefusal,
+    add_draft, add_request, answer_question, close_request, comment_sent, edit_draft, finish_send,
+    hold, keyed, oldest_queued, other_program, release, remove, respond, restore_thread,
+    rewrite_draft, send_drafts, sent_differs, take_prompt, DeliveryFacts, DeliveryView, Hold,
+    HoldFacts, Keyed, PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket,
+    ThreadRefusal,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
-    AgentStatus, Delivery, PanelPresence, PanelRequest, ReplyKind, RequestOrigin, RequestPhase,
-    SpaceId, TermState, Thread, ThreadAgent, ThreadMessage,
+    AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, PanelPresence,
+    PanelRequest, QuotedLine, ReplyKind, RequestOrigin, RequestPhase, SpaceId, Subject, TermState,
+    Thread, ThreadAgent, ThreadMessage,
 };
 use crate::ports::{BackendError, BackendResult, NoThreadStore, PromptOutcome, ThreadStore};
 
@@ -535,9 +538,25 @@ impl Server {
             text,
             terminal,
             reply_to,
+            key: named,
         } = message;
         let key = (SpaceId(space), panel);
-        let taken = self.take_request(conn, &key, &text, terminal, reply_to);
+        let taken = self.take_request(conn, &key, &text, terminal, reply_to, named);
+        self.answer_thread_call(conn, request, key, taken);
+    }
+
+    pub(super) fn save_panel_draft(&mut self, conn: ConnectionId, message: SavePanelDraft) {
+        let SavePanelDraft {
+            request,
+            space,
+            panel,
+            id,
+            anchor,
+            text,
+            key: named,
+        } = message;
+        let key = (SpaceId(space), panel);
+        let taken = self.take_draft(conn, &key, id, anchor, &text, named);
         self.answer_thread_call(conn, request, key, taken);
     }
 
@@ -549,7 +568,9 @@ impl Server {
             action,
         } = message;
         let key = (SpaceId(space), panel);
-        let taken = self.take_action(conn, &key, action).map(|()| None);
+        let taken = self
+            .take_action(conn, &key, action)
+            .map(|()| Taken::default());
         self.answer_thread_call(conn, request, key, taken);
     }
 
@@ -560,9 +581,22 @@ impl Server {
         text: &str,
         terminal: Option<TermId>,
         reply_to: Option<u64>,
-    ) -> Result<Option<u64>, Refusal> {
+        named: Option<String>,
+    ) -> Result<Taken, Refusal> {
         self.check_watched(conn, &key.0)?;
         self.check_shown(key)?;
+        let named = match reply_to {
+            Some(_) => None,
+            None => Some(client_key(named)?),
+        };
+        // Made already: nothing more is stored or typed.
+        let known = named
+            .as_deref()
+            .and_then(|named| keyed(&self.thread_or_new(key), named));
+        if let Some(Keyed::Sent(id)) = known {
+            let differs = sent_differs(&self.thread_or_new(key), id, text, None);
+            return Ok(Taken::sent(id, differs));
+        }
         let agent = terminal
             .clone()
             .map(|terminal| self.thread_agent(&key.0, terminal))
@@ -576,7 +610,7 @@ impl Server {
             }
             None => {
                 let id = self.driver.core_mut().take_id();
-                add_request(&mut thread, id, text, agent, now).map_err(refused)?;
+                add_request(&mut thread, id, text, agent, named, now).map_err(refused)?;
                 Some(id)
             }
         };
@@ -585,7 +619,62 @@ impl Server {
             self.threads.held.remove(&terminal);
         }
         self.keep_thread(thread);
-        Ok(id)
+        Ok(Taken { id, differs: false })
+    }
+
+    fn take_draft(
+        &mut self,
+        conn: ConnectionId,
+        key: &ThreadKey,
+        id: Option<u64>,
+        anchor: Option<Box<wire::Anchor>>,
+        text: &str,
+        named: Option<String>,
+    ) -> Result<Taken, Refusal> {
+        self.check_watched(conn, &key.0)?;
+        self.check_shown(key)?;
+        let mut thread = self.thread_or_new(key);
+        let now = self.wall.now_unix_ms();
+        let id = match (id, anchor) {
+            (Some(id), None) => {
+                if comment_sent(&thread, id) {
+                    return Ok(Taken::sent(id, sent_differs(&thread, id, text, None)));
+                }
+                edit_draft(&mut thread, id, text, now).map_err(refused)?;
+                id
+            }
+            (None, Some(anchor)) => {
+                let anchor = model_anchor(*anchor);
+                let named = client_key(named)?;
+                match keyed(&thread, &named) {
+                    Some(Keyed::Sent(id)) => {
+                        let differs = sent_differs(&thread, id, text, Some(&anchor));
+                        return Ok(Taken::sent(id, differs));
+                    }
+                    Some(Keyed::Draft(id)) => {
+                        rewrite_draft(&mut thread, id, text, Some(anchor), now).map_err(refused)?;
+                        id
+                    }
+                    None => {
+                        let id = self.driver.core_mut().take_id();
+                        add_draft(&mut thread, id, text, anchor, Some(named), now)
+                            .map_err(refused)?;
+                        id
+                    }
+                }
+            }
+            _ => {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    "a new draft names its lines, and an edit doesn't".to_owned(),
+                ))
+            }
+        };
+        self.keep_thread(thread);
+        Ok(Taken {
+            id: Some(id),
+            differs: false,
+        })
     }
 
     fn take_action(
@@ -608,6 +697,28 @@ impl Server {
             ThreadAction::Close { id } => {
                 let mut thread = self.thread_or_new(key);
                 close_request(&mut thread, id, now).map_err(refused)?;
+                thread
+            }
+            ThreadAction::SendDrafts { drafts, terminal } => {
+                self.check_shown(key)?;
+                let agent = terminal
+                    .clone()
+                    .map(|terminal| self.thread_agent(&key.0, terminal))
+                    .transpose()?;
+                let drafts: Vec<(u64, DraftPlace)> = drafts
+                    .into_iter()
+                    .map(|draft| (draft.id, model_place(draft.place)))
+                    .collect();
+                let mut thread = self.thread_or_new(key);
+                send_drafts(&mut thread, &drafts, agent, now).map_err(refused)?;
+                if let Some(terminal) = terminal {
+                    self.threads.held.remove(&terminal);
+                }
+                thread
+            }
+            ThreadAction::Remove { id } => {
+                let mut thread = self.thread_or_new(key);
+                remove(&mut thread, id).map_err(refused)?;
                 thread
             }
         };
@@ -687,14 +798,15 @@ impl Server {
         conn: ConnectionId,
         request: RequestId,
         (space, panel): ThreadKey,
-        taken: Result<Option<u64>, Refusal>,
+        taken: Result<Taken, Refusal>,
     ) {
         let message = match taken {
-            Ok(id) => DaemonMessage::PanelThreadDone(PanelThreadDone {
+            Ok(Taken { id, differs }) => DaemonMessage::PanelThreadDone(PanelThreadDone {
                 request,
                 space: space.0,
                 panel,
                 id,
+                differs,
             }),
             Err((code, message)) => DaemonMessage::Error(ErrorMessage {
                 code,
@@ -704,6 +816,34 @@ impl Server {
             }),
         };
         self.queue_terminal_out(conn, message);
+    }
+}
+
+/// What a client's thread call is answered with.
+#[derive(Default)]
+struct Taken {
+    id: Option<u64>,
+    differs: bool,
+}
+
+impl Taken {
+    /// What was sent already, and whether with other words or lines than the call's.
+    fn sent(id: u64, differs: bool) -> Taken {
+        Taken {
+            id: Some(id),
+            differs,
+        }
+    }
+}
+
+/// The key a client gives a new comment or request.
+fn client_key(key: Option<String>) -> Result<String, Refusal> {
+    match key {
+        Some(key) if key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) => Ok(key),
+        _ => Err((
+            ErrorCode::InvalidRequest,
+            "a new comment or request names its key, 32 hex digits".to_owned(),
+        )),
     }
 }
 
@@ -727,6 +867,93 @@ fn wire_thread(
             .map(|request| wire_request(request, instance))
             .collect(),
         other_app,
+        drafts: thread.drafts.iter().map(wire_draft).collect(),
+    }
+}
+
+fn wire_draft(draft: &Draft) -> wire::ThreadDraft {
+    wire::ThreadDraft {
+        id: draft.id,
+        text: draft.text.clone(),
+        anchor: wire_anchor(&draft.anchor),
+        created_ms: draft.created_ms,
+        updated_ms: draft.updated_ms,
+    }
+}
+
+fn wire_anchor(anchor: &Anchor) -> wire::Anchor {
+    let Anchor::Diff(diff) = anchor;
+    wire::Anchor::Diff(wire::DiffAnchor {
+        path: diff.path.clone(),
+        side: match diff.side {
+            DiffSide::Old => wire::DiffSide::Old,
+            DiffSide::New => wire::DiffSide::New,
+        },
+        section: diff.section,
+        start: diff.start,
+        end: diff.end,
+        blob: diff.blob.clone(),
+        lines: diff
+            .lines
+            .iter()
+            .map(|line| wire::QuotedLine {
+                text: line.text.clone(),
+                changed: line.changed,
+                cut: line.cut,
+            })
+            .collect(),
+        subject: diff.subject.as_ref().map(|subject| wire::Subject {
+            id: subject.id.clone(),
+            label: subject.label.clone(),
+        }),
+        lost: diff.lost,
+    })
+}
+
+fn model_anchor(anchor: wire::Anchor) -> Anchor {
+    let wire::Anchor::Diff(diff) = anchor;
+    Anchor::Diff(DiffAnchor {
+        path: diff.path,
+        side: match diff.side {
+            wire::DiffSide::Old => DiffSide::Old,
+            wire::DiffSide::New => DiffSide::New,
+        },
+        section: diff.section,
+        start: diff.start,
+        end: diff.end,
+        blob: diff.blob,
+        lines: diff
+            .lines
+            .into_iter()
+            .map(|line| QuotedLine {
+                text: line.text,
+                changed: line.changed,
+                cut: line.cut,
+            })
+            .collect(),
+        subject: diff.subject.map(|subject| Subject {
+            id: subject.id,
+            label: subject.label,
+        }),
+        lost: diff.lost,
+    })
+}
+
+fn model_place(place: wire::DraftPlace) -> DraftPlace {
+    match place {
+        wire::DraftPlace::At {
+            start,
+            end,
+            section,
+            blob,
+        } => DraftPlace::At {
+            start,
+            end,
+            section,
+            blob,
+        },
+        wire::DraftPlace::Lost => DraftPlace::Lost,
+        wire::DraftPlace::Unchecked => DraftPlace::Unchecked,
     }
 }
 
@@ -754,6 +981,7 @@ fn wire_hold(hold: Hold) -> wire::ThreadHold {
 
 fn wire_request(request: &PanelRequest, instance: &str) -> wire::ThreadRequest {
     wire::ThreadRequest {
+        anchor: request.anchor.as_ref().map(wire_anchor),
         id: request.id,
         origin: match request.origin {
             RequestOrigin::User => wire::ThreadOrigin::User,
@@ -836,7 +1064,7 @@ mod tests {
             (unread, "waiting".to_owned()),
         );
         let mut queued = Thread::new(waiting.0.clone(), waiting.1.clone());
-        add_request(&mut queued, 1, "why?", None, 0).unwrap();
+        add_request(&mut queued, 1, "why?", None, None, 0).unwrap();
         let threads = &mut rig.server.threads.threads;
         threads.insert(quiet.clone(), Thread::new(quiet.0, quiet.1));
         threads.insert(waiting.clone(), queued);

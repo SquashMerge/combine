@@ -174,6 +174,12 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
         },
         fresh_publication: result.fresh_publication,
         later_pages: result.later_pages.clone(),
+        subject: result.subject.as_ref().map(|subject| {
+            Box::new(combine_protocol::Subject {
+                id: subject.id.clone(),
+                label: subject.label.clone(),
+            })
+        }),
     }
 }
 

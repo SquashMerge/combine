@@ -185,6 +185,9 @@ impl Window {
                 text: text.to_owned(),
                 terminal: terminal.cloned(),
                 reply_to,
+                key: reply_to
+                    .is_none()
+                    .then(|| format!("{:032x}", self.requests)),
             }));
         loop {
             match self.client.recv() {

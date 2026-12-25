@@ -6,6 +6,7 @@ import { withCspProbe } from './ipc/cspProbe';
 import { createTauriLookPort } from './ipc/look';
 import { createTauriPanelPort } from './ipc/panels';
 import { createTauriPluginManagementPort } from './ipc/pluginManagement';
+import { createTauriQuitPort } from './ipc/quit';
 import { createTauriSpaceManagementPort } from './ipc/spaceManagement';
 import { createTauriSpawnPort } from './ipc/spawn';
 import { createTauriTerminalActionPort } from './ipc/terminalActions';
@@ -58,6 +59,7 @@ void look.ready.then(() =>
           terminalPort: createTauriTerminalPort(terminalPage),
           panelPort,
           openUrlPort: createTauriOpenUrlPort(),
+          quitPort: createTauriQuitPort(),
           lookController: look,
         }),
       );

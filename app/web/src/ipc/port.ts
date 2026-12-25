@@ -25,7 +25,7 @@ import type {
   RelatedSelectionMutation,
   SelectionReply,
 } from '../model/panels';
-import type { NewPanelRequest, ThreadAction } from '../model/panelThreads';
+import type { NewPanelDraft, NewPanelRequest, StoredThreadEntry, ThreadAction } from '../model/panelThreads';
 import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
@@ -159,6 +159,18 @@ export interface LookPort {
   ): Promise<Unsubscribe>;
 }
 
+/** What would take the page, and the comments in it, away. */
+export type Leaving = 'quit' | 'reload';
+
+export interface QuitPort {
+  /** The app holds a quit or a reload only while this isn't 0. A new page starts at 0. */
+  setUnsentComments(count: number): Promise<void>;
+  /** The app was asked to go and waits for the user. Each request wants its own `shown`. */
+  onQuitRequested(listener: (leave: Leaving) => void): Promise<Unsubscribe>;
+  /** `shown` once the question is in the page, `leave` when the user goes anyway. */
+  answerQuit(answer: 'shown' | 'leave'): Promise<void>;
+}
+
 export interface OpenUrlPort {
   /** Asks the shell to open the URL in the system browser. Never rejects; a refusal is a no-op. */
   openUrl(url: string): Promise<void>;
@@ -175,8 +187,13 @@ export interface PanelPort {
    * the host has stored it, which says nothing about delivery, and rejects with PanelRequestError.
    * `expected` binds the call to a session as it does for `TerminalActionPort.endTerminal`.
    */
-  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<DecimalU64>;
-  /** Picks the agent, sends again or closes a request, on the same terms as `sendPanelRequest`. */
+  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<StoredThreadEntry>;
+  /**
+   * Keeps a comment as a draft, or new text for one; resolves with the draft's ID once the host has
+   * stored it, on the same terms as `sendPanelRequest`.
+   */
+  savePanelDraft(hostId: HostId, draft: NewPanelDraft, expected: ActionSession): Promise<StoredThreadEntry>;
+  /** Picks the agent, sends again or closes a request, sends drafts or removes, on the same terms as `sendPanelRequest`. */
   actOnPanelThread(
     hostId: HostId,
     space: string,

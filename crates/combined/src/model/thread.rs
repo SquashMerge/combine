@@ -14,6 +14,9 @@ pub struct Thread {
     /// The bound agent: where the thread sends by default.
     pub agent: Option<ThreadAgent>,
     pub requests: Vec<PanelRequest>,
+    /// Comments not sent yet. They are never typed and no agent can answer them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drafts: Vec<Draft>,
 }
 
 impl Thread {
@@ -23,8 +26,86 @@ impl Thread {
             panel,
             agent: None,
             requests: Vec::new(),
+            drafts: Vec::new(),
         }
     }
+}
+
+/// A comment the user has written and not sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    /// The number the request keeps once sent.
+    pub id: u64,
+    pub text: String,
+    pub anchor: Anchor,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    /// The client's key of it; the request made from it keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// What a comment is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Anchor {
+    Diff(DiffAnchor),
+}
+
+/// Lines of one side of one hunk of a diff, with their text as the user picked it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAnchor {
+    pub path: String,
+    pub side: DiffSide,
+    pub section: u32,
+    /// The first and last line numbers on `side`.
+    pub start: u64,
+    pub end: u64,
+    /// The blob ID of that side.
+    pub blob: Option<String>,
+    /// The lines from `start`, which may stop before `end`.
+    pub lines: Vec<QuotedLine>,
+    pub subject: Option<Subject>,
+    /// The lines were looked for at the send and not found.
+    pub lost: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffSide {
+    Old,
+    New,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotedLine {
+    pub text: String,
+    /// Removed on the old side, added on the new.
+    pub changed: bool,
+    /// The text is only the start of the line.
+    pub cut: bool,
+}
+
+/// What a diff is of: the selection it was loaded for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    /// 16 hex digits.
+    pub id: String,
+    /// Such as `acme/widgets#12`; empty when the selection has no name.
+    pub label: String,
+}
+
+/// Where a draft's lines are when it is sent, as the app that sends it sees them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftPlace {
+    At {
+        start: u64,
+        end: u64,
+        section: u32,
+        blob: Option<String>,
+    },
+    Lost,
+    Unchecked,
 }
 
 /// A program in a terminal of one backend instance.
@@ -47,6 +128,11 @@ pub struct PanelRequest {
     pub messages: Vec<ThreadMessage>,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// Set for a comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Anchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// Who wrote a request. `Panel` is text a panel's content generated; nothing makes one yet.

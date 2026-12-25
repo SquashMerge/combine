@@ -441,15 +441,18 @@ fn push_escaped(out: &mut String, c: char) {
 }
 
 /// `text` as the inside of a JSON string, with the extra escapes that keep a line one line and
-/// keep its text from passing as structure: DEL, C1, U+2028, U+2029, the bidirectional marks and
-/// controls, `[` and `]`. No quotes are added. Past `max_bytes` it is cut at the end of the last
-/// whole character or escape that leaves room for `…`, and `…` is appended.
+/// keep its text from passing as structure or as the mention of a file: DEL, C1, U+2028, U+2029,
+/// the bidirectional marks and controls, `[`, `]` and `@`. No quotes are added. Past `max_bytes`
+/// it is cut at the end of the last whole character or escape that leaves room for `…`, and `…`
+/// is appended.
 pub fn escape_text(text: &str, max_bytes: usize) -> String {
     let budget = max_bytes.saturating_sub(CUT_MARK.len());
     let mut out = String::new();
     let mut keep = 0;
+    let mut before = ' ';
     for c in text.chars() {
-        push_escaped(&mut out, c);
+        push_escaped_after(&mut out, before, c);
+        before = c;
         if out.len() <= budget {
             keep = out.len();
         }
@@ -460,6 +463,20 @@ pub fn escape_text(text: &str, max_bytes: usize) -> String {
     out.truncate(keep);
     out.push_str(CUT_MARK);
     out
+}
+
+/// Whether `at`, after `before`, could read to an agent program as the mention of a file: any
+/// `@` but one that goes on a word, as in an address. `before` is a space at the start of a text.
+pub(super) fn file_mention(before: char, at: char) -> bool {
+    at == '@' && !before.is_ascii_alphanumeric()
+}
+
+fn push_escaped_after(out: &mut String, before: char, c: char) {
+    if file_mention(before, c) {
+        out.push_str("\\u0040");
+    } else {
+        push_escaped(out, c);
+    }
 }
 
 /// What an event line shows for a payload that isn't JSON text. The bus holds only payloads
@@ -480,6 +497,7 @@ fn hex4(text: &str, at: usize) -> Option<u32> {
 /// escaped surrogate pair is one character; a lone surrogate stays a `\uXXXX` escape.
 fn copy_string(text: &str, mut at: usize, out: &mut String) -> Option<usize> {
     out.push('"');
+    let mut before = '"';
     loop {
         let c = text.get(at..)?.chars().next()?;
         match c {
@@ -516,15 +534,18 @@ fn copy_string(text: &str, mut at: usize, out: &mut String) -> Option<usize> {
                             c
                         } else {
                             out.push_str(&format!("\\u{unit:04x}"));
+                            before = ' ';
                             continue;
                         }
                     }
                     _ => return None,
                 };
-                push_escaped(out, decoded);
+                push_escaped_after(out, before, decoded);
+                before = decoded;
             }
             c => {
-                push_escaped(out, c);
+                push_escaped_after(out, before, c);
+                before = c;
                 at += c.len_utf8();
             }
         }

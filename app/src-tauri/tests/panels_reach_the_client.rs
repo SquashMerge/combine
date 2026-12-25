@@ -20,11 +20,12 @@ use combine_app::hosts::panels::PanelReply;
 use combine_app::hosts::service::{HostsService, ServiceDeps, SessionSendError, SnapshotSink};
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_protocol::{
-    ClientMessage, ClosePanel, ErrorCode, GetPanel, HostId, LayoutNode, PanelState, Panels,
-    PinPanel, RenderStatus, Renderer, ReportRender, ThreadAction, ThreadHold, WatchLayout,
+    Anchor, ClientMessage, ClosePanel, DiffAnchor, DiffSide, ErrorCode, GetPanel, HostId,
+    LayoutNode, PanelState, Panels, PinPanel, QuotedLine, RenderStatus, Renderer, ReportRender,
+    ThreadAction, ThreadHold, WatchLayout,
 };
 use combined::core::{PanelCreate, PANELS_LOADING};
-use combined::model::{Lifetime, PanelBody};
+use combined::model::{Lifetime, PanelBody, SpaceId};
 use support::{write_hosts, PanelDaemon, PanelEvent, RecordingPanels, ScratchDir};
 
 const HOST: &str = "00000000-0000-4000-8000-000000000048";
@@ -372,10 +373,20 @@ fn close_and_pin_reach_the_client() {
     daemon.stop();
 }
 
-#[test]
-fn a_panel_request_to_a_changed_session_is_refused() {
-    let scratch = ScratchDir::new();
-    let mut daemon = PanelDaemon::new(&scratch, "core", HOST);
+/// A client of a daemon with the panel "doc", its session, and two that have since changed.
+struct ThreadClient {
+    daemon: PanelDaemon,
+    service: HostsService,
+    sink: Arc<RecordingPanels>,
+    events: Receiver<PanelEvent>,
+    space: SpaceId,
+    host: HostId,
+    current: ExpectedSession,
+    stale: [ExpectedSession; 2],
+}
+
+fn thread_client(scratch: &ScratchDir) -> ThreadClient {
+    let mut daemon = PanelDaemon::new(scratch, "core", HOST);
     daemon.seed_layout(LAYOUT);
     daemon.start();
     let client_dir = scratch.path.join("client");
@@ -427,6 +438,31 @@ fn a_panel_request_to_a_changed_session_is_refused() {
             ..current.clone()
         },
     ];
+    ThreadClient {
+        daemon,
+        service,
+        sink,
+        events,
+        space,
+        host,
+        current,
+        stale,
+    }
+}
+
+#[test]
+fn a_panel_request_to_a_changed_session_is_refused() {
+    let scratch = ScratchDir::new();
+    let ThreadClient {
+        mut daemon,
+        service,
+        sink,
+        events,
+        space,
+        host,
+        current,
+        stale,
+    } = thread_client(&scratch);
     let send = |expected: &ExpectedSession, text: &str| {
         service.send_panel_request(
             &host,
@@ -436,6 +472,7 @@ fn a_panel_request_to_a_changed_session_is_refused() {
             text.to_string(),
             None,
             None,
+            Some("0123456789abcdef0123456789abcdef".to_string()),
         )
     };
     let close = |expected: &ExpectedSession, id: u64| {
@@ -465,6 +502,7 @@ fn a_panel_request_to_a_changed_session_is_refused() {
             "Why?".to_string(),
             None,
             None,
+            Some("0123456789abcdef0123456789abcdef".to_string()),
         ),
         Err(SessionSendError::Send(SendError::Unencodable(_)))
     ));
@@ -504,6 +542,75 @@ fn a_panel_request_to_a_changed_session_is_refused() {
         PanelReply::ThreadDone(done) => assert_eq!((done.request, done.id), (closed, None)),
         other => panic!("expected the close, got {other:?}"),
     }
+
+    service.stop();
+    daemon.stop();
+}
+
+#[test]
+fn a_draft_to_a_changed_session_is_refused() {
+    let scratch = ScratchDir::new();
+    let ThreadClient {
+        mut daemon,
+        service,
+        sink,
+        events,
+        space,
+        host,
+        current,
+        stale,
+    } = thread_client(&scratch);
+    let anchor = Anchor::Diff(DiffAnchor {
+        path: "src/retry.ts".to_string(),
+        side: DiffSide::New,
+        section: 0,
+        start: 1,
+        end: 1,
+        blob: None,
+        lines: vec![QuotedLine {
+            text: "return wait;".to_string(),
+            changed: true,
+            cut: false,
+        }],
+        subject: None,
+        lost: false,
+    });
+    let save = |expected: &ExpectedSession, panel: &str| {
+        service.save_panel_draft(
+            &host,
+            expected,
+            space.0.clone(),
+            panel.to_string(),
+            None,
+            Some(anchor.clone()),
+            "Why this?".to_string(),
+            Some("0123456789abcdef0123456789abcdef".to_string()),
+        )
+    };
+    for expected in &stale {
+        assert_eq!(save(expected, "doc"), Err(SessionSendError::SessionChanged));
+    }
+    // A detail modal's private panel handle is refused, before it is sent.
+    assert!(matches!(
+        save(&current, "@detail/1"),
+        Err(SessionSendError::Send(SendError::Unencodable(_)))
+    ));
+
+    let sent = save(&current, "doc").expect("save the draft");
+    let id = match next_answer(&events, "the saved draft") {
+        PanelReply::ThreadDone(done) => {
+            assert_eq!(done.request, sent);
+            done.id.expect("the draft's ID")
+        }
+        other => panic!("expected the saved draft, got {other:?}"),
+    };
+    wait_until("the thread", || sink.thread().is_some());
+    let thread = sink
+        .thread()
+        .and_then(|push| push.thread)
+        .expect("a thread");
+    let stored: Vec<_> = thread.drafts.iter().map(|draft| draft.id).collect();
+    assert_eq!(stored, [id], "a refused save stored nothing");
 
     service.stop();
     daemon.stop();

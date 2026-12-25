@@ -7,23 +7,29 @@ export const ROW = 28;
 /** jsdom lays nothing out: sizes for a View's scrollers, and boxes for list rows and diff chunks. */
 /**
  * Where a diff's header, lines and chunks sit within their list row, stacked as the stylesheet
- * stacks them: a 28px header, 24px fold lines, 18px rows unless `line` says otherwise.
+ * stacks them: a 28px header, 24px fold lines, 18px rows unless `line` says otherwise. A comment's
+ * card has 90px, 30px when it is finished.
  */
 export function diffBox(element: HTMLElement, line: (row: HTMLElement) => number): { top: number; height: number } | null {
   const file = element.closest<HTMLElement>('.combine-view__diff');
   if (file === null) return null;
   const header = file.querySelector('h3') === null ? 0 : 28;
   if (element.tagName === 'H3') return { top: 0, height: header };
-  const rowHeight = (row: Element) => row.classList.contains('combine-view__diff-fold') ? 24 : line(row as HTMLElement);
-  let top = header;
+  const cards = (box: Element | null) => [...box?.children ?? []]
+    .reduce((sum, card) => sum + ((card as HTMLElement).dataset.finished === undefined ? 90 : 30), 0);
+  const rowHeight = (row: Element) => row.classList.contains('combine-view__diff-fold') ? 24
+    : row.classList.contains('combine-view__diff-comments') ? cards(row) : line(row as HTMLElement);
+  const lost = file.querySelector(':scope > .combine-view__diff-comments');
+  if (lost !== null && element === lost) return { top: header, height: cards(lost) };
+  let top = header + cards(lost);
   const parts = [...file.querySelector('.combine-view__diff-lines')?.children ?? []];
   if (element === file) {
     const last = parts.at(-1) as HTMLElement | undefined;
     const box = last === undefined ? null : diffBox(last, line);
     const more = file.querySelector('.combine-view__diff-more') === null ? 0 : 36;
-    return { top: 0, height: (box === null ? header : box.top + box.height) + more };
+    return { top: 0, height: (box === null ? top : box.top + box.height) + more };
   }
-  if (element.matches('.combine-view__diff-body')) return { top: header, height: diffBox(file, line)!.height - header };
+  if (element.matches('.combine-view__diff-body')) return { top, height: diffBox(file, line)!.height - top };
   for (const part of parts) {
     const spacer = parseFloat((part as HTMLElement).style.height);
     const rows = Number.isFinite(spacer) ? [] : [...part.children];

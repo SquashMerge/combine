@@ -7,6 +7,7 @@ use serde_json::value::RawValue;
 
 use crate::codec::{bad_json, deserialize_present, is_false};
 use crate::error::DecodeError;
+use crate::threads::Subject;
 
 const NOT_ARRAY: &str = "records must be a JSON array";
 const NOT_OBJECT_OR_ARRAY: &str = "a result must be a JSON object or array";
@@ -96,6 +97,13 @@ pub struct ResultAnnouncement {
         deserialize_with = "deserialize_later_pages"
     )]
     pub later_pages: Vec<u64>,
+    /// What the result is of, when it was loaded for a selection.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subject: Option<Box<Subject>>,
 }
 
 /// The most later pages one announcement lists.

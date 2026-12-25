@@ -4075,6 +4075,59 @@ fn distinct_clients_get_only_their_own_checked_detail_and_offers() {
     assert_eq!(reused.mark, ResultMark::Stale);
 }
 
+#[test]
+fn a_kept_result_keeps_its_subject() {
+    use combine_protocol::SelectionReason as Reason;
+    let mut world = World::selection();
+    let mut request = 900;
+    let mut pick = |world: &mut World, id: &str| {
+        request += 1;
+        set_selection(
+            &world.space,
+            &mut world.client,
+            request,
+            "selected_issue",
+            selection_ref(id),
+            Reason::Gesture,
+            None,
+        );
+    };
+    let label = |announced: &combine_protocol::ResultAnnouncement| {
+        announced.subject.clone().map(|subject| subject.label)
+    };
+    pick(&mut world, "7");
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let first = selection_offer(&world.space, &mut world.client, 920);
+    assert_eq!(label(&first).as_deref(), Some("demo/project#7"));
+
+    pick(&mut world, "8");
+    assert!(world.engine.wait_for_runs(4));
+    let kept = selection_offer(&world.space, &mut world.client, 921);
+    assert_eq!(kept.result_id, first.result_id);
+    assert_eq!(kept.subject, first.subject);
+
+    world.finish(3, &log_result(2));
+    let DaemonMessage::Panels(panels) = message_until(&world.client, |message| {
+        matches!(message, DaemonMessage::Panels(panels)
+            if entry(panels, "detail")
+                .plugin
+                .as_ref()
+                .and_then(|plugin| plugin.announcement.as_ref())
+                .is_some_and(|announced| announced.result_id != first.result_id))
+    }) else {
+        unreachable!()
+    };
+    let next = entry(&panels, "detail")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .clone()
+        .unwrap();
+    assert_eq!(label(&next).as_deref(), Some("demo/project#8"));
+}
+
 /// The `panels` pushes (no `request`) `client` gets until a message `until` picks arrives.
 fn pushes_until(client: &WireClient, until: impl Fn(&DaemonMessage) -> bool) -> usize {
     let deadline = Instant::now() + ANSWER_WAIT;
@@ -6304,6 +6357,7 @@ fn the_largest_result_reply_fits_one_frame() {
         generation: u64::MAX,
         manifest_hash: "0".repeat(64),
         effective_input: None,
+        subject: None,
         finished_unix_ms: u64::MAX,
         finished_at: Millis(0),
         as_of_unix_ms: u64::MAX,

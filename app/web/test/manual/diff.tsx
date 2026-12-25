@@ -7,9 +7,15 @@
  * files sits beside the diff, follows it and leaves its headers stuck.
  *
  * `diff.html?timing` runs the timing instead: how long the parts take, on large made-up patches.
- * Run it on a quiet machine. `diff.html?tree` and `diff.html?tree=light` draw one panel with the tree
- * across the window, to look at. The patches are made up.
+ * Run it on a quiet machine. `diff.html?comments` and `diff.html?timing&comments` run the same with lines
+ * that can be commented on, and `diff.html?pick=900` draws one such panel that wide, to press on.
+ * `diff.html?cards=900` draws one with a card in each state, `diff.html?scroll` times scrolling 5,000
+ * lines and `diff.html?scroll&cards` the same with 50 drafts. `diff.html?tree` and `diff.html?tree=light`
+ * draw one panel with the tree across the window, to look at. `diff.html?popup=draft` draws the pull request
+ * popup with comments, by what is in it: `draft`, `list`, `box`, `ask` or `unsure`. The patches are made up.
  */
+import { useMemo, useState } from 'react';
+import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import '../../src/shell/fonts';
@@ -21,6 +27,13 @@ import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
 import { resolveLook } from '../../src/model/look';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { View } from '../../src/renderers/view/View';
+import { DiffCommentsContext } from '../../src/renderers/view/diffComments';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
+import type { DetailPanelPort } from '../../src/ipc/port';
+import { TerminalActionError } from '../../src/model/terminalActions';
+import { DetailModal } from '../../src/shell/DetailModal';
+import { DetailCommentStore } from '../../src/shell/useDetailComments';
+import type { DiffAnchor, DiffCard, DiffComments } from '../../src/renderers/view/diffComments';
 import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
 interface Check {
@@ -63,6 +76,35 @@ const host = document.getElementById('root')!;
 const root = createRoot(host);
 let drawn = 0;
 
+const QUERY = new URLSearchParams(location.search);
+let offered = QUERY.has('comments') || QUERY.has('pick');
+const picks: DiffAnchor[] = [];
+Object.assign(window, { picks });
+
+/** The comments drawn, and how to draw others and go to one. */
+let cards: readonly DiffCard[] = [];
+let setCards: (next: readonly DiffCard[]) => void = () => {};
+let goTo: (anchor: DiffAnchor) => void = () => {};
+const reach: DiffComments['reach'] = (go) => {
+  goTo = go;
+  return () => {};
+};
+
+/** Takes the lines picked and marks them, as the panel's box will. */
+function Comments({ children }: { children: ReactNode }) {
+  const [picked, setPicked] = useState<DiffComments['picked']>(null);
+  const [shown, setShown] = useState(cards);
+  setCards = setShown;
+  const comments = useMemo((): DiffComments => ({
+    subject: null, picked, reach, cards: shown,
+    pick: (anchor) => {
+      picks.push(anchor);
+      setPicked({ anchor, fixed: false });
+    },
+  }), [picked, shown]);
+  return <DiffCommentsContext.Provider value={offered ? comments : undefined}>{children}</DiffCommentsContext.Provider>;
+}
+
 /** A panel of a fixed height, as a tile or the detail modal lays it out. */
 async function show(
   view: unknown, records: readonly unknown[], modal = false, width: number | string = 760,
@@ -71,7 +113,7 @@ async function show(
     <section className="data-panel" data-fill="true">
       {modal && <p className="data-panel-error">A made-up alert above the files.</p>}
       <div className="data-panel-content" data-fill="true">
-        <View view={view} records={records} nowMs={0} zone={0} />
+        <Comments><View view={view} records={records} nowMs={0} zone={0} /></Comments>
       </div>
     </section>
   );
@@ -629,7 +671,7 @@ async function lateColour(): Promise<Check> {
     <div key={drawn} style={{ width: NARROW, height: 520, display: 'flex', flexDirection: 'column' }}>
       <section className="data-panel" data-fill="true">
         <div className="data-panel-content" data-fill="true">
-          <View view={BARE} records={records} nowMs={0} zone={0} />
+          <Comments><View view={BARE} records={records} nowMs={0} zone={0} /></Comments>
         </div>
       </section>
     </div>
@@ -1113,7 +1155,7 @@ function draw(records: readonly unknown[], width = WIDE) {
     <div key={drawn} style={{ width, height: 520, display: 'flex', flexDirection: 'column' }}>
       <section className="data-panel" data-fill="true">
         <div className="data-panel-content" data-fill="true">
-          <View view={BARE} records={records} nowMs={0} zone={0} />
+          <Comments><View view={BARE} records={records} nowMs={0} zone={0} /></Comments>
         </div>
       </section>
     </div>,
@@ -1275,10 +1317,298 @@ async function timing() {
   return checks;
 }
 
+/** A drag over the numbers picks what is under it, and offering that moves nothing. */
+async function picking(width: number): Promise<Check> {
+  const before = offered;
+  const boxes: string[] = [];
+  let stage = host;
+  for (offered of [false, true]) {
+    stage = await show(BARE, PAIRS, false, width);
+    boxes.push(JSON.stringify(all(fileRow(stage, 0), '.combine-view__diff-row > *').slice(0, 300).map((cell) => {
+      const { left, top, width: wide, height } = cell.getBoundingClientRect();
+      return [left, top, wide, height].map(round);
+    })));
+  }
+  const cell = (n: number) => all(one(fileRow(stage, 0), `.combine-view__diff-row[data-new-line="${n}"]`), '.combine-view__diff-num[data-n]').at(-1)!;
+  const at = (type: string, on: HTMLElement, buttons: number) => {
+    const box = on.getBoundingClientRect();
+    on.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, buttons, clientX: box.left + 5, clientY: box.top + 9 }));
+  };
+  at('mousedown', cell(4), 1);
+  at('mousemove', cell(9), 1);
+  await settle();
+  const marked = () => all(stage, '.combine-view__diff-num[data-picked]').map((each) => each.dataset.n);
+  const during = marked();
+  at('mouseup', cell(9), 0);
+  await settle();
+  const last = picks.at(-1);
+  const after = marked();
+  const selected = document.getSelection()!.toString();
+  const layout = layouts(stage);
+  offered = before;
+  return {
+    name: `a drag over numbers picks lines and moves nothing, at ${width}px`,
+    pass: boxes[0] === boxes[1] && during.join() === '4,5,6,7,8,9' && after.join() === during.join()
+      && last?.side === 'new' && last.start === 4 && last.end === 9 && selected === '',
+    measured: { layout, same: boxes[0] === boxes[1], during, after, last, selected },
+  };
+}
+
+/** Lines of a made-up patch as a comment anchors them, found again by their text. */
+function anchorAt(file: { path: string; patch: string }, side: 'old' | 'new', start: number, end = start): DiffAnchor {
+  let n = 0;
+  const lines = file.patch.split('\n').slice(1).filter((line) => line !== '' && line[0] !== (side === 'new' ? '-' : '+'))
+    .flatMap((line) => ((n += 1) >= start && n <= end ? [{ text: line.slice(1), changed: false, cut: false }] : []));
+  return { type: 'diff', path: file.path, side, section: 0, start, end, blob: '', lines, subject: null, lost: false };
+}
+function cardAt(id: number, anchor: DiffAnchor, over: Partial<DiffCard> = {}): DiffCard {
+  return {
+    id: String(id) as DecimalU64, anchor, text: 'Return early only when max is set.', label: 'Not sent', said: null, note: null,
+    buttons: [{ action: 'edit', label: 'Edit' }, { action: 'remove', label: 'Delete' }, { action: 'send_draft', label: 'Send to codex' }],
+    finished: false, waiting: false, ...over,
+  };
+}
+
+const LONG_TEXT = `${'This paragraph goes on for a while, to fill more than the lines a card has. '.repeat(12)}\n${'unbroken'.repeat(40)}`;
+const DROP = { action: 'close', label: 'Drop request' } as const;
+const STATES: DiffCard[] = [
+  cardAt(1, { ...anchorAt(PAIRS[0]!, 'new', 2, 3), blob: 'c1c1c1c', lines: [
+    { text: 'const gone = wait;', changed: true, cut: false }, { text: `return ${'very '.repeat(60)}long;`, changed: true, cut: true },
+  ] }),
+  cardAt(2, anchorAt(PAIRS[0]!, 'new', 2, 3)),
+  cardAt(3, anchorAt(PAIRS[0]!, 'new', 3), { label: 'Working', note: 'Reading the tests', buttons: [DROP] }),
+  cardAt(4, anchorAt(PAIRS[0]!, 'old', 3), {
+    label: 'codex asks', waiting: true, said: { by: 'codex', text: 'Should max stay optional, or do all callers pass it?' },
+    buttons: [DROP, { action: 'answer', label: 'Answer' }],
+  }),
+  cardAt(5, anchorAt(PAIRS[0]!, 'new', 5), {
+    label: 'Done', finished: true, said: { by: 'codex', text: 'Done. The check now needs max to be positive, and the tests cover zero and none.' },
+    buttons: [{ action: 'remove', label: 'Remove' }],
+  }),
+  cardAt(6, anchorAt(PAIRS[0]!, 'new', 7), {
+    text: LONG_TEXT, label: 'Sent to codex', said: { by: 'codex', text: LONG_TEXT }, buttons: [DROP],
+  }),
+];
+
+/** Cards stay in the panel and on their side, and take the room they are laid out with. */
+async function cardLayout(width: number, wrapped: boolean): Promise<Check> {
+  offered = true;
+  cards = STATES;
+  const stage = await show(BARE, PAIRS, false, width);
+  if (wrapped) await toggleWrap(stage);
+  const file = fileRow(stage, 0);
+  const lines = one(file, '.combine-view__diff-lines').getBoundingClientRect();
+  const rects = () => all(file, '[data-comment]').map((each) => each.getBoundingClientRect());
+  const before = rects();
+  const inside = before.every((box) => box.left >= lines.left && box.right <= lines.right + 0.6 && box.width > 100);
+  const two = one(file, '.combine-view__diff').dataset.layout === 'two';
+  const sided = !two || all(file, '[data-cards] > [data-on]').every((each) => {
+    const box = each.getBoundingClientRect();
+    const middle = (lines.left + lines.right) / 2;
+    return each.dataset.on === 'old' ? box.right <= middle : box.left >= middle;
+  });
+  const chunks = all(file, '.combine-view__diff-chunk').map((each) => each.getBoundingClientRect());
+  const joined = chunks.every((box, at) => at === 0 || near(box.top, chunks[at - 1]!.bottom));
+  const next = near(fileRow(stage, 0).getBoundingClientRect().bottom, fileRow(stage, 1).getBoundingClientRect().top);
+  const strip = file.querySelector<HTMLElement>('.combine-view__diff-scroll');
+  if (strip !== null) strip.scrollLeft = 150;
+  await settle();
+  const after = rects();
+  const still = before.every((box, at) => near(box.left, after[at]!.left) && near(box.top, after[at]!.top));
+  const more = all(file, '[data-comment]').filter((each) => all(each, 'button').some(({ textContent }) => textContent === 'Show all'))
+    .map((each) => each.dataset.comment);
+  const spill = all(file, '[data-comment], [data-comment] button').filter((each) => {
+    const card = each.closest('[data-comment]')!.getBoundingClientRect();
+    return each.scrollWidth > each.clientWidth + 1 || each.getBoundingClientRect().right > card.right + 0.6;
+  }).length;
+  cards = [];
+  offered = QUERY.has('comments');
+  return {
+    name: `cards stay in view, on their side and in their room, at ${width}px${wrapped ? ', wrapped' : ''}`,
+    pass: inside && sided && joined && next && still && spill === 0 && more.join() === '5,6',
+    measured: { inside, two, sided, joined, next, still, spill, more, heights: before.map((box) => round(box.height)) },
+  };
+}
+
+/** A card above, at or below the line being read, and one that grows, moves it nowhere; going to one does. */
+async function cardsKeepLine(width: number): Promise<Check> {
+  offered = true;
+  cards = [];
+  const stage = await show(BARE, PAIRS, false, width);
+  await midFile(stage);
+  const list = scroller(stage);
+  const header = one(fileRow(stage, 1), 'h3').getBoundingClientRect().bottom;
+  const line = all(fileRow(stage, 1), '.combine-view__diff-row[data-new-line]').find((each) => each.getBoundingClientRect().top >= header)!;
+  const n = Number(line.dataset.newLine);
+  const top = () => all(fileRow(stage, 1), `.combine-view__diff-row[data-new-line="${n}"]`)[0]?.getBoundingClientRect().top ?? NaN;
+  const from = top();
+  const moved: number[] = [];
+  const at = (path: number, start: number, over: Partial<DiffCard> = {}) => cardAt(path * 100 + start, anchorAt(PAIRS[path]!, 'new', start), over);
+  for (const next of [
+    [at(1, n - 5)], [at(1, n - 5), at(0, 4)], [at(1, n - 5, { text: LONG_TEXT }), at(0, 4)], [at(1, n), at(1, n + 2)],
+    [at(1, n - 5, { finished: true })], [],
+  ]) {
+    flushSync(() => setCards(next));
+    await settle();
+    moved.push(round(top() - from));
+  }
+  const far = anchorAt(PAIRS[2]!, 'new', 57);
+  flushSync(() => setCards([cardAt(1, far), ...STATES]));
+  goTo(far);
+  await settleLayout();
+  const reached = one(fileRow(stage, 2), '.combine-view__diff-row[data-new-line="57"]').getBoundingClientRect().top;
+  const under = one(fileRow(stage, 2), 'h3').getBoundingClientRect().bottom;
+  offered = QUERY.has('comments');
+  return {
+    name: `cards move no line that is being read, and going to a comment shows its line, at ${width}px`,
+    pass: moved.every((by) => Math.abs(by) < 1) && near(reached - under, 36),
+    measured: { n, moved, reached: round(reached - under), height: list.clientHeight },
+  };
+}
+
+/** 5,000 lines, scrolled through; with `?cards` 50 of them have a draft. */
+async function scrolling(): Promise<Check[]> {
+  const file = {
+    path: 'src/example/five-thousand.ts',
+    patch: ['@@ -1,5000 +1,5000 @@', ...Array.from({ length: 5_000 }, (_, at) => ` const value_${at} = ${at};`), ''].join('\n'),
+  };
+  offered = true;
+  cards = QUERY.has('cards') ? Array.from({ length: 50 }, (_, at) => cardAt(at + 1, anchorAt(file, 'new', at * 100 + 40))) : [];
+  const first = await draw([file]);
+  await settleLayout();
+  one(host, 'h3 > button').click();
+  await settleLayout();
+  for (let step = 0; step < 9; step += 1) {
+    host.querySelector<HTMLElement>('.combine-view__diff-more')!.click();
+    await settle();
+  }
+  const times: number[] = [];
+  for (let pass = 0; pass < 2; pass += 1) {
+    one(host, '.combine-view__list-scroll').scrollTop = 0;
+    await settleLayout();
+    await mounts(times, 900, 100);
+  }
+  times.sort((a, b) => a - b);
+  const [median, worst] = [times[Math.floor(times.length / 2)] ?? Infinity, times.at(-1) ?? Infinity];
+  return [
+    { name: 'mounting a chunk of 5,000 lines, median', pass: median <= 16, measured: { ms: median, mounts: times.length, firstDraw: first.ms, untilDoneMs: round(performance.now()) } },
+    { name: 'mounting a chunk of 5,000 lines, worst', pass: worst <= 50, measured: { ms: worst } },
+  ];
+}
+
+/** The controls add nothing to what is selected or copied. */
+async function pickedCopy(): Promise<Check> {
+  const before = offered;
+  offered = true;
+  const result = await copy();
+  const controls = all(host, '.combine-view__diff-num[role="button"]').length;
+  offered = before;
+  return { ...result, name: 'copied text is only code where numbers are controls', pass: result.pass && controls > 10 };
+}
+
+/** The pull request popup over its real store, with comments on its diff. */
+async function popup(what: string): Promise<Check[]> {
+  const subject = { id: 'pr/12', label: 'acme/widgets#12' };
+  const hash = 'ab'.repeat(32);
+  const views = ['pr-detail', 'checks', 'diff'].map((kind, at) => ({
+    panel: `@detail/1/${at}`, title: 'Make the totals add up in every currency', error: null, state: 'validated' as const,
+    plugin: {
+      reference: `github@2/${kind}`, kind: { id: `combine/${kind}`, hash }, manifestHash: null, refresh: null,
+      announcement: {
+        resultId: String(10 + at) as DecimalU64, generation: '1' as DecimalU64, targetGeneration: '1' as DecimalU64,
+        descriptorHash: 'd', recordType: 'plugin/items@1', bytes: 1, records: 3, errors: 0, recordsCapped: false,
+        asOfMs: Date.now(), finishedMs: Date.now(), mark: 'current' as const, subject,
+      },
+    },
+  }));
+  const port = {
+    fetchResult: (_host: HostId, space: string, panel: string, resultId: DecimalU64) => Promise.resolve({
+      space, panel, resultId, descriptorHash: 'd', kindHash: hash, descriptor: { recordType: 'plugin/items@1' },
+      result: { records: PAIRS, errors: [] }, appended: '0', linesDropped: '0',
+    }),
+    fetchKind: () => Promise.resolve({ record: { type: 'object' }, view: BARE }),
+  } as unknown as DetailPanelPort;
+  const store = new DetailCommentStore({ sendPrompt: () => Promise.reject(new TerminalActionError('internal', 'lost')) });
+  const agents = [{ id: 't1' as TermId, name: 'claude in the reviews folder' }];
+  const offer = {
+    store, space: () => ({
+      terminals: [], agents, session: { connectionNumber: '1' as DecimalU64, instance: 'a' }, instance: 'a', lastAgent: agents[0]!.id,
+    }),
+  };
+  const key = { space: { hostId: 'h' as HostId, path: '/w' }, subject };
+  const choice = { terminal: agents[0]!.id, seen: null, instance: 'a' };
+  let closed = 0;
+  flushSync(() => root.render(<DetailModal scope={{ hostId: key.space.hostId, space: '/w', nativeSession: '1' as DecimalU64 }}
+    views={views} port={port} claim={() => true} onClose={() => { closed += 1; }} comments={offer} />));
+  all(document, '[role="tab"]')[2]!.click();
+  await settleLayout();
+  for (const [n, text] of [[7, 'Why not the shared helper here?'], [13, LONG_TEXT], [24, 'Rename this.']] as const) {
+    store.pick(key, { ...anchorAt(PAIRS[0]!, 'new', n), subject }, 'pointer', false, choice);
+    store.write(key, text);
+    store.leave(key);
+  }
+  await settle();
+  const button = (name: string) => all(document, 'button').find((each) => each.offsetParent !== null && each.textContent!.startsWith(name))!;
+  if (what === 'list') one(document, '.detail-comments button[aria-expanded]').click();
+  if (what === 'box' || what === 'ask') {
+    store.pick(key, { ...anchorAt(PAIRS[0]!, 'new', 30), subject }, 'pointer', false, choice);
+    await settle();
+    store.write(key, 'Half a thought about this line, still being written');
+  }
+  if (what === 'unsure') button('Send').click();
+  await settle();
+  const dialog = one(document, '.detail-modal');
+  const field = document.querySelector<HTMLTextAreaElement>('.detail-comments textarea');
+  const checks: Check[] = [];
+  if (what === 'ask') {
+    field!.setSelectionRange(4, 9);
+    button('Close').click();
+    await settle();
+    const asked = document.activeElement?.textContent;
+    button('Keep open').click();
+    await settle();
+    checks.push({
+      name: 'Keep open goes back to the text, with its selection', pass: asked === 'Keep open' && closed === 0
+        && document.activeElement === field && field!.selectionStart === 4 && field!.selectionEnd === 9,
+      measured: { asked, closed, at: [field!.selectionStart, field!.selectionEnd], active: document.activeElement?.tagName },
+    });
+    button('Close').click();
+    await settle();
+  }
+  const strip = all(document, '.detail-comments').find((each) => each.offsetParent !== null)!;
+  const [outer, inner, body] = [dialog, strip, one(document, '[data-testid="detail-body"]')].map((each) => each.getBoundingClientRect());
+  const over = [strip, ...all(strip, '*')].filter((each) => each.closest('.combine-view__diff-quote') === null
+    && each.scrollWidth > each.clientWidth + 1 && getComputedStyle(each).overflowX !== 'visible');
+  return [...checks, {
+    name: 'the strip takes at most 40% of the popup, inside it, and leaves the tab room',
+    pass: inner!.height <= outer!.height * 0.4 + 1 && inner!.bottom <= outer!.bottom && body!.height > 60 && over.length === 0
+      && dialog.scrollHeight <= dialog.clientHeight + 1,
+    measured: { popup: round(outer!.height), strip: round(inner!.height), body: round(body!.height), over: over.map((each) => each.className) },
+  }, {
+    name: 'the diff has a card for each comment in sight', pass: all(dialog, '[data-comment]').length >= 1,
+    measured: all(dialog, '[data-comment]').length,
+  }, {
+    name: 'the box is in sight', pass: field === null || what === 'ask' || field.getBoundingClientRect().bottom <= inner!.bottom,
+    measured: field?.getBoundingClientRect().bottom ?? null,
+  }];
+}
+
 async function run() {
   await document.fonts.load('12px "JetBrains Mono"');
-  if (location.search === '?timing') {
+  if (QUERY.has('timing')) {
     report(await timing().catch((error: unknown) => [{ name: 'the timing threw', pass: false, measured: String(error) }]));
+    return;
+  }
+  if (QUERY.has('scroll')) {
+    report(await scrolling().catch((error: unknown) => [{ name: 'the timing threw', pass: false, measured: String(error) }]));
+    return;
+  }
+  if (QUERY.has('cards')) {
+    offered = true;
+    cards = STATES;
+    const stage = await show(BARE, PAIRS, false, Number(QUERY.get('cards')));
+    (stage.firstElementChild as HTMLElement).style.height = stage.style.height = '1300px';
+    if (QUERY.has('wrap')) await toggleWrap(stage);
     return;
   }
   if (location.search.startsWith('?tree')) {
@@ -1292,6 +1622,14 @@ async function run() {
     for (const at of [0, 3]) all(stage, '[role="treeitem"] button')[at]?.click();
     await settleLayout();
     all(stage, '[role="treeitem"]').find((row) => row.getAttribute('aria-label')!.startsWith('totals.ts'))?.click();
+    return;
+  }
+  if (QUERY.has('popup')) {
+    report(await popup(QUERY.get('popup')!).catch((error: unknown) => [{ name: 'the popup threw', pass: false, measured: String(error) }]));
+    return;
+  }
+  if (QUERY.has('pick')) {
+    await show(BARE, PAIRS, false, Number(QUERY.get('pick')));
     return;
   }
   const checks: Check[] = [];
@@ -1313,6 +1651,9 @@ async function run() {
     follows, chosen, treeKeepsLine, ticksClear, namesFirst, narrowHeader, copyFar, tabStays,
     () => shiftDrag(NARROW), () => shiftDrag(WIDE), () => edges(NARROW), () => edges(WIDE), () => treeInModal(NESTED, 'with many files'),
     () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
+    () => picking(NARROW), () => picking(WIDE), pickedCopy,
+    () => cardLayout(240, false), () => cardLayout(420, true), () => cardLayout(NARROW, false), () => cardLayout(WIDE, false),
+    () => cardLayout(WIDE, true), () => cardsKeepLine(NARROW), () => cardsKeepLine(WIDE),
   ]) {
     try {
       checks.push(await check());

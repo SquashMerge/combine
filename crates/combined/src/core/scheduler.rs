@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::canonical::canonical_json;
+use super::canonical::{canonical_json, sha256_hex};
 use super::effects::ConnectionId;
 use super::event_bus::{AppendTime, EventBus, PreparedAppend, TokenBucket};
 use super::event_delivery::pattern_matches;
@@ -51,7 +51,7 @@ use crate::model::{
     parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor, EventEmitter,
     EventSource, KindRef, ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile,
     Provenance, RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope,
-    SpaceFile, SpaceId, SpaceSettings,
+    SpaceFile, SpaceId, SpaceSettings, Subject,
 };
 use crate::ports::{
     HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
@@ -471,6 +471,8 @@ pub struct LastGood {
     /// The producing input of a shared first page. Other loader results are keyed by input in
     /// their cache, and projections have no loader input.
     pub effective_input: Option<Arc<str>>,
+    /// The selection the run was loaded for.
+    pub subject: Option<Subject>,
     pub finished_unix_ms: u64,
     pub finished_at: Millis,
     pub as_of_unix_ms: u64,
@@ -655,6 +657,8 @@ pub struct AnnouncedResult {
     pub fresh_publication: bool,
     /// The IDs of the target's kept later pages, oldest first. Evicted pages stay listed.
     pub later_pages: Vec<u64>,
+    /// The selection the result was loaded for.
+    pub subject: Option<Subject>,
 }
 
 /// What a plugin panel's `panels` entry says of the panel, as the scheduler computes it. It shows
@@ -1246,6 +1250,35 @@ fn selection_input(selection: Option<&SelectionContext>) -> serde_json::Map<Stri
     .collect()
 }
 
+/// What a result of the run with this input is of: the followed values, not which of them was
+/// set last. `None` when the run followed none.
+fn subject(effective_input: &str) -> Option<Subject> {
+    let input: Value = serde_json::from_str(effective_input).ok()?;
+    let state = input.get("state")?.as_object()?;
+    if state.is_empty() {
+        return None;
+    }
+    let mut id = sha256_hex(&canonical_json(input.get("state")?));
+    id.truncate(16);
+    let mut values = state.values();
+    let label = match (values.next(), values.next()) {
+        (Some(value), None) => ref_label(value),
+        _ => None,
+    };
+    Some(Subject {
+        id,
+        label: label.unwrap_or_default(),
+    })
+}
+
+/// `<scope>#<id>` of a value that is a `Ref`.
+fn ref_label(value: &Value) -> Option<String> {
+    let field = |name| value.get(name)?.as_str();
+    field("backend")?;
+    field("site")?;
+    Some(format!("{}#{}", field("scope")?, field("id")?))
+}
+
 fn effective_input(
     eval: &Evaluation,
     revision: u64,
@@ -1354,6 +1387,7 @@ struct Ran {
     generation: u64,
     manifest_hash: String,
     effective_input: Option<Arc<str>>,
+    subject: Option<Subject>,
     descriptor: Arc<RunDescriptor>,
     kind: Option<Arc<Kind>>,
     provider: Option<Arc<EventInstall>>,
@@ -1398,6 +1432,7 @@ impl RunSlot {
             } else {
                 None
             },
+            subject: self.effective_input.as_deref().and_then(subject),
             descriptor: Arc::clone(&self.descriptor),
             kind: self.kind.clone(),
             provider: self.provider.clone(),
@@ -5848,6 +5883,7 @@ impl Scheduler {
                 generation: order.generation,
                 manifest_hash,
                 effective_input: None,
+                subject: None,
                 descriptor: Arc::new(RunDescriptor::Registry(order.descriptor.clone())),
                 kind: None,
                 provider: None,
@@ -6150,6 +6186,7 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         generation: ran.generation,
         manifest_hash: ran.manifest_hash.clone(),
         effective_input: ran.effective_input.clone(),
+        subject: ran.subject.clone(),
         finished_unix_ms: result.finished_unix_ms,
         finished_at: now,
         as_of_unix_ms: result.as_of_unix_ms.unwrap_or(result.finished_unix_ms),
@@ -6461,6 +6498,7 @@ fn announced_good(
         target_generation,
         fresh_publication,
         later_pages: Vec::new(),
+        subject: good.subject.clone(),
     }
 }
 

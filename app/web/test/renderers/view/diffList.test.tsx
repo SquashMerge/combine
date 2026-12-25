@@ -711,7 +711,7 @@ it('34: puts the panel\'s status on the toolbar, with words for files still to l
   sizes();
   const detach = vi.fn();
   const attach = vi.fn((_slot: HTMLElement) => detach);
-  const sites = { site: () => undefined, keyAt: () => null, status: { attach } };
+  const sites = { site: () => undefined, pending: () => null, keyAt: () => null, status: { attach } };
   const { unmount } = render(<View view={LIST} records={[file(0)]} nowMs={0} zone={0} sites={sites} />);
   const slot = attach.mock.calls[0]![0];
   expect(slot.closest('.combine-view__diff-toolbar')!.textContent).toBe('1 file');

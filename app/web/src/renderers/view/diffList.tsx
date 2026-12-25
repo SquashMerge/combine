@@ -1,9 +1,11 @@
 /** What a list that draws diffs keeps for them, and what every diff on the page shares. */
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FocusEvent, KeyboardEvent, RefObject } from 'react';
+import type { DecimalU64 } from '../../model/ids';
 import { VIEWED_MAX_ENTRIES } from '../../model/panelView';
 import type { LinePlace } from '../../model/panelView';
 import type { BoundDiff, BoundNode } from './binder';
+import type { FileCards } from './diffComments';
 import { CHUNK_ROWS, displayRows, isLarge, lineCount, parseDiff, STEP_ROWS, viewedMark } from './diffModel';
 import type { Columns, DiffFile, DiffLine, DisplayRow } from './diffModel';
 import { ViewSitesContext } from './viewSites';
@@ -78,6 +80,12 @@ export interface DiffRowValue {
   wrap: boolean;
   /** The line being read, whose chunk stays mounted. */
   reading: RefObject<Reading | null>;
+  /** The comments on the file. */
+  cards: FileCards | undefined;
+  /** Whether cards changed a moment ago, so that a click may have been meant for what was there before. */
+  cardsMoved(): boolean;
+  /** A button that changes the card, or opens the box on it, was pressed: what comes of that is the user's doing. */
+  cardPressed(id: DecimalU64): void;
   /** Where the focus is about to go in this row, whose chunk is mounted for it. */
   refocus: FocusPlace | undefined;
   /** A strip was scrolled, which changes what is kept of the place. */
@@ -135,7 +143,7 @@ export function stepsFor(node: BoundDiff, line: LinePlace, columns: Columns): nu
   return at < 0 ? 0 : Math.floor(at / STEP_ROWS) + 1;
 }
 
-const LINE_ROWS = '.combine-view__diff-row[data-old-line], .combine-view__diff-row[data-new-line]';
+export const LINE_ROWS = '.combine-view__diff-row[data-old-line], .combine-view__diff-row[data-new-line]';
 
 export function seenLine(file: HTMLElement, line: HTMLElement, hostTop: number): SeenLine | null {
   const { id, key } = file.dataset;
@@ -175,7 +183,7 @@ export function lineOnScreen(row: Element, hostTop: number, hostBottom: number):
   return null;
 }
 
-export function findLine(row: Element, key: string, line: LinePlace): HTMLElement | null {
+export function findLine(row: Element, key: string, line: Pick<LinePlace, 'side' | 'n' | 'section'>): HTMLElement | null {
   const file = [...row.querySelectorAll<HTMLElement>('.combine-view__diff')].find((each) => each.dataset.key === key);
   const rows = file?.querySelectorAll<HTMLElement>(`.combine-view__diff-row[data-${line.side}-line="${line.n}"]`);
   return [...rows ?? []].find((each) => Number(each.dataset.section ?? 0) === line.section) ?? null;
@@ -230,7 +238,7 @@ export function patchLabel(node: BoundDiff): string {
   return node.path ? `Patch: ${node.path}`.slice(0, LABEL_LENGTH) : 'Patch';
 }
 
-export function fileLabel(node: BoundDiff, folded: boolean, viewed = false, name = node.path): string {
+export function fileLabel(node: BoundDiff, folded: boolean, viewed = false, name = node.path, comments?: string): string {
   const { additions, deletions } = countsOf(node);
   const parts = [
     name,
@@ -238,6 +246,7 @@ export function fileLabel(node: BoundDiff, folded: boolean, viewed = false, name
     additions === undefined ? undefined : `${additions} added`,
     deletions === undefined ? undefined : `${deletions} removed`,
     node.truncated ? 'partly loaded' : undefined,
+    comments,
     viewed ? 'viewed' : undefined,
     folded ? 'folded' : undefined,
   ];
@@ -293,6 +302,25 @@ export function offsetWithin(element: HTMLElement, ancestor: Element): number {
   return top;
 }
 
+/** A button of a diff: its pointer and keys reach neither the row nor the View, except Escape. */
+export function useControl(press: (event: globalThis.MouseEvent) => void) {
+  const latest = useRef(press);
+  useLayoutEffect(() => { latest.current = press; });
+  return useCallback((button: HTMLButtonElement | null) => {
+    if (button === null) return;
+    const events = new AbortController();
+    const { signal } = events;
+    for (const type of ['click', 'dblclick', 'contextmenu']) {
+      button.addEventListener(type, (event) => event.stopPropagation(), { signal });
+    }
+    button.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') event.stopPropagation();
+    }, { signal });
+    button.addEventListener('click', (event) => latest.current(event), { signal });
+    return () => events.abort();
+  }, []);
+}
+
 const NONE: readonly number[] = [];
 
 /**
@@ -333,9 +361,20 @@ export function useSelectionEnds(
   return enabled ? held : NONE;
 }
 
-const lineAt = (lines: HTMLElement | null, index: number) => lines
-  ?.querySelector(`:scope > [data-chunk="${Math.floor(index / CHUNK_ROWS)}"]`)
-  ?.children[index % CHUNK_ROWS] as HTMLElement | undefined;
+/** The rows of a mounted chunk, without the cards between them. */
+export const rowsIn = (chunk: Element): HTMLElement[] =>
+  ([...chunk.children] as HTMLElement[]).filter((child) => child.dataset.cards === undefined);
+
+/** Which of the file's rows a mounted line is. */
+export function shownIndex(line: HTMLElement): number {
+  const chunk = line.parentElement!;
+  return Number(chunk.dataset.chunk) * CHUNK_ROWS + rowsIn(chunk).indexOf(line);
+}
+
+function lineAt(lines: HTMLElement | null, index: number): HTMLElement | undefined {
+  const chunk = lines?.querySelector(`:scope > [data-chunk="${Math.floor(index / CHUNK_ROWS)}"]`);
+  return chunk == null ? undefined : rowsIn(chunk)[index % CHUNK_ROWS];
+}
 
 /** Whether the first Tab from a list's row goes into its file's lines, with no other stop between. */
 export function linesAreNext(row: Element, lines: Element): boolean {
@@ -422,10 +461,9 @@ export function useLineKeys({ lines, strip, shown, toRow }: {
 
   const onFocus = (event: FocusEvent<HTMLElement>) => {
     const line = event.target;
-    const chunk = line.parentElement;
-    if (!line.matches(LINE_ROWS) || chunk?.dataset.chunk === undefined) return;
+    if (!line.matches(LINE_ROWS) || line.parentElement?.dataset.chunk === undefined) return;
     holding.current = line;
-    const index = Number(chunk.dataset.chunk) * CHUNK_ROWS + [...chunk.children].indexOf(line);
+    const index = shownIndex(line);
     const row = shown[index];
     if (row?.type !== 'line') return;
     // A row with both sides keeps the one that was focused, for the way back to one column.
@@ -510,6 +548,17 @@ export function DiffIcon({ d }: { d: string }) {
 
 /** A dot for a file not viewed, a tick for one that is. */
 export const ViewedIcon = ({ viewed }: { viewed: boolean }) => <DiffIcon d={viewed ? VIEWED : NOT_VIEWED} />;
+
+const COMMENT = 'M2.5 2.5h9a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H6L3 12V9.5h-.5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1Z';
+
+/** How many comments a file has, with a mark when one waits for the user's answer. */
+export const CommentCount = ({ count, waiting }: { count: number; waiting: boolean }) => (
+  <span className="combine-view__diff-commented" data-waiting={waiting ? 'true' : undefined}
+    title={`${count} ${count === 1 ? 'comment' : 'comments'}${waiting ? ', one waits for your answer' : ''}`}>
+    <DiffIcon d={COMMENT} />
+    {waiting ? `${count}?` : count}
+  </span>
+);
 
 /** The line above a list that fills its panel. The panel's status, if it has one, sits on it. */
 export function DiffToolbar({ path, count, open, wrap, tree, onTree, onWrap, onFoldAll }: {

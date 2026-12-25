@@ -6,9 +6,9 @@
 //! webview draws it as plain text. The agent's program name is trimmed.
 
 use combine_protocol::{
-    HostId, PanelThread, PanelThreadDone, PanelThreadPush, TermId, ThreadAction, ThreadAgent,
-    ThreadDelivery, ThreadHold, ThreadMessage, ThreadOrigin, ThreadPhase, ThreadReplyKind,
-    ThreadRequest,
+    Anchor, DraftPlace, DraftSend, HostId, PanelThread, PanelThreadDone, PanelThreadPush, TermId,
+    ThreadAction, ThreadAgent, ThreadDelivery, ThreadDraft, ThreadHold, ThreadMessage,
+    ThreadOrigin, ThreadPhase, ThreadReplyKind, ThreadRequest,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -25,6 +25,19 @@ pub struct IpcPanelThread {
     pub hold: Option<ThreadHold>,
     pub other_app: Option<String>,
     pub requests: Vec<IpcThreadRequest>,
+    pub drafts: Vec<IpcThreadDraft>,
+}
+
+/// An anchor crosses as the protocol has it: every field is one word, and its line numbers are far
+/// below 2^53.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcThreadDraft {
+    pub id: DecimalU64,
+    pub text: String,
+    pub anchor: Anchor,
+    pub created_ms: u64,
+    pub updated_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -45,6 +58,7 @@ pub struct IpcThreadRequest {
     pub messages: Vec<IpcThreadMessage>,
     pub created_ms: u64,
     pub updated_ms: u64,
+    pub anchor: Option<Anchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -126,6 +140,19 @@ impl From<ThreadRequest> for IpcThreadRequest {
             messages: request.messages.into_iter().map(Into::into).collect(),
             created_ms: request.created_ms,
             updated_ms: request.updated_ms,
+            anchor: request.anchor,
+        }
+    }
+}
+
+impl From<ThreadDraft> for IpcThreadDraft {
+    fn from(draft: ThreadDraft) -> Self {
+        IpcThreadDraft {
+            id: DecimalU64(draft.id),
+            text: draft.text,
+            anchor: draft.anchor,
+            created_ms: draft.created_ms,
+            updated_ms: draft.updated_ms,
         }
     }
 }
@@ -137,6 +164,7 @@ impl From<PanelThread> for IpcPanelThread {
             hold: thread.hold,
             other_app: thread.other_app.as_deref().map(program),
             requests: thread.requests.into_iter().map(Into::into).collect(),
+            drafts: thread.drafts.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -162,6 +190,7 @@ pub(super) fn thread_done_event(host_id: String, done: PanelThreadDone) -> IpcPa
         space: done.space,
         panel: done.panel,
         id: done.id.map(DecimalU64),
+        differs: done.differs,
     }
 }
 
@@ -176,6 +205,19 @@ pub enum IpcThreadAction {
     Close {
         id: DecimalU64,
     },
+    SendDrafts {
+        drafts: Vec<IpcDraftSend>,
+        terminal: Option<String>,
+    },
+    Remove {
+        id: DecimalU64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct IpcDraftSend {
+    pub id: DecimalU64,
+    pub place: DraftPlace,
 }
 
 impl From<IpcThreadAction> for ThreadAction {
@@ -186,6 +228,17 @@ impl From<IpcThreadAction> for ThreadAction {
                 terminal: TermId(terminal),
             },
             IpcThreadAction::Close { id } => ThreadAction::Close { id: id.0 },
+            IpcThreadAction::SendDrafts { drafts, terminal } => ThreadAction::SendDrafts {
+                drafts: drafts
+                    .into_iter()
+                    .map(|draft| DraftSend {
+                        id: draft.id.0,
+                        place: draft.place,
+                    })
+                    .collect(),
+                terminal: terminal.map(TermId),
+            },
+            IpcThreadAction::Remove { id } => ThreadAction::Remove { id: id.0 },
         }
     }
 }
@@ -204,6 +257,7 @@ pub fn send_panel_request(
     text: String,
     terminal: Option<String>,
     reply_to: Option<DecimalU64>,
+    key: Option<String>,
     expected: ExpectedSession,
 ) -> Result<DecimalU64, String> {
     service
@@ -215,13 +269,43 @@ pub fn send_panel_request(
             text,
             terminal.map(TermId),
             reply_to.map(|id| id.0),
+            key,
         )
         .map(Into::into)
         .map_err(|err| err.to_string())
 }
 
-/// Sends a queued or unanswered request to an agent, or closes one, on the same terms as
-/// `send_panel_request`.
+/// Keeps a comment on lines of a diff as a draft on a panel, or with `id` new text for one, on
+/// the same terms as `send_panel_request`.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn save_panel_draft(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    id: Option<DecimalU64>,
+    anchor: Option<Anchor>,
+    text: String,
+    key: Option<String>,
+    expected: ExpectedSession,
+) -> Result<DecimalU64, String> {
+    service
+        .save_panel_draft(
+            &HostId(host_id),
+            &expected,
+            space,
+            panel,
+            id.map(|id| id.0),
+            anchor,
+            text,
+            key,
+        )
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+/// Does one thing to a panel's thread, on the same terms as `send_panel_request`.
 #[tauri::command]
 pub fn act_on_panel_thread(
     service: State<'_, HostsService>,
@@ -239,7 +323,7 @@ pub fn act_on_panel_thread(
 
 #[cfg(test)]
 mod tests {
-    use combine_protocol::RequestId;
+    use combine_protocol::{DiffAnchor, DiffSide, QuotedLine, RequestId, Subject};
     use serde_json::{json, Value};
 
     use super::*;
@@ -294,6 +378,7 @@ mod tests {
             agent: Some(agent()),
             hold: Some(ThreadHold::Blocked),
             other_app: None,
+            drafts: Vec::new(),
             requests: vec![ThreadRequest {
                 id: 9_007_199_254_740_993,
                 origin: ThreadOrigin::User,
@@ -316,6 +401,84 @@ mod tests {
                 ],
                 created_ms: 1,
                 updated_ms: 3,
+                anchor: None,
+            }],
+        }
+    }
+
+    fn anchor(side: DiffSide, lines: Vec<QuotedLine>) -> Anchor {
+        Anchor::Diff(DiffAnchor {
+            path: "src/retry.ts".into(),
+            side,
+            section: 0,
+            start: 12,
+            end: 13,
+            blob: Some("5d6e7f8".into()),
+            lines,
+            subject: Some(Subject {
+                id: "0123456789abcdef".into(),
+                label: "acme/widgets#12".into(),
+            }),
+            lost: false,
+        })
+    }
+
+    fn line(text: &str, changed: bool, cut: bool) -> QuotedLine {
+        QuotedLine {
+            text: text.into(),
+            changed,
+            cut,
+        }
+    }
+
+    fn drafted() -> Anchor {
+        anchor(
+            DiffSide::New,
+            vec![
+                line("  if (wait > max) return max;", true, false),
+                line("  return wait;", false, false),
+            ],
+        )
+    }
+
+    fn commented() -> PanelThread {
+        let removed = Anchor::Diff(DiffAnchor {
+            path: "src/retry.ts".into(),
+            side: DiffSide::Old,
+            section: 1,
+            start: 9,
+            end: 9,
+            blob: None,
+            lines: vec![line("const max = 30_000;", true, true)],
+            subject: None,
+            lost: true,
+        });
+        PanelThread {
+            other_app: None,
+            agent: None,
+            hold: Some(ThreadHold::NoAgent),
+            requests: vec![ThreadRequest {
+                id: 9_007_199_254_740_993,
+                origin: ThreadOrigin::User,
+                reached: false,
+                phase: ThreadPhase::Open,
+                progress: None,
+                messages: vec![ThreadMessage::User {
+                    text: "Why did this go?".into(),
+                    at_ms: 1,
+                    queued_ms: 2,
+                    delivery: ThreadDelivery::Queued,
+                }],
+                created_ms: 1,
+                updated_ms: 2,
+                anchor: Some(removed),
+            }],
+            drafts: vec![ThreadDraft {
+                id: 9_007_199_254_740_995,
+                text: "Return early\nonly when max is set.".into(),
+                anchor: drafted(),
+                created_ms: 3,
+                updated_ms: 4,
             }],
         }
     }
@@ -329,6 +492,10 @@ mod tests {
             contract["panelThread"]
         );
         assert_eq!(
+            sent(thread_event(&host, 1, push(Some(commented())))),
+            contract["panelThreadComments"]
+        );
+        assert_eq!(
             sent(thread_event(&host, 1, push(None))),
             contract["panelThreadRemoved"]
         );
@@ -337,6 +504,7 @@ mod tests {
             space: "/work".into(),
             panel: "issues".into(),
             id: Some(9_007_199_254_740_993),
+            differs: false,
         };
         assert_eq!(
             sent(thread_done_event("host-1".into(), done)),
@@ -417,6 +585,46 @@ mod tests {
             ThreadAction::Close {
                 id: 9_007_199_254_740_993
             }
+        );
+        let draft = |id| DraftSend {
+            id,
+            place: DraftPlace::Unchecked,
+        };
+        assert_eq!(
+            action("sendDraftsInvoke"),
+            ThreadAction::SendDrafts {
+                drafts: vec![
+                    DraftSend {
+                        place: DraftPlace::At {
+                            start: 14,
+                            end: 15,
+                            section: 0,
+                            blob: Some("5d6e7f8".into()),
+                        },
+                        ..draft(9_007_199_254_740_995)
+                    },
+                    DraftSend {
+                        place: DraftPlace::Lost,
+                        ..draft(9_007_199_254_740_997)
+                    },
+                    draft(9_007_199_254_740_999),
+                ],
+                terminal: Some(TermId("hc:t8".into())),
+            }
+        );
+        assert_eq!(
+            action("removePanelEntryInvoke"),
+            ThreadAction::Remove {
+                id: 9_007_199_254_740_995
+            }
+        );
+        let anchor: Anchor =
+            serde_json::from_value(contract["savePanelDraftInvoke"]["args"]["anchor"].clone())
+                .expect("an anchor");
+        assert_eq!(anchor, drafted());
+        assert_eq!(
+            contract["commands"]["savePanelDraft"],
+            stringify!(save_panel_draft)
         );
         assert_eq!(
             contract["commands"]["sendPanelRequest"],

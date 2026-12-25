@@ -42,11 +42,11 @@ const summary = (id: string, lifetime: PanelSummary['lifetime'] = 'persistent'):
 const request = (id: string, over: Partial<PanelRequest> = {}): PanelRequest => ({
   id: id as DecimalU64, origin: 'user', reached: true, phase: 'open', progress: null,
   messages: [{ from: 'user', text: `request ${id}`, atMs: 1, queuedMs: 1, delivery: 'sent' }],
-  createdMs: Number(id), updatedMs: Number(id), ...over,
+  createdMs: Number(id), updatedMs: Number(id), anchor: null, ...over,
 });
 
 const bound = { terminal: 'term-1' as TermId, app: 'codex' };
-const thread = (requests: PanelRequest[] = [request('1')]): PanelThread => ({ agent: bound, hold: null, otherApp: null, requests });
+const thread = (requests: PanelRequest[] = [request('1')]): PanelThread => ({ agent: bound, hold: null, otherApp: null, requests, drafts: [] });
 
 async function mountApp({ terminals = AGENTS, lifetime = 'persistent' as PanelSummary['lifetime'] } = {}) {
   const panels = new MemoryPanelPort();
@@ -242,7 +242,7 @@ describe('request threads in the window', () => {
     expect(select().selectedOptions[0]?.textContent).toBe('No agent yet');
     type('Why?');
     cmdEnter();
-    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?' });
+    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', key: expect.any(String) });
   });
 
   it.each([
@@ -278,7 +278,7 @@ describe('request threads in the window', () => {
     type('Why?');
     fireEvent.change(select(), { target: { value: 'term-1' } });
     cmdEnter();
-    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', terminal: 'term-1' });
+    expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', terminal: 'term-1', key: expect.any(String) });
     await app.push(thread([request('1', { messages: [mine('queued')], reached: false })]));
     await act(async () => app.panels.threadRequests[0]?.resolve('1' as DecimalU64));
     expect(field().value).toBe('');

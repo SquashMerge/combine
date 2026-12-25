@@ -766,7 +766,7 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         bounded::<ClientMessage>(case, &wire, 2 * frame_cap, 2 * frame_cap);
     }
     let thread = one_long_value(
-        r#"{"type":"panel_thread","space":"s","panel":"p","thread":{"agent":null,"hold":null,"requests":[],"other_app":""#,
+        r#"{"type":"panel_thread","space":"s","panel":"p","thread":{"agent":null,"hold":null,"requests":[],"drafts":[],"other_app":""#,
         b"x",
         r#""}"#,
     );
@@ -835,6 +835,44 @@ fn serde_error_text_is_capped_before_it_is_kept() {
         r#"""#,
     );
     bad_json::<DaemonMessage>("unknown variant, daemon", &code, 4 * frame_cap);
+}
+
+/// A thread message is read without a tree of its values, so a frame full of the smallest ones
+/// stays within the bound wherever they are, an unknown field included.
+#[test]
+fn a_frame_of_small_values_in_a_thread_message_is_bounded() {
+    let action = r#"{"type":"panel_thread_action","request":1,"space":"/w","panel":"p","action":"#;
+    let draft = r#"{"type":"save_panel_draft","request":1,"space":"/w","panel":"p","id":null,"key":null,"text":"t","anchor":"#;
+    for unit in ["[0],", r#"{"":0},"#] {
+        for (case, prefix, tail) in [
+            (
+                "send",
+                format!(r#"{action}{{"type":"send","terminal":"t","requests":["#),
+                "0]}",
+            ),
+            (
+                "an unknown field of an action",
+                format!(r#"{action}{{"type":"close","id":1,"x":["#),
+                "0]}",
+            ),
+            (
+                "a place",
+                format!(
+                    r#"{action}{{"type":"send_drafts","terminal":null,"drafts":[{{"id":1,"place":{{"type":"lost","x":["#
+                ),
+                "0]}}]}",
+            ),
+            (
+                "anchor lines",
+                format!(r#"{draft}{{"type":"diff","lines":["#),
+                "0]}",
+            ),
+        ] {
+            let wire = full_control_frame(&prefix, |_| unit.to_owned(), tail);
+            // Each decode checks the bound, whether or not it takes the frame.
+            let _ = decode_both::<ClientMessage>(case, &wire);
+        }
+    }
 }
 
 /// A Retry names no result (#425, protocol 23). Its shape is checked after the bounded parse, so

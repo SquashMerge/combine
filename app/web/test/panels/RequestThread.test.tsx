@@ -2,11 +2,11 @@ import { act, cleanup, fireEvent, render, renderHook, screen, within } from '@te
 import { useSyncExternalStore } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
-import type { HoldReason, PanelRequest, PanelThread, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
+import type { DiffAnchor, HoldReason, PanelDraft, PanelRequest, PanelThread, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
 import { EMPTY_THREAD_ENTRY } from '../../src/model/panelThreads';
 import type { SpaceKey } from '../../src/model/space';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
-import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads, sendHint, usePanelThreads } from '../../src/shell/usePanelThreads';
+import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads, sendHint, usePanelThreads, unsentComments } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { agent as agentIn, host, snapshot, space, terminal as summaryOfTerminal } from '../support/snapshots';
 
@@ -24,11 +24,11 @@ const agent = (kind: 'reply' | 'question' | 'done', text: string, proven = true)
   ({ from: 'agent', text, atMs: 2, kind, by: proven ? AGENT : null });
 
 function request(phase: ThreadPhase, messages: ThreadMessage[], patch: Partial<PanelRequest> = {}): PanelRequest {
-  return { id: '1' as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages, createdMs: 1, updatedMs: 2, ...patch };
+  return { id: '1' as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages, createdMs: 1, updatedMs: 2, anchor: null, ...patch };
 }
 
 const thread = (requests: PanelRequest[], hold: HoldReason | null = null, bound: PanelThread['agent'] = AGENT): PanelThread =>
-  ({ agent: bound, hold, otherApp: null, requests });
+  ({ agent: bound, hold, otherApp: null, requests, drafts: [] });
 
 function terminal(id: TermId, state: State, idleSinceMs?: number): ThreadTerminal {
   return {
@@ -334,7 +334,7 @@ describe('the box', () => {
     expect(screen.getByText('The request waits until an agent is chosen.')).toBeTruthy();
     expect(off(sendButton())).toBe(false);
     cmdEnter();
-    expect(app.port.threadRequests[0]?.request).toEqual({ space: '/work', panel: 'p', text: 'Why?' });
+    expect(app.port.threadRequests[0]?.request).toEqual({ space: '/work', panel: 'p', text: 'Why?', key: expect.any(String) });
   });
 
   it.each([
@@ -1463,4 +1463,695 @@ describe('another program in the terminal of the bound agent', () => {
     expect([...select().options].map((option) => option.textContent)).toEqual(['Choose an agent', 'claude']);
     expect(off(sendButton())).toBe(true);
   });
+});
+
+const lines = (start: number, over: Partial<DiffAnchor> = {}): DiffAnchor => ({
+  type: 'diff', path: 'src/retry.ts', side: 'new', section: 0, start, end: start, blob: '1a2b3c4',
+  lines: [{ text: 'retry()', changed: true, cut: false }], subject: null, lost: false, ...over,
+});
+const draftOn = (id: string, text: string, anchor: DiffAnchor): PanelDraft =>
+  ({ id: id as DecimalU64, text, anchor, createdMs: 1, updatedMs: 1 });
+const holding = (drafts: PanelDraft[], requests: PanelRequest[] = [], bound: PanelThread['agent'] = AGENT): PanelThread =>
+  ({ ...thread(requests, null, bound), drafts });
+
+/** The box on lines just picked. */
+const pick = (app: ReturnType<typeof mount>, anchor: DiffAnchor, extended = false) => act(() => {
+  app.store.pick(SPACE, 'p', anchor, 'pointer', extended, { terminal: T8, seen: null, instance: 'core-a' }, app.offered.session);
+});
+const press = async (name: string | RegExp, detail = 1) => {
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name }), { detail }); });
+};
+const settleCall = async (run: () => void) => { await act(async () => { run(); }); };
+const draftRows = () => screen.queryAllByTestId('thread-draft');
+
+describe('comments in the box', () => {
+  it('24: Add comment, Cmd+Enter, Send now, Save and Delete make one call each, with the buttons off meanwhile', async () => {
+    const app = mount();
+    pick(app, lines(12, { end: 14 }));
+    expect(screen.getByText('src/retry.ts, new lines 12–14')).toBeTruthy();
+    expect(document.activeElement).toBe(field());
+    type('Use backoff');
+    await press('Add comment');
+    await press('Add comment');
+    expect(app.port.threadDrafts).toHaveLength(1);
+    expect(app.port.threadDrafts[0]!.draft).toEqual({ space: '/work', panel: 'p', text: 'Use backoff', anchor: lines(12, { end: 14 }), key: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect(field().readOnly).toBe(true);
+    expect([off(screen.getByTestId('comment-save')), off(sendButton())]).toEqual([true, true]);
+    await settleCall(() => app.port.threadDrafts[0]!.resolve('7' as DecimalU64));
+    expect(box()).toBeNull();
+
+    pick(app, lines(20));
+    type('By key');
+    cmdEnter();
+    cmdEnter({ repeat: true });
+    cmdEnter();
+    expect(app.port.threadDrafts).toHaveLength(2);
+    expect(app.port.threadActions).toHaveLength(0);
+    await settleCall(() => app.port.threadDrafts[1]!.resolve('8' as DecimalU64));
+
+    pick(app, lines(30));
+    type('Now please');
+    await press('Send now');
+    await press('Send now');
+    await settleCall(() => app.port.threadDrafts[2]!.resolve('9' as DecimalU64));
+    expect(app.port.threadDrafts).toHaveLength(3);
+    expect(app.port.threadActions.map((call) => call.action)).toEqual([
+      { type: 'send_drafts', drafts: [{ id: '9', place: { type: 'unchecked' } }], terminal: T8 },
+    ]);
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(box()).toBeNull();
+
+    app.push(holding([draftOn('7', 'Use backoff', lines(12))]));
+    show();
+    await press('Edit');
+    expect(field().value).toBe('Use backoff');
+    type('Use jitter');
+    await press('Save');
+    await press('Save');
+    expect(app.port.threadDrafts.slice(3).map((call) => call.draft)).toEqual([
+      { space: '/work', panel: 'p', text: 'Use jitter', id: '7' },
+    ]);
+    await settleCall(() => app.port.threadDrafts[3]!.resolve('7' as DecimalU64));
+
+    await press('Edit');
+    const remove = () => within(screen.getByTestId('thread-text').closest<HTMLElement>('.request-box')!)
+      .getByRole('button', { name: 'Delete' });
+    await act(async () => { fireEvent.click(remove(), { detail: 1 }); });
+    await act(async () => { fireEvent.click(remove(), { detail: 1 }); });
+    expect(app.port.threadActions.slice(1).map((call) => call.action)).toEqual([{ type: 'remove', id: '7' }]);
+    await settleCall(() => app.port.threadActions[1]!.resolve());
+    expect(box()).toBeNull();
+  });
+
+  it('25: text left by Escape or by picking other lines is saved as a draft, and a range made longer keeps it', async () => {
+    const app = mount();
+    pick(app, lines(12));
+    type('First');
+    pick(app, lines(12, { end: 15 }), true);
+    expect(field().value).toBe('First');
+    expect(screen.getByText('src/retry.ts, new lines 12–15')).toBeTruthy();
+    expect(app.port.threadDrafts).toHaveLength(0);
+    pick(app, lines(40));
+    expect(app.port.threadDrafts.map((call) => call.draft)).toEqual([
+      { space: '/work', panel: 'p', text: 'First', anchor: lines(12, { end: 15 }), key: expect.stringMatching(/^[0-9a-f]{32}$/) },
+    ]);
+    await settleCall(() => app.port.threadDrafts[0]!.resolve('7' as DecimalU64));
+    expect(field().value).toBe('');
+    expect(screen.getByText('src/retry.ts, new line 40')).toBeTruthy();
+    type('Second');
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
+    expect(app.port.threadDrafts.map((call) => call.draft.text)).toEqual(['First', 'Second']);
+    await settleCall(() => app.port.threadDrafts[1]!.resolve('8' as DecimalU64));
+    expect(box()).toBeNull();
+  });
+
+  it('26: an empty comment leaves nothing, an edit left empty changes nothing, and Escape while composing stays', async () => {
+    const app = mount();
+    pick(app, lines(12));
+    type('  ');
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
+    expect(box()).toBeNull();
+    app.push(holding([draftOn('7', 'Use backoff', lines(12))]));
+    show();
+    await press('Edit');
+    type('');
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
+    expect(box()).toBeNull();
+    expect(draftRows()[0]!.textContent).toContain('Use backoff');
+    pick(app, lines(20));
+    type('にほ');
+    fireEvent.keyDown(field(), { key: 'Escape', isComposing: true });
+    expect(field().value).toBe('にほ');
+    expect(app.port.threadDrafts).toHaveLength(0);
+    expect(app.port.threadActions).toHaveLength(0);
+  });
+
+  it('27: a refused save keeps the box and its text, and a lost one is saved again under its key', async () => {
+    const app = mount();
+    pick(app, lines(12));
+    type('Keep me');
+    await press('Add comment');
+    await settleCall(() => app.port.threadDrafts[0]!.reject(new Error('the panel has 50 drafts')));
+    expect(field().value).toBe('Keep me');
+    expect(screen.getByRole('alert').textContent).toContain('the panel has 50 drafts');
+    app.redraw('Offline');
+    expect(off(screen.getByTestId('comment-save'))).toBe(true);
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
+    expect(field().value).toBe('Keep me');
+    app.redraw(null);
+    await press('Add comment');
+    await settleCall(() => app.port.threadDrafts[1]!.reject(new Error('connection lost')));
+    // Saved again as the same comment, which the host stores once.
+    await press('Add comment');
+    expect(app.port.threadDrafts[2]!.draft.key).toBe(app.port.threadDrafts[0]!.draft.key);
+    await settleCall(() => app.port.threadDrafts[2]!.resolve('8' as DecimalU64));
+    expect(box()).toBeNull();
+  });
+
+  it('27: a path too long to quote is refused in the box', async () => {
+    const app = mount();
+    pick(app, lines(12, { path: `${'é'.repeat(511)}a` }));
+    expect(screen.getByText(/too long to quote/)).toBeTruthy();
+    expect(field().readOnly).toBe(true);
+    expect([off(screen.getByTestId('comment-save')), off(sendButton())]).toEqual([true, true]);
+    await press('Add comment');
+    await press('Send now');
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
+    expect(box()).toBeNull();
+    expect(app.port.threadDrafts).toHaveLength(0);
+    pick(app, lines(12, { path: 'é'.repeat(511) }));
+    expect(screen.queryByText(/too long to quote/)).toBeNull();
+  });
+
+  it('28: drafts of this diff and of another are counted and sent apart, in the order of the diff', async () => {
+    const app = mount();
+    const here = { id: 'pr/1', label: 'acme/widgets#1' };
+    const there = { id: 'pr/11', label: 'acme/widgets#11' };
+    act(() => app.store.report(SPACE, 'p', {
+      files: [{ path: 'b.ts', patch: '' }, { path: 'a.ts', patch: '' }] as never, subject: here, complete: true,
+    }));
+    app.push(holding([
+      draftOn('1', 'on a', lines(1, { path: 'a.ts', subject: here })),
+      draftOn('2', 'elsewhere', lines(1, { path: 'b.ts', subject: there })),
+      draftOn('3', 'on b', lines(9, { path: 'b.ts', subject: here })),
+    ]));
+    expect(screen.getByTestId('thread-state').textContent).toBe('2 comments not sent');
+    expect(screen.getByRole('button', { name: 'Send 2 to codex' })).toBeTruthy();
+    show();
+    expect(draftRows().map((item) => item.querySelector('.request-message')!.textContent)).toEqual(['on b', 'on a', 'elsewhere']);
+    expect(screen.getByText('acme/widgets#11')).toBeTruthy();
+    await press('Send 1 to codex');
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    await press('Send 2 to codex');
+    expect(app.port.threadActions.map((call) => (call.action as { drafts: { id: string }[] }).drafts.map((one) => one.id)))
+      .toEqual([['2'], ['3', '1']]);
+  });
+
+  it('28: with no agent known the line offers to choose one, which opens the list', async () => {
+    const app = mount();
+    app.offered.lastAgent = null;
+    app.push(holding([draftOn('1', 'one', lines(1)), draftOn('2', 'two', lines(2))], [], null));
+    expect(screen.getByTestId('thread-state').textContent).toBe('2 comments not sent');
+    await press('Choose an agent');
+    expect(app.port.threadActions).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Send 2' })).toBeTruthy();
+    fireEvent.change(select(), { target: { value: T9 } });
+    await press('Send 2 to claude');
+    expect(app.port.threadActions[0]!.action).toEqual({
+      type: 'send_drafts', terminal: T9,
+      drafts: [{ id: '1', place: { type: 'unchecked' } }, { id: '2', place: { type: 'unchecked' } }],
+    });
+  });
+
+  it('a sent comment names its lines, and a finished one can only be removed', async () => {
+    const app = mount();
+    app.push(holding([], [request('done', [user('sent')], { anchor: lines(12) })]));
+    show();
+    expect(row().textContent).toContain('src/retry.ts, new line 12');
+    expect(rowButtons()).toEqual(['Remove']);
+    await press('Remove');
+    expect(app.port.threadActions[0]!.action).toEqual({ type: 'remove', id: '1' });
+  });
+
+  it.each([
+    ['nobody had picked', () => undefined],
+    ['the agent was picked before', () => {
+      show();
+      fireEvent.change(select(), { target: { value: T9 } });
+      fireEvent.change(select(), { target: { value: T8 } });
+      fireEvent.click(screen.getByRole('button', { name: 'Hide requests' }));
+    }],
+  ])('sends no comment to another program without a pick made knowing it, when %s', async (_name, before) => {
+    const app = mount();
+    const held = holding([draftOn('1', 'one', lines(1))]);
+    app.push(held);
+    before();
+    app.push({ ...held, otherApp: 'claude-code' });
+    expect(screen.queryByRole('button', { name: /^Send 1/ })).toBeNull();
+    await press('Choose an agent');
+    expect(chosen()).toBe('Choose an agent');
+    expect([...select().options].map((option) => option.textContent)).not.toContain('codex (gone)');
+    expect(off(screen.getByRole('button', { name: 'Send 1' }))).toBe(true);
+    expect(off(within(draftRows()[0]!).getByRole('button', { name: 'Send' }))).toBe(true);
+    fireEvent.change(select(), { target: { value: T8 } });
+    await press('Send 1 to codex');
+    expect(app.port.threadActions[0]!.action).toMatchObject({ type: 'send_drafts', terminal: T8 });
+  });
+
+  it('says what else goes along on every button that sends comments', () => {
+    const app = mount();
+    const here = { id: 'pr/1', label: 'acme/widgets#1' };
+    const there = { id: 'pr/2', label: 'acme/widgets#2' };
+    act(() => app.store.report(SPACE, 'p', { files: [] as never, subject: here, complete: true }));
+    const drafts = [draftOn('1', 'one', lines(1, { subject: here })), draftOn('2', 'two', lines(2, { subject: there }))];
+    const described = (button: Element) =>
+      document.getElementById(button.getAttribute('aria-describedby') ?? '')?.textContent ?? null;
+    app.push(holding(drafts));
+    expect(screen.queryByText(/Also sends/)).toBeNull();
+    app.push(holding(drafts, [request('open', [user('queued')], { id: '9' as DecimalU64 })]));
+    const said = 'Also sends 1 waiting request';
+    expect(described(screen.getByRole('button', { name: 'Send 1 to codex' }))).toBe(said);
+    show();
+    for (const button of screen.getAllByRole('button', { name: 'Send 1 to codex' })) expect(described(button)).toBe(said);
+    expect(screen.getAllByRole('button', { name: 'Send 1 to codex' })).toHaveLength(2);
+    for (const item of draftRows()) expect(described(within(item).getByRole('button', { name: 'Send' }))).toBe(said);
+  });
+
+  it('leaves a remade panel’s box alone when the removed one’s Send now is stored', async () => {
+    const app = mount();
+    const write = (anchor: DiffAnchor, text: string, send?: { terminal: TermId }) => {
+      pick(app, anchor);
+      act(() => {
+        app.store.setDraft(SPACE, 'p', text);
+        void app.store.saveComment(SPACE, 'p', app.offered.session!, send);
+      });
+    };
+    listedPanels(app, ['p']);
+    write(lines(1), 'old comment', { terminal: T8 });
+    listedPanels(app, []);
+    listedPanels(app, ['p']);
+    write(lines(2), 'new comment');
+    await settleCall(() => app.port.threadDrafts[0]!.resolve('7' as DecimalU64));
+    expect(app.port.threadActions).toHaveLength(0);
+    expect(app.store.entry(SPACE, 'p')).toMatchObject({ out: true, comment: { id: null }, drafts: { comment: 'new comment' } });
+  });
+
+  /** The panel draws this diff. */
+  const drawing = (app: ReturnType<typeof mount>, files: { path: string; patch: string }[], complete = true) =>
+    act(() => app.store.report(SPACE, 'p', { files: files.map((file) => ({ node: 'diff' as const, ...file })), subject: null, complete }));
+  const PATCH = 'index 0000001..1a2b3c4 100644\n@@ -1,2 +1,3 @@\n one\n+retry()\n two\n';
+  const placeButton = (at: Element) => at.querySelector<HTMLButtonElement>('.request-place button');
+
+  it('43: a place is a button only where the diff has the file, with the lines’ present numbers', async () => {
+    const app = mount();
+    const gone = vi.fn();
+    act(() => { app.store.reach(SPACE, 'p', gone); });
+    app.push(holding([draftOn('1', 'one', lines(2)), draftOn('2', 'two', lines(9)), draftOn('3', 'three', lines(1, { path: 'no.ts' }))]));
+    show();
+    // With no diff drawn there is nowhere to go.
+    expect(draftRows().map(placeButton)).toEqual([null, null, null]);
+    drawing(app, [{ path: 'src/retry.ts', patch: PATCH }]);
+    const [first, second, third] = draftRows();
+    expect(placeButton(first!)!.textContent).toBe('src/retry.ts, new line 2');
+    expect(first!.querySelector('.combine-view__diff-quote')).toBeNull();
+    expect(second!.textContent).toContain('These lines are no longer part of the diff');
+    expect(second!.querySelector('.combine-view__diff-quote')!.textContent).toBe('retry()');
+    expect([placeButton(third!), third!.textContent!.includes('This file is no longer in the diff')]).toEqual([null, true]);
+    fireEvent.click(placeButton(first!)!);
+    expect(gone).toHaveBeenCalledWith(lines(2));
+    expect(document.activeElement).toBe(placeButton(first!));
+    drawing(app, [{ path: 'src/retry.ts', patch: PATCH.replace('1a2b3c4', '9a9b9c9').replace(' one', ' zero\n one') }], false);
+    expect(placeButton(draftRows()[0]!)!.textContent).toBe('src/retry.ts, new line 3');
+    expect(draftRows()[2]!.textContent).toContain("This file isn't loaded yet");
+    drawing(app, [{ path: 'src/retry.ts', patch: PATCH.replace('1a2b3c4', '9a9b9c9').replace('retry()', 'again()') }]);
+    expect(draftRows()[0]!.textContent).toContain('Outdated');
+  });
+
+  it('43: forgets the way to a diff that is no longer drawn', () => {
+    const app = mount();
+    const gone = vi.fn();
+    const next = vi.fn();
+    const leave = app.store.reach(SPACE, 'p', gone);
+    const leaveNext = app.store.reach(SPACE, 'p', next);
+    leave();
+    app.store.goTo(SPACE, 'p', lines(1));
+    leaveNext();
+    app.store.goTo(SPACE, 'p', lines(1));
+    expect([gone.mock.calls.length, next.mock.calls.length]).toEqual([0, 1]);
+  });
+});
+
+describe('comments, after review', () => {
+  type App_ = ReturnType<typeof mount>;
+  const entry = (app: App_) => app.store.entry(SPACE, 'p');
+  const sentOn = (id: string, text: string, anchor = lines(12)) => request('open', [user('queued', text)], { id: id as DecimalU64, anchor });
+  const actions = (app: App_) => app.port.threadActions.map((call) => call.action);
+  const saves = (app: App_) => app.port.threadDrafts.map((call) => call.draft);
+  const resolveSave = (app: App_, at: number, id = '1', differs = false) =>
+    settleCall(() => app.port.threadDrafts[at]!.resolve(id as DecimalU64, differs));
+  const lose = (call: { reject: (cause: Error) => void } | undefined) => settleCall(() => call!.reject(new Error('connection lost')));
+  const reconnect = (app: App_) => {
+    app.offered.session = { connectionNumber: '2' as DecimalU64, instance: 'core-a' };
+    app.redraw();
+  };
+  const write = (app: App_, text = 'Keep me') => {
+    pick(app, lines(12));
+    type(text);
+  };
+
+  it('after a lost reply, saves again under the same key on any connection', async () => {
+    const app = mount();
+    write(app);
+    await press('Add comment');
+    await lose(app.port.threadDrafts[0]);
+    reconnect(app);
+    type('Keep me too');
+    await press('Add comment');
+    expect(saves(app)[1]).toMatchObject({ key: saves(app)[0]!.key, text: 'Keep me too' });
+    expect(saves(app)[1]).not.toHaveProperty('id');
+  });
+
+  it('gives each comment a key of its own', async () => {
+    const app = mount();
+    write(app);
+    await press('Add comment');
+    await resolveSave(app, 0);
+    write(app);
+    await press('Add comment');
+    expect(saves(app)[1]!.key).not.toBe(saves(app)[0]!.key);
+  });
+
+  it('Send now whose save reply is lost leaves the box, and says why', async () => {
+    const app = mount();
+    write(app);
+    await press('Send now');
+    await lose(app.port.threadDrafts[0]);
+    expect(field().value).toBe('Keep me');
+    expect(screen.getByRole('alert').textContent).toContain('connection lost');
+    expect(actions(app)).toHaveLength(0);
+  });
+
+  it('Send now whose send never arrived sends the stored draft again', async () => {
+    const app = mount();
+    write(app);
+    await press('Send now');
+    await resolveSave(app, 0);
+    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
+    await lose(app.port.threadActions[0]);
+    expect(field().value).toBe('Keep me');
+    await press('Send now');
+    expect(saves(app)[1]).toMatchObject({ id: '1' });
+  });
+
+  it('Send now again, on a comment sent with these words, is plain success', async () => {
+    const app = mount();
+    write(app);
+    await press('Send now');
+    await resolveSave(app, 0);
+    await lose(app.port.threadActions[0]);
+    await press('Send now');
+    // No push has come: the host alone knows.
+    await resolveSave(app, 1);
+    await settleCall(() => app.port.threadActions[1]!.resolve());
+    expect(box()).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  /** A box whose words the host refuses, since the comment was sent with others. */
+  const refused = async (app: App_) => {
+    write(app);
+    await press('Send now');
+    await resolveSave(app, 0);
+    await lose(app.port.threadActions[0]);
+    type('One more thing');
+  };
+  const kept = () => {
+    expect(field().value).toBe('One more thing');
+    expect(screen.getByRole('alert').textContent).toContain('already sent');
+  };
+
+  it('words for a comment already sent stay when other lines are picked, and are then a new comment', async () => {
+    const app = mount();
+    await refused(app);
+    pick(app, lines(40));
+    await resolveSave(app, 1, '1', true);
+    kept();
+    expect(screen.getByText('src/retry.ts, new line 12')).toBeTruthy();
+    pick(app, lines(40));
+    expect(saves(app)[2]).toMatchObject({ text: 'One more thing', anchor: lines(12) });
+    expect(saves(app)[2]!.key).not.toBe(saves(app)[0]!.key);
+    await resolveSave(app, 2, '2');
+    expect(screen.getByText('src/retry.ts, new line 40')).toBeTruthy();
+  });
+
+  it('words for a comment already sent stay when another draft’s Edit is pressed', async () => {
+    const app = mount();
+    await refused(app);
+    app.push(holding([draftOn('9', 'other', lines(3))]));
+    show();
+    await press('Edit');
+    await resolveSave(app, 1, '1', true);
+    kept();
+  });
+
+  it('words for a comment already sent are kept when its panel is closed', async () => {
+    const app = mount();
+    app.push(holding([]));
+    await refused(app);
+    await act(async () => {
+      app.store.dismiss(SPACE, 'p');
+      void app.store.saveForClose(SPACE, 'p');
+    });
+    await resolveSave(app, 1, '1', true);
+    act(() => app.store.receive({
+      kind: 'list', hostId: 'host-1', nativeSession: '1' as DecimalU64, request: null,
+      list: { space: '/work', panels: [], closedPanels: [{ id: 'p' } as never], skipped: [], error: null },
+    }));
+    const gone = app.store.goneHomeless(SPACE, new Set());
+    expect(Object.values(app.store.entry(SPACE, gone!).drafts)).toEqual(['One more thing']);
+  });
+
+  it('Send now with words for a comment already sent sends nothing', async () => {
+    const app = mount();
+    await refused(app);
+    await press('Send now');
+    await resolveSave(app, 1, '1', true);
+    kept();
+    expect(actions(app)).toHaveLength(1);
+  });
+
+  const asked = (app: App_) => app.port.threadRequests.map((call) => call.request);
+  const settleAsk = (app: App_, at: number, differs = false) =>
+    settleCall(() => app.port.threadRequests[at]!.resolve('1' as DecimalU64, differs));
+
+  it('Ask keeps its key until the host has the request, then takes another', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    cmdEnter();
+    await lose(app.port.threadRequests[0]);
+    cmdEnter();
+    expect(asked(app)[1]!.key).toBe(asked(app)[0]!.key);
+    await settleAsk(app, 1);
+    type('And?');
+    cmdEnter();
+    expect(asked(app)[2]!.key).not.toBe(asked(app)[0]!.key);
+  });
+
+  it('Ask keeps other words than the host already has, and sends them as a new request', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    cmdEnter();
+    await lose(app.port.threadRequests[0]);
+    type('Why so?');
+    cmdEnter();
+    await settleAsk(app, 1, true);
+    expect(field().value).toBe('Why so?');
+    expect(screen.getByRole('alert').textContent).toContain('already sent');
+    cmdEnter();
+    expect(asked(app)[2]!.key).not.toBe(asked(app)[0]!.key);
+  });
+
+  it('an emptied Ask is over, so the same words later are a new request', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    cmdEnter();
+    await lose(app.port.threadRequests[0]);
+    type('');
+    type('Why?');
+    cmdEnter();
+    expect(asked(app)[1]!.key).not.toBe(asked(app)[0]!.key);
+  });
+
+  it('answering a question leaves Ask’s key', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    cmdEnter();
+    await lose(app.port.threadRequests[0]);
+    act(() => app.store.open(SPACE, 'p', { terminal: T8, seen: null, instance: 'core-a' }, '5' as DecimalU64));
+    act(() => app.store.setDraft(SPACE, 'p', 'This one'));
+    act(() => { void app.store.send(SPACE, 'p', T8, app.offered.session!); });
+    await settleAsk(app, 1);
+    expect(app.store.entry(SPACE, 'p').askKey).toBe(asked(app)[0]!.key);
+  });
+
+  it('a draft sent elsewhere while open for editing is saved by its number, not as a new comment', async () => {
+    const app = mount();
+    app.push(holding([draftOn('1', 'old words', lines(12))]));
+    show();
+    await press('Edit');
+    type('new words');
+    app.push(holding([], [sentOn('1', 'old words')]));
+    await press('Save');
+    expect(saves(app)).toEqual([{ space: '/work', panel: 'p', text: 'new words', id: '1' }]);
+  });
+
+  it('counts a comment stored under a lost reply once', async () => {
+    const app = mount();
+    write(app);
+    await press('Add comment');
+    await lose(app.port.threadDrafts[0]);
+    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
+    expect(unsentComments(entry(app))).toBe(1);
+  });
+
+  const editing = async (app: App_) => {
+    app.push(holding([draftOn('1', 'old words', lines(12))]));
+    show();
+    await press('Edit');
+  };
+
+  it('Send on a draft edited in the box stores the words first and sends once', async () => {
+    const app = mount();
+    await editing(app);
+    type('new words');
+    act(() => { void app.store.sendDrafts(SPACE, 'p', ['1' as DecimalU64], T8, app.offered.session!); });
+    expect(actions(app)).toHaveLength(0);
+    expect(saves(app)).toMatchObject([{ id: '1', text: 'new words' }]);
+    await resolveSave(app, 0);
+    expect(actions(app)).toMatchObject([{ type: 'send_drafts', drafts: [{ id: '1' }] }]);
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(box()).toBeNull();
+  });
+
+  it('Send on a draft open unchanged closes the box, and nothing is stored again', async () => {
+    const app = mount();
+    await editing(app);
+    act(() => { void app.store.sendDrafts(SPACE, 'p', ['1' as DecimalU64], T8, app.offered.session!); });
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(box()).toBeNull();
+    expect(saves(app)).toHaveLength(0);
+  });
+
+  it('a box left unchanged on a draft another window sent closes with nothing stored', async () => {
+    const app = mount();
+    await editing(app);
+    app.push(holding([], [sentOn('1', 'old words')]));
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
+    expect(box()).toBeNull();
+    expect(saves(app)).toHaveLength(0);
+  });
+
+  it('once it has written, an edit put back as it was opened is written again', async () => {
+    const app = mount();
+    await editing(app);
+    type('new words');
+    await press('Save');
+    await lose(app.port.threadDrafts[0]);
+    app.push(holding([draftOn('1', 'new words', lines(12))]));
+    type('old words');
+    await press('Save');
+    expect(saves(app)[1]).toMatchObject({ id: '1', text: 'old words' });
+  });
+
+  it('a draft deleted elsewhere while its save is out is saved as a new one next', async () => {
+    const app = mount();
+    await editing(app);
+    type('new words');
+    await press('Save');
+    app.push(holding([]));
+    await settleCall(() => app.port.threadDrafts[0]!.reject(new Error('there is no draft 1')));
+    await press('Save');
+    expect(saves(app)[1]).toMatchObject({ text: 'new words', key: expect.any(String) });
+    expect(saves(app)[1]).not.toHaveProperty('id');
+  });
+
+  it.each(['Send 2', 'Delete'])('%s gives the focus back when it closes the box', async (how) => {
+    const app = mount();
+    app.push(holding([draftOn('1', 'old words', lines(12)), draftOn('2', 'more', lines(20))]));
+    show();
+    await act(async () => { fireEvent.click(within(draftRows()[0]!).getByRole('button', { name: 'Edit' })); });
+    if (how === 'Send 2') await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide requests' })); });
+    field().blur();
+    const inBox = within(field().closest<HTMLElement>('.request-box')!);
+    const button = how === 'Delete' ? inBox.getByRole('button', { name: 'Delete' })
+      : screen.getAllByRole('button', { name: /^Send 2/ })[0]!;
+    await act(async () => { fireEvent.click(button, { detail: 1 }); });
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(box()).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('an edit left as it was opened writes nothing over newer words', async () => {
+    const app = mount();
+    await editing(app);
+    app.push(holding([draftOn('1', 'better words', lines(12))]));
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
+    expect(box()).toBeNull();
+    expect(saves(app)).toHaveLength(0);
+  });
+
+  it('Edit puts the caret after the text', async () => {
+    const app = mount();
+    await editing(app);
+    expect([field().selectionStart, document.activeElement]).toEqual(['old words'.length, field()]);
+  });
+
+  it('a removed panel keeps the request and the comment', () => {
+    const app = mount({ asks: true });
+    listedPanels(app, ['p']);
+    ask();
+    type('a request');
+    write(app, 'a comment');
+    listedPanels(app, []);
+    const gone = app.store.goneIn(SPACE, 'x') ?? app.store.goneHomeless(SPACE, new Set())!;
+    expect(Object.values(app.store.entry(SPACE, gone).drafts)).toEqual(['a comment\n\na request']);
+  });
+
+  it('a thread no longer drawn saves nothing for a panel being closed', async () => {
+    const app = mount();
+    const left = app.store.mounted(SPACE, 'p', () => app.offered.session);
+    write(app);
+    app.store.dismiss(SPACE, 'p');
+    cleanup();
+    left();
+    await act(async () => {});
+    expect(saves(app)).toHaveLength(0);
+  });
+
+  it('other diffs are grouped by diff, not by label', () => {
+    const app = mount();
+    act(() => app.store.report(SPACE, 'p', { files: [], subject: { id: 'pr/1', label: 'one' }, complete: true }));
+    app.push(holding([
+      draftOn('1', 'a', lines(1, { subject: { id: 'pr/2', label: 'same' } })),
+      draftOn('2', 'b', lines(2, { subject: { id: 'pr/3', label: 'same' } })),
+    ]));
+    show();
+    expect(screen.getAllByRole('button', { name: 'Send 1 to codex' })).toHaveLength(2);
+  });
+
+  it('with drafts of another diff only, the list still has the agent select', () => {
+    const app = mount();
+    act(() => app.store.report(SPACE, 'p', { files: [], subject: { id: 'pr/1', label: 'one' }, complete: true }));
+    app.push(holding([draftOn('1', 'a', lines(1, { subject: { id: 'pr/2', label: 'two' } }))], [], null));
+    show();
+    expect(selects()).toHaveLength(1);
+  });
+
+  it('keeps Send off while the select says to choose an agent', () => {
+    const app = mount();
+    app.push(holding([draftOn('1', 'a', lines(1))]));
+    act(() => app.store.choose(SPACE, 'p', { terminal: null, seen: null, instance: 'core-a' }));
+    show();
+    expect(chosen()).toBe('Choose an agent');
+    expect(off(screen.getByRole('button', { name: 'Send 1' }))).toBe(true);
+    expect(off(within(draftRows()[0]!).getByRole('button', { name: 'Send' }))).toBe(true);
+  });
+
+  it.each([['the closed line', false], ['the list’s head', true]])(
+    'ignores a click on %s’s send button just after a redraw moved it', async (_name, open) => {
+      // The buttons lie lower once the second comment is drawn.
+      vi.spyOn(Element.prototype, 'getBoundingClientRect')
+        .mockImplementation(() => ({ top: document.body.textContent!.includes('Send 2') ? 40 : 0, left: 0 }) as DOMRect);
+      const app = mount();
+      app.push(holding([draftOn('1', 'a', lines(1))]));
+      if (open) show();
+      app.push(holding([draftOn('1', 'a', lines(1)), draftOn('2', 'b', lines(2))]));
+      await press('Send 2 to codex');
+      expect(actions(app)).toHaveLength(0);
+      vi.restoreAllMocks();
+    });
 });

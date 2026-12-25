@@ -44,8 +44,8 @@ export class MemoryPromptPort implements PromptPort {
     this.take(index).resolve(outcome);
   }
 
-  reject(message: string, index = 0): void {
-    this.take(index).reject(new TerminalActionError(null, message));
+  reject(message: string, index = 0, code: string | null = null): void {
+    this.take(index).reject(new TerminalActionError(code, message));
   }
 
   sendPrompt(

@@ -192,9 +192,14 @@ describe('withCspProbe', () => {
     const acted = port.actOnPanelThread(host, '/work', 'p', action, expected);
     expect(inner.threadRequests).toMatchObject([{ hostId: host, request, expected }]);
     expect(inner.threadActions).toMatchObject([{ hostId: host, space: '/work', panel: 'p', action, expected }]);
+    const draft = { space: '/work', panel: 'p', id: '4' as DecimalU64, text: 'Why?' };
+    const saved = port.savePanelDraft(host, draft, expected);
+    expect(inner.threadDrafts).toMatchObject([{ hostId: host, draft, expected }]);
+    inner.threadDrafts.forEach((send) => send.resolve('4' as DecimalU64));
+    await expect(saved).resolves.toEqual({ id: '4', differs: false });
     inner.threadRequests.forEach((send) => send.resolve('3' as DecimalU64));
     inner.threadActions.forEach((send) => send.resolve());
-    await expect(stored).resolves.toBe('3');
+    await expect(stored).resolves.toEqual({ id: '3', differs: false });
     await expect(acted).resolves.toBeUndefined();
   });
 

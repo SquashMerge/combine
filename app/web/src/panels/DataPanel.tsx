@@ -8,6 +8,7 @@ import {
 import { LogPause } from '../model/logPause';
 import { NATIVE_SITE } from '../model/panelView';
 import type { SiteAccess } from '../model/panelView';
+import type { PanelThreads } from '../model/panelThreads';
 import type { PluginTarget } from '../model/pluginManagement';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
@@ -16,6 +17,7 @@ import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
 import { fillsPanel } from '../renderers/view/diffList';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
+import type { DiffComments } from '../renderers/view/diffComments';
 import { STATE_KEY } from '../renderers/view/schema';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
@@ -23,6 +25,7 @@ import type { ViewSites } from '../renderers/view/viewSites';
 import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
+import { type DiffThreads, useDiffComments } from './useDiffComments';
 import {
   type DataState,
   type DrawnResult,
@@ -137,6 +140,10 @@ export interface DataPanelProps {
   storedView?: unknown;
   /** Told that entry to store, or null to remove it. Called 500 ms after the last change. */
   onPanelView?: (value: JsonObject | null) => void;
+  /** Where comments on the panel's diff go; without it there is no commenting. */
+  threads?: PanelThreads<DiffThreads>;
+  /** The same for a private View, whose comments aren't a panel's. */
+  comments?: DiffComments | undefined;
   viewSelection?: {
     scope: Pick<ViewDrawIdentity, 'hostId' | 'space' | 'session'>;
     held?: ReadonlyMap<string, SelectionValue>;
@@ -240,6 +247,8 @@ function DataPanelInstance({
   onTableView,
   storedView,
   onPanelView,
+  threads,
+  comments: privateComments,
   viewSelection,
   relatedDetail,
   onViewStateChange,
@@ -311,6 +320,7 @@ function DataPanelInstance({
     sites.current = new PanelSites(hostId, space, panelId, restartSave, storedView);
   }
   const viewSites = useRef(new Map<string, ViewSites>());
+  const pendingRows = useRef<ReturnType<ViewSites['pending']>>(null);
   /** The host session of the last draw on screen. */
   const drawnSession = useRef<number | undefined>(undefined);
   const rowKeys = useRef<readonly (string | null)[]>([]);
@@ -813,6 +823,10 @@ function DataPanelInstance({
   }, [onShownRevision, shownRevision]);
 
   const drawn = state.plugin.drawn;
+  const panelComments = useDiffComments(
+    privateView ? undefined : threads, hostId, space, panelId, drawn?.announcement.subject ?? null, connected,
+  );
+  const comments = privateView ? privateComments : panelComments;
   const listed = state.plugin.listed?.summary.plugin?.announcement ?? null;
   const statePages = state.plugin.pages;
   const pages = useMemo(
@@ -852,11 +866,10 @@ function DataPanelInstance({
   const shown = drawn?.view;
   rowKeys.current = pages?.keys ?? [];
   // Whether a table or list returning to a row may still have it arrive.
-  if (sites.current !== null) {
-    const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
-      || pages?.waiting === true;
-    sites.current.pending = arriving ? 'arriving' : pages?.more === true || pages?.missing === true ? 'more' : null;
-  }
+  const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
+    || pages?.waiting === true;
+  pendingRows.current = arriving ? 'arriving' : pages?.more === true || pages?.missing === true ? 'more' : null;
+  if (sites.current !== null) sites.current.pending = pendingRows.current;
   const host = statusHost.current;
   shownSlot.current = host.shown;
   const onTable = view.content && shownSlot.current;
@@ -1125,6 +1138,7 @@ function DataPanelInstance({
     if (kept === undefined) {
       kept = {
         site: (path) => sites.current?.site(hash, path),
+        pending: () => pendingRows.current,
         keyAt: (at) => rowKeys.current[Number(at.slice(1))] ?? null,
         focused: new Map(),
         status: host,
@@ -1219,6 +1233,7 @@ function DataPanelInstance({
       )}
       {views.map((draw) => (
         <KindResultView
+          comments={draw === shown && view.content ? comments : undefined}
           key={draw.token}
           draw={draw}
           preparing={draw === preparing}

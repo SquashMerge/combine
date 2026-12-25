@@ -30,6 +30,7 @@ import type {
   OpenUrlPort,
   PanelPort,
   PromptPort,
+  QuitPort,
   PluginManagementPort,
   SpaceManagementPort,
   SpawnPort,
@@ -116,7 +117,10 @@ import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { draftOf } from '../model/panelThreads';
 import { useThreadEntry } from '../panels/RequestThread';
-import { usePanelThreads } from './usePanelThreads';
+import { LeftComments } from './DetailComments';
+import { useDetailComments } from './useDetailComments';
+import { type Asked, QuitQuestion } from './QuitQuestion';
+import { usePanelThreads, unsentComments } from './usePanelThreads';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
 import { DetailModal } from './DetailModal';
 import {
@@ -175,6 +179,7 @@ interface AppProps {
   terminalActionPort?: TerminalActionPort;
   promptPort?: PromptPort;
   openUrlPort?: OpenUrlPort;
+  quitPort?: QuitPort;
   terminalPort: TerminalPort;
   createAdapter?: XtermAdapterFactory;
   newTileId?: () => string;
@@ -496,6 +501,7 @@ export function App({
   terminalActionPort,
   promptPort,
   openUrlPort,
+  quitPort,
   terminalPort,
   createAdapter,
   newTileId,
@@ -588,6 +594,8 @@ export function App({
   // Per space, the terminal of the last tile that gained the focus while showing an agent. In memory only.
   const [lastAgents, setLastAgents] = useState<LastAgents>(new Map());
   const threads = usePanelThreads(panelPort, snapshot, lastAgents);
+  const detailComments = useDetailComments(promptPort, threads);
+  const [quitAsked, setQuitAsked] = useState<Asked | null>(null);
   // A tile gained the focus by a click or the keyboard; `n` makes a repeat on the same tile a new gesture.
   const [focusGesture, setFocusGesture] = useState<{ tile: string; n: number } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
@@ -1833,7 +1841,8 @@ export function App({
 
   const sendPanelAction = useCallback(
     (
-      action: { kind: 'close'; revision: DecimalU64 } | { kind: 'pin' },
+      // `keeps`: a persistent panel, whose comment being written is stored before it closes.
+      action: { kind: 'close'; revision: DecimalU64; keeps?: boolean } | { kind: 'pin' },
       space: SpaceKey,
       panel: string,
       label: string,
@@ -1848,9 +1857,13 @@ export function App({
       const key = busyKey(spaceId, panel);
       setPanelActionError(null);
       setBusyActions((current) => new Set(current).add(key));
+      const close = (revision: DecimalU64) => panelPort.closePanel(space.hostId, space.path, panel, revision);
+      const saving = action.kind === 'close' && action.keeps === true
+        ? (threads?.store.saveForClose(space, panel) ?? null)
+        : null;
       const request =
         action.kind === 'close'
-          ? panelPort.closePanel(space.hostId, space.path, panel, action.revision)
+          ? (saving === null ? close(action.revision) : saving.then(() => close(action.revision)))
           : panelPort.pinPanel(space.hostId, space.path, panel);
       request
         .then(
@@ -2725,10 +2738,10 @@ export function App({
   const modalOpen =
     detail !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
     || modalPanel !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
-    || managementView !== null || pluginsView !== null;
+    || managementView !== null || pluginsView !== null || quitAsked !== null;
   overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null
     || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
-    || shownMovePicker !== null || managementView !== null || pluginsView !== null;
+    || shownMovePicker !== null || managementView !== null || pluginsView !== null || quitAsked !== null;
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
   const openSettings = useCallback(() => {
@@ -2980,6 +2993,7 @@ export function App({
 
   return (
     <TerminalLookContext.Provider value={look.terminal}>
+    <div className="shell-layers" inert={quitAsked !== null}>
     <div className="shell" ref={shell} inert={detail?.claimed === true || managementView !== null || pluginsView !== null} tabIndex={-1}>
       <SpaceRail
         snapshot={snapshot}
@@ -3067,6 +3081,7 @@ export function App({
           tabNotice={tabNotice?.space === selectedId ? tabNotice.text : null}
           notice={selections.notice ?? layout.notice}
           relatedNotice={detail?.claimed === true ? null : relatedMessage}
+          leftComments={detailComments !== undefined && selected !== null && <LeftComments offer={detailComments} space={selected} />}
           error={layout.error}
           focusedTile={restoredTiles.focusedTile}
           activeTabs={restoredTiles.activeTabs}
@@ -3185,6 +3200,7 @@ export function App({
           lifetime={shownQuestion.lifetime}
           keyHeld={shownQuestion.keyHeld}
           unfinished={questionThread.thread?.requests.filter(isUnfinished).length ?? 0}
+          drafts={unsentComments(questionThread)}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
             setConfirmClose(null);
@@ -3195,7 +3211,8 @@ export function App({
             const current = layout.currentSnapshot(space);
             if (current === null || current.readOnly) return;
             if (!questionStillMatches(layout.currentPanels(space), shownQuestion)) return;
-            sendPanelAction({ kind: 'close', revision }, space, panel, label);
+            const keeps = shownQuestion.lifetime === 'persistent';
+            sendPanelAction({ kind: 'close', revision, keeps }, space, panel, label);
           }}
         />
       )}
@@ -3401,7 +3418,7 @@ export function App({
       <DetailModal key={shownDetail.route} scope={shownDetail.scope} views={shownDetail.views} port={shownDetail.owner.port}
         claim={() => claimDetail(shownDetail)} onClose={() => closeDetail(shownDetail)}
         ownerIsLive={() => shownDetail.owner.isLive() && shownDetail.origin.watch()}
-        relatedNotice={shownDetail.claimed ? relatedMessage : null}
+        relatedNotice={shownDetail.claimed ? relatedMessage : null} comments={detailComments}
         {...(pluginManagementPort === undefined ? {} : {
           onReviewSources: (target: PluginTarget) => {
             // Once the screen closes, the focus returns to what opened the detail.
@@ -3413,6 +3430,10 @@ export function App({
           ? { relatedDetail: { ...relatedDetail, sourceActivation: shownDetail.owner.activation } } : {})}
         {...(openUrlPort === undefined ? {} : { openUrlPort })}
       />
+    )}
+    </div>
+    {quitPort !== undefined && detailComments !== undefined && (
+      <QuitQuestion port={quitPort} store={detailComments.store} asked={quitAsked} onAsked={setQuitAsked} />
     )}
     </TerminalLookContext.Provider>
   );

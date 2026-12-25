@@ -10,7 +10,7 @@ export function panelSites(stored: unknown = null) {
   const panel = new PanelSites('host-1' as HostId, `/site-access-${panels}`, 'p', () => undefined, stored);
   /** A new `ViewSites` over the same memory, as a panel makes one after late client state. */
   const view = (keyAt: ViewSites['keyAt'] = () => null): ViewSites => (
-    { site: (path) => panel.site(null, path), keyAt }
+    { site: (path) => panel.site(null, path), pending: () => panel.pending, keyAt }
   );
   return { panel, view };
 }

@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use combined::adapters::fs::thread_store::FsThreadStore;
-use combined::core::{add_request, encode_thread, sha256_hex};
-use combined::model::{SpaceId, Thread};
+use combined::core::{add_draft, add_request, decode_thread, encode_thread, sha256_hex};
+use combined::model::{Anchor, DiffAnchor, DiffSide, QuotedLine, SpaceId, Subject, Thread};
 use combined::ports::ThreadStore;
 use daemon_support::ShortTempDir;
 
 fn thread(panel: &str) -> Thread {
     let mut thread = Thread::new(SpaceId("/p".to_owned()), panel.to_owned());
-    add_request(&mut thread, 1, "why?", None, 10).unwrap();
+    add_request(&mut thread, 1, "why?", None, None, 10).unwrap();
     thread
 }
 
@@ -182,4 +182,52 @@ async fn a_later_write_replaces_a_failed_one() {
     store.remove(&kept.space, "kept");
     past_a_retry().await;
     assert!(!file(&root, &kept).exists());
+}
+
+#[test]
+fn a_thread_file_keeps_drafts_and_anchors() {
+    let old = thread("old");
+    let bytes = encode_thread(&old);
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(!text.contains("drafts") && !text.contains("anchor"));
+
+    let anchor = Anchor::Diff(DiffAnchor {
+        path: "src/retry.ts".to_owned(),
+        side: DiffSide::Old,
+        section: 2,
+        start: 9,
+        end: 11,
+        blob: Some("1a2b3c4".to_owned()),
+        lines: vec![QuotedLine {
+            text: "private words".to_owned(),
+            changed: true,
+            cut: true,
+        }],
+        subject: Some(Subject {
+            id: "0123456789abcdef".to_owned(),
+            label: "acme/widgets#12".to_owned(),
+        }),
+        lost: false,
+    });
+    let mut commented = thread("commented");
+    add_draft(&mut commented, 2, "a draft", anchor.clone(), None, 20).unwrap();
+    commented.requests[0].anchor = Some(anchor);
+
+    let scratch = ShortTempDir::new();
+    let root = scratch.path().join("threads");
+    let store = FsThreadStore::new(root.clone());
+    store.put(&commented);
+    store.put(&old);
+    drop(store);
+    assert_eq!(FsThreadStore::new(root).load(), [commented.clone(), old]);
+
+    let unknown = String::from_utf8(encode_thread(&commented))
+        .unwrap()
+        .replace("\"type\":\"diff\"", "\"type\":\"passage\"");
+    let why = decode_thread(unknown.as_bytes()).unwrap_err();
+    assert!(why.starts_with("it doesn't parse (line "), "{why}");
+    assert!(
+        !why.contains("passage") && !why.contains("private"),
+        "{why}"
+    );
 }

@@ -12,12 +12,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, PanelThread, PanelThreadAction, Renderer, ReopenPanel,
-    RequestId, SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage,
-    ThreadPhase,
+    Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend, ErrorCode,
+    PanelThread, PanelThreadAction, QuotedLine, Renderer, ReopenPanel, RequestId, SavePanelDraft,
+    SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -53,6 +53,15 @@ fn options(send_timeout_ms: u64) -> ServeOptions {
         watch_retry: Duration::from_millis(50),
         ..ServeOptions::default()
     }
+}
+
+/// A key of its own for each new comment or request.
+fn new_key() -> String {
+    static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "{:032x}",
+        KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 struct Rig {
@@ -245,6 +254,8 @@ struct Window {
     space: String,
     threads: BTreeMap<String, Option<PanelThread>>,
     requests: u64,
+    /// The last accepted call found its comment or request sent already with other words.
+    differed: bool,
 }
 
 impl Window {
@@ -256,6 +267,7 @@ impl Window {
             space: space.0.clone(),
             threads: BTreeMap::new(),
             requests: 1,
+            differed: false,
         }
     }
 
@@ -311,7 +323,8 @@ impl Window {
         loop {
             match self.client.recv() {
                 DaemonMessage::PanelThreadDone(done) if done.request == RequestId(request) => {
-                    return Ok(done.id)
+                    self.differed = done.differs;
+                    return Ok(done.id);
                 }
                 DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
                     return Err((error.code, error.message))
@@ -338,6 +351,7 @@ impl Window {
                 text: text.to_owned(),
                 terminal: terminal.cloned(),
                 reply_to,
+                key: reply_to.is_none().then(new_key),
             }));
         self.reply(request)
     }
@@ -360,6 +374,95 @@ impl Window {
         self.reply(request).map(|id| assert_eq!(id, None))
     }
 
+    fn save(
+        &mut self,
+        panel: &str,
+        id: Option<u64>,
+        anchor: Option<Anchor>,
+        text: &str,
+    ) -> Result<Option<u64>, (ErrorCode, String)> {
+        self.requests += 1;
+        let request = self.requests;
+        self.client
+            .send(&ClientMessage::SavePanelDraft(SavePanelDraft {
+                request: RequestId(request),
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                id,
+                key: anchor.is_some().then(new_key),
+                anchor: anchor.map(Box::new),
+                text: text.to_owned(),
+            }));
+        self.reply(request)
+    }
+
+    /// Sends a new comment or request under `key` and reads no reply, as before a lost one.
+    fn post(&mut self, panel: &str, key: &str, text: &str, comment: bool) -> u64 {
+        self.requests += 1;
+        let request = RequestId(self.requests);
+        let message = if comment {
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                id: None,
+                anchor: Some(Box::new(anchor())),
+                text: text.to_owned(),
+                key: Some(key.to_owned()),
+            })
+        } else {
+            ClientMessage::SendPanelRequest(SendPanelRequest {
+                request,
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                text: text.to_owned(),
+                terminal: None,
+                reply_to: None,
+                key: Some(key.to_owned()),
+            })
+        };
+        self.client.send(&message);
+        self.requests
+    }
+
+    /// The same, answered: the number, and whether it had been sent with other words.
+    fn keyed(&mut self, panel: &str, key: &str, text: &str, comment: bool) -> (u64, bool) {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        loop {
+            let request = self.post(panel, key, text, comment);
+            match self.reply(request) {
+                Ok(id) => return (id.unwrap(), self.differed),
+                // A restarted daemon refuses until it has read the panel again.
+                Err((ErrorCode::UnknownPanel, _)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(refused) => panic!("{refused:?}"),
+            }
+        }
+    }
+
+    /// A new draft that is accepted, and its number.
+    fn draft(&mut self, panel: &str, text: &str) -> u64 {
+        self.save(panel, None, Some(anchor()), text)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn send_drafts(&mut self, panel: &str, ids: &[u64], terminal: Option<&TermId>) {
+        let drafts = ids
+            .iter()
+            .map(|id| DraftSend {
+                id: *id,
+                place: DraftPlace::Unchecked,
+            })
+            .collect();
+        let action = ThreadAction::SendDrafts {
+            drafts,
+            terminal: terminal.cloned(),
+        };
+        self.act(panel, action).unwrap();
+    }
+
     fn release(&mut self, panel: &str, requests: &[u64], terminal: &TermId) {
         let action = ThreadAction::Send {
             requests: requests.to_vec(),
@@ -367,6 +470,51 @@ impl Window {
         };
         self.act(panel, action).unwrap();
     }
+}
+
+fn anchor() -> Anchor {
+    Anchor::Diff(diff_anchor())
+}
+
+fn diff_anchor() -> DiffAnchor {
+    DiffAnchor {
+        path: "src/retry.ts".to_owned(),
+        side: DiffSide::New,
+        section: 0,
+        start: 13,
+        end: 13,
+        blob: Some("1a2b3c4".to_owned()),
+        lines: vec![QuotedLine {
+            text: "return max;".to_owned(),
+            changed: true,
+            cut: false,
+        }],
+        subject: None,
+        lost: false,
+    }
+}
+
+fn drafts(thread: &PanelThread) -> Vec<(u64, &str)> {
+    thread
+        .drafts
+        .iter()
+        .map(|draft| (draft.id, draft.text.as_str()))
+        .collect()
+}
+
+/// Which of the comments `ids` a prompt holds, in the order it holds them.
+fn comments(prompt: &FakePrompt, ids: &[u64]) -> Vec<u64> {
+    let mut found: Vec<(usize, u64)> = ids
+        .iter()
+        .filter_map(|id| {
+            let at = prompt
+                .text
+                .find(&format!("\n[request {id}] A comment on "))?;
+            Some((at, *id))
+        })
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, id)| id).collect()
 }
 
 fn deliveries(thread: &PanelThread) -> Vec<ThreadDelivery> {
@@ -516,6 +664,20 @@ fn the_users_next_send_ends_a_held_send() {
         }
         assert_eq!(rig.prompts().len(), 2);
     }
+}
+
+#[test]
+fn sending_comments_ends_a_held_send() {
+    let rig = rig();
+    rig.server.control.answer_next_send(FakeSendAnswer::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    let draft = window.draft(PANEL, "and this?");
+    rig.stays_at(1);
+    window.send_drafts(PANEL, &[draft], Some(&rig.term));
+    window.delivered(PANEL, &[Sent, Sent]);
+    assert_eq!(rig.prompts().len(), 2);
 }
 
 #[test]
@@ -674,10 +836,22 @@ fn a_send_cant_name_a_terminal_of_another_space() {
     assert_eq!(request.unwrap_err().0, ErrorCode::UnknownTerminal);
     let again = ThreadAction::Send {
         requests: vec![id],
-        terminal: other,
+        terminal: other.clone(),
     };
     assert_eq!(
         window.act(PANEL, again).unwrap_err().0,
+        ErrorCode::UnknownTerminal
+    );
+    let draft = window.draft(PANEL, "and this?");
+    let comments = ThreadAction::SendDrafts {
+        drafts: vec![DraftSend {
+            id: draft,
+            place: DraftPlace::Unchecked,
+        }],
+        terminal: Some(other),
+    };
+    assert_eq!(
+        window.act(PANEL, comments).unwrap_err().0,
         ErrorCode::UnknownTerminal
     );
     rig.stays_at(0);
@@ -929,7 +1103,7 @@ fn a_closed_request_isnt_typed() {
 fn the_first_answer_wins() {
     let mut rig = rig();
     let mut thread = Thread::new(rig.home.clone(), PANEL.to_owned());
-    add_request(&mut thread, 7, "why?", None, 10).unwrap();
+    add_request(&mut thread, 7, "why?", None, None, 10).unwrap();
     take_prompt(&mut thread, "Checks", 16_384).unwrap();
     finish_send(&mut thread, 7, 0, SendOutcome::Sent);
     let question = Response {
@@ -1379,6 +1553,7 @@ fn a_request_needs_a_watched_panel() {
         space: rig.home.0.clone(),
         threads: BTreeMap::new(),
         requests: 1,
+        differed: false,
     };
     assert_eq!(idle.send(PANEL, "why?", None, None), Err(unwatched("")));
     assert_eq!(
@@ -1459,4 +1634,301 @@ fn a_queued_write_is_kept_through_shutdown() {
     rig.server.restart();
     let thread = rig.window().held(PANEL, ThreadHold::NoAgent);
     assert_eq!(texts(&thread), ["why?", "kept"]);
+}
+
+#[test]
+fn comments_past_one_prompt_follow_in_order() {
+    for (count, bytes, first, more) in [
+        (25, 10, 20, " 5 more comments follow in later messages."),
+        (3, 6_000, 2, " 1 more comment follows in the next message."),
+    ] {
+        let rig = rig();
+        let mut window = rig.window();
+        let ids: Vec<u64> = (0..count)
+            .map(|_| window.draft(PANEL, &"x".repeat(bytes)))
+            .rev()
+            .collect();
+        window.send_drafts(PANEL, &ids, Some(&rig.term));
+        window.delivered(PANEL, &vec![Sent; count]);
+        let prompts = rig.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(comments(&prompts[0], &ids), ids[..first]);
+        assert_eq!(comments(&prompts[1], &ids), ids[first..]);
+        assert!(
+            prompts[0].text.contains(more),
+            "{}",
+            &prompts[0].text[..900]
+        );
+        assert!(!prompts[1].text.contains("follow"));
+    }
+}
+
+#[test]
+fn drafts_survive_a_restart_untyped() {
+    let mut rig = rig();
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    let id = window.draft(PANEL, "kept");
+    let before = window.wait(PANEL, |thread| thread.drafts.len() == 1);
+    drop(window);
+    rig.server.restart();
+
+    let mut window = rig.window();
+    let after = window.wait(PANEL, |thread| thread.drafts.len() == 1);
+    assert_eq!(after.drafts, before.drafts);
+    assert_eq!(drafts(&after), [(id, "kept")]);
+    rig.stays_at(1);
+}
+
+#[test]
+fn every_watcher_sees_drafts() {
+    let rig = rig();
+    let mut first = rig.window();
+    let mut second = rig.window();
+    let id = first.draft(PANEL, "one");
+    let seen = second.wait(PANEL, |thread| !thread.drafts.is_empty());
+    assert_eq!(drafts(&seen), [(id, "one")]);
+    assert_eq!(seen.drafts[0].anchor, anchor());
+
+    assert_eq!(first.save(PANEL, Some(id), None, "two"), Ok(Some(id)));
+    assert_eq!(second.save(PANEL, Some(id), None, "three"), Ok(Some(id)));
+    for window in [&mut first, &mut second] {
+        window.wait(PANEL, |thread| drafts(thread) == [(id, "three")]);
+    }
+    first.act(PANEL, ThreadAction::Remove { id }).unwrap();
+    second.wait(PANEL, |thread| thread.drafts.is_empty());
+    let (code, _) = second.save(PANEL, Some(id), None, "late").unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidRequest);
+    rig.stays_at(0);
+}
+
+#[test]
+fn comments_wait_for_an_agent() {
+    let rig = rig();
+    let mut window = rig.window();
+    let one = window.draft(PANEL, "first");
+    let two = window.draft(PANEL, "second");
+    window.send_drafts(PANEL, &[one, two], None);
+    window.wait(PANEL, |thread| {
+        thread.drafts.is_empty() && thread.hold == Some(ThreadHold::NoAgent)
+    });
+    rig.stays_at(0);
+    window.release(PANEL, &[], &rig.term);
+    let thread = window.delivered(PANEL, &[Sent, Sent]);
+    assert_eq!(thread.requests[0].anchor, Some(anchor()));
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(comments(&prompts[0], &[two, one]), [one, two]);
+}
+
+#[test]
+fn a_bad_anchor_is_refused() {
+    let rig = rig();
+    let mut window = rig.window();
+    let line = diff_anchor().lines[0].clone();
+    let bad = [
+        DiffAnchor {
+            path: "a\nb".to_owned(),
+            ..diff_anchor()
+        },
+        DiffAnchor {
+            start: 14,
+            ..diff_anchor()
+        },
+        DiffAnchor {
+            end: 100,
+            lines: vec![line.clone(); 21],
+            ..diff_anchor()
+        },
+        DiffAnchor {
+            path: "p".repeat(1_023),
+            ..diff_anchor()
+        },
+        DiffAnchor {
+            blob: Some("xyz1".to_owned()),
+            ..diff_anchor()
+        },
+        DiffAnchor {
+            lines: vec![QuotedLine {
+                text: "x".repeat(401),
+                ..line
+            }],
+            ..diff_anchor()
+        },
+    ];
+    for anchor in bad {
+        let refused = window.save(PANEL, None, Some(Anchor::Diff(anchor)), "why?");
+        assert_eq!(refused.unwrap_err().0, ErrorCode::InvalidRequest);
+    }
+    for (id, anchor) in [(None, None), (Some(1), Some(anchor()))] {
+        let refused = window.save(PANEL, id, anchor, "why?");
+        assert_eq!(refused.unwrap_err().0, ErrorCode::InvalidRequest);
+    }
+    window
+        .save(
+            PANEL,
+            None,
+            Some(Anchor::Diff(DiffAnchor {
+                path: "p".repeat(1_022),
+                lost: true,
+                ..diff_anchor()
+            })),
+            "fits",
+        )
+        .unwrap();
+    let thread = window.wait(PANEL, |thread| !thread.drafts.is_empty());
+    assert_eq!(thread.drafts.len(), 1);
+    let Anchor::Diff(kept) = &thread.drafts[0].anchor;
+    assert!(!kept.lost);
+}
+
+#[test]
+fn drafts_go_only_with_their_panel() {
+    let rig = rig();
+    rig.create(named("removed", markdown("two")));
+    let mut window = rig.window();
+    let kept = window.draft(PANEL, "kept");
+    window.draft("removed", "dropped");
+    let files = || thread_files(&rig.threads_dir());
+    assert!(wait_until(ANSWER_WAIT, || files() == 2));
+
+    rig.server.panels.close(&rig.home, PANEL).unwrap();
+    rig.server.panels.remove(&rig.home, "removed").unwrap();
+    window.removed("removed");
+    assert!(wait_until(ANSWER_WAIT, || files() == 1));
+    let mut late = rig.window();
+    let thread = late.wait(PANEL, |thread| !thread.drafts.is_empty());
+    assert_eq!(drafts(&thread), [(kept, "kept")]);
+}
+
+#[test]
+fn drafts_need_a_watched_space_and_a_panel_in_sight() {
+    let rig = rig();
+    let mut window = rig.window();
+    let draft = window.draft(PANEL, "and this?");
+    let mut idle = Window {
+        client: WireClient::open(&rig.server.socket).0,
+        space: rig.home.0.clone(),
+        threads: BTreeMap::new(),
+        requests: 1,
+        differed: false,
+    };
+    let unwatched = idle.save(PANEL, None, Some(anchor()), "why?");
+    assert_eq!(unwatched.unwrap_err().0, ErrorCode::InvalidRequest);
+    let unknown = window.save("nothing", None, Some(anchor()), "why?");
+    assert_eq!(unknown.unwrap_err().0, ErrorCode::UnknownPanel);
+    let send = ThreadAction::SendDrafts {
+        drafts: vec![DraftSend {
+            id: draft,
+            place: DraftPlace::Unchecked,
+        }],
+        terminal: None,
+    };
+    assert_eq!(
+        window.act("nothing", send).unwrap_err().0,
+        ErrorCode::UnknownPanel
+    );
+}
+
+#[test]
+fn a_comment_saved_again_after_a_drop_is_stored_once() {
+    let mut rig = rig();
+    let agent = rig.agent(AgentState::Idle);
+    let key = new_key();
+
+    // The connection drops with the save on its way, then again with a second one unread.
+    rig.window().post(PANEL, &key, "first words", true);
+    let mut window = rig.window();
+    window.post(PANEL, &key, "first words", true);
+    let (id, differs) = window.keyed(PANEL, &key, "second words", true);
+    assert!(!differs);
+    let thread = window.wait(PANEL, |thread| {
+        drafts(thread).first().map(|draft| draft.1) == Some("second words")
+    });
+    assert_eq!(drafts(&thread), [(id, "second words")]);
+
+    // The key is on disk with the draft.
+    drop(window);
+    rig.server.restart();
+    let mut window = rig.window();
+    assert_eq!(window.keyed(PANEL, &key, "third words", true), (id, false));
+    let thread = window.wait(PANEL, |thread| {
+        drafts(thread).first().map(|draft| draft.1) == Some("third words")
+    });
+    assert_eq!(drafts(&thread), [(id, "third words")]);
+
+    // A send made again is no error and types nothing more.
+    window.send_drafts(PANEL, &[id], Some(&agent));
+    window.send_drafts(PANEL, &[id], Some(&agent));
+    window.delivered(PANEL, &[Sent]);
+    // The words that were sent are plain success; others are said to differ.
+    assert_eq!(window.keyed(PANEL, &key, "third words", true), (id, false));
+    assert_eq!(window.keyed(PANEL, &key, "late words", true), (id, true));
+    assert_eq!(
+        window.save(PANEL, Some(id), None, "third words"),
+        Ok(Some(id))
+    );
+    assert!(!window.differed);
+    assert_eq!(
+        window.save(PANEL, Some(id), None, "late words"),
+        Ok(Some(id))
+    );
+    assert!(window.differed);
+    rig.stays_at(1);
+
+    // And it is on the request made from it.
+    drop(window);
+    rig.server.restart();
+    let mut window = rig.window();
+    assert_eq!(window.keyed(PANEL, &key, "late words", true), (id, true));
+    let thread = window.wait(PANEL, |thread| !thread.requests.is_empty());
+    assert_eq!(texts(&thread), ["third words"]);
+    assert!(thread.drafts.is_empty(), "{:?}", thread.drafts);
+}
+
+#[test]
+fn a_request_asked_again_after_a_drop_is_typed_once() {
+    let mut rig = rig();
+    let agent = rig.agent(AgentState::Idle);
+    let mut window = rig.window();
+    window.ask(PANEL, "an earlier one", Some(&agent));
+    window.delivered(PANEL, &[Sent]);
+
+    let key = new_key();
+    window.post(PANEL, &key, "Rename this step", false);
+    drop(window);
+    let mut window = rig.window();
+    let (id, differs) = window.keyed(PANEL, &key, "Rename this step", false);
+    assert!(!differs);
+    assert_eq!(
+        window.keyed(PANEL, &key, "Rename that step", false),
+        (id, true)
+    );
+    rig.set(&agent, AgentState::Working);
+    rig.set(&agent, AgentState::Idle);
+    window.delivered(PANEL, &[Sent, Sent]);
+    drop(window);
+    rig.server.restart();
+    let mut window = rig.window();
+    assert_eq!(
+        window.keyed(PANEL, &key, "Rename this step", false),
+        (id, false)
+    );
+    let thread = window.wait(PANEL, |thread| !thread.requests.is_empty());
+    assert_eq!(thread.requests.len(), 2);
+    rig.stays_at(2);
+}
+
+#[test]
+fn a_new_comment_or_request_names_a_key() {
+    let rig = rig();
+    let mut window = rig.window();
+    for key in ["", "0123", &"g".repeat(32), &"0".repeat(33)] {
+        for comment in [true, false] {
+            let request = window.post(PANEL, key, "why?", comment);
+            let refused = window.reply(request).unwrap_err();
+            assert_eq!(refused.0, ErrorCode::InvalidRequest, "{key:?}");
+        }
+    }
 }

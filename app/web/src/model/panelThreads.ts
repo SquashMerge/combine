@@ -34,6 +34,71 @@ export type ThreadMessage =
   | { from: 'user'; text: string; atMs: number; queuedMs: number; delivery: (typeof DELIVERIES)[number] }
   | { from: 'agent'; text: string; atMs: number; kind: (typeof REPLY_KINDS)[number]; by: ThreadAgent | null };
 
+const DIFF_SIDES = ['old', 'new'] as const;
+export type DiffSide = (typeof DIFF_SIDES)[number];
+
+/** A line of the code a comment is about, as it was when the comment was made. */
+export interface QuotedLine {
+  text: string;
+  changed: boolean;
+  /** The text is only the line's start. */
+  cut: boolean;
+}
+
+/** What a diff is of, such as a pull request. */
+export interface DiffSubject {
+  id: string;
+  label: string;
+}
+
+/** Where a comment on lines of a diff points. */
+export interface DiffAnchor {
+  type: 'diff';
+  path: string;
+  side: DiffSide;
+  section: number;
+  /** Line numbers on that side, both included. */
+  start: number;
+  end: number;
+  /** That side's blob ID. Line numbers belong to it. */
+  blob: string | null;
+  /** From `start`; the limits may end it before `end`. */
+  lines: QuotedLine[];
+  subject: DiffSubject | null;
+  /** Set at the send: the lines were looked for and not found. */
+  lost: boolean;
+}
+
+/** A comment kept unsent. */
+export interface PanelDraft {
+  id: DecimalU64;
+  text: string;
+  anchor: DiffAnchor;
+  createdMs: number;
+  updatedMs: number;
+}
+
+/**
+ * Where a draft's lines are as it is sent: found at these numbers, looked for and not found, or
+ * not looked for.
+ */
+export type DraftPlace =
+  | { type: 'at'; start: number; end: number; section: number; blob: string | null }
+  | { type: 'lost' }
+  | { type: 'unchecked' };
+
+/** A new comment on `anchor`, or with `id` new text for that draft, which keeps its lines. */
+export type NewPanelDraft = { space: string; panel: string; text: string } & (
+  | { anchor: DiffAnchor; id?: never; key: string }
+  | { id: DecimalU64; anchor?: never; key?: never }
+);
+
+/** What a save or send stored. `differs`: nothing, since it had been sent already with other words or lines. */
+export interface StoredThreadEntry {
+  id: DecimalU64;
+  differs: boolean;
+}
+
 export interface PanelRequest {
   id: DecimalU64;
   origin: (typeof ORIGINS)[number];
@@ -44,6 +109,8 @@ export interface PanelRequest {
   messages: ThreadMessage[];
   createdMs: number;
   updatedMs: number;
+  /** Set for a comment. */
+  anchor: DiffAnchor | null;
 }
 
 export interface PanelThread {
@@ -53,6 +120,7 @@ export interface PanelThread {
   /** The program now in the bound terminal where it is another one (`""` if unnamed), else `null`. */
   otherApp: string | null;
   requests: PanelRequest[];
+  drafts: PanelDraft[];
 }
 
 /** The most UTF-8 bytes a request or an answer holds. */
@@ -65,12 +133,19 @@ export interface NewPanelRequest {
   text: string;
   terminal?: TermId;
   replyTo?: DecimalU64;
+  /** A new request's key: the host stores one request per key, so a send can be made again. */
+  key?: string;
 }
 
-/** `send` picks the agent and queues again each listed request's last message. */
+/**
+ * `send` picks the agent and queues again each listed request's last message. `send_drafts` turns
+ * drafts into requests, in this order, all or none. `remove` takes away a draft or a finished request.
+ */
 export type ThreadAction =
   | { type: 'send'; requests: DecimalU64[]; terminal: TermId }
-  | { type: 'close'; id: DecimalU64 };
+  | { type: 'close'; id: DecimalU64 }
+  | { type: 'send_drafts'; drafts: { id: DecimalU64; place: DraftPlace }[]; terminal?: TermId }
+  | { type: 'remove'; id: DecimalU64 };
 
 function str(value: unknown, what: string): string {
   if (typeof value !== 'string') throw new ModelError(`${what} must be a string`);
@@ -93,6 +168,60 @@ function word<T extends string>(words: readonly T[], value: unknown, what: strin
 function array(value: unknown, what: string): unknown[] {
   if (!Array.isArray(value)) throw new ModelError(`${what} must be an array`);
   return value;
+}
+
+function flag(value: unknown, what: string): boolean {
+  if (typeof value !== 'boolean') throw new ModelError(`${what} must be a boolean`);
+  return value;
+}
+
+/** A line or section number. They cross as numbers, far below 2^53. */
+function whole(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ModelError(`${what} must be a whole number`);
+  }
+  return value;
+}
+
+export function parseDiffSubject(value: unknown, what: string): DiffSubject {
+  const r = asRecord(value, what);
+  return { id: str(r['id'], `${what}.id`), label: str(r['label'], `${what}.label`) };
+}
+
+function parseQuotedLine(value: unknown): QuotedLine {
+  const r = asRecord(value, 'quoted line');
+  return {
+    text: str(r['text'], 'quoted line.text'),
+    changed: flag(r['changed'], 'quoted line.changed'),
+    cut: flag(r['cut'], 'quoted line.cut'),
+  };
+}
+
+function parseAnchor(value: unknown, what: string): DiffAnchor {
+  const r = asRecord(value, what);
+  return {
+    type: word(['diff'], r['type'], `${what}.type`),
+    path: str(r['path'], `${what}.path`),
+    side: word(DIFF_SIDES, r['side'], `${what}.side`),
+    section: whole(r['section'], `${what}.section`),
+    start: whole(r['start'], `${what}.start`),
+    end: whole(r['end'], `${what}.end`),
+    blob: r['blob'] === null ? null : str(r['blob'], `${what}.blob`),
+    lines: array(r['lines'], `${what}.lines`).map(parseQuotedLine),
+    subject: r['subject'] === null ? null : parseDiffSubject(r['subject'], `${what}.subject`),
+    lost: flag(r['lost'], `${what}.lost`),
+  };
+}
+
+function parseDraft(value: unknown): PanelDraft {
+  const r = asRecord(value, 'thread draft');
+  return {
+    id: parseDecimalU64(r['id']),
+    text: str(r['text'], 'thread draft.text'),
+    anchor: parseAnchor(r['anchor'], 'thread draft.anchor'),
+    createdMs: time(r['createdMs'], 'thread draft.createdMs'),
+    updatedMs: time(r['updatedMs'], 'thread draft.updatedMs'),
+  };
 }
 
 function parseAgent(value: unknown, what: string): ThreadAgent | null {
@@ -129,17 +258,16 @@ function parseMessage(value: unknown): ThreadMessage {
 
 function parseRequest(value: unknown): PanelRequest {
   const r = asRecord(value, 'thread request');
-  const reached = r['reached'];
-  if (typeof reached !== 'boolean') throw new ModelError('thread request.reached must be a boolean');
   return {
     id: parseDecimalU64(r['id']),
     origin: word(ORIGINS, r['origin'], 'thread request.origin'),
-    reached,
+    reached: flag(r['reached'], 'thread request.reached'),
     phase: word(PHASES, r['phase'], 'thread request.phase'),
     progress: r['progress'] === null ? null : str(r['progress'], 'thread request.progress'),
     messages: array(r['messages'], 'thread request.messages').map(parseMessage),
     createdMs: time(r['createdMs'], 'thread request.createdMs'),
     updatedMs: time(r['updatedMs'], 'thread request.updatedMs'),
+    anchor: r['anchor'] === null ? null : parseAnchor(r['anchor'], 'thread request.anchor'),
   };
 }
 
@@ -150,6 +278,7 @@ export function parsePanelThread(value: unknown): PanelThread {
     hold: r['hold'] === null ? null : word(HOLDS, r['hold'], 'panel thread.hold'),
     otherApp: r['otherApp'] === null ? null : str(r['otherApp'], 'panel thread.otherApp'),
     requests: array(r['requests'], 'panel thread.requests').map(parseRequest),
+    drafts: array(r['drafts'], 'panel thread.drafts').map(parseDraft),
   };
 }
 
@@ -160,7 +289,7 @@ export const IDLE_UNANSWERED_MS = 30_000;
 export type ThreadTerminal = Pick<TerminalSummary, 'id' | 'state' | 'agent'> & { idleSinceMs?: number };
 
 export interface ThreadButton {
-  action: 'answer' | 'send' | 'send_again' | 'close';
+  action: 'answer' | 'send' | 'send_again' | 'close' | 'remove';
   label: string;
 }
 
@@ -183,6 +312,7 @@ const ANSWER: ThreadButton = { action: 'answer', label: 'Answer' };
 const SEND: ThreadButton = { action: 'send', label: 'Send' };
 const SEND_AGAIN: ThreadButton = { action: 'send_again', label: 'Send again' };
 const CLOSE: ThreadButton = { action: 'close', label: 'Drop request' };
+const REMOVE: ThreadButton = { action: 'remove', label: 'Remove' };
 
 function view(
   label: string,
@@ -315,7 +445,7 @@ function onlineView(
   nowMs: number,
 ): RequestView {
   if (request.phase === 'done' || request.phase === 'error' || request.phase === 'closed') {
-    return view(FINISHED_LABEL[request.phase], finishedNote(request), []);
+    return view(FINISHED_LABEL[request.phase], finishedNote(request), request.anchor === null ? [] : [REMOVE]);
   }
   if (request.phase === 'waiting') {
     const question = [...request.messages]
@@ -377,6 +507,10 @@ export interface ThreadChoice {
   instance: string | null;
 }
 
+/** A key for a new comment or request: 32 hex digits. */
+export const newKey = (): string =>
+  [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+
 export interface ThreadEntry {
   thread: PanelThread | null;
   /** By request ID, when that request last changed here. */
@@ -391,6 +525,10 @@ export interface ThreadEntry {
   drafts: Readonly<Record<string, string>>;
   /** The request whose question the box answers, or `null` for a new request. */
   replyTo: DecimalU64 | null;
+  /** Set while the box is on a comment and not on a request. */
+  comment: CommentBox | null;
+  /** What the panel's diff, drawn now, is of; `null` while none is drawn. `change` counts its redraws. */
+  diff: { subject: string | null; change: number } | null;
   /** The box's agent. */
   choice: ThreadChoice | null;
   /** By request ID, the agent of that row. */
@@ -404,6 +542,22 @@ export interface ThreadEntry {
   wantsFocus: boolean;
   /** The request the user's own send stored, until the open list has scrolled to it. */
   scrollTo: DecimalU64 | null;
+  /** The key of the request being asked, kept until the host has it. */
+  askKey: string | null;
+}
+
+/** How lines were picked, which says where the focus goes back to once the box is done. */
+export type PickedBy = 'pointer' | 'key';
+
+/** The box's comment: on lines just picked, or with `id` new text for a saved draft. */
+export interface CommentBox {
+  anchor: DiffAnchor;
+  id: DecimalU64 | null;
+  by: PickedBy;
+  /** Sent with every save of it as a new comment, so that the host stores it once. */
+  key: string;
+  /** The words an edit opened with: left as they are, it changes nothing. */
+  opened?: string;
 }
 
 /** The entry of a panel nothing is known about. */
@@ -416,6 +570,8 @@ export const EMPTY_THREAD_ENTRY: ThreadEntry = {
   order: [],
   drafts: {},
   replyTo: null,
+  comment: null,
+  diff: null,
   choice: null,
   rows: {},
   gone: false,
@@ -423,10 +579,15 @@ export const EMPTY_THREAD_ENTRY: ThreadEntry = {
   error: null,
   wantsFocus: false,
   scrollTo: null,
+  askKey: null,
 };
 
-/** What the box is writing: the answer to a question, or a new request. */
-export const draftTarget = (entry: ThreadEntry): string => entry.replyTo ?? '';
+/** The key of a comment's text among the drafts. */
+export const COMMENT_TARGET = 'comment';
+
+/** What the box is writing: a comment, the answer to a question, or a new request. */
+export const draftTarget = (entry: ThreadEntry): string =>
+  entry.comment !== null ? COMMENT_TARGET : (entry.replyTo ?? '');
 
 export const draftOf = (entry: ThreadEntry): string => entry.drafts[draftTarget(entry)] ?? '';
 
@@ -446,6 +607,16 @@ export interface ThreadSpace {
   lastAgent: TermId | null;
 }
 
+/**
+ * Where a comment's lines are in the diff drawn now. `start` and `end` are there where the lines
+ * are, which may be elsewhere than they were.
+ */
+export interface CommentPlace {
+  at: 'here' | 'moved' | 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated';
+  start?: number;
+  end?: number;
+}
+
 /** What a drawn thread reads and does; the store that holds the entries is the shell's. */
 export interface ThreadControls {
   subscribe: (listener: () => void) => () => void;
@@ -462,6 +633,32 @@ export interface ThreadControls {
   chooseRow: (space: SpaceKey, panel: string, request: DecimalU64, choice: RowChoice) => void;
   send: (space: SpaceKey, panel: string, terminal: TermId | null, expected: ActionSession) => Promise<boolean>;
   act: (space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession) => Promise<boolean>;
+  /** A thread is drawn until the returned call; a box on a comment is then saved as a draft. */
+  mounted: (space: SpaceKey, panel: string, session: () => ActionSession | null) => () => void;
+  /** The box goes to lines just picked in the panel's diff. */
+  pick: (
+    space: SpaceKey, panel: string, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
+    expected: ActionSession | null,
+  ) => void;
+  /** Opens the box on a draft's text. */
+  edit: (space: SpaceKey, panel: string, draft: PanelDraft, choice: ThreadChoice, expected: ActionSession | null) => void;
+  /** Leaves the box's comment, saving its text as a draft, and runs `then` once nothing is lost. */
+  leave: (space: SpaceKey, panel: string, expected: ActionSession | null, then?: () => void) => void;
+  /** Saves the box's comment, and with `send` sends it. */
+  saveComment: (
+    space: SpaceKey, panel: string, expected: ActionSession, send?: { terminal: TermId | null },
+  ) => Promise<boolean>;
+  sendDrafts: (
+    space: SpaceKey, panel: string, ids: readonly DecimalU64[], terminal: TermId | null, expected: ActionSession,
+  ) => Promise<boolean>;
+  /** Where lines come in the diff drawn now, for listing comments in its order. */
+  rank: (space: SpaceKey, panel: string, anchor: DiffAnchor) => number;
+  /** Where the lines are in the diff drawn now; `null` while none is drawn. */
+  place: (space: SpaceKey, panel: string, anchor: DiffAnchor) => CommentPlace | null;
+  /** Has the diff drawn now go to the lines. */
+  goTo: (space: SpaceKey, panel: string, anchor: DiffAnchor) => void;
+  /** Opens the list, if it is closed with its plain requests in `order`, at one of its rows. */
+  showRow: (space: SpaceKey, panel: string, id: DecimalU64, order: readonly DecimalU64[]) => void;
 }
 
 export interface PanelThreads<Store extends ThreadControls = ThreadControls> {
@@ -477,3 +674,40 @@ export const removedName = (panel: string, removal: number): string => `${panel}
 
 /** The panel ID in a name from `removedName`, or the ID given. */
 export const panelOfName = (name: string): string => name.split('\u0000')[0]!;
+
+/** The lines a comment is on, as the box and the list name them. */
+export function linesLabel({ path, side, start, end }: DiffAnchor): string {
+  return `${path}, ${side} ${start === end ? `line ${start}` : `lines ${start}–${end}`}`;
+}
+
+export const sameLines = (a: DiffAnchor, b: DiffAnchor): boolean =>
+  a.path === b.path && a.side === b.side && a.section === b.section && a.start === b.start && a.end === b.end
+  && a.subject?.id === b.subject?.id;
+
+/** The most bytes a path takes once quoted; a comment on a longer one is refused. */
+export const PATH_QUOTED_MAX_BYTES = 1_024;
+
+/** With the brackets, so that nothing in a path reads as one of the markers of the daemon's frame. */
+const UNSEEN = /[\p{Cc}\p{Cf}\u2028\u2029[\]]/u;
+
+/** An `@` an agent program could read as the mention of a file: any but one that goes on a word. */
+const fileMention = (before: string, at: string): boolean => at === '@' && !/^[A-Za-z0-9]$/.test(before);
+
+/** The characters of a name, each as it is typed: what can't be seen is escaped too. */
+export function typedCharacters(name: string): string[] {
+  const characters = [...name];
+  return characters.map((character, index) => {
+    if (character === '"' || character === '\\') return `\\${character}`;
+    if (!UNSEEN.test(character) && !fileMention(characters[index - 1] ?? ' ', character)) {
+      return character;
+    }
+    return Array.from({ length: character.length }, (_, at) =>
+      `\\u${character.charCodeAt(at).toString(16).padStart(4, '0')}`).join('');
+  });
+}
+
+/** A path as a JSON string that also escapes what can't be seen, as the daemon types it. */
+export const quotedPath = (path: string): string => `"${typedCharacters(path).join('')}"`;
+
+export const pathTooLong = (path: string): boolean =>
+  new TextEncoder().encode(quotedPath(path)).length > PATH_QUOTED_MAX_BYTES;

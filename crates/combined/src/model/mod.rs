@@ -81,8 +81,9 @@ pub use terminal::{
     GROUP_KEY_MAX_BYTES,
 };
 pub use thread::{
-    Delivery, PanelPresence, PanelRequest, ReplyKind, RequestOrigin, RequestPhase, Thread,
-    ThreadAgent, ThreadMessage,
+    Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, PanelPresence, PanelRequest,
+    QuotedLine, ReplyKind, RequestOrigin, RequestPhase, Subject, Thread, ThreadAgent,
+    ThreadMessage,
 };
 pub use time::Millis;
 pub use trust_file::{

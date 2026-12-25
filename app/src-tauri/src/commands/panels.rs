@@ -24,7 +24,7 @@ use combine_protocol::{
     PluginPanel, PluginScope, PluginTarget, RecordsJson, RefreshKind, RenderStatus, Renderer,
     ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement,
     ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing,
-    SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat,
+    SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat, Subject,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -132,6 +132,9 @@ pub struct IpcResultAnnouncement {
     /// The IDs of the kept later pages, oldest first; absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub later_pages: Vec<DecimalU64>,
+    /// What the result is of, when it was loaded for a selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Subject>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -159,6 +162,10 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
                 .into_iter()
                 .map(DecimalU64)
                 .collect(),
+            subject: announcement.subject.map(|subject| Subject {
+                id: display_text(&subject.id),
+                label: display_text(&subject.label),
+            }),
         }
     }
 }
@@ -571,6 +578,7 @@ pub enum IpcPanelsEvent {
         space: String,
         panel: String,
         id: Option<DecimalU64>,
+        differs: bool,
     },
     DetailModal {
         host_id: String,
@@ -2016,6 +2024,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_announcement_carries_what_its_result_is_of() {
+        let mut list = plugin_list();
+        let mut announcement = list
+            .panels
+            .remove(0)
+            .plugin
+            .and_then(|plugin| plugin.announcement)
+            .expect("an announcement");
+        let sent = |announcement: &ResultAnnouncement| {
+            serde_json::to_value(IpcResultAnnouncement::from(announcement.clone()))
+                .expect("it serializes")
+        };
+        assert_eq!(sent(&announcement).get("subject"), None);
+        announcement.subject = Some(Box::new(Subject {
+            id: "0123456789abcdef".into(),
+            label: "acme/widgets#12".into(),
+        }));
+        assert_eq!(
+            sent(&announcement)["subject"],
+            serde_json::json!({ "id": "0123456789abcdef", "label": "acme/widgets#12" })
+        );
+    }
+
     fn plugin_list() -> Panels {
         let summary = |id: &str, title: Option<&str>, revision, state, plugin| PanelSummary {
             id: id.to_string(),
@@ -2060,6 +2092,7 @@ mod tests {
                             mark: ResultMark::Current,
                             fresh_publication: true,
                             later_pages: Vec::new(),
+                            subject: None,
                         }),
                         selection_empty: false,
                         failed_generation: None,

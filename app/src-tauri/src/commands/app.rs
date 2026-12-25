@@ -7,8 +7,8 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
 use super::{
-    clipboard, hosts, layout, look, open_url, panels, plugin_management, space_management, spawn,
-    state, terminal_actions, threads,
+    clipboard, hosts, layout, look, open_url, panels, plugin_management, quit, space_management,
+    spawn, state, terminal_actions, threads,
 };
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
@@ -69,11 +69,14 @@ macro_rules! with_commands {
             panels::emit_panel_event,
             panels::report_render,
             threads::send_panel_request,
+            threads::save_panel_draft,
             threads::act_on_panel_thread,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
             terminal_actions::send_prompt,
-            terminal_actions::end_subscription
+            terminal_actions::end_subscription,
+            quit::set_unsent_comments,
+            quit::answer_quit
             $($extra)*
         )
     };
@@ -99,7 +102,16 @@ fn close_streams(app: &AppHandle) {
 pub fn run() {
     // Built apart from the builder, so the runtime is named here rather than inferred.
     type Handler = fn(tauri::ipc::Invoke) -> bool;
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .manage(quit::QuitGuard::default())
+        .plugin(quit::plugin());
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(quit::menu::build)
+        .on_menu_event(quit::menu::on_event)
+        .on_web_content_process_terminate(|webview| {
+            quit::page_crashed(&webview.state::<quit::QuitGuard>(), || webview.reload());
+        });
     #[cfg(feature = "csp-probe")]
     let builder = builder.plugin(super::csp_probe::plugin());
     #[cfg(not(feature = "csp-probe"))]
@@ -143,13 +155,19 @@ pub fn run() {
         })
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Started {
+                webview.state::<quit::QuitGuard>().page_gone();
                 close_streams(webview.app_handle());
             }
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
-                close_streams(window.app_handle());
+        .on_window_event(|window, event| match event {
+            _ if window.label() != "main" => {}
+            WindowEvent::CloseRequested { api, .. } => {
+                if quit::holds(window.app_handle(), quit::Leave::Quit) {
+                    api.prevent_close();
+                }
             }
+            WindowEvent::Destroyed => close_streams(window.app_handle()),
+            _ => {}
         })
         .invoke_handler(handler)
         .build(tauri::generate_context!())
@@ -1162,7 +1180,9 @@ mod tests {
 
     #[test]
     fn panel_thread_invokes_queue_what_the_webview_named() {
-        use combine_protocol::{PanelThreadAction, SendPanelRequest, TermId, ThreadAction};
+        use combine_protocol::{
+            PanelThreadAction, SavePanelDraft, SendPanelRequest, TermId, ThreadAction,
+        };
 
         let contract = ipc_contract();
         // A host ID the handshake accepts, in place of the fixtures' short one.
@@ -1204,6 +1224,7 @@ mod tests {
             let request = match &message {
                 ClientMessage::SendPanelRequest(sent) => sent.request,
                 ClientMessage::PanelThreadAction(sent) => sent.request,
+                ClientMessage::SavePanelDraft(sent) => sent.request,
                 other => panic!("expected a thread message, got {other:?}"),
             };
             assert_eq!(ack, json!(request.0.to_string()), "{fixture}");
@@ -1221,6 +1242,7 @@ mod tests {
                 text: "Rerun\nthe tests".to_string(),
                 terminal: Some(TermId("hc:t8".to_string())),
                 reply_to: None,
+                key: Some("0123456789abcdef0123456789abcdef".to_string()),
             })
         );
         let (request, message) = queued("sendPanelRequest", "answerPanelRequestInvoke");
@@ -1233,6 +1255,7 @@ mod tests {
                 text: "All of them".to_string(),
                 terminal: None,
                 reply_to: Some(9_007_199_254_740_993),
+                key: None,
             })
         );
         let (request, message) = queued("actOnPanelThread", "sendPanelThreadInvoke");
@@ -1246,6 +1269,35 @@ mod tests {
                     requests: vec![9_007_199_254_740_993],
                     terminal: TermId("hc:t8".to_string()),
                 },
+            })
+        );
+        let anchor = |fixture: &str| {
+            serde_json::from_value(contract[fixture]["args"]["anchor"].clone()).expect("an anchor")
+        };
+        let (request, message) = queued("savePanelDraft", "savePanelDraftInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                id: None,
+                anchor: anchor("savePanelDraftInvoke"),
+                text: "Return early\nonly when max is set.".to_string(),
+                key: Some("0123456789abcdef0123456789abcdef".to_string()),
+            })
+        );
+        let (request, message) = queued("savePanelDraft", "editPanelDraftInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                id: Some(9_007_199_254_740_995),
+                anchor: None,
+                text: "Return early.".to_string(),
+                key: None,
             })
         );
         let (request, message) = queued("actOnPanelThread", "closePanelRequestInvoke");

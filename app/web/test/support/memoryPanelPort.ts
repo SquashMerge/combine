@@ -28,7 +28,7 @@ import {
   type SelectionMutation,
   type SelectionReply,
 } from '../../src/model/panels';
-import type { NewPanelRequest, ThreadAction } from '../../src/model/panelThreads';
+import type { NewPanelDraft, NewPanelRequest, StoredThreadEntry, ThreadAction } from '../../src/model/panelThreads';
 import type { ActionSession } from '../../src/model/terminalActions';
 
 type Listener = (event: PanelsEvent) => void;
@@ -136,7 +136,16 @@ export interface ThreadRequestSend {
   hostId: HostId;
   request: NewPanelRequest;
   expected: ActionSession;
-  resolve: (id: DecimalU64) => void;
+  resolve: (id: DecimalU64, differs?: boolean) => void;
+  reject: (error: Error) => void;
+}
+
+export interface ThreadDraftSend {
+  hostId: HostId;
+  draft: NewPanelDraft;
+  expected: ActionSession;
+  /** `differs` answers that it had been sent already with other words. */
+  resolve: (id: DecimalU64, differs?: boolean) => void;
   reject: (error: Error) => void;
 }
 
@@ -160,10 +169,19 @@ export class MemoryPanelPort implements PanelPort {
   selectionError: Error | null = null;
 
   readonly threadRequests: ThreadRequestSend[] = [];
+  readonly threadDrafts: ThreadDraftSend[] = [];
   readonly threadActions: ThreadActionSend[] = [];
 
-  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<DecimalU64> {
-    return new Promise((resolve, reject) => {
+  savePanelDraft(hostId: HostId, draft: NewPanelDraft, expected: ActionSession): Promise<StoredThreadEntry> {
+    return new Promise((done, reject) => {
+      const resolve = (id: DecimalU64, differs = false) => done({ id, differs });
+      this.threadDrafts.push({ hostId, draft, expected, resolve, reject });
+    });
+  }
+
+  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<StoredThreadEntry> {
+    return new Promise((done, reject) => {
+      const resolve = (id: DecimalU64, differs = false) => done({ id, differs });
       this.threadRequests.push({ hostId, request, expected, resolve, reject });
     });
   }

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { type DecimalU64, type TermId } from '../../src/model/ids';
 import {
@@ -10,6 +12,7 @@ import {
   type ThreadTerminal,
   parsePanelThread,
   requestView,
+  quotedPath,
 } from '../../src/model/panelThreads';
 
 const TERMINAL = 'hc:t8' as TermId;
@@ -24,11 +27,11 @@ const agent = (kind: 'reply' | 'question' | 'done' | 'error', text: string, prov
   ({ from: 'agent', text, atMs: 2, kind, by: proven ? AGENT : null });
 
 function request(phase: ThreadPhase, messages: ThreadMessage[], patch: Partial<PanelRequest> = {}): PanelRequest {
-  return { id: '1' as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages, createdMs: 1, updatedMs: 2, ...patch };
+  return { id: '1' as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages, createdMs: 1, updatedMs: 2, anchor: null, ...patch };
 }
 
 function thread(hold: HoldReason | null = null, bound: PanelThread['agent'] = AGENT): PanelThread {
-  return { agent: bound, hold, otherApp: null, requests: [] };
+  return { agent: bound, hold, otherApp: null, requests: [], drafts: [] };
 }
 
 type State = NonNullable<ThreadTerminal['agent']>['state'];
@@ -223,8 +226,16 @@ it('names each button\'s action', () => {
 });
 
 it('reads the program that runs where the agent was', () => {
-  const read = (otherApp: unknown) => parsePanelThread({ agent: null, hold: null, otherApp, requests: [] }).otherApp;
+  const read = (otherApp: unknown) => parsePanelThread({ agent: null, hold: null, otherApp, requests: [], drafts: [] }).otherApp;
   expect([read(null), read(''), read('claude-code')]).toEqual([null, '', 'claude-code']);
   expect(() => read(undefined)).toThrow();
   expect(() => read(1)).toThrow();
+});
+
+it('quotes a path as the daemon types it, so that the limit counts the same bytes', () => {
+  const { paths } = JSON.parse(readFileSync(resolve('test/fixtures/diff-quotes.json'), 'utf8')) as {
+    paths: { path: string; quoted: string }[];
+  };
+  expect(paths.length).toBeGreaterThan(0);
+  for (const { path, quoted } of paths) expect(quotedPath(path)).toBe(quoted);
 });

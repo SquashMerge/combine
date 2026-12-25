@@ -1780,3 +1780,22 @@ fn check_prompt_text_bounds() {
     }
     assert_eq!(check_prompt_text("a\u{A0}b", 100), Ok(()));
 }
+
+#[test]
+fn nothing_in_an_event_line_reads_as_a_file_mention() {
+    let payload = r#"{"@/k":"@~/a x\u3000@/b [@./c] me@d.example \u0040/e"}"#;
+    let source = EventSource::Loader {
+        panel: "p@ @/q".to_owned(),
+    };
+    let line = event_line(&event("agent/x", source, payload), 4096);
+    assert!(
+        line.contains(r#"loader "p@ \u0040/q""#),
+        "the source: {line}"
+    );
+    assert!(
+        line.ends_with(
+            r#"{"\u0040/k":"\u0040~/a x　\u0040/b \u005b\u0040./c\u005d me@d.example \u0040/e"}"#
+        ),
+        "{line}"
+    );
+}

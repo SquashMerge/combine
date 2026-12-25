@@ -14,9 +14,9 @@ use std::fs;
 use std::sync::Arc;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, McpCaller, PanelThread, PanelThreadAction, RequestId,
-    SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
-    ThreadReplyKind,
+    Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, ErrorCode, McpCaller, PanelThread,
+    PanelThreadAction, RequestId, SavePanelDraft, SendPanelRequest, TermId, ThreadAction,
+    ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase, ThreadReplyKind,
 };
 use combined::core::{DeliveryLimits, ResolvedCaller, LAYOUT_FILE};
 use combined::model::{AgentState, AgentStatus, TermGroup};
@@ -30,6 +30,15 @@ use serde_json::{json, Value};
 /// The agent `app` the tests type into, accepted through `extra_verified_apps`.
 const APP: &str = "combinetest";
 const PANEL: &str = "checks";
+
+/// A key of its own for each new comment or request.
+fn new_key() -> String {
+    static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "{:032x}",
+        KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
 
 struct Rig {
     server: PanelServer,
@@ -239,6 +248,7 @@ impl Window {
                 text: text.to_owned(),
                 terminal: terminal.cloned(),
                 reply_to: None,
+                key: Some(new_key()),
             }));
         self.reply(request).unwrap().unwrap()
     }
@@ -257,6 +267,33 @@ impl Window {
                 },
             }));
         self.reply(request).unwrap();
+    }
+
+    /// A new draft that is accepted, and its number.
+    fn draft(&mut self, panel: &str, text: &str) -> u64 {
+        self.requests += 1;
+        let request = self.requests;
+        self.client
+            .send(&ClientMessage::SavePanelDraft(SavePanelDraft {
+                request: RequestId(request),
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+                id: None,
+                anchor: Some(Box::new(Anchor::Diff(DiffAnchor {
+                    path: "a.rs".to_owned(),
+                    side: DiffSide::New,
+                    section: 0,
+                    start: 1,
+                    end: 1,
+                    blob: None,
+                    lines: Vec::new(),
+                    subject: None,
+                    lost: false,
+                }))),
+                text: text.to_owned(),
+                key: Some(new_key()),
+            }));
+        self.reply(request).unwrap().unwrap()
     }
 
     fn close(&mut self, panel: &str, id: u64) {
@@ -741,4 +778,18 @@ fn respond_audits_no_text() {
             ),
         ]
     );
+}
+
+#[test]
+fn a_draft_cant_be_answered() {
+    let rig = rig();
+    let (mut window, ids) = rig.sent(1);
+    let draft = window.draft(PANEL, "not sent yet");
+    let before = window.wait(PANEL, |thread| !thread.drafts.is_empty());
+    let mut wire = rig.channel(&rig.term);
+    for requests in [vec![draft], vec![ids[0], draft]] {
+        let answered = refused(&mut wire, PANEL, &requests, "done");
+        assert_eq!(answered.code(), "unknown_request");
+    }
+    assert_eq!(rig.thread(PANEL), before);
 }

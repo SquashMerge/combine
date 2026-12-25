@@ -363,7 +363,7 @@ describe('RecordsModal requests', () => {
   const asked = (id: string, phase: PanelRequest['phase']): PanelRequest => ({
     id: id as DecimalU64, origin: 'user', reached: true, phase, progress: null,
     messages: [{ from: 'user', text: `request ${id}`, atMs: 1, queuedMs: 1, delivery: 'sent' }],
-    createdMs: Number(id), updatedMs: Number(id),
+    createdMs: Number(id), updatedMs: Number(id), anchor: null,
   });
 
   function mountWithThreads() {
@@ -389,7 +389,7 @@ describe('RecordsModal requests', () => {
     const push = (requests: PanelRequest[]) =>
       act(() => store.receive({
         kind: 'thread', hostId: HOST, nativeSession: '1' as DecimalU64, space: '/work', panel: 'rec',
-        thread: { agent: null, hold: null, otherApp: null, requests },
+        thread: { agent: null, hold: null, otherApp: null, requests, drafts: [] },
       }));
     return { outside, onClose, push, unmount: () => { view.unmount(); outside.remove(); } };
   }

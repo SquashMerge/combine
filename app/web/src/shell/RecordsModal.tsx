@@ -7,6 +7,8 @@ import type { JsonObject } from '../model/records';
 import { DataPanel } from '../panels/DataPanel';
 import { RemovedText, RequestThread, useThreadEntry } from '../panels/RequestThread';
 import { useGlobalShortcut } from './useGlobalShortcut';
+import { droppedBy } from './ConfirmClosePanel';
+import { unsentComments } from './usePanelThreads';
 import { type ShellThreads, sendHint } from './usePanelThreads';
 
 /** What Tab can stop on: the drawn panel's controls (a table's filter, a log's scroller) and the buttons. */
@@ -88,10 +90,11 @@ export function RecordsModal({
   const [shown, setShown] = useState<DecimalU64 | null>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const spaceKey = useMemo(() => ({ hostId, path: space }), [hostId, space]);
-  const unfinished = useThreadEntry(threads, spaceKey, panel.id).thread?.requests.filter(isUnfinished).length ?? 0;
-  // Close asks once, in the footer, while there are requests it would drop.
+  const entry = useThreadEntry(threads, spaceKey, panel.id);
+  const lost = droppedBy(entry.thread?.requests.filter(isUnfinished).length ?? 0, unsentComments(entry));
+  // Close asks once, in the footer, while there is something it would drop.
   const [closing, setClosing] = useState(false);
-  const asking = closing && unfinished > 0;
+  const asking = closing && lost !== null;
   const closeButton = useRef<HTMLButtonElement>(null);
   const keepButton = useRef<HTMLButtonElement>(null);
   const focusAfter = useRef<'keep' | 'close' | null>(null);
@@ -101,7 +104,7 @@ export function RecordsModal({
     else return;
     focusAfter.current = null;
   }, [asking]);
-  if (closing && unfinished === 0) setClosing(false);
+  if (closing && lost === null) setClosing(false);
   // Where the focus was before it entered the modal: the element focused when the modal opened,
   // replaced by the element the focus last came in from.
   const cameFrom = useRef<Element | null>(null);
@@ -212,7 +215,7 @@ export function RecordsModal({
           )}
           {asking && (
             <span className="records-modal-error" role="status">
-              Closing also drops {unfinished} unfinished {unfinished === 1 ? 'request' : 'requests'}
+              Closing also drops {lost}
             </span>
           )}
           {asking ? (
@@ -273,7 +276,7 @@ export function RecordsModal({
                 aria-disabled={busy ? 'true' : undefined}
                 onClick={(event) => {
                   if (busy) return;
-                  if (unfinished === 0) {
+                  if (lost === null) {
                     byUser.current = true;
                     onClose(shown ?? panel.revision);
                     return;
