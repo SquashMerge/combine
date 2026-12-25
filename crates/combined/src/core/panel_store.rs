@@ -927,6 +927,9 @@ struct SpaceState {
     relist_at: Option<Millis>,
     relist_debounce: Option<(Millis, Millis)>,
     folders: BTreeMap<String, FolderState>,
+    /// The panel folders the last listing found, less those deleted since. A folder isn't kept
+    /// as empty or as not read unless it is one of these: its read may come after it went.
+    on_disk: BTreeSet<String>,
     records: BTreeMap<String, Record>,
     selection_incarnation: u64,
     /// Typed observations survive shadow release and partial omission, independently of
@@ -961,6 +964,7 @@ impl SpaceState {
             relist_at: None,
             relist_debounce: None,
             folders: BTreeMap::new(),
+            on_disk: BTreeSet::new(),
             records: BTreeMap::new(),
             selection_incarnation: 0,
             selection_symlinks: BTreeSet::new(),
@@ -1751,6 +1755,10 @@ impl SpaceState {
         if self.scratch_held(id) {
             let symlink = self.shadow_symlink(id);
             self.shadow(id, symlink);
+            if !self.on_disk.contains(id) {
+                // The change may be that the folder went.
+                self.list(out);
+            }
             return;
         }
         match self.folders.get(id).copied() {
@@ -1765,8 +1773,26 @@ impl SpaceState {
         }
     }
 
+    /// A folder no listing found isn't noted as not read in a full space: it may be gone, so the
+    /// space is listed instead.
     fn first_sight(&mut self, out: &mut Out, id: &str) {
-        self.admit_folder(out, id, self.count());
+        let held = self.count();
+        if held < MAX_PANELS || self.on_disk.contains(id) {
+            self.admit_folder(out, id, held);
+        } else {
+            self.folders.remove(id);
+            self.list(out);
+        }
+    }
+
+    /// Asks for a listing, unless one is about to start.
+    fn list(&self, out: &mut Out) {
+        let list = PanelEffect::ListWorkspace {
+            space: self.id.clone(),
+        };
+        if !out.effects.contains(&list) {
+            out.effects.push(list);
+        }
     }
 
     /// A folder the store doesn't read yet becomes `Reading` while the space holds fewer than
@@ -1915,11 +1941,12 @@ impl SpaceState {
                 self.debounce.remove(id);
                 self.reread_at.remove(id);
                 self.deferred.remove(id);
-                self.folders.insert(id.to_owned(), FolderState::Empty);
+                // The folder isn't known any more, so the listing has it read if it is still
+                // there: files may have been written again since they were deleted (#487).
+                self.folders.remove(id);
+                self.on_disk.remove(id);
                 self.skipped.remove(id);
-                out.effects.push(PanelEffect::ListWorkspace {
-                    space: self.id.clone(),
-                });
+                self.list(out);
             }
             SaveEnd::Conflict { .. } => {
                 if take(&mut rec.selection_delete_symlink) {
@@ -2050,10 +2077,10 @@ impl SpaceState {
     }
 
     /// The folder no longer offers a panel: a record of it leaves the space, remembered as
-    /// removed. Whether there was one.
+    /// removed. Whether there was one. A change that still waits to settle is kept: it can be
+    /// newer than the read that found no panel (#487).
     fn drop_persistent(&mut self, out: &mut Out, id: &str) -> bool {
         self.reading.remove(id);
-        self.debounce.remove(id);
         self.reread_at.remove(id);
         self.deferred.remove(id);
         let Some(rec) = self.records.remove(id) else {
@@ -2071,11 +2098,13 @@ impl SpaceState {
         self.skipped.remove(id);
         if self.drop_persistent(out, id) {
             self.selection_symlinks.remove(id);
-            out.effects.push(PanelEffect::ListWorkspace {
-                space: self.id.clone(),
-            });
+            self.list(out);
         }
-        self.folders.insert(id.to_owned(), FolderState::Empty);
+        if self.on_disk.contains(id) {
+            self.folders.insert(id.to_owned(), FolderState::Empty);
+        } else {
+            self.folders.remove(id);
+        }
     }
 
     /// `panel.json` can't be used: invalid, or too large.
@@ -2439,6 +2468,7 @@ impl SpaceState {
             .collect();
         names.sort_by(|a, b| a.0.cmp(&b.0));
         let listed: BTreeSet<String> = names.iter().map(|(name, _)| name.clone()).collect();
+        self.on_disk.clone_from(&listed);
         let complete = !truncated
             && names
                 .iter()
