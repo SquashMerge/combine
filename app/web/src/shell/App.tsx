@@ -2659,8 +2659,9 @@ export function App({
     );
   }, [snapshot, selected, layout.layoutSession, layout.snapshot, layout.error]);
 
-  const showFields = useCallback((_space: SpaceKey, panel: string) => {
-    showActiveRecord(document.querySelector(`.tile-body > .data-panel[data-panel-id="${CSS.escape(panel)}"]`));
+  const showFields = useCallback((space: SpaceKey, panel: string) => {
+    const shown = showActiveRecord(document.querySelector(`.tile-body > .data-panel[data-panel-id="${CSS.escape(panel)}"]`));
+    setTabNotice(shown ? null : { space: spaceKeyId(space), text: 'The panel shows no record now.' });
   }, []);
   const palettePanels = useMemo<PalettePanels | null>(() => {
     if (selected === null || shownLayout === null || shownLayoutTab === null) return null;

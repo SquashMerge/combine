@@ -62,8 +62,11 @@
  * scrolling doesn't move the sheet, which stands on it. `--sheet-room` is the height of the content in sight.
  */
 .record-sheet-layer {
-  position: relative;
-  z-index: 3;
+  /* In a popup whose body scrolls, the lower edge is that of the part in sight. */
+  position: sticky;
+  bottom: 0;
+  /* Over a table's head, under its popovers. */
+  z-index: 1;
   flex: none;
   height: 0;
 }

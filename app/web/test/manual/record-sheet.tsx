@@ -1,7 +1,8 @@
 /**
- * All fields of a record in a real layout engine: `?view=table`, `diffs`, `detail`, `rows` or `log`, `&light`, `&open` for
+ * All fields of a record in a real layout engine: `?view=table`, `diffs`, `detail`, `rows` or `log`, `popup` for the detail popup of a pull request with a comment that isn't sent (`&single` without its diff), `&light`, `&open` for
  * the second row's sheet, and `&menu`. Real keys and clicks can be sent to it, which jsdom has none of.
  */
+import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../../src/shell/fonts';
 import '../../src/shell/tokens.css';
@@ -10,14 +11,45 @@ import diffKind from '../../../../crates/combined/src/core/kinds/diff.json';
 import detailKind from '../../../../crates/combined/src/core/kinds/issue-detail.json';
 import listKind from '../../../../crates/combined/src/core/kinds/issue-list.json';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { PanelEntry } from '../../src/model/panels';
+import type { DetailView, PanelEntry } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DataPanel } from '../../src/panels/DataPanel';
 import { showActiveRecord } from '../../src/panels/RecordSheet';
+import { DetailModal } from '../../src/shell/DetailModal';
+import { DetailCommentStore } from '../../src/shell/useDetailComments';
 import { files } from '../support/diffPanel';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { MemoryPromptPort } from '../support/memoryPromptPort';
 
 const query = new URLSearchParams(location.search);
+/** An issue with many comments, which the popup scrolls as a whole, and a list of diffs. */
+class PopupPort extends MemoryPanelPort {
+  override async fetchResult(_host: HostId, space: string, panel: string, resultId: DecimalU64) {
+    const diff = panel.endsWith('1');
+    const list = diff ? SCENES.diffs.records : [{ ...DETAIL, comments_total: 30,
+      comments: Array.from({ length: 30 }, (_, at) => ({ author: 'grace', created_at: '2026-12-21T10:00:00Z', body_markdown: `Seen here as well, for the ${at + 1}. time.` })) }];
+    return { space, panel, resultId, descriptorHash: 'h', kindHash: `${diff ? 'cd' : 'ab'}`.repeat(32),
+      descriptor: parseDescriptor({ record_type: diff ? diffKind.record : detailKind.record })!,
+      result: parseResult({ records: list })!, appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64 };
+  }
+  override async fetchKind(_host: HostId, hash: string) { return (hash.startsWith('cd') ? diffKind : detailKind) as unknown as JsonObject; }
+}
+
+function Popup() {
+  const [open, setOpen] = useState(true);
+  const [popupPort] = useState(() => new PopupPort());
+  const [store] = useState(() => new DetailCommentStore(new MemoryPromptPort()));
+  const [views] = useState((): DetailView[] => [detailKind.record, diffKind.record].slice(0, query.has('single') ? 1 : 2).map((recordType, at) => ({
+    panel: `@detail/2/${at}`, title: at === 0 ? 'Issue' : 'Diff', error: null, state: 'validated',
+    plugin: { reference: `acme@1/v${at}`, kind: { id: `acme/v${at}`, hash: (at === 0 ? 'ab' : 'cd').repeat(32) }, manifestHash: 'm', refresh: { policy: 'manual', intervalSecs: null },
+      announcement: { resultId: `${at + 1}` as DecimalU64, generation: '1' as DecimalU64, targetGeneration: '1' as DecimalU64, descriptorHash: 'h', recordType, bytes: 9, records: 1,
+        errors: 0, recordsCapped: false, asOfMs: Date.now(), finishedMs: Date.now(), mark: 'current', subject: { id: 'pr/12', label: 'acme/widgets#12' } } },
+  })));
+  return open ? <DetailModal scope={{ hostId: 'h' as HostId, space: '/work', nativeSession: '1' as DecimalU64 }} views={views} port={popupPort}
+    claim={() => true} onClose={() => setOpen(false)} comments={{ store, space: () => ({ terminals: [], agents: [],
+      session: { connectionNumber: '1' as DecimalU64, instance: 'c' }, instance: 'c', lastAgent: null }) }} /> : <p>The popup is closed.</p>;
+}
+
 const NAMES = ['Export stops at the first empty row', 'Dark theme keeps the old accent after a restart', 'Search ignores accents in titles',
   'Undo after a paste restores the wrong selection', 'Tooltips cover the button they describe', 'Slow start with many workspaces'];
 const issue = (id: number): JsonObject => ({
@@ -38,7 +70,7 @@ const SCENES = {
     at: new Date(Date.UTC(2026, 11, 20, 9, 0, at)).toISOString(), level: at % 17 === 0 ? 'warn' : 'info', source: 'worker-2',
     text: `Imported file ${at + 1} of 200`, ext: { acme: { pid: 4100 + at, duration_ms: at * 3 } } })) },
 };
-const { kind, type, records } = SCENES[(query.get('view') ?? 'table') as keyof typeof SCENES] as { kind: { record: string } | null; type?: string; records: JsonObject[] };
+const { kind, type, records } = (SCENES[query.get('view') as keyof typeof SCENES] ?? SCENES.table) as { kind: { record: string } | null; type?: string; records: JsonObject[] };
 const recordType = kind?.record ?? type!;
 
 if (query.has('light')) {
@@ -61,6 +93,12 @@ const log: string[] = [];
 Object.assign(window, { log, port });
 for (const type of ['click', 'keydown', 'contextmenu']) {
   document.addEventListener(type, (event) => log.push(`${type}${event.defaultPrevented ? '!' : ''}`));
+}
+if (query.get('view') === 'popup') {
+  createRoot(document.getElementById('root')!).render(<Popup />);
+  await pause(900);
+  document.body.dataset.ready = 'true';
+  await new Promise(() => {});
 }
 createRoot(document.getElementById('root')!).render(
   <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--surface)' }}>

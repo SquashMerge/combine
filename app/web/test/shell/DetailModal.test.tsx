@@ -841,6 +841,35 @@ it('188: Cmd+I shows all of the record from anywhere in the popup, and Escape cl
   heading.blur();
   press('Escape');
   expect([sheet(), modal.close.mock.calls.length]).toEqual([null, 0]);
+  // So is it opened after a click on the popup's text, which takes no focus.
+  press('i', { metaKey: true });
+  expect(sheet()).not.toBeNull();
+  press('i', { metaKey: true });
+  expect(sheet()).toBeNull();
   press('Escape');
   expect(modal.close).toHaveBeenCalledTimes(1);
+});
+
+it('188: the sheet takes the part of a long detail that is in sight, and follows its scroll', async () => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  const source = view(0, 'issue-detail', 'combine/issue_detail@1');
+  const modal = renderModal([source]);
+  await modal.draw(source, 'issue-detail', [{ issue, body_markdown: '', comments: [] }]);
+  await waitFor(() => expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn'));
+  const body = screen.getByTestId('detail-body');
+  body.style.overflowY = 'auto';
+  const rect = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this === body) return new DOMRect(0, 100, 800, 600);
+    if (this.matches('.data-panel')) return new DOMRect(0, 100 - body.scrollTop, 800, 2_500);
+    return this.matches('.data-panel-content') ? new DOMRect(0, 130 - body.scrollTop, 800, 2_470) : rect.call(this);
+  });
+  fireEvent.keyDown(document.activeElement!, { key: 'i', metaKey: true });
+  const room = () => document.querySelector<HTMLElement>('.record-sheet-layer')!.style.getPropertyValue('--sheet-room');
+  expect(room()).toBe('570px');
+  for (const [top, left] of [[900, '600px'], [2_300, '200px']] as const) {
+    body.scrollTop = top;
+    fireEvent.scroll(body);
+    expect(room()).toBe(left);
+  }
 });

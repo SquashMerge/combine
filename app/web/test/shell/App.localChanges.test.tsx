@@ -276,4 +276,13 @@ it('188: all fields of a changed file, by Cmd+I and from the palette', async () 
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'all fields' } });
   press('Enter');
   expect([screen.queryByRole('combobox'), sheet()!.getAttribute('aria-label'), document.activeElement]).toEqual([null, 'src/file-1.ts', row(1)]);
+  press('Escape');
+
+  // The palette can't know that nothing is left to show.
+  await app.publish(changesAnnouncement('20'), []);
+  fireEvent.keyDown(window, { key: 'k', metaKey: true });
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'all fields' } });
+  press('Enter');
+  expect(sheet()).toBeNull();
+  expect(screen.getByText('The panel shows no record now.')).toBeTruthy();
 });

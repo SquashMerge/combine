@@ -265,6 +265,60 @@ describe('10: right-click', () => {
     expect(menu()).toBeNull();
   });
 
+  it('a double click is one press, whose second half reaches nothing underneath', async () => {
+    await mount(LIST, items(1, 2, 3));
+    const clicked = vi.fn();
+    section().addEventListener('click', clicked);
+    /** The second half lands on what is there once the first has closed the menu or the sheet. */
+    const double = async (on: HTMLElement) => {
+      await act(async () => { fireEvent.mouseDown(on, { detail: 1 }); fireEvent.click(on, { detail: 1 }); });
+      expect(fireEvent.mouseDown(row('/2'), { detail: 2 })).toBe(false);
+      fireEvent.click(row('/2'), { detail: 2 });
+    };
+    fireEvent.contextMenu(row('/1'), { button: 2 });
+    await double(item('Show all fields'));
+    expect(shows('hidden')).toBe('secret 2');
+    await double(button('Close'));
+    fireEvent.contextMenu(row('/1'), { button: 2 });
+    await double(item('Copy as JSON'));
+    expect([sheet(), menu(), clicked.mock.calls.length]).toEqual([null, null, 0]);
+    fireEvent.mouseDown(row('/2'), { detail: 1 });
+    fireEvent.click(row('/2'), { detail: 1 });
+    expect(clicked).toHaveBeenCalledTimes(1);
+  });
+
+  it('by key judges the selection as it is then, and opens at the row', async () => {
+    await mount(LIST, items(1, 2));
+    const at = row('/1');
+    focus(at);
+    vi.spyOn(at, 'getBoundingClientRect').mockReturnValue(new DOMRect(50, 200, 300, 28));
+    const byKey = () => {
+      press('F10', { shiftKey: true }, at);
+      return fireEvent.contextMenu(at, { button: 0, clientX: 0, clientY: 0 });
+    };
+    // A press on selected text, whose selection is gone since.
+    getSelection()!.selectAllChildren(at);
+    fireEvent.mouseDown(at, { button: 2 });
+    expect(fireEvent.contextMenu(at, { button: 2 })).toBe(true);
+    getSelection()!.removeAllRanges();
+    expect([byKey(), menu()!.style.left, menu()!.style.top]).toEqual([false, '78px', '228px']);
+    // No click of a mouse is waited for.
+    const clicked = vi.fn();
+    at.addEventListener('click', clicked);
+    press('Escape');
+    fireEvent.click(at, { ctrlKey: true });
+    expect(clicked).toHaveBeenCalledTimes(1);
+    // Text selected by dragging stays, with the webview's menu for it.
+    fireEvent.mouseDown(at, { button: 0 });
+    getSelection()!.selectAllChildren(at);
+    expect([byKey(), menu(), getSelection()!.isCollapsed]).toEqual([true, null, false]);
+    // So does it after a right press whose menu something else took.
+    getSelection()!.removeAllRanges();
+    fireEvent.mouseDown(at, { button: 2 });
+    getSelection()!.selectAllChildren(at);
+    expect(byKey()).toBe(true);
+  });
+
   it('with Ctrl isn’t a click on the row as well', async () => {
     await mount(LIST, items(1, 2));
     const clicked = vi.fn();
@@ -436,14 +490,14 @@ describe('14: newer records', () => {
 
 describe('16: where it is', () => {
   /** The panel's box; the row with the focus is at `line`. */
-  let at: { width: number; line: number };
-  const place = (width: number, line: number) => { at = { width, line }; };
+  let at: { width: number; line: number; height: number };
+  const place = (width: number, line: number, height = 28) => { at = { width, line, height }; };
   beforeEach(() => {
     const rect = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       if (this.matches('.data-panel')) return new DOMRect(0, 100, at.width, 400);
       if (this.matches('.data-panel-content')) return new DOMRect(0, 130, at.width, 370);
-      return this.matches('[data-view-at]') ? new DOMRect(0, at.line, at.width, 28) : rect.call(this);
+      return this.matches('[data-view-at]') ? new DOMRect(0, at.line, at.width, at.height) : rect.call(this);
     });
     place(700, 140);
   });
@@ -463,6 +517,18 @@ describe('16: where it is', () => {
     expect([seen(640, 400), seen(639, 140), seen(639, 400), seen(639, 299), seen(639, 303)].map(([at]) => at)).toEqual(
       ['right', 'bottom', 'top', 'bottom', 'top'],
     );
+  });
+
+  it('covers the smaller part of a tall row, and not the first line of a very tall one', async () => {
+    await mount(LIST, items(1, 2));
+    // The middle of the content is at 315.
+    for (const [line, height, placed] of [[260, 96, 'bottom'], [280, 96, 'top'], [240, 300, 'bottom']] as const) {
+      place(500, line, height);
+      focus(row('/0'));
+      showFields();
+      expect(layer().dataset.placed).toBe(placed);
+      showFields();
+    }
   });
 
   it('moves out of the way of the next row, and with the panel’s width', async () => {
@@ -522,6 +588,45 @@ describe('17, 18: the panel', () => {
     act(() => showActiveRecord(section()));
     expect(shows('hidden')).toBe('secret 2');
     act(() => showActiveRecord(null));
+  });
+
+  it('is asked for an active row that is scrolled out of sight, and says when there is none', async () => {
+    for (const view of [LIST, TABLE]) {
+      const panel = await mount(view, items(...Array.from({ length: 400 }, (_, at) => at)));
+      focus(row('/1'));
+      focus(screen.getByLabelText('Elsewhere'));
+      const scroller = section().querySelector<HTMLElement>('[data-testid="view-list"], .records-scroller')!;
+      scroller.scrollTop = 6_000;
+      fireEvent.scroll(scroller);
+      act(() => { expect(showActiveRecord(section())).toBe(true); });
+      expect(shows('hidden')).toBe('secret 1');
+      press('Escape', {}, sheet()!);
+      if (view === TABLE) {
+        fireEvent.input(section().querySelector('input')!, { target: { value: 'no such row' } });
+        await waitFor(() => expect(section().querySelector('[data-view-at]')).toBeNull());
+        act(() => { expect(showActiveRecord(section())).toBe(false); });
+        expect(sheet()).toBeNull();
+      }
+      panel.unmount();
+      forgetPanelView(HOST, '/work', 'p');
+    }
+  });
+
+  it('lets a table’s popover go first on Escape, wherever the focus is', async () => {
+    await mount(TABLE, items(1, 2));
+    for (const place of [() => row('/0'), () => section(), () => null]) {
+      focus(row('/0'));
+      if (sheet() === null) showFields();
+      fireEvent.click(within(section()).getByRole('button', { name: 'Columns' }));
+      expect(section().querySelector('.records-popover')).not.toBeNull();
+      act(() => (document.activeElement as HTMLElement).blur());
+      if (section().querySelector('.records-popover') === null) fireEvent.click(within(section()).getByRole('button', { name: 'Columns' }));
+      act(() => (document.activeElement as HTMLElement).blur());
+      press('Escape', {}, place() ?? document.body);
+      expect([section().querySelector('.records-popover'), sheet() === null]).toEqual([null, false]);
+    }
+    press('Escape', {}, document.body);
+    expect(sheet()).toBeNull();
   });
 
   it('is asked for the outer row’s record, though a list inside another row has an active row too', async () => {

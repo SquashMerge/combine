@@ -8,6 +8,7 @@ import { type ShownRecord, findRecord, recordAt, recordName } from '../model/rec
 import type { JsonObject } from '../model/records';
 import { type PlainRecords, plainRecords } from '../renderers/records/plainRecords';
 import { focusGivenBack, viewElementIsLive } from '../renderers/view/viewEvents';
+import { ignoreDoubleClick } from './doubleClick';
 import { RecordFields } from './RecordFields';
 import { attachRenderedLinks } from './renderedLinks';
 
@@ -24,20 +25,30 @@ export interface SheetRecords {
   log?: PlainRecords['log'];
 }
 
-const openers = new WeakMap<Element, () => void>();
+const openers = new WeakMap<Element, () => boolean>();
 
-/** Shows all fields of the record that is active in a data panel, given its `.data-panel` element. */
-export function showActiveRecord(panel: Element | null): void {
-  if (panel !== null) openers.get(panel)?.();
+/** Shows all fields of the record that is active in a data panel, given its `.data-panel` element. False when there is none. */
+export function showActiveRecord(panel: Element | null): boolean {
+  return panel !== null && openers.get(panel)?.() === true;
 }
 
 const rowOf = (element: Element | null): HTMLElement | null => element?.closest<HTMLElement>('[data-view-at], .records-log-line') ?? null;
 /** The record of the result a row belongs to: `/3` and `/3/comments/1` are both of record 3. */
 const indexOf = (row: HTMLElement): number => row.matches('.records-log-line') ? [...row.parentElement!.children].indexOf(row) : Number(/^\/(\d+)(?:\/|$)/.exec(row.dataset['viewAt'] ?? '')?.[1] ?? Number.NaN);
 
-/** What takes typed keys or a menu of its own inside a panel. */
+/** No dialog is over a panel or a popup, for a key that nothing with the focus gets. */
+const isOnTop = (scope: Element): boolean => {
+  const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
+  return (dialogs[dialogs.length - 1] ?? scope) === scope;
+};
+
+/** A popup's question has all of the popup's keys until it is answered. */
+const asks = (scope: Element): boolean => scope.querySelector('[data-own-keys="all"]') !== null;
+
+/** What takes typed keys or a menu of its own inside a panel or a popup. */
 const keepsKeys = (element: Element, scope: Element): boolean => {
-  const own = element.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]');
+  if (asks(scope)) return true;
+  const own = element.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"], [data-own-keys]');
   return own !== null && own !== scope && scope.contains(own);
 };
 
@@ -146,6 +157,8 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
   /** Gives the focus back to where the reader was, else to the record's row, else to the panel. */
   const giveBack = useCallback(() => {
     const root = scope();
+    // A popup's panel takes no focus, nor does the popup itself: its title does.
+    const title = document.getElementById(root?.getAttribute('aria-labelledby') ?? '');
     const rows = [...panel.current?.querySelectorAll<HTMLElement>('[data-view-at]') ?? []];
     const last = place.current;
     const row = last === null ? null : rowOf(last);
@@ -153,6 +166,8 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
       ...(last !== null && (row === null || indexOf(row) === index.current) ? [last] : []),
       ...rows.filter((each) => indexOf(each) === index.current),
       panel.current,
+      root,
+      title,
     ];
     for (const target of targets) {
       if (target == null || !viewElementIsLive(target)) continue;
@@ -167,8 +182,11 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
     openers.set(element, () => {
       const rows = [...element.querySelectorAll<HTMLElement>('[data-view-at]')].filter(viewElementIsLive);
       const last = place.current === null ? null : rowOf(place.current);
+      // A table and a list keep their active row drawn, also out of sight.
       const at = recordOf(last !== null && rows.includes(last) ? last : rows.find((row) => row.tabIndex === 0) ?? null);
-      if (at !== null) open(at);
+      if (at === null) return false;
+      open(at);
+      return true;
     });
     // On the document and before every other: one Escape closes the sheet and does nothing else.
     const escape = (event: KeyboardEvent) => {
@@ -176,10 +194,10 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
       const root = scope();
       if (event.key !== 'Escape' || latest.current.sheet === null || event.isComposing || event.keyCode === 229
         || root === null || !viewElementIsLive(element)) return;
-      const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
-      const here = target === document.body ? (dialogs[dialogs.length - 1] ?? element) === root
+      const here = target === document.body ? isOnTop(root) && !asks(root)
         : (root.contains(target) || layer.current?.contains(target) === true) && !keepsKeys(target, root);
-      if (!here) return;
+      // A table's popover that is open came after the sheet.
+      if (!here || element.querySelector('.records-popover') !== null) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!event.repeat) setSheet(null);
@@ -187,9 +205,11 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
     const key = (event: KeyboardEvent) => {
       const target = event.target as Element;
       const root = scope();
+      if (!isShowFields(event) || root === null || !viewElementIsLive(element)) return;
+      // A popup's text takes no focus, so after a click on it the focus is nowhere.
+      const nowhere = target === document.body && root !== element && isOnTop(root) && !asks(root);
       const inSheet = layer.current?.contains(target) === true;
-      if (!isShowFields(event) || root === null || !viewElementIsLive(element)
-        || !(inSheet || root.contains(target)) || keepsKeys(target, root)) return;
+      if (!nowhere && (!(inSheet || root.contains(target)) || keepsKeys(target, root))) return;
       const at = recordOf(target);
       if (latest.current.sheet === null && at === null) return;
       event.preventDefault();
@@ -226,20 +246,24 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
     };
     // The webview selects the word under a right-click before it asks for a menu, so what the user had
     // selected is known only as the button goes down.
-    let selected = false;
+    // null when the menu is asked for by key, which finds the selection as it is.
+    let selected: boolean | null = null;
     const pressed = (event: MouseEvent) => { selected = isSelected(event.target as Element); };
+    const typed = () => { selected = null; };
     const context = (event: MouseEvent) => {
       const target = event.target as Element;
       const row = rowOf(target);
-      if (row === null || !viewElementIsLive(row) || target.closest(KEEPS_MENU) !== null || selected) return;
+      if (row === null || !viewElementIsLive(row) || target.closest(KEEPS_MENU) !== null || (selected ?? isSelected(target))) return;
       const at = recordOf(row);
       if (at === null) return;
       event.preventDefault();
       document.getSelection()?.removeAllRanges();
       // The row the menu is for is the one the reader comes back to, as after a click.
       if (!row.contains(document.activeElement)) row.focus({ preventScroll: true });
-      setMenu({ at, x: event.clientX, y: event.clientY });
-      if (event.button === 0) dropClick();
+      // By key it has no point of its own, so it opens at the row.
+      const box = event.clientX === 0 && event.clientY === 0 ? row.getBoundingClientRect() : null;
+      setMenu({ at, x: box === null ? event.clientX : box.left + LINE, y: box === null ? event.clientY : box.top + Math.min(box.height, LINE) });
+      if (event.button === 0 && event.ctrlKey) dropClick();
     };
     document.addEventListener('keydown', escape, true);
     document.addEventListener('keydown', key);
@@ -247,6 +271,7 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
     for (const type of ['keydown', 'mousedown']) element.addEventListener(type, acts, true);
     element.addEventListener('click', clicked, true);
     element.addEventListener('mousedown', pressed, true);
+    element.addEventListener('keydown', typed, true);
     element.addEventListener('contextmenu', context);
     return () => {
       openers.delete(element);
@@ -256,6 +281,7 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
       for (const type of ['keydown', 'mousedown']) element.removeEventListener(type, acts, true);
       element.removeEventListener('click', clicked, true);
       element.removeEventListener('mousedown', pressed, true);
+      element.removeEventListener('keydown', typed, true);
       element.removeEventListener('contextmenu', context);
     };
   }, [open, panel, recordOf, scope]);
@@ -301,6 +327,12 @@ function dropClick(): void {
   window.addEventListener('mousedown', drop, true);
 }
 
+/** What scrolls a panel as a whole: the body of a detail popup. */
+const frameOf = (panel: Element): Element | null => {
+  const parent = panel.parentElement;
+  return parent !== null && ['auto', 'scroll'].includes(getComputedStyle(parent).overflowY) ? parent : null;
+};
+
 interface Box {
   wide: boolean;
   height: number;
@@ -325,30 +357,43 @@ function Sheet({ at, recordType, opening, step, gone, panel, layer, place, nowMs
   const [box, setBox] = useState<Box | null>(null);
   const [copied, setCopied] = useState<{ record: JsonObject; said: string } | null>(null);
 
-  const measure = useCallback(() => {
+  const measure = useCallback((stays = false) => {
     const element = panel.current;
     if (element === null) return;
-    const outer = element.getBoundingClientRect();
+    // A panel as high as its content is scrolled by the popup's body, and only a part of it is in sight.
+    const whole = element.getBoundingClientRect();
+    const frame = frameOf(element)?.getBoundingClientRect() ?? whole;
+    const outer = { width: whole.width, top: Math.max(whole.top, frame.top), bottom: Math.min(whole.bottom, frame.bottom) };
     const content = element.querySelector(':scope > .data-panel-content:not([hidden])')?.getBoundingClientRect();
     const start = Math.min(Math.max(outer.top, content?.top ?? outer.top), outer.bottom);
     const height = outer.bottom - start;
     const wide = outer.width >= WIDE;
     const at = rowOf(place.current) !== null ? place.current : element.querySelector('.records-log-line[aria-current]');
     const line = at?.getBoundingClientRect() ?? null;
-    // The sheet takes one half, and the row is in the half its first line is mostly in.
-    const top = !wide && line !== null && line.top + Math.min(line.height, LINE) / 2 > start + height / 2;
-    setBox((before) => before?.wide === wide && before.height === height && before.top === top ? before : { wide, height, top });
+    // The sheet takes the half with less of the row in it, or of the first line of one higher than a half.
+    const top = !wide && line !== null && line.top + (line.height > height / 2 ? LINE : line.height) / 2 > start + height / 2;
+    setBox((before) => {
+      const next = { wide, height, top: stays && before !== null ? before.top : top };
+      return before?.wide === wide && before.height === height && before.top === next.top ? before : next;
+    });
   }, [panel, place]);
-  useLayoutEffect(measure, [measure, opening]);
+  useLayoutEffect(() => measure(), [measure, opening]);
   useEffect(() => {
     const element = panel.current;
     if (element === null) return;
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => measure());
+    const resized = () => measure();
     observer?.observe(element);
-    window.addEventListener('resize', measure);
+    const frame = frameOf(element);
+    if (frame !== null) observer?.observe(frame);
+    // The reader's scroll doesn't move the sheet to the other half.
+    const scrolled = () => measure(true);
+    frame?.addEventListener('scroll', scrolled);
+    window.addEventListener('resize', resized);
     return () => {
       observer?.disconnect();
-      window.removeEventListener('resize', measure);
+      frame?.removeEventListener('scroll', scrolled);
+      window.removeEventListener('resize', resized);
     };
   }, [measure, panel]);
 
@@ -374,7 +419,10 @@ function Sheet({ at, recordType, opening, step, gone, panel, layer, place, nowMs
               const { record } = at;
               if (event.detail < 2) void copyJson(record).then((said) => setCopied({ record, said }));
             }}>Copy as JSON</button>
-            <button type="button" onClick={onClose}>Close</button>
+            <button type="button" onClick={() => {
+              ignoreDoubleClick();
+              onClose();
+            }}>Close</button>
             {step !== null && (
               <span className="record-sheet-steps">
                 <button type="button" aria-disabled={step.first} onClick={() => step.by(-1)}>Previous</button>
@@ -437,11 +485,13 @@ function RecordMenu({ at, x, y, onShow, onClose }: Menu & { onShow: () => void; 
     >
       <button type="button" role="menuitem" onClick={(event) => {
         if (event.detail > 1) return;
+        ignoreDoubleClick();
         onShow();
         onClose();
       }}>Show all fields</button>
       <button type="button" role="menuitem" onClick={(event) => {
         if (event.detail > 1) return;
+        ignoreDoubleClick();
         void copyJson(at.record).then((said) => said === 'Copied' ? close.current() : setFailed(said));
       }}>Copy as JSON</button>
       {failed !== null && <p role="alert">{failed}</p>}

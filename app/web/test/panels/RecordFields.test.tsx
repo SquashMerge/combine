@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { recordName } from '../../src/model/recordFields';
 import type { JsonObject } from '../../src/model/records';
@@ -68,7 +68,7 @@ describe('3: values are another program’s words', () => {
     const drawn = draw({
       'https://example.com/name': 1, web: 'https://example.com/a?b=c', plain: 'http://example.com/',
       script: 'javascript:alert(1)', file: 'file:///etc/passwd', data: 'data:text/html,x', mail: 'mailto:a@example.com',
-      inside: 'see https://example.com/a', space: ' https://example.com/', lines: 'https://example.com/\nmore',
+      inside: 'see https://example.com/a', before: 'https://example.com/ and more', space: ' https://example.com/', lines: 'https://example.com/\nmore',
     });
     expect([...drawn.querySelectorAll('a')].map((link) => [link.textContent, link.getAttribute('data-combine-open-url'), link.hasAttribute('href')])).toEqual([
       ['https://example.com/a?b=c', 'https://example.com/a?b=c', false], ['http://example.com/', 'http://example.com/', false],
@@ -144,8 +144,31 @@ it('5: a large diff opens without its patch, and a large body without its rest',
   expect(field(drawn, 'patch').textContent).toBe('176 KB of text');
   const own = draw({ patch, body_markdown: patch });
   expect(own.textContent!.length).toBeLessThan(4_200);
-  fireEvent.click(button('176 KB of text'));
+  const opener = button('176 KB of text');
+  opener.focus();
+  fireEvent.click(opener);
   expect(field(drawn, 'patch').textContent).toContain('+line\n+line');
+  // It starts as any long text does, and the focus stays on what opened it.
+  expect([field(drawn, 'patch').textContent!.length < 2_100, document.activeElement, opener.getAttribute('aria-expanded')])
+    .toEqual([true, opener, 'true']);
+  fireEvent.click(within(field(drawn, 'patch')).getByRole('button', { name: /^Show all/ }));
+  expect(field(drawn, 'patch').textContent!.length).toBeGreaterThan(170_000);
+  fireEvent.click(opener);
+  expect(field(drawn, 'patch').textContent).toBe('176 KB of text');
+});
+
+it('the last entries by key take the focus that their button had', () => {
+  const drawn = draw({ list: Array.from({ length: 1_150 }, (_, at) => at) });
+  const more = button('Show 1,000 more of 1,050');
+  more.focus();
+  fireEvent.click(more);
+  expect(document.activeElement).toBe(button('Show 50 more'));
+  fireEvent.click(document.activeElement!);
+  expect(document.activeElement).toBe(field(drawn, 'list').querySelectorAll('li')[1_100]);
+  const mouse = draw({ list: Array.from({ length: 101 }, (_, at) => at) });
+  (document.activeElement as HTMLElement).blur();
+  fireEvent.click(within(mouse).getByRole('button', { name: 'Show 1 more' }));
+  expect(document.activeElement).toBe(document.body);
 });
 
 it('names of every kind are kept apart, and what is open stays open while values change', () => {

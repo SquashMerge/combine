@@ -1,5 +1,6 @@
 /** Draws a record as names and values. Everything in it is another program's words: only text, and whole web addresses as links. */
 import { useState } from 'react';
+import { flushSync } from 'react-dom';
 import { type JsonObject, agoText, displayCell } from '../model/records';
 import {
   type FieldValue, ENTRIES_FIRST, ENTRIES_MORE, OPEN_LEVELS, drawnByPanel, fieldValue, textSize,
@@ -39,7 +40,16 @@ function TextValue({ value, path, opened, nowMs }: {
 function More({ total, path, opened }: { total: number; path: string; opened: Opened }) {
   const left = total - opened.shown(path);
   return left <= 0 ? null : (
-    <button type="button" className="record-more" onClick={() => opened.more(path)}>
+    <button type="button" className="record-more" onClick={(event) => {
+      const button = event.currentTarget;
+      const [list, first, focused] = [button.previousElementSibling, opened.shown(path), document.activeElement === button];
+      flushSync(() => opened.more(path));
+      const next = list?.children[first];
+      if (!focused || button.isConnected || !(next instanceof HTMLElement)) return;
+      // The last of these buttons goes: the reader goes on at the first entry it has brought.
+      next.tabIndex = -1;
+      next.focus({ preventScroll: true });
+    }}>
       Show {Math.min(left, ENTRIES_MORE).toLocaleString('en-US')} more{left > ENTRIES_MORE && ` of ${left.toLocaleString('en-US')}`}
     </button>
   );
@@ -88,13 +98,16 @@ function Entries({ entries, level, path, opened, nowMs, recordType = '' }: {
       <dl className="record-fields">
         {entries.slice(0, opened.shown(path)).map(([name, value]) => {
           const at = inside(path, name);
+          const closed = drawnByPanel(recordType, name, value);
           return (
             <div key={name}>
               <dt>{displayCell(name) || '""'}</dt>
               <dd>
-                {drawnByPanel(recordType, name, value) && !opened.has(at) ? (
-                  <button type="button" className="record-more" aria-expanded={false} onClick={() => opened.toggle(at)}>{textSize(value)} of text</button>
-                ) : <Value value={value} level={level} path={at} opened={opened} nowMs={nowMs} />}
+                {closed && (
+                  <button type="button" className="record-more" aria-expanded={opened.has(`open:${at}`)}
+                    onClick={() => opened.toggle(`open:${at}`)}>{textSize(value)} of text</button>
+                )}
+                {(!closed || opened.has(`open:${at}`)) && <Value value={value} level={level} path={at} opened={opened} nowMs={nowMs} />}
               </dd>
             </div>
           );

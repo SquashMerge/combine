@@ -51,7 +51,7 @@ export function fieldValue(value: unknown, level: number, whole = false): FieldV
     const time = RFC_3339.test(value) ? Date.parse(value) : Number.NaN;
     return {
       is: 'text', text: displayText(cut ? startOf(value) : value), size: value.length > TEXT_START ? textSize(value) : null,
-      url: openableUrl(value), time: Number.isNaN(time) ? null : time,
+      url: /\s/u.test(value) ? null : openableUrl(value), time: Number.isNaN(time) ? null : time,
     };
   }
   if (Array.isArray(value)) {
