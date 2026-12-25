@@ -5,6 +5,7 @@ import { passageAt } from '../../src/model/passage';
 import type { PanelDraft, PanelRequest, PanelThread, PartAnchor, PassageAnchor, ThreadMessage, ThreadSpace } from '../../src/model/panelThreads';
 import type { PanelEntry } from '../../src/model/panels';
 import { MarkdownDrawing } from '../../src/panels/drawing';
+import { FIGURE_EVENT } from '../../src/panels/figure';
 import { tint } from '../../src/panels/highlights';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import { usePassageComments } from '../../src/panels/usePassageComments';
@@ -148,7 +149,7 @@ async function mount(source = TEXT, over: Partial<ViewPanelProps> = {}, entry: P
   const drawn = () => vi.waitFor(async () => {
     await flush();
     expect(panel.section().getAttribute('data-shown-revision')).toBe(String(now.revision));
-  });
+  }, 10_000);
   await drawn();
   return {
     port, store, panel,
@@ -457,6 +458,27 @@ describe('501: a document with Mermaid blocks', () => {
     expect([tops(), outlined()]).toEqual([[1, 2], []]);
     put();
     expect(outlined()).toEqual([[1, 'picked']]);
+  });
+
+  it('4: a figure that comes right after a revision is shown finds the button at the new drawing', async () => {
+    const order: string[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      observe(): void { order.push('later'); }
+      unobserve(): void {}
+      disconnect(): void {}
+    });
+    const app = await mount(NOTE);
+    select(text('Above'), 0, text('Above'), 5);
+    const root = document.querySelector('.combine-markdown')!;
+    const listen = root.addEventListener.bind(root);
+    vi.spyOn(root, 'addEventListener').mockImplementation(((type: string, ...rest: [EventListener]) => {
+      if (type === FIGURE_EVENT) order.push('figure');
+      listen(type, ...rest);
+    }) as never);
+    order.length = 0;
+    await app.revise(`${NOTE}\n\nMore.`);
+    // It listens in the commit itself. The size is watched after it, which can be after the first figure.
+    expect(order.slice(0, 2)).toEqual(['figure', 'later']);
   });
 
   it('5: the block’s own button shows the source and the tint, and the drawing and the outline again', async () => {

@@ -1,5 +1,5 @@
 import { act, cleanup } from '@testing-library/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import { renderSource } from '../../src/renderers/lazy';
 import type { DiagramOutcome } from '../../src/model/render';
@@ -199,11 +199,106 @@ function held() {
   return waiting;
 }
 
-it('501, 12: a newer revision stops the drawing for an older one, which is never shown', async () => {
-  const waiting = held();
-  // The time never comes up.
+/** The document waits for its first drawing, however long the test takes. */
+function noTimer(): void {
   const real = globalThis.setTimeout;
   vi.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms?: number) => real(run, ms === 100 ? 1e6 : ms)) as never);
+}
+const labels = (waiting: { source: string }[]) => waiting.map(({ source }) => /\[(.*)\]/.exec(source)![1]);
+const count = async (waiting: unknown[], length: number) => vi.waitFor(async () => { await flush(); expect(waiting).toHaveLength(length); }, 10_000);
+const pause = () => act(async () => { await new Promise((done) => { setTimeout(done, 30); }); });
+
+it('501, 12: the drawing for an older revision waits while a newer one is prepared, and a block of both is drawn once', async () => {
+  const waiting = held();
+  noTimer();
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const panel = mount({ 1: ['One', 'Two', 'Three'].map(chart).join('\n\n'), 2: ['Two', 'Four'].map(chart).join('\n\n') });
+  await count(waiting, 1);
+  now = 150;
+  await act(async () => waiting[0]!.release());
+  await count(waiting, 2);
+  act(() => panel.go('2'));
+  await pause();
+  expect(labels(waiting)).toEqual(['One', 'Two']);
+  await act(async () => waiting[1]!.release());
+  await pause();
+  expect(labels(waiting)).toEqual(['One', 'Two', 'Four']);
+  await act(async () => waiting[2]!.release());
+  await all(['Two', 'Four']);
+  await pause();
+  expect(waiting).toHaveLength(3);
+});
+
+describe('501, 14: a block that stays, and the limits', () => {
+  const many = Array.from({ length: 50 }, (_, i) => chart(`Many ${i}`));
+  const refused = 'Not drawn: this document has more than 50 diagrams';
+  const quick = (size = 10) => async (source: string): Promise<DiagramOutcome> => {
+    const fragment = document.createDocumentFragment();
+    const drawing = document.createElement('div');
+    drawing.innerHTML = `<svg width="10"><text>${/\[(.*)\]/.exec(source)![1]}</text></svg>`;
+    fragment.append(drawing);
+    return { ok: true, fragment, size };
+  };
+
+  it('one that was past a limit is drawn before the revision that has it within is shown', async () => {
+    mermaid.draw = quick();
+    const inQuote = `> ${chart('Quoted').replaceAll('\n', '\n> ')}`;
+    const panel = mount({ 1: [...many, chart('Last'), inQuote].join('\n\n'), 2: [chart('Last'), inQuote].join('\n\n') });
+    await panel.show('1');
+    await vi.waitFor(() => expect(drawn().slice(49)).toEqual(['Many 49', refused, refused]), 10_000);
+    const last = pres()[50];
+    const waiting = held();
+    noTimer();
+    vi.spyOn(performance, 'now').mockReturnValue(0);
+    act(() => panel.go('2'));
+    await count(waiting, 1);
+    expect(pres()).toHaveLength(52);
+    await act(async () => waiting[0]!.release());
+    await count(waiting, 2);
+    expect([labels(waiting), pres()[50]!.querySelector('svg')]).toEqual([['Last', 'Quoted'], null]);
+    await act(async () => waiting[1]!.release());
+    await all(['Last', 'Quoted']);
+    expect(pres()[0]).toBe(last);
+    expect(waiting).toHaveLength(2);
+  });
+
+  it('and doesn’t say so any more where it has to wait', async () => {
+    mermaid.draw = quick();
+    const panel = mount({ 1: [...many, chart('Last')].join('\n\n'), 2: [chart('New'), chart('Last')].join('\n\n') });
+    await panel.show('1');
+    await vi.waitFor(() => expect(drawn()[50]).toBe(refused), 10_000);
+    const waiting = held();
+    noTimer();
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    act(() => panel.go('2'));
+    await count(waiting, 1);
+    now = 150;
+    await act(async () => waiting[0]!.release());
+    await count(waiting, 2);
+    expect([drawn(), pres()[1]!.querySelector('.combine-figure')]).toEqual([['New', null], null]);
+    await act(async () => waiting[1]!.release());
+    await all(['New', 'Last']);
+  });
+
+  it('its drawing counts before the document is shown too', async () => {
+    mermaid.draw = quick(500_000);
+    const eight = many.slice(0, 8);
+    const panel = mount({ 1: eight.join('\n\n'), 2: [...eight, chart('A'), chart('B'), chart('C')].join('\n\n') });
+    await panel.show('1');
+    await all(eight.map((_, i) => `Many ${i}`));
+    mermaid.calls = [];
+    await panel.show('2');
+    await vi.waitFor(() => expect(drawn().slice(8)).toEqual(Array(3).fill(expect.stringContaining('4,000,000 characters'))), 10_000);
+    expect(mermaid.calls).toHaveLength(1);
+  });
+});
+
+it('501, 12: a newer revision stops the drawing for an older one, which is never shown', async () => {
+  const waiting = held();
+  noTimer();
+  vi.spyOn(performance, 'now').mockReturnValue(0);
   const panel = mount({ 1: [chart('One'), chart('Two')].join('\n\n'), 2: chart('Three') });
   await flush();
   await vi.waitFor(async () => { await flush(); expect(waiting).toHaveLength(1); });

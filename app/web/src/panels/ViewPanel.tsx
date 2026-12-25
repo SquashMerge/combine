@@ -116,7 +116,7 @@ export function ViewPanel({
           ).then(async (outcome) => {
             const root = outcome.ok && outcome.lines !== undefined && isWanted() ? outcome.fragment.firstElementChild : null;
             if (outcome.ok && root !== null) {
-              await diagrams.current?.prepare(root, outcome.lines ?? [], (block) => reader.current?.has(block, path) === true, isWanted);
+              await diagrams.current?.prepare(root, outcome.lines ?? [], (block) => reader.current?.same(block, path) ?? null, isWanted);
             }
             dispatch({ kind: 'rendered', token, outcome });
           });

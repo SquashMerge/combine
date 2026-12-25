@@ -189,9 +189,10 @@ export class MarkdownReader {
     this.save();
   }
 
-  /** Whether a top-level block of the next drawing of `path` is on screen now, and so will stay. */
-  has(block: Element, path: string | null): boolean {
-    return this.wrapper !== null && path === this.path && this.topKeys.includes(block.outerHTML);
+  /** The block on screen that is the same as this top-level one of the next drawing of `path`, and so will stay. */
+  same(block: Element, path: string | null): Element | null {
+    if (this.wrapper === null || path !== this.path) return null;
+    return this.wrapper.children[this.topKeys.indexOf(block.outerHTML)] ?? null;
   }
 
   /** Makes a change of the document's height, and keeps the reader's place through it. */

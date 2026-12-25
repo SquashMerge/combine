@@ -215,7 +215,7 @@ describe('a newer revision', () => {
       const { outerHTML } = (await renderMarkdown(code('One')) as { fragment: DocumentFragment }).fragment.querySelector('pre')!;
       const same = document.createElement('div');
       same.innerHTML = outerHTML;
-      expect([reader.has(same.firstElementChild!, null), reader.has(same.firstElementChild!, 'other.md'), reader.has(same, null)]).toEqual([true, false, false]);
+      expect([reader.same(same.firstElementChild!, null), reader.same(same.firstElementChild!, 'other.md'), reader.same(same, null)]).toEqual([pre, null, null]);
     });
 
     it('11: a late one above, below and at the edge leaves the reader’s place', async () => {

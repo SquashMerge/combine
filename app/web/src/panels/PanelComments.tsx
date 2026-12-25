@@ -600,7 +600,7 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
     resized.observe(scroller.current);
     return () => resized.disconnect();
   }, [drawing.root, scroller, update]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     drawing.root.addEventListener(FIGURE_EVENT, update);
     return () => drawing.root.removeEventListener(FIGURE_EVENT, update);
   }, [drawing.root, update]);

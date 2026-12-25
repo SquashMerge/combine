@@ -76,6 +76,7 @@ const nextTask = (): Promise<void> => new Promise((done) => { setTimeout(done, 0
 export class NoteDiagrams {
   /** By its `pre`, which stays through the revisions that don't change it: nothing is drawn twice. */
   private readonly drawn = new WeakMap<Element, Drawn>();
+  private readonly drawing = new WeakMap<Element, Promise<void>>();
   private readonly figures = new WeakMap<Element, Figure>();
   /** Those of the document on screen. */
   private blocks: readonly Block[] = [];
@@ -90,26 +91,28 @@ export class NoteDiagrams {
   ) {}
 
   /**
-   * Draws the blocks of a document that isn't on screen yet, until the time is up. Those of a top-level
-   * block that `isShown` are left out: it stays, with its drawing. A renderer that is slow to load holds
+   * Draws the blocks of a document that isn't on screen yet, until the time is up. `same` finds the block
+   * on screen that a top-level one is: that one stays, with the drawing it has or gets here. A renderer that is slow to load holds
    * the document no longer than that either.
    */
   async prepare(
-    root: Element, lines: readonly BlockLines[], isShown: (block: Element) => boolean, isWanted: () => boolean,
+    root: Element, lines: readonly BlockLines[], same: (block: Element) => Element | null, isWanted: () => boolean,
   ): Promise<void> {
     const deadline = performance.now() + DRAW_BUDGET_MS;
     this.deadline = deadline;
-    const blocks = blocksOf(root, lines);
     this.preparing = Promise.resolve();
-    if (blocks.length === 0) return;
-    const known = new Map<Element, boolean>();
-    const stays = ({ pre }: Block): boolean => {
+    const found = new Map<Element, Element | null>();
+    const staying = (pre: Element): Element => {
       let top = pre;
       while (top.parentElement !== null && top.parentElement !== root) top = top.parentElement;
-      if (!known.has(top)) known.set(top, isShown(top));
-      return known.get(top) as boolean;
+      if (!found.has(top)) found.set(top, same(top));
+      const stays = found.get(top) ?? null;
+      if (stays === null || top === pre) return stays ?? pre;
+      return stays.querySelectorAll('pre')[[...top.querySelectorAll('pre')].indexOf(pre as HTMLPreElement)] ?? pre;
     };
-    this.preparing = this.fill(blocks, (block) => !stays(block), async () => isWanted() && performance.now() < deadline);
+    const blocks = blocksOf(root, lines).map((block) => ({ ...block, pre: staying(block.pre) }));
+    if (blocks.length === 0) return;
+    this.preparing = this.fill(blocks, async () => isWanted() && performance.now() < deadline);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<void>((done) => { timer = setTimeout(done, DRAW_BUDGET_MS); });
     await Promise.race([this.preparing, late]);
@@ -122,7 +125,10 @@ export class NoteDiagrams {
     this.apply();
   }
 
-  /** Draws what `prepare` didn't, with the page free between two drawings once its time is up. */
+  /**
+   * Draws what `prepare` didn't, with the page free between two drawings once its time is up. It waits
+   * while a newer document is prepared, and goes on if that one is never shown.
+   */
   async rest(): Promise<void> {
     const { blocks, deadline } = this;
     const isShown = () => this.blocks === blocks;
@@ -132,10 +138,17 @@ export class NoteDiagrams {
       this.inPlace(() => { news = this.apply(); });
       news.forEach(tell);
     };
-    await this.preparing;
+    let seen = this.preparing;
+    await seen;
     show();
-    await this.fill(blocks, () => true, async () => {
+    await this.fill(blocks, async () => {
       if (performance.now() >= deadline) await nextTask();
+      while (seen !== this.preparing) {
+        seen = this.preparing;
+        await seen;
+        // The newer one is shown now, if it is at all.
+        await nextTask();
+      }
       return isShown();
     }, show);
   }
@@ -146,16 +159,25 @@ export class NoteDiagrams {
   }
 
   private async fill(
-    blocks: readonly Block[], isOurs: (block: Block) => boolean, mayGoOn: () => Promise<boolean>, each = () => {},
+    blocks: readonly Block[], mayGoOn: () => Promise<boolean>, each = () => {},
   ): Promise<void> {
     for (;;) {
       const refused = this.refusals(blocks);
-      const next = blocks.find((block, i) => refused[i] === null && !this.drawn.has(block.pre) && isOurs(block));
+      const next = blocks.find((block, i) => refused[i] === null && !this.drawn.has(block.pre));
       if (next === undefined || !(await mayGoOn())) return;
-      const outcome = await this.draw(next.source);
-      this.drawn.set(next.pre, outcome.ok ? asDrawn(outcome) : outcome);
+      await this.drawOnce(next);
       each();
     }
+  }
+
+  /** A block that stays can be asked for by two documents at once. */
+  private drawOnce({ pre, source }: Block): Promise<void> {
+    let drawing = this.drawing.get(pre);
+    if (drawing === undefined) {
+      drawing = this.draw(source).then((outcome) => { this.drawn.set(pre, outcome.ok ? asDrawn(outcome) : outcome); });
+      this.drawing.set(pre, drawing);
+    }
+    return drawing;
   }
 
   /**
@@ -188,7 +210,14 @@ export class NoteDiagrams {
       const said = reason != null ? `Not drawn: ${reason}`
         : drawn === undefined || drawn.ok ? null
           : drawn.limit === true ? `Not drawn: ${drawn.error.message}` : failed(drawn.error, block.line);
-      if (said === null && drawn === undefined) return;
+      if (said === null && drawn === undefined) {
+        // Still to be drawn. It can have been past a limit before.
+        if (this.figures.get(block.pre) === undefined) return;
+        this.figures.get(block.pre)!.element.remove();
+        this.figures.delete(block.pre);
+        news.push(block.pre);
+        return;
+      }
       if (this.show(block.pre, i + 1, said, drawn?.ok === true ? drawn.drawing : null)) news.push(block.pre);
     });
     return news;

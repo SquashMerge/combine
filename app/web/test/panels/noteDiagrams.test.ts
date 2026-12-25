@@ -36,6 +36,8 @@ const fake = (size = 100) => vi.fn(async (source: string): Promise<DiagramOutcom
   return { ok: true, fragment, size };
 });
 
+/** What the last document was shown by. */
+let shownBy: NoteDiagrams | null = null;
 /** Shows a document as the panel does, all of whose blocks are new. */
 async function show(source: string, draw: (source: string) => Promise<DiagramOutcome> = drawDiagram) {
   const outcome = await renderSource('markdown', source, limits.MAX_FILE_BYTES);
@@ -43,7 +45,8 @@ async function show(source: string, draw: (source: string) => Promise<DiagramOut
   const root = outcome.fragment.firstElementChild as Element;
   const inPlace = vi.fn((change: () => void) => change());
   const diagrams = new NoteDiagrams(draw, inPlace);
-  await diagrams.prepare(root, outcome.lines ?? [], () => false, () => true);
+  shownBy = diagrams;
+  await diagrams.prepare(root, outcome.lines ?? [], () => null, () => true);
   document.body.append(root);
   diagrams.lay(root, outcome.lines ?? []);
   const atOnce = said(root);
@@ -134,6 +137,31 @@ describe('501, 11: time', () => {
     expect(said(root)).toEqual(['drawn', 'drawn']);
     expect(draw).toHaveBeenCalledTimes(2);
   });
+});
+
+it('501, 12: a newer document that is never shown only holds up the drawing of the older one', async () => {
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const asked: { source: string; go: () => void }[] = [];
+  const real = fake();
+  const draw = (source: string) => new Promise<DiagramOutcome>((done) => { asked.push({ source: source.trim(), go: () => done(real(source)) }); });
+  const older = show(['a', 'b', 'c'].map((source) => fence(source)).join('\n\n'), draw);
+  const go = (n: number) => vi.waitFor(() => asked[n]!.go());
+  await vi.waitFor(() => expect(asked).toHaveLength(1));
+  now = 150;
+  await go(0);
+  await vi.waitFor(() => expect(asked).toHaveLength(2));
+  const outcome = await renderSource('markdown', fence('x'));
+  if (!outcome.ok) throw new Error(outcome.error.message);
+  const newer = shownBy!.prepare(outcome.fragment.firstElementChild!, outcome.lines ?? [], () => null, () => true);
+  await go(1);
+  await new Promise((done) => { setTimeout(done, 30); });
+  expect(asked.map(({ source }) => source)).toEqual(['a', 'b', 'x']);
+  await go(2);
+  await newer;
+  await go(3);
+  expect(said((await older).root)).toEqual(['drawn', 'drawn', 'drawn']);
+  expect(asked).toHaveLength(4);
 });
 
 describe('501, 13: a block that can’t be drawn', () => {
