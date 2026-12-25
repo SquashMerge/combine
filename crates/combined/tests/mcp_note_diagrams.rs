@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use combine_protocol::{PanelState, Renderer};
 use combined::adapters::loader::DiagramLimits;
 use combined::core::{
-    CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    ResolvedCaller,
+    followed_path, CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate,
+    PanelView, ResolvedCaller,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{Lifetime, PanelBody, SpaceId, ViewPanelFile};
@@ -144,9 +144,11 @@ fn each_tool_says_which_blocks_cannot_be_drawn() {
     assert_eq!(shown["diagrams"]["failed"][0]["line"], 5);
     let id = shown["panel"].as_str().unwrap();
     fs::write(&file, note(&[GOOD])).unwrap();
-    assert!(wait_until(ANSWER_WAIT, || rig.get(id).unwrap().1 == note(&[GOOD])));
+    // Called at once: the watch hasn't reported the save yet.
     let again = ok(wire.tool("show_file", show));
     assert_eq!(again["panel"], id);
+    assert_eq!(again["superseded"], false);
+    assert!(again["revision"].as_u64() > shown["revision"].as_u64());
     assert_eq!(
         again["diagrams"],
         json!({"checked": 1, "of": 1, "failed": []})
@@ -192,6 +194,16 @@ fn a_documents_limits_end_the_check_and_are_named() {
 
     let of = |bytes: usize| format!("%%{}\n", "x".repeat(bytes - 3));
     let (big, over) = (of(20_000), of(20_001));
+    // A block over its own limit is one of the 50, as in the app.
+    let mut first_too_large = vec![over.as_str()];
+    first_too_large.extend([GOOD; 50]);
+    let made = ok(wire.tool("create_panel", markdown("fifty", &note(&first_too_large))));
+    assert_eq!(made["diagrams"]["checked"], 50);
+    assert_eq!(
+        made["diagrams"]["failed"][1],
+        json!({"line": 3 + 4 + 49 * 5, "code": "limit",
+               "message": "Not drawn: this document has more than 50 diagrams"})
+    );
     let sources = [over.as_str(), &big, &big, &big, &big, &big, GOOD, GOOD];
     let made = ok(wire.tool("create_panel", markdown("large", &note(&sources))));
     assert_eq!(
@@ -203,7 +215,7 @@ fn a_documents_limits_end_the_check_and_are_named() {
              "Not drawn: this document's diagrams have more than 100,000 bytes of source"}
         ]})
     );
-    assert_eq!(checked(&rig), 55);
+    assert_eq!(checked(&rig), 104);
 
     rig.check.draw_blocks_as(500_000);
     let made = ok(wire.tool("create_panel", markdown("drawn", &note(&[GOOD; 10]))));
@@ -314,6 +326,8 @@ fn a_change_during_the_check_leaves_the_answer_to_the_revision_checked() {
 struct Scripted<'a> {
     status: u64,
     content: Result<(u64, String), PanelApiError>,
+    /// Of the panel whose text is read.
+    renderer: Renderer,
     /// Set by the first block, when the channel is to close during it.
     closes: Option<&'a AtomicBool>,
     blocks: Cell<usize>,
@@ -357,9 +371,11 @@ impl PanelApi for Scripted<'_> {
         Ok(view(self.status))
     }
     fn content(&self, _: &str) -> Result<(PanelView, String), PanelApiError> {
-        self.content
-            .clone()
-            .map(|(revision, text)| (view(revision), text))
+        self.content.clone().map(|(revision, text)| {
+            let mut read = view(revision);
+            read.file.body = PanelBody::Static(self.renderer);
+            (read, text)
+        })
     }
     fn check_block(&self, _: BlockCheck) -> BlockReply {
         self.blocks.set(self.blocks.get() + 1);
@@ -384,6 +400,40 @@ impl PanelApi for Scripted<'_> {
     }
 }
 
+/// A file panel whose file is never read to the end.
+struct Reading<'a> {
+    api: Scripted<'a>,
+    pending: Cell<Option<mpsc::Sender<()>>>,
+}
+
+impl PanelApi for Reading<'_> {
+    fn create(&self, _: PanelCreate) -> Result<PanelView, PanelApiError> {
+        let mut shown = view(self.api.status);
+        shown.file.body = PanelBody::File(followed_path("/work", "plan.md").unwrap());
+        Ok(shown)
+    }
+    fn read_file(&self, _: &str) -> mpsc::Receiver<()> {
+        let (reply, ended) = mpsc::channel();
+        self.pending.set(Some(reply));
+        ended
+    }
+    fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError> {
+        self.api.update(id, update)
+    }
+    fn remove(&self, id: &str) -> Result<PanelView, PanelApiError> {
+        self.api.remove(id)
+    }
+    fn status(&self, id: &str) -> Result<PanelView, PanelApiError> {
+        self.api.status(id)
+    }
+    fn list(&self) -> Result<PanelList, PanelApiError> {
+        self.api.list()
+    }
+    fn render_status(&self, id: &str) -> Result<Vec<ClientRender>, PanelApiError> {
+        self.api.render_status(id)
+    }
+}
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<String>>);
 
@@ -395,6 +445,17 @@ impl McpAudit for Recorder {
 
 /// What `update_panel` answers over `api`, and its audit line.
 fn update_over(api: &Scripted<'_>, closed: &AtomicBool) -> (Option<Value>, String) {
+    let call = r#"{"name":"update_panel","arguments":{"panel":"p","content":"x"}}"#;
+    let (reply, line) = call_over(api, closed, call, Duration::from_secs(30));
+    (reply.map(ok), line)
+}
+
+fn call_over(
+    api: &dyn PanelApi,
+    closed: &AtomicBool,
+    call: &str,
+    wait: Duration,
+) -> (Option<ToolResult>, String) {
     let audit = Arc::new(Recorder::default());
     let caller = ResolvedCaller {
         space: SpaceId("/work".to_owned()),
@@ -406,18 +467,15 @@ fn update_over(api: &Scripted<'_>, closed: &AtomicBool) -> (Option<Value>, Strin
         agent_program: None,
     };
     let options = McpOptions {
-        wait: Duration::from_secs(30),
+        wait,
         poll: Duration::from_millis(10),
     };
     let server = McpServer::new(caller, options, audit.clone());
-    let params = params_in(
-        Era::Legacy,
-        r#"{"name":"update_panel","arguments":{"panel":"p","content":"x"}}"#,
-    );
+    let params = params_in(Era::Legacy, call);
     let message = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{params}}}"#);
     let reply = server.handle(&message, api, closed).map(|reply| {
         let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
-        ok(mcp_support::tool_result(&reply))
+        mcp_support::tool_result(&reply)
     });
     let line = audit.0.lock().unwrap().concat();
     (reply, line)
@@ -429,6 +487,7 @@ fn a_panel_that_moved_on_before_its_text_was_read_answers_for_that_text() {
     let mut api = Scripted {
         status: 3,
         content: Ok((4, note(&[BROKEN]))),
+        renderer: Renderer::Markdown,
         closes: None,
         blocks: Cell::new(0),
         pending: Cell::new(None),
@@ -441,6 +500,13 @@ fn a_panel_that_moved_on_before_its_text_was_read_answers_for_that_text() {
     );
     assert_eq!(reply["diagrams"]["failed"][0]["line"], 5);
     assert!(line.contains("revision=4"), "{line}");
+
+    // A panel that became a diagram meanwhile has no blocks of a note.
+    api.renderer = Renderer::Mermaid;
+    let reply = update_over(&api, &closed).0.unwrap();
+    assert_eq!(reply["renderer"], "mermaid");
+    assert_eq!(reply.get("diagrams"), None);
+    api.renderer = Renderer::Markdown;
 
     // A text that can't be read costs the hint only.
     api.content = Err(PanelApiError::Stopped);
@@ -458,6 +524,7 @@ fn a_channel_that_closes_during_a_check_ends_it() {
     let api = Scripted {
         status: 3,
         content: Ok((3, note(&[BROKEN, BROKEN]))),
+        renderer: Renderer::Markdown,
         closes: Some(&closed),
         blocks: Cell::new(0),
         pending: Cell::new(None),
@@ -468,4 +535,37 @@ fn a_channel_that_closes_during_a_check_ends_it() {
     assert_eq!(api.blocks.get(), 1);
     assert!(started.elapsed() < Duration::from_secs(20));
     assert!(line.contains("state=validated"), "{line}");
+}
+
+#[test]
+fn a_file_that_is_not_read_in_time_has_no_verdict_from_the_text_read_before() {
+    let closed = AtomicBool::new(false);
+    let api = Scripted {
+        status: 3,
+        content: Ok((3, note(&[BROKEN]))),
+        renderer: Renderer::Markdown,
+        closes: None,
+        blocks: Cell::new(0),
+        pending: Cell::new(None),
+    };
+    let reading = Reading {
+        api,
+        pending: Cell::new(None),
+    };
+    let reply = call_over(
+        &reading,
+        &closed,
+        r#"{"name":"show_file","arguments":{"path":"plan.md","placement":"main"}}"#,
+        Duration::from_millis(100),
+    )
+    .0
+    .unwrap();
+    assert_eq!(reply.body["state"], "validating", "{reply:?}");
+    assert!(reply.body["file_note"]
+        .as_str()
+        .unwrap()
+        .contains("show_file again"));
+    assert_eq!(reply.body.get("diagrams"), None);
+    assert_eq!(reply.body["error"], Value::Null);
+    assert_eq!(reading.api.blocks.get(), 0);
 }

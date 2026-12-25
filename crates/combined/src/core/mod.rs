@@ -129,8 +129,9 @@ pub use names::{
     NAME_MAX_CHARS,
 };
 pub use note_diagrams::{
-    mermaid_blocks, one_line_message, MermaidBlock, NoteDiagramLimits, BLOCK_SOURCE_REFUSED,
-    DIAGRAMS_REFUSED, NOTE_DIAGRAM_LIMITS, NOTE_SOURCE_REFUSED, NOTE_SVG_REFUSED,
+    mermaid_blocks, one_line_message, MermaidBlock, MermaidScan, NoteDiagramLimits,
+    BLOCK_SOURCE_REFUSED, DIAGRAMS_REFUSED, NOTE_DIAGRAM_LIMITS, NOTE_SOURCE_REFUSED,
+    NOTE_SVG_REFUSED,
 };
 pub use ownership::{OwnershipChange, TerminalOwnership};
 pub use panel_file::{

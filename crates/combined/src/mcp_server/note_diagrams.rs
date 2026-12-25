@@ -66,7 +66,15 @@ pub(super) fn check_note(
     closed: &AtomicBool,
 ) -> Result<Option<NoteDiagrams>, ChannelClosed> {
     let limits = NOTE_DIAGRAM_LIMITS;
-    let blocks = mermaid_blocks(text);
+    // The scan of a long document ends with the wait or the channel, and then nothing is known.
+    let go_on = || !closed.load(Ordering::SeqCst) && Instant::now() < deadline;
+    let Some(scan) = mermaid_blocks(text, go_on) else {
+        return match closed.load(Ordering::SeqCst) {
+            true => Err(ChannelClosed),
+            false => Ok(None),
+        };
+    };
+    let blocks = scan.blocks;
     if blocks.is_empty() {
         return Ok(None);
     }
@@ -91,6 +99,9 @@ pub(super) fn check_note(
         if source_bytes > limits.source_bytes {
             found.fail(line, FailureCode::Limit, NOTE_SOURCE_REFUSED);
             break;
+        }
+        if closed.load(Ordering::SeqCst) {
+            return Err(ChannelClosed);
         }
         let reply = api.check_block(BlockCheck {
             source: block.source,

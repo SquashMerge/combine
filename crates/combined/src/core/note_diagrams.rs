@@ -44,8 +44,35 @@ pub struct MermaidBlock {
     pub source: String,
 }
 
-/// The fenced blocks of `text` whose language is `mermaid`, in any case.
-pub fn mermaid_blocks(text: &str) -> Vec<MermaidBlock> {
+/// The quotes and list items the scanner opens inside one another, as many as markdown-it nests.
+/// A mark past it is text.
+const NESTING_MAX: usize = 100;
+/// The lines between two looks at whether the scan goes on.
+const LINES_PER_LOOK: usize = 1024;
+
+/// What a scan found, and what it took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MermaidScan {
+    pub blocks: Vec<MermaidBlock>,
+    /// The quotes and lists entered or opened and the characters of white space looked at, which
+    /// stay in proportion to the document's length.
+    pub steps: u64,
+}
+
+/// The fenced blocks of `text` whose language is `mermaid`, in any case. `None` when `go_on`,
+/// asked now and then, said to stop.
+pub fn mermaid_blocks(text: &str, mut go_on: impl FnMut() -> bool) -> Option<MermaidScan> {
+    let mut steps = 0;
+    let named = text
+        .as_bytes()
+        .windows(b"mermaid".len())
+        .any(|word| word.eq_ignore_ascii_case(b"mermaid"));
+    if !named {
+        return Some(MermaidScan {
+            blocks: Vec::new(),
+            steps,
+        });
+    }
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut blocks = Vec::new();
     let mut containers: Vec<Container> = Vec::new();
@@ -57,33 +84,43 @@ pub fn mermaid_blocks(text: &str) -> Vec<MermaidBlock> {
         .split('\n')
         .enumerate()
     {
+        if index % LINES_PER_LOOK == LINES_PER_LOOK - 1 && !go_on() {
+            return None;
+        }
         let mut rest = Cursor::new(line);
         let inside = containers
             .iter()
             .take_while(|container| rest.enter(container))
             .count();
+        steps += inside as u64;
         if inside == containers.len() {
             if let Some(fence) = &mut open {
-                if fence.closed_by(&rest) {
+                if fence.closed_by(&mut rest) {
                     blocks.extend(open.take().and_then(|fence| fence.block));
                 } else if let Some(block) = &mut fence.block {
                     rest.skip(fence.indent);
                     block.source.push_str(&rest.text());
                     block.source.push('\n');
                 }
+                steps += rest.looked;
                 continue;
             }
         }
         // A line outside the list or quote a fence is in ends the fence.
         blocks.extend(open.take().and_then(|fence| fence.block));
         containers.truncate(inside);
-        while let Some(container) = rest.open_container() {
+        while containers.len() < NESTING_MAX {
+            let Some(container) = rest.open_container() else {
+                break;
+            };
             containers.push(container);
+            steps += 1;
         }
-        open = Fence::opened_by(&rest, index + 1);
+        open = Fence::opened_by(&mut rest, index + 1);
+        steps += rest.looked;
     }
     blocks.extend(open.and_then(|fence| fence.block));
-    blocks
+    Some(MermaidScan { blocks, steps })
 }
 
 /// What `message` of Pele says, without the line it counts from the block's start and the source
@@ -132,9 +169,9 @@ struct Fence {
 }
 
 impl Fence {
-    fn opened_by(rest: &Cursor<'_>, line: usize) -> Option<Fence> {
+    fn opened_by(rest: &mut Cursor<'_>, line: usize) -> Option<Fence> {
         let indent = rest.indent();
-        let text = rest.left.trim_start_matches([' ', '\t']);
+        let text = rest.text_start();
         let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
         let info = text.trim_start_matches(mark);
         let length = text.len() - info.len();
@@ -155,10 +192,21 @@ impl Fence {
         })
     }
 
-    fn closed_by(&self, rest: &Cursor<'_>) -> bool {
-        let text = rest.left.trim_matches([' ', '\t']);
-        rest.indent() <= 3 && text.len() >= self.length && text.chars().all(|c| c == self.mark)
+    fn closed_by(&self, rest: &mut Cursor<'_>) -> bool {
+        if rest.indent() > 3 {
+            return false;
+        }
+        let text = rest.text_start().trim_end_matches([' ', '\t']);
+        text.len() >= self.length && text.chars().all(|c| c == self.mark)
     }
+}
+
+/// The run of spaces and tabs at the cursor.
+#[derive(Clone, Copy)]
+struct White {
+    /// The column it ends at.
+    end: usize,
+    bytes: usize,
 }
 
 /// What is left of a line. Columns count from the line's start, with a tab stop at every fourth.
@@ -167,6 +215,11 @@ struct Cursor<'a> {
     column: usize,
     /// Columns still to use of a tab that is partly behind.
     spare: usize,
+    /// The white space here, once it was looked for: every list and quote around a line asks, and
+    /// a long run is read once.
+    white: Option<White>,
+    /// The characters of white space read.
+    looked: u64,
 }
 
 impl<'a> Cursor<'a> {
@@ -175,24 +228,44 @@ impl<'a> Cursor<'a> {
             left,
             column: 0,
             spare: 0,
+            white: None,
+            looked: 0,
         }
+    }
+
+    fn white(&mut self) -> White {
+        if let Some(white) = self.white {
+            return white;
+        }
+        let mut white = White {
+            end: self.column + self.spare,
+            bytes: 0,
+        };
+        for c in self.left.bytes() {
+            match c {
+                b' ' => white.end += 1,
+                b'\t' => white.end += 4 - white.end % 4,
+                _ => break,
+            }
+            white.bytes += 1;
+        }
+        self.looked += white.bytes as u64;
+        self.white = Some(white);
+        white
     }
 
     /// The columns of white space here.
-    fn indent(&self) -> usize {
-        let mut column = self.column + self.spare;
-        for c in self.left.chars() {
-            match c {
-                ' ' => column += 1,
-                '\t' => column += 4 - column % 4,
-                _ => break,
-            }
-        }
-        column - self.column
+    fn indent(&mut self) -> usize {
+        self.white().end - self.column
     }
 
-    fn is_blank(&self) -> bool {
-        self.left.chars().all(|c| matches!(c, ' ' | '\t'))
+    /// What follows the white space.
+    fn text_start(&mut self) -> &'a str {
+        &self.left[self.white().bytes..]
+    }
+
+    fn is_blank(&mut self) -> bool {
+        self.text_start().is_empty()
     }
 
     /// Goes on by at most `columns` of white space.
@@ -205,6 +278,9 @@ impl<'a> Cursor<'a> {
                     _ => 1,
                 };
                 self.left = &self.left[1..];
+                if let Some(white) = &mut self.white {
+                    white.bytes -= 1;
+                }
             }
             let used = self.spare.min(end - self.column);
             self.spare -= used;
@@ -214,17 +290,19 @@ impl<'a> Cursor<'a> {
 
     /// Goes on past `mark`, which is here behind white space.
     fn pass(&mut self, mark: usize) {
-        self.skip(self.indent());
+        let white = self.indent();
+        self.skip(white);
         self.left = &self.left[mark..];
         self.column += mark;
+        self.white = None;
     }
 
     fn text(&self) -> String {
         format!("{}{}", " ".repeat(self.spare), self.left)
     }
 
-    fn at_quote(&self) -> bool {
-        self.indent() <= 3 && self.left.trim_start_matches([' ', '\t']).starts_with('>')
+    fn at_quote(&mut self) -> bool {
+        self.indent() <= 3 && self.text_start().starts_with('>')
     }
 
     /// Whether the line goes on in `container`; goes past its mark or its indent.
@@ -255,7 +333,7 @@ impl<'a> Cursor<'a> {
             return Some(Container::Quote);
         }
         let before = self.indent();
-        let text = self.left.trim_start_matches([' ', '\t']);
+        let text = self.text_start();
         let digits = text.bytes().take_while(u8::is_ascii_digit).count();
         let mark = match (digits, text.as_bytes().get(digits)) {
             (0, Some(b'-' | b'+' | b'*')) => 1,

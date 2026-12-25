@@ -92,6 +92,13 @@ pub enum PanelCall {
         id: String,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
     },
+    /// Reads the file of a file panel again. `reply` hears when that read has ended, and is
+    /// dropped when there is nothing to read.
+    ReadFile {
+        space: SpaceId,
+        id: String,
+        reply: std::sync::mpsc::Sender<()>,
+    },
     SelectedStatus {
         space: SpaceId,
         id: String,
@@ -414,6 +421,17 @@ impl PanelHandle {
             id: id.to_owned(),
             reply,
         })
+    }
+
+    pub fn read_file(&self, space: &SpaceId, id: &str) -> std::sync::mpsc::Receiver<()> {
+        let (reply, ended) = std::sync::mpsc::channel();
+        // A stopped server drops the sender, as when there is nothing to read.
+        drop(self.0.blocking_send(PanelCall::ReadFile {
+            space: space.clone(),
+            id: id.to_owned(),
+            reply,
+        }));
+        ended
     }
 
     pub fn selected_status(

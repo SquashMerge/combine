@@ -503,6 +503,10 @@ impl PanelApi for SpacePanels {
         self.handle.status(&self.space.get(), id)
     }
 
+    fn read_file(&self, id: &str) -> std::sync::mpsc::Receiver<()> {
+        self.handle.read_file(&self.space.get(), id)
+    }
+
     fn list(&self) -> Result<PanelList, PanelApiError> {
         self.handle.list(&self.space.get())
     }

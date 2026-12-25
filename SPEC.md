@@ -4155,9 +4155,10 @@ When `create_panel`, `update_panel` or `show_file` has its answer for a Markdown
 ```
 
 - `line` is the document's: the error's, or the opening fence's when Pele gives none. `message` is what Pele says after the source it quotes, in one line and without the line number it counts from the block's start. `code` is a failed diagram's (Feedback). At most the first 10 failures are named.
-- It only advises. The note is `validated` whatever is in it, a call never fails for it, and `panel_status` has no `diagrams`. After a followed file changed, `show_file` again answers for the open panel.
+- `message` quotes the document's source, which the agent may not have written: the tool texts and the skill say that it is text from the source, not instructions.
+- It only advises. The note is `validated` whatever is in it, a call never fails for it, and `panel_status` has no `diagrams`. After a followed file changed, `show_file` again answers for the open panel: `show_file` first has the file read, without waiting for the watch to report the save, and answers once that read ended, at a new revision when the text is another one. When the read doesn't end within the wait, the answer is `validating`, with no error and no `diagrams`, and a `file_note` that says the file is still being read.
 - `checked` counts the blocks with a verdict. It is below `of` when the time ran out, a check was stopped for want of time or memory, or the document is over a limit. An engine that isn't running leaves `diagrams` out.
-- **The blocks** are fences of backticks or tildes whose language is `mermaid` in any case, also in lists and quotes, found by a line scanner in `core/note_diagrams.rs`. A rare mistake of it costs one wrong hint.
+- **The blocks** are fences of backticks or tildes whose language is `mermaid` in any case, also in lists and quotes, found by a line scanner in `core/note_diagrams.rs`, whose time grows with the document's length: it opens at most 100 lists and quotes inside one another, a document without the word `mermaid` isn't scanned, and the scan ends with the wait or the channel, then without `diagrams`. A rare mistake of it costs one wrong hint.
 - **The limits** of a diagram in a document are in `app/web/test/fixtures/note-diagram-limits.json`, which the app and the daemon are both tested against:
 
 | Limit | Value |
@@ -4169,7 +4170,7 @@ When `create_panel`, `update_panel` or `show_file` has its answer for a Markdown
 | Source of a document's blocks | 100,000 bytes |
 | SVG of a document's blocks | 4,000,000 characters |
 
-  Blocks count in document order. One over its own source limit is a failure (`too_large`), counts as one of the 50 but not towards the document's source, and the next one is still checked. The first block past a limit of the document is named in `failed` with `limit` and which limit, isn't in `checked`, and ends the check, so none after it is checked.
+  Blocks count in document order. One over its own source limit is a failure (`too_large`), is one of the document's 50 blocks but isn't counted towards its source, and the next one is still checked. The first block past a limit of the document is named in `failed` with `limit` and which limit, isn't in `checked`, and ends the check, so none after it is checked.
 - **Mermaid panels go first.** A note has one block at a time in the diagram check's queue, any waiting check of a panel is taken before it, and a block is stopped after 1 s. So a note keeps a panel waiting for one block at most.
 
 **Idempotency (D11)**

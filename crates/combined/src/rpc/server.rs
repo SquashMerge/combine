@@ -1800,6 +1800,8 @@ struct Server {
     panel_deferred: VecDeque<Deferred>,
     /// A `create` waiting for its new space to load.
     parked_create: Option<PanelCall>,
+    /// The tool calls that wait for a followed file to be read, by panel.
+    file_reads: Vec<(SpaceId, String, std::sync::mpsc::Sender<()>)>,
     /// Panels a close or remove may have deleted: each is taken out of its space's layout at the
     /// next idle point, if the store then holds it removed.
     removals: Vec<(SpaceId, String)>,
@@ -2082,6 +2084,7 @@ pub async fn serve_watched(
         panel_queue: VecDeque::new(),
         panel_deferred: VecDeque::new(),
         parked_create: None,
+        file_reads: Vec::new(),
         removals: Vec::new(),
         delete_failures: Vec::new(),
         client_answers: Vec::new(),
@@ -7364,6 +7367,13 @@ impl Server {
             PanelCall::Status { space, id, reply } => {
                 PanelAnswer::View(reply, self.panels.get(&space, &id).map(|(view, _)| view))
             }
+            PanelCall::ReadFile { space, id, reply } => {
+                if self.panels.read_followed_now(&space, &id) {
+                    self.file_reads.push((space, id, reply));
+                    self.pump_panels();
+                }
+                return;
+            }
             PanelCall::SelectedStatus {
                 space,
                 id,
@@ -8077,8 +8087,22 @@ impl Server {
                 path,
                 read,
             } => {
-                self.panels
-                    .apply_followed(&space, &panel, &path, read, now, self.driver.core_mut())
+                self.panels.apply_followed(
+                    &space,
+                    &panel,
+                    &path,
+                    read,
+                    now,
+                    self.driver.core_mut(),
+                );
+                // A call is only taken while the lane is idle, so this is the read it asked for.
+                self.file_reads.retain(|(of, id, reply)| {
+                    let ended = *of == space && *id == panel;
+                    if ended {
+                        let _ = reply.send(());
+                    }
+                    !ended
+                });
             }
             LaneOutcome::Saved { ticket, report } => self.panels.apply_saved(ticket, report, now),
             LaneOutcome::Deleted { ticket, report } => {

@@ -15,7 +15,9 @@ fn shared() -> Value {
 }
 
 fn found(text: &str) -> Vec<(usize, String)> {
-    mermaid_blocks(text)
+    mermaid_blocks(text, || true)
+        .unwrap()
+        .blocks
         .into_iter()
         .map(|block| (block.line, block.source))
         .collect()
@@ -138,4 +140,87 @@ fn tabs_and_the_fences_own_indent_are_taken_off() {
     );
     // Half a tab is left as spaces.
     assert_eq!(found("> ```mermaid\n>\ta\n> ```"), [block(1, "  a\n")]);
+}
+
+/// As much as a followed file may hold.
+const FILE_MAX: usize = 2 * 1024 * 1024;
+
+fn filled(head: &str, unit: &str) -> String {
+    let mut text = format!("mermaid\n{head}");
+    text.push_str(&unit.repeat((FILE_MAX - text.len()) / unit.len()));
+    text
+}
+
+#[test]
+fn the_scan_of_the_worst_documents_takes_steps_in_proportion_to_their_length() {
+    let items = "- ".repeat(100);
+    let quoted_items = "> - ".repeat(50);
+    let spaces = " ".repeat(FILE_MAX / 2);
+    let worst = [
+        // Every blank line goes into every open list.
+        (
+            "blank lines under lists",
+            filled(&format!("{items}x\n"), "\n"),
+        ),
+        (
+            "blank lines under lists and quotes",
+            filled(&format!("{quoted_items}x\n"), ">\n"),
+        ),
+        // A long run of white space that every open list asks about.
+        (
+            "spaces under lists",
+            filled(&format!("{items}x\n"), &" ".repeat(4096)),
+        ),
+        ("one long line of spaces", filled(&items, " ")),
+        ("one long line of tabs", filled(&items, "\t")),
+        (
+            "spaces before the text",
+            filled(&format!("{items}x\n{spaces}"), "y"),
+        ),
+        ("marks without end", filled("", "- ")),
+        ("quotes without end", filled("", ">")),
+        ("numbers without end", filled("", "1. ")),
+        ("digits", filled("", "1")),
+        ("every line a list", filled("", &format!("{items}\n"))),
+        ("fences", filled("", "```mermaid\n```\n")),
+        (
+            "an unclosed fence in lists",
+            filled(&format!("{items}```mermaid\n"), "\n"),
+        ),
+        ("backticks", filled("", "`")),
+        ("line breaks", filled("", "\r\n")),
+    ];
+    for (name, text) in worst {
+        let scan = mermaid_blocks(&text, || true).unwrap();
+        // A line of one byte can go into all of the 100 it may be nested in.
+        let most = 101 * text.len() as u64;
+        assert!(scan.steps <= most, "{name}: {} steps", scan.steps);
+    }
+}
+
+#[test]
+fn past_the_nesting_limit_a_mark_is_text() {
+    let fence = |marks: usize| {
+        let text = format!("{}```mermaid\n", "> ".repeat(marks));
+        found(&text).len()
+    };
+    assert_eq!((fence(100), fence(101)), (1, 0));
+}
+
+#[test]
+fn a_document_without_the_word_is_not_scanned() {
+    let text = "- - - x\n".repeat(10_000);
+    let scan = mermaid_blocks(&text, || panic!("not scanned")).unwrap();
+    assert_eq!((scan.blocks.len(), scan.steps), (0, 0));
+}
+
+#[test]
+fn a_scan_stops_when_told_to() {
+    let text = "```mermaid\n```\n".repeat(2_000);
+    let mut looks = 0;
+    let scan = mermaid_blocks(&text, || {
+        looks += 1;
+        looks < 2
+    });
+    assert_eq!((scan, looks), (None, 2));
 }

@@ -84,6 +84,11 @@ pub trait PanelApi {
     fn content(&self, _id: &str) -> Result<(PanelView, String), PanelApiError> {
         Err(PanelApiError::Stopped)
     }
+    /// Reads the file a file panel follows again. The receiver hears when that read has ended,
+    /// and is closed at once when there is nothing to read.
+    fn read_file(&self, _id: &str) -> mpsc::Receiver<()> {
+        mpsc::channel().1
+    }
     /// Checks one Mermaid block of a Markdown panel. An API with no diagram check hangs up.
     fn check_block(&self, _block: BlockCheck) -> BlockReply {
         mpsc::channel().1
