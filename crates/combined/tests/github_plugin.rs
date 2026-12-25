@@ -1544,6 +1544,7 @@ async fn github_g3_pr_detail_maps_and_bounds_export() {
             ])
         );
         assert!(detail.get("comments_total").is_none());
+        assert_eq!(detail["comments_coverage"], "All comments shown");
     }
     for (assignees, comments) in [(Value::Null, json!([])), (json!([]), Value::Null)] {
         data = base.clone();
@@ -1559,6 +1560,7 @@ async fn github_g3_pr_detail_maps_and_bounds_export() {
         );
         assert_eq!(detail["comments"], json!([]));
         assert!(detail.get("comments_total").is_none());
+        assert_eq!(detail["comments_coverage"], "All comments shown");
     }
     for (field, bad) in [
         ("number", json!(41)),
@@ -2867,6 +2869,7 @@ async fn github_issue_detail_maps_complete_comments_in_order() {
         ])
     );
     assert!(detail.get("comments_total").is_none());
+    assert_eq!(detail["comments_coverage"], "All comments shown");
 }
 
 #[tokio::test]
@@ -2885,6 +2888,7 @@ async fn github_issue_detail_with_empty_optional_arrays() {
         assert_eq!(detail["body_markdown"], "");
         assert_eq!(detail["comments"], json!([]));
         assert!(detail.get("comments_total").is_none());
+        assert_eq!(detail["comments_coverage"], "All comments shown");
     }
     data.as_object_mut().unwrap().remove("comments");
     let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;

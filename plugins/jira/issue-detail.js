@@ -453,7 +453,12 @@ function detailOf(data, requested, site) {
   requireObject(data.fields, "fields");
   const fields = data.fields;
   const issue = issueOf(fields, key, site);
-  const detail = { issue, body_markdown: markdownOf(fields.description, BODY_BYTES), comments: [] };
+  const detail = {
+    issue,
+    body_markdown: markdownOf(fields.description, BODY_BYTES),
+    comments: [],
+    comments_coverage: "All comments shown",
+  };
 
   const { page, total } = commentPageOf(fields.comment);
   const candidates = [];
@@ -470,6 +475,7 @@ function detailOf(data, requested, site) {
     return detail;
   }
   // The total takes space itself: budget it before choosing a prefix of whole comments.
+  delete detail.comments_coverage;
   detail.comments_total = total;
   let bytes = compactBytes(detail);
   for (const { comment, bytes: size } of candidates) {

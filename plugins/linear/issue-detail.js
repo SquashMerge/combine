@@ -41,11 +41,6 @@ export default async function load(ctx) {
       issueId: selected.id, limit: FETCH_COMMENTS, orderBy: "createdAt",
     }));
     const discussion = commentsOf(payload);
-    // Omitting comments_total would tell the shared View that all comments are shown.
-    if (discussion === null) {
-      return detailError(LIST_COMMENTS, "source_failed",
-        `Linear has more than ${payload.comments.length} comments and did not report a total`);
-    }
     const detail = { issue, body_markdown, ...discussion };
     if (utf8Bytes(JSON.stringify(detail)) > DETAIL_MAX) throw new Malformed();
     return ok(TYPE, [detail]);
@@ -91,11 +86,13 @@ function commentsOf({ comments, hasNextPage, cursor, totalCount }) {
     };
     if (shown.length < SHOW_COMMENTS) shown.push(record);
   }
-  if (hasNextPage && totalCount === undefined) return null;
+  if (hasNextPage && totalCount === undefined) {
+    return { comments: shown, comments_coverage: "More comments not counted" };
+  }
   if (hasNextPage || count > SHOW_COMMENTS) {
     return { comments: shown, comments_total: hasNextPage ? totalCount : count };
   }
-  return { comments: shown };
+  return { comments: shown, comments_coverage: "All comments shown" };
 }
 
 function failed(tool, error) {

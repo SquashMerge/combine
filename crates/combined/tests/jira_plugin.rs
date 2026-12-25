@@ -2526,6 +2526,7 @@ async fn comments_past_the_caps_are_counted_not_shown() {
     let record = result.record();
     assert_eq!(record["comments"].as_array().unwrap().len(), 100);
     assert_eq!(record["comments_total"], 150);
+    assert!(record.get("comments_coverage").is_none());
     assert_eq!(record["comments"][99]["body_markdown"], "note 99");
 
     let mut view = detail_view("PROJ-45");
@@ -2559,6 +2560,7 @@ async fn comments_past_the_caps_are_counted_not_shown() {
     let author = record["comments"][0]["author"].as_str().unwrap();
     assert_eq!(author.len(), 256);
     assert!(record.get("comments_total").is_none());
+    assert_eq!(record["comments_coverage"], "All comments shown");
 }
 
 #[tokio::test]

@@ -64,7 +64,7 @@ function detailOf(data, scope, id) {
     }
   }
 
-  const detail = { issue, body_markdown, comments: [] };
+  const detail = { issue, body_markdown, comments: [], comments_coverage: "All comments shown" };
   const allBytes = candidates.reduce((bytes, candidate, index) =>
     bytes + candidate.bytes + (index === 0 ? 0 : 1), compactBytes(detail));
   if (candidates.length === source.length && allBytes <= DETAIL_BYTES) {
@@ -72,6 +72,7 @@ function detailOf(data, scope, id) {
     return detail;
   }
   // The total itself takes space. Budget it before choosing a prefix of intact comments.
+  delete detail.comments_coverage;
   detail.comments_total = source.length;
   let bytes = compactBytes(detail);
   for (const { comment, bytes: size } of candidates) {

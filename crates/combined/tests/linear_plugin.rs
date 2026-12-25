@@ -1079,8 +1079,9 @@ fn assert_detail_record(
             "body_markdown":comment["body"]
         })).collect::<Vec<_>>()
     });
-    if let Some(total) = total {
-        expected["comments_total"] = json!(total);
+    match total {
+        Some(total) => expected["comments_total"] = json!(total),
+        None => expected["comments_coverage"] = json!("All comments shown"),
     }
     assert_eq!(result, json!({"type":DETAIL_TYPE,"records":[expected]}));
 }
@@ -1222,28 +1223,19 @@ fn linear_detail_calls_get_issue_then_list_comments() {
         rig.assert_tool_calls(&detail_calls());
     }
 
-    // A refresh without a known total must leave the last valid detail on offer.
-    let original = pull_detail(&mut rig, &draw);
+    // Without a known total the first comments are shown, and said not to be all.
     let mut no_total = comment_page(100);
     no_total["hasNextPage"] = json!(true);
     no_total["cursor"] = json!("next");
     rig.script([envelope(data["issue"].clone()), text(&no_total.to_string())]);
     refresh_detail(&mut rig, &draw);
-    let message = "Linear has more than 100 comments and did not report a total";
-    assert_detail_error(
-        &rig.run(),
-        "continuing comments without a total",
-        "linear/list_comments",
-        message,
-    );
-    let panel = rig.summary("detail", |panel| panel.state == PanelState::Failed);
-    assert_eq!(
-        panel.error.unwrap().message,
-        error_summary("source_failed", message)
-    );
-    let retained = panel.plugin.unwrap().announcement.unwrap();
-    assert_eq!(retained.result_id, draw.result_id);
-    assert_eq!(pull_detail(&mut rig, &retained), original);
+    rig.run();
+    draw = detail_draw(&mut rig, Some(draw.result_id));
+    let result = pull_detail(&mut rig, &draw);
+    let record = &result["records"][0];
+    assert_eq!(record["comments"].as_array().unwrap().len(), 20);
+    assert_eq!(record["comments_coverage"], "More comments not counted");
+    assert!(record.get("comments_total").is_none());
     rig.assert_tool_calls(&detail_calls());
 }
 
