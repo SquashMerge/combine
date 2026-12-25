@@ -7242,9 +7242,13 @@ impl Server {
                 return;
             }
             PanelCall::Placed { space, id, reply } => {
-                let placed =
-                    PanelId::new(id).is_ok_and(|panel| self.layouts.is_placed(&space, &panel));
-                drop(reply.send(Ok(placed)));
+                let answer =
+                    match self.layouts.open(&space, now) {
+                        Err(LayoutUnread::Loading) => Err(PanelApiError::LayoutLoading),
+                        Ok(_) | Err(LayoutUnread::Unusable(_)) => Ok(PanelId::new(id)
+                            .is_ok_and(|panel| self.layouts.is_placed(&space, &panel))),
+                    };
+                drop(reply.send(answer));
                 return;
             }
             PanelCall::Pin { space, id, reply } => {

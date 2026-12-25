@@ -56,7 +56,8 @@ pub trait PanelApi {
     fn layout(&self) -> Result<SpaceLayout, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
-    /// Whether a tile of the space's layout holds the panel.
+    /// Whether a tile of the space's layout holds the panel. `LayoutLoading` before the layout's
+    /// first read.
     fn is_placed(&self, _panel: &str) -> Result<bool, PanelApiError> {
         Ok(true)
     }

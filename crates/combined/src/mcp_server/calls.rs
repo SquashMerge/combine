@@ -1,4 +1,4 @@
-//! The seventeen tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! The eighteen tools: their arguments, the wait for a verdict, the remove read-back, the event
 //! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the kind
 //! list and lookup, the results and the audit lines.
 
@@ -22,15 +22,15 @@ use super::jsonrpc::{
 use super::{tool_error_code, McpServer};
 use crate::core::{
     canonical_json, check_mcp_emit, check_patterns, events_refusal, finish_lines_run, finish_run,
-    records_file, topics_dts_typed, unknown_session_refusal, CallSource, CallerMatch, ClientRender,
-    ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits,
-    LastGoodStatus, LastRun, ListedAvailability, ListedKind, PanelApiError, PanelCreate,
-    PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
-    RefreshRefusal, ResolvedCaller, ResolvedParam, ResponsePhase, ResultOutcome, RunFailure,
-    RunOutcome, RunReport, RunStatus, SelectedStatusRefusal, SelectionContext,
-    SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote, SubscribeRefusal,
-    ThreadRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
-    PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
+    followed_path, records_file, topics_dts_typed, unknown_session_refusal, CallSource,
+    CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec,
+    EmitRefusal, EventLimits, LastGoodStatus, LastRun, ListedAvailability, ListedKind,
+    PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem,
+    RecordTypeRegistry, RefreshRefusal, ResolvedCaller, ResolvedParam, ResponsePhase,
+    ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
+    SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote,
+    SubscribeRefusal, ThreadRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult,
+    BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
     valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, LayoutTab, Lifetime, PanelBody,
@@ -84,6 +84,8 @@ const LIST_TILES_MAX: usize = 786_432;
 const LAYOUT_WAIT: Duration = Duration::from_secs(5);
 const PLACEMENT_NOTE: &str =
     "the panel isn't in a tile now; the user can show it from the command palette";
+/// For a file panel that was open already, when the call named no tile.
+const FILE_UNPLACED_NOTE: &str = "The panel is open but in no tile. Pass placement to show it.";
 const TILES_NOTE: &str = "Combine doesn't know which tab a user is looking at, and a window can show another panel of a tile than the one listed. Ask the user where to put a panel, then pass that tile's ID as placement.";
 const KINDS_LOADING: &str =
     "this space's plugin lockfile or this host's plugins are still being read; try again";
@@ -119,6 +121,7 @@ pub(super) enum Tool {
     GetKind,
     ListTiles,
     Respond,
+    ShowFile,
 }
 
 impl Tool {
@@ -141,6 +144,7 @@ impl Tool {
             "get_kind" => Some(Tool::GetKind),
             "list_tiles" => Some(Tool::ListTiles),
             "respond" => Some(Tool::Respond),
+            "show_file" => Some(Tool::ShowFile),
             _ => None,
         }
     }
@@ -177,6 +181,7 @@ impl Tool {
             Tool::GetKind => "get_kind",
             Tool::ListTiles => "list_tiles",
             Tool::Respond => "respond",
+            Tool::ShowFile => "show_file",
         }
     }
 }
@@ -226,6 +231,14 @@ struct ShowArgs {
     title: Option<String>,
     id: Option<String>,
     idempotency_key: Option<String>,
+    placement: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShowFileArgs {
+    path: Option<String>,
+    title: Option<String>,
     placement: Option<String>,
 }
 
@@ -411,12 +424,23 @@ struct PanelResult<'a> {
     file_error: Option<&'a str>,
     read_only: bool,
     superseded: bool,
+    /// Set only for a file panel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<FileJson<'a>>,
     /// Set only by `panel_status`; every other tool's result omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_status: Option<Vec<RenderEntry<'a>>>,
     /// Set only by a create whose panel ended up in no tile.
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_note: Option<&'static str>,
+}
+
+/// The project file a file panel shows, and why its text may be old.
+#[derive(Serialize)]
+struct FileJson<'a> {
+    path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<&'a str>,
 }
 
 /// A plugin panel as a tool result shows it: `PanelResult`'s fields, then the scheduler's.
@@ -816,6 +840,16 @@ fn panel_json(
             file_error: view.file_error.as_deref(),
             read_only: view.read_only,
             superseded,
+            file: match &view.file.body {
+                PanelBody::File(path) => Some(FileJson {
+                    path: path.as_str(),
+                    problem: view
+                        .followed_problem
+                        .as_ref()
+                        .map(|problem| problem.message.as_str()),
+                }),
+                PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+            },
             render_status,
             placement_note,
         }),
@@ -1345,6 +1379,7 @@ impl McpServer {
             Tool::Create => self.create(arguments, api, closed),
             Tool::Update => self.update(arguments, api, closed),
             Tool::Show => self.show(arguments, api, closed),
+            Tool::ShowFile => self.show_file(arguments, api, closed),
             Tool::Remove => self.remove(arguments, api, closed),
             Tool::Status => return Some(answer(self.status(arguments, api).result(era))),
             Tool::List => return Some(answer(self.list(arguments, api, id, era))),
@@ -1605,6 +1640,37 @@ impl McpServer {
         self.create_and_wait(request, named, api, closed)
     }
 
+    /// The panel of a project file: the one that shows it already, else a new one.
+    fn show_file(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Outcome {
+        let args: ShowFileArgs = match parse_args(arguments) {
+            Ok(args) => args,
+            Err(error) => return refused(error, None),
+        };
+        let Some(path) = args.path else {
+            return refused(ToolError::required("path"), None);
+        };
+        let path = match followed_path(&self.space().0, &path) {
+            Ok(path) => path,
+            Err(why) => return refused(ToolError::invalid_field("path", why.to_string()), None),
+        };
+        let request = PanelCreate {
+            id: None,
+            lifetime: Lifetime::Persistent,
+            body: PanelBody::File(path),
+            title: args.title,
+            idempotency_key: None,
+            created_by: Some(self.created_by()),
+            placement: args.placement,
+            content: String::new(),
+        };
+        self.create_and_wait(request, None, api, closed)
+    }
+
     /// The caller's terminal when the call is known to come from it. An OpenCode server's claim
     /// may be another agent's, unless the server runs for one agent alone.
     fn proven_terminal(&self) -> Option<TermId> {
@@ -1676,11 +1742,15 @@ impl McpServer {
         api: &dyn PanelApi,
         closed: &AtomicBool,
     ) -> Outcome {
-        let placement_asked = request.placement.is_some();
+        let unplaced_note = match (&request.placement, &request.body) {
+            (Some(_), _) => Some(PLACEMENT_NOTE),
+            (None, PanelBody::File(_)) => Some(FILE_UNPLACED_NOTE),
+            (None, PanelBody::Static(_) | PanelBody::Plugin(_)) => None,
+        };
         let creator = self.proven_terminal();
         let create = || api.create_by(request.clone(), creator.clone());
         match self.past_first_read(closed, create) {
-            Some(Ok(view)) => self.wait(view, placement_asked, api, closed),
+            Some(Ok(view)) => self.wait(view, unplaced_note, api, closed),
             Some(Err(error)) => refused(ToolError::api(&error), named),
             None => {
                 let entry = Entry {
@@ -1735,19 +1805,19 @@ impl McpServer {
             title: args.title,
         };
         match api.update(&panel, update) {
-            Ok(view) => self.wait(view, false, api, closed),
+            Ok(view) => self.wait(view, None, api, closed),
             Err(error) => refused(ToolError::api(&error), Some(panel)),
         }
     }
 
     /// Reads the panel again at once, then every poll, until its state isn't `validating` or the
     /// wait is over. The first read is what makes the answer true when the call gave way to an
-    /// outside edit. The closed flag is checked only between panel calls. A create that asked
-    /// for a placement is told when the panel isn't in a tile.
+    /// outside edit. The closed flag is checked only between panel calls. The answer carries
+    /// `unplaced_note` when the panel isn't in a tile.
     fn wait(
         &self,
         first: PanelView,
-        placement_asked: bool,
+        unplaced_note: Option<&'static str>,
         api: &dyn PanelApi,
         closed: &AtomicBool,
     ) -> Outcome {
@@ -1755,10 +1825,11 @@ impl McpServer {
         let deadline = Instant::now() + self.options.wait;
         let mut last = Shown::of(first);
         let answered = |seen: &Shown, superseded| {
-            let unplaced = placement_asked
-                && seen.state() != PanelState::Removed
-                && matches!(api.is_placed(&seen.view.id), Ok(false));
-            let note = unplaced.then_some(PLACEMENT_NOTE);
+            let note = unplaced_note.filter(|_| {
+                let placed = || api.is_placed(&seen.view.id);
+                seen.state() != PanelState::Removed
+                    && matches!(self.past_first_read(closed, placed), Some(Ok(false)))
+            });
             (Some(Reply::panel(seen, superseded, note)), entry_of(seen))
         };
         loop {
