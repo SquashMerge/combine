@@ -15,6 +15,7 @@ use combine_protocol::{
     ErrorCode, HostId, LayoutSnapshot, PanelThreadPush, Panels, RequestId, SpacePlugins, TermId,
 };
 use combined::adapters::fs::data_dir::DataDir;
+use combined::adapters::fs::tracker_store::FsTrackerStore;
 use combined::core::LayoutTiming;
 use combined::model::{Scope, SpaceId, SpawnSpec};
 use combined::ports::FileStore;
@@ -62,6 +63,7 @@ pub struct PanelDaemon {
     pub term: TermId,
     /// The caller identity the server resolves MCP callers with, when the test asked for one.
     callers: Option<Arc<FakeCallerIdentity>>,
+    keeps_tracker: bool,
     server: Option<ServerHandle>,
 }
 
@@ -103,6 +105,7 @@ impl PanelDaemon {
             host_id: HostId(host_id.to_string()),
             term,
             callers: None,
+            keeps_tracker: false,
             server: None,
         }
     }
@@ -112,6 +115,12 @@ impl PanelDaemon {
     pub fn accept_terminal_callers(&mut self) {
         let socket = self.socket.to_string_lossy().into_owned();
         self.callers = Some(Arc::new(FakeCallerIdentity::new(Some(&socket))));
+    }
+
+    /// Whether the next start reads the Tracker from this daemon's data directory and keeps it
+    /// there, as the installed daemon does.
+    pub fn keep_tracker(&mut self, keep: bool) {
+        self.keeps_tracker = keep;
     }
 
     /// The daemon's socket, as an MCP caller names it.
@@ -158,6 +167,7 @@ impl PanelDaemon {
         let backend: Arc<dyn TerminalBackend> = self.backend.clone();
         let host_id = self.host_id.clone();
         let callers = self.callers.clone();
+        let tracker = self.keeps_tracker.then(|| data_dir.tracker_json());
         let server = rpc::spawn(
             socket,
             move || {
@@ -166,6 +176,9 @@ impl PanelDaemon {
                     server_parts(backend, id_base, host_id, ids).expect("build the server");
                 if let Some(callers) = callers {
                     parts.caller_identity = Some(callers);
+                }
+                if let Some(path) = tracker {
+                    parts.tracker = Arc::new(FsTrackerStore::new(path));
                 }
                 parts
             },

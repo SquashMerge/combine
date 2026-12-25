@@ -13,6 +13,7 @@ import {
   ACT_ON_PANEL_THREAD_COMMAND,
   SAVE_PANEL_DRAFT_COMMAND,
   EMIT_PANEL_EVENT_COMMAND,
+  ACT_ON_ITEM_COMMAND,
   END_SUBSCRIPTION_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
@@ -113,6 +114,7 @@ const contract = JSON.parse(
     savePanelDraft: string;
     sendPrompt: string;
     endSubscription: string;
+    actOnItem: string;
     cspProbeReport: string;
   };
 };
@@ -170,5 +172,6 @@ it('matches the shared ipc contract fixture', () => {
   expect(EMIT_PANEL_EVENT_COMMAND).toBe(contract.commands.emitPanelEvent);
   expect(SEND_PROMPT_COMMAND).toBe(contract.commands.sendPrompt);
   expect(END_SUBSCRIPTION_COMMAND).toBe(contract.commands.endSubscription);
+  expect(ACT_ON_ITEM_COMMAND).toBe(contract.commands.actOnItem);
   expect(CSP_PROBE_REPORT_COMMAND).toBe(contract.commands.cspProbeReport);
 });

@@ -1,0 +1,228 @@
+/**
+ * The Tracker (#381): what the user's agents need from them, over every host, as rows to draw.
+ * Nothing here draws or acts. An item's title is one safe line; its detail and links are an
+ * agent's text, so a link's words are made here, from its address.
+ */
+import type { HostView, ItemStatus, TerminalSummary, TrackerItem } from './hosts';
+import { type HostId, type TermId, compareDecimalU64 } from './ids';
+import { type RequestView, appName, isUnfinished, requestView } from './panelThreads';
+import { agoText } from './records';
+import { type SpaceKey, folderName } from './space';
+import { type ActionSession, actionSessionOf } from './terminalActions';
+import { openableUrl } from './urls';
+
+/** The groups in the order they show. */
+const GROUPS: readonly { status: ItemStatus; label: string }[] = [
+  { status: 'waiting_on_operator', label: 'Waiting for you' },
+  { status: 'todo', label: 'To do' },
+  { status: 'in_progress', label: 'In progress' },
+  { status: 'blocked', label: 'Blocked' },
+  { status: 'done', label: 'Done' },
+];
+
+/** What a press on the line under a title shows; `none` is a line that can't be pressed. */
+export type ItemPlace =
+  | { kind: 'terminal'; space: SpaceKey; terminal: TermId }
+  | { kind: 'space'; space: SpaceKey }
+  | { kind: 'none'; reason: string };
+
+/** A link: `text` for the button, `address` for its tooltip and to open. */
+export interface ItemLinkView {
+  text: string;
+  address: string;
+}
+
+/** How the Start the user pressed is doing. */
+export interface StartView extends Pick<RequestView, 'label' | 'note' | 'spinner' | 'disabled'> {
+  buttons: { action: 'start' | 'drop_start'; label: string }[];
+}
+
+export interface TrackerRow {
+  /** Unlike the item's ID, unique over all hosts. */
+  key: string;
+  hostId: HostId;
+  item: TrackerItem;
+  /** The session to act in. Without one every action is off, and `offline` says why. */
+  session: ActionSession | null;
+  offline: string | null;
+  /** The parts of the line under the title: the space, the host if there are several, the agent and the age. */
+  line: string[];
+  times: string;
+  place: ItemPlace;
+  links: ItemLinkView[];
+  /** `Done by you` and the like, on a done item. */
+  doneBy: string | null;
+  /** The Start button, on a to-do that wasn't started; `off` is why it can't be pressed. */
+  start: { off: string | null } | null;
+  /** Takes the Start button's place once it was pressed. */
+  started: StartView | null;
+}
+
+export interface TrackerView {
+  /** How many items wait for the user. */
+  waiting: number;
+  /** Without the empty ones. */
+  groups: { status: ItemStatus; label: string; rows: TrackerRow[] }[];
+}
+
+/** When the app first saw a terminal's agent idle, if it is. */
+export type IdleSince = (host: HostView, terminal: TermId) => number | undefined;
+
+function listed(host: HostView, id: TermId | undefined): { space: SpaceKey; terminal: TerminalSummary } | null {
+  for (const space of host.spaces) {
+    const terminal = space.terminals.find((candidate) => candidate.id === id);
+    if (terminal !== undefined) return { space: space.key, terminal };
+  }
+  return null;
+}
+
+const STATE_WORDS = {
+  working: 'working',
+  idle: 'idle',
+  done: 'idle',
+  blocked: 'waiting in its terminal',
+  error: 'reports an error',
+  unknown: 'status unknown',
+} as const;
+
+/** The item's agent in words, and whether it is there to be told something. */
+function ownerView(host: HostView, { owner }: TrackerItem): { text: string; here: TerminalSummary | null } {
+  if (owner === null) return { text: 'agent unknown', here: null };
+  const name = appName(owner);
+  const gone = { text: `${name} is gone`, here: null };
+  switch (owner.presence) {
+    case 'here': {
+      const terminal = listed(host, owner.terminal)?.terminal;
+      if (terminal === undefined || terminal.state === 'exited') return gone;
+      return { text: `${name}, ${STATE_WORDS[terminal.agent?.state ?? 'unknown']}`, here: terminal };
+    }
+    case 'moved':
+      return { text: `${name} moved to another space`, here: null };
+    case 'other_program':
+      return { text: `${name} is gone; another program runs there`, here: null };
+    case 'gone':
+      return gone;
+  }
+}
+
+/** Why the item's agent can't be told to start now, or `null` when it can. */
+function startOff(offline: string | null, agent: ReturnType<typeof ownerView>, name: string): string | null {
+  if (offline !== null) return offline;
+  if (agent.here === null) return agent.text;
+  if (agent.here.agent === null) return `${name} reports no status`;
+  return agent.here.promptRefusal;
+}
+
+/** Where the line leads: to the agent's terminal while it is listed, else to the item's space. */
+function placeOf(host: HostView, hostId: HostId, item: TrackerItem, offline: string | null): ItemPlace {
+  if (offline !== null) return { kind: 'none', reason: offline };
+  const found = listed(host, item.owner?.terminal);
+  // A running terminal of an agent that is gone is another one's: a new backend gives IDs anew.
+  if (found !== null && (item.owner?.presence !== 'gone' || found.terminal.state === 'exited')) {
+    return { kind: 'terminal', space: found.space, terminal: found.terminal.id };
+  }
+  const space = host.spaces.find((candidate) => candidate.key.path === item.space);
+  if (space === undefined) return { kind: 'none', reason: "This space isn't there any more" };
+  return { kind: 'space', space: { hostId, path: item.space } };
+}
+
+const GITHUB_ITEM = /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/(?:pull|issues)\/([1-9][0-9]*)$/;
+
+/**
+ * A link that says where it goes, whatever the agent typed: the address is as the browser reads
+ * it, with other alphabets in the host as punycode and direction marks escaped. `null` for what
+ * isn't a web address.
+ */
+export function linkView(url: string): ItemLinkView | null {
+  const address = openableUrl(url);
+  if (address === null) return null;
+  const [, owner, repo, number] = (address === url && GITHUB_ITEM.exec(address)) || [];
+  return { text: number === undefined ? new URL(address).host : `${owner}/${repo}#${number}`, address };
+}
+
+/** What a Start shows, from the words of a panel's request. No other agent can be chosen here. */
+function startedView(
+  host: HostView,
+  item: TrackerItem,
+  off: string | null,
+  offline: string | null,
+  nowMs: number,
+  idleSince: IdleSince,
+): StartView | null {
+  const thread = item.start;
+  const request = thread?.requests.filter(isUnfinished).at(-1);
+  if (item.status !== 'todo' || thread === null || request === undefined) return null;
+  const terminals = host.spaces.flatMap((space) => space.terminals).map((terminal) => {
+    const since = idleSince(host, terminal.id);
+    return since === undefined ? terminal : { ...terminal, idleSinceMs: since };
+  });
+  const { label, note, spinner, disabled, buttons } = requestView(request, thread, terminals, nowMs, offline);
+  return {
+    label,
+    note: note?.replace(/ Choose another agent\.$/, '') ?? null,
+    spinner,
+    disabled,
+    buttons: buttons.flatMap(({ action }): StartView['buttons'] => {
+      if (action === 'close') return [{ action: 'drop_start', label: 'Drop request' }];
+      const again = (action === 'send' || action === 'send_again') && off === null;
+      return again ? [{ action: 'start', label: 'Send again' }] : [];
+    }),
+  };
+}
+
+function doneByText({ status, doneBy, owner }: TrackerItem): string | null {
+  if (status !== 'done') return null;
+  return doneBy === 'user' ? 'Done by you' : `Done by ${appName(owner, 'the agent')}`;
+}
+
+function rowOf(host: HostView, hostId: HostId, item: TrackerItem, several: boolean, nowMs: number, idleSince: IdleSince): TrackerRow {
+  const session = actionSessionOf(host);
+  const offline = session === null ? `${host.name} is offline` : null;
+  const agent = ownerView(host, item);
+  const off = startOff(offline, agent, appName(item.owner));
+  const started = startedView(host, item, off, offline, nowMs, idleSince);
+  const space = host.spaces.find((candidate) => candidate.key.path === item.space)?.name ?? folderName(item.space);
+  const age = agoText(item.checkedMs, nowMs);
+  return {
+    key: `${hostId}:${item.id}`,
+    hostId,
+    item,
+    session,
+    offline,
+    line: [space, ...(several ? [host.name] : []), agent.text, age.replace(/ ago$/, '')],
+    times: `Written ${agoText(item.writtenMs, nowMs)}, checked ${age}`,
+    place: placeOf(host, hostId, item, offline),
+    links: item.links.flatMap(({ url }) => linkView(url) ?? []),
+    doneBy: doneByText(item),
+    start: item.status === 'todo' && started === null ? { off } : null,
+    started,
+  };
+}
+
+/**
+ * Every host's items in their groups. In a group the one that has had its status longest comes
+ * first, so a new one goes to the end and no row moves under the pointer.
+ */
+export function trackerView(
+  hosts: readonly HostView[],
+  nowMs: number,
+  idleSince: IdleSince = () => undefined,
+): TrackerView {
+  const several = hosts.length > 1;
+  const rows = hosts.flatMap((host) => {
+    const { hostId } = host;
+    if (hostId === null) return [];
+    const own = (host.tracker ?? []).map((item) => rowOf(host, hostId, item, several, nowMs, idleSince));
+    return own.sort((a, b) => compareDecimalU64(a.item.id, b.item.id));
+  });
+  // The sort is stable: equal times stay in the order of hosts, then of IDs.
+  rows.sort((a, b) => a.item.statusMs - b.item.statusMs);
+  const groups = GROUPS.map((group) => ({ ...group, rows: rows.filter((row) => row.item.status === group.status) }));
+  return {
+    waiting: rows.filter((row) => row.item.status === 'waiting_on_operator').length,
+    groups: groups.filter((group) => group.rows.length > 0),
+  };
+}
+
+/** What a screen reader is told when the number changes. */
+export const waitingText = (waiting: number): string => `Tracker: ${waiting} waiting for you`;

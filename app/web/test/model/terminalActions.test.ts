@@ -142,7 +142,7 @@ describe('parseTerminalActionEvent', () => {
       expect(message).not.toContain(secret);
     }
     expect(() => parseTerminalActionEvent({ kind: 'x', hostId: 'h' })).toThrow(
-      'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "error" or "disconnected"',
+      'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "error" or "disconnected"',
     );
   });
 });

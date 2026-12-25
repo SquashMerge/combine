@@ -8,6 +8,7 @@ import {
   parseHostId,
   parseTermId,
 } from './ids';
+import { type PanelThread, parsePanelThread } from './panelThreads';
 import { type SpaceKey, spaceKeyId } from './space';
 
 export type TerminalState = 'running' | 'waiting' | 'idle' | 'exited' | 'unknown';
@@ -71,6 +72,41 @@ export interface BackendView {
   instance: string | null;
 }
 
+const ITEM_STATUSES = ['todo', 'in_progress', 'waiting_on_operator', 'blocked', 'done'] as const;
+const PRESENCES = ['here', 'moved', 'other_program', 'gone'] as const;
+
+export type ItemStatus = (typeof ITEM_STATUSES)[number];
+/** Where an item's agent is: in its space, in another one, replaced in its terminal, or gone. */
+export type OwnerPresence = (typeof PRESENCES)[number];
+
+/** The agent that registered an item. `app` is empty when it named no program. */
+export interface ItemOwner {
+  terminal: TermId;
+  app: string;
+  presence: OwnerPresence;
+}
+
+/** One thing an agent registered for the user. All text but the title may be anything it wrote. */
+export interface TrackerItem {
+  id: DecimalU64;
+  /** The space's path on the item's host. */
+  space: string;
+  /** One line, safe to show. */
+  title: string;
+  status: ItemStatus;
+  /** Markdown. */
+  detail: string | null;
+  links: { url: string }[];
+  owner: ItemOwner | null;
+  writtenMs: number;
+  checkedMs: number;
+  /** Since when it has its status. */
+  statusMs: number;
+  doneBy: 'agent' | 'user' | null;
+  /** The user's Start of the item, while it has one. */
+  start: PanelThread | null;
+}
+
 export interface HostView {
   name: string;
   hostId: HostId | null;
@@ -82,6 +118,8 @@ export interface HostView {
   connectionNumber: DecimalU64;
   /** `null` until the host's first terminal list has arrived. */
   backend: BackendView | null;
+  /** The host's Tracker, in the daemon's order; the last one of a host that dropped. None is empty. */
+  tracker?: TrackerItem[];
 }
 
 export interface ConfigStatus {
@@ -238,6 +276,59 @@ function parseBackend(value: unknown, what: string): BackendView | null {
   };
 }
 
+function oneOf<T extends string>(words: readonly T[], value: unknown, what: string): T {
+  const word = words.find((known) => known === value);
+  if (word === undefined) throw new ModelError(`${what} is not a known word`);
+  return word;
+}
+
+function timeMs(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ModelError(`${what} must be a time in milliseconds`);
+  }
+  return value;
+}
+
+function parseOwner(value: unknown): ItemOwner | null {
+  if (value === null) return null;
+  const r = asRecord(value, 'item.owner');
+  return {
+    terminal: parseTermId(r['terminal'], 'item.owner.terminal'),
+    app: str(r['app'], 'item.owner.app'),
+    presence: oneOf(PRESENCES, r['presence'], 'item.owner.presence'),
+  };
+}
+
+function parseItem(value: unknown): TrackerItem {
+  const r = asRecord(value, 'item');
+  return {
+    id: parseDecimalU64(r['id']),
+    space: str(r['space'], 'item.space'),
+    title: str(r['title'], 'item.title'),
+    status: oneOf(ITEM_STATUSES, r['status'], 'item.status'),
+    detail: nullableStr(r['detail'], 'item.detail'),
+    links: array(r['links'], 'item.links').map((link) => ({ url: str(asRecord(link, 'item.link')['url'], 'item.link.url') })),
+    owner: parseOwner(r['owner']),
+    writtenMs: timeMs(r['writtenMs'], 'item.writtenMs'),
+    checkedMs: timeMs(r['checkedMs'], 'item.checkedMs'),
+    statusMs: timeMs(r['statusMs'], 'item.statusMs'),
+    doneBy: r['doneBy'] === null ? null : oneOf(['agent', 'user'], r['doneBy'], 'item.doneBy'),
+    start: r['start'] === null ? null : parsePanelThread(r['start']),
+  };
+}
+
+/** The items that can be read. One that can't is left out: it must not cost the host its spaces. */
+function parseTracker(value: unknown): TrackerItem[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item: unknown) => {
+    try {
+      return [parseItem(item)];
+    } catch {
+      return [];
+    }
+  });
+}
+
 function parseHost(value: unknown, what: string): HostView {
   const r = asRecord(value, what);
   const hostId = r['hostId'] === null ? null : parseHostId(r['hostId'], `${what}.hostId`);
@@ -249,6 +340,7 @@ function parseHost(value: unknown, what: string): HostView {
     spacesLive: bool(r['spacesLive'], `${what}.spacesLive`),
     connectionNumber: parseDecimalU64(r['connectionNumber']),
     backend: parseBackend(r['backend'], `${what}.backend`),
+    tracker: parseTracker(r['tracker']),
   };
   if (host.hostId === null && host.spaces.length > 0) {
     throw new ModelError(`${what} has spaces but no hostId`);

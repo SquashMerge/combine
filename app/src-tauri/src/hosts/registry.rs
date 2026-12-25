@@ -4,11 +4,11 @@
 //! `detail` fields, `config.error`, backend IDs and terminal text. `Dropped.reason` and
 //! `Failed.message` are Combine text and are stored whole.
 
-use combine_protocol::HostId;
+use combine_protocol::{HostId, TrackerItem};
 
 use super::model::{
     BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
-    HostsSnapshot, SpaceView,
+    HostsSnapshot, SpaceView, TrackerItemView,
 };
 use super::text::{display_text, is_blank};
 
@@ -106,6 +106,19 @@ impl HostRegistry {
         }
     }
 
+    /// Replaces the Tracker of the host with this ID, and says whether that changed anything.
+    pub fn replace_tracker(&mut self, host_id: &HostId, items: Vec<TrackerItem>) -> bool {
+        let items: Vec<TrackerItemView> = items.into_iter().map(Into::into).collect();
+        let host = self
+            .hosts
+            .iter_mut()
+            .find(|host| host.host_id.as_ref() == Some(host_id) && host.tracker != items);
+        let Some(host) = host else { return false };
+        host.tracker = items;
+        self.revision += 1;
+        true
+    }
+
     /// Whether the host with this ID is connected, with a live list from the connection and the
     /// backend instance `expected` names.
     pub fn is_current_session(&self, host_id: &HostId, expected: &ExpectedSession) -> bool {
@@ -175,6 +188,7 @@ mod tests {
             spaces_live: false,
             connection_number: DecimalU64(0),
             backend: None,
+            tracker: Vec::new(),
         }
     }
 

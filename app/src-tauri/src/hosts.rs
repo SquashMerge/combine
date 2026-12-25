@@ -22,6 +22,7 @@ pub mod supervisor;
 pub mod terminal_actions;
 pub mod terminals;
 pub mod text;
+pub mod threads;
 
 #[cfg(test)]
 mod testing;

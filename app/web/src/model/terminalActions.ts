@@ -61,6 +61,13 @@ export function actionSessionOf(host: HostView): ActionSession | null {
 /** The subscription to stop: a terminal's, or that of a session with no terminal. */
 export type SubscriptionTarget = TermId | { session: string };
 
+/** What the user does to a tracker item. Start names the terminal the row showed as its agent's. */
+export type ItemAction =
+  | { type: 'start'; terminal: TermId }
+  | { type: 'drop_start' }
+  | { type: 'done' }
+  | { type: 'reopen' };
+
 export type TerminalActionEvent =
   | { kind: 'ended'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
   | { kind: 'removed'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
@@ -76,6 +83,7 @@ export type TerminalActionEvent =
       session: string | null;
       ended: boolean;
     }
+  | { kind: 'item_set'; hostId: string; request: DecimalU64; item: DecimalU64 }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | { kind: 'disconnected'; hostId: string };
 
@@ -126,6 +134,8 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
         ended,
       };
     }
+    case 'item_set':
+      return { kind: 'item_set', hostId, request: parseDecimalU64(r['request']), item: parseDecimalU64(r['item']) };
     case 'error':
       return {
         kind: 'error',
@@ -138,7 +148,7 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
       return { kind: 'disconnected', hostId };
     default:
       throw new ModelError(
-        'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "error" or "disconnected"',
+        'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "error" or "disconnected"',
       );
   }
 }
