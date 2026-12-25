@@ -6,8 +6,10 @@ import { DEFAULT_LOOK, displayColours, resolveLook, type TerminalLook } from '..
 import { AttachmentMachine, REVEAL_CAP_MS } from '../../src/panels/attachmentMachine';
 import { FocusRequest } from '../../src/panels/focusRequest';
 import { TerminalController } from '../../src/panels/terminalController';
+import { TerminalImageMemory } from '../../src/panels/terminalImageMemory';
 import { displayFrom } from '../../src/renderers/terminal/geometry';
 import { TERMINAL_HISTORY_LINES } from '../../src/renderers/terminal/settings';
+import { TerminalImages } from '../../src/renderers/terminal/terminalImages';
 import { fakeXtermFactory, type FakeXterm } from '../support/fakeXterm';
 import {
   HOST_ID,
@@ -2827,5 +2829,127 @@ describe('terminalController a request that takes no input (#289)', () => {
       expect(request.pending).toBe(false);
       expect(claims(t)).toEqual([]);
     }
+  });
+});
+
+describe('terminalController inline images (#441)', () => {
+  /** Panels of one app: they share a memory. `keep` puts an image in a panel's store. */
+  function app() {
+    const imageMemory = new TerminalImageMemory(
+      () => new TerminalImages(() => Promise.resolve({ width: 1, height: 1, close: () => {} } as ImageBitmap)),
+    );
+    const panel = async (options: { backendInstance?: string; instance?: string | null; termId?: string } = {}) => {
+      const port = new MemoryTerminalPort(options.instance === undefined ? 'core-a' : options.instance);
+      const fake = fakeXtermFactory();
+      const controller = new TerminalController({
+        port,
+        hostId: HOST_ID,
+        termId: parseTermId(options.termId ?? 'term-1'),
+        backendInstance: options.backendInstance ?? null,
+        createAdapter: fake.factory,
+        imageMemory,
+      });
+      await controller.start(document.createElement('div'));
+      const stream = port.streams[0]!;
+      let attachment = 6;
+      const show = async () => {
+        attachment += 1;
+        controller.setVisible(true);
+        stream.emit(attachedEvent(attachment - 6, attachment));
+        stream.emit(startedEvent(cursor(attachment, 1, 0)));
+        await flush();
+      };
+      const hide = () => {
+        controller.setVisible(false);
+        stream.emit(closedEvent(cursor(attachment, 1, 1), 'detached'));
+      };
+      await show();
+      const images = () => fake.instances.at(-1)?.images;
+      return { controller, stream, fake, show, hide, images, port };
+    };
+    return { panel };
+  }
+  /** Puts a 1 × 1 image in the store, which then isn't empty. */
+  const keep = (images: TerminalImages | undefined) =>
+    images?.store(new Map([['a', 'T'], ['U', '1'], ['i', '1'], ['f', '24'], ['s', '1'], ['v', '1']]), 'AAAA');
+
+  it('gives the terminal its images back after a hide, a gap and another panel', async () => {
+    const { panel } = app();
+    const p = await panel();
+    const first = p.images();
+    expect(first).toBeInstanceOf(TerminalImages);
+    keep(first);
+    p.hide();
+    expect(p.fake.instances[0]?.disposed).toBe(true);
+    await p.show();
+    expect(p.fake.instances).toHaveLength(2);
+    expect(p.images()).toBe(first);
+    p.stream.emit(gapEvent(8, null));
+    p.stream.emit(attachedEvent(3, 9));
+    p.stream.emit(startedEvent(cursor(9, 2, 0)));
+    await flush();
+    expect(p.fake.instances).toHaveLength(3);
+    expect(p.images()).toBe(first);
+    p.hide();
+    // The pinned tab names the instance itself, and it is the same terminal.
+    expect((await panel({ backendInstance: 'core-a' })).images()).toBe(first);
+    expect((await panel({ termId: 'term-2' })).images()).not.toBe(first);
+  });
+
+  it('keeps an empty store while an instance is replaced in place', async () => {
+    const p = await app().panel();
+    const first = p.images();
+    p.stream.emit(startedEvent(cursor(7, 2, 0)));
+    await flush();
+    expect(p.fake.instances).toHaveLength(2);
+    expect(p.images()).toBe(first);
+  });
+
+  it('remembers nothing while the host names no backend instance, or once it names another', async () => {
+    const { panel } = app();
+    expect((await panel({ instance: null })).images()).toBeUndefined();
+    const p = await panel();
+    const first = p.images();
+    keep(first);
+    p.hide();
+    const next = await panel({ instance: 'core-b' });
+    expect(next.images()).not.toBe(first);
+    expect(first?.empty).toBe(true);
+  });
+
+  it("uses a pinned terminal's own backend instance, whatever the host serves by then", async () => {
+    const { panel } = app();
+    const p = await panel({ backendInstance: 'core-a' });
+    const first = p.images();
+    keep(first);
+    p.stream.emit(startedEvent(cursor(7, 2, 0)));
+    p.port.setConnected(HOST_ID, true, 'core-b');
+    await flush();
+    expect(p.fake.instances).toHaveLength(2);
+    expect(p.images()).toBe(first);
+  });
+
+  it('drops the images of an exited terminal when its panel hides, not before', async () => {
+    const p = await app().panel();
+    const images = p.images();
+    keep(images);
+    p.stream.emit(closedEvent(cursor(7, 1, 1), 'exited'));
+    expect(p.controller.getView().status).toEqual({ kind: 'exited' });
+    expect(images?.empty).toBe(false);
+    p.controller.setVisible(false);
+    expect(images?.empty).toBe(true);
+  });
+
+  it('keeps the instance and its images through a resume', async () => {
+    const p = await app().panel();
+    const images = p.images();
+    p.port.setConnected(HOST_ID, false);
+    p.port.setConnected(HOST_ID, true);
+    expect(p.stream.commands('resume')).toHaveLength(1);
+    p.stream.emit(resumedEvent(2, 7, null));
+    await flush();
+    expect(p.fake.instances).toHaveLength(1);
+    expect(p.fake.instances[0]?.disposed).toBe(false);
+    expect(p.images()).toBe(images);
   });
 });

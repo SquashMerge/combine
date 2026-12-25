@@ -19,6 +19,7 @@ import {
   closedEvent,
   cursor,
   ownershipEvent,
+  resizedEvent,
   startedEvent,
 } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
@@ -29,6 +30,8 @@ const BACKEND: BackendView = { id: 'herdr-core', instance: INSTANCE };
 const BUILD = terminal('term-1', 'build', 'make', 'running');
 const PIN = `.terminal/${INSTANCE}/term-1`;
 const PATH = '/work';
+/** Longer than every delay a panel puts before a command, its fit resize's included. */
+const SETTLED_MS = 1000;
 
 const context: TerminalTabsContext = {
   hostId: HOST_ID,
@@ -136,6 +139,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -216,12 +220,22 @@ describe('a terminal tab moved between tiles', () => {
     ['reordered in its own tile', split(tile('t1', ['p1', PIN], PIN), tile('t2', ['p2']))],
     ['left in place while its neighbour tab moves away', split(tile('t1', [PIN]), tile('t2', ['p2', 'p1']))],
   ])('a terminal %s keeps its attachment, and is not resized', async (_name, after) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const { port, fake, moved } = await mount(BEFORE, 't1');
     const first = port.streams[0] as MemoryTerminalStream;
     await goLive(first, 7, 7);
+    // The new owner fits the 80 by 24 PTY to its panel once, a moment after it goes live. That
+    // resize is due whether or not a tab moves, so it is done before the move.
+    act(() => vi.advanceTimersByTime(SETTLED_MS));
+    expect(first.commands('resize')).toEqual([
+      { op: 'resize', attachment: '7', ownershipGeneration: '1', size: { cols: 100, rows: 20 } },
+    ]);
+    act(() => first.emit(resizedEvent(cursor(7, 1, 1), 100, 20)));
+    await flush();
     const sent = first.sent.length;
 
     await moved(after, 't1');
+    act(() => vi.advanceTimersByTime(SETTLED_MS));
 
     expect(port.streams).toHaveLength(1);
     expect(fake.instances).toHaveLength(1);

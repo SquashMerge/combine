@@ -25,6 +25,7 @@ import {
   type TimerName,
 } from './attachmentMachine';
 import type { FocusRequest } from './focusRequest';
+import { terminalImageMemory, type ImageLease, type TerminalImageMemory } from './terminalImageMemory';
 
 const focusEpochs = new WeakMap<Document, number>();
 
@@ -44,6 +45,8 @@ export interface TerminalControllerOptions {
   look?: TerminalLook;
   /** Re-encodes an image that isn't PNG or JPEG as PNG; rejects when it can't. */
   convertImage?: (image: Blob) => Promise<Blob>;
+  /** Where inline images outlive an xterm instance; defaults to the app's own. */
+  imageMemory?: TerminalImageMemory;
 }
 
 /** The byte Ctrl+V sends when it pastes no image. */
@@ -121,6 +124,10 @@ export class TerminalController {
   private stream: TerminalStream | null = null;
   private host: HTMLElement | null = null;
   private adapter: XtermAdapter | null = null;
+  /** The live instance's use of the terminal's remembered images. */
+  private images: ImageLease | null = null;
+  /** The backend instance the last connection named; null when it named none. */
+  private served: string | null = null;
   private instanceToken = 0;
   private requestSeq = 0;
   private pendingSeq: number | null = null;
@@ -359,6 +366,10 @@ export class TerminalController {
       for (let next = this.inputs.shift(); next !== undefined; next = this.inputs.shift()) {
         if (next.kind === 'event' && !this.answersOutstandingRequest(next.event)) continue;
         if (next.kind === 'event' && next.event.type === 'ownership') this.checkSelection();
+        if (next.kind === 'event' && next.event.type === 'connection' && next.event.connected) {
+          this.served = next.event.instance;
+          if (this.served !== null) this.imageMemory().serves(this.options.hostId, this.served);
+        }
         for (const effect of this.machine.handle(next)) this.run(effect);
         this.refresh();
         this.keepFocusRequest(next);
@@ -446,6 +457,7 @@ export class TerminalController {
         this.cancelRefocus();
         this.adapter?.dispose();
         this.adapter = null;
+        this.swapImages(null);
         return;
       case 'write': {
         const token = this.instanceToken;
@@ -510,12 +522,41 @@ export class TerminalController {
       if (token !== this.instanceToken || this.stopped || this.host === null) return;
       const hadFocus = this.adapter?.hasFocus() ?? false;
       this.adapter?.dispose();
-      this.adapter = this.options.createAdapter(this.host, size, this.callbacks(token), this.look);
+      this.swapImages(this.openImages());
+      this.adapter = this.options.createAdapter(
+        this.host,
+        size,
+        this.callbacks(token),
+        this.look,
+        this.images?.images,
+      );
       if (hadFocus && !this.focusBlocked() && epoch === focusEpochs.get(document)) this.refocus(token, epoch);
       if (this.focusRequest?.takesInput === false) this.focusIfOwned();
       else this.takeRequestedFocus();
       this.dispatch({ kind: 'applied', cursor });
     });
+  }
+
+  private imageMemory(): TerminalImageMemory {
+    return this.options.imageMemory ?? terminalImageMemory;
+  }
+
+  /**
+   * The terminal's remembered images. A terminal ID means nothing without its backend instance, so
+   * with none named there are none, and the xterm instance keeps its own.
+   */
+  private openImages(): ImageLease | null {
+    const instance = this.options.backendInstance ?? this.served;
+    if (instance === null) return null;
+    return this.imageMemory().open(this.options.hostId, instance, this.options.termId);
+  }
+
+  /** The next lease is open before the last one closes, so a replaced instance's images stay. */
+  private swapImages(next: ImageLease | null): void {
+    const last = this.images;
+    this.images = next;
+    const kind = this.view.status?.kind;
+    last?.close(kind === 'exited' || kind === 'gone');
   }
 
   /**

@@ -27,6 +27,18 @@
   opacity: 0;
 }
 
+/*
+ * The images over xterm's text (#441) and the DOM renderer's selection (1), below its link
+ * underlines and the text an IME composes (5 and up).
+ */
+.terminal-view__images {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
 .terminal-view__overlay {
   position: absolute;
   top: 50%;
