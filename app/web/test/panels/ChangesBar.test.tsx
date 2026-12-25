@@ -443,3 +443,84 @@ describe('the bar keeps the focus and the keys', () => {
     elsewhere.remove();
   });
 });
+
+/** The drawn result, then a run that failed with it kept. */
+const failedOver = (id: string) => {
+  const summary = changesSummary(changesAnnouncement(id), {
+    state: 'failed', error: { code: 'failed', message: 'git took too long' } as PanelSummary['error'],
+  });
+  return { ...summary, plugin: { ...summary.plugin!, failedGeneration: '1' as DecimalU64 } };
+};
+const retryButton = () => screen.getByRole('button', { name: 'Retry' });
+
+describe('Refresh while it reads, and Retry as it goes', () => {
+  it('says it is reading, and a second press starts nothing', async () => {
+    const panel = await drawn();
+    fireEvent.click(refreshButton());
+    await act(async () => panel.port.refreshRequests[0]!.resolve({ outcome: 'admitted' }));
+    const reading = within(bar()).getByRole('button', { name: 'Reading…' });
+    expect(off(reading)).toBe(true);
+    fireEvent.click(reading);
+    expect(panel.port.refreshRequests).toHaveLength(1);
+    await newer(panel, '20');
+    expect(off(refreshButton())).toBe(false);
+  });
+
+  it('can be pressed again after the host ignored a press', async () => {
+    const panel = await drawn();
+    fireEvent.click(refreshButton());
+    await act(async () => panel.port.refreshRequests[0]!.resolve({ outcome: 'ignored' }));
+    fireEvent.click(refreshButton());
+    expect(panel.port.refreshRequests).toHaveLength(2);
+  });
+
+  it('gives way to Retry beside a kept result, and takes the focus back from it', async () => {
+    const panel = await drawn();
+    refreshButton().focus();
+    panel.show({ summary: failedOver('10') });
+    expect(within(bar()).queryByRole('button', { name: 'Refresh' })).toBeNull();
+    expect(document.activeElement).toBe(retryButton());
+    panel.show({ summary: changesSummary(changesAnnouncement('10')) });
+    expect(document.activeElement).toBe(refreshButton());
+  });
+
+  it('gives the focus to the base when Retry goes before there is a result', async () => {
+    const panel = mount({ summary: failed('failed', 'This folder is not in a git repository.') });
+    retryButton().focus();
+    panel.show({ summary: changesSummary(changesAnnouncement('10')) });
+    expect(document.activeElement).toBe(base());
+  });
+
+  it('takes a second choice only once the first is saved', async () => {
+    const panel = await drawn();
+    choose(/Last commit/);
+    fireEvent.click(item(/automatic/));
+    fireEvent.click(item(/Last commit/));
+    expect(panel.port.saves).toHaveLength(1);
+  });
+
+  it('says nothing of the first files while a later page is still to come', async () => {
+    const announcement = { ...changesAnnouncement('10'), laterPages: ['11' as DecimalU64] };
+    const panel = mount({ summary: changesSummary(announcement) });
+    await panel.pull([file(1, 5)], true);
+    expect(details()).toBe('1a2b3c4');
+  });
+
+  it('shows the details of a base whose name holds a direction mark', async () => {
+    await drawn({ base: 'release 2', doing: 'merge' }, 'release\u200e2');
+    expect(details()).toBe('1a2b3c4 · Merge under way');
+    expect(base().textContent).toBe('Compared with release 2');
+  });
+});
+
+describe('back to automatic', () => {
+  it('drops the named base\'s name and details until the new result', async () => {
+    const panel = await drawn({ base: 'release/2', doing: 'merge' }, 'release/2');
+    panel.show({ settings: settings('') });
+    expect(base().textContent).toBe('Compared with where the branch began');
+    expect(details()).toBeUndefined();
+    await newer(panel, '20');
+    expect(base().textContent).toBe('Compared with origin/main');
+    expect(details()).toBe('1a2b3c4');
+  });
+});

@@ -23,8 +23,11 @@ export interface ChangesBarProps {
   firstFiles: number | null;
   /** Saves the base. `expected` is the value shown, null for a setting that isn't there. */
   save: (value: string, expected: ScalarValue | null) => Promise<unknown>;
-  /** Reads the folder again; null while there is no result to refresh. */
-  refresh: (() => Promise<void>) | null;
+  /**
+   * Reads the folder again, answering false when the host ignored the press; null while there is no
+   * result to refresh.
+   */
+  refresh: (() => Promise<boolean>) | null;
 }
 
 /** The base's setting for automatic. A setting can't be removed, so it is saved as this. */
@@ -54,6 +57,10 @@ function detailsOf(changes: ResultChanges | null, firstFiles: number | null): st
   if (firstFiles !== null) details.push(`Only the first ${counted(firstFiles, 'file is', 'files are')} shown`);
   return details;
 }
+
+/** A name as the host's text arrives: on one line, without the marks that reorder it. */
+const oneLine = (value: ScalarValue): string =>
+  String(value).split(/[\p{White_Space}\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/u).filter(Boolean).join(' ');
 
 /** The base's name as the button shows it. Automatic is named by the result, once there is one. */
 function nameOf(value: ScalarValue, resolved: string | null): string {
@@ -103,6 +110,8 @@ export function ChangesBar({
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [refreshProblem, setRefreshProblem] = useState<string | null>(null);
+  // A press is being read for, until a newer result or a refusal. Another would start it over.
+  const [reading, setReading] = useState(false);
   // A save that was answered before the host listed the settings again.
   const [saved, setSaved] = useState<{ value: string; over: SettingsListing | null } | null>(null);
   const drawn = useRef(resultId);
@@ -121,7 +130,16 @@ export function ChangesBar({
   const held = saved !== null && saved.over === settings ? saved.value : settings?.values.get(CHANGES_BASE_SETTING) ?? null;
   const value = held ?? AUTOMATIC;
   const known = blocked === null || settings?.state === 'loaded' || settings?.state === 'missing';
-  const matches = changes !== null && (!known || value === AUTOMATIC || value === changes.base);
+  // Automatic can resolve to any name, so only the switch to it tells that the result drawn then is
+  // still a named base's.
+  const [last, setLast] = useState<{ value: ScalarValue | null; outdated: string | null }>(
+    { value: null, outdated: null });
+  if (known && last.value !== value) {
+    const fromNamed = value === AUTOMATIC && last.value !== null && changes?.base === oneLine(last.value);
+    setLast({ value, outdated: fromNamed ? resultId : null });
+  }
+  const matches = changes !== null && (!known
+    || (value === AUTOMATIC ? last.outdated !== resultId : oneLine(value) === changes.base));
   const shown = matches ? changes : null;
   const name = known ? nameOf(value, shown?.base ?? null)
     : changes === null ? null : nameOf(changes.base, null);
@@ -161,6 +179,7 @@ export function ChangesBar({
   const offered = refresh !== null;
   useEffect(() => {
     setRefreshProblem(null);
+    setReading(false);
   }, [resultId, connected, offered]);
 
   // A conflict names the value that replaced the one expected, and goes once that changes too.
@@ -284,17 +303,21 @@ export function ChangesBar({
           </svg>
         </button>
         {refresh !== null && (
-          <button ref={refreshButton} type="button" className="changes-refresh" aria-disabled={connected ? undefined : 'true'}
+          <button ref={refreshButton} type="button" className="changes-refresh" aria-disabled={connected && !reading ? undefined : 'true'}
             onClick={() => {
-              if (!connected) return;
+              if (!connected || reading) return;
+              setReading(true);
               setRefreshProblem(null);
               const about = resultId;
-              refresh().catch((error: unknown) => {
+              refresh().then((started) => {
+                if (mounted.current && !started) setReading(false);
+              }, (error: unknown) => {
                 if (!mounted.current || drawn.current !== about) return;
+                setReading(false);
                 setRefreshProblem(shownError(error instanceof Error ? error.message : String(error)));
               });
             }}>
-            Refresh
+            {reading ? 'Reading…' : 'Refresh'}
           </button>
         )}
         {/* One line, cut with `…`: a refresh that says more never moves the files. */}

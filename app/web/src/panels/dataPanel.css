@@ -162,6 +162,8 @@
 
 .changes-refresh {
   flex: none;
+  /* The same room while it reads, so the line doesn't move. */
+  min-width: 11ch;
 }
 
 .changes-details {

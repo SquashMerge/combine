@@ -869,6 +869,22 @@ function DataPanelInstance({
   const reviewSources = sourceApproval === null || onReviewSources === undefined ? null
     : (invoker: HTMLButtonElement) => onReviewSources(sourceApproval, invoker);
   const shown = drawn?.view;
+  // Retry goes when a read works again. Had it the focus, the Local changes bar takes it.
+  const lostRetry = useRef<Element | null>(null);
+  const retryButton = useCallback((node: HTMLButtonElement | null) => {
+    if (node === null) return;
+    const panel = node.closest('.data-panel');
+    return () => {
+      if (document.activeElement === node) lostRetry.current = panel;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const panel = lostRetry.current;
+    if (panel === null) return;
+    lostRetry.current = null;
+    const bar = panel.querySelector<HTMLElement>('.changes-refresh') ?? panel.querySelector<HTMLElement>('.changes-base');
+    bar?.focus();
+  });
   rowKeys.current = pages?.keys ?? [];
   // Whether a table or list returning to a row may still have it arrive.
   const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
@@ -976,7 +992,7 @@ function DataPanelInstance({
           if (result === 'refused') refuse('This link is no longer available.');
         }
       : undefined;
-    function refresh(trigger: ViewTrigger): Promise<void> | undefined {
+    function refresh(trigger: ViewTrigger): Promise<void | 'ignored'> | undefined {
       if (scope === undefined || drawn === null) return;
       const base = drawn;
       const { nativeSession, watch, port } = scope;
@@ -1023,7 +1039,7 @@ function DataPanelInstance({
         return false;
       })
         .then(
-          () => undefined,
+          ({ outcome }) => (outcome === 'ignored' ? outcome : undefined),
           (cause: unknown) => {
             // A newer draw or a lost host called it off, which is no refusal to report.
             if (controller.signal.aborted || !pending.isLive()) return;
@@ -1189,7 +1205,10 @@ function DataPanelInstance({
           firstFiles={firstFiles}
           save={(value, expected) => saveSetting(hostId, space, CHANGES_BASE_SETTING, value, expected)}
           refresh={shownActions === undefined || view.retryable ? null
-            : async () => { await shownActions.readSession()?.refresh?.({ kind: 'click' }); }}
+            : async () => {
+              const press = shownActions.readSession()?.refresh;
+              return press !== undefined && await press({ kind: 'click' }) !== 'ignored';
+            }}
         />
       )}
       {view.word !== null && !onTable && (
@@ -1242,6 +1261,7 @@ function DataPanelInstance({
               loses the focus; it only refuses to send another. Nothing ever focuses it. */}
           {view.retryable && (
             <button
+              ref={retryButton}
               type="button"
               className="data-panel-retry"
               aria-disabled={retrying || !connected || nativeSession === undefined || pageAttempts === undefined
