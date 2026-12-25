@@ -165,7 +165,7 @@ impl FsFileStore {
     }
 }
 
-fn content_hash(bytes: &[u8]) -> ContentHash {
+pub(super) fn content_hash(bytes: &[u8]) -> ContentHash {
     ContentHash(Sha256::digest(bytes).into())
 }
 
