@@ -106,7 +106,8 @@ describe('the bar says what is compared', () => {
   it('nothing changed, under the bar', async () => {
     await drawn({}, undefined, []);
     expect(details()).toBe('1a2b3c4');
-    expect(screen.getByText('No changed files.')).toBeTruthy();
+    // The panel's stylesheet pads it as a direct child.
+    expect(screen.getByText('No changed files.').parentElement!.className).toBe('data-panel-content');
   });
 
   it('files cut for their number, in place of the note about records', async () => {
@@ -263,7 +264,7 @@ describe('a base is chosen and saved', () => {
 describe('a wrong base can be put right', () => {
   it.each([
     ['an unknown base', 'failed', 'There is no branch or commit "gone" here.', 'gone'],
-    ['a base that is no name', 'invalid_params', 'the setting git.base is not a branch or commit', '--output=x'],
+    ['a base that is no name', 'invalid_params', "the space setting git.base isn't a branch or commit name", '--output=x'],
     ['a setting that is no text', 'invalid_params', 'the setting git.base must be a string', 5],
   ])('%s', async (_name, code, message, value) => {
     const panel = mount({ summary: failed(code, message), settings: settings(value) });

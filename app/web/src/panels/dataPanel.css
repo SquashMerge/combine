@@ -108,6 +108,12 @@
   flex-direction: column;
 }
 
+/* A View that is empty as a whole is one line, set as the panel's status lines are. */
+.data-panel-content > .combine-view__empty {
+  display: block;
+  padding: 4px 8px;
+}
+
 .data-panel-content[hidden] {
   display: none;
 }
