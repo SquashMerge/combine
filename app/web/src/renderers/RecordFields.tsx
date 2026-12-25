@@ -5,8 +5,8 @@ import { type JsonObject, agoText, displayCell } from '../model/records';
 import {
   type FieldValue, ENTRIES_FIRST, ENTRIES_MORE, OPEN_LEVELS, drawnByPanel, fieldValue, textSize,
 } from '../model/recordFields';
-import { OPEN_URL_ATTRIBUTE } from '../renderers/links';
-import './recordSheet.css';
+import { OPEN_URL_ATTRIBUTE } from './links';
+import './recordFields.css';
 
 /** What the user opened, by the names that lead to it. It holds while the record's values change. */
 interface Opened {
@@ -93,14 +93,18 @@ function Value({ value, level, path, opened, nowMs }: { value: unknown; level: n
 function Entries({ entries, level, path, opened, nowMs, recordType = '' }: {
   entries: readonly (readonly [string, unknown])[]; level: number; path: string; opened: Opened; nowMs: number; recordType?: string;
 }) {
+  const seen = new Map<string, number>();
   return (
     <>
       <dl className="record-fields">
         {entries.slice(0, opened.shown(path)).map(([name, value]) => {
-          const at = inside(path, name);
+          // Labels can repeat. An escaped name has no `~#`.
+          const nth = (seen.get(name) ?? 0) + 1;
+          seen.set(name, nth);
+          const at = nth === 1 ? inside(path, name) : `${inside(path, name)}~#${nth}`;
           const closed = drawnByPanel(recordType, name, value);
           return (
-            <div key={name}>
+            <div key={at}>
               <dt>{displayCell(name) || '""'}</dt>
               <dd>
                 {closed && (
@@ -120,6 +124,15 @@ function Entries({ entries, level, path, opened, nowMs, recordType = '' }: {
 
 /** Give it another `key` for another record: what is open is this one's. */
 export function RecordFields({ record, recordType, nowMs }: { record: JsonObject; recordType: string; nowMs: number }) {
+  const entries = Object.entries(record);
+  return entries.length === 0 ? <p className="record-word">This record has no fields.</p>
+    : <FieldList entries={entries} recordType={recordType} nowMs={nowMs} />;
+}
+
+/** Names and values in the order given; a name can repeat. */
+export function FieldList({ entries, recordType, nowMs }: {
+  entries: readonly (readonly [string, unknown])[]; recordType: string; nowMs: number;
+}) {
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
   const [shown, setShown] = useState<ReadonlyMap<string, number>>(() => new Map());
   const opened: Opened = {
@@ -132,7 +145,5 @@ export function RecordFields({ record, recordType, nowMs }: { record: JsonObject
     shown: (path) => shown.get(path) ?? ENTRIES_FIRST,
     more: (path) => setShown((before) => new Map(before).set(path, (before.get(path) ?? ENTRIES_FIRST) + ENTRIES_MORE)),
   };
-  const entries = Object.entries(record);
-  return entries.length === 0 ? <p className="record-word">This record has no fields.</p>
-    : <Entries entries={entries} level={1} path="" opened={opened} nowMs={nowMs} recordType={recordType} />;
+  return <Entries entries={entries} level={1} path="" opened={opened} nowMs={nowMs} recordType={recordType} />;
 }

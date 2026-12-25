@@ -2661,7 +2661,7 @@ export function App({
 
   const showFields = useCallback((space: SpaceKey, panel: string) => {
     const shown = showActiveRecord(document.querySelector(`.tile-body > .data-panel[data-panel-id="${CSS.escape(panel)}"]`));
-    setTabNotice(shown ? null : { space: spaceKeyId(space), text: 'The panel shows no record now.' });
+    setTabNotice(shown ? null : { space: spaceKeyId(space), text: 'The panel has no record to show more of now.' });
   }, []);
   const palettePanels = useMemo<PalettePanels | null>(() => {
     if (selected === null || shownLayout === null || shownLayoutTab === null) return null;

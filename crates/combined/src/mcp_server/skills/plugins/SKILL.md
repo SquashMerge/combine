@@ -132,7 +132,7 @@ Follow a plugin panel with `panel_status` and `list_panels`. `update_panel` chan
 
 ## In the app
 
-The app draws plugin panels in tiles. Direct `produces` panels use the registry records renderer when available: a table for rows, issues, pull requests and checks, a log for logs and a chart for series. Kind panels draw their authored View; exact `{}` falls back only if the record type has a default renderer. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
+The app draws plugin panels in tiles. Direct `produces` panels use the registry records renderer when available: a table for rows, issues, pull requests and checks, a log for logs, a chart for series and labelled fields for objects. Kind panels draw their authored View; exact `{}` falls back only if the record type has a default renderer. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
 
 ## Approval
 

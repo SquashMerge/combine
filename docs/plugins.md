@@ -102,9 +102,10 @@ Each entry under `panels.<type>` defines a panel type that users place from the 
 
 - **Kind-backed panel type (`"kind"`):** set `"kind": "<plugin>@<major>/<kind>"` (for example `combine@1/issue-list` or your own `tracker@1/work-item`). You get that kind's record contract, paging, selection and View. Do not set `produces`, `min_minor`, `paging`, `columns` or `x_axis`.
   - **`reads`**: optional array of 1–4 distinct setter kind references (not raw key names), such as `["combine@1/issue-list", "combine@1/pr-list"]`. Replaces the kind's default `selection.reads`. Cannot be combined with `refresh.on_event`.
-- **Direct record panel type (`"produces"`):** set `"produces"` to a shipped record type. The app draws six of them with its built-in records renderer: `combine/row@1`, `combine/issue@1`, `combine/pull_request@1`, `combine/check@1`, `combine/log@1` and `combine/series@1`. `combine/issue_detail@1`, `combine/pull_request_detail@1` and `combine/diff@1` are accepted too but have no default renderer; to display them, fill a kind with a View instead.
+- **Direct record panel type (`"produces"`):** set `"produces"` to a shipped record type. The app draws seven of them with its built-in records renderer: `combine/row@1`, `combine/issue@1`, `combine/pull_request@1`, `combine/check@1`, `combine/log@1`, `combine/series@1` and `combine/object@1`. `combine/issue_detail@1`, `combine/pull_request_detail@1` and `combine/diff@1` are accepted too but have no default renderer; to display them, fill a kind with a View instead.
   - `combine/row@1` requires `columns` (1–32 `{ id, label, type }` objects, where `type` is `text`, `number`, `time`, `url`, `state`, `user` or `tags`).
   - `combine/series@1` requires `x_axis` (`"time"` or `"category"`).
+  - `combine/object@1` shows one thing that isn't a row, such as a deployment's facts: `{ title?, fields: [{ label, value }] }`. The fields keep their order, a label may repeat, and a `value` is any JSON: at most 8 levels deep, each text and name in it up to 4 KiB. Several records are drawn one under the other. The app rounds whole numbers above 9,007,199,254,740,991, so send a longer ID as text.
   - Table types may declare `paging`: `{ "mode": "append" | "snapshot", "key": ... }`, with `key` `/key` for `combine/row@1` and `/ref` for issue, pull request and check tables (note: only kind panels with a View currently draw Load more in the app).
 
 ### Refresh policies
@@ -214,7 +215,7 @@ export default async function load(ctx) {
 ### Output caps and error handling
 
 - **Result envelope**: at most **960 KiB** (983,040 bytes) of JSON and 32 levels deep. Ask CLIs and APIs for one page and only the fields you show — oversized results are refused with `invalid_output`, never silently truncated.
-- **Records**: at most **8 KiB** per record (**256 KiB** for `issue_detail`, `pull_request_detail` and `diff`); at most **1,000** records per table or diff result, **1,000** points per series result, and **1** record per detail result (0 without errors is a valid empty detail).
+- **Records**: at most **8 KiB** per record (**256 KiB** for `issue_detail`, `pull_request_detail` and `diff`); at most **1,000** records per table or diff result, **1,000** points per series result, **100** records of up to 256 fields per object result, and **1** record per detail result (0 without errors is a valid empty detail).
 - **Errors**: return `ok(type, [], { errors: [{ source, code, message }] })` (with `page: { next_cursor: null, truncated: false }` if paged) when a source fails; the daemon treats zero records with errors as `empty_with_errors` and keeps the last good draw on screen. Let `not_approved` propagate uncaught so the panel clearly reports the unapproved source.
 
 ### Testing loaders

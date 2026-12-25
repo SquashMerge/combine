@@ -4,7 +4,7 @@ import { envelopeBytes } from './logRetention';
 
 export type ColumnKind = 'text' | 'number' | 'time' | 'url' | 'state' | 'user' | 'tags';
 export type XAxis = 'time' | 'category';
-export type ViewKind = 'table' | 'log' | 'chart';
+export type ViewKind = 'table' | 'log' | 'chart' | 'object';
 export type Tone = 'neutral' | 'muted' | 'success' | 'danger' | 'amber';
 
 export interface Column {
@@ -191,6 +191,8 @@ export function viewKind(recordType: string): ViewKind | null {
       return 'log';
     case 'series':
       return 'chart';
+    case 'object':
+      return 'object';
     default:
       return null;
   }

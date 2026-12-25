@@ -284,5 +284,5 @@ it('188: all fields of a changed file, by Cmd+I and from the palette', async () 
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'all fields' } });
   press('Enter');
   expect(sheet()).toBeNull();
-  expect(screen.getByText('The panel shows no record now.')).toBeTruthy();
+  expect(screen.getByText('The panel has no record to show more of now.')).toBeTruthy();
 });

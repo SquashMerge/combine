@@ -152,9 +152,9 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
       });
     }
     const result = summary?.plugin?.announcement;
-    // A static panel's list entry doesn't say what it draws.
+    // A static panel's list entry doesn't say what it draws. A kind's View draws rows of any type.
     if (summary?.renderer === 'records' && (summary.plugin == null
-      || (result != null && result.records > 0 && viewKind(result.recordType) !== 'chart'))) {
+      || (result != null && result.records > 0 && (summary.plugin.kind !== null || !['chart', 'object'].includes(viewKind(result.recordType) ?? ''))))) {
       entries.push({
         id: `show-fields:${key}:${focused.panel}`,
         group: GROUP_PANEL_ACTION,

@@ -1,5 +1,5 @@
 /**
- * All fields of a record in a real layout engine: `?view=table`, `diffs`, `detail`, `rows` or `log`, `popup` for the detail popup of a pull request with a comment that isn't sent (`&single` without its diff), `&light`, `&open` for
+ * All fields of a record in a real layout engine: `?view=table`, `diffs`, `detail`, `rows`, `log` or `object`, `popup` for the detail popup of a pull request with a comment that isn't sent (`&single` without its diff), `&light`, `&open` for
  * the second row's sheet, and `&menu`. Real keys and clicks can be sent to it, which jsdom has none of.
  */
 import { useState } from 'react';
@@ -64,6 +64,10 @@ const SCENES = {
   table: { kind: listKind, records: Array.from({ length: 60 }, (_, at) => issue(at + 1)) },
   diffs: { kind: diffKind, records: files(6, 40).map((file) => ({ ...file, status: 'Modified', binary: false, additions: 4, deletions: 4, truncated: false })) },
   detail: { kind: detailKind, records: [DETAIL] },
+  object: { kind: null, type: 'combine/object@1', records: [
+    { title: 'Release 4.2', fields: [{ label: 'State', value: 'Rolled out' }, { label: 'Started', value: '2026-12-20T09:30:00Z' }, { label: 'Page', value: 'https://deploy.example/releases/42' },
+      { label: 'Checks', value: { unit: 'passed', browser: { safari: 'passed', chrome: 'passed', retries: { safari: 1 } } } }, { label: 'Hosts', value: ['web-1', 'web-2', 'web-3'] }, { label: 'Rolled back', value: null }] },
+    { title: 'Notes', fields: [{ label: 'Reviewed by', value: 'ada' }, { label: 'Reviewed by', value: 'grace' }, { label: 'Changes', value: 'Faster export.\nThe grid keeps its scroll after a paste.' }] }] },
   rows: { kind: null, type: 'combine/row@1', records: Array.from({ length: 40 }, (_, at) => ({
     key: `job-${at + 1}`, url: `https://ci.example/jobs/${at + 1}`, cells: { name: NAMES[at % NAMES.length]!, minutes: at % 9 } })) },
   log: { kind: null, type: 'combine/log@1', records: Array.from({ length: 200 }, (_, at) => ({

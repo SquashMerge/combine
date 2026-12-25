@@ -18,6 +18,7 @@ import { drawChart } from './chart';
 import { drawLog } from './log';
 import { drawTable } from './table';
 import type { LiveTable, ViewTableOptions } from './table';
+import { drawObjects } from './objects';
 import './records.css';
 
 interface RecordsOptions {
@@ -80,6 +81,9 @@ export async function renderRecords(
         break;
       case 'chart':
         content = drawChart(descriptor.xAxis, result.records);
+        break;
+      case 'object':
+        content = drawObjects(result.records, options.nowMs);
         break;
       case null:
         return failure(`Records of type ${displayCell(descriptor.recordType)} can't be drawn.`);

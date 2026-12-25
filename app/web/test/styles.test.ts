@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   cssFiles,
@@ -32,6 +32,12 @@ function declarations(selector: string): Record<string, string> {
     ...rules.filter((candidate) => selectorList(candidate).includes(selector)).map((r) => r.declarations),
   ) as Record<string, string>;
 }
+
+it('every stylesheet is loaded by a module', () => {
+  const loaded = new Set(filesUnder(srcRoot, ['.ts', '.tsx']).flatMap((path) =>
+    [...read(path).matchAll(/^import '(\.[^']+\.css)';$/gm)].map((found) => resolve(dirname(path), found[1]!))));
+  expect(cssFiles().filter((path) => !loaded.has(path)).map(relativeToWeb)).toEqual([]);
+});
 
 describe('base', () => {
   it('sets the page on ink, in the UI face, without ligatures', () => {

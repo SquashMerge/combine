@@ -69,7 +69,7 @@ A kind panel uses its kind's `paging` declaration. Direct `produces` paging is t
 
 ## Record types
 
-Read a type's schema before writing its records.
+Read a type's schema before writing records.
 
 | Type | Schema |
 |---|---|
@@ -84,14 +84,14 @@ Read a type's schema before writing its records.
 | `combine/diff@1` | `references/diff.json` |
 | `combine/object@1` | `references/object.json` |
 
-The result envelope's schema is `references/envelope.json`.
+The envelope's schema is `references/envelope.json`.
 
 - Rows need `columns`, a list of `{id, label, type}`: 1 to 32 columns; the type is text, number, time, url, state, user or tags; the id is 1 to 64 bytes of a-z, 0-9 and `_`, starting with a letter; the label is 1 to 512 bytes.
-- Series need `x_axis`, `time` or `category`.
+- Series need `x_axis`: `time` or `category`.
 - Issues, pull requests and checks each carry a `ref`, unique within a result. Issues, pull requests and both details may carry `links`.
 - A detail holds its list record (capped at 8 KiB), a Markdown body up to 64 KiB and up to 100 comments of up to 16 KiB each. Set `comments_total` only above the number returned, else an issue's `comments_coverage` if known: `All comments shown` or `More comments not counted`.
-- A diff describes one file: patch text up to 192 KiB, a required flag saying if it was cut (whatever the page's `truncated` says), and optionally the file's review `threads`.
-- An object is one thing: `{title, fields: [{label, value}]}`, with 1 to 256 fields. A value is any JSON, at most 8 levels deep.
+- A diff describes one file: patch text up to 192 KiB, a required flag saying if it was cut (whatever the page's `truncated` says), and optionally review `threads`.
+- An object is one thing: `{title, fields: [{label, value}]}`, with 1 to 256 fields. A value is any JSON, at most 8 levels deep, each text up to 4 KiB.
 
 ## Returning records
 

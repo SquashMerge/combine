@@ -98,7 +98,7 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | **Mermaid diagram** | Agent (`show_diagram` or `create_panel`) or `.workspace/panels/` | Mermaid 12.1.0 diagrams rendered with Pele, checked headless by the daemon before display |
 | **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with tables, read-only task lists (`- [x]`), clickable `http(s)` URLs, syntax-highlighted fenced code blocks, and `mermaid` blocks drawn as diagrams |
 | **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
-| **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts) |
+| **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts, labelled fields) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
 | **Project file** | **Open file…** in the command palette, or agent (`show_file`) | A Markdown file of your project, in the same form as a note. The panel follows the file as it is saved; closing or removing the panel never changes the file |
 | **Local changes** | Panel picker (**Built-in → Local changes**) or `create_panel` with `combine@1/changes` | The diff of the project's files against a branch or commit, read by the daemon with `git`; needs no approval |
@@ -153,7 +153,7 @@ A panel shows only some of what its source sent. To see every field of one recor
 - **Names and values** are the source's own, and nothing is hidden, so look at who sees your screen when a source sends something private.
 - **Numbers:** a whole number above 9,007,199,254,740,991 is shown rounded, and names that are whole numbers come first. A source that needs such an ID should send it as text.
 
-In a log, `Cmd+I` / `Ctrl+I` takes the newest line in sight and pauses the log. **Previous** and **Next** go through the lines. Press **Resume** in the log's toolbar to follow it again. Charts don't have it.
+In a log, `Cmd+I` / `Ctrl+I` takes the newest line in sight and pauses the log. **Previous** and **Next** go through the lines. Press **Resume** in the log's toolbar to follow it again. Charts don't have it, nor do panels that show labelled fields, which hide nothing.
 
 *All of a record comes with the release after 0.1.0.*
 

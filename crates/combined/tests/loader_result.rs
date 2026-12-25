@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 
 use combined::core::{
     check_result, empty_with_errors_summary, finish_run, finish_scheduled_run, format_rfc3339_ms,
-    kind_descriptor, parse_kind, ColumnSpec, Descriptor, DescriptorSpec, InvalidOutput,
-    KindRegistry, Paging, PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunDescriptor,
-    RunReport, ValidResult, FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX, RECORD_MAX_BYTES,
-    RESULT_MAX_BYTES,
+    kind_descriptor, parse_kind, result_problem, ColumnSpec, Descriptor, DescriptorSpec,
+    InvalidOutput, KindRegistry, Paging, PagingMode, RecordType, RecordTypeRegistry, ResultOutcome,
+    RunDescriptor, RunReport, ValidResult, FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX,
+    RECORD_MAX_BYTES, RESULT_MAX_BYTES,
 };
 use combined::model::KindId;
 use combined::ports::{
@@ -458,8 +458,28 @@ fn each_object_limit_holds_at_it_and_refuses_one_past() {
             "/fields/0/value/a~1b/0",
             "is 4097 bytes of JSON text; the limit is 4096",
         ),
+        (
+            object(vec![field(json!({"n".repeat(4_096): 1}))]),
+            object(vec![field(json!([{"n".repeat(4_097): 1}]))]),
+            "/fields/0/value/0",
+            "holds a name of 4097 bytes of JSON text; the limit is 4096",
+        ),
     ];
+    // `ctx.check` says before the run ends what the run would.
+    let asked = |records: Vec<Value>| {
+        result_problem(
+            registry().schema(RecordType::Object),
+            "combine/object@1",
+            &json!({"type": "combine/object@1", "records": records}).to_string(),
+        )
+    };
     for (at_limit, past, pointer, message) in cases {
+        assert_eq!(asked(vec![at_limit.clone()]), None, "{message}");
+        let problem = asked(vec![labelled(json!("ok")), past.clone()]).expect("a problem");
+        assert!(
+            problem.starts_with(&format!("/records/1{pointer}: ")) && problem.ends_with(message),
+            "{problem}"
+        );
         records(&descriptor, vec![at_limit])
             .unwrap_or_else(|error| panic!("{pointer}: {message}: {error:?}"));
         let refused = refusal(records(&descriptor, vec![labelled(json!("ok")), past]));
@@ -471,6 +491,11 @@ fn each_object_limit_holds_at_it_and_refuses_one_past() {
         );
     }
 
+    for past in [vec![record_of(8_193)], vec![labelled(json!("a")); 101]] {
+        let summary = refusal(records(&descriptor, past.clone())).summary;
+        let problem = asked(past).expect("a problem");
+        assert!(problem.ends_with(&summary), "{problem}");
+    }
     assert!(records(&descriptor, vec![record_of(8_192)]).is_ok());
     let refused = refusal(records(&descriptor, vec![record_of(8_193)]));
     assert_eq!((refused.index, refused.pointer.as_str()), (Some(0), ""));

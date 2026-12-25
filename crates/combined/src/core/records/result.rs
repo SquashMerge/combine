@@ -428,12 +428,49 @@ pub fn check_result_records(
 /// that asks before it returns (`ctx.check`). An envelope's other members aren't looked at.
 pub fn result_problem(schema: &Schema, record_type: &str, text: &str) -> Option<String> {
     let refused = result_value(text)
-        .and_then(|value| validate_records(schema, record_type, &value))
+        .and_then(|value| {
+            validate_records(schema, record_type, &value)?;
+            check_objects(record_type, &value)
+        })
         .err()?;
     Some(match refused.index {
         Some(index) => format!("/records/{index}{}: {}", refused.pointer, refused.summary),
         None => refused.summary,
     })
+}
+
+/// The limits of an object result that its schema can't say, for `ctx.check`: a run finds them
+/// after the schema's.
+fn check_objects(record_type: &str, value: &Value) -> Result<(), InvalidOutput> {
+    let records = match value {
+        Value::Array(records) => records,
+        Value::Object(envelope) => match envelope.get("records") {
+            Some(Value::Array(records)) => records,
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    if record_type != RecordType::Object.name() {
+        return Ok(());
+    }
+    check_object_count(records.len())?;
+    for (index, record) in records.iter().enumerate() {
+        check_record_size(index, record)?;
+        if let Value::Object(fields) = record {
+            check_object(fields).map_err(|violation| record_violation(index, violation))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_object_count(count: usize) -> Result<(), InvalidOutput> {
+    if count <= OBJECT_RECORDS_MAX {
+        return Ok(());
+    }
+    Err(envelope_violation(at(
+        "/records",
+        &format!("holds {count} records; an object result holds at most {OBJECT_RECORDS_MAX}"),
+    )))
 }
 
 fn validate_records(
@@ -1028,15 +1065,7 @@ fn check_result_as_of<'a>(
                 ),
             )));
         }
-        Some(RecordType::Object) if records.len() > OBJECT_RECORDS_MAX => {
-            return Err(envelope_violation(at(
-                "/records",
-                &format!(
-                    "holds {} records; an object result holds at most {OBJECT_RECORDS_MAX}",
-                    records.len()
-                ),
-            )));
-        }
+        Some(RecordType::Object) => check_object_count(records.len())?,
         _ => {}
     }
 
@@ -1382,18 +1411,13 @@ fn levels(value: &Value) -> usize {
 
 fn check_object_text(value: &Value, pointer: &str) -> Result<(), Violation> {
     match value {
-        Value::String(text) => {
-            let length = json_len(text);
-            if length > OBJECT_TEXT_MAX_BYTES {
-                return Err(at(
-                    pointer,
-                    &format!(
-                        "is {length} bytes of JSON text; the limit is {OBJECT_TEXT_MAX_BYTES}"
-                    ),
-                ));
-            }
-            Ok(())
-        }
+        Value::String(text) => match json_len(text) {
+            length if length > OBJECT_TEXT_MAX_BYTES => Err(at(
+                pointer,
+                &format!("is {length} bytes of JSON text; the limit is {OBJECT_TEXT_MAX_BYTES}"),
+            )),
+            _ => Ok(()),
+        },
         Value::Array(items) => items
             .iter()
             .enumerate()
@@ -1401,8 +1425,20 @@ fn check_object_text(value: &Value, pointer: &str) -> Result<(), Violation> {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            keys.into_iter()
-                .try_for_each(|key| check_object_text(&map[key], &child(pointer, key)))
+            keys.into_iter().try_for_each(|key| {
+                let length = json_len(key);
+                if length > OBJECT_TEXT_MAX_BYTES {
+                    // At what holds it: a pointer has no room for a name this long.
+                    return Err(at(
+                        pointer,
+                        &format!(
+                            "holds a name of {length} bytes of JSON text; the limit is \
+                             {OBJECT_TEXT_MAX_BYTES}"
+                        ),
+                    ));
+                }
+                check_object_text(&map[key], &child(pointer, key))
+            })
         }
         _ => Ok(()),
     }

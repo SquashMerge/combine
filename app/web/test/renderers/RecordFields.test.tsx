@@ -4,7 +4,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { recordName } from '../../src/model/recordFields';
 import type { JsonObject } from '../../src/model/records';
-import { RecordFields } from '../../src/panels/RecordFields';
+import { RecordFields } from '../../src/renderers/RecordFields';
 
 const NOW = Date.parse('2026-12-16T12:00:00Z');
 const draw = (record: JsonObject, recordType = 'acme/thing@1') =>
@@ -26,6 +26,7 @@ const RECORDS: Record<string, JsonObject> = {
   series: { series: 'cpu', x: 'a', y: 1.5, unit: '%' },
   issue_detail: { issue: ISSUE, body_markdown: '# Hello', comments: [{ author: 'bob', created_at: '2026-12-16T11:00:00Z', body_markdown: 'Yes' }] },
   pull_request_detail: { pull_request: ISSUE, body_markdown: '', comments: [] },
+  object: { title: 'Release', fields: [{ label: 'State', value: 'Out' }] },
   diff: { path: 'src/a.ts', status: 'Modified', binary: false, additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n a\n+b', truncated: false },
   own: { zebra: 1, apple: { b: 2, a: 1 } },
 };
@@ -44,7 +45,7 @@ describe('1: a record of any type', () => {
   it('is called by its title, name, path, text or key, else by its place', () => {
     expect(Object.fromEntries(Object.entries(RECORDS).map(([type, record]) => [type, recordName(record, 4)]))).toEqual({
       row: 'a', issue: 'A leak', pull_request: 'A leak', check: 'build', log: 'started', series: 'Record 5',
-      issue_detail: 'A leak', pull_request_detail: 'A leak', diff: 'src/a.ts', own: 'Record 5',
+      issue_detail: 'A leak', pull_request_detail: 'A leak', object: 'Release', diff: 'src/a.ts', own: 'Record 5',
     });
     expect(recordName({ title: ' \u202e ', name: 'a\nb' }, 0)).toBe('a b');
   });

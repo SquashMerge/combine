@@ -9,8 +9,9 @@ import type { JsonObject } from '../model/records';
 import { type PlainRecords, plainRecords } from '../renderers/plainRecords';
 import { focusGivenBack, viewElementIsLive } from '../renderers/view/viewEvents';
 import { ignoreDoubleClick } from './doubleClick';
-import { RecordFields } from './RecordFields';
+import { RecordFields } from '../renderers/RecordFields';
 import { attachRenderedLinks } from './renderedLinks';
+import './recordSheet.css';
 
 /** A panel at least this wide has the sheet at its right; a narrower one below or above the row. */
 const WIDE = 640;
