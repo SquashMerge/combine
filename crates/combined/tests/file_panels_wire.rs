@@ -282,6 +282,44 @@ fn a_create_for_an_open_file_places_only_a_panel_in_no_tile() {
     wait([plan(), empty()]);
 }
 
+#[test]
+fn a_repeated_idempotency_key_places_nothing() {
+    let rig = PanelRig::new();
+    rig.spawn_terminal();
+    write(&rig, "one");
+    two_tiles(&rig, "");
+    let keyed = |tile: &str| PanelCreate {
+        placement: Some(tile.to_owned()),
+        idempotency_key: Some("k1".to_owned()),
+        ..file_panel("plan")
+    };
+    let empty = || serde_json::json!([]);
+    let plan = || serde_json::json!(["plan"]);
+    let wait = |expected: [Value; 2]| {
+        assert!(
+            wait_until(ANSWER_WAIT, || tiles(&rig).as_ref() == Some(&expected)),
+            "{:?}",
+            tiles(&rig)
+        );
+    };
+    rig.create_when_loaded(keyed("side")).unwrap();
+    wait([empty(), plan()]);
+    two_tiles(&rig, "");
+    wait([empty(), empty()]);
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.create(keyed("main")).unwrap().id, "plan");
+    std::thread::sleep(QUIET);
+    assert_eq!(tiles(&rig), Some([empty(), empty()]));
+
+    // Without the key it is found by its file, and goes where the call says.
+    rig.create(PanelCreate {
+        idempotency_key: None,
+        ..keyed("main")
+    })
+    .unwrap();
+    wait([plan(), empty()]);
+}
+
 /// Asks for a part of the panel's text and returns the answer.
 fn part(
     rig: &PanelRig,

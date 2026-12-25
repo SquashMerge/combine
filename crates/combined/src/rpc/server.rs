@@ -7512,7 +7512,7 @@ impl Server {
                     );
                 }
                 self.removals.push((space, outcome.view.id.clone()));
-            } else if matches!(outcome.view.file.body, PanelBody::File(_)) {
+            } else if outcome.same_file {
                 // The file has a panel already. It goes where this call asks, not where its
                 // own `placement` says, and stays in the tile it is in.
                 let mut view = outcome.view.clone();
@@ -8096,9 +8096,12 @@ impl Server {
     }
 
     /// Sets which project files of `space` are checked for changes, when that differs from what
-    /// was last set: those its live panels follow, and none while the space rests.
+    /// was last set: those its live panels follow, and none while the space rests. The store then
+    /// reads none of them either.
     fn tell_followed(&mut self, space: &SpaceId) {
-        let files = if self.watch_pause.paused().contains(space) {
+        let rests = self.watch_pause.paused().contains(space);
+        self.panels.rest_followed(space, rests);
+        let files = if rests {
             Vec::new()
         } else {
             self.panels.followed_files(space)

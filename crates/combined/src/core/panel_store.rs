@@ -94,8 +94,10 @@ impl Default for PanelTiming {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateOutcome {
     pub view: PanelView,
-    /// False when an idempotency key found the panel an earlier call made.
+    /// False when the answer is a panel the space already had.
     pub created: bool,
+    /// That panel was found by the project file the call asked for, not by its idempotency key.
+    pub same_file: bool,
 }
 
 /// Where a create's first write stands ([`PanelStore::create_landing`]).
@@ -961,6 +963,8 @@ struct SpaceState {
     waiting_scratch: Vec<ScratchDir>,
     /// Scratch folders of this space whose files are being read.
     scratch_reading: BTreeMap<String, ScratchLoad>,
+    /// The space rests: no followed file is read for a change or to try again.
+    follow_rests: bool,
 }
 
 type Signature = (BTreeMap<String, String>, Option<String>);
@@ -991,6 +995,7 @@ impl SpaceState {
             removed: VecDeque::new(),
             waiting_scratch: Vec::new(),
             scratch_reading: BTreeMap::new(),
+            follow_rests: false,
         }
     }
 
@@ -1093,7 +1098,11 @@ impl SpaceState {
             revision: rec.revision,
             state: rec.state,
             error: if rec.live() { rec.error.clone() } else { None },
-            followed_problem: rec.follow.problem_beside_text().cloned(),
+            followed_problem: rec
+                .follow
+                .problem_beside_text()
+                .filter(|_| rec.live())
+                .cloned(),
             file_error: rec.file_error.clone(),
             dropped: rec.dropped,
             read_only: rec.read_only,
@@ -1311,7 +1320,7 @@ impl SpaceState {
         wall_ms: u64,
         placement: impl FnOnce() -> Result<(), PanelApiError>,
         guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
-    ) -> Result<(PanelView, bool), PanelApiError> {
+    ) -> Result<CreateOutcome, PanelApiError> {
         if let Some(detail) = &self.listing_failed {
             return Err(PanelApiError::ListingFailed {
                 detail: detail.clone(),
@@ -1367,25 +1376,34 @@ impl SpaceState {
                 rec.live() && rec.file.idempotency_key.as_deref() == Some(key.as_str())
             });
             if let Some((id, rec)) = same {
-                return Ok((self.view_of(id, rec), false));
+                return Ok(CreateOutcome {
+                    view: self.view_of(id, rec),
+                    created: false,
+                    same_file: false,
+                });
             }
         }
         let followed = match &create.body {
             PanelBody::File(path) => Some(path.clone()),
             PanelBody::Static(_) | PanelBody::Plugin(_) => None,
         };
+        let same_file = |view| CreateOutcome {
+            view,
+            created: false,
+            same_file: true,
+        };
         if let Some(view) = followed
             .as_ref()
             .and_then(|path| self.live_file_panel(path))
         {
-            return Ok((view, false));
+            return Ok(same_file(view));
         }
         placement()?;
         if let Some(id) = followed
             .as_ref()
             .and_then(|path| self.closed_file_panel(path))
         {
-            return self.show_closed(out, &id, ids).map(|view| (view, false));
+            return self.show_closed(out, &id, ids).map(same_file);
         }
         let file = ViewPanelFile {
             body: create.body,
@@ -1474,7 +1492,11 @@ impl SpaceState {
         self.records.insert(id.clone(), rec);
         self.service(out, &id);
         self.begin_validation(out, &id, core_error);
-        self.view_now(&id).map(|view| (view, true))
+        self.view_now(&id).map(|view| CreateOutcome {
+            view,
+            created: true,
+            same_file: false,
+        })
     }
 
     fn view_now(&self, id: &str) -> Result<PanelView, PanelApiError> {
@@ -1618,6 +1640,8 @@ impl SpaceState {
         rec.closed = true;
         rec.drop_followed();
         rec.selection_member = None;
+        // What is dropped here is written if the panel is shown again as it is kept.
+        rec.save_failed |= rec.pending.contains(PANEL_FILE);
         rec.pending.clear();
         rec.save_retry_at = None;
         rec.wants_check = false;
@@ -2988,7 +3012,7 @@ impl PanelStore {
             })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
-        result.map(|(view, created)| CreateOutcome { view, created })
+        result
     }
 
     pub fn update(
@@ -3337,6 +3361,14 @@ impl PanelStore {
             .get(space)
             .map(SpaceState::followed_files)
             .unwrap_or_default()
+    }
+
+    /// Says whether the space rests. While it does, no followed file is read for a change or to
+    /// try again; what is due then is read once the space no longer rests.
+    pub fn rest_followed(&mut self, space: &SpaceId, rests: bool) {
+        if let Some(state) = self.spaces.get_mut(space) {
+            state.follow_rests = rests;
+        }
     }
 
     /// A project file that panels of the space follow may have changed.

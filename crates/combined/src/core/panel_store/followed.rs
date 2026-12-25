@@ -93,7 +93,7 @@ impl SpaceState {
         if let Some(rec) = self.records.get_mut(id) {
             rec.revision = ids.take_id();
             rec.dropped = None;
-            // The close dropped a save that hadn't landed.
+            // A save failed, or the close dropped one that hadn't landed.
             if rec.known.0 == FileMark::Missing || rec.save_failed {
                 rec.pending.insert(PANEL_FILE);
             }
@@ -146,10 +146,10 @@ impl SpaceState {
         }
     }
 
-    /// When the panel's file is read next. None while a read is out: a change reported
-    /// meanwhile is due once that read has ended.
+    /// When the panel's file is read next. None while the space rests, and while a read is out:
+    /// a change reported meanwhile is due once that has ended.
     fn followed_due(&self, rec: &Record) -> Option<Millis> {
-        if rec.live_path().is_none() || rec.follow.reading {
+        if self.follow_rests || rec.live_path().is_none() || rec.follow.reading {
             return None;
         }
         let change = rec.follow.change.map(|range| self.debounce_due(range));

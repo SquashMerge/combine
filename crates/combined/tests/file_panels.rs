@@ -614,6 +614,39 @@ fn an_unreadable_file_is_retried() {
     }
 }
 
+#[test]
+fn a_resting_space_reads_no_followed_file() {
+    let read = [("p".to_owned(), PLAN.to_owned())];
+    let rest = |rig: &mut Rig, rests| rig.store.rest_followed(&space(), rests);
+
+    // A retry is due.
+    let mut rig = Rig::shown("one");
+    rig.save_file(Err(FileProblem::Outside));
+    rest(&mut rig, true);
+    assert!(follows(&rig.tick(3 * RETRY)).is_empty());
+    rest(&mut rig, false);
+    assert_eq!(follows(&rig.tick(0)), read);
+
+    // A change was reported.
+    let mut rig = Rig::shown("one");
+    rig.touched(PLAN);
+    rest(&mut rig, true);
+    assert!(follows(&rig.tick(3 * RETRY)).is_empty());
+    rest(&mut rig, false);
+    assert_eq!(follows(&rig.tick(0)), read);
+
+    // A read was out, and ends with a problem that is tried again.
+    let mut rig = Rig::shown("one");
+    rig.touched(PLAN);
+    assert_eq!(follows(&rig.tick(DEBOUNCE)), read);
+    rest(&mut rig, true);
+    rig.answer("p", Err(FileProblem::Outside));
+    assert_eq!(rig.seen(), validated("one", Some("file_outside")));
+    assert!(follows(&rig.tick(3 * RETRY)).is_empty());
+    rest(&mut rig, false);
+    assert_eq!(follows(&rig.tick(0)), read);
+}
+
 // ---- panel.json
 
 #[test]
@@ -886,6 +919,60 @@ fn a_lost_title_is_saved_when_the_panel_is_shown_again() {
     let (files, _) = rig.finish_save();
     let saved = parse_view_panel("p", &files[0].bytes).unwrap();
     assert_eq!(saved.title.as_deref(), Some("New"));
+}
+
+#[test]
+fn a_title_whose_save_waited_at_the_close_is_saved_when_the_panel_is_shown_again() {
+    let mut rig = Rig::new();
+    rig.create(named("p", PLAN)).unwrap();
+    let (files, _) = rig.finish_save();
+    let on_disk = String::from_utf8(files[0].bytes.clone()).unwrap();
+    rig.answer("p", text("one"));
+    rig.store
+        .update(
+            &space(),
+            "p",
+            title(Some("New")),
+            Millis(0),
+            0,
+            &mut rig.ids,
+        )
+        .unwrap();
+    let (ticket, _) = saves(&rig.fx()).remove(0);
+    let conflict = SaveReport {
+        written: Vec::new(),
+        end: SaveEnd::Conflict { file: "panel.json" },
+    };
+    rig.store.apply_saved(ticket, conflict, rig.t());
+    // The file is as it was, so the save is tried again later. The close comes first.
+    rig.read_json("p", &on_disk);
+    assert!(saves(&rig.fx()).is_empty());
+    assert_eq!(rig.store.next_deadline(), Some(Millis(rig.now + RETRY)));
+    rig.store.close(&space(), "p", rig.t()).unwrap();
+    assert!(saves(&rig.tick(RETRY)).is_empty());
+    rig.create(file_panel(PLAN)).unwrap();
+    let (files, _) = rig.finish_save();
+    let saved = parse_view_panel("p", &files[0].bytes).unwrap();
+    assert_eq!(saved.title.as_deref(), Some("New"));
+}
+
+#[test]
+fn a_removed_panel_has_no_problem_beside_its_text() {
+    let mut rig = Rig::shown("one");
+    rig.save_file(Err(FileProblem::Missing));
+    assert_eq!(rig.seen(), validated("one", Some("file_missing")));
+    let removed = rig.store.remove(&space(), "p", rig.t()).unwrap();
+    assert_eq!(removed.followed_problem, None);
+    let (ticket, _) = deletes(&rig.fx()).remove(0);
+    rig.store.apply_deleted(
+        ticket,
+        SaveReport {
+            written: Vec::new(),
+            end: SaveEnd::Conflict { file: "panel.json" },
+        },
+        rig.t(),
+    );
+    assert_eq!(rig.seen(), validated("one", Some("file_missing")));
 }
 
 #[test]
