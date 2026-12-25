@@ -142,59 +142,65 @@ fn tabs_and_the_fences_own_indent_are_taken_off() {
     assert_eq!(found("> ```mermaid\n>\ta\n> ```"), [block(1, "  a\n")]);
 }
 
-/// As much as a followed file may hold.
-const FILE_MAX: usize = 2 * 1024 * 1024;
-
-fn filled(head: &str, unit: &str) -> String {
+fn filled(size: usize, head: &str, unit: &str) -> String {
     let mut text = format!("mermaid\n{head}");
-    text.push_str(&unit.repeat((FILE_MAX - text.len()) / unit.len()));
+    text.push_str(&unit.repeat(size.saturating_sub(text.len()) / unit.len()));
     text
 }
 
-#[test]
-fn the_scan_of_the_worst_documents_takes_steps_in_proportion_to_their_length() {
+/// The documents that cost the scanner most, each of about `size` bytes.
+fn worst(size: usize) -> Vec<(&'static str, String)> {
     let items = "- ".repeat(100);
     let quoted_items = "> - ".repeat(50);
-    let spaces = " ".repeat(FILE_MAX / 2);
-    let worst = [
-        // Every blank line goes into every open list.
-        (
-            "blank lines under lists",
-            filled(&format!("{items}x\n"), "\n"),
-        ),
+    let half = size / 2;
+    let marks = "- ".repeat(half / 2);
+    let spaces = " ".repeat(half);
+    let of = |head: &str, unit: &str| filled(size, head, unit);
+    vec![
+        // Every blank line goes into every open list, and here both grow with the document.
+        ("marks, then blank lines", of(&format!("{marks}x\n"), "\n")),
+        ("marks, then spaces", of(&format!("{marks}x\n"), " ")),
+        ("blank lines under lists", of(&format!("{items}x\n"), "\n")),
         (
             "blank lines under lists and quotes",
-            filled(&format!("{quoted_items}x\n"), ">\n"),
+            of(&format!("{quoted_items}x\n"), ">\n"),
         ),
         // A long run of white space that every open list asks about.
         (
             "spaces under lists",
-            filled(&format!("{items}x\n"), &" ".repeat(4096)),
+            of(&format!("{items}x\n"), &" ".repeat(512)),
         ),
-        ("one long line of spaces", filled(&items, " ")),
-        ("one long line of tabs", filled(&items, "\t")),
+        ("one long line of spaces", of(&items, " ")),
+        ("one long line of tabs", of(&items, "\t")),
         (
             "spaces before the text",
-            filled(&format!("{items}x\n{spaces}"), "y"),
+            of(&format!("{items}x\n{spaces}"), "y"),
         ),
-        ("marks without end", filled("", "- ")),
-        ("quotes without end", filled("", ">")),
-        ("numbers without end", filled("", "1. ")),
-        ("digits", filled("", "1")),
-        ("every line a list", filled("", &format!("{items}\n"))),
-        ("fences", filled("", "```mermaid\n```\n")),
+        ("marks without end", of("", "- ")),
+        ("quotes without end", of("", ">")),
+        ("numbers without end", of("", "1. ")),
+        ("digits", of("", "1")),
+        ("every line a list", of("", &format!("{items}\n"))),
+        ("fences", of("", "```mermaid\n```\n")),
         (
             "an unclosed fence in lists",
-            filled(&format!("{items}```mermaid\n"), "\n"),
+            of(&format!("{items}```mermaid\n"), "\n"),
         ),
-        ("backticks", filled("", "`")),
-        ("line breaks", filled("", "\r\n")),
-    ];
-    for (name, text) in worst {
-        let scan = mermaid_blocks(&text, || true).unwrap();
+        ("backticks", of("", "`")),
+        ("line breaks", of("", "\r\n")),
+    ]
+}
+
+#[test]
+fn the_scan_of_the_worst_documents_takes_steps_in_proportion_to_their_length() {
+    let steps = |text: &str| mermaid_blocks(text, || true).unwrap().steps;
+    let size = 8 * 1024;
+    for ((name, small), (_, large)) in worst(size).into_iter().zip(worst(2 * size)) {
+        let (once, twice) = (steps(&small), steps(&large));
+        // Twice as long is about twice the steps; quadratic would be four times.
+        assert!(twice * 10 <= once * 22, "{name}: {once} then {twice} steps");
         // A line of one byte can go into all of the 100 it may be nested in.
-        let most = 101 * text.len() as u64;
-        assert!(scan.steps <= most, "{name}: {} steps", scan.steps);
+        assert!(twice <= 101 * large.len() as u64, "{name}: {twice} steps");
     }
 }
 
