@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { commentPrompt, placeText, PROMPT_MAX_BYTES, quoteText, utf8Bytes } from '../../src/model/commentPrompt';
+import { commentPrompt, placeText, PROMPT_MAX_BYTES, quotedLabel, quoteText, utf8Bytes } from '../../src/model/commentPrompt';
 import { type DiffAnchor, type QuotedLine, quotedPath } from '../../src/model/panelThreads';
 
 type Lines = Pick<DiffAnchor, 'side' | 'start' | 'end' | 'lines'>;
@@ -9,6 +9,7 @@ type Place = Pick<DiffAnchor, 'path' | 'side' | 'start' | 'end' | 'blob' | 'lost
 const shared = JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures/diff-quotes.json'), 'utf8')) as {
   quotes: (Lines & { name: string; quote: string[] })[];
   paths: { path: string; quoted: string }[];
+  labels: { label: string; quoted: string }[];
   places: (Place & { place: string })[];
   popup: { name: string; label: string; comments: (Lines & Place & { text: string })[]; message: string }[];
 };
@@ -19,6 +20,7 @@ const anchor = (over: Partial<DiffAnchor> = {}): DiffAnchor => ({
 describe('50a: the text agrees with the daemon’s', () => {
   it.each(shared.quotes)('quotes $name', ({ quote, ...lines }) => expect(quoteText(lines)).toEqual(quote));
   it.each(shared.paths)('writes the path $path', ({ path, quoted }) => expect(quotedPath(path)).toBe(quoted));
+  it.each(shared.labels)('writes the label $label', ({ label, quoted }) => expect(quotedLabel(label)).toBe(quoted));
   it.each(shared.places)('says $place', ({ place, ...of }) => expect(placeText(of)).toBe(place));
   it.each(shared.popup)('writes $name', ({ label, comments, message }) => {
     expect(commentPrompt(label, comments.map(({ text, ...of }) => ({ text, anchor: anchor(of) })))).toBe(message);

@@ -976,7 +976,7 @@ fn place(diff: &DiffAnchor) -> String {
     }
     let label = diff.subject.as_ref().map(|subject| subject.label.as_str());
     if let Some(label) = label.filter(|label| !label.is_empty()) {
-        let _ = write!(place, ", in {}", escape_name(label, LABEL_SHOWN_MAX_BYTES));
+        let _ = write!(place, ", in {}", quoted(label, LABEL_SHOWN_MAX_BYTES));
     }
     let blob = diff.blob.as_deref();
     if let Some(blob) = blob.filter(|blob| is_blob_id(blob) && blob.bytes().any(|b| b != b'0')) {
@@ -1044,9 +1044,18 @@ fn quote_line(number: u64, width: usize, side: DiffSide, line: &QuotedLine) -> S
 /// A path, or an ID, as a JSON string that also escapes what a quote escapes, the tab, `[` and
 /// `]`.
 fn quoted_path(path: &str) -> String {
+    quoted(path, usize::MAX)
+}
+
+/// [`quoted_path`] for any name: past `max_bytes` inside the quotes it is cut after a whole
+/// character or escape, and ends with `…`.
+fn quoted(name: &str, max_bytes: usize) -> String {
+    const CUT: char = '…';
+    let budget = max_bytes.saturating_sub(CUT.len_utf8());
     let mut out = String::from("\"");
+    let mut keep = out.len();
     let mut before = ' ';
-    let mut chars = path.chars().peekable();
+    let mut chars = name.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '"' | '\\' => out.extend(['\\', c]),
@@ -1056,6 +1065,13 @@ fn quoted_path(path: &str) -> String {
             c => out.push(c),
         }
         before = c;
+        if out.len() - 1 <= budget {
+            keep = out.len();
+        }
+    }
+    if out.len() - 1 > max_bytes {
+        out.truncate(keep);
+        out.push(CUT);
     }
     out.push('"');
     out

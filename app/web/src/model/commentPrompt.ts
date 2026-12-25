@@ -48,8 +48,8 @@ export function placeText({ path, side, start, end, blob, lost }: Omit<DiffAncho
     lost ? ', as they were when the user wrote this; the diff has changed since' : ''}`;
 }
 
-/** A label in quotes. A long one is cut after a whole character or escape, and ends with `…`. */
-function quotedLabel(label: string): string {
+/** A label in quotes, escaped as a path is. A long one is cut after a whole character or escape, and ends with `…`. */
+export function quotedLabel(label: string): string {
   const typed = typedCharacters(label);
   if (utf8Bytes(typed.join('')) <= LABEL_MAX_BYTES) return `"${typed.join('')}"`;
   let left = LABEL_MAX_BYTES - utf8Bytes('…');
