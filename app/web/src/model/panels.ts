@@ -67,6 +67,24 @@ export interface ResultAnnouncement {
   laterPages?: readonly DecimalU64[];
   /** What the result is of, when it was loaded for a selection. */
   subject?: DiffSubject;
+  /** What the result is a diff of; only the built-in Local changes panel's has it (protocol 24). */
+  changes?: ResultChanges;
+}
+
+/** What git is in the middle of in the space's folder. */
+export type GitOperation = 'merge' | 'rebase' | 'cherry_pick' | 'revert';
+
+/** What a Local changes result compares, and what it leaves out. */
+export interface ResultChanges {
+  /** The name compared with: `origin/main`, `HEAD`, or what was chosen. */
+  base: string;
+  /** The base commit's ID; null before the first commit. */
+  commit: string | null;
+  /** The current branch; null when none is checked out. */
+  branch: string | null;
+  doing: GitOperation | null;
+  conflicts: number;
+  newFilesLeftOut: number;
 }
 
 /** The most later pages the daemon announces for a result. */
@@ -747,6 +765,7 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
   const targetGeneration = r['targetGeneration'];
   const laterPages = r['laterPages'];
   const subject = r['subject'];
+  const changes = r['changes'];
   return {
     resultId: parseDecimalU64(r['resultId']),
     generation: parseDecimalU64(r['generation']),
@@ -763,6 +782,25 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
     freshPublication: omittedFalse(r['freshPublication'], `${what}.freshPublication`),
     ...(laterPages === undefined ? {} : { laterPages: parseLaterPages(laterPages, `${what}.laterPages`) }),
     ...(subject === undefined ? {} : { subject: parseDiffSubject(subject, `${what}.subject`) }),
+    ...(changes === undefined ? {} : { changes: parseChanges(changes, `${what}.changes`) }),
+  };
+}
+
+const GIT_OPERATIONS: readonly string[] = ['merge', 'rebase', 'cherry_pick', 'revert'] satisfies GitOperation[];
+
+function parseChanges(value: unknown, what: string): ResultChanges {
+  const r = asRecord(value, what);
+  const doing = r['doing'];
+  if (doing !== null && !(typeof doing === 'string' && GIT_OPERATIONS.includes(doing))) {
+    throw new ModelError(`${what}.doing is not a known operation`);
+  }
+  return {
+    base: str(r['base'], `${what}.base`),
+    commit: r['commit'] === null ? null : str(r['commit'], `${what}.commit`),
+    branch: r['branch'] === null ? null : str(r['branch'], `${what}.branch`),
+    doing: doing as GitOperation | null,
+    conflicts: count(r['conflicts'], `${what}.conflicts`),
+    newFilesLeftOut: count(r['newFilesLeftOut'], `${what}.newFilesLeftOut`),
   };
 }
 

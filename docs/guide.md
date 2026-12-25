@@ -88,12 +88,27 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
 | **Project file** | **Open file…** in the command palette, or agent (`show_file`) | A Markdown file of your project, in the same form as a note. The panel follows the file as it is saved; closing or removing the panel never changes the file |
+| **Local changes** | Panel picker (**Built-in → Local changes**) or `create_panel` with `combine@1/changes` | The diff of the project's files against a branch or commit, read by the daemon with `git`; needs no approval |
 
 When an agent updates a Markdown note, the block you are reading stays where it is, and the blocks that changed get a bar on their left for 2 seconds. A note you left at the top stays at the top. Switch tabs or spaces and come back, and the note is where you left it, until you quit the app.
 
 To open a Markdown file of your project, run **Open file…** from the command palette. Type part of its name and press `Enter`, or type a path that isn't in the list, such as one in a hidden folder. The file opens in the focused tile; if it is open already, Combine shows it where it is.
 
 To find text in a Markdown note, click the note and press `Cmd+F` (macOS) or `Ctrl+F` (Linux). Every match is marked, and the search starts from the part you are reading. Press `Enter` for the next match, `Shift+Enter` for the previous one, and `Escape` to close. The search ignores case. If the note changes while you search, the matches are updated and the note doesn't move.
+
+### Seeing local changes
+
+Open a tile's `+` → **Plugin** → **Built-in → Local changes** to see what has changed in the project's files: committed on this branch or not, staged or not, new files included. Files that git ignores aren't shown. The panel follows the folder while you look at it, usually within a few seconds and less often in a large repository. **Refresh** reads it at once. Your place, your folds and your **Viewed** marks stay, but a file that changes loses its mark.
+
+The line at the top says what the files are compared with. Press it to choose:
+
+- **Where the branch began (automatic):** the commit where your branch left the default branch. Combine never fetches, so `origin/main` is as old as your last fetch.
+- **Last commit (uncommitted changes only)**
+- **Another branch or commit…:** type a branch, a tag or a commit. The files are compared with the commit where your branch left it.
+
+The choice is the space setting `git.base`, so every Local changes panel of the space follows it. Next to it you see the commit, a merge or rebase under way with its conflicts, and how many files aren't shown. Combine only reads the repository: it never writes to it, and runs none of its hooks or filters.
+
+*Local changes come with the release after 0.1.0.*
 
 ### Working with tables
 

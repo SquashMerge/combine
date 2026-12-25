@@ -237,7 +237,15 @@
               "recordsCapped": false,
               "asOfMs": 1767225600000,
               "finishedMs": 1767225601500,
-              "mark": "stale"
+              "mark": "stale",
+              "changes": {
+                "base": "origin/main",
+                "commit": "1a2b3c41a2b3c41a2b3c41a2b3c41a2b3c4",
+                "branch": null,
+                "doing": "cherry_pick",
+                "conflicts": 2,
+                "newFilesLeftOut": 204
+              }
             }
           }
         },

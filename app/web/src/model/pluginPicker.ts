@@ -5,7 +5,7 @@ import type {
   SettingsListing,
   SpacePlugins,
 } from './panels';
-import { EVENTS_PANEL_TYPE } from './builtInPanels';
+import { CHANGES_PANEL_TYPE, EVENTS_PANEL_TYPE } from './builtInPanels';
 
 /** One plugin in the picker: its panel types, and whether they can be placed. */
 export interface PickerGroup {
@@ -56,7 +56,7 @@ export function builtInGroups(): PickerGroup[] {
       description: 'Panels that come with Combine',
       enabled: true,
       reason: null,
-      types: [EVENTS_PANEL_TYPE],
+      types: [EVENTS_PANEL_TYPE, CHANGES_PANEL_TYPE],
     },
   ];
 }

@@ -108,10 +108,138 @@
   flex-direction: column;
 }
 
+/* A View that is empty as a whole is one line, set as the panel's status lines are. */
+.data-panel-content > .combine-view__empty {
+  display: block;
+  padding: 4px 8px;
+}
+
 .data-panel-content[hidden] {
   display: none;
 }
 
 .data-panel-content[data-greyed] {
   opacity: var(--disabled-opacity);
+}
+
+/* The line above a Local changes panel's files. Its menu and dialog hang below it, over them. */
+.changes-bar {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  border-bottom: 1px solid var(--raised);
+}
+
+/*
+ * Narrow, the details take a second line. That depends on the panel's width and the base's name,
+ * never on what the details say, so a refresh doesn't move the files.
+ */
+.changes-bar-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 8px;
+}
+
+.changes-base {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+}
+
+.changes-base svg {
+  flex: none;
+}
+
+.changes-base-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.changes-refresh {
+  flex: none;
+  /* The same room while it reads, so the line doesn't move. */
+  min-width: 11ch;
+}
+
+.changes-details {
+  flex: 1 1 260px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.changes-popover {
+  position: absolute;
+  top: 100%;
+  left: 8px;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 340px;
+  max-width: calc(100% - 16px);
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.changes-menu {
+  gap: 2px;
+  padding: 4px;
+}
+
+.changes-menu button {
+  justify-content: flex-start;
+  min-height: 32px;
+  border: 0;
+  text-align: left;
+}
+
+.changes-menu button:hover:not([aria-disabled="true"]) {
+  background: var(--surface);
+}
+
+/* The choice that holds: a check in the space every item leaves for it. */
+.changes-menu button::before {
+  flex: none;
+  width: 12px;
+  content: "";
+}
+
+.changes-menu button[aria-checked="true"]::before {
+  content: "✓";
+}
+
+.changes-dialog {
+  gap: 8px;
+  padding: 12px;
+}
+
+.changes-dialog input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 8px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+
+.changes-dialog p {
+  padding: 0;
+}
+
+.changes-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }

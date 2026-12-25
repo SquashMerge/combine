@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{
     ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, FollowedFile,
-    ManifestParam, Panel, PanelError, PanelLifetime, PanelPart, PanelPinned, PanelRefresh,
-    PanelResult, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamSource,
-    ParamType, PluginAvailability, PluginEntry, PluginPanel, PluginScope, RefreshKind, Renderer,
-    RequestId, ResultAnnouncement, ResultJson, ResultMark, ScalarValue, SettingsListing,
-    SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat, WireMessage,
-    MAX_FRAME_LEN,
+    GitOperation, ManifestParam, Panel, PanelError, PanelLifetime, PanelPart, PanelPinned,
+    PanelRefresh, PanelResult, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing,
+    ParamSource, ParamType, PluginAvailability, PluginEntry, PluginPanel, PluginScope, RefreshKind,
+    Renderer, RequestId, ResultAnnouncement, ResultChanges, ResultJson, ResultMark, ScalarValue,
+    SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat,
+    WireMessage, MAX_FRAME_LEN,
 };
 
 use crate::core::panel_file::panel_reply_len;
@@ -19,12 +19,13 @@ use crate::core::params::ParamLevel;
 use crate::core::plugin_listing::{
     ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
 };
-use crate::core::plugins::{events_param_schema, EVENTS_REFERENCE};
+use crate::core::plugins::{events_param_schema, CHANGES_REFERENCE, EVENTS_REFERENCE};
 use crate::core::records_panel::{records_parts, run_result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
 use crate::core::streams::StreamResult;
+use crate::model::ParamSchema;
 use crate::model::{
-    cut_json, HostSettings, Lifetime, PanelBody, ParamFormat, ParamKind, ParamProperty,
+    cut_json, HostSettings, Lifetime, Operation, PanelBody, ParamFormat, ParamKind, ParamProperty,
     RefreshPolicy, Scope, SpaceId,
 };
 
@@ -188,6 +189,21 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
             ResultMark::Current
         },
         fresh_publication: result.fresh_publication,
+        changes: result.changes.as_deref().map(|changes| {
+            Box::new(ResultChanges {
+                base: changes.head.base_name.clone(),
+                commit: changes.head.base_commit.clone(),
+                branch: changes.head.branch.clone(),
+                doing: changes.head.doing.map(|doing| match doing {
+                    Operation::Merge => GitOperation::Merge,
+                    Operation::Rebase => GitOperation::Rebase,
+                    Operation::CherryPick => GitOperation::CherryPick,
+                    Operation::Revert => GitOperation::Revert,
+                }),
+                conflicts: changes.head.conflicts,
+                new_files_left_out: changes.new_files_left_out,
+            })
+        }),
         later_pages: result.later_pages.clone(),
         subject: result.subject.as_ref().map(|subject| {
             Box::new(combine_protocol::Subject {
@@ -658,6 +674,18 @@ pub fn events_type_listing() -> PanelTypeListing {
         title: "Events".to_owned(),
         produces: "combine/log@1".to_owned(),
         params: events_param_schema(),
+    })
+}
+
+/// The local changes panel as the app's picker lists it;
+/// `app/web/test/fixtures/changes-panel-type.json` pins the app's copy to this one.
+pub fn changes_type_listing() -> PanelTypeListing {
+    type_listing(&ListedType {
+        reference: CHANGES_REFERENCE.to_owned(),
+        panel_type: "changes".to_owned(),
+        title: "Local changes".to_owned(),
+        produces: "combine/diff@1".to_owned(),
+        params: ParamSchema::default(),
     })
 }
 

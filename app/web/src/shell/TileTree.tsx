@@ -10,7 +10,7 @@ import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import { type SpaceKey, spaceKeyId } from '../model/space';
 import type { JsonObject } from '../model/records';
-import { type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
+import { type SettingsListing, type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
 import type { TerminalFocusTarget } from '../model/terminalFocus';
 import {
   type TerminalTabEntry,
@@ -135,6 +135,8 @@ interface TileTreeProps {
   pageAttempts?: ReadonlyMap<string, PageAttempts> | null;
   panelPort?: PanelPort;
   openUrlPort?: OpenUrlPort;
+  /** The space's settings as the host last listed them; null until it has. */
+  settings?: SettingsListing | null;
   /** The request threads of the space's panels, drawn under each. */
   threads?: ShellThreads | undefined;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
@@ -379,6 +381,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     pageAttempts,
     panelPort,
     openUrlPort,
+    settings,
     threads,
     onCloseTab,
     onPinPanel,
@@ -639,6 +642,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 {...common}
                 {...(panels?.nativeSession === undefined ? {} : { nativeSession: panels.nativeSession })}
                 {...(attempts === undefined ? {} : { pageAttempts: attempts })}
+                {...(settings === undefined ? {} : { settings })}
                 {...(viewSelection === undefined ? {} : { viewSelection })}
                 {...(relatedDetail === undefined ? {} : { relatedDetail })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}

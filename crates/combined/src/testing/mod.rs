@@ -19,6 +19,7 @@ mod fake_backend;
 mod file_store;
 mod host_trust;
 mod loader_engine;
+mod local_changes;
 mod panel_server;
 mod scratch_dir;
 mod scratch_store;
@@ -39,6 +40,7 @@ pub use fake_backend::FakeBackend;
 pub use file_store::MemoryFileStore;
 pub use host_trust::FixedHostTrust;
 pub use loader_engine::{HeldLoaderEngine, HeldRun, ScriptedLinesEngine};
+pub use local_changes::{changed_file, FakeLocalChanges};
 pub use panel_server::{
     launch, AuditLog, PanelServer, PanelServerConfig, TestDiagramCheck, START_WALL_MS, TEST_TIMING,
 };

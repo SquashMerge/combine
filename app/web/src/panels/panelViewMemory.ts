@@ -1,4 +1,5 @@
 import type { HostId } from '../model/ids';
+import type { ScalarValue } from '../model/panels';
 import { emptySite, parsePanelView, serializePanelView } from '../model/panelView';
 import type { Pending, RowPlace, SiteAccess, SiteView } from '../model/panelView';
 import type { Column, JsonObject } from '../model/records';
@@ -257,9 +258,32 @@ export class PanelSites {
   }
 }
 
+/** A base typed into a Local changes panel's dialog and not saved yet. */
+export interface TypedBase {
+  text: string;
+  /** The setting's value when the dialog opened, which a save expects. */
+  expected: ScalarValue | null;
+}
+
+/** It lives here so a split tile or another tab shown keeps the dialog, as they keep a comment. */
+const typedBases = new Map<string, Map<string, TypedBase>>();
+
+export const typedBase = (hostId: HostId, space: string, panelId: string): TypedBase | undefined =>
+  typedBases.get(spaceKey(hostId, space))?.get(panelId);
+
+export function keepTypedBase(hostId: HostId, space: string, panelId: string, typed: TypedBase | null): void {
+  const key = spaceKey(hostId, space);
+  const panels = typedBases.get(key) ?? new Map<string, TypedBase>();
+  if (typed === null) panels.delete(panelId);
+  else panels.set(panelId, typed);
+  if (panels.size === 0) typedBases.delete(key);
+  else typedBases.set(key, panels);
+}
+
 /** Drops what the panel's sites keep, unless they were drawn with the kind `except`. */
 export function forgetPanelView(hostId: HostId, space: string, panelId: string, except?: string | null): void {
   const key = spaceKey(hostId, space);
+  if (except === undefined) keepTypedBase(hostId, space, panelId, null);
   const panels = spaces.get(key);
   const kept = panels?.get(panelId);
   if (panels === undefined || kept === undefined || kept.kind === except) return;
@@ -270,6 +294,9 @@ export function forgetPanelView(hostId: HostId, space: string, panelId: string, 
 /** Keeps what the sites of the space's `keep` panels keep, and drops every other panel's. */
 export function keepPanelViews(hostId: HostId, space: string, keep: ReadonlySet<string>): void {
   const key = spaceKey(hostId, space);
+  for (const panel of [...typedBases.get(key)?.keys() ?? []]) {
+    if (!keep.has(panel)) keepTypedBase(hostId, space, panel, null);
+  }
   const panels = spaces.get(key);
   if (panels === undefined) return;
   for (const panel of [...panels.keys()]) if (!keep.has(panel)) panels.delete(panel);

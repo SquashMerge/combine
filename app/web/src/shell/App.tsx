@@ -3139,6 +3139,7 @@ export function App({
           space={selected}
           panels={layout.panels}
           pageAttempts={layout.pageAttempts}
+          settings={layout.plugins?.settings ?? null}
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}

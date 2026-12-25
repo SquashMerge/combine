@@ -60,6 +60,14 @@ show_file {"path": "docs/plan.md", "placement": "main"}
 create_panel {"renderer": "records", "title": "Open issues", "columns": [{"id": "title", "label": "Title", "type": "text"}], "records": {"type": "combine/row@1", "records": [{"key": "1", "cells": {"title": "Fix the build"}}], "as_of": "2026-12-01T09:00:00.000Z", "errors": []}}
 ```
 
+## Show local changes
+
+`create_panel` with `plugin` `combine@1/changes` makes the built-in Local changes panel: the diff of the project's files, committed or not, against the branch or commit they grew from. It takes no `params` and needs no approval. It reads again by itself while the user looks at it, and `refresh_panel` reads it at once. The space setting `git.base` names another branch or commit to compare with. The result isn't given to you: run git.
+
+```
+create_panel {"plugin": "combine@1/changes", "placement": "main"}
+```
+
 ## Show recent events
 
 `create_panel` with `plugin` `combine@1/events` makes a built-in Events panel: a log of the latest space events. It runs no loader and needs no approval. Its `params` are `topics`, a string of 1 to 16 topic patterns separated by single spaces, and `keep`, how many events to show (1 to 200, default 50). It re-reads the events when one is admitted. An event that matches while a projection is in flight can leave the view behind until another event is admitted or `refresh_panel` re-projects it. See `skill://combine/space-events/SKILL.md`.

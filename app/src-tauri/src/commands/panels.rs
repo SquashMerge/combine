@@ -17,15 +17,15 @@
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
     EmitEvent, ErrorCode, EventPayload, ExecutionManifest, FollowedFile, GetExecutionManifest,
-    GetKind, GetPanel, GetPanelResult, HostId, ListFiles, ManifestParam, OpenFile, PageRefusalCode,
-    PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime, PanelPart, PanelRefresh,
-    PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend,
-    PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType, PinPanel,
-    PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget, RecordsJson,
+    GetKind, GetPanel, GetPanelResult, GitOperation, HostId, ListFiles, ManifestParam, OpenFile,
+    PageRefusalCode, PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime, PanelPart,
+    PanelRefresh, PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult,
+    PanelResultAppend, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType,
+    PinPanel, PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget, RecordsJson,
     RefreshKind, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestPage,
-    RequestPanelRefresh, ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark, SaveSetting,
-    ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins,
-    StringFormat, Subject,
+    RequestPanelRefresh, ResultAnnouncement, ResultChanges, ResultDescriptor, ResultJson,
+    ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
+    SkippedPlugin, SpacePlugins, StringFormat, Subject,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -136,6 +136,33 @@ pub struct IpcResultAnnouncement {
     /// What the result is of, when it was loaded for a selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<Subject>,
+    /// What a local changes panel's result is a diff of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<IpcResultChanges>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcResultChanges {
+    pub base: String,
+    pub commit: Option<String>,
+    pub branch: Option<String>,
+    pub doing: Option<GitOperation>,
+    pub conflicts: u64,
+    pub new_files_left_out: u64,
+}
+
+impl From<ResultChanges> for IpcResultChanges {
+    fn from(changes: ResultChanges) -> Self {
+        IpcResultChanges {
+            base: display_text(&changes.base),
+            commit: changes.commit.as_deref().map(display_text),
+            branch: changes.branch.as_deref().map(display_text),
+            doing: changes.doing,
+            conflicts: changes.conflicts,
+            new_files_left_out: changes.new_files_left_out,
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -167,6 +194,7 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
                 id: display_text(&subject.id),
                 label: display_text(&subject.label),
             }),
+            changes: announcement.changes.map(|changes| (*changes).into()),
         }
     }
 }
@@ -2217,6 +2245,7 @@ mod tests {
                             fresh_publication: true,
                             later_pages: Vec::new(),
                             subject: None,
+                            changes: None,
                         }),
                         selection_empty: false,
                         failed_generation: None,
@@ -2259,6 +2288,14 @@ mod tests {
         announcement.target_generation = Some(u64::MAX);
         announcement.mark = ResultMark::Stale;
         announcement.fresh_publication = false;
+        announcement.changes = Some(Box::new(ResultChanges {
+            base: "origin/main".to_string(),
+            commit: Some("1a2b3c4".repeat(5)),
+            branch: None,
+            doing: Some(GitOperation::CherryPick),
+            conflicts: 2,
+            new_files_left_out: 204,
+        }));
 
         let mut empty = retained.clone();
         empty.id = "empty".to_string();

@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::clock::SystemWallClock;
 use super::StartError;
 use crate::core::{check_kind_view, shipped_kinds, PanelTiming, KIND_VIEW_BUDGET};
-use crate::ports::{DiagramCheck, LoaderEngine, ScratchStore, ViewCheck, WallClock};
+use crate::ports::{DiagramCheck, LoaderEngine, LocalChanges, ScratchStore, ViewCheck, WallClock};
 
 /// Check the compiled kinds before the production daemon makes any available to panels.
 pub(super) fn check_shipped(
@@ -69,7 +69,9 @@ pub fn default_parts() -> PanelParts {
 }
 
 #[cfg(not(feature = "test-support"))]
-use crate::ports::{ScratchDir, ScratchListing, StoreError, StoredFile, WriteOutcome};
+use crate::model::{BaseName, Changes, ChangesError, Fingerprint};
+#[cfg(not(feature = "test-support"))]
+use crate::ports::{Cancel, ScratchDir, ScratchListing, StoreError, StoredFile, WriteOutcome};
 
 /// A scratch store that holds nothing and refuses every write.
 #[cfg(not(feature = "test-support"))]
@@ -111,4 +113,42 @@ impl ScratchStore for NoScratch {
 #[cfg(not(feature = "test-support"))]
 fn unavailable() -> StoreError {
     StoreError::Unavailable("this daemon has no scratch area".into())
+}
+
+/// The git of a server nobody gave one: a fake for the in-process test servers, and none
+/// otherwise. `run_serve` passes the real one.
+#[cfg(feature = "test-support")]
+pub(super) fn default_local_changes() -> Arc<dyn LocalChanges> {
+    Arc::new(crate::testing::FakeLocalChanges::default())
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(super) fn default_local_changes() -> Arc<dyn LocalChanges> {
+    Arc::new(NoLocalChanges)
+}
+
+#[cfg(not(feature = "test-support"))]
+struct NoLocalChanges;
+
+#[cfg(not(feature = "test-support"))]
+impl LocalChanges for NoLocalChanges {
+    fn check(
+        &self,
+        _folder: &str,
+        _base: Option<&BaseName>,
+        _cancel: &Cancel,
+    ) -> Result<Fingerprint, ChangesError> {
+        Err(ChangesError::NoGit)
+    }
+
+    fn read(
+        &self,
+        _folder: &str,
+        _base: Option<&BaseName>,
+        _cancel: &Cancel,
+    ) -> Result<Changes, ChangesError> {
+        Err(ChangesError::NoGit)
+    }
+
+    fn shutdown(&self) {}
 }

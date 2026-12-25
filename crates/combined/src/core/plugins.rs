@@ -17,9 +17,10 @@ use super::records::{
 };
 use super::trust::{Problem, ProblemCode};
 use crate::model::{
-    ApprovedPlugin, ContentHash, EventEmitter, LockEntry, ManifestError, ManifestErrorKind,
-    PanelType, ParamKind, ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest,
-    PluginRef, RefreshPolicy, Release, Scope, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
+    ApprovedPlugin, ChangesHead, ContentHash, EventEmitter, LockEntry, ManifestError,
+    ManifestErrorKind, PanelType, ParamKind, ParamProperty, ParamSchema, PluginInstall, PluginLock,
+    PluginManifest, PluginRef, RefreshPolicy, Release, Scope, Subject, EVENTS_KEEP_DEFAULT,
+    EVENTS_KEEP_MAX,
 };
 use crate::ports::LoadedPlugin;
 
@@ -577,6 +578,79 @@ pub const EVENTS_REFERENCE: &str = "combine@1/events";
 /// no install can stand in for it, and any other `combine@N/x` is an ordinary missing plugin.
 pub fn is_events_reference(reference: &PluginRef) -> bool {
     reference.to_string() == EVENTS_REFERENCE
+}
+
+/// The reference of the built-in local changes panel.
+pub const CHANGES_REFERENCE: &str = "combine@1/changes";
+
+/// The space setting that names what a local changes panel compares with.
+pub const BASE_SETTING: &str = "git.base";
+
+/// Whether `reference` is the built-in local changes panel; see [`is_events_reference`].
+pub fn is_changes_reference(reference: &PluginRef) -> bool {
+    reference.to_string() == CHANGES_REFERENCE
+}
+
+/// Whether `reference` is a panel built into the daemon, which no install stands behind.
+pub fn is_built_in_reference(reference: &PluginRef) -> bool {
+    is_events_reference(reference) || is_changes_reference(reference)
+}
+
+/// The local changes panel takes no parameters. Its base is a space setting, which every panel
+/// of the space follows, so this binds it as a parameter would without offering it to a panel.
+pub fn changes_base_schema() -> ParamSchema {
+    let base = ParamProperty {
+        kind: ParamKind::String,
+        title: None,
+        description: None,
+        enum_values: None,
+        const_value: None,
+        default: Some(Value::from("")),
+        min_length: None,
+        max_length: None,
+        minimum: None,
+        maximum: None,
+        pattern: None,
+        format: None,
+        setting: Some(BASE_SETTING.to_owned()),
+    };
+    ParamSchema {
+        title: None,
+        description: None,
+        required: BTreeSet::new(),
+        properties: BTreeMap::from([("base".to_owned(), base)]),
+    }
+}
+
+/// What the local changes panel's plugin is: built in, as the Events panel's.
+pub fn changes_facts() -> PluginFacts {
+    PluginFacts {
+        reference: CHANGES_REFERENCE.to_owned(),
+        ..events_facts()
+    }
+}
+
+/// The local changes panel's stand-in for a manifest hash: SHA-256 hex of its reference and
+/// base, so another base drops what the last one drew.
+pub fn changes_digest(base: &str) -> String {
+    let text = format!("{CHANGES_REFERENCE}\n{base}");
+    ContentHash(Sha256::digest(text.as_bytes()).into()).to_hex()
+}
+
+/// What a comment on the local changes panel is filed under: the panel itself, so another base
+/// or branch keeps the drafts. The label says what the old lines were.
+pub fn changes_subject(head: &ChangesHead) -> Subject {
+    let mut id = ContentHash(Sha256::digest(CHANGES_REFERENCE.as_bytes()).into()).to_hex();
+    id.truncate(16);
+    let base = &head.base_name;
+    let label = match &head.base_commit {
+        Some(commit) => {
+            let short: String = commit.chars().take(7).collect();
+            format!("local changes since {base} ({short})")
+        }
+        None => format!("local changes since {base}"),
+    };
+    Subject { id, label }
 }
 
 /// The Events panel's parameters: `topics`, a string of 1 to [`PATTERNS_MAX`] patterns separated

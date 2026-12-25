@@ -64,6 +64,33 @@ pub enum ResultMark {
     Stale,
 }
 
+/// An operation git has under way in a panel's repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+/// What the result of a local changes panel (`combine@1/changes`) is a diff of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultChanges {
+    /// The name compared with: `origin/main`, `HEAD`, or what was chosen.
+    pub base: String,
+    /// The base commit; `null` before the first commit.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub commit: Option<String>,
+    /// `null` for a detached `HEAD`.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub branch: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub doing: Option<GitOperation>,
+    pub conflicts: u64,
+    pub new_files_left_out: u64,
+}
+
 /// What a plugin panel's `panels` entry says about its current result: enough to ask for it with
 /// `get_panel_result` and to describe it, with no records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +131,13 @@ pub struct ResultAnnouncement {
         skip_serializing_if = "Option::is_none"
     )]
     pub subject: Option<Box<Subject>>,
+    /// Set for a local changes panel only.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub changes: Option<Box<ResultChanges>>,
 }
 
 /// The most later pages one announcement lists.

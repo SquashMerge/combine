@@ -3,8 +3,9 @@ import type { DetailPanelPort, OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
   type DetailSource, type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type PanelSummary,
-  type RelatedDetailSource, type ResultAnnouncement, PanelRequestError,
+  type RelatedDetailSource, type ResultAnnouncement, type SettingsListing, PanelRequestError,
 } from '../model/panels';
+import { CHANGES_BASE_SETTING, CHANGES_REFERENCE } from '../model/builtInPanels';
 import { LogPause } from '../model/logPause';
 import { NATIVE_SITE } from '../model/panelView';
 import type { SiteAccess } from '../model/panelView';
@@ -22,6 +23,7 @@ import { STATE_KEY } from '../renderers/view/schema';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
 import type { ViewSites } from '../renderers/view/viewSites';
+import { ChangesBar } from './ChangesBar';
 import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
@@ -98,7 +100,7 @@ export type RelatedRefChange = ViewDrawIdentity & {
 
 /** A private modal View's port has no ordinary panel events, reports or plugin event emits. */
 type DataPanelPort = DetailPanelPort
-  & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender' | 'emitPanelEvent'>>;
+  & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender' | 'emitPanelEvent' | 'saveSetting'>>;
 
 export interface DataPanelProps {
   hostId: HostId;
@@ -115,6 +117,8 @@ export interface DataPanelProps {
   /** A modal View has no layout, persisted table state, report or ordinary event subscription. */
   privateView?: boolean;
   openUrlPort?: OpenUrlPort;
+  /** The space's settings as last listed, for the bar of a Local changes panel; null until they are. */
+  settings?: SettingsListing | null;
   /** Asked for by the Review and approve button of an untrusted panel. */
   onReviewApprove?: (panel: string) => void;
   /** Asked for by the Review sources button of a failed panel with a source not approved. */
@@ -239,6 +243,7 @@ function DataPanelInstance({
   port,
   privateView = false,
   openUrlPort,
+  settings = null,
   onReviewApprove,
   onReviewPrivateApprove,
   onReviewSources,
@@ -864,6 +869,22 @@ function DataPanelInstance({
   const reviewSources = sourceApproval === null || onReviewSources === undefined ? null
     : (invoker: HTMLButtonElement) => onReviewSources(sourceApproval, invoker);
   const shown = drawn?.view;
+  // Retry goes when a read works again. Had it the focus, the Local changes bar takes it.
+  const lostRetry = useRef<Element | null>(null);
+  const retryButton = useCallback((node: HTMLButtonElement | null) => {
+    if (node === null) return;
+    const panel = node.closest('.data-panel');
+    return () => {
+      if (document.activeElement === node) lostRetry.current = panel;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const panel = lostRetry.current;
+    if (panel === null) return;
+    lostRetry.current = null;
+    const bar = panel.querySelector<HTMLElement>('.changes-refresh') ?? panel.querySelector<HTMLElement>('.changes-base');
+    bar?.focus();
+  });
   rowKeys.current = pages?.keys ?? [];
   // Whether a table or list returning to a row may still have it arrive.
   const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
@@ -873,12 +894,20 @@ function DataPanelInstance({
   const host = statusHost.current;
   shownSlot.current = host.shown;
   const onTable = view.content && shownSlot.current;
+  // A Local changes panel says what it compares in a line of its own. A daemon that doesn't know
+  // the panel has no base to change.
+  const saveSetting = port.saveSetting?.bind(port);
+  const changesBar = !privateView && entry.kind === 'listed' && entry.summary.plugin?.reference === CHANGES_REFERENCE
+    && view.state !== 'missing-plugin' && saveSetting !== undefined;
+  // The daemon left files out for their number or size: the bar says so, in files.
+  const firstFiles = changesBar && view.content && pages?.truncated === true && !pages.more ? pages.loaded : null;
   const toolbarStatus: ToolbarStatus | null = view.word === null ? null : {
-    glyph: view.glyph, word: view.word, detail: view.detail, pending: view.pending, loaded: view.showing?.count ?? null,
+    glyph: view.glyph, word: view.word, detail: view.detail, pending: view.pending,
+    loaded: firstFiles === null ? view.showing?.count ?? null : null,
     retrying,
   };
-  // The routine paging notes fold into the table's count; every other notice stays a line.
-  const showing = onTable ? view.showing : null;
+  // The routine paging notes fold into the table's count or the bar; every other notice stays a line.
+  const showing = onTable || firstFiles !== null ? view.showing : null;
   const notices = showing === null ? view.notices : view.notices.filter((notice) => !showing.notes.includes(notice));
   useLayoutEffect(() => {
     host.show(toolbarStatus);
@@ -963,7 +992,7 @@ function DataPanelInstance({
           if (result === 'refused') refuse('This link is no longer available.');
         }
       : undefined;
-    function refresh(trigger: ViewTrigger): Promise<void> | undefined {
+    function refresh(trigger: ViewTrigger): Promise<void | 'admitted' | 'ignored'> | undefined {
       if (scope === undefined || drawn === null) return;
       const base = drawn;
       const { nativeSession, watch, port } = scope;
@@ -1009,7 +1038,15 @@ function DataPanelInstance({
         controller.abort();
         return false;
       })
-        .finally(() => { drawRequests.current.delete(pending); }).then(() => undefined);
+        .then(
+          ({ outcome }) => outcome,
+          (cause: unknown) => {
+            // A newer draw or a lost host called it off, which is no refusal to report.
+            if (controller.signal.aborted || !pending.isLive()) return;
+            throw cause;
+          },
+        )
+        .finally(() => { drawRequests.current.delete(pending); });
     }
     const reoffer = state.plugin.emitReoffer?.draw === shown ? state.plugin.emitReoffer : undefined;
     const emitScope = reoffer === undefined ? scope : reofferScopes.current.get(reoffer);
@@ -1125,6 +1162,7 @@ function DataPanelInstance({
       } : undefined,
     };
   }
+  const shownActions = viewActions;
   const rendering = state.plugin.rendering;
   // Child readiness runs before our layout sync. Do not commit a candidate for the previous
   // announcement or session, even if its last asset settled in this very render.
@@ -1155,6 +1193,22 @@ function DataPanelInstance({
   return (
     <section className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}
       data-fill={view.content && shown != null && fillsPanel(shown.kind.definition.view) ? 'true' : undefined}>
+      {changesBar && (
+        <ChangesBar
+          hostId={hostId}
+          space={space}
+          panelId={panelId}
+          resultId={drawn?.resultId ?? null}
+          loadFailed={state.plugin.failed !== null}
+          connected={connected}
+          settings={settings}
+          changes={view.content ? drawn?.announcement.changes ?? null : null}
+          firstFiles={firstFiles}
+          save={(value, expected) => saveSetting(hostId, space, CHANGES_BASE_SETTING, value, expected)}
+          refresh={shownActions === undefined || view.retryable ? null
+            : async () => await shownActions.readSession()?.refresh?.({ kind: 'click' }) === 'admitted'}
+        />
+      )}
       {view.word !== null && !onTable && (
         <p className="data-panel-header">
           <StateGlyph shape={view.glyph} />
@@ -1205,6 +1259,7 @@ function DataPanelInstance({
               loses the focus; it only refuses to send another. Nothing ever focuses it. */}
           {view.retryable && (
             <button
+              ref={retryButton}
               type="button"
               className="data-panel-retry"
               aria-disabled={retrying || !connected || nativeSession === undefined || pageAttempts === undefined
