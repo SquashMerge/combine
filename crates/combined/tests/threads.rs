@@ -1760,3 +1760,63 @@ fn one_header_covers_both() {
         "{prompt}"
     );
 }
+
+/// Types what waits and reports it sent.
+fn deliver(thread: &mut Thread) {
+    while let Some(batch) = take_prompt(thread, "Flow", PROMPT_MAX) {
+        for (id, index) in batch.sends {
+            finish_send(thread, id, index, SendOutcome::Sent);
+        }
+    }
+}
+
+#[test]
+fn a_full_threads_questions_can_still_be_answered_from_a_reserve() {
+    let mut thread = empty();
+    let long = "w".repeat(REQUEST_TEXT_MAX_BYTES);
+    let mut id = 1;
+    while add_request(&mut thread, id, &long, Some(agent("a")), None, id).is_ok() {
+        id += 1;
+    }
+    deliver(&mut thread);
+    let ids = request_ids(&thread);
+    let mut answered = 0;
+    for &id in &ids {
+        respond(
+            &mut thread,
+            &answer_of(ResponsePhase::NeedsReply, &[id]),
+            200,
+        )
+        .unwrap();
+        match answer_question(&mut thread, id, &long, None, 300) {
+            Ok(()) => answered += 1,
+            Err(refusal) => {
+                assert_eq!(refusal, ThreadRefusal::ThreadFull);
+                break;
+            }
+        }
+        deliver(&mut thread);
+    }
+    // The reserve takes a few long answers, and isn't a second thread's worth.
+    assert!((3..ids.len() / 2).contains(&answered), "{answered}");
+}
+
+#[test]
+fn unsent_drafts_count_against_no_request_or_answer() {
+    let mut thread = sent();
+    respond(
+        &mut thread,
+        &answer_of(ResponsePhase::NeedsReply, &[1]),
+        100,
+    )
+    .unwrap();
+    let long = "w".repeat(REQUEST_TEXT_MAX_BYTES);
+    let mut id = 100;
+    while add_draft(&mut thread, id, &long, anchor(), None, id).is_ok() {
+        id += 1;
+    }
+    answer_question(&mut thread, 1, &long, None, 200).unwrap();
+    for id in 2..7 {
+        add_request(&mut thread, id, &long, None, None, id).unwrap();
+    }
+}

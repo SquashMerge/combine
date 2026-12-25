@@ -23,10 +23,11 @@ use combine_protocol::{
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
     add_request, finish_send, respond, take_prompt, DeliveryLimits, PanelCreate, Response,
-    ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, HIDDEN_THREAD_MS, SCRATCH_TTL_MS, WATCH_GRACE,
+    ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    SCRATCH_TTL_MS, WATCH_GRACE,
 };
 use combined::model::{AgentState, AgentStatus, PanelBody, SpaceId, TermGroup, Thread};
-use combined::ports::{StoreError, ThreadStore};
+use combined::ports::{StoreError, ThreadStore, WallClock};
 use combined::rpc::ServeOptions;
 use combined::testing::{
     FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, MemoryFileStore, WireClient, ANSWER_WAIT,
@@ -1153,6 +1154,8 @@ fn a_thread_goes_only_with_its_panel() {
     window.removed("removed");
     rig.server.wall.advance(SCRATCH_TTL_MS);
     window.removed("expired");
+    // Deleted at once, not hidden.
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 1));
     assert!(
         window.threads[PANEL].is_some(),
         "a closed panel keeps its thread"
@@ -1249,16 +1252,11 @@ fn a_panel_removed_while_down_takes_its_queue() {
     while let Some(message) = window.client.recv_within(QUIET) {
         window.take(message);
     }
-    // The broken panel can't be read; the two that are gone are hidden, not deleted.
-    let pushed: Vec<&String> = window
-        .threads
-        .iter()
-        .filter_map(|(panel, thread)| thread.as_ref().map(|_| panel))
-        .collect();
-    assert_eq!(pushed, ["broken"]);
+    // All three are gone, so they are hidden: pushed as none, and kept.
+    assert!(window.threads.values().all(Option::is_none));
     assert_eq!(thread_files(&rig.threads_dir()), 3);
     rig.server.wall.advance(HIDDEN_THREAD_MS);
-    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 1));
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
     rig.stays_at(0);
 }
 
@@ -1305,6 +1303,37 @@ fn a_thread_hides_with_its_panel_and_comes_back_with_it() {
     rig.server.wall.advance(HIDDEN_THREAD_MS);
     std::thread::sleep(QUIET);
     assert_eq!(thread_files(&rig.threads_dir()), 1);
+}
+
+#[test]
+fn past_the_cap_hidden_threads_with_nothing_go_first_then_the_oldest() {
+    let mut rig = rig();
+    rig.stop();
+    let now = rig.server.wall.now_unix_ms();
+    let gone = |at: usize| {
+        let mut thread = Thread::new(rig.home.clone(), format!("gone-{at}"));
+        thread.hidden_ms = Some(now + at as u64);
+        thread
+    };
+    // The two oldest hold a request; of the rest, which hold nothing, the oldest two go.
+    for at in 0..HIDDEN_THREADS_MAX + 2 {
+        let mut thread = gone(at);
+        if at < 2 {
+            add_request(&mut thread, at as u64 + 1, "why?", None, None, now).unwrap();
+        }
+        rig.seed(&thread);
+    }
+    rig.server.restart();
+    let dir = rig.threads_dir();
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&dir) == HIDDEN_THREADS_MAX));
+    let left: Vec<String> = FsThreadStore::new(dir)
+        .load()
+        .into_iter()
+        .map(|thread| thread.panel)
+        .collect();
+    for (at, kept) in [(0, true), (1, true), (2, false), (3, false), (4, true)] {
+        assert_eq!(left.contains(&format!("gone-{at}")), kept, "{at}");
+    }
 }
 
 #[test]
@@ -1534,9 +1563,9 @@ fn a_panel_deleted_while_its_space_rests_takes_its_queue() {
     rig.stays_at(0);
     assert_eq!(thread_files(&rig.threads_dir()), 1);
     rig.come_back();
-    let mut window = rig.window();
-    window.removed(PANEL);
+    std::thread::sleep(QUIET);
     assert_eq!(thread_files(&rig.threads_dir()), 1);
+    rig.stays_at(0);
     rig.server.wall.advance(HIDDEN_THREAD_MS);
     assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
     rig.stays_at(0);
