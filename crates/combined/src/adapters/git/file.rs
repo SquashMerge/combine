@@ -1,0 +1,184 @@
+//! One file as the base commit has it, read from the repository's objects alone: neither the
+//! index nor a file of the working tree is opened, so no filter or hook has a part in it.
+
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+use super::parse::{is_id, lossy};
+use super::process::{self, Limit};
+use super::program::Private;
+use super::{failed, halted, GitLocalChanges, Repository};
+use crate::model::{names_git, BaseName, ChangesError, FollowedPath};
+use crate::ports::{BaseProblem, BaseVersion, FileBase, FileProblem};
+
+/// What a tree has at a path.
+struct Entry {
+    mode: String,
+    id: String,
+    /// `None` when git has no such object here.
+    size: Option<usize>,
+}
+
+/// Where `path` leads with links followed, when that is a file inside `folder` and in no `.git`.
+/// The file adapter has code of its own for this, since adapters don't call each other.
+fn resolve(folder: &Path, path: &FollowedPath) -> Result<PathBuf, FileProblem> {
+    let problem = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => FileProblem::Missing,
+        _ => FileProblem::Unreadable(error.to_string()),
+    };
+    let root = fs::canonicalize(folder).map_err(problem)?;
+    let target = fs::canonicalize(root.join(path.as_str())).map_err(problem)?;
+    let inside = target
+        .strip_prefix(&root)
+        .map_err(|_| FileProblem::Outside)?;
+    let in_git = inside.components().any(|part| match part {
+        Component::Normal(name) => names_git(name.as_bytes()),
+        _ => false,
+    });
+    if in_git {
+        return Err(FileProblem::InsideGit);
+    }
+    if !fs::symlink_metadata(&target).map_err(problem)?.is_file() {
+        return Err(FileProblem::NotRegular);
+    }
+    Ok(target)
+}
+
+/// The one entry of an `ls-tree -z -l`: `<mode> <type> <id> <size>\t<path>\0`. `Ok(None)` for no
+/// entry.
+fn entry(output: &[u8]) -> Result<Option<Entry>, ()> {
+    if output.is_empty() {
+        return Ok(None);
+    }
+    let line = output.strip_suffix(b"\0").ok_or(())?;
+    let about = line.split(|byte| *byte == b'\t').next().ok_or(())?;
+    let about = std::str::from_utf8(about).map_err(|_| ())?;
+    let mut fields = about.split_ascii_whitespace();
+    let (Some(mode), Some(_), Some(id), Some(size)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(());
+    };
+    if !is_id(id.as_bytes()) || line.contains(&0) {
+        return Err(());
+    }
+    Ok(Some(Entry {
+        mode: mode.to_owned(),
+        id: id.to_owned(),
+        size: size.parse().ok(),
+    }))
+}
+
+impl GitLocalChanges {
+    pub(super) fn file_base_within(
+        &self,
+        folder: &str,
+        path: &FollowedPath,
+        base: Option<&BaseName>,
+        known: Option<&str>,
+        max_bytes: usize,
+        limit: &Limit<'_>,
+    ) -> Result<FileBase, ChangesError> {
+        let (repository, partial) = self.open(folder, limit)?;
+        let (base_name, other) = self.base(&repository, base, limit)?;
+        let head = self.commit(&repository, "HEAD", limit)?;
+        let base_commit = self.base_commit(
+            &repository,
+            &base_name,
+            head.as_deref(),
+            other.as_deref(),
+            limit,
+        )?;
+        let version = match (resolve(&repository.folder, path), &base_commit) {
+            (Err(problem), _) => BaseVersion::Refused(BaseProblem::Now(problem)),
+            (Ok(_), None) => BaseVersion::Absent,
+            (Ok(target), Some(commit)) => {
+                match self.version(&repository, commit, &target, known, max_bytes, limit) {
+                    Err(ChangesError::Failed { .. }) if partial => {
+                        return Err(ChangesError::NotDownloaded(base_name));
+                    }
+                    version => version?,
+                }
+            }
+        };
+        Ok(FileBase {
+            base_name,
+            base_commit,
+            version,
+        })
+    }
+
+    /// What `commit` has where the file `target` is now.
+    fn version(
+        &self,
+        repository: &Repository,
+        commit: &str,
+        target: &Path,
+        known: Option<&str>,
+        max_bytes: usize,
+        limit: &Limit<'_>,
+    ) -> Result<BaseVersion, ChangesError> {
+        let path = target
+            .strip_prefix(&repository.top)
+            .map_err(|_| failed("ls-tree", None))?;
+        let mut command = self.command(repository, Private::default());
+        command
+            // The path is a name, also one that reads as a pattern.
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["ls-tree", "-z", "-l", "--full-tree", commit, "--"])
+            .arg(path);
+        let entry = match self.capture("ls-tree", command, None, limit)? {
+            (Some(0), output) => entry(&output).map_err(|()| failed("ls-tree", None))?,
+            (status, _) => return Err(failed("ls-tree", status)),
+        };
+        let Some(entry) = entry else {
+            return Ok(BaseVersion::Absent);
+        };
+        match entry.mode.as_str() {
+            "120000" => return Ok(BaseVersion::Refused(BaseProblem::Link)),
+            mode if mode.starts_with("100") => {}
+            // A folder or a submodule.
+            _ => return Ok(BaseVersion::Absent),
+        }
+        let size = entry.size.ok_or(failed("ls-tree", None))?;
+        if size > max_bytes {
+            return Ok(BaseVersion::Refused(BaseProblem::TooLarge { max_bytes }));
+        }
+        if known == Some(entry.id.as_str()) {
+            return Ok(BaseVersion::Same);
+        }
+        let mut command = self.command(repository, Private::default());
+        command.args(["cat-file", "blob", &entry.id]);
+        let limit = limit.within(self.config.command_limit);
+        let bytes = match process::capture(command, None, &limit, size) {
+            Ok((Some(0), bytes)) if bytes.len() == size => bytes,
+            Ok((status, _)) => return Err(failed("cat-file", status)),
+            Err(halt) => return Err(halted("cat-file", halt)),
+        };
+        Ok(match String::from_utf8(bytes) {
+            Ok(text) => BaseVersion::Text {
+                blob: entry.id,
+                text,
+            },
+            Err(_) => BaseVersion::Refused(BaseProblem::InvalidUtf8),
+        })
+    }
+
+    /// The commit `name` stands for, if there is one.
+    pub(super) fn commit(
+        &self,
+        repository: &Repository,
+        name: &str,
+        limit: &Limit<'_>,
+    ) -> Result<Option<String>, ChangesError> {
+        let mut command = self.command(repository, Private::default());
+        command
+            .args(["rev-parse", "--verify", "-q", "--end-of-options"])
+            .arg(format!("{name}^{{commit}}"));
+        let (status, output) = self.capture("rev-parse", command, None, limit)?;
+        let id = output.strip_suffix(b"\n").unwrap_or(&output);
+        Ok((status == Some(0) && is_id(id)).then(|| lossy(id)))
+    }
+}
