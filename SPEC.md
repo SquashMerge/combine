@@ -1,4 +1,4 @@
-# Combine — Spec (rev 176)
+# Combine — Spec (rev 177)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev TBD (#380: opening a project file from the app):**
+**Changes from rev 176 (#380: opening a project file from the app):**
 
 - **Open file….** A palette entry opens a picker over the project's Markdown files, which narrows as the user types and takes a typed path too. The file opens in the focused tile, or is shown where it is open already (The file picker).
 - **One panel per file.** A link inside the project, or other letters on a disk that ignores case, finds the file's panel instead of making a second one (File panels).
