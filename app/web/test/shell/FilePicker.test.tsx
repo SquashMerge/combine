@@ -13,7 +13,7 @@ function mount() {
   document.body.append(opener);
   opener.focus();
   const port = new MemoryPanelPort();
-  const onOpened = vi.fn();
+  const onOpened = vi.fn(() => null);
   const onClose = vi.fn();
   const view = render(
     <FilePicker hostId={HOST} space="/work" tile="t1" port={port} onOpened={onOpened} onClose={onClose} />,
@@ -59,7 +59,12 @@ describe('FilePicker list', () => {
     view.unmount();
     const { view: second } = await listed(FILES, true);
     expect(note()).toBe('Showing the first 3 files. Type a path to open another.');
+    type('zzz');
+    expect(note()).toBe('None of the first 3 files match. Type a path to open another.');
     second.unmount();
+    const { view: third } = await listed([], true);
+    expect(note()).toBe('No Markdown files found before the listing stopped. Type a path to open one.');
+    third.unmount();
     await listed();
     type('zzz');
     expect(options()).toEqual([]);
@@ -104,10 +109,19 @@ describe('FilePicker typed path', () => {
     await listed();
     type('docs/plan.md');
     expect(options()).toEqual(['docs/plan.md']);
-    type('./docs/plan.md');
-    expect(options()).toEqual([]);
     type('docs/plan.txt');
     expect(options()).toEqual([]);
+  });
+
+  it('a_leading_dot_slash_finds_the_listed_file', async () => {
+    const { port } = await listed();
+    type('./docs/plan.md');
+    expect(options()).toEqual(['docs/plan.md']);
+    type('./docs/.notes/a.md');
+    expect(options()).toEqual(['Open "./docs/.notes/a.md"']);
+    type(' ./docs/pl');
+    press('Enter');
+    expect(port.opens).toMatchObject([{ path: 'docs/plan.md' }]);
   });
 
   it('keeps_the_files_that_match_before_it', async () => {

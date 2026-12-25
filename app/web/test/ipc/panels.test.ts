@@ -408,6 +408,34 @@ describe('createTauriPanelPort', () => {
     expect(invoke).toHaveBeenCalledWith('list_files', { hostId: host, space: '/work' });
   });
 
+  it('listFiles sends one listing at a time to a host', async () => {
+    let request = 20;
+    invoke.mockImplementation(async () => String(request++));
+    const answer = (id: string, space: string, files: string[]) =>
+      emit({ ...fixture.files, request: id, space, files });
+    const sent = () => invoke.mock.calls.filter(([command]) => command === 'list_files').map(([, args]) => args);
+    const port = createTauriPanelPort();
+    const first = port.listFiles(host, '/work');
+    const again = port.listFiles(host, '/work');
+    const other = port.listFiles(host, '/other');
+    await vi.waitFor(() => expect(sent()).toEqual([{ hostId: host, space: '/work' }]));
+    await new Promise((done) => setTimeout(done, 0));
+    expect(sent()).toHaveLength(1);
+    answer('20', '/work', ['a.md']);
+    await expect(first).resolves.toEqual({ files: ['a.md'], truncated: true });
+    await expect(again).resolves.toEqual({ files: ['a.md'], truncated: true });
+    await vi.waitFor(() => expect(sent()).toHaveLength(2));
+    await new Promise((done) => setTimeout(done, 0));
+    emit({ ...fixture.error, request: '21', code: 'invalid_request', message: 'no' });
+    await expect(other).rejects.toMatchObject({ code: 'invalid_request' });
+    // A listing that ended, refused or not, isn't shared.
+    const fresh = port.listFiles(host, '/other');
+    await vi.waitFor(() => expect(sent()).toHaveLength(3));
+    await new Promise((done) => setTimeout(done, 0));
+    answer('22', '/other', ['b.md']);
+    await expect(fresh).resolves.toEqual({ files: ['b.md'], truncated: true });
+  });
+
   it('createAndPlace rejects with the daemon code of a refusal', async () => {
     invoke.mockImplementation(async () => {
       queueMicrotask(() =>

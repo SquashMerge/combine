@@ -15,7 +15,8 @@ interface FilePickerProps {
   /** The element that had the focus before the dialog was asked for; the focus returns to it on cancel. Defaults to the focused element at mount. */
   opener?: Element | null;
   port: Pick<PanelPort, 'openFile' | 'listFiles'>;
-  onOpened: (panel: string) => void;
+  /** Shows the file's panel, and answers the tile that holds it already, if one does. */
+  onOpened: (panel: string) => string | null;
   onClose: () => void;
 }
 
@@ -41,14 +42,22 @@ function count(files: number): string {
 function noteOn(listing: ProjectFiles | null, failed: boolean, matches: number): string | null {
   if (listing === null) return failed ? null : 'Listing files…';
   const { files, truncated } = listing;
-  if (files.length === 0 && !truncated) return 'No Markdown files found. Type a path to open one.';
+  if (files.length === 0) {
+    return truncated
+      ? 'No Markdown files found before the listing stopped. Type a path to open one.'
+      : 'No Markdown files found. Type a path to open one.';
+  }
   if (matches > FILES_SHOWN_MAX) {
     return truncated
       ? `Showing ${count(FILES_SHOWN_MAX)} of the first ${count(files.length)} files. Type to find the others, or type a path.`
       : `Showing ${count(FILES_SHOWN_MAX)} of ${count(matches)} files. Type to find the others.`;
   }
-  if (truncated) return `Showing the first ${count(files.length)} files. Type a path to open another.`;
-  return matches === 0 ? 'No files match.' : null;
+  if (matches === 0) {
+    return truncated
+      ? `None of the first ${count(files.length)} files match. Type a path to open another.`
+      : 'No files match.';
+  }
+  return truncated ? `Showing the first ${count(files.length)} files. Type a path to open another.` : null;
 }
 
 /**
@@ -92,9 +101,11 @@ export function FilePicker({ hostId, space, tile, opener: openerProp, port, onOp
 
   const files = listing?.files;
   const items = useMemo(() => (files ?? []).map((path) => ({ label: path, detail: '', group: 0 })), [files]);
-  const matches = useMemo(() => fuzzyFilter(items, query, items.length), [items, query]);
   const typed = query.trim();
-  const typedIsNew = MARKDOWN.test(typed) && files?.includes(typed.replace(/^\.\//, '')) !== true;
+  // The listing has no leading `./`.
+  const wanted = typed.replace(/^\.\//, '');
+  const matches = useMemo(() => fuzzyFilter(items, wanted, items.length), [items, wanted]);
+  const typedIsNew = MARKDOWN.test(typed) && files?.includes(wanted) !== true;
   const options: Option[] = [
     ...matches.slice(0, FILES_SHOWN_MAX).map(({ label }) => ({ path: label, typed: false })),
     ...(typedIsNew ? [{ path: typed, typed: true }] : []),
@@ -124,8 +135,8 @@ export function FilePicker({ hostId, space, tile, opener: openerProp, port, onOp
       const panel = await port.openFile(hostId, space, option.path, tile);
       if (!mounted.current) return;
       answered.current = true;
-      giveFocusTo(dialog.current, addButtonOf(tile) ?? opener.current);
-      onOpened(panel);
+      const holder = onOpened(panel) ?? tile;
+      giveFocusTo(dialog.current, addButtonOf(holder) ?? addButtonOf(tile) ?? opener.current);
     } catch (error) {
       if (!mounted.current) return;
       setOpening(false);

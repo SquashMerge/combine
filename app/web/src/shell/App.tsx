@@ -3363,6 +3363,7 @@ export function App({
               switchLayoutTab(tab.id, 'palette');
               focusInLayout(space, tabs, holder, panel);
             }
+            return holder;
           }}
           onClose={() => setPicker(null)}
         />

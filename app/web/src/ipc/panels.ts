@@ -56,6 +56,7 @@ import {
   SAVE_SETTING_COMMAND,
   SET_SELECTION_COMMAND,
 } from './names';
+import type { ProjectFiles } from '../model/panels';
 import type { DetailActivation, DetailPanelPort, PanelPort } from './port';
 
 function failureText(error: unknown): string {
@@ -91,6 +92,8 @@ function receiveDrawReply<Reply extends DrawReply>(waits: Map<string, DrawWait<R
 
 export function createTauriPanelPort(): PanelPort {
   const replies = new PanelReplies();
+  /** The last `list_files` of each host that hasn't ended. */
+  const listings = new Map<HostId, { space: string; files: Promise<ProjectFiles> }>();
   const listeners = new Set<(event: PanelsEvent) => void>();
   let listening: Promise<unknown> | null = null;
   // An invoke that began before a disconnect must not register a wait or take a reply in the
@@ -407,8 +410,21 @@ export function createTauriPanelPort(): PanelPort {
       return replies.waitCreated(hostId, id);
     },
     async listFiles(hostId, space) {
-      const id = await send(LIST_FILES_COMMAND, hostId, { hostId, space });
-      return replies.waitFiles(hostId, id);
+      // The daemon runs one listing per connection and refuses another meanwhile. A dialog closed
+      // and opened again shares the one that runs; another space's waits for it to end.
+      const running = listings.get(hostId);
+      if (running?.space === space) return running.files;
+      const files = (async () => {
+        if (running !== undefined) await running.files.catch(() => undefined);
+        return replies.waitFiles(hostId, await send(LIST_FILES_COMMAND, hostId, { hostId, space }));
+      })();
+      const listing = { space, files };
+      listings.set(hostId, listing);
+      try {
+        return await files;
+      } finally {
+        if (listings.get(hostId) === listing) listings.delete(hostId);
+      }
     },
     async saveSetting(hostId, space, key, value, expected) {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });

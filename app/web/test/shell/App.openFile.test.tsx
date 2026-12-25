@@ -132,6 +132,7 @@ describe('App open file', () => {
     pickPlan();
     await act(async () => panelPort.opens[0]?.resolve('plan'));
     expect(focusedTile()).toBe('t2');
+    expect(document.activeElement).toBe(plus('t2'));
     expect(tile('t2').getByRole('tab', { selected: true }).getAttribute('data-panel-id')).toBe('plan');
   });
 
@@ -145,6 +146,8 @@ describe('App open file', () => {
     pickPlan();
     await act(async () => panelPort.opens[0]?.resolve('plan'));
     await waitFor(() => expect(focusedTile()).toBe('t9'));
+    // As after any switch of layout tabs from the palette.
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Other' }));
     expect(tile('t9').getByRole('tab', { selected: true }).getAttribute('data-panel-id')).toBe('plan');
   });
 

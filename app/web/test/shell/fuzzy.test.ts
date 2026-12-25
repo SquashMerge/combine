@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MAX_RESULTS, fuzzyFilter, fuzzyScore } from '../../src/shell/fuzzy';
 
 /** The original O(|query| * |text|^2) scorer, kept as the reference the linear one must equal. */
@@ -48,6 +48,16 @@ describe('fuzzy', () => {
     expect(fuzzyScore('mir', 'MIMIR')).not.toBeNull();
     const hits = fuzzyFilter([item('Alpha', 'mac /src/alpha')], 'ALPH');
     expect(hits.map((hit) => hit.label)).toEqual(['Alpha']);
+  });
+
+  it('leaves a text that does not match without allocating', () => {
+    const fill = vi.spyOn(Array.prototype, 'fill');
+    try {
+      expect(fuzzyFilter([item('docs/guide.md'), item('docs/plan.md')], 'docs/other/path.md')).toEqual([]);
+      expect(fill).not.toHaveBeenCalled();
+    } finally {
+      fill.mockRestore();
+    }
   });
 
   it('matches across the label and the detail', () => {
