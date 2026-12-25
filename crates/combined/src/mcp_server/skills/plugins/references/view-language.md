@@ -12,7 +12,7 @@ Each node is an object with a required `node` string naming a row below. Only th
 | --- | --- | --- | --- |
 | `badge` | `value`: `binding` | `empty`: `empty`; `on`: `on`; `tone`: `tone` (default `"neutral"`); `tones`: `tones`; `tooltip`: `binding` | — |
 | `chips` | `value`: `pointer` | `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
-| `diff` (V6 #233) | `patch`: `pointer` | `additions`: `pointer`; `binary`: `pointer`; `deletions`: `pointer`; `empty`: `empty`; `old_path`: `pointer`; `on`: `on`; `path`: `pointer`; `status`: `pointer`; `tooltip`: `binding`; `truncated`: `pointer` | — |
+| `diff` (V6 #233) | `patch`: `pointer` | `additions`: `pointer`; `binary`: `pointer`; `deletions`: `pointer`; `empty`: `empty`; `old_path`: `pointer`; `on`: `on`; `path`: `pointer`; `status`: `pointer`; `threads`: `pointer`; `tooltip`: `binding`; `truncated`: `pointer` | — |
 | `empty` | `text`: `text` | `tooltip`: `binding` | — |
 | `fields` | `fields`: `fields` | `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
 | `link` | `label`: `binding` | `empty`: `empty`; `optional`: `true`; `related_ref`: `true`; `tooltip`: `binding`; `url`: `pointer` (required unless `related_ref` is present) | — |
@@ -35,7 +35,7 @@ Each node is an object with a required `node` string naming a row below. Only th
 - Use `related_ref: true` instead of `url` and `optional` for a separate Ref control. It binds the original index (0–31) of an item of `/links`, `/issue/links` or `/pull_request/links` in the first record, not a Ref value or an authored pointer. Missing Refs are omitted; malformed or unsupported Refs are inert. Only an eligible detail draw can follow the Ref, and only on a trusted click or Enter. This is not a `select` or `emit` action.
 - Omitted controls do not bind their `label` or `tooltip`. GitHub issue and pull request Refs require `github.com`, and Linear issue Refs require `linear.app`. Jira issue configuration and final Ref admission are checked by the daemon.
 - When offering both actions for an entry, use two sibling `link` pieces with distinct labels so it is clear which opens the browser and which opens the related detail.
-- `diff` draws one file’s unified patch. `patch` expects a string (absent or null gives no patch text). `truncated` shows the file marker only when it resolves to boolean `true`; it is not the result’s `page.truncated`. `path` (with `old_path`, `status`, `additions`, `deletions` and `binary`) draws the file header.
+- `diff` draws one file’s unified patch. `patch` expects a string (absent or null gives no patch text). `truncated` shows the file marker only when it resolves to boolean `true`; it is not the result’s `page.truncated`. `path` (with `old_path`, `status`, `additions`, `deletions` and `binary`) draws the file header. `threads` binds the file’s review threads, the object of `combine/diff@1`’s `threads`; they aren’t drawn yet.
 - `tooltip` (V7 #246) is literal bound text, not Markdown; empty text shows no tooltip.
 
 ## Collections and fields

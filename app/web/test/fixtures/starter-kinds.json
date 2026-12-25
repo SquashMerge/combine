@@ -74,7 +74,47 @@
           "additions": 1,
           "deletions": 1,
           "patch": "@@ -1 +1 @@\n-old\n+new\n",
-          "truncated": true
+          "truncated": true,
+          "threads": {
+            "items": [
+              {
+                "id": "T_one",
+                "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                "side": "new",
+                "start": 1,
+                "end": 1,
+                "was": {
+                  "start": 1,
+                  "end": 1,
+                  "lines": [
+                    {
+                      "text": "new",
+                      "changed": true,
+                      "cut": false
+                    }
+                  ]
+                },
+                "resolved": false,
+                "outdated": false,
+                "comments": [
+                  {
+                    "author": "lin",
+                    "created_at": "2026-01-02T02:03:00Z",
+                    "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                    "body_markdown": "Is **new** right?",
+                    "cut": false,
+                    "hidden": false
+                  }
+                ],
+                "comments_total": 1
+              }
+            ],
+            "total": 1,
+            "all": {
+              "total": 1,
+              "loaded": 1
+            }
+          }
         },
         {
           "path": "logo.png",
@@ -100,7 +140,47 @@
               "path": "src/edit.ts",
               "status": "Modified",
               "additions": 1,
-              "deletions": 1
+              "deletions": 1,
+              "threads": {
+                "items": [
+                  {
+                    "id": "T_one",
+                    "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                    "side": "new",
+                    "start": 1,
+                    "end": 1,
+                    "was": {
+                      "start": 1,
+                      "end": 1,
+                      "lines": [
+                        {
+                          "text": "new",
+                          "changed": true,
+                          "cut": false
+                        }
+                      ]
+                    },
+                    "resolved": false,
+                    "outdated": false,
+                    "comments": [
+                      {
+                        "author": "lin",
+                        "created_at": "2026-01-02T02:03:00Z",
+                        "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                        "body_markdown": "Is **new** right?",
+                        "cut": false,
+                        "hidden": false
+                      }
+                    ],
+                    "comments_total": 1
+                  }
+                ],
+                "total": 1,
+                "all": {
+                  "total": 1,
+                  "loaded": 1
+                }
+              }
             }
           },
           {
@@ -787,6 +867,13 @@
             ]
           },
           "body_markdown": "PR **body**",
+          "reviews": [{
+            "author": "lin",
+            "state": "Changes requested",
+            "submitted_at": "2026-01-02T02:00:00Z",
+            "url": "https://github.com/acme/widget/pull/42#pullrequestreview-1",
+            "body_markdown": "One **question**"
+          }],
           "comments": [{ "author": "lin", "created_at": "2026-01-02T02:03:00Z", "body_markdown": "**Works**" }],
           "links": [
             { "label": "Detail URL", "rel": "implements", "url": "https://example.com/related" },
@@ -835,6 +922,37 @@
             "title": "Body",
             "collapsible": false,
             "children": [{ "node": "markdown", "text": "PR **body**" }]
+          },
+          {
+            "node": "section",
+            "title": "Reviews",
+            "collapsible": false,
+            "children": [
+              {
+                "node": "list",
+                "paging": "button",
+                "items": [
+                  {
+                    "at": "/0/reviews/0",
+                    "item": {
+                      "node": "stack",
+                      "children": [
+                        {
+                          "node": "fields",
+                          "fields": [
+                            { "label": "Author", "value": { "node": "text", "text": "lin", "tone": "neutral" } },
+                            { "label": "Verdict", "value": { "node": "text", "text": "Changes requested", "tone": "neutral" } },
+                            { "label": "Submitted", "value": { "node": "time", "format": "datetime", "text": "2026-01-02 02:00" } },
+                            { "label": "URL", "value": { "node": "link", "label": "Open in browser", "url": "https://github.com/acme/widget/pull/42#pullrequestreview-1" } }
+                          ]
+                        },
+                        { "node": "markdown", "text": "One **question**" }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
           },
           {
             "node": "section",

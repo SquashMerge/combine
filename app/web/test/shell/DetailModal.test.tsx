@@ -546,7 +546,7 @@ it('retains the ordinary stale and partial notices alongside the matching record
     { errors: [{ source: 'comments', code: 'timeout', message: 'No comment data' }] });
   expect(await screen.findByText(issue.title)).toBeTruthy();
   expect(screen.getByText('Stale')).toBeTruthy();
-  expect(screen.getByText('Some sources failed: comments (timeout).')).toBeTruthy();
+  expect(screen.getByText('Some sources failed: comments (timeout). No comment data')).toBeTruthy();
 });
 
 it('draws an opted-in future View but cannot use that private View as a selection sender', async () => {

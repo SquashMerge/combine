@@ -1590,7 +1590,7 @@ mod tests {
 
     #[test]
     fn legacy_github_release_upgrades() {
-        legacy_upgrade(Starter::Github, "2.2.0", "2.2.1");
+        legacy_upgrade(Starter::Github, "2.2.1", "2.3.0");
     }
 
     #[test]

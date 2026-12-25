@@ -1,0 +1,88 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "url": "https://github.com/acme/space-repo/pull/42",
+        "reviews": {
+          "totalCount": 6,
+          "nodes": [
+            {
+              "state": "COMMENTED",
+              "body": "A few questions.",
+              "submittedAt": "2026-12-01T10:00:00Z",
+              "url": "https://github.com/acme/space-repo/pull/42#pullrequestreview-1",
+              "author": {
+                "login": "ada"
+              },
+              "comments": {
+                "totalCount": 1
+              }
+            },
+            {
+              "state": "CHANGES_REQUESTED",
+              "body": "Please clamp it.",
+              "submittedAt": "2026-12-02T10:00:00Z",
+              "url": "https://github.com/acme/space-repo/pull/42#pullrequestreview-2",
+              "author": {
+                "login": "bo"
+              },
+              "comments": {
+                "totalCount": 1
+              }
+            },
+            {
+              "state": "COMMENTED",
+              "body": " \n",
+              "submittedAt": "2026-12-03T10:00:00Z",
+              "url": "https://github.com/acme/space-repo/pull/42#pullrequestreview-3",
+              "author": {
+                "login": "ada"
+              },
+              "comments": {
+                "totalCount": 1
+              }
+            },
+            {
+              "state": "DISMISSED",
+              "body": "Out of date.",
+              "submittedAt": "2026-12-04T10:00:00Z",
+              "url": "https://github.com/acme/space-repo/pull/42#pullrequestreview-4",
+              "author": null,
+              "comments": {
+                "totalCount": 1
+              }
+            },
+            {
+              "state": "APPROVED",
+              "body": "",
+              "submittedAt": "2026-12-05T10:00:00Z",
+              "url": "https://github.com/acme/space-repo/pull/42#pullrequestreview-5",
+              "author": {
+                "login": "bo"
+              },
+              "comments": {
+                "totalCount": 1
+              }
+            },
+            {
+              "state": "PENDING",
+              "body": "Not sent.",
+              "submittedAt": null,
+              "url": "https://github.com/acme/space-repo/pull/42#pullrequestreview-6",
+              "author": {
+                "login": "ada"
+              },
+              "comments": {
+                "totalCount": 1
+              }
+            }
+          ]
+        },
+        "reviewThreads": {
+          "totalCount": 8,
+          "nodes": []
+        }
+      }
+    }
+  }
+}

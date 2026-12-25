@@ -284,7 +284,7 @@ fn view_summary(prefix: &str, separator: &str, error: &Object<'_>) -> rquickjs::
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
 /// It gives `load` a `ctx` of a frozen copy of `params`, a frozen `cli`, whose `run` calls the
-/// host function `cliHost(label, argsText)`, the run's triggering `event` (deep-frozen, or `null`)
+/// host function `cliHost(label, argsText)`, which answers the parsed value, the run's triggering `event` (deep-frozen, or `null`)
 /// and a frozen `events`, whose `on` and `recent` call the host functions `eventsOn(topic)` and
 /// `eventsRecent(topicsText, limit)`. `ctx.cli.stream` checks the shape of its arguments and
 /// calls `streamHost(label, argsText, shapeOk)`, which answers JSON text. `ctx.mcp.call` passes
@@ -298,7 +298,8 @@ fn view_summary(prefix: &str, separator: &str, error: &Object<'_>) -> rquickjs::
 /// validator's function or `null`: when it isn't `null`, the runner calls it once with the text
 /// `JSON.stringify` gave, and answers that same text. `pageText` is the JSON of
 /// `{ cursor }` for a `load` run of a paged panel, or `null`: the runner deep-freezes it as
-/// `ctx.page`, and without it reading `ctx.page` throws.
+/// `ctx.page`, and without it reading `ctx.page` throws. `ctx.check(result)` calls `resultCheck`,
+/// which answers what the same validator finds wrong with that text, or `null`.
 ///
 /// It first replaces the builtins whose native code QuickJS can't interrupt and that a loader
 /// can do without: `normalize` throws, and `localeCompare` compares code points in JS, which the
@@ -404,7 +405,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
           }
           if (typeof argsText !== "string") throw sourceError("bad_args", BAD_ARGS);
         }
-        const answer = parse(cliHost(label, argsText));
+        const answer = cliHost(label, argsText);
         if (answer.ok) return answer.kind === "json" ? answer.value : { text: answer.text };
         throw sourceError(answer.code, answer.message);
       },
@@ -565,7 +566,14 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText, pageText, mcpHost, eventsEmit, emitDenial) {
+  function checkOf(resultCheck) {
+    return freeze(function check(result) {
+      const text = stringify(result);
+      if (typeof text !== "string") return "the result can't be written as JSON";
+      return resultCheck === null ? null : (resultCheck(text) ?? null);
+    });
+  }
+  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText, pageText, mcpHost, eventsEmit, emitDenial, resultCheck) {
     const triggered = parse(eventText);
     let event = null;
     if (triggered !== null) {
@@ -573,7 +581,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       event.coalesced = triggered.coalesced;
       deepFreeze(event);
     }
-    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost, streamHost), mcp: mcpOf(mcpHost), event, events: eventsOf(event, eventsOn, eventsRecent, eventsEmit, emitDenial) };
+    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost, streamHost), mcp: mcpOf(mcpHost), event, events: eventsOf(event, eventsOn, eventsRecent, eventsEmit, emitDenial), check: checkOf(resultCheck) };
     if (selectionText != null) {
       const selection = deepFreeze(parse(selectionText));
       members.state = selection.state;
@@ -584,7 +592,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       __proto__: null,
       get(target, key, receiver) {
         if (typeof key === "string" && apply(hasOwn, ABSENT, [key]) && !apply(hasOwn, target, [key])) {
-          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params, cli, mcp, event and events");
+          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params, cli, mcp, check, event and events");
         }
         return get(target, key, receiver);
       },
@@ -842,6 +850,17 @@ fn caught_from(ctx: &Ctx<'_>, error: Error) -> Caught {
             ..Caught::default()
         },
     }
+}
+
+/// The runner's `cliHost`. The answer's text is parsed from Rust's memory: as a JS string it
+/// would take up to five times its size in the loader's heap beside the parsed value.
+fn run_host<F>(
+    call: F,
+) -> impl for<'js> Fn(Ctx<'js>, String, String) -> rquickjs::Result<Value<'js>>
+where
+    F: Fn(String, String) -> String,
+{
+    move |ctx, label, args| ctx.json_parse(call(label, args))
 }
 
 /// Runs every pending promise job, new ones included, until none is left. Nothing here waits:
@@ -1281,7 +1300,7 @@ fn run_in<'js>(
     let host = Rc::new(host);
     let cli = match Function::new(ctx.clone(), {
         let host = Rc::clone(&host);
-        move |label: String, args: String| -> String { host.call(label, args) }
+        run_host(move |label, args| host.call(label, args))
     }) {
         Ok(cli) => cli,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
@@ -1324,6 +1343,18 @@ fn run_in<'js>(
         move |topics: String, limit: usize| -> Option<String> { events.recent(&topics, limit) }
     }) {
         Ok(recent) => recent,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let result_check = match &validator {
+        Some(validator) => {
+            let validator = Rc::clone(validator);
+            Function::new(ctx.clone(), move |text: String| validator.problem(&text))
+                .map(|check| check.into_value())
+        }
+        None => Ok(Value::new_null(ctx.clone())),
+    };
+    let result_check = match result_check {
+        Ok(check) => check,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
     let record_check = match validator {
@@ -1407,7 +1438,7 @@ fn run_in<'js>(
         .as_ref()
         .filter(|_| lines.is_none())
         .map(|page| serde_json::json!({ "cursor": page.cursor }).to_string());
-    let mut arguments = Args::new(ctx.clone(), 14);
+    let mut arguments = Args::new(ctx.clone(), 15);
     let pushed = arguments
         .push_arg(load)
         .and_then(|()| arguments.push_arg(request.params.as_str()))
@@ -1422,7 +1453,8 @@ fn run_in<'js>(
         .and_then(|()| arguments.push_arg(page_text.as_deref()))
         .and_then(|()| arguments.push_arg(mcp))
         .and_then(|()| arguments.push_arg(emit))
-        .and_then(|()| arguments.push_arg(emit_denial));
+        .and_then(|()| arguments.push_arg(emit_denial))
+        .and_then(|()| arguments.push_arg(result_check));
     if let Err(error) = pushed {
         return Raw::Threw(Stage::Setup, caught_from(ctx, error));
     }
@@ -2845,11 +2877,11 @@ export default async function load(ctx) { return value; }"#,
                 Some(selection) => json!({
                     "state": selection.state,
                     "selection": {"last": selection.last},
-                    "keys": ["cli", "event", "events", "mcp", "params", "selection", "state"],
+                    "keys": ["check", "cli", "event", "events", "mcp", "params", "selection", "state"],
                 }),
                 None => json!({
                     "state": "unavailable", "selection": null,
-                    "keys": ["cli", "event", "events", "mcp", "params"],
+                    "keys": ["check", "cli", "event", "events", "mcp", "params"],
                 }),
             };
             assert_eq!(seen, expected);
@@ -3016,7 +3048,7 @@ export default async function load(ctx) { return value; }"#,
     }
 
     #[test]
-    fn loader_code_cannot_reach_the_host_validator() {
+    fn loader_code_reaches_the_host_validator_only_through_check() {
         let _serial = serial();
         let probe = r#"export default async function load(ctx) {
   return { names: Object.getOwnPropertyNames(globalThis).sort(), recordCheck: typeof recordCheck, ctx: Object.keys(ctx).sort() };
@@ -3032,7 +3064,7 @@ export default async function load(ctx) { return value; }"#,
         assert_eq!(seen["recordCheck"], "undefined");
         assert_eq!(
             seen["ctx"],
-            serde_json::json!(["cli", "event", "events", "mcp", "params"])
+            serde_json::json!(["check", "cli", "event", "events", "mcp", "params"])
         );
     }
 
@@ -3077,6 +3109,110 @@ export default async function load(ctx) { return value; }"#,
             None,
         );
         assert_eq!(returned(output), r#"[{"key":5}]"#);
+    }
+
+    /// Answers every call with one value.
+    struct OneAnswer(CliValue);
+
+    impl CliSources for OneAnswer {
+        fn run(&self, call: CliCall) -> CliAnswer {
+            CliAnswer::value(&call.label, self.0.clone(), 1, TraceOutcome::Ok)
+        }
+
+        fn list_sources(&self) -> crate::ports::SourceCatalog {
+            crate::ports::SourceCatalog::default()
+        }
+    }
+
+    fn answered(limits: LoaderLimits, answer: CliValue, body: &str) -> String {
+        let sources: Arc<dyn CliSources> = Arc::new(OneAnswer(answer));
+        let source = format!(
+            "export default async (ctx) => {{ const got = await ctx.cli.run(\"a\"); {body} }}"
+        );
+        let output = IsolateState::new(limits).run(&request(&source), &sources, None);
+        returned(output.expect("the engine runs").0)
+    }
+
+    #[test]
+    fn a_cli_answer_is_parsed_outside_the_loaders_heap() {
+        let _serial = serial();
+        let limits = LoaderLimits {
+            time_limit: Duration::from_secs(10),
+            ..low()
+        };
+        // Two bytes a character in the heap, and one byte or six in the JSON text.
+        let text = format!("Ω{}{}", "x".repeat(900_000), "\u{1}".repeat(100_000));
+        let json = serde_json::to_string(&[&text]).unwrap();
+        for (answer, read) in [
+            (CliValue::Text(text.into()), "got.text"),
+            (CliValue::Json(json.into()), "got[0]"),
+        ] {
+            let body = format!("return [{read}.length, {read}[0], {read}.at(-1)];");
+            assert_eq!(
+                answered(limits, answer, &body),
+                "[1000001,\"Ω\",\"\\u0001\"]"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cli_answer_is_parsed_as_json_parse_does() {
+        let _serial = serial();
+        let text = r#"{"__proto__":{"a":1},"constructor":1,"twice":1,"twice":2,"big":9007199254740993,
+            "tiny":1e-400,"minus":-0,"text":"\u2028\ud83d\ude42\ud800","2":0,"1":0}"#;
+        let body = format!(
+            "const own = JSON.parse({});
+             const show = (value) => JSON.stringify([value, Object.keys(value), Object.is(value.minus, -0),
+               Object.getPrototypeOf(value) === Object.prototype]);
+             return [show(got) === show(own), show(got).length > 100, {{}}.a === undefined];",
+            serde_json::to_string(text).unwrap()
+        );
+        assert_eq!(
+            answered(low(), CliValue::Json(text.into()), &body),
+            "[true,true,true]"
+        );
+    }
+
+    #[test]
+    fn a_loader_can_ask_what_the_daemon_would_refuse() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        // The answers go into the topic of the record: what was asked doesn't count as the result.
+        let source = r#"export default async function load(ctx) {
+            const log = (at, text) => ({ type: "combine/log@1", records: [{ at, text }] });
+            const good = "2026-01-01T00:00:00Z";
+            const answers = [
+              ctx.check(log(good, "fine")),
+              ctx.check([{ at: "2026-02-30T00:00:00Z", text: "" }]),
+              ctx.check(log(good, "\ud800")),
+              ctx.check(log(good, "x".repeat(983040))),
+              ctx.check(undefined),
+              Object.isFrozen(ctx.check),
+            ];
+            Promise.resolve().then(() => ctx.check(log(good, "another")));
+            return [{ at: good, text: JSON.stringify(answers) }];
+        }"#;
+        let schema = Some(RecordSchema::Registry("combine/log@1".into()));
+        let text = returned(checked(&mut state, source, schema));
+        let records: Json = serde_json::from_str(&text).unwrap();
+        let answers: Json = serde_json::from_str(records[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(answers[0], Json::Null);
+        assert_eq!(
+            answers[1],
+            "/records/0/at: record 0: the value at the pointer must be an RFC 3339 time"
+        );
+        for (at, part) in [(2, "surrogate"), (3, "the limit is 983040"), (4, "as JSON")] {
+            let answer = answers[at].as_str().unwrap();
+            assert!(answer.contains(part), "{answer}");
+        }
+        assert_eq!(answers[5], true);
+
+        // A run whose records aren't checked in the isolate has nothing to answer.
+        let source = "export default async (ctx) => [{ a: ctx.check([{ key: 5 }]) }];";
+        assert_eq!(
+            returned(checked(&mut state, source, None)),
+            r#"[{"a":null}]"#
+        );
     }
 
     #[test]

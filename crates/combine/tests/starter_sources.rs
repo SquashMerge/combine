@@ -1,11 +1,11 @@
 //! Independent README and Rust tree-hash checks for the release's actual starter files.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use combine_cli::plugin_manifest::{parse_plugin_manifest, plugin_hash};
-use combine_cli::settings;
+use combine_cli::settings::{self, EntryState};
 use serde_json::{json, Value};
 
 fn starter(name: &str) -> PathBuf {
@@ -85,7 +85,112 @@ fn github_reference_matches() {
             "github-pr-detail",
             "github-pr-checks",
             "github-pr-diff",
+            "github-pr-review",
         ],
+    );
+}
+
+/// Frozen definition hashes of the sources GitHub 2.2.1 shipped, with the README's path to `gh`.
+/// People approved exactly these, so an update may add a source but never change one.
+const APPROVED_2_2_1: [(&str, &str); 18] = [
+    (
+        "github-issues",
+        "e82c5c7d652be5df9471ac690ed03ab1f7728bba94ada79dbce7b41893b83c2f",
+    ),
+    (
+        "github-issues-repo",
+        "1f4a15cdfa03f1fa9bebabe37d3ab9e7598d95facc5bce8ea338b24c940f7400",
+    ),
+    (
+        "github-issues-assigned",
+        "57edd067545689653a2b9d24bf81ebf0b3f97804c145c878be292db15caca9b7",
+    ),
+    (
+        "github-issues-assigned-repo",
+        "1704c26ed802cafc8f9c213e838c58a78f5ca5701b71838a2027f7769891706d",
+    ),
+    (
+        "github-issues-unassigned",
+        "9ae9004ee6a9717c27fe94abdfa730f7d95b28e0162c63c19b77e0f76442b21c",
+    ),
+    (
+        "github-issues-unassigned-repo",
+        "c8a5d6814aa6b59a27f15b83b668700dda8706639cbc18aaf435a96c6cc543d9",
+    ),
+    (
+        "github-prs",
+        "021a375d6872b01bea2c38dacf277436df9e513cd611704f680c43a91fd994fe",
+    ),
+    (
+        "github-prs-repo",
+        "e23bcd0cffbfe0aaf408c95fc6317efb767ef92ee84f85ff8886c54c40e9fced",
+    ),
+    (
+        "github-prs-assigned",
+        "5cb343e53ef00e34796dd9315bb8c261b6f64527d49fbb9346f5598799a3fcc6",
+    ),
+    (
+        "github-prs-assigned-repo",
+        "5b74b83027445f7bcf184d208ec86c023fc498d17b710ae5c9a9fa3737ca9c9b",
+    ),
+    (
+        "github-prs-unassigned",
+        "9797128182165456276b0d18d8a2e52e72bb047904fda84810e188a63ed4e9d3",
+    ),
+    (
+        "github-prs-unassigned-repo",
+        "59bf097a1f80b6b4baa98d3b1af23d77d856a7f3cdce445879113f5fe378a9d1",
+    ),
+    (
+        "github-runs",
+        "bc5b9a5296b9f5867b5e8e748c0c177bf98568f6d9d983a3ebabd0c0f7fab732",
+    ),
+    (
+        "github-runs-repo",
+        "cfdd0257b200dbf8e24ae776f26b97c873aac23cc5204d7829c2023363f0ce4d",
+    ),
+    (
+        "github-issue-detail",
+        "4d55ec176ffe44453956617d8e0e7a665a0f5440d0a534b5a045e33d399e77f4",
+    ),
+    (
+        "github-pr-detail",
+        "58e9d9e8dbd2603b271e94a5b1330295b71e7b260648ca313030e525dafc00a4",
+    ),
+    (
+        "github-pr-checks",
+        "5bf7b8932e3e850b074264c851a8af4185fea79c948e601dc555a9ad4da56308",
+    ),
+    (
+        "github-pr-diff",
+        "3a4397e5487e518c9e42088ca8b3ff038914a0422f6813ee0c8c2b7f1b5dd823",
+    ),
+];
+
+#[test]
+fn an_update_adds_one_source() {
+    let (readme, _) = inputs("github");
+    let mut updated = reference(&readme);
+    let approvals: BTreeMap<_, _> = APPROVED_2_2_1.into_iter().collect();
+    assert_eq!(approvals.len(), 18);
+    updated["approvals"] = json!(approvals);
+    let settings = settings::parse(&updated.to_string()).unwrap();
+    let state = |wanted| {
+        settings
+            .entries()
+            .iter()
+            .filter(|entry| settings.state(entry) == wanted)
+            .map(|entry| entry.label.as_str())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(state(EntryState::Changed), BTreeSet::new());
+    assert_eq!(
+        state(EntryState::Approved),
+        approvals.keys().copied().collect()
+    );
+    assert_eq!(
+        state(EntryState::Pending),
+        BTreeSet::from(["github-pr-review"])
     );
 }
 

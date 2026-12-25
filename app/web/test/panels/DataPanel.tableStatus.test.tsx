@@ -214,14 +214,14 @@ describe('a table panel status on its toolbar line', () => {
   it('keeps_every_problem_a_visible_line_above_the_table', async () => {
     const errors = [{ source: 'jira', code: 'timeout', message: 'slow' }];
     const mounted = await shownPlugin(resultContent('5', TABLE, many(3), errors), { errors: 1 });
-    expect(lines(mounted.section())).toEqual(['data-panel-status: Some sources failed: jira (timeout).']);
+    expect(lines(mounted.section())).toEqual(['data-panel-status: Some sources failed: jira (timeout). slow']);
 
     mounted.rerender(pluginEntry('6', { errors: 1 }));
     await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
     act(() => mounted.port.resultSends[1]?.reject(new PanelRequestError(null, 'timed out')));
     await waitFor(() => expect(lines(mounted.section())).toEqual([
       "data-panel-error: Couldn't load the newer result: timed out",
-      'data-panel-status: Some sources failed: jira (timeout).',
+      'data-panel-status: Some sources failed: jira (timeout). slow',
     ]));
     // The status stays on the toolbar line.
     expect(mounted.section().querySelector('.data-panel-header')).toBeNull();

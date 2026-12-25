@@ -81,6 +81,54 @@ function boundText(result: BindResult): string {
   return result.tree.text;
 }
 
+describe('review threads of a diff', () => {
+  const comment = {
+    author: 'ada', created_at: '2026-01-01T00:00:00Z', url: 'https://example.com/1',
+    body_markdown: 'Why?', cut: false, hidden: false,
+  };
+  const thread = {
+    id: 'one', url: 'https://example.com/1', side: 'new', start: 2, end: 3,
+    was: { start: 2, end: 3, lines: [{ text: 'a', changed: true, cut: false }] },
+    resolved: false, outdated: false, comments: [comment], comments_total: 1,
+  };
+  const bind = (threads: unknown) =>
+    bindOne({ node: 'diff', patch: '/patch', threads: '/threads' }, { patch: '', threads });
+  const withThread = (over: object) => ({ items: [{ ...thread, ...over }], total: 1 });
+
+  it.each<[string, unknown, string, string]>([
+    ['not an object', [], '', 'must be an object'],
+    ['no items', { total: 0 }, '/items', 'must be a list of 0 to 100 entries'],
+    ['too many items', { items: new Array(101).fill(thread), total: 101 }, '/items', 'must be a list of 0 to 100 entries'],
+    ['a bad total', { items: [], total: -1 }, '/total', 'must be a number, 0 or more'],
+    ['a bad count of all', { items: [], total: 0, all: { total: 1 } }, '/all/loaded', 'must be a number, 0 or more'],
+    ['a thread that is null', { items: [null], total: 1 }, '/items/0', 'must be an object'],
+    ['no id', withThread({ id: undefined }), '/items/0/id', 'must be a string'],
+    ['a script URL', withThread({ url: 'javascript:alert(1)' }), '/items/0/url', 'must be an https URL'],
+    ['a plain http URL', withThread({ url: 'http://example.com/1' }), '/items/0/url', 'must be an https URL'],
+    ['an unknown side', withThread({ side: 'left' }), '/items/0/side', 'must be old or new'],
+    ['a line 0', withThread({ end: 0 }), '/items/0/end', 'must be a line number'],
+    ['a start past the end', withThread({ start: 4 }), '/items/0/start', 'must be a line up to end'],
+    ['a start without an end', withThread({ end: null }), '/items/0/start', 'must be a line up to end'],
+    ['a text for a flag', withThread({ resolved: 'no' }), '/items/0/resolved', 'must be true or false'],
+    ['an empty quote', withThread({ was: { start: 1, end: 1, lines: [] } }), '/items/0/was/lines', 'must be a list of 1 to 20 entries'],
+    ['a quote that ends before it starts', withThread({ was: { ...thread.was, start: 4 } }), '/items/0/was/start', 'must be a line up to end'],
+    ['a quoted line without a text', withThread({ was: { start: 1, end: 1, lines: [{ changed: true, cut: false }] } }), '/items/0/was/lines/0/text', 'must be a string'],
+    ['no comments', withThread({ comments: [] }), '/items/0/comments', 'must be a list of 1 to 10 entries'],
+    ['no comments counted', withThread({ comments_total: 0 }), '/items/0/comments_total', 'must be a number, 1 or more'],
+    ['a comment with a bad URL', withThread({ comments: [comment, { ...comment, url: 'https://' }] }), '/items/0/comments/1/url', 'must be an https URL'],
+    ['a comment without a text', withThread({ comments: [{ ...comment, body_markdown: null }] }), '/items/0/comments/0/body_markdown', 'must be a string'],
+  ])('refuses %s with its path', (_, threads, pointer, message) => {
+    expect(bind(threads)).toEqual({
+      ok: false, errors: [{ at: 'result', pointer: `/0/threads${pointer}`, message }],
+    });
+  });
+
+  it('gives no threads to a View that has no pointer to them', () => {
+    expect(bindOne({ node: 'diff', patch: '/patch' }, { patch: '', threads: 'bad' }))
+      .toEqual({ ok: true, tree: { node: 'diff', patch: '' } });
+  });
+});
+
 describe('emit payload binding', () => {
   const emit = (payload: unknown) => ({ type: 'emit', topic: 'plugin/choices/chosen', payload });
 

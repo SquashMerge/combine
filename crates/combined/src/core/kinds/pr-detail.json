@@ -27,6 +27,33 @@
       },
       {
         "node": "section",
+        "title": "Reviews",
+        "collapsible": false,
+        "children": [
+          {
+            "node": "list",
+            "items": "/reviews",
+            "item": {
+              "node": "stack",
+              "children": [
+                {
+                  "node": "fields",
+                  "fields": [
+                    { "label": "Author", "value": { "node": "text", "value": "/author" } },
+                    { "label": "Verdict", "value": { "node": "text", "value": "/state" } },
+                    { "label": "Submitted", "value": { "node": "time", "value": "/submitted_at", "format": "datetime" } },
+                    { "label": "URL", "value": { "node": "link", "label": "Open in browser", "url": "/url" } }
+                  ]
+                },
+                { "node": "markdown", "value": "/body_markdown" }
+              ]
+            },
+            "empty": { "node": "empty", "text": "No reviews shown." }
+          }
+        ]
+      },
+      {
+        "node": "section",
         "title": "Comments",
         "collapsible": false,
         "children": [

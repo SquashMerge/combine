@@ -10,9 +10,9 @@ A first-party Combine plugin with seven panel types: three tables for a space's 
 | `pull-requests` | `github@2/pull-requests` | Open pull requests | ID, Title, State, Author, Assignees, Checks, Review, Updated |
 | `action-runs` | `github@2/action-runs` | The latest GitHub Actions workflow runs | Workflow, Branch, Event, Status, Started, Link |
 | `issue-detail` | `github@2/issue-detail` | The selected GitHub.com issue | Issue fields, Markdown body and comments, comment coverage |
-| `pr-detail` | `github@2/pr-detail` | The selected GitHub.com pull request | Pull request fields, Markdown body and comments |
+| `pr-detail` | `github@2/pr-detail` | The selected GitHub.com pull request | Pull request fields, Markdown body, reviews and comments |
 | `checks` | `github@2/checks` | Checks on the selected PR | Name, State, Subject, Finished |
-| `diff` | `github@2/diff` | Changed files on the selected PR | Per-file patch; Load more for additional files |
+| `diff` | `github@2/diff` | Changed files on the selected PR | Per-file patch, with its review threads in the data; Load more for additional files |
 
 Issues, Pull requests and Issue detail fill the shared `combine@1/issue-list`, `combine@1/pr-list` and `combine@1/issue-detail` kinds. Clicking a list row selects the issue (`selected_issue`) or pull request (`selected_pr`) for other panels; the GitHub URL stays in the record but the row doesn't open it. Assignees and Labels appear as chips. Action runs has no kind or paging, opens its rows on GitHub and fetches at most 50 runs.
 
@@ -52,6 +52,15 @@ Place any of these panels independently. They fill `combine@1/pr-detail`, `combi
 - **Checks** uses `gh pr checks --json`. In 2.106.1, the JSON exporter can return pending and failing checks successfully. A nonzero exit, including when `gh` finds no checks before reaching the exporter, is a source failure. Only a successful `[]` is an empty export. The exporter has no check ID, so refs use the check's position in the response, not a stable GitHub ID. A blank check link points back to the PR.
 - **Diff** uses `gh pr diff --color never`. The CLI broker accepts up to **2,000,000 bytes** of stdout. Beyond that it refuses the entire output: no partial patch or Load more offer. The loader rejects a missing patch body when blob IDs or similarity metadata show changed content, and rejects overlapping or reversed hunks on either side. Git's empty-blob index still allows a header-only empty addition or deletion. Each file's patch is clipped at a Unicode scalar boundary to fit **196,608 encoded bytes** and the **262,144-byte** record cap. The file shows its truncation marker; its line counts are still for the full text section. A Git file-type replacement at the same path (adjacent delete then add with different file-type bits, such as a regular file replaced by a symlink) is one `Modified` result with both sections in order. Binary sections contribute zero line counts.
 - **Load more** returns the next consecutive files, up to **1,000 files** or **960 KiB (983,040 compact JSON bytes)** per result including its cursor. It does not shorten a file to fit a page or split a file-type replacement. A page may offer more files even when an individual patch is clipped. Loading more re-fetches the approved diff; if it has changed, refresh to start again. The cursor's FNV-1a fingerprint is a change detector, not collision-proof or an approval boundary.
+
+### Reviewers' comments
+
+Diff and Pull request detail ask a second source, `github-pr-review`, for what reviewers wrote: one read-only GraphQL query with fixed words, which can't change anything on GitHub. The plugin never posts, replies or resolves there. The words come from anyone who can comment on the pull request, so treat them as untrusted.
+
+- **Diff** puts each review thread in the record of its file: the lines it is about, whether it is resolved or outdated, and up to ten comments (the first and the latest nine). Combine doesn't draw the threads yet. It asks for the latest 100 threads, or 30 if that answer is too large. A thread of a renamed file goes to the new path; files that are no longer in the diff come after the last file, without a patch. Threads never shorten a patch: they get at most 60,000 bytes of a file's record, and then lose replies, resolved threads first, then whole threads, resolved and oldest first. Totals say how many there are.
+- **Pull request detail** lists the latest 50 reviews with their verdict and text, oldest first. A review with only line comments, no verdict and no text, is left out.
+- A deleted account shows as `ghost`. A comment the project hid comes without its text, and a comment or review you haven't submitted yet is left out.
+- If the source isn't approved, fails or is slow, the diff and the details still show, and a note says what is missing. Each request costs one point of GitHub's 5,000 an hour.
 
 ## Filtering by assignee
 
@@ -95,7 +104,7 @@ You need `gh` installed and signed in on each host whose spaces show these panel
 
 Add these entries to the `cli` list of the host's `settings.json` (in the folder of the daemon's `daemon.json`, usually `~/.config/combine/settings.json`). Before approval, change each `program` to the actual absolute path of `gh` on that host. Run `which gh` to find it: the example uses `/opt/homebrew/bin/gh` (Apple silicon with Homebrew); an Intel Mac may use `/usr/local/bin/gh`. The selection panels use the verified version above.
 
-The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively. The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
+The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively; Pull request detail and Diff also use `github-pr-review` for the reviews and review threads, and show the rest without it. The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
 
 ```json
 {
@@ -336,12 +345,29 @@ The default entries are `github-issues`, `github-prs` and `github-runs` for the 
       "output": "text",
       "timeout_ms": 8000,
       "ttl_ms": 0
+    },
+    {
+      "label": "github-pr-review",
+      "program": "/opt/homebrew/bin/gh",
+      "args": ["api", "graphql", "--hostname", "github.com",
+               "-f", "query=query($owner: String!, $name: String!, $number: Int!, $threads: Int!, $reviews: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { url reviews(last: $reviews) { totalCount nodes { state body submittedAt url author { login } comments { totalCount } } } reviewThreads(last: $threads) { totalCount nodes { id isResolved isOutdated subjectType path line startLine originalLine originalStartLine diffSide startDiffSide first: comments(first: 1) { totalCount nodes { id url diffHunk body createdAt state isMinimized author { login } } } latest: comments(last: 9) { nodes { id url body createdAt state isMinimized author { login } } } } } } } }",
+               "-f", "{owner}", "-f", "{name}", "-F", "{number}", "-F", "{threads}", "-F", "{reviews}"],
+      "slots": {
+        "owner": { "type": "string", "pattern": "owner=[A-Za-z0-9][A-Za-z0-9-]{0,38}" },
+        "name": { "type": "string", "pattern": "name=([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})" },
+        "number": { "type": "string", "pattern": "number=[1-9][0-9]{0,9}" },
+        "threads": { "type": "one_of", "values": ["threads=0", "threads=30", "threads=100"] },
+        "reviews": { "type": "one_of", "values": ["reviews=0", "reviews=50"] }
+      },
+      "output": "json",
+      "timeout_ms": 4000,
+      "ttl_ms": 0
     }
   ]
 }
 ```
 
-For a fresh install, add these eighteen entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
+For a fresh install, add these nineteen entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
 
 ### 2. Approve the entries
 
@@ -355,6 +381,7 @@ combine approvals approve github-issue-detail
 combine approvals approve github-pr-detail
 combine approvals approve github-pr-checks
 combine approvals approve github-pr-diff
+combine approvals approve github-pr-review
 # only if a panel sets a repository:
 combine approvals approve github-issues-repo
 combine approvals approve github-prs-repo
@@ -383,7 +410,7 @@ From a checkout of this repository:
 combine plugin install plugins/github
 ```
 
-It shows every file with its SHA-256, the seven panel types and the eighteen CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
+It shows every file with its SHA-256, the seven panel types and the nineteen CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
 
 ### 4. Add the panels
 
@@ -393,7 +420,9 @@ Placing a panel from the picker approves its new execution manifest only when ev
 
 ## Upgrading the starter
 
-After upgrading Combine, rerun `combine plugin setup github`. With GitHub 2.2.1, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
+After upgrading Combine, rerun `combine plugin setup github`. With GitHub 2.3.0, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
+
+2.3.0 adds one source, `github-pr-review`, and changes none of the other eighteen, so their approvals stay valid: setup asks for the new one only. It needs the Combine daemon it ships with, since an older one refuses a diff with review threads. Setup installs the matching release; take care only when you install this folder by hand.
 
 ## Historical: upgrading from 2.1.0 to 2.2.0
 
@@ -444,4 +473,6 @@ When a `gh` call fails, the loader reports one error with no records. The panel 
 | `source_timeout` | `gh` took longer than `timeout_ms`. |
 | `rate_limited` | The call failed recently and waits out its backoff (10 s, doubling up to 10 min). |
 
-A panel whose entry isn't approved fails with the run code `not_approved` instead, and its header says the loader called a CLI source that isn't approved on this host.
+If only `github-pr-review` fails or isn't approved, Diff and Pull request detail keep their records and add its error, which the panel shows as a note.
+
+Any other panel whose entry isn't approved fails with the run code `not_approved` instead, and its header says the loader called a CLI source that isn't approved on this host.

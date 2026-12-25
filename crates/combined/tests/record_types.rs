@@ -810,6 +810,116 @@ fn pull_request_assignees_are_optional_and_bounded() {
     }
 }
 
+/// `value` with `new` at `pointer`, or without that member when `new` is `None`.
+fn changed(value: &Value, pointer: &str, new: Option<Value>) -> Value {
+    let mut value = value.clone();
+    let (parent, name) = pointer.rsplit_once('/').unwrap();
+    let parent = value.pointer_mut(parent).unwrap();
+    match (new, parent) {
+        (Some(new), Value::Array(items)) => items[name.parse::<usize>().unwrap()] = new,
+        (Some(new), parent) => parent[name] = new,
+        (None, parent) => {
+            parent.as_object_mut().unwrap().remove(name).unwrap();
+        }
+    }
+    value
+}
+
+#[test]
+fn a_diffs_threads_are_optional_and_bounded() {
+    let check = |record: Value| violation(registry().schema(RecordType::Diff), record);
+    let bare = json!({"path": "a", "status": "Modified", "binary": false, "additions": 0,
+        "deletions": 0, "patch": "", "truncated": false});
+    assert_eq!(check(bare.clone()), None);
+    let url = "https://example.com/1";
+    let comment = json!({"author": "ada", "created_at": "2026-01-01T00:00:00Z", "url": url,
+        "body_markdown": "Why?", "cut": false, "hidden": false});
+    let line = json!({"text": "a", "changed": true, "cut": false});
+    let thread = json!({"id": "one", "url": url, "side": "new", "start": 1, "end": 2,
+        "was": {"start": 1, "end": 2, "lines": [line]}, "resolved": false, "outdated": false,
+        "comments": [comment], "comments_total": 1});
+    let mut record = bare;
+    record["threads"] = json!({"items": [thread], "total": 1, "all": {"total": 1, "loaded": 1}});
+    assert_eq!(check(record.clone()), None);
+    let mut none = record.clone();
+    none["threads"] = json!({"items": [], "total": 3});
+    assert_eq!(check(none), None);
+    for optional in ["start", "end", "was"] {
+        let pointer = format!("/threads/items/0/{optional}");
+        assert_eq!(check(changed(&record, &pointer, None)), None, "{optional}");
+    }
+
+    let item = "/threads/items/0";
+    let of = |name: &str| format!("{item}/{name}");
+    for (pointer, bad) in [
+        ("/threads".to_owned(), Value::Null),
+        (
+            "/threads/items".to_owned(),
+            json!(vec![thread.clone(); 101]),
+        ),
+        ("/threads/total".to_owned(), json!(-1)),
+        ("/threads/all/loaded".to_owned(), json!("1")),
+        (of("id"), json!("")),
+        (of("url"), json!("http://example.com/1")),
+        (of("url"), json!("javascript:alert(1)")),
+        (of("side"), json!("left")),
+        (of("end"), json!(0)),
+        (of("resolved"), json!(1)),
+        (of("was/lines"), json!([])),
+        (of("was/lines"), json!(vec![line.clone(); 21])),
+        (of("was/lines/0/text"), json!("a".repeat(401))),
+        (of("comments"), json!([])),
+        (of("comments"), json!(vec![comment.clone(); 11])),
+        (of("comments/0/created_at"), json!("yesterday")),
+        (of("comments/0/url"), json!("http://example.com/1")),
+        (of("comments/0/body_markdown"), json!("a".repeat(4_001))),
+        (of("comments/0/author"), json!("")),
+    ] {
+        let found = check(changed(&record, &pointer, Some(bad)));
+        assert_eq!(found.map(|(at, _)| at), Some(pointer));
+    }
+    for pointer in ["/threads/total", "/threads/items/0/comments_total"] {
+        assert!(
+            check(changed(&record, pointer, None)).is_some(),
+            "{pointer}"
+        );
+    }
+    for parent in [
+        "/threads",
+        item,
+        "/threads/items/0/was",
+        "/threads/items/0/comments/0",
+    ] {
+        let extra = changed(&record, &format!("{parent}/extra"), Some(json!(1)));
+        assert!(check(extra).is_some(), "{parent}");
+    }
+}
+
+#[test]
+fn a_details_reviews_are_optional_and_bounded() {
+    let schema = registry().schema(RecordType::PullRequestDetail).json();
+    let schema = json!({"type": "object", "additionalProperties": false, "properties": {
+        "reviews": schema["properties"]["reviews"], "reviews_total": schema["properties"]["reviews_total"],
+    }});
+    let schema = self::schema(&schema.to_string());
+    let review = json!({"author": "ada", "state": "Changes requested", "url": "https://example.com/1",
+        "submitted_at": "2026-01-01T00:00:00Z", "body_markdown": ""});
+    let record = json!({"reviews": [review], "reviews_total": 2});
+    assert_eq!(violation(&schema, json!({})), None);
+    assert_eq!(violation(&schema, record.clone()), None);
+    for (pointer, bad) in [
+        ("/reviews", json!(vec![review.clone(); 51])),
+        ("/reviews/0/state", json!("Pending")),
+        ("/reviews/0/url", json!("http://example.com/1")),
+        ("/reviews/0/submitted_at", Value::Null),
+        ("/reviews/0/body_markdown", json!("a".repeat(16_385))),
+        ("/reviews_total", json!(-1)),
+    ] {
+        let found = violation(&schema, changed(&record, pointer, Some(bad)));
+        assert_eq!(found.map(|(at, _)| at), Some(pointer.to_owned()));
+    }
+}
+
 #[test]
 fn descriptor_checks_follow_the_manifest_rules() {
     assert_eq!(

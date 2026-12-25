@@ -356,7 +356,7 @@ async fn an_unavailable_ctx_member_names_the_supported_members() {
     .await;
     assert_eq!(
         value(run.output),
-        json!(["ctx.files isn't available: in this release a loader's ctx has only params, cli, mcp, event and events"])
+        json!(["ctx.files isn't available: in this release a loader's ctx has only params, cli, mcp, check, event and events"])
     );
 }
 
@@ -426,7 +426,7 @@ async fn both_lines_entry_points_discard_selection_context() {
         assert_eq!(
             value(run.output),
             json!({
-                "keys": ["params", "cli", "mcp", "event", "events"],
+                "keys": ["params", "cli", "mcp", "event", "events", "check"],
                 "state": true, "selection": true,
                 "lines": serde_json::from_str::<Value>(&lines_text()).expect("JSON"),
                 "mcp": ["SourceError", "not_approved", "MCP tool is not approved"],

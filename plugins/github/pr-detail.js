@@ -7,10 +7,23 @@ const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}
 const PR_URL = /^https:\/\/([A-Za-z.]+)\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)$/;
 const PR_BYTES = 8192;
 const DETAIL_BYTES = 262144;
+const REVIEWS_SOURCE = "github-pr-review";
+const REVIEWS_MAX = 50;
+const REVIEWS_BYTES = 65536;
+const REVIEW_BYTES = 16384;
+// A run has 10 s. The reviews aren't asked for later than this, so a slow detail still arrives.
+const REVIEWS_START_MS = 5000;
+// After this the reviews are left out, even fetched ones: the rest of the run is for the details.
+const REVIEWS_END_MS = 7000;
+const VERDICTS = {
+  APPROVED: "Approved", CHANGES_REQUESTED: "Changes requested",
+  COMMENTED: "Commented", DISMISSED: "Dismissed",
+};
 const PASSING = ["SUCCESS", "NEUTRAL", "SKIPPED"];
 const FAILING = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
 
 export default async function load(ctx) {
+  const started = Date.now();
   const selected = selectionOf(ctx);
   if (selected === null) return ok(TYPE, []);
   const { scope, id } = selected;
@@ -20,12 +33,80 @@ export default async function load(ctx) {
   } catch (error) {
     return sourceFailure(error);
   }
+  let detail;
   try {
-    return ok(TYPE, [detailOf(object(data), scope, id)]);
+    detail = detailOf(object(data), scope, id);
   } catch (error) {
     if (!(error instanceof Malformed)) throw error;
     return failed("source_failed", "gh pr view returned unusable data.");
   }
+  // From here the details are safe: whatever fails costs the reviews only.
+  const inTime = () => {
+    if (Date.now() - started >= REVIEWS_END_MS) throw new TooLate();
+  };
+  try {
+    const connection = await reviewsOf(ctx, scope, id, started);
+    const result = ok(TYPE, [detailOf(data, scope, id, reviewsFrom(connection, inTime))]);
+    // The daemon refuses a whole result for one bad value, and the details with it: ask it first.
+    if (ctx.check(result) !== null) throw new Malformed();
+    inTime();
+    return result;
+  } catch (error) {
+    return ok(TYPE, [detail], { errors: [reviewsFailure(error)] });
+  }
+}
+
+async function reviewsOf(ctx, scope, id, started) {
+  if (Date.now() - started >= REVIEWS_START_MS) throw new TooLate();
+  const [owner, name] = scope.split("/");
+  const answer = await ctx.cli.run(REVIEWS_SOURCE, {
+    owner: `owner=${owner}`, name: `name=${name}`, number: `number=${id}`,
+    threads: "threads=0", reviews: "reviews=50",
+  });
+  const pull = object(object(object(object(answer).data).repository).pullRequest);
+  if (!isSelected(pull.url, scope, id)) throw new Malformed();
+  return object(pull.reviews);
+}
+
+// The submitted reviews, oldest first. One that only carries line comments, with no verdict and
+// no text, is left out: its comments are in the diff.
+function reviewsFrom({ totalCount, nodes }, inTime) {
+  if (!Number.isSafeInteger(totalCount) || !Array.isArray(nodes) || totalCount < nodes.length) {
+    throw new Malformed();
+  }
+  const reviews = [];
+  let left = 0;
+  let bytes = 0;
+  for (const raw of nodes) {
+    inTime();
+    const review = object(raw);
+    const native = string(review.state);
+    const body = string(review.body);
+    if (native === "PENDING" || (native === "COMMENTED" && body.trim() === "")) {
+      left += 1;
+      continue;
+    }
+    if (!Object.hasOwn(VERDICTS, native)) throw new Malformed();
+    reviews.push({
+      author: clip(authorOf(review.author), 4096), state: VERDICTS[native],
+      submitted_at: string(review.submittedAt), url: string(review.url), body_markdown: clip(body, REVIEW_BYTES),
+    });
+  }
+  reviews.sort((a, b) => Date.parse(a.submitted_at) - Date.parse(b.submitted_at));
+  // When they don't all fit, the oldest go.
+  let from = reviews.length;
+  while (from > 0 && reviews.length - from < REVIEWS_MAX) {
+    bytes += compactBytes(reviews[from - 1]) + 1;
+    if (bytes > REVIEWS_BYTES) break;
+    from -= 1;
+  }
+  return { reviews: reviews.slice(from), total: totalCount - left };
+}
+
+function isSelected(value, scope, id) {
+  const url = typeof value === "string" && PR_URL.exec(value);
+  return Boolean(url) && asciiEquals(url[1], SITE) && SCOPE.test(url[2]) &&
+    url[2].toLowerCase() === scope && url[3] === id;
 }
 
 function selectionOf(ctx) {
@@ -54,7 +135,7 @@ function asciiEquals(value, lower) {
   return typeof value === "string" && /^[A-Za-z.]+$/.test(value) && value.toLowerCase() === lower;
 }
 
-function detailOf(data, scope, id) {
+function detailOf(data, scope, id, reviewed) {
   const pull_request = pullOf(data, scope, id);
   const body_markdown = clip(data.body, 65536);
   const source = array(data.comments);
@@ -72,6 +153,10 @@ function detailOf(data, scope, id) {
   }
 
   const detail = { pull_request, body_markdown, comments: candidates };
+  if (reviewed !== undefined && reviewed.total > 0) {
+    detail.reviews = reviewed.reviews;
+    if (reviewed.total > reviewed.reviews.length) detail.reviews_total = reviewed.total;
+  }
   if (candidates.length === source.length && compactBytes(detail) <= DETAIL_BYTES) return detail;
   // Reserve the coverage field before retaining any whole comments.
   detail.comments = [];
@@ -86,11 +171,7 @@ function detailOf(data, scope, id) {
 }
 
 function pullOf(data, scope, id) {
-  const url = typeof data.url === "string" && PR_URL.exec(data.url);
-  if (data.number !== Number(id) || !url || !asciiEquals(url[1], SITE) ||
-      !SCOPE.test(url[2]) || url[2].toLowerCase() !== scope || url[3] !== id) {
-    throw new Malformed();
-  }
+  if (data.number !== Number(id) || !isSelected(data.url, scope, id)) throw new Malformed();
   const { additions, deletions } = data;
   if (![additions, deletions].every((n) => Number.isSafeInteger(n) && n >= 0)) throw new Malformed();
   const display = {
@@ -247,13 +328,33 @@ function compactBytes(value) {
 
 function sourceFailure(error) {
   if (!error || error.name !== "SourceError" || error.code === "not_approved") throw error;
-  if (error.code === "source_timeout") return failed("source_timeout", "gh didn't answer in time");
-  if (error.code === "rate_limited") return failed("rate_limited", "gh is waiting out its backoff");
-  if (error.code === "source_failed" && error.message.endsWith("exited with status 4")) {
-    return failed("auth_required", "gh isn't signed in to GitHub on this host: run gh auth login");
+  const { code, message } = problemOf(error, "gh couldn't fetch pull request detail");
+  return failed(code, message);
+}
+
+function reviewsFailure(error) {
+  const say = (code, text) => ({ source: REVIEWS_SOURCE, code, message: `Reviewers' comments: ${text}` });
+  if (error instanceof TooLate) return say("source_timeout", "gh didn't answer in time");
+  if (error?.name !== "SourceError") {
+    return say("source_failed", error instanceof Malformed
+      ? "gh api graphql returned unusable data." : "they couldn't be read.");
   }
-  if (error.code === "source_failed") return failed("source_failed", error.message);
-  return failed("source_failed", "gh couldn't fetch pull request detail");
+  if (error.code === "not_approved") {
+    return { source: REVIEWS_SOURCE, code: "source_failed",
+      message: "Reviewers' comments need the new source github-pr-review: run combine plugin setup github on this host, or approve it in Plugins" };
+  }
+  const { code, message } = problemOf(error, "gh couldn't fetch the reviews");
+  return say(code, message);
+}
+
+function problemOf(error, other) {
+  const { code, message } = error;
+  if (code === "source_timeout") return { code, message: "gh didn't answer in time" };
+  if (code === "rate_limited") return { code, message: "gh is waiting out its backoff" };
+  if (code === "source_failed" && message.endsWith("exited with status 4")) {
+    return { code: "auth_required", message: "gh isn't signed in to GitHub on this host: run gh auth login" };
+  }
+  return { code: "source_failed", message: code === "source_failed" ? message : other };
 }
 
 function failed(code, message) {
@@ -261,3 +362,5 @@ function failed(code, message) {
 }
 
 class Malformed extends Error {}
+
+class TooLate extends Error {}

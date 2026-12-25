@@ -137,7 +137,7 @@ export default async function load(ctx) {
         returned(request).await,
         json!({
             "exports": ["issueKeys", "link", "ok", "ref"],
-            "ctx": ["cli", "event", "events", "mcp", "page", "params", "selection", "state"],
+            "ctx": ["check", "cli", "event", "events", "mcp", "page", "params", "selection", "state"],
             "cli": ["run", "stream"],
             "mcp": ["call"],
             "events": ["emit", "on", "recent"],
