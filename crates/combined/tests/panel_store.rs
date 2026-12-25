@@ -1,6 +1,8 @@
 //! The panel store's Workspace (Persistent) paths. Machine tests: an explicit clock, an explicit
 //! ID counter, and no sleeping.
 
+use std::collections::{BTreeMap, VecDeque};
+
 use combine_protocol::{PanelState, Renderer};
 use combined::core::PanelRead;
 use combined::core::{
@@ -3678,7 +3680,12 @@ fn the_100_folder_reason_is_true_at_exactly_100_panels() {
     let mut rig = Rig::new();
     rig.ssaved("s", "x", T);
     fill(&mut rig, 99);
-    rig.outside("panels/n/panel.json");
+    rig.fx();
+    // A change alone doesn't say that the folder is there.
+    let fx = rig.outside("panels/n/panel.json");
+    assert!(reads(&fx).is_empty());
+    assert_eq!((lists(&fx), skipped_of(&rig)), (1, Vec::new()));
+    rig.store.apply_listing(&space(), listing(&["n"]), rig.t());
     assert_eq!(
         skipped_of(&rig),
         [(
@@ -3873,6 +3880,11 @@ fn a_folder_event_with_100_scratch_panels_admits_nothing() {
     rig.store
         .apply_change(&space(), "panels/outside/panel.json", rig.t());
     rig.tick(rig.timing.debounce_ms);
+    let fx = rig.fx();
+    assert!(reads(&fx).is_empty());
+    assert_eq!(lists(&fx), 1);
+    rig.store
+        .apply_listing(&space(), listing(&["outside"]), rig.t());
     assert!(reads(&rig.fx()).is_empty());
     assert_eq!(rig.store.list(&space()).unwrap().panels.len(), 100);
     assert_eq!(skip_of(&rig, "outside").as_deref(), Some(HUNDRED));
@@ -3961,11 +3973,17 @@ fn queued_first_sight_reads_completing_together_never_exceed_100() {
             .apply_change(&space(), &format!("panels/{id}/panel.json"), rig.t());
     }
     rig.tick(rig.timing.debounce_ms);
-    let asked = reads(&rig.fx());
+    let fx = rig.fx();
+    let asked = reads(&fx);
     assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(lists(&fx), 1);
     for (id, _) in &asked {
         rig.pair(id, found(md_json()), found(b"y"));
     }
+    let on_disk: Vec<&str> = names.iter().map(String::as_str).chain(fresh).collect();
+    rig.store
+        .apply_listing(&space(), listing(&on_disk), rig.t());
+    assert!(reads(&rig.fx()).is_empty());
     assert_eq!(rig.store.list(&space()).unwrap().panels.len(), 100);
     for id in fresh.iter().filter(|id| **id != asked[0].0) {
         assert_eq!(skip_of(&rig, id).as_deref(), Some(HUNDRED), "{id}");
@@ -5474,4 +5492,329 @@ fn a_final_scratch_end_is_told_once() {
     let fx = rig.fx();
     rig.end_delete(&fx, SaveEnd::Done);
     assert!(rig.ended().is_empty(), "it was pinned");
+}
+
+// ---- the store against a disk
+
+/// The store with a pretend `.workspace/panels/`: its effects run one at a time, in order, and a
+/// change is reported only when the test says so.
+struct World {
+    rig: Rig,
+    disk: BTreeMap<String, BTreeMap<&'static str, Vec<u8>>>,
+    lane: VecDeque<PanelEffect>,
+    reports: VecDeque<String>,
+    reads: Vec<String>,
+    lists: usize,
+}
+
+impl World {
+    /// `count` Markdown panels `p000`, `p001` and on, on disk and loaded.
+    fn new(count: usize) -> World {
+        let names: Vec<String> = (0..count).map(|n| format!("p{n:03}")).collect();
+        let folders: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "p")).collect();
+        let mut world = World {
+            rig: Rig::with_folders(&folders),
+            disk: BTreeMap::new(),
+            lane: VecDeque::new(),
+            reports: VecDeque::new(),
+            reads: Vec::new(),
+            lists: 0,
+        };
+        for name in &names {
+            world.write(name, "p");
+        }
+        world.reports.clear();
+        world
+    }
+
+    fn put(&mut self, id: &str, file: &'static str, bytes: Vec<u8>) {
+        if !self.disk.contains_key(id) {
+            self.reports.push_back("panels".to_owned());
+        }
+        self.disk
+            .entry(id.to_owned())
+            .or_default()
+            .insert(file, bytes);
+        self.reports.push_back(format!("panels/{id}/{file}"));
+    }
+
+    fn write(&mut self, id: &str, content: &str) {
+        self.put(id, "content.md", content.as_bytes().to_vec());
+        self.put(id, "panel.json", md_json().to_vec());
+    }
+
+    fn erase(&mut self, id: &str) {
+        for file in self.disk.remove(id).unwrap_or_default().into_keys() {
+            self.reports.push_back(format!("panels/{id}/{file}"));
+        }
+        self.reports.push_back("panels".to_owned());
+    }
+
+    fn mark(&self, id: &str, file: &str) -> FileMark {
+        self.disk
+            .get(id)
+            .and_then(|files| files.get(file))
+            .map(|bytes| hash_of(bytes))
+            .into()
+    }
+
+    fn idle(&mut self) -> bool {
+        self.lane.extend(self.rig.fx());
+        self.lane.is_empty()
+    }
+
+    /// Runs the lane's next effect. False when there is none.
+    fn step(&mut self) -> bool {
+        if self.idle() {
+            return false;
+        }
+        let now = self.rig.t();
+        match self.lane.pop_front().unwrap() {
+            PanelEffect::ListWorkspace { .. } => {
+                self.lists += 1;
+                let names: Vec<&str> = self.disk.keys().map(String::as_str).collect();
+                self.rig.store.apply_listing(&space(), listing(&names), now);
+            }
+            PanelEffect::Read {
+                at: PanelFolder::Workspace { panel, .. },
+                file,
+            } => {
+                self.reads.push(panel.clone());
+                let read = match self.disk.get(&panel).and_then(|files| files.get(file)) {
+                    Some(bytes) => found(bytes),
+                    None => PanelRead::Missing,
+                };
+                self.rig
+                    .store
+                    .apply_read(&at(&panel), file, read, now, &mut self.rig.ids);
+            }
+            PanelEffect::Save { ticket, at, files } => {
+                let mut report = done(&files);
+                if let PanelFolder::Workspace { panel, .. } = at {
+                    let conflict = files.iter().find(|file| {
+                        file.expected
+                            .is_some_and(|expected| expected != self.mark(&panel, file.file))
+                    });
+                    if let Some(FileWrite { file, .. }) = conflict {
+                        report.written.clear();
+                        report.end = SaveEnd::Conflict { file };
+                    } else {
+                        for FileWrite { file, bytes, .. } in files {
+                            self.put(&panel, file, bytes);
+                        }
+                    }
+                }
+                self.rig.store.apply_saved(ticket, report, now);
+            }
+            PanelEffect::Delete { ticket, at, files } => {
+                let mut report = done(&[]);
+                if let PanelFolder::Workspace { panel, .. } = at {
+                    match files
+                        .iter()
+                        .find(|(file, mark)| *mark != self.mark(&panel, file))
+                    {
+                        Some((file, _)) => report.end = SaveEnd::Conflict { file },
+                        None => self.erase(&panel),
+                    }
+                }
+                self.rig.store.apply_deleted(ticket, report, now);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The next change is reported. As the server does, only while the lane is idle.
+    fn report(&mut self) {
+        if self.idle() {
+            if let Some(path) = self.reports.pop_front() {
+                self.rig.store.apply_change(&space(), &path, self.rig.t());
+            }
+        }
+    }
+
+    /// Runs everything out: every effect, every report and every debounce.
+    fn quiet(&mut self) {
+        for _ in 0..10_000 {
+            if self.step() {
+                continue;
+            }
+            if !self.reports.is_empty() {
+                self.report();
+                continue;
+            }
+            self.rig.tick(self.rig.timing.max_wait_ms);
+            if self.idle() {
+                return;
+            }
+        }
+        panic!("the store never goes quiet");
+    }
+
+    /// No folder in the store that isn't on disk. A return reads every folder the store knows,
+    /// so a read of a folder that isn't there gives one away.
+    fn knows_only_the_disk(&mut self, case: &str) {
+        for round in 0..3 {
+            for (id, reason) in skipped_of(&self.rig) {
+                assert!(self.disk.contains_key(&id), "{case}: {id}: {reason}");
+            }
+            self.reads.clear();
+            self.lists = 0;
+            if round == 1 {
+                self.reports.push_back("panels".to_owned());
+            } else {
+                self.rig.store.reread(&space(), self.rig.t());
+            }
+            self.quiet();
+            assert_eq!(self.lists, 1, "{case}, round {round}");
+            for id in &self.reads {
+                assert!(self.disk.contains_key(id), "{case}, round {round}: {id}");
+            }
+        }
+    }
+
+    fn removes(&mut self, id: &str) {
+        self.rig.store.remove(&space(), id, self.rig.t()).unwrap();
+    }
+}
+
+#[test]
+fn a_removed_panels_folder_is_forgotten() {
+    let mut world = World::new(2);
+    world.removes("p000");
+    world.quiet();
+    world.knows_only_the_disk("its own change is reported");
+
+    let mut world = World::new(2);
+    world.removes("p000");
+    while world.step() {}
+    world.reports.retain(|path| path != "panels");
+    world.quiet();
+    world.knows_only_the_disk("only its file's change is reported");
+
+    // The change settles first, so a read is out as the removal starts.
+    let mut world = World::new(2);
+    let change = "panels/p000/panel.json";
+    world
+        .rig
+        .store
+        .apply_change(&space(), change, world.rig.t());
+    world.rig.tick(world.rig.timing.debounce_ms);
+    world.removes("p000");
+    world.quiet();
+    world.knows_only_the_disk("a read was out");
+}
+
+#[test]
+fn a_removed_panel_is_not_listed_as_unread_in_a_full_space() {
+    let mut world = World::new(100);
+    world.removes("p000");
+    while world.step() {}
+    world.reports.retain(|path| path != "panels");
+    while !world.reports.is_empty() {
+        world.report();
+    }
+    world.rig.md("q", "q");
+    while world.step() {}
+    world.rig.tick(world.rig.timing.debounce_ms);
+    assert!(skipped_of(&world.rig).is_empty());
+    world.quiet();
+    world.knows_only_the_disk("full");
+}
+
+#[test]
+fn a_folder_that_went_under_a_scratch_panel_is_forgotten() {
+    for settled in [false, true] {
+        let mut world = World::new(1);
+        world.rig.screate("x", "s", T).unwrap();
+        while world.step() {}
+        world.write("x", "w");
+        world.reports.retain(|path| path != "panels");
+        while !world.reports.is_empty() {
+            world.report();
+        }
+        if settled {
+            world.rig.tick(world.rig.timing.debounce_ms);
+            while world.step() {}
+        }
+        world.erase("x");
+        world.rig.store.close(&space(), "x", world.rig.t()).unwrap();
+        world.quiet();
+        world.knows_only_the_disk(&format!("settled: {settled}"));
+    }
+}
+
+const RANDOM_RUNS: u64 = 400;
+
+/// Random writes, deletes, creates, removals, closes and returns on three IDs, with the effects,
+/// the reports and the time let on at random. Once quiet, the store holds what the disk does.
+#[test]
+fn the_store_ends_with_what_is_on_disk() {
+    for seed in 0..RANDOM_RUNS {
+        // Nearly full in every twentieth run.
+        let full = seed % 20 == 19;
+        let mut world = World::new(if full { 98 } else { 0 });
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        for step in 0..40 {
+            let id = ["x", "y", "z"][next(3) as usize];
+            let now = world.rig.t();
+            match next(14) {
+                0 | 1 => world.write(id, &format!("w{step}")),
+                2 if world.disk.contains_key(id) => world.erase(id),
+                3 if !world.disk.contains_key(id) => {
+                    world.disk.insert(id.to_owned(), BTreeMap::new());
+                    world.reports.push_back("panels".to_owned());
+                }
+                // The server takes a call only while the lane is idle.
+                4 if world.idle() => drop(world.rig.screate(id, "s", T)),
+                5 if world.idle() => drop(world.rig.create(id, Renderer::Markdown, "c")),
+                6 | 7 if world.idle() => drop(world.rig.store.remove(&space(), id, now)),
+                8 if world.idle() => world.rig.store.reread(&space(), now),
+                9 if world.idle() => world.rig.tick(200),
+                10 if world.idle() => world.rig.tick(world.rig.timing.debounce_ms),
+                11 | 12 => world.report(),
+                _ => {
+                    world.step();
+                }
+            }
+        }
+        world.quiet();
+        let case = format!("seed {seed}");
+        if !full {
+            let on_disk: Vec<(String, String)> = world
+                .disk
+                .iter()
+                .filter(|(_, files)| files.contains_key("panel.json"))
+                .map(|(id, files)| {
+                    let content = files.get("content.md").cloned().unwrap_or_default();
+                    (id.clone(), String::from_utf8(content).unwrap())
+                })
+                .collect();
+            let panels = world.rig.store.list(&space()).unwrap().panels;
+            let scratch: Vec<&str> = panels
+                .iter()
+                .filter(|panel| panel.lifetime == Lifetime::Scratch)
+                .map(|panel| panel.id.as_str())
+                .collect();
+            let held: Vec<(String, String)> = panels
+                .iter()
+                .filter(|panel| {
+                    panel.lifetime == Lifetime::Persistent && panel.state != PanelState::Removed
+                })
+                .map(|panel| (panel.id.clone(), world.rig.get(&panel.id).1))
+                .collect();
+            let expected: Vec<(String, String)> = on_disk
+                .into_iter()
+                .filter(|(id, _)| !scratch.contains(&id.as_str()))
+                .collect();
+            assert_eq!(held, expected, "{case}");
+        }
+        world.knows_only_the_disk(&case);
+    }
 }
