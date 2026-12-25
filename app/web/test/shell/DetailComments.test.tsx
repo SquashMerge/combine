@@ -302,6 +302,25 @@ describe('40, 41: a review thread in the popup', () => {
     expect(app.prompts.calls[0]!.text).toContain(`The comment: ${ADDRESS_TEXT}`);
   });
 
+  it('stays a draft as it opened where the send is refused', async () => {
+    const app = await open();
+    await address(app);
+    app.prompts.setOutcome('held');
+    await click(/^Send 1 to Claude$/);
+    expect(strip().textContent).toContain('Nothing was sent.');
+    expect(app.store.entry(app.key).drafts.map(({ text }) => text)).toEqual([ADDRESS_TEXT]);
+  });
+
+  it('is known to have its thread drawn once a diff differs in that alone', () => {
+    const store = new DetailCommentStore(new MemoryPromptPort());
+    const key = { space: { hostId: HOST_A, path: SPACE }, subject: SUBJECT };
+    const drawn = (...threads: string[]) => ({ files: [], subject: SUBJECT, complete: true, threads: new Set(threads) });
+    store.report(key, drawn());
+    expect(store.place(key, reviewed)?.thread).toBeUndefined();
+    store.report(key, drawn(about.url));
+    expect(store.place(key, reviewed)?.thread).toBe(true);
+  });
+
   it('two threads on a line are two comments, and closing asks about the one the user wrote', async () => {
     const app = await open();
     await address(app);
