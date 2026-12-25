@@ -1353,3 +1353,37 @@ fn a_send_of_comments_already_sent_changes_nothing() {
     send_drafts(&mut thread, &ids, Some(agent("b")), 9_000).unwrap();
     assert_eq!(thread, before);
 }
+
+#[test]
+fn a_long_open_request_leaves_the_answered_ones() {
+    let mut thread = empty();
+    add_request(&mut thread, 1, "why?", Some(agent("a")), None, 0).unwrap();
+    send(&mut thread);
+    finish_send(&mut thread, 1, 0, SendOutcome::Sent);
+    for at in 0..20 {
+        let mut reply = answer_of(ResponsePhase::Reply, &[1]);
+        reply.text = Some("a".repeat(8_000));
+        respond(&mut thread, &reply, at).unwrap();
+    }
+    assert!(encode_thread(&thread).len() > THREAD_MAX_BYTES);
+
+    for id in 2..6 {
+        add_request(
+            &mut thread,
+            id,
+            "and this?",
+            Some(agent("a")),
+            None,
+            20 + id,
+        )
+        .unwrap();
+        send(&mut thread);
+        finish_send(&mut thread, id, 0, SendOutcome::Sent);
+        let mut done = answer_of(ResponsePhase::Done, &[id]);
+        done.text = Some("Done.".to_owned());
+        respond(&mut thread, &done, 30 + id).unwrap();
+    }
+    add_draft(&mut thread, 6, "a note", anchor(), None, 50).unwrap();
+    let ids: Vec<u64> = thread.requests.iter().map(|request| request.id).collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5]);
+}

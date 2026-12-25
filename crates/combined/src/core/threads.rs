@@ -1038,7 +1038,10 @@ fn make_room(thread: &mut Thread, keep: &[u64], drafts: bool) -> usize {
         if let Some(kept) = kept {
             thread.drafts = kept;
         }
-        if finished <= FINISHED_REQUESTS_MAX && size <= THREAD_MAX_BYTES {
+        if finished <= FINISHED_REQUESTS_MAX
+            && size <= THREAD_AGENT_MAX_BYTES
+            && user_size(thread, drafts) <= THREAD_MAX_BYTES
+        {
             return size;
         }
         let oldest = thread
