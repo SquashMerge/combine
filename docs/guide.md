@@ -96,6 +96,12 @@ To open a Markdown file of your project, run **Open file…** from the command p
 
 To find text in a Markdown note, click the note and press `Cmd+F` (macOS) or `Ctrl+F` (Linux). Every match is marked, and the search starts from the part you are reading. Press `Enter` for the next match, `Shift+Enter` for the previous one, and `Escape` to close. The search ignores case. If the note changes while you search, the matches are updated and the note doesn't move.
 
+To comment on a Markdown note or a project file, select some of its text and press **Comment**. With the keyboard, find the words with `Cmd+F` / `Ctrl+F` and use **Comment** in the find bar. **Add comment** keeps the comment as a draft until you send it, and **Send now** sends it to an agent, with the file, the lines and the words you selected.
+
+- **Marks:** a mark at the right edge of the note stands for each comment: a bubble while it is open, `?` when the agent is waiting for your answer, and a tick once it is finished. Comments that start on the same line share a mark that shows how many there are.
+- **The answer:** click a mark to open its card, with your words, the agent's last answer, and buttons to edit, send, answer or drop the comment. `Escape` closes the card. The card lies over the text, and an answer that arrives never moves the note.
+- **When the text changes:** a comment moves with its words. If they were rewritten, the card says **Changed since** and shows what they were. If they can't be found any more, the comment has no mark and is only in the list under the panel, marked **No longer in the text**.
+
 ### Seeing local changes
 
 Open a tile's `+` → **Plugin** → **Built-in → Local changes** to see what has changed in the project's files: committed on this branch or not, staged or not, new files included. Files that git ignores aren't shown. The panel follows the folder while you look at it, usually within a few seconds and less often in a large repository. **Refresh** reads it at once. Your place, your folds and your **Viewed** marks stay, but a file that changes loses its mark.
@@ -393,6 +399,7 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions such as **Move panel to…** and **Move tile to…**, retry hosts, settings) |
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
 | **Markdown notes** | `Cmd+F` (macOS) / `Ctrl+F` (Linux) | Find text in the focused note (`Enter` / `Shift+Enter` for the next or previous match, `Escape` to close) |
+| **Markdown notes** | `Tab` to a comment's mark, then `Enter`; `Escape` | Open the comment's card; close it |
 | **Request box** | `Cmd+Enter` (macOS) / `Ctrl+Enter` (Linux), `Escape` | Send the request; close the box and keep the draft |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Layout tabs** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Move along the tabs, then show one |

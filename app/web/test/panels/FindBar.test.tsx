@@ -1,8 +1,11 @@
 import { act, cleanup, fireEvent, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DecimalU64 } from '../../src/model/ids';
+import type { ThreadSpace } from '../../src/model/panelThreads';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import type { ViewPanelProps } from '../../src/panels/ViewPanel';
 import { renderSource } from '../../src/renderers/lazy';
+import { ThreadStore } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { LINUX_PLATFORM, setPlatform } from '../support/platform';
 import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
@@ -493,6 +496,32 @@ describe('a new revision while it is open', () => {
     expect([said(), current()]).toEqual(['3 of 3', 'word three']);
     expect(scrollTop).toBe(0);
     expect(document.activeElement).toBe(input());
+  });
+
+  it('27: Comment is there with threads only, and off without a match', async () => {
+    const plain = await mount({ 1: doc('a word') });
+    press();
+    expect(screen.queryByRole('button', { name: 'Comment' })).toBeNull();
+    plain.view.unmount();
+    const store = new ThreadStore(new MemoryPanelPort());
+    const offered: ThreadSpace = {
+      terminals: [], agents: [], session: { connectionNumber: '1' as DecimalU64, instance: 'core' }, instance: 'core', lastAgent: null,
+    };
+    await mount({ 1: doc('a word here', 'and a word there') }, { threads: { store, space: () => offered } });
+    const comment = () => store.entry({ hostId: HOST, path: '/work' }, 'p').comment;
+    press();
+    type('none');
+    expect(button('Comment').getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(button('Comment'), { detail: 1 });
+    expect(comment()).toBeNull();
+    type('word');
+    key('Enter');
+    expect(button('Comment').getAttribute('aria-disabled')).not.toBe('true');
+    fireEvent.click(button('Comment'), { detail: 0 });
+    expect(comment()).toMatchObject({ by: 'key', anchor: { type: 'passage', start: 3, end: 3, text: 'word' } });
+    // Find's marks lie over the comment's.
+    expect(marked('combine-find-current').map(String)).toEqual(['word']);
+    expect(marks.get('combine-comment-picked')!.priority).toBeLessThan(marks.get('combine-find')!.priority);
   });
 
   it('keeps the current match when words are added to its paragraph', async () => {

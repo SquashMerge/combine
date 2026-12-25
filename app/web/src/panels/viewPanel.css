@@ -36,9 +36,10 @@
   font-family: var(--font-mono);
 }
 
-.view-panel-content {
-  flex: 1 1 auto;
-  min-height: 0;
+/* As long as what it holds: comments are laid over all of it. */
+.view-panel-page {
+  position: relative;
+  flex: 1 0 auto;
 }
 
 /* Stays at the top of the view and takes no height, so opening it moves no text. */
@@ -68,7 +69,8 @@
 }
 
 .view-panel-find-bar input {
-  flex: 0 1 180px;
+  flex: 0 1 auto;
+  width: 180px;
   min-width: 0;
   box-sizing: border-box;
   height: 28px;
@@ -93,6 +95,11 @@
   flex: none;
   width: 28px;
   padding: 0;
+}
+
+.view-panel-find-bar .view-panel-find-comment {
+  width: auto;
+  padding: 0 8px;
 }
 
 /* Its own text colour: muted text is too faint on the selection colour. */

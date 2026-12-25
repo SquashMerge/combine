@@ -1,18 +1,19 @@
 import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { DecimalU64 } from '../model/ids';
+import type { MarkdownDrawing } from './drawing';
 import {
   type DrawnText,
   type Matches,
   MATCH_LIMIT,
   NO_MATCHES,
   carryOffset,
-  drawnText,
   findMatches,
   foldQuery,
   isBlock,
   matchFrom,
   rangeOf,
 } from './findInText';
+import { highlights } from './highlights';
+import { revealRange } from './revealRange';
 
 /**
  * Runs `run` on the platform's primary modifier and `key`, until the function it returns is called.
@@ -23,12 +24,6 @@ export type ListenForShortcut = (key: string, run: () => boolean) => () => void;
 /** The names `viewPanel.css` styles. One bar is open in the window, so it owns both. */
 const MATCH = 'combine-find';
 const CURRENT = 'combine-find-current';
-
-/** The window's highlights, or null in a browser without them, where nothing is marked. */
-function highlights(): HighlightRegistry | null {
-  const registry = typeof CSS === 'undefined' ? undefined : (CSS as { highlights?: HighlightRegistry }).highlights;
-  return typeof Highlight === 'undefined' || registry === undefined ? null : registry;
-}
 
 const count = (n: number): string => n.toLocaleString('en-US');
 
@@ -42,7 +37,7 @@ class Finder {
   private at = 0;
 
   constructor(
-    private readonly root: Element,
+    private drawing: MarkdownDrawing,
     private readonly scroller: Element,
     private readonly bar: Element,
   ) {}
@@ -60,7 +55,7 @@ class Finder {
     const query = foldQuery(typed);
     if (query === this.query) return;
     const current = this.current();
-    this.drawn ??= drawnText(this.root);
+    this.drawn ??= this.drawing.text;
     const stays = current !== null && this.drawn.text.startsWith(query, current.start) && this.inView(current.range);
     this.query = query;
     this.find(query === '' ? 0 : stays ? current.start : this.topEdge());
@@ -89,15 +84,23 @@ class Finder {
   }
 
   /** The document was drawn again. The current match stays, or the next one is current. Nothing scrolls. */
-  redrawn(): void {
+  redrawn(drawing: MarkdownDrawing): void {
+    if (drawing === this.drawing) return;
+    this.drawing = drawing;
     const before = this.drawn;
     this.drawn = null;
     if (before === null || this.query === '') return;
     const was = this.matches.starts[this.at];
-    this.drawn = drawnText(this.root);
+    this.drawn = drawing.text;
     const from = was === undefined ? null : carryOffset(before.text, this.drawn.text, was, this.query.length);
     this.find(from ?? this.topEdge());
     this.mark();
+  }
+
+  /** Where the current match is in the drawing's text. */
+  get match(): readonly [start: number, end: number] | null {
+    const start = this.matches.starts[this.at];
+    return start === undefined ? null : [start, start + this.query.length];
   }
 
   dispose(): void {
@@ -143,7 +146,7 @@ class Finder {
 
   /** The first match that ends below the top edge of the view, or the end of the text when none does. */
   private topEdge(): number {
-    return this.belowEdge(this.root) ?? (this.drawn as DrawnText).text.length;
+    return this.belowEdge(this.drawing.root) ?? (this.drawn as DrawnText).text.length;
   }
 
   /**
@@ -209,30 +212,17 @@ class Finder {
   private reveal(): void {
     const range = this.current()?.range;
     if (range === undefined) return;
-    // A long line of code or a wide table scrolls sideways on its own.
-    for (let box = range.startContainer.parentElement; box !== null; box = box.parentElement) {
-      if (box.scrollWidth > box.clientWidth) {
-        const match = range.getBoundingClientRect();
-        const { left } = box.getBoundingClientRect();
-        if (match.left < left || match.right > left + box.clientWidth) {
-          box.scrollLeft += match.left - left - box.clientWidth / 2;
-        }
-      }
-      if (box === this.scroller) break;
-    }
-    if (this.inView(range)) return;
-    const match = range.getBoundingClientRect();
-    const { top } = this.scroller.getBoundingClientRect();
-    this.scroller.scrollTop += match.top - top - (this.scroller.clientHeight - match.height) / 2;
+    revealRange(range, this.scroller, () => this.inView(range));
   }
 }
 
 interface FindBarProps {
-  /** The drawn document. It stays the same element through its revisions. */
-  document: Element;
-  revision: DecimalU64 | null;
+  /** The document as it is drawn now. */
+  drawing: MarkdownDrawing;
   scroller: RefObject<Element | null>;
   listenForShortcut: ListenForShortcut;
+  /** Opens the box on that part of the drawing's text; none where it can't be commented on. */
+  onComment?: ((start: number, end: number) => void) | undefined;
 }
 
 const DIALOG = '[role="dialog"], [role="alertdialog"]';
@@ -245,7 +235,7 @@ const tileOf = (node: Element | null): Element | null => node?.closest('[data-ti
  * Find in the drawn Markdown document. Mount it only in the focused tile: it answers the window's
  * find shortcut, and closes with its marks when it unmounts.
  */
-export function FindBar({ document: root, revision, scroller, listenForShortcut }: FindBarProps) {
+export function FindBar({ drawing, scroller, listenForShortcut, onComment }: FindBarProps) {
   const [open, setOpen] = useState(false);
   const bar = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -278,27 +268,30 @@ export function FindBar({ document: root, revision, scroller, listenForShortcut 
   }
 
   if (!open) return null;
-  return <Bar bar={bar} input={input} root={root} revision={revision} scroller={scroller} onClose={close} onLeave={() => setOpen(false)} />;
+  return <Bar bar={bar} input={input} drawing={drawing} scroller={scroller} onComment={onComment} onClose={close} onLeave={() => setOpen(false)} />;
 }
 
 interface BarProps {
   bar: RefObject<HTMLDivElement | null>;
   input: RefObject<HTMLInputElement | null>;
-  root: Element;
-  revision: DecimalU64 | null;
+  drawing: MarkdownDrawing;
   scroller: RefObject<Element | null>;
+  onComment: FindBarProps['onComment'];
   onClose: () => void;
   /** Another tile took the keyboard focus. */
   onLeave: () => void;
 }
 
-function Bar({ bar, input, root, revision, scroller, onClose, onLeave }: BarProps) {
+function Bar({ bar, input, drawing, scroller, onComment, onClose, onLeave }: BarProps) {
   const finder = useRef<Finder | null>(null);
   const [summary, setSummary] = useState('');
+  const latest = useRef(drawing);
+  latest.current = drawing;
+  const { root } = drawing;
 
   useLayoutEffect(() => {
     if (scroller.current === null || bar.current === null) return undefined;
-    const made = new Finder(root, scroller.current, bar.current);
+    const made = new Finder(latest.current, scroller.current, bar.current);
     finder.current = made;
     made.search(input.current?.value ?? '');
     setSummary(made.summary);
@@ -306,9 +299,9 @@ function Bar({ bar, input, root, revision, scroller, onClose, onLeave }: BarProp
   }, [bar, input, root, scroller]);
 
   useLayoutEffect(() => {
-    finder.current?.redrawn();
+    finder.current?.redrawn(drawing);
     setSummary(finder.current?.summary ?? '');
-  }, [revision]);
+  }, [drawing]);
 
   useLayoutEffect(() => input.current?.focus({ preventScroll: true }), [input]);
 
@@ -391,6 +384,14 @@ function Bar({ bar, input, root, revision, scroller, onClose, onLeave }: BarProp
         <button type="button" aria-label="Next match" title="Next match" aria-disabled={none} onClick={() => step(1)}>
           ↓
         </button>
+        {onComment !== undefined && (
+          <button type="button" className="view-panel-find-comment" title="Comment on this match" aria-disabled={none} onClick={() => {
+            const match = finder.current?.match ?? null;
+            if (match !== null) onComment(...match);
+          }}>
+            Comment
+          </button>
+        )}
         <button type="button" aria-label="Close find" title="Close" onClick={onClose}>
           ×
         </button>

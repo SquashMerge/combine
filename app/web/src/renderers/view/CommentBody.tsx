@@ -37,7 +37,12 @@ const MORE: CardButton = { action: 'show', label: 'Show all' };
 const sends = ({ action }: CardButton) => action === 'send' || action === 'send_again' || action === 'send_draft';
 
 /** The words, the answer, the note and the buttons, under the head and the quote each kind draws itself. */
-export function CommentBody({ card, ...controls }: CardControls & { card: CommentCard }) {
+export function CommentBody({ card, whole = false, ...controls }: CardControls & {
+  card: CommentCard;
+  /** A finished one says as much as any other. */
+  whole?: boolean;
+}) {
+  const short = card.finished && !whole;
   const text = useRef<HTMLDivElement>(null);
   /** More was written than the card shows, or fits on a finished one's line. */
   const [cut, setCut] = useState(false);
@@ -56,10 +61,10 @@ export function CommentBody({ card, ...controls }: CardControls & { card: Commen
   return (
     <>
       <div className="combine-view__diff-comment-text" ref={text} data-answered={card.said === null ? undefined : 'true'}>
-        {!card.finished && <p>{card.text}</p>}
+        {!short && <p>{card.text}</p>}
         {card.said !== null && <p>{`${card.said.by}: ${card.said.text}`}</p>}
-        {card.finished && card.said === null && <p>{card.text}</p>}
-        {card.note !== null && !card.finished && <p className="combine-view__diff-comment-note">{card.note}</p>}
+        {short && card.said === null && <p>{card.text}</p>}
+        {card.note !== null && !short && <p className="combine-view__diff-comment-note">{card.note}</p>}
       </div>
       <div className="combine-view__diff-comment-buttons">
         {card.buttons.map((button) => (

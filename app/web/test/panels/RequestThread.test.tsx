@@ -2331,6 +2331,17 @@ describe('16: comments on a text or a diagram', () => {
     expect(gone).toHaveBeenCalledWith(passage('one'), undefined);
   });
 
+  it('the box shows the words with the text around them, which the keyboard can scroll', () => {
+    const app = mount();
+    pick(app, passage('We wait', { before: 'A failure is sent again. ', after: ' twice.', cut: true }));
+    const words = document.querySelector<HTMLElement>('.request-words')!;
+    expect(words.textContent).toBe('A failure is sent again. We wait\u2026 twice.');
+    expect([...words.querySelectorAll('span')].map((each) => each.textContent)).toEqual(['A failure is sent again. ', ' twice.']);
+    expect(words.tabIndex).toBe(0);
+    pick(app, lines(1));
+    expect(document.querySelector('.request-words')).toBeNull();
+  });
+
   it('on a part whose ID is too long to quote is refused in the box', () => {
     const app = mount();
     pick(app, { ...part, id: `${'é'.repeat(255)}a` });

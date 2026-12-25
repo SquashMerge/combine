@@ -186,6 +186,25 @@ export function rangeOf(drawn: DrawnText, start: number, end: number): Range {
   return range;
 }
 
+/** Where a point of the document is in the drawing's text: between two pieces of it, at the next one. */
+export function offsetOf(drawn: DrawnText, node: Node, offset: number): number {
+  const point = document.createRange();
+  point.setStart(node, offset);
+  let low = 0;
+  let high = drawn.segments.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    const { node: text, to } = drawn.segments[middle] as Segment;
+    // Whether the piece ends at or before the point.
+    if (point.comparePoint(text, to) <= 0) low = middle + 1;
+    else high = middle;
+  }
+  const segment = drawn.segments[low];
+  if (segment === undefined) return drawn.plain.length;
+  if (segment.node !== node || offset <= segment.from) return segment.start;
+  return Math.min(segment.start + offset - segment.from, segment.start + segment.length);
+}
+
 export interface Matches {
   /** Where each match starts, in order. */
   starts: readonly number[];

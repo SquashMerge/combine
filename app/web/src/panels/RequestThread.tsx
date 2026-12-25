@@ -104,14 +104,14 @@ export const composing = (event: KeyboardEvent): boolean => event.nativeEvent.is
  * Where the focus goes when what had it, in the thread inside `root`, leaves: the button that opens
  * the box, else the thread's Show button, else the tile's shown tab.
  */
-function focusFallback(root: Element | null): void {
+export function focusFallback(root: Element | null): void {
   const target = root?.querySelector<HTMLElement>('[data-ask]:not(:disabled)')
     ?? root?.querySelector<HTMLElement>('.request-line button[aria-expanded]')
     ?? root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
   target?.focus();
 }
 
-const ownerOf = (element: Element): Element | null => element.closest('.tile, .records-modal');
+export const ownerOf = (element: Element): Element | null => element.closest('.tile, .records-modal');
 
 /** Redraws when an idle agent next reaches the age that leaves a request unanswered. */
 export function useUnansweredTick(terminals: readonly ThreadTerminal[]): void {
@@ -308,13 +308,35 @@ const ELSEWHERE: Partial<Record<CommentPlace['at'], string>> = {
 };
 
 /** What it is on as the comment keeps it: the lines of a diff, or a text as it was drawn. */
-function Quote({ anchor }: { anchor: CommentAnchor }) {
+export function Quote({ anchor }: { anchor: CommentAnchor }) {
   if (anchor.type === 'diff') {
     return <DiffQuote lines={anchor.lines} left={anchor.end - anchor.start + 1 - anchor.lines.length} />;
   }
   if (anchor.text === '') return null;
   const lines = anchor.text.split('\n');
   return <DiffQuote lines={lines.map((text, at) => ({ text, changed: false, cut: anchor.cut && at === lines.length - 1 }))} left={0} />;
+}
+
+/** The words of a new comment and the text around them, all of which go to the agent. */
+function Words({ anchor }: { anchor: CommentAnchor }) {
+  if (anchor.type !== 'passage') return null;
+  return (
+    // A long one scrolls, with the keyboard too.
+    <blockquote className="request-words" tabIndex={0} aria-label="The words the comment is on, with the text around them">
+      <span>{anchor.before}</span>
+      {anchor.text}{anchor.cut && '…'}
+      <span>{anchor.after}</span>
+    </blockquote>
+  );
+}
+
+/** Gives the focus back to where the comment was opened from: false where that is gone. */
+function focusCommented(owner: Element, { anchor, by, id }: CommentBox): boolean {
+  if (anchor.type === 'diff') return focusPicked(owner, anchor, by);
+  const from = by === 'key' ? owner.querySelector<HTMLElement>('.view-panel-find-bar input')
+    : id === null ? null : owner.querySelector<HTMLElement>(`[data-comment-mark~="${id}"]`);
+  from?.focus({ preventScroll: true });
+  return from != null;
 }
 
 const GO_THERE = { diff: 'Show in the diff', passage: 'Show in the text', part: 'Show in the diagram' } as const;
@@ -618,6 +640,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
           ` to: ${[...question.messages].reverse().find((m) => m.from === 'agent')?.text ?? ''}`}
       </p>
       {about !== null && <p className="request-about">{about}</p>}
+      {comment !== null && <Words anchor={comment.anchor} />}
       <textarea
         ref={field}
         rows={2}
@@ -955,7 +978,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     leftFocused.current = null;
     if (owner !== null && (document.activeElement === null || document.activeElement === document.body)) {
       const lines = commented.current;
-      if (lines?.anchor.type !== 'diff' || !focusPicked(owner, lines.anchor, lines.by)) focusFallback(owner);
+      if (lines === null || !focusCommented(owner, lines)) focusFallback(owner);
     }
   });
 

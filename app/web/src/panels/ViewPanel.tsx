@@ -2,14 +2,18 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { HostId } from '../model/ids';
 import type { PanelEntry } from '../model/panels';
+import type { PanelThreads } from '../model/panelThreads';
 import type { RenderOutcome, RendererName } from '../model/render';
 import { renderSource } from '../renderers/lazy';
 import { MAX_FILE_BYTES } from '../renderers/outcome';
+import { MarkdownDrawing } from './drawing';
 import { FindBar, type ListenForShortcut } from './FindBar';
 import { MarkdownReader } from './markdownReader';
 import { MarkedTextView } from './MarkedTextView';
+import { PanelComments } from './PanelComments';
 import { attachRenderedLinks } from './renderedLinks';
 import { forgetPanelView } from './panelViewMemory';
+import { type TextThreads, usePassageComments } from './usePassageComments';
 import {
   type Effect,
   type Input,
@@ -32,6 +36,8 @@ export interface ViewPanelProps {
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
   listenForShortcut: ListenForShortcut;
+  /** The request threads; without them nothing can be commented on. */
+  threads?: PanelThreads<TextThreads>;
   render?: (renderer: RendererName, source: string, maxBytes?: number) => Promise<RenderOutcome>;
 }
 
@@ -52,6 +58,7 @@ export function ViewPanel({
   port,
   openUrlPort,
   listenForShortcut,
+  threads,
   render = renderSource,
 }: ViewPanelProps) {
   const [state, setState] = useState<MachineState>(initialState);
@@ -61,8 +68,10 @@ export function ViewPanel({
   const reader = useRef<MarkdownReader | null>(null);
   /** The fetch whose answer the panel still wants. */
   const wanted = useRef<{ token: number; abort: () => void } | null>(null);
-  /** The Markdown document on screen: one element through all its revisions. */
-  const [markdown, setMarkdown] = useState<Element | null>(null);
+  /** The Markdown document on screen, which is one element through all its revisions. */
+  const [drawing, setDrawing] = useState<MarkdownDrawing | null>(null);
+  /** The revision of the diagram on screen. */
+  const [diagram, setDiagram] = useState<string | null>(null);
   // Held in refs so the dispatcher stays one function for the panel's lifetime.
   const live = useRef({ hostId, space, panelId, port, render });
   live.current = { hostId, space, panelId, port, render };
@@ -118,13 +127,17 @@ export function ViewPanel({
           return;
         case 'clear':
           reader.current?.clear();
-          setMarkdown(null);
+          setDrawing(null);
+          setDiagram(null);
           return;
         case 'show': {
           if (effect.fragment === null) reader.current?.clear();
           else reader.current?.draw(effect.fragment, current.current.path);
           const drawn = content.current?.firstElementChild ?? null;
-          setMarkdown(drawn?.classList.contains('combine-markdown') === true ? drawn : null);
+          const { path, drawn: revision } = current.current;
+          setDrawing(drawn?.classList.contains('combine-markdown') === true
+            ? new MarkdownDrawing(drawn, effect.lines ?? [], path, revision ?? '') : null);
+          setDiagram(drawn?.classList.contains('combine-mermaid') === true ? revision : null);
         }
       }
     }
@@ -165,6 +178,7 @@ export function ViewPanel({
     return attachRenderedLinks(element, openUrlPort ?? INERT_OPEN_URL);
   }, [openUrlPort]);
 
+  const comments = usePassageComments(threads, hostId, space, panelId, connected, drawing, diagram);
   const view = viewState(state, entry);
   const text = viewMarked(state, entry, panelId);
   return (
@@ -175,8 +189,9 @@ export function ViewPanel({
       data-view-state={view}
       data-shown-revision={state.shown?.revision}
     >
-      {focused && markdown !== null && (
-        <FindBar document={markdown} revision={state.drawn} scroller={scroller} listenForShortcut={listenForShortcut} />
+      {focused && drawing !== null && (
+        <FindBar drawing={drawing} scroller={scroller} listenForShortcut={listenForShortcut}
+          onComment={comments.pick === undefined ? undefined : (start, end) => { comments.pick?.(start, end, 'key'); }} />
       )}
       {text.status !== null && (
         <p className="view-panel-status" role="status">
@@ -189,7 +204,10 @@ export function ViewPanel({
           {text.snippet !== null && <pre className="view-panel-snippet">{text.snippet}</pre>}
         </div>
       )}
-      <div className="view-panel-content" ref={content} />
+      <div className="view-panel-page" data-comments={threads !== undefined && drawing !== null ? '' : undefined}>
+        <div className="view-panel-content" ref={content} />
+        {threads !== undefined && drawing !== null && <PanelComments drawing={drawing} scroller={scroller} comments={comments} />}
+      </div>
     </section>
   );
 }

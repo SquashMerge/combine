@@ -1,0 +1,450 @@
+/** What comments draw over a Markdown document: the button on a selection, the marks beside it and their card. */
+import {
+  Fragment, type KeyboardEvent, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState,
+} from 'react';
+import { flushSync } from 'react-dom';
+import type { DecimalU64 } from '../model/ids';
+import type { PassageAnchor } from '../model/panelThreads';
+import { type PassageRange, placePassage, trimmed } from '../model/passage';
+import type { CardAction } from '../renderers/view/diffComments';
+import { CommentBody } from '../renderers/view/CommentBody';
+import type { MarkdownDrawing } from './drawing';
+import { offsetOf, rangeOf } from './findInText';
+import { tint } from './highlights';
+import { focusFallback, ownerOf, Quote } from './RequestThread';
+import { revealRange } from './revealRange';
+import type { PassageComments, PlacedPassage } from './usePassageComments';
+import './panelComments.css';
+
+/** The height of a mark: two that would lie over each other are one. */
+const MARK = 20;
+/** Between a passage and its card, and around a card in the view. */
+const GAP = 4;
+/** The least room a card is put into beside its passage. Below that it covers the passage. */
+const CARD_MIN = 120;
+/** How long a card's buttons take no click after something else moved them. */
+const SETTLE_MS = 500;
+/** How long after a press the card's next change is taken for its answer. */
+const OWN_MS = 2_000;
+
+/** Where the card is: its room is as it was found when the card was opened, so that scrolling moves only the page. */
+interface CardPlace {
+  side: 'below' | 'above' | 'over';
+  room: number;
+  top: number;
+}
+
+interface Layout {
+  /** The marks from the top, each with its comments. */
+  marks: readonly { top: number; ids: readonly DecimalU64[] }[];
+  card: CardPlace | null;
+}
+
+const EMPTY: Layout = { marks: [], card: null };
+
+/** The first character drawn at or after `at`, else the last one before it. White space has no place on the page. */
+function characterAt(text: string, at: number): readonly [start: number, end: number] | null {
+  const next = text.slice(at).search(/\S/);
+  if (next >= 0) return [at + next, at + next + (text.codePointAt(at + next)! > 0xffff ? 2 : 1)];
+  const end = text.slice(0, at).trimEnd().length;
+  return end === 0 ? null : [end - 1, end];
+}
+
+function boxAt({ text, note }: MarkdownDrawing, at: number): DOMRect | null {
+  const character = characterAt(note!.text, at);
+  return character === null ? null : rangeOf(text, ...character).getBoundingClientRect();
+}
+
+const linesOf = ({ first, last }: PassageRange): string => (first === last ? `line ${first}` : `lines ${first}–${last}`);
+
+export function PanelComments({ drawing, scroller, comments }: {
+  drawing: MarkdownDrawing;
+  scroller: RefObject<HTMLElement | null>;
+  comments: PassageComments;
+}) {
+  const { placed, picked, editing, pick, act, off, reach } = comments;
+  const layer = useRef<HTMLDivElement>(null);
+  const card = useRef<HTMLDivElement>(null);
+  /** The comments whose card is open. */
+  const [open, setOpen] = useState<readonly DecimalU64[]>([]);
+  const [layout, setLayout] = useState<Layout>(EMPTY);
+  const view = useRef<{ width: number; height: number } | null>(null);
+  const byId = new Map(placed.map((each) => [each.card.id, each]));
+  const groups = layout.marks.map(({ top, ids }) => ({ top, on: ids.flatMap((id) => byId.get(id) ?? []) }))
+    .filter(({ on }) => on.length > 0);
+  const isOpen = (on: readonly PlacedPassage[]) => on.some((each) => open.includes(each.card.id));
+  const shown = groups.find(({ on }) => isOpen(on))?.on;
+
+  /** Reads where everything is. It writes nothing to the page. */
+  const measure = useCallback((): Layout => {
+    const page = layer.current?.getBoundingClientRect();
+    const around = scroller.current;
+    if (page === undefined || around === null || around.clientHeight === 0) return EMPTY;
+    const found = placed.flatMap((each) => {
+      const box = boxAt(drawing, each.place.start);
+      return box === null ? [] : [{ each, box, top: box.top - page.top }];
+    }).sort((a, b) => a.top - b.top || Number(a.each.card.id) - Number(b.each.card.id));
+    const marks: { top: number; on: typeof found }[] = [];
+    for (const one of found) {
+      const last = marks.at(-1);
+      if (last !== undefined && one.top - last.top < MARK) last.on.push(one);
+      else marks.push({ top: one.top, on: [one] });
+    }
+    const size = { width: around.clientWidth, height: around.clientHeight };
+    const resized = view.current?.width !== size.width || view.current.height !== size.height;
+    view.current = size;
+    const of = marks.find(({ on }) => on.some(({ each }) => open.includes(each.card.id)));
+    return {
+      marks: marks.map(({ top, on }) => ({ top: Math.round(top), ids: on.map(({ each }) => each.card.id) })),
+      card: of === undefined || card.current === null ? null : placeCard(of.on),
+    };
+
+    function placeCard(on: typeof found): CardPlace {
+      const height = card.current!.scrollHeight + card.current!.offsetHeight - card.current!.clientHeight;
+      const { top: viewTop } = around!.getBoundingClientRect();
+      const [from, to] = [viewTop - page!.top, Math.min(viewTop - page!.top + size.height, page!.height)];
+      const { place, card: { anchor } } = on[0]!.each;
+      const start = on[0]!.top;
+      const lastLine = boxAt(drawing, Math.max(place.start, place.end - 1));
+      const end = anchor.cut || lastLine === null ? start + on[0]!.box.height : lastLine.bottom - page!.top;
+      let now = layout.card;
+      // Where the passage has been scrolled away the card stays with it, as it was.
+      if (now === null || (resized && end > from && start < to)) {
+        const [below, above] = [to - end - 2 * GAP, start - from - 2 * GAP];
+        const side = Math.max(below, above) < Math.min(height, CARD_MIN) ? 'over' : below >= height || below >= above ? 'below' : 'above';
+        now = { side, room: Math.floor(side === 'over' ? Math.max(to - from, Math.min(CARD_MIN, page!.height)) - 2 * GAP : side === 'below' ? below : above), top: 0 };
+      }
+      const drawn = Math.min(height, now.room);
+      const top = now.side === 'below' ? end + GAP : now.side === 'above' ? start - GAP - drawn
+        : Math.min(end + GAP, to - GAP - drawn);
+      return { ...now, top: Math.round(Math.max(0, Math.min(top, page!.height - drawn))) };
+    }
+  }, [drawing, layout.card, open, placed, scroller]);
+
+  const settle = useRef(() => {});
+  settle.current = () => {
+    const next = measure();
+    if (JSON.stringify(next) !== JSON.stringify(layout)) setLayout(next);
+  };
+  // Before the page is painted, after each thing that can move a line or a card.
+  useLayoutEffect(() => settle.current());
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined' || scroller.current === null) return undefined;
+    // The document grows with a late picture, and changes with the tile's width.
+    const resized = new ResizeObserver(() => flushSync(() => settle.current()));
+    resized.observe(drawing.root);
+    resized.observe(scroller.current);
+    return () => resized.disconnect();
+  }, [drawing.root, scroller]);
+
+  // A wide table scrolls the whole document sideways. The marks stay at the view's edge.
+  useLayoutEffect(() => {
+    const around = scroller.current;
+    if (around === null) return undefined;
+    const follow = () => { if (layer.current !== null) layer.current.style.transform = around.scrollLeft === 0 ? '' : `translateX(${around.scrollLeft}px)`; };
+    follow();
+    around.addEventListener('scroll', follow, { passive: true });
+    return () => around.removeEventListener('scroll', follow);
+  }, [scroller]);
+
+  // Tinted before the box takes the focus, which clears the selection.
+  const owner = useRef({});
+  useLayoutEffect(() => {
+    const rangeAt = ({ start, end }: PassageRange) => (start < end ? [rangeOf(drawing.text, start, end)] : []);
+    const near = [...(picked === null ? [] : [picked]), ...(shown ?? []).map(({ place }) => place)];
+    tint('comment', owner.current, placed.filter((each) => !each.card.finished).flatMap(({ place }) => rangeAt(place)));
+    tint('picked', owner.current, near.flatMap(rangeAt));
+  });
+  useEffect(() => {
+    const own = owner.current;
+    return () => {
+      tint('comment', own, []);
+      tint('picked', own, []);
+    };
+  }, []);
+
+  useLayoutEffect(() => reach((anchor: PassageAnchor) => {
+    const place = drawing.note === null ? null : placePassage(anchor, drawing.note);
+    const character = place !== null && 'first' in place ? characterAt(drawing.note!.text, place.start) : null;
+    const around = scroller.current;
+    if (character === null || around === null) return;
+    const range = rangeOf(drawing.text, ...character);
+    revealRange(range, around, () => {
+      const [at, edge] = [range.getBoundingClientRect(), around.getBoundingClientRect().top];
+      return at.top >= edge && at.bottom <= edge + around.clientHeight;
+    });
+  }), [drawing, reach, scroller]);
+
+  /** What the open card says. A change the user didn't make can move its buttons under the pointer. */
+  const said = JSON.stringify(shown?.map(({ card: each, changed }) => [each, changed]) ?? null);
+  const drawnCard = useRef({ said, open, top: layout.card?.top });
+  const movedAt = useRef(-SETTLE_MS);
+  /** Until when a change is the user's own, from a button of the card. */
+  const own = useRef(0);
+  useLayoutEffect(() => {
+    const before = drawnCard.current;
+    const top = layout.card?.top;
+    if (before.open === open && shown !== undefined && Date.now() > own.current
+      && (before.said !== said || (before.top !== undefined && before.top !== top))) movedAt.current = Date.now();
+    drawnCard.current = { said, open, top };
+  });
+
+  // A push can take the button that has the focus, or the whole card. The browser sends no event then.
+  const focused = useRef(false);
+  const tile = useRef<Element | null>(null);
+  const markOf = (id: DecimalU64) => layer.current?.querySelector<HTMLElement>(`[data-comment-mark~="${id}"]`) ?? null;
+  const mark = (): HTMLElement | null => {
+    for (const id of open) {
+      const found = markOf(id);
+      if (found !== null) return found;
+    }
+    return null;
+  };
+  useLayoutEffect(() => {
+    tile.current = layer.current === null ? null : ownerOf(layer.current);
+    const { activeElement } = document;
+    if (!focused.current || (activeElement !== null && activeElement !== document.body)) return;
+    focused.current = false;
+    const next = mark();
+    if (next !== null) next.focus({ preventScroll: true });
+    else focusFallback(tile.current);
+  });
+
+  const close = (): void => {
+    mark()?.focus({ preventScroll: true });
+    setOpen([]);
+  };
+  const latest = useRef(close);
+  latest.current = close;
+  const cardOpen = shown !== undefined;
+  useEffect(() => {
+    if (!cardOpen) return undefined;
+    const elsewhere = ({ target }: Event) => {
+      if (target instanceof Element && layer.current?.contains(target) === true) return;
+      setOpen([]);
+    };
+    // After a click in the document the focus is nowhere.
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.target !== document.body || document.querySelector('[role="dialog"], [role="alertdialog"]') !== null) return;
+      event.preventDefault();
+      latest.current();
+    };
+    document.addEventListener('mousedown', elsewhere, true);
+    window.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('mousedown', elsewhere, true);
+      window.removeEventListener('keydown', escape);
+    };
+  }, [cardOpen]);
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape' || !cardOpen || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    close();
+  };
+
+  const press = (id: DecimalU64, action: CardAction): void => {
+    // The box or the list takes over from the card.
+    if (action === 'edit' || action === 'answer' || action === 'show') setOpen([]);
+    // WebKit focuses no clicked button, so the focus is nowhere.
+    else {
+      own.current = Date.now() + OWN_MS;
+      if (document.activeElement === document.body) mark()?.focus({ preventScroll: true });
+    }
+    act(id, action);
+  };
+
+  return (
+    <div
+      ref={layer}
+      className="panel-comments"
+      // Nothing to announce where there are no comments.
+      {...(groups.length > 0 && { role: 'group', 'aria-label': 'Comments on this document' })}
+      onKeyDown={onKeyDown}
+      onFocus={() => { focused.current = true; }}
+      onBlur={() => { focused.current = false; }}
+    >
+      {groups.map(({ top, on }) => {
+        const opened = isOpen(on);
+        const cards = on.map((each) => each.card);
+        const state = cards.some(({ waiting }) => waiting) ? 'asks' : cards.some(({ finished }) => !finished) ? 'open' : 'done';
+        const urgent = cards.find((each) => (state === 'asks' ? each.waiting : state === 'open' ? !each.finished : true))!;
+        return (
+          <Fragment key={cards.map(({ id }) => id).sort((a, b) => Number(a) - Number(b))[0]}>
+            <button
+              type="button"
+              className="panel-comments-mark"
+              style={{ top }}
+              data-comment-mark={cards.map(({ id }) => id).join(' ')}
+              data-state={state}
+              data-editing={cards.some(({ id }) => id === editing) ? '' : undefined}
+              aria-expanded={opened}
+              aria-label={`${cards.length === 1 ? 'Comment' : `${cards.length} comments`} on ${linesOf(on[0]!.place)}, ${urgent.label}`}
+              onClick={(event) => {
+                event.currentTarget.focus({ preventScroll: true });
+                setLayout((now) => ({ ...now, card: null }));
+                setOpen(opened ? [] : cards.map(({ id }) => id));
+              }}
+            >
+              <MarkIcon state={state} />
+              {cards.length > 1 && <span aria-hidden="true">{cards.length}</span>}
+            </button>
+            {opened && (
+              <div
+                ref={card}
+                className="panel-comments-card"
+                role="group"
+                aria-label={cards.length === 1 ? 'Comment' : `${cards.length} comments`}
+                // Hidden until it has a place, which is before the page is painted.
+                style={layout.card === null ? { visibility: 'hidden' } : { top: layout.card.top, maxHeight: layout.card.room }}
+              >
+                {on.map((each) => (
+                  <Comment key={each.card.id} placed={each} off={off}
+                    moved={() => Date.now() - movedAt.current < SETTLE_MS} act={(action) => press(each.card.id, action)} />
+                ))}
+              </div>
+            )}
+          </Fragment>
+        );
+      })}
+      {pick !== undefined && <SelectionButton drawing={drawing} layer={layer} scroller={scroller} pick={pick} />}
+    </div>
+  );
+}
+
+function Comment({ placed: { card, place, changed }, off, moved, act }: {
+  placed: PlacedPassage;
+  off: boolean;
+  moved: () => boolean;
+  act: (action: CardAction) => void;
+}) {
+  return (
+    <div className="panel-comments-comment" role="group" aria-label={`Comment on ${linesOf(place)}, ${card.label}`}
+      data-comment={card.id} data-waiting={card.waiting ? 'true' : undefined} data-finished={card.finished ? 'true' : undefined}>
+      <p className="combine-view__diff-comment-head">
+        <span>{`You · ${linesOf(place)}`}</span>
+        {changed && <span className="combine-view__diff-comment-lost">Changed since</span>}
+        <strong>{card.label}</strong>
+      </p>
+      {changed && <Quote anchor={card.anchor} />}
+      <CommentBody card={card} whole off={off} reachable moved={moved} act={act} />
+    </div>
+  );
+}
+
+function MarkIcon({ state }: { state: 'asks' | 'open' | 'done' }) {
+  return (
+    <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 14 14" fill="none"
+      stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      {state === 'done' ? <path d="m2.5 7.5 3 3 6-7" />
+        : state === 'asks' ? <path d="M4.5 5a2.5 2.5 0 1 1 3.6 2.2C7.4 7.6 7 8 7 8.8M7 11.4v.1" />
+          : <path d="M2.5 2.5h9a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H6L3 12V9.5h-.5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1Z" />}
+    </svg>
+  );
+}
+
+interface Selected {
+  start: number;
+  end: number;
+  top: number;
+  left: number;
+}
+
+/** The button under the end of a selection in the document. */
+function SelectionButton({ drawing, layer, scroller, pick }: {
+  drawing: MarkdownDrawing;
+  layer: RefObject<HTMLElement | null>;
+  scroller: RefObject<HTMLElement | null>;
+  pick: NonNullable<PassageComments['pick']>;
+}) {
+  const [selected, setSelected] = useState<Selected | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  /** The pointer is down: the selection is still being made. */
+  const pressing = useRef(false);
+  const read = useCallback((): Selected | null => {
+    const selection = document.getSelection();
+    if (pressing.current || selection === null || selection.rangeCount === 0 || selection.isCollapsed) return null;
+    const range = selection.getRangeAt(0);
+    const { root, text, note } = drawing;
+    if (!root.contains(range.startContainer) || !root.contains(range.endContainer) || note === null) return null;
+    const [start, end] = trimmed(note.text, offsetOf(text, range.startContainer, range.startOffset),
+      offsetOf(text, range.endContainer, range.endOffset));
+    const page = layer.current?.getBoundingClientRect();
+    if (start >= end || page === undefined) return null;
+    const at = boxAt(drawing, end - 1);
+    if (at === null) return null;
+    return { start, end, top: at.bottom - page.top + GAP, left: at.right - page.left };
+  }, [drawing, layer]);
+  const update = useCallback(() => {
+    const next = read();
+    setSelected((now) => (JSON.stringify(now) === JSON.stringify(next) ? now : next));
+  }, [read]);
+
+  // A new revision leaves the selection where its blocks stayed.
+  useLayoutEffect(update, [update]);
+  useEffect(() => {
+    const down = ({ target }: Event) => {
+      if (button.current?.contains(target as Node) === true) return;
+      pressing.current = true;
+    };
+    const up = () => {
+      if (!pressing.current) return;
+      pressing.current = false;
+      // A click in the selection clears it after this event.
+      setTimeout(update, 0);
+    };
+    document.addEventListener('selectionchange', update);
+    window.addEventListener('mousedown', down, true);
+    window.addEventListener('mouseup', up, true);
+    window.addEventListener('dragend', up, true);
+    window.addEventListener('blur', up);
+    return () => {
+      document.removeEventListener('selectionchange', update);
+      window.removeEventListener('mousedown', down, true);
+      window.removeEventListener('mouseup', up, true);
+      window.removeEventListener('dragend', up, true);
+      window.removeEventListener('blur', up);
+    };
+  }, [update]);
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined' || scroller.current === null) return undefined;
+    const resized = new ResizeObserver(update);
+    resized.observe(drawing.root);
+    resized.observe(scroller.current);
+    return () => resized.disconnect();
+  }, [drawing.root, scroller, update]);
+
+  // Kept inside the view, which the last line's end can be at the edge of.
+  const [size, setSize] = useState({ width: 0, height: 0, pageWidth: 0, pageHeight: 0 });
+  useLayoutEffect(() => {
+    if (selected === null || button.current === null || layer.current === null) return;
+    const next = {
+      width: button.current.offsetWidth, height: button.current.offsetHeight,
+      pageWidth: layer.current.offsetWidth, pageHeight: layer.current.offsetHeight,
+    };
+    setSize((now) => (JSON.stringify(now) === JSON.stringify(next) ? now : next));
+  }, [layer, selected]);
+  if (selected === null) return null;
+  return (
+    <button
+      ref={button}
+      type="button"
+      className="panel-comments-add"
+      style={{
+        top: Math.max(0, Math.min(selected.top, size.pageHeight - size.height)),
+        left: Math.max(0, Math.min(selected.left - size.width, size.pageWidth - size.width)),
+      }}
+      // The selection stays, and the focus where it is.
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={(event) => {
+        if (event.detail > 1) return;
+        pick(selected.start, selected.end, 'pointer');
+        document.getSelection()?.removeAllRanges();
+        setSelected(null);
+      }}
+    >
+      Comment
+    </button>
+  );
+}
