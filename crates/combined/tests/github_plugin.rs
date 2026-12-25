@@ -1544,7 +1544,6 @@ async fn github_g3_pr_detail_maps_and_bounds_export() {
             ])
         );
         assert!(detail.get("comments_total").is_none());
-        assert_eq!(detail["comments_coverage"], "All comments shown");
     }
     for (assignees, comments) in [(Value::Null, json!([])), (json!([]), Value::Null)] {
         data = base.clone();
@@ -1560,7 +1559,6 @@ async fn github_g3_pr_detail_maps_and_bounds_export() {
         );
         assert_eq!(detail["comments"], json!([]));
         assert!(detail.get("comments_total").is_none());
-        assert_eq!(detail["comments_coverage"], "All comments shown");
     }
     for (field, bad) in [
         ("number", json!(41)),
@@ -2783,7 +2781,8 @@ async fn github_issue_detail_for_another_repository() {
                     "url": DETAIL_URL, "assignees": ["octocat"], "labels": ["bug"], "updated_at": DETAIL_UPDATED
                 },
                 "body_markdown": DETAIL_BODY,
-                "comments": [detail_comment("octocat", DETAIL_UPDATED, DETAIL_BODY)]
+                "comments": [detail_comment("octocat", DETAIL_UPDATED, DETAIL_BODY)],
+                "comments_coverage": "All comments shown"
             })
         );
         assert!(result.envelope().get("as_of").is_none());
@@ -2983,6 +2982,11 @@ async fn github_issue_detail_omits_comments_at_the_compact_cap() {
         .collect::<Vec<_>>());
 
     // Make the next intact comment fit exactly with no total, but overflow with the total.
+    // A list that isn't complete carries the total in place of the coverage.
+    expected
+        .as_object_mut()
+        .unwrap()
+        .remove("comments_coverage");
     let mut with_next = expected.clone();
     with_next["comments"]
         .as_array_mut()

@@ -171,7 +171,7 @@ fn the_daemon_accepts_the_shipped_manifest() {
 
     let manifest = manifest();
     assert_eq!(manifest.name, "jira");
-    assert_eq!(manifest.release, Release::parse("2.1.1").unwrap());
+    assert_eq!(manifest.release, Release::parse("2.2.0").unwrap());
     assert_eq!(manifest.capabilities, [SIGN_IN, LOOKUP, LABEL, PR_READ]);
     let types: Vec<&str> = manifest.panels.keys().map(String::as_str).collect();
     assert_eq!(types, [DETAIL, PANEL]);
@@ -368,7 +368,7 @@ fn the_daemon_loads_the_installed_copy_from_its_store() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("2.1.1").unwrap(),
+        release: Release::parse("2.2.0").unwrap(),
         hash: hash.clone(),
         at_ms: 1,
     };
@@ -468,7 +468,7 @@ fn install() -> HostTrustSnapshot {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("2.1.1").unwrap(),
+        release: Release::parse("2.2.0").unwrap(),
         hash,
         at_ms: 1,
     };
@@ -1237,8 +1237,8 @@ async fn the_list_fills_the_shared_issue_kind_and_selects_by_ref() {
     for (release, hash, matches) in [
         ("1.0.0", installed.install.hash.as_str(), false),
         ("2.1.0", installed.install.hash.as_str(), false),
-        ("2.1.1", &"0".repeat(64), false),
-        ("2.1.1", installed.install.hash.as_str(), true),
+        ("2.2.0", &"0".repeat(64), false),
+        ("2.2.0", installed.install.hash.as_str(), true),
     ] {
         let pin = json!({"version": 1, "plugins": {"jira": {"release": release, "hash": hash}}});
         let lock = parse_plugin_lock(pin.to_string().as_bytes()).unwrap();

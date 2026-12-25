@@ -47,7 +47,8 @@
           "priority": "None"
         },
         "body_markdown": "Keep the return path after signing in",
-        "comments": []
+        "comments": [],
+        "comments_coverage": "All comments shown"
       }
     ]
   },

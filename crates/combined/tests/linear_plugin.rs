@@ -1457,7 +1457,7 @@ fn detail_resolves_shared_issue_kind() {
     let contents: Value = serde_json::from_str(result.result.as_str()).unwrap();
     assert_eq!(contents["records"][0]["issue"], listed);
     let execution = linear_execution(&mut rig, "detail");
-    assert_eq!(execution["plugin"]["release"], "1.0.1");
+    assert_eq!(execution["plugin"]["release"], "1.1.0");
     assert_eq!(
         execution["params"],
         json!({"workspace":"Acme","team":"eng"})
