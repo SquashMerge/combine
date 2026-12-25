@@ -62,7 +62,10 @@ describe('the list is read', () => {
     expect(loadFixtureSnapshot().hosts.map(({ trackerUnsent }) => trackerUnsent)).toContain(true);
     const [mini, studio] = [hostWith([item('1')], undefined, { trackerUnsent: true }), { ...hostWith([]), name: 'studio', hostId: HOST_B }];
     const view = trackerView([mini, { ...studio, trackerUnsent: true }], NOW);
-    expect(view.unsent).toEqual(["The newest list of mini couldn't be sent, so what shows may be old.", "The list of studio couldn't be sent."]);
+    expect(view.unsent).toEqual([
+      { hostId: HOST_A, text: "The newest list of mini couldn't be sent, so what shows may be old." },
+      { hostId: HOST_B, text: "The list of studio couldn't be sent." },
+    ]);
     // Nothing can be done with an old one, only looked at.
     const off = "The newest list couldn't be sent, so this may be old";
     expect(view.groups[0]?.rows[0]).toMatchObject({ session: null, actionsOff: off, offline: null, start: { off }, place: { kind: 'terminal' } });

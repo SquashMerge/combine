@@ -61,7 +61,7 @@ export interface TrackerRow {
 
 export interface TrackerView {
   /** A line for each host whose newest list couldn't be sent: what shows of it is old. */
-  unsent: string[];
+  unsent: { hostId: HostId | null; text: string }[];
   /** How many items wait for the user, on the hosts that are there: the Dock counts the same. */
   waiting: number;
   /** Without the empty ones. */
@@ -249,9 +249,10 @@ export function trackerView(
 
 const UNSENT = "The newest list couldn't be sent, so this may be old";
 
-const unsentText = ({ name, tracker = [] }: HostView): string => (tracker.length === 0
-  ? `The list of ${name} couldn't be sent.`
-  : `The newest list of ${name} couldn't be sent, so what shows may be old.`);
+const unsentText = ({ hostId, name, tracker = [] }: HostView): TrackerView['unsent'][number] => ({
+  hostId,
+  text: tracker.length === 0 ? `The list of ${name} couldn't be sent.` : `The newest list of ${name} couldn't be sent, so what shows may be old.`,
+});
 
 /** What the Tracker in a tile lists: everything, or what belongs to the space or the agent selected. */
 export type TrackerFilter = 'all' | 'space' | 'agent';
@@ -272,7 +273,11 @@ export function filterTracker(view: TrackerView, filter: TrackerFilter, { space,
     return owner !== null && owner.terminal === agent && (owner.presence === 'here' || owner.presence === 'moved');
   };
   const groups = view.groups.map((group) => ({ ...group, rows: group.rows.filter(shown) }));
-  return { ...view, groups: groups.filter((group) => group.rows.length > 0) };
+  return {
+    ...view,
+    unsent: view.unsent.filter(({ hostId }) => hostId === space.hostId),
+    groups: groups.filter((group) => group.rows.length > 0),
+  };
 }
 
 /** What the Tracker in a tile says when it lists nothing. */

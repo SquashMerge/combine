@@ -6,7 +6,9 @@
  * `SCENES` draw one state to look at, with `&light` in the light theme and `&width=420` for the rail's
  * width. `&tile` draws the scene in a tile instead, of that width, with `&filter=agent` and the like.
  * `?live=done` and the other names in `LIVE` answer a press as a daemon does, for a real mouse:
- * `window.live` has what was sent and opened. All items are made up.
+ * `window.live` has what was sent and opened. `?app=beside`, `far` and `tabs` draw the whole app with the
+ * Tracker in a tile beside others; `window.live.log` has the layout changes and the presses that reached
+ * another tile. All items are made up.
  */
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -14,15 +16,24 @@ import '../../src/shell/fonts';
 import '../../src/shell/tokens.css';
 import '../../src/shell/shell.css';
 import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
+import { defaultClientState, emptySpaceState } from '../../src/model/clientState';
 import type { HostView, TrackerItem } from '../../src/model/hosts';
+import type { LayoutNode } from '../../src/model/layout';
 import { resolveLook } from '../../src/model/look';
+import { ACTIVE_TERMINAL_TAB, TRACKER_TAB } from '../../src/model/terminalTabs';
+import { App } from '../../src/shell/App';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { SpaceRail } from '../../src/shell/SpaceRail';
 import { TrackerSection } from '../../src/shell/TrackerSection';
 import { TRACKER_TILE_STATE, TrackerTile, type TrackerTileState } from '../../src/shell/TrackerTile';
+import { fakeXtermFactory } from '../support/fakeXterm';
+import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
+import { MemoryLayoutPort, defaultLayoutSnapshot, oneTab } from '../support/memoryLayoutPort';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
+import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, agent, space, terminal } from '../support/snapshots';
 import { AGENT, MINUTE, NOW, OWNER, WIDGETS, item, startOf, trackerHost } from '../support/trackerItems';
 
@@ -337,7 +348,58 @@ function live(name: string): void {
   set(items);
 }
 
+const BUILD_HERE = terminal('term-1', 'build', 'make', 'running');
+const OTHER_SPACE = space(HOST_A, '/src/other', [terminal('term-5', 'other', 'sh', 'running')]);
+const APPS: Record<string, { root: LayoutNode; focused: string }> = (() => {
+  const tile = (id: string, ...panels: string[]): LayoutNode => ({ type: 'tile', id, panels, active: panels[0] ?? null });
+  const split = (a: LayoutNode, b: LayoutNode): LayoutNode => ({ type: 'split', dir: 'h', ratio: 0.5, a, b });
+  const beside = split(tile('t1', ACTIVE_TERMINAL_TAB), tile('t2', TRACKER_TAB));
+  return {
+    beside: { root: beside, focused: 't1' },
+    far: { root: split(beside, tile('t3', 'notes')), focused: 't3' },
+    tabs: { root: tile('t1', TRACKER_TAB, ACTIVE_TERMINAL_TAB), focused: 't1' },
+  };
+})();
+
+/** The whole app with the Tracker in a tile. A layout change is only noted, not made. */
+function app(name: string): void {
+  const { root: tree, focused } = APPS[name]!;
+  const log: string[] = [];
+  document.getElementById('result')!.hidden = true;
+  const spaces = [space(HOST_A, WIDGETS, [...TERMINALS, BUILD_HERE]), OTHER_SPACE];
+  const at = (id: string, path: string) => ({ terminal: id as never, app: 'Claude', presence: 'here' as const, space: path });
+  const by = (id: number, title: string, { space: path, ...owner }: ReturnType<typeof at>) => item(id, { title, space: path, owner });
+  const tracker = [by(1, 'From build', at('term-1', WIDGETS)), by(2, 'From other', at('term-5', OTHER_SPACE.key.path))];
+  const layout = new MemoryLayoutPort();
+  layout.onWatch = (host, path, request) => setTimeout(() => layout.push(host, {
+    ...defaultLayoutSnapshot(path), ...(path === WIDGETS ? { tabs: oneTab(tree) } : {}),
+  }, request), 10);
+  const mutate = layout.mutateLayout.bind(layout);
+  layout.mutateLayout = (...sent) => { log.push(`mutate:${sent[3].map(({ op }) => op).join('+')}`); return mutate(...sent); };
+  const state = {
+    ...defaultClientState(), lastSpace: { spaceId: WIDGETS, selectedAtMs: '5' as never },
+    spaces: { [WIDGETS]: { ...emptySpaceState(WIDGETS), focusedTile: focused, activeTerminal: AGENT } },
+  };
+  for (const type of ['mousedown', 'click', 'dblclick']) {
+    document.addEventListener(type, ({ target }) => {
+      const tile = (target as Element).closest('.tile');
+      if (tile !== null && (target as Element).closest('.tracker-tile') === null) log.push(`${type}:${tile.getAttribute('data-tile-id')}`);
+    }, true);
+  }
+  (window as unknown as { live: unknown }).live = { log };
+  root.render(
+    <App
+      port={new MemoryHostsPort({ revision: '1' as never, config: { path: '/cfg/hosts.json', error: null }, hosts: [trackerHost(tracker, { spaces })] })}
+      clientStatePort={new MemoryClientStatePort(new Map([[HOST_A, state]]))}
+      layoutPort={layout} terminalPort={new MemoryTerminalPort()} createAdapter={fakeXtermFactory().factory}
+      terminalActionPort={actions} openUrlPort={pages} panelPort={new MemoryPanelPort()} now={() => NOW}
+    />,
+  );
+}
+
 const wanted = QUERY.get('scene');
+const whole = QUERY.get('app');
 const moving = QUERY.get('live');
-if (moving !== null) live(moving);
+if (whole !== null) app(whole);
+else if (moving !== null) live(moving);
 else void (wanted === null ? checks() : scene(wanted));

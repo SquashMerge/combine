@@ -118,7 +118,7 @@ export const TrackerSection = memo(function TrackerSection({
           </button>
         </h2>
         <div ref={scroller} id={id} className="tracker-body" hidden={folded}>
-          {view.unsent.map((line) => <p key={line} className="tracker-unsent">{line}</p>)}
+          {view.unsent.map(({ hostId, text }) => <p key={hostId} className="tracker-unsent">{text}</p>)}
           <TrackerList
             view={view}
             port={port}

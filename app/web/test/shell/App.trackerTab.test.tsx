@@ -5,6 +5,7 @@ import { type ClientState, defaultClientState, emptySpaceState } from '../../src
 import type { HostView, TrackerItem } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutTab } from '../../src/model/layout';
+import { filterTracker } from '../../src/model/tracker';
 import { ACTIVE_TERMINAL_TAB, TRACKER_TAB } from '../../src/model/terminalTabs';
 import { App } from '../../src/shell/App';
 import { fakeXtermFactory } from '../support/fakeXterm';
@@ -232,6 +233,55 @@ describe('a press on the line of a row', () => {
     expect(within(tileOf('t1')).getByRole('tab').textContent).toBe('Active: build');
   });
 
+  it('also with a third tile focused, and by key', async () => {
+    const { mutations } = await mountApp(split(BESIDE, tile('t3', ['notes'])), 't3', [FROM_BUILD, MINE]);
+    await click(line('From build'));
+    expect(mutations()).toEqual([]);
+    expect(focusedTile()).toBe('t1');
+    await click(tileOf('t3'));
+    expect(focusedTile()).toBe('t3');
+    fireEvent.click(line('From claude'), { detail: 0 });
+    await act(async () => {});
+    expect(mutations()).toEqual([]);
+    expect(focusedTile()).toBe('t1');
+    expect(within(tileOf('t1')).getByRole('tab').textContent).toBe('Active: claude');
+  });
+
+  it('but a press in the rail goes by the focused tile, the tracker or not', async () => {
+    const { mutations } = await mountApp(BESIDE, 't2', [FROM_BUILD]);
+    await click(railTerminal(BUILD.id));
+    expect(mutations()[0]?.[0]).toMatchObject({ op: 'split_tile', tile: 't2' });
+  });
+
+  it('and the second half of a double click does not reach what the first one showed', async () => {
+    await mountApp(tile('t1', [TRACKER_TAB, ACTIVE_TERMINAL_TAB]), 't1', [FROM_BUILD]);
+    const got: string[] = [];
+    const types = ['mousedown', 'mouseup', 'click', 'dblclick'] as const;
+    const note = (event: MouseEvent) => got.push(event.type);
+    for (const type of types) tileOf('t1').addEventListener(type, note);
+    const send = (type: string, detail: number, target: Element = tileOf('t1').querySelector('.tile-body')!) =>
+      fireEvent(target, new MouseEvent(type, { bubbles: true, cancelable: true, detail }));
+    send('mousedown', 1, line('From build'));
+    send('mouseup', 1, line('From build'));
+    await click(line('From build'));
+    expect(list()).toBeNull();
+    got.length = 0;
+    for (const type of types) send(type, 2);
+    for (const type of ['mousedown', 'mouseup', 'click']) send(type, 3);
+    expect(got).toEqual([]);
+    // The next press, and a double click that begins there, are the terminal's.
+    for (const type of ['mousedown', 'mouseup', 'click']) send(type, 1);
+    for (const type of types) send(type, 2);
+    expect(got).toEqual(['mousedown', 'mouseup', 'click', ...types]);
+  });
+
+  it('leaves a double click in the list to it, which selects a word of a detail', async () => {
+    await mountApp(BESIDE, 't1', [{ ...MINE, detail: 'Words' }]);
+    const title = within(list()).getByRole('button', { name: 'From claude' });
+    await click(title);
+    expect(fireEvent.mouseDown(await within(list()).findByText('Words'), { detail: 2 })).toBe(true);
+  });
+
   it('and beside the tracker when no tile follows', async () => {
     const { mutations } = await mountApp(tile('t2', [TRACKER_TAB]), 't2', [FROM_BUILD]);
     await click(line('From build'));
@@ -254,6 +304,28 @@ describe('the filter follows', () => {
     expect(railCount()).toBe('3');
     choose('all');
     expect(titles()).toHaveLength(3);
+  });
+
+  it('and starts each list at its top', async () => {
+    await mountApp(BESIDE);
+    const body = list().querySelector('.tracker-body')!;
+    body.scrollTop = 40;
+    choose('space');
+    expect(body.scrollTop).toBe(0);
+    body.scrollTop = 40;
+    choose('agent');
+    expect(body.scrollTop).toBe(0);
+    body.scrollTop = 40;
+    await click(railTerminal(BUILD.id));
+    expect(body.scrollTop).toBe(0);
+  });
+
+  it('and no key meant for a row that goes', async () => {
+    const { push } = await mountApp(BESIDE);
+    act(() => within(list()).getByRole('button', { name: 'From codex' }).focus());
+    await push([MINE, OLD]);
+    expect(document.activeElement).toBe(list().querySelector('.tracker-body'));
+    expect(titles()).toHaveLength(2);
   });
 
   it('the agent selected', async () => {
@@ -291,6 +363,14 @@ describe('the filter follows', () => {
     expect(titles()).not.toContain('From codex');
     choose('all');
     expect(title().getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('the host of a list that could not be sent', () => {
+    const other = { hostId: 'other' as HostId, text: 'Theirs' };
+    const view = { unsent: [other, { hostId: HOST_A, text: 'Ours' }], waiting: 0, groups: [] };
+    const at = { space: SPACES[0]!.key, agent: null };
+    expect(filterTracker(view, 'all', at).unsent).toHaveLength(2);
+    for (const filter of ['space', 'agent'] as const) expect(filterTracker(view, filter, at).unsent.map(({ text }) => text)).toEqual(['Ours']);
   });
 
   it('says so when it lists nothing', async () => {

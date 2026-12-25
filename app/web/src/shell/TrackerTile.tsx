@@ -29,6 +29,29 @@ export interface TrackerTileState {
 
 export const TRACKER_TILE_STATE: TrackerTileState = { filter: 'all', folds: new Map() };
 
+const PRESS = ['mousedown', 'mouseup', 'click', 'dblclick'] as const;
+let watched: AbortController | null = null;
+
+/**
+ * After a press in `tile`, keeps the rest of a double click from what that press put in the tile's
+ * place: a terminal, or another space's layout. On the window, since the tile may be gone by then.
+ */
+function stopSecondHalf(tile: HTMLElement, { detail }: MouseEvent): void {
+  if (detail !== 1) return;
+  watched?.abort();
+  const own = new AbortController();
+  watched = own;
+  const each = (event: MouseEvent) => {
+    if (event.detail <= 1) {
+      if (event.type === 'mousedown') own.abort();
+    } else if (!(event.target instanceof Node) || !tile.contains(event.target)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  for (const type of PRESS) window.addEventListener(type, each, { capture: true, signal: own.signal });
+}
+
 interface TrackerTileProps {
   hosts: readonly HostView[];
   space: SpaceKey;
@@ -50,7 +73,6 @@ export const TrackerTile = memo(function TrackerTile({
   const id = useId();
   const { filter, folds } = state;
   const scroller = useRef<HTMLDivElement>(null);
-  const choice = useRef<HTMLSelectElement>(null);
   const all = useTrackerView(hosts, now, idleSince);
   const agent = selected?.id ?? null;
   const view = useMemo(() => filterTracker(all, filter, { space, agent }), [all, filter, space, agent]);
@@ -66,6 +88,7 @@ export const TrackerTile = memo(function TrackerTile({
   return (
     <div
       className="tracker-tile"
+      onClickCapture={(event) => stopSecondHalf(event.currentTarget, event.nativeEvent)}
       onClick={(event) => {
         // What the line shows takes the tile focus: this tile must not take it back.
         if (event.target instanceof Element && event.target.closest('button.tracker-line') !== null) event.stopPropagation();
@@ -75,7 +98,6 @@ export const TrackerTile = memo(function TrackerTile({
         <label htmlFor={id}>Show</label>
         <select
           id={id}
-          ref={choice}
           value={filter}
           onChange={(event) => {
             const next = event.target.value as TrackerFilter;
@@ -85,8 +107,9 @@ export const TrackerTile = memo(function TrackerTile({
           {FILTERS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
         </select>
       </div>
-      <div ref={scroller} className="tracker-body">
-        {view.unsent.map((line) => <p key={line} className="tracker-unsent">{line}</p>)}
+      {/* It takes the focus of a row that goes: a key meant for that row must not choose another filter. */}
+      <div ref={scroller} className="tracker-body" role="group" aria-label="Tracker" tabIndex={-1}>
+        {view.unsent.map(({ hostId, text }) => <p key={hostId} className="tracker-unsent">{text}</p>)}
         {view.groups.length === 0 && view.unsent.length === 0 && <p className="view-panel-status" role="status">{emptyText(filter, selected)}</p>}
         <TrackerList
           view={view}
@@ -99,7 +122,7 @@ export const TrackerTile = memo(function TrackerTile({
           folds={folds}
           onFold={(status, open) => onState((current) => ({ ...current, folds: new Map(current.folds).set(status, open) }))}
           scroller={scroller}
-          header={choice}
+          header={scroller}
         />
       </div>
     </div>
