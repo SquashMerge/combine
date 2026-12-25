@@ -72,6 +72,11 @@ pub struct PanelThread {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub hold: Option<ThreadHold>,
     pub requests: Vec<ThreadRequest>,
+    /// The program now in the bound agent's terminal when it is another than the agent's `app`,
+    /// empty when no program there names itself. `null` for the same program, and with no bound
+    /// agent or a terminal that is gone.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub other_app: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

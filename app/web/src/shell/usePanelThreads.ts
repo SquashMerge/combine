@@ -14,6 +14,7 @@ import type { DecimalU64, TermId } from '../model/ids';
 import { type LastAgents, currentLastAgent } from '../model/lastAgent';
 import {
   EMPTY_THREAD_ENTRY,
+  type PanelThread,
   type PanelThreads,
   type RowChoice,
   type ThreadAction,
@@ -23,6 +24,8 @@ import {
   type ThreadSpace,
   draftOf,
   draftTarget,
+  isUnfinished,
+  removedName,
 } from '../model/panelThreads';
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
@@ -48,6 +51,10 @@ export class ThreadStore implements ThreadControls {
   private readonly listeners = new Set<() => void>();
   private readonly sweeps = new Map<string, { hostId: string; timer: ReturnType<typeof setTimeout> }>();
   private arrivals = 0;
+  private removals = 0;
+  private calls = 0;
+  /** By panel, the newest call made: only its reply settles the entry. */
+  private readonly calling = new Map<string, number>();
   /** By space, the panels its newest full list named. */
   private readonly listed = new Map<string, ReadonlySet<string>>();
   /** The tile each thread was last drawn in; a thread drawn in the modal has none. */
@@ -80,7 +87,11 @@ export class ThreadStore implements ThreadControls {
         return [request.id, before?.seen === seen ? before : { at: Date.now(), seen }];
       }));
       this.arrivals += 1;
-      this.write(keyOf(space, event.panel), { ...held, thread: event.thread, arrival: this.arrivals, changed });
+      const key = keyOf(space, event.panel);
+      this.write(key, {
+        ...held, ...stillWanted(held, event.thread), thread: event.thread, arrival: this.arrivals, changed,
+      });
+      this.prune(key);
     } else if (event.kind === 'list') {
       const space = { hostId: event.hostId as SpaceKey['hostId'], path: event.list.space };
       this.noteList(space, event.list);
@@ -109,14 +120,38 @@ export class ThreadStore implements ThreadControls {
     const closed = this.closed.get(prefix);
     for (const { id } of list.panels) if (closed?.has(id) === true) this.keep(space, id);
     this.closed.set(prefix, new Set(list.closedPanels.map((panel) => panel.id)));
+    // A persistent panel the user closed stays listed; what was typed about it goes all the same.
+    for (const { id } of list.closedPanels) this.forgetTyped(keyOf(space, id));
     for (const panel of before ?? []) if (!named.has(panel)) this.remove(space, panel);
   }
 
-  /** A removed panel's entry goes, unless it holds text the user didn't throw away. */
+  private forgetTyped(key: string): void {
+    const entry = this.entries.get(key);
+    if (!this.dismissed.delete(key) || entry === undefined) return;
+    const { thread, arrival, changed } = entry;
+    this.write(key, { ...EMPTY_THREAD_ENTRY, thread, arrival, changed });
+    this.prune(key);
+  }
+
+  /** Lets go of an entry that says no more than none at all. */
+  private prune(key: string): void {
+    const entry = this.entries.get(key);
+    if (
+      entry !== undefined && entry.thread === null && !entry.open && !entry.expanded && !entry.gone && !entry.out
+      && entry.error === null && Object.values(entry.drafts).every((draft) => draft === '')
+    ) {
+      this.entries.delete(key);
+    }
+  }
+
+  /**
+   * A removed panel's entry goes. Text the user didn't throw away is kept under another name, so
+   * that a panel made again under the same ID starts clean.
+   */
   private remove(space: SpaceKey, panel: string): void {
     const key = keyOf(space, panel);
     const entry = this.entries.get(key);
-    if (entry === undefined || entry.gone) return;
+    if (entry === undefined) return;
     const target = draftOf(entry) !== ''
       ? draftTarget(entry)
       : Object.keys(entry.drafts).find((other) => entry.drafts[other] !== '');
@@ -126,7 +161,13 @@ export class ThreadStore implements ThreadControls {
       return;
     }
     const replyTo = target === '' ? null : (target as DecimalU64);
-    this.write(key, { ...EMPTY_THREAD_ENTRY, open: true, replyTo, drafts: { [target]: text }, gone: true });
+    this.removals += 1;
+    const kept = keyOf(space, removedName(panel, this.removals));
+    const tile = this.tiles.get(key);
+    if (tile !== undefined) this.tiles.set(kept, tile);
+    this.tiles.delete(key);
+    this.entries.delete(key);
+    this.write(kept, { ...EMPTY_THREAD_ENTRY, open: true, replyTo, drafts: { [target]: text }, gone: true });
   }
 
   drawn(space: SpaceKey, panel: string, tile: string | undefined): void {
@@ -196,6 +237,7 @@ export class ThreadStore implements ThreadControls {
       for (const [key, entry] of this.entries) {
         if (!key.startsWith(prefix) || entry.thread === null || entry.arrival > mark) continue;
         this.write(key, { ...entry, thread: null });
+        this.prune(key);
       }
     }, THREAD_SWEEP_MS);
     this.sweeps.set(prefix, { hostId: space.hostId, timer });
@@ -289,13 +331,26 @@ export class ThreadStore implements ThreadControls {
   ): Promise<boolean> {
     if (this.entry(space, panel).out) return Promise.resolve(false);
     this.change(space, panel, () => ({ out: true, error: null }));
+    const key = keyOf(space, panel);
+    const number = ++this.calls;
+    this.calling.set(key, number);
+    // Not current: the panel was removed meanwhile, or closed, and its entry is another.
+    const current = (): boolean => {
+      if (this.calling.get(key) !== number) return false;
+      this.calling.delete(key);
+      return this.entry(space, panel).out;
+    };
     return call().then(
       (stored) => {
-        this.change(space, panel, (entry) => ({ ...accepted(entry, stored), out: false }));
+        if (current()) {
+          this.change(space, panel, (entry) => ({ ...accepted(entry, stored), out: false }));
+        }
         return true;
       },
       (cause: unknown) => {
-        this.change(space, panel, () => ({ out: false, error: cause instanceof Error ? cause.message : String(cause) }));
+        if (current()) {
+          this.change(space, panel, () => ({ out: false, error: cause instanceof Error ? cause.message : String(cause) }));
+        }
         return false;
       },
     );
@@ -303,7 +358,8 @@ export class ThreadStore implements ThreadControls {
 
   private change(space: SpaceKey, panel: string, patch: (entry: ThreadEntry) => Partial<ThreadEntry>): void {
     const entry = this.entry(space, panel);
-    this.write(keyOf(space, panel), { ...entry, ...patch(entry) });
+    const next = { ...entry, ...patch(entry) };
+    this.write(keyOf(space, panel), { ...next, ...stillWanted(next, next.thread) });
   }
 
   private write(key: string, entry: ThreadEntry): void {
@@ -312,23 +368,52 @@ export class ThreadStore implements ThreadControls {
   }
 }
 
+/**
+ * Without the picks of requests gone, the drafts of finished ones, which take no answer any more,
+ * and the empty drafts of questions not asked now. An unfinished request's typed text stays: the
+ * agent may ask again.
+ */
+function stillWanted(entry: ThreadEntry, thread: PanelThread | null): Partial<ThreadEntry> {
+  // A thread that went is for the panel's removal to deal with.
+  if (thread === null) return {};
+  const ids = new Set<string>(thread.requests.map((request) => request.id));
+  const waiting = new Set<string>(
+    thread.requests.filter((request) => request.phase === 'waiting').map((request) => request.id),
+  );
+  const unfinished = new Set<string>(thread.requests.filter(isUnfinished).map((request) => request.id));
+  // The box keeps what it shows, and says the question was answered. So does a send that is out:
+  // it may be refused.
+  const shown = entry.open || entry.out ? entry.replyTo : null;
+  return {
+    rows: Object.fromEntries(Object.entries(entry.rows).filter(([id]) => ids.has(id))),
+    drafts: Object.fromEntries(Object.entries(entry.drafts)
+      .filter(([target, draft]) => target === '' || target === shown || waiting.has(target)
+        || (draft !== '' && unfinished.has(target)))),
+  };
+}
+
 type IdleSince = Map<string, { turn: DecimalU64; since: number }>;
 
-const idleKey = (hostId: string, terminal: TermId): string => `${hostId}\n${terminal}`;
+/** By backend instance too: a restarted one may give a terminal's ID, and turn, to another. */
+const idleKey = (hostId: string, instance: string | null, terminal: TermId): string =>
+  `${hostId}\n${instance}\n${terminal}`;
 
 /** Notes when each agent was first seen idle or done, over every host the snapshot lists. */
 function noteIdle(idle: IdleSince, snapshot: HostsSnapshot): void {
+  const listedNow = new Set<string>();
   for (const host of snapshot.hosts) {
     if (host.hostId === null) continue;
     for (const listed of host.spaces) {
       for (const terminal of listed.terminals) {
-        const key = idleKey(host.hostId, terminal.id);
+        const key = idleKey(host.hostId, host.backend?.instance ?? null, terminal.id);
+        listedNow.add(key);
         const agent = terminal.agent;
         if (agent === null || (agent.state !== 'idle' && agent.state !== 'done')) idle.delete(key);
         else if (idle.get(key)?.turn !== agent.turn) idle.set(key, { turn: agent.turn, since: Date.now() });
       }
     }
   }
+  for (const key of idle.keys()) if (!listedNow.has(key)) idle.delete(key);
 }
 
 const takesPrompts = (terminal: TerminalSummary): boolean =>
@@ -372,7 +457,7 @@ export function usePanelThreads(
         const terminals = host?.spaces.find((candidate) => sameSpace(candidate.key, space))?.terminals ?? [];
         return {
           terminals: terminals.map((terminal) => {
-            const since = idle.get(idleKey(space.hostId, terminal.id))?.since;
+            const since = idle.get(idleKey(space.hostId, host?.backend?.instance ?? null, terminal.id))?.since;
             return since === undefined ? terminal : { ...terminal, idleSinceMs: since };
           }),
           agents: terminals.filter(takesPrompts).map(({ id, name }) => ({ id, name })),

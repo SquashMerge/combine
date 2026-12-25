@@ -46,7 +46,7 @@ const request = (id: string, over: Partial<PanelRequest> = {}): PanelRequest => 
 });
 
 const bound = { terminal: 'term-1' as TermId, app: 'codex' };
-const thread = (requests: PanelRequest[] = [request('1')]): PanelThread => ({ agent: bound, hold: null, requests });
+const thread = (requests: PanelRequest[] = [request('1')]): PanelThread => ({ agent: bound, hold: null, otherApp: null, requests });
 
 async function mountApp({ terminals = AGENTS, lifetime = 'persistent' as PanelSummary['lifetime'] } = {}) {
   const panels = new MemoryPanelPort();
@@ -468,6 +468,90 @@ describe('the focus, when a thread leaves the screen', () => {
     expect(landed.contains(document.activeElement)).toBe(true);
     expect(document.activeElement?.getAttribute('aria-label')).toBe('Add panel');
     geometry.mockRestore();
+  });
+});
+
+describe('a panel made again under the ID of one that was removed', () => {
+  async function removeAndMakeAgain(app: Awaited<ReturnType<typeof mountApp>>) {
+    act(() => app.panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+      list: { space: ALPHA, closedPanels: [], skipped: [], error: null, panels: [summary('p2'), summary('p3')] },
+    }));
+    await act(async () => {});
+    act(() => app.panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+      list: {
+        space: ALPHA, closedPanels: [], skipped: [], error: null,
+        panels: [summary('p1'), summary('p2'), summary('p3')],
+      },
+    }));
+    await act(async () => {});
+  }
+
+  it('has a thread of its own, with the removed one’s text in a line above', async () => {
+    const app = await mountApp();
+    ask();
+    type('old draft');
+    await removeAndMakeAgain(app);
+    expect(screen.queryByText('This panel is gone.')).toBeNull();
+    expect(screen.getByTestId('removed-text')).toBeTruthy();
+    ask();
+    expect(field().value).toBe('');
+    expect(field().readOnly).toBe(false);
+    fireEvent.click(within(screen.getByTestId('removed-text')).getByRole('button', { name: 'Discard' }));
+    expect(screen.queryByTestId('removed-text')).toBeNull();
+    expect(box()).not.toBeNull();
+  });
+
+  it('closes the removed one’s text in the modal and then shows the new panel', async () => {
+    const app = await mountApp();
+    await app.records(['r9']);
+    const dialog = () => screen.getByRole('dialog');
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Ask' }));
+    type('old draft');
+    await app.records([]);
+    await app.records(['r9']);
+    expect(dialog().textContent).toContain('This panel is gone.');
+    expect(field().value).toBe('old draft');
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Close' }));
+    await act(async () => {});
+    expect(dialog().textContent).not.toContain('This panel is gone.');
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Ask' }));
+    expect(field().value).toBe('');
+    expect(field().readOnly).toBe(false);
+  });
+
+  it('moves the focus to the tab when the kept text’s line has it and goes', async () => {
+    const app = await mountApp();
+    ask();
+    type('old draft');
+    await removeAndMakeAgain(app);
+    const copy = within(screen.getByTestId('removed-text')).getByRole('button', { name: 'Copy text' });
+    act(() => copy.focus());
+    await panelTab('p2');
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'p2' }));
+  });
+
+  it('drops what was typed when the user closes it as a persistent panel', async () => {
+    const app = await mountApp();
+    ask();
+    type('my draft');
+    fireEvent.click(screen.getByRole('button', { name: 'Close panel p1' }), { detail: 1 });
+    const question = screen.queryByRole('alertdialog');
+    if (question !== null) fireEvent.click(within(question).getByRole('button', { name: 'Close' }));
+    await act(async () => {});
+    const list = (open: string[], closed: string[]) => act(() => app.panels.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+      list: {
+        space: ALPHA, skipped: [], error: null, panels: open.map((id) => summary(id)),
+        closedPanels: closed.map((id) => ({ id, title: id, renderer: 'markdown' as const })),
+      },
+    }));
+    list(['p2', 'p3'], ['p1']);
+    list(['p1', 'p2', 'p3'], []);
+    await act(async () => {});
+    await panelTab('p1');
+    expect(box()).toBeNull();
   });
 });
 

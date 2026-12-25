@@ -16,13 +16,14 @@ use tauri::State;
 use super::panels::IpcPanelsEvent;
 use crate::hosts::model::{DecimalU64, ExpectedSession};
 use crate::hosts::service::HostsService;
-use crate::hosts::text::display_text;
+use crate::hosts::text::{display_text, is_blank};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcPanelThread {
     pub agent: Option<IpcThreadAgent>,
     pub hold: Option<ThreadHold>,
+    pub other_app: Option<String>,
     pub requests: Vec<IpcThreadRequest>,
 }
 
@@ -67,11 +68,20 @@ pub enum IpcThreadMessage {
     },
 }
 
+/// A terminal that reports no program leaves the name empty: the webview has words of its own.
+fn program(app: &str) -> String {
+    if is_blank(app) {
+        String::new()
+    } else {
+        display_text(app)
+    }
+}
+
 impl From<ThreadAgent> for IpcThreadAgent {
     fn from(agent: ThreadAgent) -> Self {
         IpcThreadAgent {
             terminal: agent.terminal,
-            app: display_text(&agent.app),
+            app: program(&agent.app),
         }
     }
 }
@@ -125,6 +135,7 @@ impl From<PanelThread> for IpcPanelThread {
         IpcPanelThread {
             agent: thread.agent.map(Into::into),
             hold: thread.hold,
+            other_app: thread.other_app.as_deref().map(program),
             requests: thread.requests.into_iter().map(Into::into).collect(),
         }
     }
@@ -253,6 +264,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_blank_app_name_stays_empty() {
+        for app in ["", " \n\u{200E}"] {
+            let shown = IpcThreadAgent::from(ThreadAgent {
+                terminal: TermId("hc:t8".into()),
+                app: app.into(),
+            });
+            assert_eq!(shown.app, "", "{app:?}");
+            // Another program without a name is still another: `""`, not `null`.
+            let thread = PanelThread {
+                other_app: Some(app.into()),
+                ..sample_thread()
+            };
+            assert_eq!(IpcPanelThread::from(thread).other_app.as_deref(), Some(""));
+        }
+    }
+
     fn push(thread: Option<PanelThread>) -> PanelThreadPush {
         PanelThreadPush {
             space: "/work".into(),
@@ -265,6 +293,7 @@ mod tests {
         PanelThread {
             agent: Some(agent()),
             hold: Some(ThreadHold::Blocked),
+            other_app: None,
             requests: vec![ThreadRequest {
                 id: 9_007_199_254_740_993,
                 origin: ThreadOrigin::User,

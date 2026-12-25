@@ -8,6 +8,7 @@ import {
   type ThreadMessage,
   type ThreadPhase,
   type ThreadTerminal,
+  parsePanelThread,
   requestView,
 } from '../../src/model/panelThreads';
 
@@ -27,7 +28,7 @@ function request(phase: ThreadPhase, messages: ThreadMessage[], patch: Partial<P
 }
 
 function thread(hold: HoldReason | null = null, bound: PanelThread['agent'] = AGENT): PanelThread {
-  return { agent: bound, hold, requests: [] };
+  return { agent: bound, hold, otherApp: null, requests: [] };
 }
 
 type State = NonNullable<ThreadTerminal['agent']>['state'];
@@ -219,4 +220,11 @@ it('names each button\'s action', () => {
   expect(actions(request('waiting', [user('sent'), agent('question', 'Which?')]))).toEqual(['answer', 'close']);
   expect(actions(request('open', [user('queued')]), 'old')).toEqual(['send', 'close']);
   expect(actions(request('open', [user('unsure')]))).toEqual(['send_again', 'close']);
+});
+
+it('reads the program that runs where the agent was', () => {
+  const read = (otherApp: unknown) => parsePanelThread({ agent: null, hold: null, otherApp, requests: [] }).otherApp;
+  expect([read(null), read(''), read('claude-code')]).toEqual([null, '', 'claude-code']);
+  expect(() => read(undefined)).toThrow();
+  expect(() => read(1)).toThrow();
 });

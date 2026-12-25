@@ -389,7 +389,7 @@ describe('RecordsModal requests', () => {
     const push = (requests: PanelRequest[]) =>
       act(() => store.receive({
         kind: 'thread', hostId: HOST, nativeSession: '1' as DecimalU64, space: '/work', panel: 'rec',
-        thread: { agent: null, hold: null, requests },
+        thread: { agent: null, hold: null, otherApp: null, requests },
       }));
     return { outside, onClose, push, unmount: () => { view.unmount(); outside.remove(); } };
   }

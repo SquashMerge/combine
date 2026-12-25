@@ -32,6 +32,7 @@ import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
 import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
 import { type ShellThreads, sendHint } from './usePanelThreads';
+import { panelOfName } from '../model/panelThreads';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
 
@@ -417,7 +418,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   const kept = gonePanel !== '' && threads !== undefined && space !== null
     ? { threads, space, panel: gonePanel }
     : null;
-  const aside = kept !== null && kept.panel !== active && shownBusy ? kept : null;
+  // Above the live thread while that one is busy, or is of a panel made again under the same ID.
+  const again = kept !== null && active === panelOfName(kept.panel) && panelEntry(list, active).kind === 'listed';
+  const aside = kept !== null && (shownBusy || again) ? kept : null;
   const drawn = aside === null ? (kept ?? threaded) : threaded;
   const source = drag.drag?.source;
   const tileDragged = source?.kind === 'tile' && source.tile === node.id;
@@ -429,7 +432,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
       return;
     }
     // The thread under the panel goes with it; the tab takes what had the focus there.
-    if (event.currentTarget.closest('.tile')?.querySelector('.request-thread')?.contains(document.activeElement) === true) {
+    const under = event.currentTarget.closest('.tile')?.querySelectorAll('.request-thread, .request-removed') ?? [];
+    if ([...under].some((part) => part.contains(document.activeElement))) {
       event.currentTarget.focus();
     }
     onSelectTab(node.id, panel);
@@ -655,10 +659,11 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
       {aside !== null && <RemovedText {...aside} />}
       {drawn !== null && (
         <RequestThread
-          key={`${spaceKeyId(drawn.space)}/${drawn.panel}`}
+          // One thread for a panel and for the text left of it, so that the box keeps the focus.
+          key={`${spaceKeyId(drawn.space)}/${panelOfName(drawn.panel)}`}
           {...drawn}
           tile={node.id}
-          title={tabLabel(list, drawn.panel)}
+          title={tabLabel(list, panelOfName(drawn.panel))}
           sendHint={sendHint()}
           offline={offlineTitle ?? (panels?.connected === false ? 'Reconnecting' : null)}
         />

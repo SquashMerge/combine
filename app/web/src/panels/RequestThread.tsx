@@ -1,13 +1,14 @@
 /**
- * A panel's request thread (#378): one line that says how the newest request stands, the list
- * behind it and the box that asks. Nothing here opens or takes the focus but by the user's click.
- * What the user and the agent wrote is drawn as plain text, never as markup.
+ * A panel's request thread (#378): one line that says how the request that needs the user most
+ * stands, the list behind it and the box that asks. Nothing here opens or takes the focus but by
+ * the user's click. What the user and the agent wrote is drawn as plain text, never as markup.
  */
 import {
   Fragment,
   type KeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useReducer,
   useRef,
@@ -62,15 +63,22 @@ const bytes = (text: string): number => new TextEncoder().encode(text).length;
 
 /** Where a panel's pick starts: the bound agent, else the last-focused one, else none. */
 function startingChoice(thread: PanelThread | null, space: ThreadSpace): ThreadChoice {
+  const { instance } = space;
   const bound = thread?.agent?.terminal ?? null;
-  const wanted = bound ?? space.lastAgent;
-  const terminal = space.agents.some((agent) => agent.id === wanted) ? wanted : null;
-  return { terminal, instance: space.instance };
+  // Another program where the agent was: no other one is offered in its place, the user picks.
+  if (thread !== null && thread.otherApp !== null && bound !== null) return { terminal: bound, seen: null, instance };
+  const there = (wanted: TermId | null) => space.agents.find((agent) => agent.id === wanted)?.id;
+  return { terminal: there(bound) ?? there(space.lastAgent) ?? null, seen: null, instance };
 }
 
 /** The picked terminal if it can still be sent to, `null` for none, `undefined` if it has gone. */
-function picked(choice: ThreadChoice | null, space: ThreadSpace): TermId | null | undefined {
+function picked(
+  choice: ThreadChoice | null, space: ThreadSpace, thread: PanelThread | null,
+): TermId | null | undefined {
   if (choice === null || choice.terminal === null) return null;
+  // Picked before the user was told of the program that runs there now.
+  if (thread !== null && thread.otherApp !== null && choice.terminal === thread.agent?.terminal
+    && choice.seen !== thread.otherApp) return undefined;
   const there = choice.instance === space.instance && space.agents.some((agent) => agent.id === choice.terminal);
   return there ? choice.terminal : undefined;
 }
@@ -143,10 +151,12 @@ interface AgentSelectProps {
   /** The label of the entry that names no terminal, or `null` when there is none. */
   none: string | null;
   disabled: boolean;
+  /** The thread's `otherApp`, which a pick is made knowing. */
+  seen: string | null;
   onChoose: (choice: ThreadChoice) => void;
 }
 
-function AgentSelect({ space, value, none, disabled, onChoose }: AgentSelectProps) {
+function AgentSelect({ space, value, none, disabled, seen, onChoose }: AgentSelectProps) {
   const shown = value === undefined || (value === null && none === null) ? CHOOSE : (value ?? NONE);
   return (
     <select
@@ -156,7 +166,7 @@ function AgentSelect({ space, value, none, disabled, onChoose }: AgentSelectProp
       disabled={disabled}
       onChange={(event) => {
         const terminal = event.target.value === NONE ? null : (event.target.value as TermId);
-        onChoose({ terminal, instance: space.instance });
+        onChoose({ terminal, seen, instance: space.instance });
       }}
     >
       {shown === CHOOSE && <option value={CHOOSE} disabled>Choose an agent</option>}
@@ -168,6 +178,8 @@ function AgentSelect({ space, value, none, disabled, onChoose }: AgentSelectProp
   );
 }
 
+const alsoSends = (waiting: number): string => `Also sends ${waiting} waiting ${waiting === 1 ? 'request' : 'requests'}`;
+
 interface Shown {
   request: PanelRequest;
   view: RequestView;
@@ -176,11 +188,12 @@ interface Shown {
 /** The request the closed thread speaks for: the most urgent unfinished one, else the last finished. */
 function summaryOf(shown: readonly Shown[]): { first: Shown | undefined; more: number } {
   const unfinished = shown.filter(({ request }) => isUnfinished(request));
+  // Requests come oldest first: reversed, a tie goes to the newer.
   if (unfinished.length === 0) {
-    const [last] = [...shown].sort((a, b) => b.request.updatedMs - a.request.updatedMs);
+    const [last] = [...shown].reverse().sort((a, b) => b.request.updatedMs - a.request.updatedMs);
     return { first: last, more: 0 };
   }
-  const [first] = [...unfinished].sort(
+  const [first] = [...unfinished].reverse().sort(
     (a, b) => a.view.urgency - b.view.urgency || b.request.createdMs - a.request.createdMs,
   );
   return { first, more: unfinished.length - 1 };
@@ -239,7 +252,7 @@ function placesOf(list: Element): Map<string, string> {
  * terminal it went to now runs something else.
  */
 const needsPick = (view: RequestView, thread: PanelThread): boolean =>
-  thread.hold === 'other_program' || !view.buttons.some((button) => button.action === 'send');
+  thread.hold === 'other_program' || thread.otherApp !== null || !view.buttons.some((button) => button.action === 'send');
 
 /**
  * Before the row's buttons go or change, the focus leaves them: after a drop to the next row's Drop,
@@ -261,9 +274,14 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
   const choice = entry.rows[request.id];
   const value = choice === undefined || (needsPick(view, thread) && !choice.byUser)
     ? undefined
-    : (picked(choice, space) ?? undefined);
+    : (picked(choice, space, thread) ?? undefined);
   const off = view.disabled || entry.out;
   const last = request.messages.at(-1)?.text;
+  const alsoId = useId();
+  // A send releases every queued message of the thread, not only this row's.
+  const others = waitingRequests(thread.requests.filter((other) => other.id !== request.id));
+  const sending = view.buttons.some((button) => button.action === 'send' || button.action === 'send_again');
+  const also = others > 0 && sending && (view.agentSelect ? value : bound) !== undefined ? alsoSends(others) : null;
   return (
     <li ref={row} className="request-row" data-request={request.id} data-testid="thread-request">
       {request.messages.map((message, index) => (
@@ -290,6 +308,7 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
                 data-button={`${request.id}:${button.action}`}
                 className={button.action === 'close' ? 'request-close' : undefined}
                 aria-disabled={blocked ? 'true' : undefined}
+                aria-describedby={sends && also !== null ? alsoId : undefined}
                 title={view.disabled ? (view.note ?? undefined) : button.action === 'close' ? "The agent isn't stopped" : undefined}
                 onKeyDown={(event) => {
                   // A held key presses once.
@@ -319,6 +338,7 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
                   value={value}
                   none={null}
                   disabled={off}
+                  seen={thread.otherApp}
                   onChoose={(chosen) => onChoose({ ...chosen, byUser: true })}
                 />
               </Fragment>
@@ -326,6 +346,7 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
           })}
         </div>
       )}
+      {also !== null && <p id={alsoId} className="request-note">{also}</p>}
     </li>
   );
 }
@@ -368,11 +389,13 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
     store.focused(space, panel);
   }, [entry.wantsFocus, panel, space, store]);
 
-  const terminal = picked(entry.choice, offered);
+  const terminal = picked(entry.choice, offered, thread);
   const bound = thread?.agent ?? null;
+  // With another program there, the bound one is named no more.
+  const named = thread !== null && thread.otherApp === null;
   const none = bound === null
     ? 'No agent yet'
-    : offered.agents.some((agent) => agent.id === bound.terminal) ? null : `${appName(bound)} (gone)`;
+    : !named || offered.agents.some((agent) => agent.id === bound.terminal) ? null : `${appName(bound)} (gone)`;
   const chosen = terminal !== undefined && (terminal !== null || none !== null);
   const question = replyTo === null ? undefined : thread?.requests.find((request) => request.id === replyTo);
   const answered = replyTo !== null && question?.phase !== 'waiting';
@@ -429,6 +452,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
               value={terminal}
               none={none}
               disabled={out}
+              seen={thread?.otherApp ?? null}
               onChoose={(choice) => store.choose(space, panel, choice)}
             />
             <button
@@ -448,9 +472,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
           </div>
           {terminal === null && none !== null && <p className="request-note">The request waits until an agent is chosen.</p>}
           {typeof terminal === 'string' && waiting > 0 && (
-            <p className="request-note">
-              Also sends {waiting} waiting {waiting === 1 ? 'request' : 'requests'}
-            </p>
+            <p className="request-note">{alsoSends(waiting)}</p>
           )}
           {answered && <p className="request-note">That question was already answered.</p>}
           {tooLong && <p className="request-error">Too long: at most {REQUEST_MAX_BYTES} bytes.</p>}
@@ -555,6 +577,25 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   const own = useRef(new Map<string, { until: number }>());
   const places = useRef<Map<string, string> | null>(null);
   const movedAt = useRef(new Map<string, number>());
+  /** Where the buttons were when last looked at. */
+  const lastPlaces = useRef<Map<string, string> | null>(null);
+  /** Looks at the buttons again; with `mark`, one found elsewhere was moved under the pointer. */
+  const measure = useCallback((mark: boolean): void => {
+    const before = lastPlaces.current;
+    const now = list.current === null ? null : placesOf(list.current);
+    lastPlaces.current = now;
+    if (!mark || before === null || now === null) return;
+    for (const [button, place] of now) {
+      const was = before.get(button);
+      if (was !== undefined && was !== place) movedAt.current.set(button, Date.now());
+    }
+  }, []);
+  // What only the user changes here, and may move the buttons.
+  const userState = JSON.stringify([
+    open, expanded, entry.replyTo, entry.choice, entry.drafts, entry.order,
+    Object.values(entry.rows).map((row) => (row.byUser ? row.terminal : null)),
+  ]);
+  const drawnUserState = useRef(userState);
   // The user's new request, where the reply beats the push that draws it.
   const sentId = entry.scrollTo;
   if (sentId !== null && !drawnRows.current.has(sentId) && !own.current.has(sentId)) {
@@ -579,11 +620,25 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     for (const id of changed) own.current.delete(id);
     const before = places.current;
     places.current = null;
-    if (before === null || list.current === null) return;
-    for (const [button, place] of placesOf(list.current)) {
-      if (before.get(button) !== place) movedAt.current.set(button, Date.now());
+    if (before !== null && list.current !== null) {
+      for (const [button, place] of placesOf(list.current)) {
+        if (before.get(button) !== place) movedAt.current.set(button, Date.now());
+      }
     }
+    // With the rows as they were, something else moved them: the panel above grew, or a line came.
+    measure(before === null && changed.length === 0 && drawnUserState.current === userState);
+    drawnUserState.current = userState;
   });
+  // The panel around the thread can change size with no redraw here.
+  useEffect(() => {
+    const owner = section.current === null ? null : ownerOf(section.current);
+    if (!expanded || owner === null || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => measure(true));
+    for (const element of [owner, ...owner.querySelectorAll(':scope > *, .records-modal-body > *')]) {
+      observer.observe(element);
+    }
+    return () => observer.disconnect();
+  }, [expanded, measure]);
   const justMoved = (button: string): boolean => Date.now() - (movedAt.current.get(button) ?? -SETTLE_MS) < SETTLE_MS;
 
   // What had the focus in the box left with it: the user closed it, or sent the answer.
@@ -652,7 +707,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
         </div>
       )}
       {expanded && thread !== null && (
-        <ul ref={list} className="request-list" aria-label="Requests">
+        <ul ref={list} className="request-list" aria-label="Requests" onScroll={() => measure(false)}>
           {rows.map(({ request, view }) => (
             <Row
               key={request.id}

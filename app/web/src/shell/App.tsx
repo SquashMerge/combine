@@ -76,7 +76,7 @@ import {
 } from '../model/layoutTabs';
 import { type LayoutTabMarks, NO_TAB_MARKS, markedTabs, nextTabMarks, withoutTabMarks } from '../model/layoutTabMarks';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
-import { isUnfinished } from '../model/panelThreads';
+import { isUnfinished, panelOfName } from '../model/panelThreads';
 import { type DetailScope, type DetailView, type PanelSummary, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
 import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
@@ -335,7 +335,7 @@ const subscribeToNoThreads = (): (() => void) => () => undefined;
 
 /** Stands for a removed panel in the modal that keeps its text. */
 const goneStub = (id: string): PanelSummary => ({
-  id, title: null, renderer: 'records', revision: '1' as DecimalU64, state: 'removed', error: null, createdBy: null,
+  id, title: panelOfName(id), renderer: 'records', revision: '1' as DecimalU64, state: 'removed', error: null, createdBy: null,
   lifetime: 'scratch',
 });
 
@@ -647,9 +647,9 @@ export function App({
   const [announcement, setAnnouncement] = useState<{ space: string; text: string } | null>(null);
   // The spaces with a tab move sent and unanswered: a second would be planned on the old order.
   const movingTab = useRef(new Set<string>());
-  // When each space's scratch records panel first waited for the modal, so the newest opens first.
   // By space, the panel the records modal last showed.
   const modalHeld = useRef(new Map<string, PanelSummary>());
+  // When each space's scratch records panel first waited for the modal, so the newest opens first.
   const firstSeen = useRef(new Map<string, FirstSeen>());
   // Each time a panel starts waiting for the records modal it gets a new number, keyed by
   // `<space>/<panel>`, which it keeps until it leaves the list or is removed. A failure is shown only
@@ -2694,14 +2694,14 @@ export function App({
   const heldState = (): string => {
     if (threads === undefined || selected === null || heldPanel === undefined) return '';
     const entry = threads.store.entry(selected, heldPanel.id);
-    return entry.open ? `${entry.gone}:${draftOf(entry) !== ''}` : '';
+    return entry.open ? String(draftOf(entry) !== '') : '';
   };
   const held = useSyncExternalStore(threads?.store.subscribe ?? subscribeToNoThreads, heldState);
   const heldQueued = held === '' ? undefined : modalQueue.find((panel) => panel.id === heldPanel?.id);
-  const modalGone = heldPanel !== undefined && heldQueued === undefined && held !== '' && held.endsWith(':true')
-    && (held === 'true:true' || (layout.panels?.authoritative === true && panelList !== null
-      && !panelList.panels.some((panel) => panel.id === heldPanel.id && panel.state !== 'removed')
-      && !panelList.closedPanels.some((panel) => panel.id === heldPanel.id)));
+  const modalGone = heldPanel !== undefined && heldQueued === undefined && held === 'true'
+    && layout.panels?.authoritative === true && panelList !== null
+    && !panelList.panels.some((panel) => panel.id === heldPanel.id && panel.state !== 'removed')
+    && !panelList.closedPanels.some((panel) => panel.id === heldPanel.id);
   // Text kept for a removed panel that no tile can show any more gets the modal too.
   const tileIds = new Set(shownLayout === null ? [] : [...allTiles(shownLayout.tabs).keys()]);
   const homeless = useSyncExternalStore(threads?.store.subscribe ?? subscribeToNoThreads, () =>
@@ -2710,7 +2710,9 @@ export function App({
   const nextBusy = useSyncExternalStore(threads?.store.subscribe ?? subscribeToNoThreads, () =>
     selected !== null && modalQueue[0] !== undefined && (threads?.store.busy(selected, modalQueue[0].id) ?? false));
   const goneSummary = modalGone ? heldPanel : homeless === '' || nextBusy ? undefined : (
-    heldPanel?.id === homeless ? heldPanel : goneStub(homeless));
+    heldPanel?.id === panelOfName(homeless)
+      ? { ...heldPanel, id: homeless, title: heldPanel.title ?? heldPanel.id }
+      : goneStub(homeless));
   const modalFree = panelPort !== undefined && selected !== null && modalLive
     && managementView === null && pluginsView === null && shownEndQuestion?.recovery === undefined;
   const recordsCandidate = modalFree ? (heldQueued ?? goneSummary ?? modalQueue[0] ?? null) : null;
@@ -3213,7 +3215,8 @@ export function App({
       )}
       {modalPanel !== null && selected !== null && panelPort !== undefined && (
         <RecordsModal
-          key={`${spaceKeyId(selected)}/${modalPanel.id}`}
+          // One modal for a panel and for the text left of it, so that the box keeps the focus.
+          key={`${spaceKeyId(selected)}/${panelOfName(modalPanel.id)}`}
           gone={goneShown}
           removed={goneShown || homeless === '' ? null : homeless}
           hostId={selected.hostId}
