@@ -9,7 +9,7 @@ description: Show Mermaid diagrams and Markdown notes as Combine panels next to 
 Most panels are tabs beside this terminal in the Combine app. A panel belongs to this terminal's space, which is fixed when the MCP connection opens. Three renderers take static input:
 
 - `mermaid`: Mermaid 12.1.0 syntax, checked by Pele 1.13.0, the renderer the app uses.
-- `markdown`: CommonMark without raw HTML.
+- `markdown`: CommonMark without raw HTML. A fence with the language `mermaid` is drawn as a diagram.
 - `records`: records you pass in, drawn as a table, a log or a chart for supported types. It opens in a window over the app rather than in a tab: see Show records.
 
 A plugin panel runs a loader instead of taking static content, and the built-in Events panel shows space events. See `skill://combine/plugins/SKILL.md`.
@@ -31,6 +31,14 @@ After the user said where:
 show_diagram {"source": "flowchart TD\n  A[Start] --> B[Done]", "title": "Flow", "placement": "main"}
 update_panel {"panel": "panel-1", "content": "flowchart TD\n  A[Start] --> B[Finish]"}
 ```
+
+## Diagrams in a Markdown panel
+
+After `create_panel`, `update_panel` or `show_file`, the answer for a document with `mermaid` fences has `diagrams`, such as `{"checked": 3, "of": 3, "failed": [{"line": 14, "code": "syntax", "message": "Expecting 'SQE', got 'NEWLINE'"}]}`.
+
+- The panel is `validated` all the same. A fence in `failed` is shown as code, so fix its source: with `update_panel`, or in the file, then call `show_file` again.
+- `line` is the document's. `failed` names at most 10. When `checked` is less than `of`, the rest wasn't checked.
+- One diagram can have 20,000 bytes of source and 500 edges, and a document 50 diagrams with 100,000 bytes together. Give a larger one a Mermaid panel of its own.
 
 ## Show a project file
 

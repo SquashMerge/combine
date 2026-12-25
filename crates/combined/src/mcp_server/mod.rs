@@ -21,6 +21,7 @@ mod cancel;
 mod era;
 mod events;
 mod jsonrpc;
+mod note_diagrams;
 mod resources;
 mod skills;
 mod stamp;

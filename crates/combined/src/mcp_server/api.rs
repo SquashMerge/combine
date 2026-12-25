@@ -1,6 +1,6 @@
 //! The panel API as the tools call it.
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use combine_protocol::{DroppedNotice, TermId};
 
@@ -14,7 +14,9 @@ use crate::core::{
     TopicList, TrackerCall, TrackerRefusal,
 };
 use crate::model::{EventCursor, KindRef, SpaceLayout};
-use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
+use crate::ports::{
+    BlockCheck, BlockReply, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog,
+};
 
 /// One `respond` call, as the panel API takes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +80,14 @@ pub trait PanelApi {
     fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError>;
     fn remove(&self, id: &str) -> Result<PanelView, PanelApiError>;
     fn status(&self, id: &str) -> Result<PanelView, PanelApiError>;
+    /// The panel and its source, both of one revision.
+    fn content(&self, _id: &str) -> Result<(PanelView, String), PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// Checks one Mermaid block of a Markdown panel. An API with no diagram check hangs up.
+    fn check_block(&self, _block: BlockCheck) -> BlockReply {
+        mpsc::channel().1
+    }
     /// A coherent status read, including revision, evaluation and selected run facts.
     fn selected_status(
         &self,

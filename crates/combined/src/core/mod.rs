@@ -21,6 +21,7 @@ mod layout_sync;
 mod log;
 mod machine;
 mod names;
+mod note_diagrams;
 mod ownership;
 mod panel_file;
 mod panel_store;
@@ -126,6 +127,10 @@ pub use machine::{Core, OwnershipState};
 pub use names::{
     folder_name, group_space_name, plain_name, terminal_name, NAME_LABEL, NAME_LABEL_MAX_BYTES,
     NAME_MAX_CHARS,
+};
+pub use note_diagrams::{
+    mermaid_blocks, one_line_message, MermaidBlock, NoteDiagramLimits, BLOCK_SOURCE_REFUSED,
+    DIAGRAMS_REFUSED, NOTE_DIAGRAM_LIMITS, NOTE_SOURCE_REFUSED, NOTE_SVG_REFUSED,
 };
 pub use ownership::{OwnershipChange, TerminalOwnership};
 pub use panel_file::{

@@ -4417,6 +4417,7 @@ impl Server {
             inbox: self.inbox_tx.clone(),
             audit: Arc::clone(&self.audit),
             loader: Arc::clone(&self.loader_engine),
+            diagram_check: Arc::clone(&self.diagram_check),
             wall: Arc::clone(&self.wall),
             options: McpOptions {
                 wait: self.options.mcp_wait,

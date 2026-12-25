@@ -6,6 +6,12 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
+**Changes from rev TBD (#501, D3: what an agent hears about the diagrams in a note):**
+
+- **`diagrams` in the answer.** After `create_panel`, `update_panel` or `show_file` on a Markdown panel with `mermaid` fences, the tool's answer says how many of them the daemon checked and which can't be drawn, with the document's line and Pele's message in one line (Agent integration, "Diagrams in a Markdown panel"). The note itself is `validated` at once, as before, and store, state and wire are unchanged.
+- **The limits of a diagram in a document** are smaller than a Mermaid panel's, and the same in the app and the daemon.
+- **A panel goes first.** A note's diagrams are checked one at a time, for at most 1 s each, and only when no Mermaid panel waits for a check.
+
 **Changes from rev 182 (#381: the Tracker):**
 
 - **The Tracker** in the rail lists what the user's agents need from them, over every host: read an item, go to its agent, open its links, and press Start, Done or Reopen. An item that arrives takes no focus and moves nothing under the pointer (Navigation, Tracker).
@@ -4127,6 +4133,32 @@ A tool error has `isError: true` and the text `{ "error": { "code", "message" } 
 `create_panel`, `update_panel`, `show_diagram` and `show_file` read the panel again as soon as the store answers, then every 50 ms for up to about 5 s (`ServeOptions.mcp_wait`), and answer the first state that isn't `validating`, or `validating` when the time is up. If the panel has moved on to a newer revision, the answer is that revision with `superseded: true`. The wait runs on the channel's thread; every panel call still runs in the server loop.
 
 Before that, a create over a layout the daemon hasn't read yet waits for the read: the channel's thread repeats the refused call every 50 ms for up to 5 s, which is safe since nothing was made, then fails with `space_loading`. A channel that closed meanwhile gets no reply.
+
+**Diagrams in a Markdown panel (#501)**
+
+When `create_panel`, `update_panel` or `show_file` has its answer for a Markdown panel, the channel's thread reads the panel's text together with its revision and checks the Mermaid blocks in it, within what is left of the wait. The answer names that revision, with `superseded: true` when it isn't the call's own. It gets `diagrams` when the document has such a block:
+
+```
+"diagrams": {"checked": 3, "of": 3, "failed": [{"line": 14, "code": "syntax", "message": "Expecting 'SQE', got 'NEWLINE'"}]}
+```
+
+- `line` is the document's: the error's, or the opening fence's when Pele gives none. `message` is what Pele says after the source it quotes, in one line and without the line number it counts from the block's start. `code` is a failed diagram's (Feedback). At most the first 10 failures are named.
+- It only advises. The note is `validated` whatever is in it, a call never fails for it, and `panel_status` has no `diagrams`. After a followed file changed, `show_file` again answers for the open panel.
+- `checked` counts the blocks with a verdict. It is below `of` when the time ran out, a check was stopped for want of time or memory, or the document is over a limit. An engine that isn't running leaves `diagrams` out.
+- **The blocks** are fences of backticks or tildes whose language is `mermaid` in any case, also in lists and quotes, found by a line scanner in `core/note_diagrams.rs`. A rare mistake of it costs one wrong hint.
+- **The limits** of a diagram in a document are in `app/web/test/fixtures/note-diagram-limits.json`, which the app and the daemon are both tested against:
+
+| Limit | Value |
+| --- | --- |
+| Source of one block | 20,000 bytes |
+| Edges of one block | 500 |
+| SVG of one block | 500,000 characters |
+| Blocks per document | 50 |
+| Source of a document's blocks | 100,000 bytes |
+| SVG of a document's blocks | 4,000,000 characters |
+
+  Blocks count in document order. One over its own source limit is a failure (`too_large`), isn't counted towards the document's source, and the next one is still checked. The first block past a limit of the document is named in `failed` with `limit` and which limit, isn't in `checked`, and ends the check, so none after it is checked.
+- **Mermaid panels go first.** A note has one block at a time in the diagram check's queue, any waiting check of a panel is taken before it, and a block is stopped after 1 s. So a note keeps a panel waiting for one block at most.
 
 **Idempotency (D11)**
 

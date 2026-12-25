@@ -19,6 +19,7 @@ use super::era::{Caching, Era};
 use super::jsonrpc::{
     clip, error_reply, fits, present, quoted, result_reply, INTERNAL_ERROR, SERDE_TEXT_MAX,
 };
+use super::note_diagrams::{check_note, ChannelClosed, NoteDiagrams};
 use super::{tool_error_code, McpServer};
 use crate::core::{
     canonical_json, check_mcp_emit, check_patterns, events_refusal, finish_lines_run, finish_run,
@@ -449,6 +450,9 @@ struct PanelResult<'a> {
     /// Set only by a create whose panel ended up in no tile.
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_note: Option<&'static str>,
+    /// Set only by the waiting tools, for a Markdown panel with Mermaid blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagrams: Option<&'a NoteDiagrams>,
 }
 
 /// The project file a file panel shows, and why its text may be old.
@@ -830,6 +834,7 @@ fn panel_json(
     renders: Option<&[ClientRender]>,
     manifest: bool,
     placement_note: Option<&'static str>,
+    diagrams: Option<&NoteDiagrams>,
 ) -> String {
     let view = &shown.view;
     let render_status = renders.map(|renders| {
@@ -868,6 +873,7 @@ fn panel_json(
             },
             render_status,
             placement_note,
+            diagrams,
         }),
         PanelBody::Plugin(file) => {
             let scheduled = shown.scheduled.as_ref();
@@ -911,9 +917,14 @@ struct Reply {
 }
 
 impl Reply {
-    fn panel(shown: &Shown, superseded: bool, placement_note: Option<&'static str>) -> Reply {
+    fn panel(
+        shown: &Shown,
+        superseded: bool,
+        placement_note: Option<&'static str>,
+        diagrams: Option<&NoteDiagrams>,
+    ) -> Reply {
         Reply {
-            text: panel_json(shown, superseded, None, false, placement_note),
+            text: panel_json(shown, superseded, None, false, placement_note, diagrams),
             is_error: false,
         }
     }
@@ -1035,7 +1046,10 @@ fn entry_of(shown: &Shown) -> Entry {
 }
 
 fn answered(shown: &Shown, superseded: bool) -> Outcome {
-    (Some(Reply::panel(shown, superseded, None)), entry_of(shown))
+    (
+        Some(Reply::panel(shown, superseded, None, None)),
+        entry_of(shown),
+    )
 }
 
 fn interrupted(shown: &Shown) -> Outcome {
@@ -2054,7 +2068,8 @@ impl McpServer {
     /// Reads the panel again at once, then every poll, until its state isn't `validating` or the
     /// wait is over. The first read is what makes the answer true when the call gave way to an
     /// outside edit. The closed flag is checked only between panel calls. The answer carries
-    /// `unplaced_note` when the panel isn't in a tile.
+    /// `unplaced_note` when the panel isn't in a tile, and for a Markdown panel what is left of the
+    /// wait goes to its Mermaid blocks.
     fn wait(
         &self,
         first: PanelView,
@@ -2065,13 +2080,28 @@ impl McpServer {
         let (id, revision) = (first.id.clone(), first.revision);
         let deadline = Instant::now() + self.options.wait;
         let mut last = Shown::of(first);
-        let answered = |seen: &Shown, superseded| {
+        let answered = |mut seen: Shown, mut superseded| {
+            let mut diagrams = None;
+            if seen.view.file.body.renderer() == Some(Renderer::Markdown) {
+                // The text and the revision it belongs to: the panel may have moved on since.
+                if let Ok((view, text)) = api.content(&seen.view.id) {
+                    superseded = view.revision != revision;
+                    seen = Shown::of(view);
+                    match check_note(&text, api, deadline, self.options.poll, closed) {
+                        Ok(found) => diagrams = found,
+                        Err(ChannelClosed) => return interrupted(&seen),
+                    }
+                }
+            }
             let note = unplaced_note.filter(|_| {
                 let placed = || api.is_placed(&seen.view.id);
                 seen.state() != PanelState::Removed
                     && matches!(self.past_first_read(closed, placed), Some(Ok(false)))
             });
-            (Some(Reply::panel(seen, superseded, note)), entry_of(seen))
+            (
+                Some(Reply::panel(&seen, superseded, note, diagrams.as_ref())),
+                entry_of(&seen),
+            )
         };
         loop {
             if closed.load(Ordering::SeqCst) {
@@ -2082,11 +2112,11 @@ impl McpServer {
                 Err(error) => return refused(ToolError::api(&error), Some(id)),
             };
             if seen.view.revision != revision {
-                return answered(&seen, true);
+                return answered(seen, true);
             }
             let now = Instant::now();
             if seen.state() != PanelState::Validating || now >= deadline {
-                return answered(&seen, false);
+                return answered(seen, false);
             }
             last = seen;
             if closed.load(Ordering::SeqCst) {
@@ -2167,7 +2197,14 @@ impl McpServer {
                     scheduled: status.scheduled,
                 };
                 Reply {
-                    text: panel_json(&seen, status.superseded, Some(&status.renders), true, None),
+                    text: panel_json(
+                        &seen,
+                        status.superseded,
+                        Some(&status.renders),
+                        true,
+                        None,
+                        None,
+                    ),
                     is_error: false,
                 }
             }
@@ -2209,7 +2246,7 @@ impl McpServer {
                         .find(|status| status.panel == view.id)
                         .cloned(),
                 };
-                panel_json(&seen, false, None, false, None)
+                panel_json(&seen, false, None, false, None, None)
             })
             .collect();
         let skipped = to_json(&list.skipped);

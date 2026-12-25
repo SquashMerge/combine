@@ -1,0 +1,43 @@
+{
+  "limits": {
+    "sourceBytes": 20000,
+    "edges": 500,
+    "svgCharacters": 500000,
+    "diagrams": 50,
+    "documentSourceBytes": 100000,
+    "documentSvgCharacters": 4000000
+  },
+  "notDrawn": {
+    "sourceBytes": "Not drawn: its source is more than 20,000 bytes",
+    "diagrams": "Not drawn: this document has more than 50 diagrams",
+    "documentSourceBytes": "Not drawn: this document's diagrams have more than 100,000 bytes of source",
+    "documentSvgCharacters": "Not drawn: this document's diagrams are more than 4,000,000 characters of SVG"
+  },
+  "messages": [
+    {
+      "name": "a parse error is its last part",
+      "message": "Parse error on line 3:\n  B --> C\n---------^\nExpecting 'SQE', 'TAGSTART', got '$end'",
+      "shown": "Expecting 'SQE', 'TAGSTART', got '$end'"
+    },
+    {
+      "name": "a last part that has a line break of its own",
+      "message": "Parse error on line 2:\n group\n------^\nExpecting token of type 'ID' but found `\n`.",
+      "shown": "Expecting token of type 'ID' but found ` `."
+    },
+    {
+      "name": "a lexical error ends in the pointer",
+      "message": "Lexical error on line 3. Unrecognized text.\n  @@@ not\n--^",
+      "shown": "Unrecognized text."
+    },
+    {
+      "name": "quoted source that looks like a pointer",
+      "message": "Parse error on line 4:\n--^\n--^\nExpecting 'TXT', got 'NEWLINE'",
+      "shown": "Expecting 'TXT', got 'NEWLINE'"
+    },
+    {
+      "name": "one line stays",
+      "message": "There can be only one root. No parent could be found for (\"b\")",
+      "shown": "There can be only one root. No parent could be found for (\"b\")"
+    }
+  ]
+}
