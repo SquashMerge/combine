@@ -1,4 +1,4 @@
-# Combine — Spec (rev TBD)
+# Combine — Spec (rev 176)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev TBD (#380: a panel that shows a project file):**
+**Changes from rev 175 (#380: a panel that shows a project file):**
 
 - **File panels.** A Markdown panel's `panel.json` can name a Markdown file of the project with `file`. The panel shows that file and follows its changes, and Combine never writes or deletes it (File panels). Agents open one with `show_file`; the app can't open one yet.
 - **`show_file`.** A new MCP tool, `{ path, placement?, title? }`, shows a Markdown file of the project in its one panel. A new panel needs a tile, as every agent's panel does; an open one is the answer, where it is (Agent integration). Panel results carry `file` for such a panel.
