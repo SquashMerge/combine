@@ -59,6 +59,14 @@ pub enum TrackerCall {
     },
 }
 
+/// An item as an agent of its space is told it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentItem {
+    pub item: TrackerItem,
+    /// Whether the caller is its owner, the agent a Start goes to.
+    pub mine: bool,
+}
+
 /// Who calls, from where and when.
 #[derive(Clone, Copy)]
 pub struct ItemCall<'a> {
@@ -259,6 +267,16 @@ impl Tracker {
         Ok(self.items.remove(at))
     }
 
+    /// The items of the caller's space in the order the app lists them: by status, the longest in
+    /// its status first, and the done ones last.
+    pub fn list(&mut self, call: ItemCall<'_>) -> Vec<TrackerItem> {
+        self.expire(call.now_ms);
+        let of_space = self.items.iter().filter(|item| item.space == *call.space);
+        let mut items: Vec<TrackerItem> = of_space.cloned().collect();
+        items.sort_by_key(|item| (place(item.status), item.status_ms, item.id));
+        items
+    }
+
     /// The user is done with an item. A finished one is answered as it is.
     pub fn finish(&mut self, id: u64, now_ms: u64) -> Result<TrackerItem, TrackerRefusal> {
         self.expire(now_ms);
@@ -347,6 +365,17 @@ pub fn start_thread_id(item: u64) -> String {
 /// The item whose Start is kept under this panel ID, if it is one.
 pub fn started_item(panel: &str) -> Option<u64> {
     panel.strip_prefix(START_THREAD)?.parse().ok()
+}
+
+/// Where the app lists a status.
+fn place(status: ItemStatus) -> u8 {
+    match status {
+        ItemStatus::WaitingOnOperator => 0,
+        ItemStatus::Todo => 1,
+        ItemStatus::InProgress => 2,
+        ItemStatus::Blocked => 3,
+        ItemStatus::Done => 4,
+    }
 }
 
 fn set_status(item: &mut TrackerItem, status: ItemStatus, by: DoneBy, now_ms: u64) {

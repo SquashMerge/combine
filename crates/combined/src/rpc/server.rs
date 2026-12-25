@@ -7307,6 +7307,10 @@ impl Server {
                 drop(reply.send(Ok(self.call_tracker(&space, by, call))));
                 return;
             }
+            PanelCall::TrackerList { space, by, reply } => {
+                drop(reply.send(Ok(self.list_items(&space, by))));
+                return;
+            }
             PanelCall::Update {
                 space,
                 id,

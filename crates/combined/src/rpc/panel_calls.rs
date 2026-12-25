@@ -8,7 +8,7 @@ use combine_protocol::{DroppedNotice, Renderer, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
-    CallSource, ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened,
+    AgentItem, CallSource, ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened,
     EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
     PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
     Refreshed, Responded, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
@@ -18,7 +18,7 @@ use crate::core::{
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
 use crate::mcp_server::{CancelKey, RespondArgs, RespondError};
-use crate::model::{EventCursor, KindRef, SpaceId, SpaceLayout, TrackerItem};
+use crate::model::{EventCursor, KindRef, SpaceId, SpaceLayout};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -45,7 +45,12 @@ pub enum PanelCall {
         /// The proven terminal of the agent that calls.
         by: Option<TermId>,
         call: TrackerCall,
-        reply: oneshot::Sender<Result<Result<TrackerItem, TrackerRefusal>, PanelApiError>>,
+        reply: oneshot::Sender<Result<Result<AgentItem, TrackerRefusal>, PanelApiError>>,
+    },
+    TrackerList {
+        space: SpaceId,
+        by: Option<TermId>,
+        reply: oneshot::Sender<Result<Vec<AgentItem>, PanelApiError>>,
     },
     Layout {
         space: SpaceId,
@@ -321,11 +326,23 @@ impl PanelHandle {
         space: &SpaceId,
         by: Option<TermId>,
         call: TrackerCall,
-    ) -> Result<Result<TrackerItem, TrackerRefusal>, PanelApiError> {
+    ) -> Result<Result<AgentItem, TrackerRefusal>, PanelApiError> {
         self.call(|reply| PanelCall::Tracker {
             space: space.clone(),
             by,
             call,
+            reply,
+        })
+    }
+
+    pub fn tracker_list(
+        &self,
+        space: &SpaceId,
+        by: Option<TermId>,
+    ) -> Result<Vec<AgentItem>, PanelApiError> {
+        self.call(|reply| PanelCall::TrackerList {
+            space: space.clone(),
+            by,
             reply,
         })
     }

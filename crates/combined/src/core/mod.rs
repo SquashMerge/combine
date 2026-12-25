@@ -244,8 +244,8 @@ pub use threads::{
     THREAD_MAX_BYTES,
 };
 pub use tracker::{
-    decode_items, encode_items, start_text, start_thread_id, started_item, ItemCall, ItemFields,
-    Tracker, TrackerCall, TrackerRefusal, DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS,
+    decode_items, encode_items, start_text, start_thread_id, started_item, AgentItem, ItemCall,
+    ItemFields, Tracker, TrackerCall, TrackerRefusal, DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS,
     ITEM_DETAIL_MAX_BYTES, ITEM_LINKS_MAX, ITEM_LINK_MAX_BYTES, ITEM_TITLE_MAX_BYTES,
     OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
 };

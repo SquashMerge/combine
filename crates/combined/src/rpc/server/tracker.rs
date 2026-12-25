@@ -11,7 +11,10 @@ use combine_protocol::{
 
 use super::threads::Refusal;
 use super::{ConnState, ConnectionId, Server};
-use crate::core::{other_program, ItemCall, TerminalList, Tracker, TrackerCall, TrackerRefusal};
+use crate::core::{
+    other_program, AgentItem, IdSource, ItemCall, TerminalList, Tracker, TrackerCall,
+    TrackerRefusal,
+};
 use crate::model::{DoneBy, ItemLink, ItemStatus, SpaceId, TermState, ThreadAgent, TrackerItem};
 use crate::ports::{NoTrackerStore, TrackerStore};
 
@@ -130,7 +133,31 @@ impl Server {
         space: &SpaceId,
         by: Option<TermId>,
         call: TrackerCall,
-    ) -> Result<TrackerItem, TrackerRefusal> {
+    ) -> Result<AgentItem, TrackerRefusal> {
+        self.with_items(space, by, |tracker, ids, item_call| {
+            let item = match call {
+                TrackerCall::Add { key, fields } => tracker.add(item_call, ids, key, fields),
+                TrackerCall::Update { id, fields } => tracker.update(item_call, id, fields),
+                TrackerCall::Remove { id } => tracker.remove(item_call, id),
+            };
+            item.map(|item| told(item, item_call.caller))
+        })
+    }
+
+    /// The items of a space, for an agent there.
+    pub(super) fn list_items(&mut self, space: &SpaceId, by: Option<TermId>) -> Vec<AgentItem> {
+        self.with_items(space, by, |tracker, _, item_call| {
+            let items = tracker.list(item_call).into_iter();
+            items.map(|item| told(item, item_call.caller)).collect()
+        })
+    }
+
+    fn with_items<T>(
+        &mut self,
+        space: &SpaceId,
+        by: Option<TermId>,
+        run: impl FnOnce(&mut Tracker, &mut dyn IdSource, ItemCall<'_>) -> T,
+    ) -> T {
         let instance = self.backend_instance();
         let caller = by.and_then(|terminal| {
             let app = self.terminals.terminal_agent(&terminal)?.app.clone()?;
@@ -153,13 +180,7 @@ impl Server {
             owner_here: &|owner| presence(terminals, &instance, space, owner) == Presence::Here,
             now_ms,
         };
-        tracker.change(|tracker| match call {
-            TrackerCall::Add { key, fields } => {
-                tracker.add(item_call, driver.core_mut(), key, fields)
-            }
-            TrackerCall::Update { id, fields } => tracker.update(item_call, id, fields),
-            TrackerCall::Remove { id } => tracker.remove(item_call, id),
-        })
+        tracker.change(|tracker| run(tracker, driver.core_mut(), item_call))
     }
 
     pub(super) fn act_on_item(&mut self, conn: ConnectionId, message: ActOnItem) {
@@ -227,6 +248,13 @@ impl Server {
             return Err(changed());
         }
         self.press_start(id, &item.space, owner)
+    }
+}
+
+fn told(item: TrackerItem, caller: Option<&ThreadAgent>) -> AgentItem {
+    AgentItem {
+        mine: caller.is_some() && item.owner.as_ref() == caller,
+        item,
     }
 }
 

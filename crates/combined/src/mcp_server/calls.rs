@@ -1,4 +1,4 @@
-//! The eighteen tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! The twenty-two tools: their arguments, the wait for a verdict, the remove read-back, the event
 //! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the kind
 //! list and lookup, the results and the audit lines.
 
@@ -22,20 +22,21 @@ use super::jsonrpc::{
 use super::{tool_error_code, McpServer};
 use crate::core::{
     canonical_json, check_mcp_emit, check_patterns, events_refusal, finish_lines_run, finish_run,
-    followed_path, records_file, topics_dts_typed, unknown_session_refusal, CallSource,
+    followed_path, records_file, topics_dts_typed, unknown_session_refusal, AgentItem, CallSource,
     CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec,
-    EmitRefusal, EventLimits, LastGoodStatus, LastRun, ListedAvailability, ListedKind,
+    EmitRefusal, EventLimits, ItemFields, LastGoodStatus, LastRun, ListedAvailability, ListedKind,
     PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem,
     RecordTypeRegistry, RefreshRefusal, ResolvedCaller, ResolvedParam, ResponsePhase,
     ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
     SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote,
-    SubscribeRefusal, ThreadRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult,
-    BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
+    SubscribeRefusal, ThreadRefusal, TopicInfo, TopicRefusal, TrackerCall, TrackerRefusal,
+    TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES,
+    TOPIC_MAX_BYTES,
 };
 use crate::model::{
-    valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, LayoutTab, Lifetime, PanelBody,
-    PanelId, PluginPanelFile, PluginRef, RefreshPolicy, RequestPhase, Slot, SourceMode, SplitDir,
-    SplitNode, Tile, PARAMS_MAX,
+    valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink, ItemStatus, KindRef,
+    LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef, RefreshPolicy,
+    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
@@ -121,6 +122,10 @@ pub(super) enum Tool {
     GetKind,
     ListTiles,
     Respond,
+    TrackerAdd,
+    TrackerUpdate,
+    TrackerRemove,
+    TrackerList,
     ShowFile,
 }
 
@@ -144,6 +149,10 @@ impl Tool {
             "get_kind" => Some(Tool::GetKind),
             "list_tiles" => Some(Tool::ListTiles),
             "respond" => Some(Tool::Respond),
+            "tracker_add" => Some(Tool::TrackerAdd),
+            "tracker_update" => Some(Tool::TrackerUpdate),
+            "tracker_remove" => Some(Tool::TrackerRemove),
+            "tracker_list" => Some(Tool::TrackerList),
             "show_file" => Some(Tool::ShowFile),
             _ => None,
         }
@@ -159,6 +168,7 @@ impl Tool {
                 | Tool::ListKinds
                 | Tool::GetKind
                 | Tool::ListTiles
+                | Tool::TrackerList
         )
     }
 
@@ -181,6 +191,10 @@ impl Tool {
             Tool::GetKind => "get_kind",
             Tool::ListTiles => "list_tiles",
             Tool::Respond => "respond",
+            Tool::TrackerAdd => "tracker_add",
+            Tool::TrackerUpdate => "tracker_update",
+            Tool::TrackerRemove => "tracker_remove",
+            Tool::TrackerList => "tracker_list",
             Tool::ShowFile => "show_file",
         }
     }
@@ -1088,6 +1102,132 @@ fn respond_refusal(error: &RespondError) -> ToolError {
     ToolError::new(code, refusal.to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemAddArgs {
+    title: String,
+    status: ItemStatus,
+    detail: Option<String>,
+    links: Option<Vec<ItemLink>>,
+    key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemUpdateArgs {
+    item: u64,
+    #[serde(default, deserialize_with = "present")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    status: Option<ItemStatus>,
+    #[serde(default, deserialize_with = "present")]
+    detail: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    links: Option<Vec<ItemLink>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemRemoveArgs {
+    item: u64,
+}
+
+/// An item as its agents are told it. The list has the fields after `mine` too.
+#[derive(Serialize)]
+struct ItemBody<'a> {
+    id: u64,
+    title: &'a str,
+    status: ItemStatus,
+    done_by: Option<DoneBy>,
+    key: Option<&'a str>,
+    mine: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<&'a [ItemLink]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_ms: Option<u64>,
+}
+
+fn item_json(AgentItem { item, mine }: &AgentItem, listed: bool) -> String {
+    to_json(&ItemBody {
+        id: item.id,
+        title: &item.title,
+        status: item.status,
+        done_by: item.done.map(|done| done.by),
+        key: item.key.as_deref(),
+        mine: *mine,
+        detail: listed.then_some(item.detail.as_deref()),
+        links: listed.then_some(&item.links),
+        written_ms: listed.then_some(item.written_ms),
+        checked_ms: listed.then_some(item.checked_ms),
+    })
+}
+
+/// What a tracker tool's arguments ask for.
+fn tracker_call(tool: Tool, arguments: Option<&RawValue>) -> Result<TrackerCall, ToolError> {
+    Ok(match tool {
+        Tool::TrackerAdd => {
+            let args: ItemAddArgs = parse_args(arguments)?;
+            TrackerCall::Add {
+                key: args.key,
+                fields: ItemFields {
+                    title: Some(args.title),
+                    status: Some(args.status),
+                    detail: args.detail.map(Some),
+                    links: args.links,
+                },
+            }
+        }
+        Tool::TrackerUpdate => {
+            let args: ItemUpdateArgs = parse_args(arguments)?;
+            TrackerCall::Update {
+                id: args.item,
+                fields: ItemFields {
+                    title: args.title,
+                    status: args.status,
+                    detail: args.detail,
+                    links: args.links,
+                },
+            }
+        }
+        _ => TrackerCall::Remove {
+            id: parse_args::<ItemRemoveArgs>(arguments)?.item,
+        },
+    })
+}
+
+fn tracker_refusal(refusal: &TrackerRefusal) -> ToolError {
+    let code = match refusal {
+        TrackerRefusal::Invalid(_) => "invalid_arguments",
+        TrackerRefusal::UnknownItem(_) => "unknown_item",
+        TrackerRefusal::ItemDone(_) => "item_done",
+        TrackerRefusal::SpaceFull | TrackerRefusal::HostFull | TrackerRefusal::TooLarge => {
+            "tracker_full"
+        }
+    };
+    ToolError::new(code, refusal.to_string())
+}
+
+/// `count` when `fit` takes them all, else the most it takes, which may be none.
+fn most_that_fit(count: usize, fit: impl Fn(usize) -> bool) -> usize {
+    if fit(count) {
+        return count;
+    }
+    let (mut fitting, mut over) = (0, count);
+    while over - fitting > 1 {
+        let middle = fitting + (over - fitting) / 2;
+        if fit(middle) {
+            fitting = middle;
+        } else {
+            over = middle;
+        }
+    }
+    fitting
+}
+
 fn parse_args<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, ToolError> {
     let text = raw.map_or("{}", |raw| raw.get());
     if !text.trim_start().starts_with('{') {
@@ -1394,6 +1534,10 @@ impl McpServer {
             Tool::RefreshPanel => self.refresh_panel(arguments, api),
             Tool::ListTiles => return self.list_tiles(arguments, api, closed, id, era).map(answer),
             Tool::Respond => return Some(answer(self.respond(arguments, api, era))),
+            Tool::TrackerAdd | Tool::TrackerUpdate | Tool::TrackerRemove => {
+                return Some(answer(self.change_item(tool, arguments, api, era)))
+            }
+            Tool::TrackerList => return Some(answer(self.list_items(arguments, api, id, era))),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| answer(reply.result(era)))
@@ -1729,6 +1873,94 @@ impl McpServer {
         reply.result(era)
     }
 
+    /// The result JSON of `tracker_add`, `tracker_update` and `tracker_remove`, with its audit
+    /// line written: it has the item's number and status, never its words.
+    fn change_item(
+        &self,
+        tool: Tool,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        era: Era,
+    ) -> String {
+        let parsed = tracker_call(tool, arguments);
+        let asked = match &parsed {
+            Ok(TrackerCall::Add { fields, .. }) => (None, fields.status),
+            Ok(TrackerCall::Update { id, fields }) => (Some(*id), fields.status),
+            Ok(TrackerCall::Remove { id }) => (Some(*id), None),
+            Err(_) => (None, None),
+        };
+        let changed = parsed.and_then(|call| {
+            api.tracker(self.proven_terminal(), call)
+                .map_err(|error| ToolError::api(&error))?
+                .map_err(|refusal| tracker_refusal(&refusal))
+        });
+        let ((item, status), end, reply) = match changed {
+            Ok(changed) => {
+                let text = format!(
+                    r#"{{"space":{},"item":{}}}"#,
+                    quoted(&self.space().0),
+                    item_json(&changed, false)
+                );
+                let reply = Reply {
+                    text,
+                    is_error: false,
+                };
+                let named = (Some(changed.item.id), Some(changed.item.status));
+                (named, String::new(), reply)
+            }
+            Err(error) => (asked, format!(" error={}", error.code), error.reply()),
+        };
+        let slot = self
+            .caller
+            .slot
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), |slot| format!("{slot:?}"));
+        self.audit.record(&format!(
+            "mcp {} space={:?} slot={slot} item={} status={}{end}",
+            tool.name(),
+            self.space().0,
+            to_json(&item),
+            to_json(&status).trim_matches('"')
+        ));
+        reply.result(era)
+    }
+
+    /// The result JSON of `tracker_list`. Items past what one frame holds are left out from the
+    /// end, and `truncated` says so. It writes no audit line.
+    fn list_items(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        id: &str,
+        era: Era,
+    ) -> String {
+        let listed = parse_args::<ListArgs>(arguments).and_then(|_| {
+            api.tracker_list(self.proven_terminal())
+                .map_err(|error| ToolError::api(&error))
+        });
+        let items: Vec<String> = match listed {
+            Ok(items) => items.iter().map(|item| item_json(item, true)).collect(),
+            Err(error) => return error.reply().result(era),
+        };
+        let count = items.len();
+        let result_of = |kept: usize| {
+            let text = format!(
+                r#"{{"space":{},"items":[{}],"count":{count},"truncated":{}}}"#,
+                quoted(&self.space().0),
+                items[..kept].join(","),
+                kept < count
+            );
+            Reply {
+                text,
+                is_error: false,
+            }
+            .result(era)
+        };
+        result_of(most_that_fit(count, |kept| {
+            fits(Some(id), &result_of(kept))
+        }))
+    }
+
     fn created_by(&self) -> CreatedBy {
         CreatedBy::Agent {
             slot: self.caller.slot.clone(),
@@ -1990,20 +2222,9 @@ impl McpServer {
             }
             .result(era)
         };
-        let full = result_of(count);
-        if fits(Some(id), &full) {
-            return full;
-        }
-        let (mut fitting, mut over) = (0, count);
-        while over - fitting > 1 {
-            let middle = fitting + (over - fitting) / 2;
-            if fits(Some(id), &result_of(middle)) {
-                fitting = middle;
-            } else {
-                over = middle;
-            }
-        }
-        result_of(fitting)
+        result_of(most_that_fit(count, |kept| {
+            fits(Some(id), &result_of(kept))
+        }))
     }
 
     /// Writes the one audit line of an `emit_event` call: its topic cut to `TOPIC_MAX_BYTES`

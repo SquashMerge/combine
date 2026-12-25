@@ -607,7 +607,6 @@ fn done_items_are_dropped() {
     assert!(rig.item(open).is_some() && rig.item(old).is_none());
 }
 
-/// The clock may have been set back since the others were finished.
 /// An item is measured before it has its number, which must not take it past the limit.
 #[test]
 fn a_new_number_is_measured() {
@@ -648,6 +647,7 @@ fn a_new_number_is_measured() {
     assert_eq!(size(&rig), TRACKER_MAX_BYTES);
 }
 
+/// The clock may have been set back since the others were finished.
 #[test]
 fn the_item_being_finished_stays() {
     for by in [DoneBy::Agent, DoneBy::User] {

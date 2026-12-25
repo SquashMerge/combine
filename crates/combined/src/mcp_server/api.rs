@@ -6,11 +6,12 @@ use combine_protocol::{DroppedNotice, TermId};
 
 use super::CancelKey;
 use crate::core::{
-    CallSource, ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
-    EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList,
-    PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed,
-    Responded, ResponsePhase, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
-    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList,
+    AgentItem, CallSource, ClientRender, EmitRefusal, EventPoll, EventStreamOpened,
+    EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
+    PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
+    Refreshed, Responded, ResponsePhase, SelectedPanelStatus, SelectedStatusRefusal,
+    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
+    TopicList, TrackerCall, TrackerRefusal,
 };
 use crate::model::{EventCursor, KindRef, SpaceLayout};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
@@ -51,6 +52,19 @@ pub trait PanelApi {
     /// Answers requests of a panel's thread.
     fn respond(&self, _args: RespondArgs) -> Result<Responded, RespondError> {
         Err(RespondError::Panel(PanelApiError::Stopped))
+    }
+    /// Adds, changes or removes a Tracker item of the space. `by` is the caller's terminal, only
+    /// when proven. The outer error is the call failing, the inner one the tracker refusing it.
+    fn tracker(
+        &self,
+        _by: Option<TermId>,
+        _call: TrackerCall,
+    ) -> Result<Result<AgentItem, TrackerRefusal>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// The space's Tracker items.
+    fn tracker_list(&self, _by: Option<TermId>) -> Result<Vec<AgentItem>, PanelApiError> {
+        Err(PanelApiError::Stopped)
     }
     /// The space's layout.
     fn layout(&self) -> Result<SpaceLayout, PanelApiError> {

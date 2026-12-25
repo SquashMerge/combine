@@ -160,7 +160,7 @@ impl Rig {
             .server
             .panels
             .tracker(&self.server.space, by.cloned(), call);
-        added.unwrap().unwrap().id
+        added.unwrap().unwrap().item.id
     }
 
     fn add(&self) -> u64 {
@@ -587,6 +587,54 @@ fn a_new_start_outlasts_the_dropped_one() {
     hold.release();
     window.delivered(id, Sent);
     rig.typed(&[line(id), line(id)]);
+}
+
+/// Nothing was typed because the agent asks something, though its status hasn't changed. Only the
+/// user can try again.
+#[test]
+fn a_start_after_a_dropped_one_is_tried() {
+    let rig = rig();
+    let mut window = rig.window();
+    let id = rig.add();
+    rig.server.control.answer_next_send(FakeSendAnswer::Blocked);
+    window.start(id, &rig.term).unwrap();
+    window.held(id, ThreadHold::Blocked);
+    rig.stays_at(1);
+    // A press while it waits isn't another try.
+    window.start(id, &rig.term).unwrap();
+    rig.stays_at(1);
+    window.act(id, ItemAction::DropStart).unwrap();
+    window.dropped(id);
+    window.start(id, &rig.term).unwrap();
+    window.delivered(id, Sent);
+    rig.typed(&[line(id), line(id)]);
+}
+
+/// A restarted terminal backend may use a terminal's ID again, with the same program in it.
+#[test]
+fn a_start_never_goes_to_another_backends_terminal() {
+    let mut rig = rig();
+    let mut window = rig.window();
+    let id = rig.waiting(&mut window);
+    assert!(wait_until(ANSWER_WAIT, || rig.thread_files() == 1));
+    assert!(rig.server.server.shutdown().is_none());
+    let thread = fs::read_dir(rig.threads()).unwrap().next().unwrap();
+    for file in [rig.data().join("tracker.json"), thread.unwrap().path()] {
+        let text = fs::read_to_string(&file).unwrap();
+        let key = "\"instance\":\"";
+        assert!(text.contains(key), "{text}");
+        fs::write(&file, text.replace(key, &format!("{key}older-"))).unwrap();
+    }
+    rig.server.restart();
+    let mut window = rig.window();
+    window.held(id, ThreadHold::Gone);
+    rig.report(&rig.term, APP, AgentState::Idle);
+    rig.stays_at(0);
+    window.held(id, ThreadHold::Gone);
+    assert_eq!(window.start(id, &rig.term), refused(CHANGED));
+    window.act(id, ItemAction::DropStart).unwrap();
+    assert_eq!(window.start(id, &rig.term), refused(CHANGED));
+    rig.stays_at(0);
 }
 
 #[test]

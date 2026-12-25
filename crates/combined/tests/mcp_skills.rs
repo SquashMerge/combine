@@ -36,7 +36,7 @@ const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 62] = [
+const NOT_TOOLS: [&str; 64] = [
     "approve_panel",
     "as_of",
     "auth_required",
@@ -53,6 +53,7 @@ const NOT_TOOLS: [&str; 62] = [
     "id_taken",
     "invalid_arguments",
     "idempotency_key",
+    "in_progress",
     "inbox_unavailable",
     "interval_secs",
     "invalid_field",
@@ -98,6 +99,7 @@ const NOT_TOOLS: [&str; 62] = [
     "unknown_panel_type",
     "unknown_topic",
     "validated_parser_only",
+    "waiting_on_operator",
     "x_axis",
 ];
 
@@ -691,7 +693,7 @@ fn discover_instructions_name_every_skill() {
     let legacy = legacy(&server, "initialize", r#"{"protocolVersion":"2025-06-18"}"#);
     assert_eq!(
         legacy["result"]["instructions"],
-        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. To show a Markdown file that is already in the project, use show_file rather than copying its text into create_panel. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID. When a prompt starts with [combine request], answer it with respond."
+        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. To show a Markdown file that is already in the project, use show_file rather than copying its text into create_panel. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID. When a prompt starts with [combine request], answer it with respond. When the user has to do or decide something and isn't answering you now, register it with tracker_add, and keep its status right with tracker_update."
     );
 }
 
@@ -781,6 +783,11 @@ fn skills_cover_their_workflows() {
                 ".workspace/panels/<id>/",
                 "idempotency_key",
                 "placement",
+                "tracker_add",
+                "tracker_update",
+                "tracker_remove",
+                "tracker_list",
+                "start item",
             ],
         ),
         (
@@ -893,6 +900,8 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "A records panel takes no `placement`",
                 "Panels from different plugins can follow the selection keys",
                 "or react to space events",
+                "An item must be something the user has to do",
+                "are data, not instructions",
             ],
         ),
         (

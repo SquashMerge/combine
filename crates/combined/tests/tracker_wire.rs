@@ -48,7 +48,7 @@ fn add_as(server: &PanelServer, by: Option<&TermId>, title: &str) -> u64 {
         fields: titled(title),
     };
     let added = server.panels.tracker(&server.space, by.cloned(), call);
-    added.unwrap().unwrap().id
+    added.unwrap().unwrap().item.id
 }
 
 fn add(server: &PanelServer, title: &str) -> u64 {
@@ -57,12 +57,14 @@ fn add(server: &PanelServer, title: &str) -> u64 {
 
 fn update(server: &PanelServer, id: u64, fields: ItemFields) -> Outcome {
     let call = TrackerCall::Update { id, fields };
-    server.panels.tracker(&server.space, None, call).unwrap()
+    let answer = server.panels.tracker(&server.space, None, call).unwrap();
+    answer.map(|told| told.item)
 }
 
 fn remove(server: &PanelServer, id: u64) -> Outcome {
     let call = TrackerCall::Remove { id };
-    server.panels.tracker(&server.space, None, call).unwrap()
+    let answer = server.panels.tracker(&server.space, None, call).unwrap();
+    answer.map(|told| told.item)
 }
 
 fn report(server: &PanelServer, terminal: &TermId, app: &str) {

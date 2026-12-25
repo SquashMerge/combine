@@ -178,7 +178,7 @@ fn exercise_registry(
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 18, "live registry: {names:?}");
+    assert_eq!(tools.len(), 22, "live registry: {names:?}");
     approvals.unchanged("tools/list");
     wire.wait_kinds_loaded();
     approvals.unchanged("list_kinds poll");
@@ -317,6 +317,16 @@ fn exercise_registry(
     assert_eq!(kind["selection"]["sets"], "selected_issue");
     assert!(kind["definition"].is_object());
     assert_eq!(kind["kind_hash"], issue_list["kind_hash"]);
+
+    let added = call(
+        "tracker_add",
+        json!({"title": "Review it", "status": "todo"}),
+    );
+    let item = &added["item"]["id"];
+    call("tracker_update", json!({"item": item, "status": "blocked"}));
+    let items = call("tracker_list", json!({}));
+    assert_eq!(items["items"][0]["status"], "blocked");
+    call("tracker_remove", json!({"item": item}));
 
     call("list_tiles", json!({}));
     let shown = call(
