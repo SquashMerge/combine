@@ -1,4 +1,4 @@
-//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the agent inbox, the thread store and the monotonic clock.
+//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the agent inbox, the thread store, the local changes of a repository and the monotonic clock.
 
 mod agent_inbox;
 mod backend;
@@ -10,6 +10,7 @@ mod file_store;
 mod git_probe;
 mod host_trust;
 mod loader_engine;
+mod local_changes;
 mod mcp;
 mod monotonic;
 mod plugin_host;
@@ -60,6 +61,7 @@ pub use loader_engine::{
 };
 #[cfg(feature = "test-support")]
 pub use loader_engine::{LoaderEmitProbe, LoaderMailbox};
+pub use local_changes::{Cancel, LocalChanges};
 pub use mcp::{
     ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal, McpExecution,
     McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,
