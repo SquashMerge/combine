@@ -946,10 +946,9 @@ fn a_title_whose_save_waited_at_the_close_is_saved_when_the_panel_is_shown_again
     rig.store.apply_saved(ticket, conflict, rig.t());
     // The file is as it was, so the save is tried again later. The close comes first.
     rig.read_json("p", &on_disk);
-    assert!(saves(&rig.fx()).is_empty());
-    assert_eq!(rig.store.next_deadline(), Some(Millis(rig.now + RETRY)));
+    assert!(saves(&rig.tick(RETRY - 1)).is_empty());
     rig.store.close(&space(), "p", rig.t()).unwrap();
-    assert!(saves(&rig.tick(RETRY)).is_empty());
+    assert!(saves(&rig.tick(1)).is_empty());
     rig.create(file_panel(PLAN)).unwrap();
     let (files, _) = rig.finish_save();
     let saved = parse_view_panel("p", &files[0].bytes).unwrap();

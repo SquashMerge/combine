@@ -346,7 +346,7 @@ fn part(
 
 /// `bytes` bytes of lines that say `word`.
 fn long(word: &str, bytes: usize) -> String {
-    let line = format!("{word} \u{20ac}\n");
+    let line = format!("{word} \u{20ac} {}\n", "-".repeat(60));
     let mut text = line.repeat(bytes / line.len());
     text.push_str(&"x".repeat(bytes - text.len()));
     text

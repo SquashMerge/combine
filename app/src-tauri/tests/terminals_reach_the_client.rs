@@ -35,7 +35,16 @@ const DEADLINE: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 enum Seen {
     Connection(bool),
-    Message(DaemonMessage),
+    Message(Box<DaemonMessage>),
+}
+
+impl Seen {
+    fn message(&self) -> Option<&DaemonMessage> {
+        match self {
+            Seen::Connection(_) => None,
+            Seen::Message(message) => Some(message),
+        }
+    }
 }
 
 struct RecordingTerminals(Mutex<Sender<(StreamId, Seen)>>);
@@ -44,7 +53,7 @@ impl TerminalSink for RecordingTerminals {
     fn deliver(&self, stream: StreamId, event: StreamDelivery<'_>) {
         let seen = match event {
             StreamDelivery::Connection { connected, .. } => Seen::Connection(connected),
-            StreamDelivery::Message(message) => Seen::Message(message.clone()),
+            StreamDelivery::Message(message) => Seen::Message(Box::new(message.clone())),
         };
         let _ = self.0.lock().expect("sender").send((stream, seen));
     }
@@ -156,9 +165,11 @@ fn resumed_or_gap(
         .attachments()
         .resume(&service.outbound(), STREAM, cursor, None)
         .expect("resume");
-    next(seen, "the answer to the resume", |event| match event {
-        Seen::Message(m @ (DaemonMessage::Resumed(_) | DaemonMessage::Gap(_))) => Some(m.clone()),
-        _ => None,
+    next(seen, "the answer to the resume", |event| {
+        match event.message() {
+            Some(m @ (DaemonMessage::Resumed(_) | DaemonMessage::Gap(_))) => Some(m.clone()),
+            _ => None,
+        }
     })
 }
 
@@ -176,9 +187,11 @@ fn output(
     let mut got = Vec::new();
     let mut last = after;
     while !String::from_utf8_lossy(&got).contains(text) {
-        let (cursor, bytes) = next(seen, "the terminal's output", |event| match event {
-            Seen::Message(DaemonMessage::Data(d)) => Some((d.cursor, d.bytes.clone())),
-            _ => None,
+        let (cursor, bytes) = next(seen, "the terminal's output", |event| {
+            match event.message() {
+                Some(DaemonMessage::Data(d)) => Some((d.cursor, d.bytes.clone())),
+                _ => None,
+            }
         });
         assert_eq!(cursor.attachment, attachment);
         assert!(cursor.seq > last.seq, "{cursor:?} after {last:?}");
@@ -195,9 +208,9 @@ fn attached(
     term: &TermId,
 ) -> AttachmentId {
     attach(service, term).expect("attach");
-    next(seen, "attached", |event| match event {
-        Seen::Message(DaemonMessage::Attached(a)) => Some(a.attachment),
-        Seen::Message(DaemonMessage::Error(e)) => panic!("the attach was refused: {e:?}"),
+    next(seen, "attached", |event| match event.message() {
+        Some(DaemonMessage::Attached(a)) => Some(a.attachment),
+        Some(DaemonMessage::Error(e)) => panic!("the attach was refused: {e:?}"),
         _ => None,
     })
 }
@@ -242,8 +255,8 @@ fn attach_output_ack_and_detach_go_through_the_router_to_the_real_daemon() {
 
     // Attach: the reply, then the first epoch.
     let attachment = attached(&service, &seen, &term);
-    let started: Cursor = next(&seen, "started", |event| match event {
-        Seen::Message(DaemonMessage::Started(s)) => Some(s.cursor),
+    let started: Cursor = next(&seen, "started", |event| match event.message() {
+        Some(DaemonMessage::Started(s)) => Some(s.cursor),
         _ => None,
     });
     assert_eq!(started.attachment, attachment);
@@ -274,8 +287,8 @@ fn attach_output_ack_and_detach_go_through_the_router_to_the_real_daemon() {
 
     // Detach: the final event, whose ack ends the route.
     forward(&service, ClientMessage::Detach(Detach { attachment })).expect("detach");
-    let closed = next(&seen, "closed", |event| match event {
-        Seen::Message(DaemonMessage::Closed(c)) => Some(c.clone()),
+    let closed = next(&seen, "closed", |event| match event.message() {
+        Some(DaemonMessage::Closed(c)) => Some(c.clone()),
         _ => None,
     });
     assert_eq!(
@@ -330,8 +343,8 @@ fn a_mid_stream_ack_advances_the_daemons_cursor() {
     open(&service, &host);
     connection(&seen, true);
     let attachment = attached(&service, &seen, &term);
-    let started: Cursor = next(&seen, "started", |event| match event {
-        Seen::Message(DaemonMessage::Started(s)) => Some(s.cursor),
+    let started: Cursor = next(&seen, "started", |event| match event.message() {
+        Some(DaemonMessage::Started(s)) => Some(s.cursor),
         _ => None,
     });
 
