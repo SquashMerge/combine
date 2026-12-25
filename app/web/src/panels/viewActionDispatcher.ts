@@ -4,8 +4,8 @@ import { ACTIONS, MAX_ACTIONS, STATE_KEY, isPluginTopic } from '../renderers/vie
 import { isViewGesture, isViewTrigger } from '../renderers/view/viewInteraction';
 import type { SelectionValue, ViewRowGesture, ViewTrigger } from '../renderers/view/viewInteraction';
 
-/** `ignored` when the host had moved on from the draw, so it reads nothing for this. */
-type RefreshResult = void | 'ignored';
+/** The host's answer to a refresh that was sent: `ignored` when it had moved on from the draw. */
+type RefreshResult = void | 'admitted' | 'ignored';
 
 export type SelectionIntakeResult = 'accepted' | 'refused';
 

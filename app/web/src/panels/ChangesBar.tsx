@@ -19,12 +19,14 @@ export interface ChangesBarProps {
   changes: ResultChanges | null;
   /** The drawn result, so that what was said about an earlier one goes. */
   resultId: string | null;
+  /** A newer result couldn't be loaded. */
+  loadFailed: boolean;
   /** How many files are shown when the rest was left out for its size; null when nothing was. */
   firstFiles: number | null;
   /** Saves the base. `expected` is the value shown, null for a setting that isn't there. */
   save: (value: string, expected: ScalarValue | null) => Promise<unknown>;
   /**
-   * Reads the folder again, answering false when the host ignored the press; null while there is no
+   * Reads the folder again, answering false when the press started no read; null while there is no
    * result to refresh.
    */
   refresh: (() => Promise<boolean>) | null;
@@ -91,7 +93,7 @@ type Failure =
  * after a failed one, when a wrong base has to be put right.
  */
 export function ChangesBar({
-  hostId, space, panelId, connected, settings, changes, resultId, firstFiles, save, refresh,
+  hostId, space, panelId, connected, settings, changes, resultId, loadFailed, firstFiles, save, refresh,
 }: ChangesBarProps) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
@@ -130,12 +132,12 @@ export function ChangesBar({
   const held = saved !== null && saved.over === settings ? saved.value : settings?.values.get(CHANGES_BASE_SETTING) ?? null;
   const value = held ?? AUTOMATIC;
   const known = blocked === null || settings?.state === 'loaded' || settings?.state === 'missing';
-  // Automatic can resolve to any name, so only the switch to it tells that the result drawn then is
-  // still a named base's.
+  // Automatic can resolve to any name, so only the switch to it tells that the result drawn then may
+  // still be a named base's.
   const [last, setLast] = useState<{ value: ScalarValue | null; outdated: string | null }>(
     { value: null, outdated: null });
   if (known && last.value !== value) {
-    const fromNamed = value === AUTOMATIC && last.value !== null && changes?.base === oneLine(last.value);
+    const fromNamed = value === AUTOMATIC && last.value !== null;
     setLast({ value, outdated: fromNamed ? resultId : null });
   }
   const matches = changes !== null && (!known
@@ -181,6 +183,11 @@ export function ChangesBar({
     setRefreshProblem(null);
     setReading(false);
   }, [resultId, connected, offered]);
+
+  // The result that was being read for came, and couldn't be shown.
+  useEffect(() => {
+    if (loadFailed) setReading(false);
+  }, [loadFailed]);
 
   // A conflict names the value that replaced the one expected, and goes once that changes too.
   useEffect(() => {

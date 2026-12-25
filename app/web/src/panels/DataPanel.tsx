@@ -992,7 +992,7 @@ function DataPanelInstance({
           if (result === 'refused') refuse('This link is no longer available.');
         }
       : undefined;
-    function refresh(trigger: ViewTrigger): Promise<void | 'ignored'> | undefined {
+    function refresh(trigger: ViewTrigger): Promise<void | 'admitted' | 'ignored'> | undefined {
       if (scope === undefined || drawn === null) return;
       const base = drawn;
       const { nativeSession, watch, port } = scope;
@@ -1039,7 +1039,7 @@ function DataPanelInstance({
         return false;
       })
         .then(
-          ({ outcome }) => (outcome === 'ignored' ? outcome : undefined),
+          ({ outcome }) => outcome,
           (cause: unknown) => {
             // A newer draw or a lost host called it off, which is no refusal to report.
             if (controller.signal.aborted || !pending.isLive()) return;
@@ -1199,16 +1199,14 @@ function DataPanelInstance({
           space={space}
           panelId={panelId}
           resultId={drawn?.resultId ?? null}
+          loadFailed={state.plugin.failed !== null}
           connected={connected}
           settings={settings}
           changes={view.content ? drawn?.announcement.changes ?? null : null}
           firstFiles={firstFiles}
           save={(value, expected) => saveSetting(hostId, space, CHANGES_BASE_SETTING, value, expected)}
           refresh={shownActions === undefined || view.retryable ? null
-            : async () => {
-              const press = shownActions.readSession()?.refresh;
-              return press !== undefined && await press({ kind: 'click' }) !== 'ignored';
-            }}
+            : async () => await shownActions.readSession()?.refresh?.({ kind: 'click' }) === 'admitted'}
         />
       )}
       {view.word !== null && !onTable && (

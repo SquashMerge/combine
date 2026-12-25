@@ -524,3 +524,38 @@ describe('back to automatic', () => {
     expect(details()).toBe('1a2b3c4');
   });
 });
+
+describe('nothing is being read, and no old base is named', () => {
+  it('when the press was called off before an answer', async () => {
+    const panel = await drawn();
+    fireEvent.click(refreshButton());
+    // The same result, for a newer target: the press no longer speaks for what is offered.
+    const next = { ...changesAnnouncement('10'), targetGeneration: '2' as DecimalU64 };
+    panel.show({ summary: changesSummary(next) });
+    await reject(panel.port.refreshRequests[0]!.reject, 'busy', 'The panel refresh was cancelled.');
+    expect(off(refreshButton())).toBe(false);
+    expect(alerts()).toEqual([]);
+  });
+
+  it('when the newer result fails to load, before or after a press', async () => {
+    const panel = await drawn();
+    fireEvent.click(refreshButton());
+    await act(async () => panel.port.refreshRequests[0]!.resolve({ outcome: 'admitted' }));
+    panel.show({ summary: changesSummary(changesAnnouncement('20')) });
+    await waitFor(() => expect(panel.port.resultSends.at(-1)!.resultId).toBe('20'));
+    await reject(panel.port.resultSends.at(-1)!.reject);
+    expect(off(refreshButton())).toBe(false);
+    fireEvent.click(refreshButton());
+    await act(async () => {});
+    expect(panel.port.refreshRequests).toHaveLength(1);
+    expect(off(refreshButton())).toBe(false);
+  });
+
+  it('after a second named base that was never read', async () => {
+    const panel = await drawn({ base: 'release/2', doing: 'merge' }, 'release/2');
+    panel.show({ settings: settings('gone') });
+    panel.show({ settings: settings('') });
+    expect(base().textContent).toBe('Compared with where the branch began');
+    expect(details()).toBeUndefined();
+  });
+});
