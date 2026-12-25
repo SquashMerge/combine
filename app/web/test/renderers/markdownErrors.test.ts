@@ -4,7 +4,7 @@ vi.mock('markdown-it', () => ({
   default: class {
     linkify = { set: () => undefined, add: () => undefined };
     use(): void {}
-    render(): string {
+    parse(): never {
       throw new Error('render exploded');
     }
   },

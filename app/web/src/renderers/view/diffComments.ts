@@ -1,12 +1,14 @@
 /** Where a comment on lines of a diff points, and where those lines are in the diff drawn now. */
 import { createContext } from 'react';
-import type { CommentPlace, DiffAnchor, DiffSubject, QuotedLine, ThreadButton } from '../../model/panelThreads';
+import { startOf, utf8Bytes } from '../../model/commentPrompt';
+import type { CommentAnchor, CommentPlace, DiffAnchor, DiffSubject, QuotedLine, ThreadButton } from '../../model/panelThreads';
 import type { DecimalU64 } from '../../model/ids';
 import type { BoundDiff } from './binder';
 import { parsedFile } from './diffList';
 import type { DiffFile, DiffLine, Hunk, Side } from './diffModel';
 
 export type { DiffAnchor, DiffSubject, QuotedLine };
+export { startOf };
 
 export const QUOTE_LINES = 20;
 export const QUOTE_BYTES = 2_000;
@@ -37,32 +39,13 @@ export function linesAround(file: DiffFile, side: Side, line: DiffLine): { secti
   return null;
 }
 
-const bytesOf = (character: string): number => {
-  const point = character.codePointAt(0)!;
-  return point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
-};
-
-/** As much of the text as `max` bytes hold, in whole characters. */
-export function startOf(text: string, max: number): string {
-  let left = max;
-  let end = 0;
-  for (const character of text) {
-    left -= bytesOf(character);
-    if (left < 0) break;
-    end += character.length;
-  }
-  return text.slice(0, end);
-}
-
-const utf8Length = (text: string): number => [...text].reduce((sum, character) => sum + bytesOf(character), 0);
-
 /** The lines as a comment keeps them, from the first. The limits may end it before the last. */
 export function quote(lines: readonly (Omit<QuotedLine, 'cut'> & { cut?: boolean })[]): QuotedLine[] {
   const quoted: QuotedLine[] = [];
   let left = QUOTE_BYTES;
   for (const { text, changed, cut = false } of lines.slice(0, QUOTE_LINES)) {
     const start = startOf(text, QUOTE_LINE_BYTES);
-    left -= utf8Length(start);
+    left -= utf8Bytes(start);
     if (left < 0) break;
     quoted.push({ text: start, changed, cut: cut || start.length < text.length });
   }
@@ -200,10 +183,10 @@ export interface CardButton {
   title?: string | undefined;
 }
 
-/** A comment as the diff draws it. It is another object only when something it shows has changed. */
-export interface DiffCard {
+/** A comment as the panel draws it. It is another object only when something it shows has changed. */
+export interface CommentCard<A extends CommentAnchor = CommentAnchor> {
   id: DecimalU64;
-  anchor: DiffAnchor;
+  anchor: A;
   /** What the user wrote. */
   text: string;
   /** Where it stands, such as "Not sent". */
@@ -219,6 +202,9 @@ export interface DiffCard {
   /** The agent asked something. */
   waiting: boolean;
 }
+
+/** A comment on a diff. */
+export type DiffCard = CommentCard<DiffAnchor>;
 
 /** A card and the lines it is on now, or was on where they are lost. */
 export interface PlacedCard {

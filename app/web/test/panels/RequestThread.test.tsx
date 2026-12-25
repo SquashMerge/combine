@@ -2,8 +2,9 @@ import { act, cleanup, fireEvent, render, renderHook, screen, within } from '@te
 import { useSyncExternalStore } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
-import type { DiffAnchor, HoldReason, PanelDraft, PanelRequest, PanelThread, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
+import type { CommentAnchor, DiffAnchor, HoldReason, PanelDraft, PanelRequest, PanelThread, PartAnchor, PassageAnchor, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
 import { EMPTY_THREAD_ENTRY } from '../../src/model/panelThreads';
+import type { DrawnDiagram, DrawnNote } from '../../src/model/passage';
 import type { SpaceKey } from '../../src/model/space';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
 import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads, sendHint, usePanelThreads, unsentComments } from '../../src/shell/usePanelThreads';
@@ -1482,13 +1483,13 @@ const lines = (start: number, over: Partial<DiffAnchor> = {}): DiffAnchor => ({
   type: 'diff', path: 'src/retry.ts', side: 'new', section: 0, start, end: start, blob: '1a2b3c4',
   lines: [{ text: 'retry()', changed: true, cut: false }], subject: null, lost: false, ...over,
 });
-const draftOn = (id: string, text: string, anchor: DiffAnchor): PanelDraft =>
+const draftOn = (id: string, text: string, anchor: CommentAnchor): PanelDraft =>
   ({ id: id as DecimalU64, text, anchor, createdMs: 1, updatedMs: 1 });
 const holding = (drafts: PanelDraft[], requests: PanelRequest[] = [], bound: PanelThread['agent'] = AGENT): PanelThread =>
   ({ ...thread(requests, null, bound), drafts });
 
 /** The box on lines just picked. */
-const pick = (app: ReturnType<typeof mount>, anchor: DiffAnchor, extended = false) => act(() => {
+const pick = (app: ReturnType<typeof mount>, anchor: CommentAnchor, extended = false) => act(() => {
   app.store.pick(SPACE, 'p', anchor, 'pointer', extended, { terminal: T8, seen: null, instance: 'core-a' }, app.offered.session);
 });
 const press = async (name: string | RegExp, detail = 1) => {
@@ -2167,4 +2168,160 @@ describe('comments, after review', () => {
       expect(actions(app)).toHaveLength(0);
       vi.restoreAllMocks();
     });
+});
+
+describe('16: comments on a text or a diagram', () => {
+  const placeButton = (at: Element) => at.querySelector<HTMLButtonElement>('.request-place button');
+  const passage = (text: string, over: Partial<PassageAnchor> = {}): PassageAnchor => ({
+    type: 'passage', file: null, start: 1, end: 1, text, cut: false, before: '', after: '', only: true, lost: false, ...over,
+  });
+  const part: PartAnchor = { type: 'part', kind: 'node', id: 'B', text: 'Retry?', cut: false, lost: false };
+  /** A text of one paragraph a line. */
+  const text = (file: string | null, ...blocks: string[]): DrawnNote => {
+    let start = 0;
+    return {
+      type: 'passage', file, text: blocks.join('\n'),
+      blocks: blocks.map((block, at) => {
+        const from = start;
+        start += block.length + 1;
+        return { start: from, end: start, first: 2 * at + 1, last: 2 * at + 1, code: false };
+      }),
+    };
+  };
+  const diagram = (label: string): DrawnDiagram => ({ type: 'part', parts: [{ kind: 'node', id: 'B', text: label }] });
+  const draw = (app: ReturnType<typeof mount>, key: string, drawn: DrawnNote | DrawnDiagram | null) =>
+    act(() => app.store.reportText(SPACE, 'p', key, drawn));
+  const messages = () => draftRows().map((item) => item.querySelector('.request-message')!.textContent);
+  const sent = (app: ReturnType<typeof mount>) =>
+    app.port.threadActions.flatMap(({ action }) => (action.type === 'send_drafts' ? action.drafts.map(({ id, place }) => [id, place]) : []));
+
+  it('are listed in the order of the text, with their lines now and their words once they are gone', () => {
+    const app = mount();
+    app.push(holding([
+      draftOn('1', 'on two', passage('two')), draftOn('2', 'on gone', passage('gone')), draftOn('3', 'on one', passage('first', { start: 5, end: 5 })),
+      draftOn('4', 'on old', passage('old', { before: 'A paragraph that is long enough.\n', after: '\nAnother one that is long enough.' })),
+    ]));
+    show();
+    // Nothing drawn says nothing, and leads nowhere.
+    expect(messages()).toEqual(['on two', 'on gone', 'on old', 'on one']);
+    expect(draftRows().map(placeButton)).toEqual([null, null, null, null]);
+    expect(document.querySelector('.combine-view__diff-quote')).toBeNull();
+    draw(app, '1', text(null, 'first', 'two', 'A paragraph that is long enough.', 'new', 'Another one that is long enough.'));
+    expect(messages()).toEqual(['on one', 'on two', 'on old', 'on gone']);
+    expect(draftRows().map((item) => item.querySelector('.request-place')!.textContent)).toEqual([
+      'Line 1 of this note', 'Line 3 of this note', 'Line 7 of this noteChanged since', 'Line 1 of this noteNo longer in the text',
+    ]);
+    expect(draftRows().map((item) => item.querySelector('.combine-view__diff-quote')?.textContent)).toEqual([undefined, undefined, 'old', 'gone']);
+    expect(draftRows().map((item) => placeButton(item)?.title)).toEqual(['Show in the text', 'Show in the text', 'Show in the text', undefined]);
+  });
+
+  it('of another file are grouped apart, sent apart unchecked, and found again', async () => {
+    const app = mount();
+    const old = passage('We wait.', { file: 'docs/old.md' });
+    app.push(holding([draftOn('1', 'on old', old), draftOn('2', 'on own', passage('We wait.')), draftOn('3', 'on plan', passage('We wait.', { file: 'docs/plan.md' }))]));
+    draw(app, 'docs/plan.md 1', text('docs/plan.md', 'Top.', 'We wait.'));
+    expect(screen.getByTestId('thread-state').textContent).toBe('1 comment not sent');
+    show();
+    expect(messages()).toEqual(['on plan', 'on old', 'on own']);
+    expect(screen.getByText('In docs/old.md')).toBeTruthy();
+    expect(screen.getByText("In this panel's earlier text")).toBeTruthy();
+    const sends = () => screen.getAllByRole('button', { name: 'Send 1 to codex' });
+    expect(sends()).toHaveLength(3);
+    for (const at of [0, 1, 2]) {
+      await act(async () => { fireEvent.click(sends()[at]!, { detail: 1 }); });
+      await settleCall(() => app.port.threadActions.at(-1)!.resolve());
+    }
+    expect(sent(app).sort()).toEqual([
+      ['1', { type: 'unchecked' }], ['2', { type: 'unchecked' }], ['3', { type: 'at', start: 3, end: 3, section: 0, blob: null }],
+    ]);
+    // Back to the panel's own text.
+    draw(app, ' 2', text(null, 'We wait.'));
+    expect(messages()[0]).toBe('on own');
+    expect(placeButton(draftRows()[0]!)!.textContent).toBe('Line 1 of this note');
+    expect(screen.getByText('In docs/plan.md')).toBeTruthy();
+  });
+
+  it('16: of a Markdown panel that is a diagram now, and of a diagram that is a diff now', async () => {
+    const app = mount();
+    app.push(holding([draftOn('1', 'on text', passage('We wait.')), draftOn('2', 'on node', part), draftOn('3', 'on lines', lines(1))]));
+    show();
+    draw(app, '1', diagram('Try again?'));
+    expect(messages()).toEqual(['on node', 'on lines', 'on text']);
+    expect(draftRows()[0]!.querySelector('.request-place')!.textContent).toBe('Node B, "Retry?"Now "Try again?"');
+    expect(placeButton(draftRows()[0]!)!.title).toBe('Show in the diagram');
+    expect(screen.getByText("In this panel's earlier text")).toBeTruthy();
+    expect(screen.getByText('Another diff')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Send 1 to codex' })[0]!, { detail: 1 }); });
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    // The daemon takes no lines for a part.
+    expect(sent(app)).toEqual([['2', { type: 'unchecked' }]]);
+    draw(app, '2', { type: 'part', parts: [] });
+    expect(draftRows()[0]!.textContent).toContain('No longer in the diagram');
+    act(() => app.store.report(SPACE, 'p', { files: [], subject: null, complete: true }));
+    expect(messages()[0]).toBe('on lines');
+    expect(screen.getByText('In an earlier diagram')).toBeTruthy();
+  });
+
+  it('are sent as lost once their words changed or are gone, and unchecked while nothing is drawn', async () => {
+    const app = mount();
+    const changed = passage('old', { before: 'A paragraph that is long enough.\n', after: '\nAnother one that is long enough.' });
+    app.push(holding([draftOn('1', 'on gone', passage('gone')), draftOn('2', 'on old', changed)]));
+    await press('Send 2 to codex');
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    draw(app, '1', text(null, 'A paragraph that is long enough.', 'new', 'Another one that is long enough.'));
+    await press('Send 2 to codex');
+    expect(sent(app).map(([, place]) => place)).toEqual([
+      { type: 'unchecked' }, { type: 'unchecked' }, { type: 'lost' }, { type: 'lost' },
+    ]);
+  });
+
+  it('a repeated report changes nothing, and only its own kind takes a drawing away', () => {
+    const app = mount();
+    const change = () => app.store.entry(SPACE, 'p').shown;
+    draw(app, '1', text(null, 'one'));
+    const first = change();
+    draw(app, '1', text(null, 'one'));
+    act(() => app.store.report(SPACE, 'p', null));
+    expect(change()).toBe(first);
+    draw(app, '2', text(null, 'one'));
+    expect(change()!.change).toBeGreaterThan(first!.change);
+    act(() => app.store.report(SPACE, 'p', { files: [], subject: null, complete: true }));
+    draw(app, '', null);
+    expect(change()!.subject).toBe('diff:');
+    act(() => app.store.report(SPACE, 'p', null));
+    draw(app, '2', text(null, 'one'));
+    draw(app, '', null);
+    expect(change()).toBeNull();
+  });
+
+  it('a comment written on a passage is saved with it, and a second selection starts another', async () => {
+    const app = mount();
+    const gone = vi.fn();
+    act(() => { app.store.reach(SPACE, 'p', gone); });
+    draw(app, '1', text(null, 'one', 'two'));
+    pick(app, passage('one'));
+    expect(screen.getByText('Line 1 of this note')).toBeTruthy();
+    expect(field().getAttribute('aria-label')).toBe('Comment on line 1 of this note');
+    type('First');
+    // A longer selection is another passage, not the same one made longer.
+    pick(app, passage('one\ntwo', { end: 3 }), true);
+    expect(app.port.threadDrafts[0]!.draft).toMatchObject({ text: 'First', anchor: passage('one') });
+    await settleCall(() => app.port.threadDrafts[0]!.resolve('7' as DecimalU64));
+    expect(field().value).toBe('');
+    type('Now');
+    await press('Send now');
+    await settleCall(() => app.port.threadDrafts[1]!.resolve('8' as DecimalU64));
+    expect(sent(app)).toEqual([['8', { type: 'at', start: 1, end: 3, section: 0, blob: null }]]);
+    app.push(holding([draftOn('7', 'First', passage('one'))]));
+    show();
+    fireEvent.click(placeButton(draftRows()[0]!)!);
+    expect(gone).toHaveBeenCalledWith(passage('one'), undefined);
+  });
+
+  it('on a part whose ID is too long to quote is refused in the box', () => {
+    const app = mount();
+    pick(app, { ...part, id: `${'é'.repeat(255)}a` });
+    expect(screen.getByText(/^This part's ID is too long to quote/)).toBeTruthy();
+    expect(field().readOnly).toBe(true);
+  });
 });

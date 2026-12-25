@@ -195,7 +195,7 @@ describe('39: a review thread', () => {
     act(() => app.comments().pick!(ANCHOR, { by: 'pointer', extended: false }));
     act(() => app.store.setDraft(SPACE, 'p', 'My own'));
     act(() => app.comments().address!(REVIEWED, 'pointer'));
-    expect(app.port.threadDrafts.map(({ draft: { text, anchor } }) => [text, anchor?.about])).toEqual([['My own', undefined]]);
+    expect(app.port.threadDrafts.map(({ draft: { text, anchor } }) => [text, (anchor as DiffAnchor).about])).toEqual([['My own', undefined]]);
     await act(async () => { app.port.threadDrafts[0]!.resolve('9' as DecimalU64); });
     expect(entry(app)).toMatchObject({ comment: { anchor: REVIEWED }, drafts: { comment: 'Address this comment.' } });
   });
@@ -274,4 +274,19 @@ describe('another program where the agent was', () => {
     shown.push(thread([], { drafts: [draft('7')] }));
     expect(shown.cards().map((card) => card.also)).toEqual([undefined]);
   });
+});
+
+it('17: leaves out what is on a passage or a part, which no diff draws', () => {
+  const passage = {
+    type: 'passage' as const, file: null, start: 1, end: 1, text: 'one', cut: false, before: '', after: '', only: true, lost: false,
+  };
+  const app = mount(thread([request('open', [user('sent')], { anchor: passage })], { drafts: [{ ...draft('6'), anchor: passage }, draft('7')] }));
+  expect(app.cards().map(({ id }) => id)).toEqual(['7']);
+  act(() => app.store.pick(SPACE, 'p', passage, 'pointer', false, { terminal: T8, seen: null, instance: 'core-a' }, app.space.session));
+  expect(app.comments().picked).toBeNull();
+  const go = vi.fn();
+  app.comments().reach!(go);
+  app.store.goTo(SPACE, 'p', passage);
+  app.store.goTo(SPACE, 'p', ANCHOR);
+  expect(go.mock.calls).toEqual([[ANCHOR, undefined]]);
 });

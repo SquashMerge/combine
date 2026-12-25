@@ -3,18 +3,28 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { type DecimalU64, type TermId } from '../../src/model/ids';
 import {
+  type CommentAnchor,
   type DiffAnchor,
   type HoldReason,
   type PanelRequest,
   type PanelThread,
+  type PartAnchor,
+  type PassageAnchor,
   type RequestView,
   type ThreadMessage,
   type ThreadPhase,
   type ThreadTerminal,
+  commentLabel,
+  linesFixed,
+  linesLabel,
   parsePanelThread,
   requestView,
+  sameAnchor,
   sameLines,
+  subjectLabel,
+  subjectOf,
   quotedPath,
+  unquotable,
 } from '../../src/model/panelThreads';
 
 const TERMINAL = 'hc:t8' as TermId;
@@ -254,4 +264,51 @@ it('quotes a path as the daemon types it, so that the limit counts the same byte
   };
   expect(paths.length).toBeGreaterThan(0);
   for (const { path, quoted } of paths) expect(quotedPath(path, true)).toBe(quoted);
+});
+
+describe('comments on a passage and on a part of a diagram', () => {
+  const diff: DiffAnchor = {
+    type: 'diff', path: 'a.ts', side: 'new', section: 0, start: 1, end: 2, blob: null, lines: [], subject: null, lost: false,
+  };
+  const passage: PassageAnchor = {
+    type: 'passage', file: 'docs/plan.md', start: 41, end: 43, text: 'We wait.', cut: false, before: 'a', after: 'b', only: true, lost: false,
+  };
+  const note: PassageAnchor = { ...passage, file: null, start: 3, end: 5 };
+  const node: PartAnchor = { type: 'part', kind: 'node', id: 'B', text: 'Retry?', cut: false, lost: false };
+  const group: PartAnchor = { ...node, kind: 'group', id: 'S', text: 'Store' };
+
+  it('are named by their lines, or by their kind and ID', () => {
+    const all: CommentAnchor[] = [diff, passage, note, { ...note, end: 3 }, node, group, { ...node, text: '' }, { ...node, text: 'Try\nagain' }];
+    expect(all.map(linesLabel)).toEqual([
+      'a.ts, new lines 1–2', 'docs/plan.md, lines 41–43', 'Lines 3–5 of this note', 'Line 3 of this note',
+      'Node B, "Retry?"', 'Group S, "Store"', 'Node B', 'Node B, "Try again"',
+    ]);
+    expect([passage, note, group].map(commentLabel)).toEqual([
+      'Comment on docs/plan.md, lines 41–43', 'Comment on lines 3–5 of this note', 'Comment on group S, "Store"',
+    ]);
+  });
+
+  it('are the same comment by their words and neighbours, or by kind, ID and label, whatever the lines are now', () => {
+    expect(sameAnchor(passage, { ...passage, start: 50, end: 52, only: false, lost: true })).toBe(true);
+    for (const other of [{ file: null }, { text: 'We' }, { before: 'x' }, { after: 'x' }]) {
+      expect(sameAnchor(passage, { ...passage, ...other })).toBe(false);
+    }
+    expect(sameAnchor(node, { ...node, lost: true })).toBe(true);
+    for (const other of [{ kind: 'group' as const }, { id: 'C' }, { text: 'Try' }]) expect(sameAnchor(node, { ...node, ...other })).toBe(false);
+    expect([sameAnchor(diff, passage), sameAnchor(passage, node), sameAnchor(node, diff), sameAnchor(diff, { ...diff })])
+      .toEqual([false, false, false, true]);
+    expect([diff, passage, node].map((anchor) => linesFixed({ anchor, id: null, by: 'key' } as never))).toEqual([false, true, true]);
+  });
+
+  it('16: tell what they are in', () => {
+    expect([diff, passage, note, node, group].map(subjectOf)).toEqual(['diff:', 'file:docs/plan.md', 'note', 'diagram', 'diagram']);
+    expect([diff, passage, note, node].map(subjectLabel))
+      .toEqual(['Another diff', 'In docs/plan.md', "In this panel's earlier text", 'In an earlier diagram']);
+  });
+
+  it('are refused for a path or an ID that is too long to quote', () => {
+    expect([diff, passage, note, node, { ...passage, file: 'é'.repeat(511) }, { ...node, id: 'é'.repeat(255) }].map(unquotable))
+      .toEqual([false, false, false, false, false, false]);
+    expect([{ ...passage, file: `${'é'.repeat(511)}a` }, { ...node, id: `${'é'.repeat(255)}a` }].map(unquotable)).toEqual([true, true]);
+  });
 });

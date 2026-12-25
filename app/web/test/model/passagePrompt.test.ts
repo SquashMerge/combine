@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { drawnComment, drawnPlace, type PartAnchor, type PassageAnchor } from '../../src/model/passagePrompt';
+import type { PartAnchor, PassageAnchor } from '../../src/model/panelThreads';
+import { drawnComment, drawnPlace } from '../../src/model/passagePrompt';
 
 const shared = JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures/diff-quotes.json'), 'utf8')) as {
   drawn: { name: string; anchor: PassageAnchor | PartAnchor; place: string; comment: string[] }[];

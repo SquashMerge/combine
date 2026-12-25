@@ -24,6 +24,23 @@ const ABOUT_MAX_BYTES = [2_048, 1_024, 512, 256, 0] as const;
 
 export const utf8Bytes = (text: string): number => new TextEncoder().encode(text).length;
 
+const bytesOf = (character: string): number => {
+  const point = character.codePointAt(0)!;
+  return point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+};
+
+/** As much of the text as `max` bytes hold, in whole characters. */
+export function startOf(text: string, max: number): string {
+  let left = max;
+  let end = 0;
+  for (const character of text) {
+    left -= bytesOf(character);
+    if (left < 0) break;
+    end += character.length;
+  }
+  return text.slice(0, end);
+}
+
 /** What can't be seen, but for the tab, and what could read as a mention. */
 const ESCAPED = new RegExp(String.raw`(?!\t)[\p{Cc}\p{Cf}\u2028\u2029]|${MENTION}`, 'gu');
 

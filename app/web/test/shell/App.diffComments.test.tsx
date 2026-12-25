@@ -383,7 +383,7 @@ describe('comments on a diff in the window', () => {
       expect(app.daemon.threadActions.at(-1)!.action).toMatchObject({ type: 'send_drafts', drafts: [{ id: '7' }] });
       await resolve(() => app.daemon.threadActions.at(-1)!.resolve());
       await app.push({ ...drafts(anchor('src/file-0.ts', { start: 9, end: 9, lines: [{ text: 'line 9', changed: false, cut: false }] })),
-        requests: [sent('7', draft.anchor!)] });
+        requests: [sent('7', draft.anchor as DiffAnchor)] });
       expect(under('t')).toEqual(['t', '7', 'u', '1']);
       expect(document.querySelector('[data-comment="7"]')!.textContent).toContain("About alice's comment");
       // Again, which is another comment.
@@ -403,10 +403,10 @@ describe('comments on a diff in the window', () => {
       await click(address('t'));
       type('Do it');
       await escape();
-      const { anchor: at } = app.daemon.threadDrafts[0]!.draft;
+      const at = app.daemon.threadDrafts[0]!.draft.anchor as DiffAnchor;
       expect(at).toMatchObject({ start: 40, end: 41, blob: null, lines: [{ text: 'gone' }, { text: 'too' }] });
       await resolve(() => app.daemon.threadDrafts[0]!.resolve('7' as DecimalU64));
-      const [draft] = drafts(at!).drafts;
+      const [draft] = drafts(at).drafts;
       await app.push({ ...drafts(), drafts: [{ ...draft!, id: '7' as DecimalU64 }] });
       expect(under('t')).toEqual(['t', '7']);
       expect(document.querySelector('[data-comment="7"]')!.textContent).toContain('Outdated');
@@ -418,8 +418,8 @@ describe('comments on a diff in the window', () => {
       await click(address('u'));
       type('Do it');
       await escape();
-      const { anchor: at } = app.daemon.threadDrafts[0]!.draft;
-      expect([at!.start, at!.end, at!.lines.length, at!.lines.at(-1)!.text]).toEqual([5, 24, 20, 'line 24']);
+      const at = app.daemon.threadDrafts[0]!.draft.anchor as DiffAnchor;
+      expect([at.start, at.end, at.lines.length, at.lines.at(-1)!.text]).toEqual([5, 24, 20, 'line 24']);
     });
 
     it('42: text on other lines is kept as a draft first', async () => {
@@ -427,7 +427,7 @@ describe('comments on a diff in the window', () => {
       await pick(3);
       type('Not done');
       await click(address('t'));
-      expect(app.daemon.threadDrafts.map(({ draft }) => [draft.text, draft.anchor!.start])).toEqual([['Not done', 3]]);
+      expect(app.daemon.threadDrafts.map(({ draft }) => [draft.text, (draft.anchor as DiffAnchor).start])).toEqual([['Not done', 3]]);
       await resolve(() => app.daemon.threadDrafts[0]!.resolve('1' as DecimalU64));
       expect([field().value, screen.queryByText('src/file-0.ts, new line 9') !== null]).toEqual(['Address this comment.', true]);
     });

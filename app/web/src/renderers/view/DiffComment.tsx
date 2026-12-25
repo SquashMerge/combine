@@ -1,9 +1,10 @@
 /** A comment under its lines in a diff. It only reads: the box writes, and the list holds the whole of it. */
-import { memo, useCallback, useContext, useId, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useContext } from 'react';
 import { aboutLabel, type QuotedLine } from '../../model/panelThreads';
 import { OPEN_URL_ATTRIBUTE } from '../links';
+import { CommentBody } from './CommentBody';
 import { DiffCommentsContext, isAbout, QUOTE_ON_CARD } from './diffComments';
-import type { CardButton, PlacedCard } from './diffComments';
+import type { CardAction, PlacedCard } from './diffComments';
 import { DiffRowContext, useControl } from './diffList';
 import './diff.css';
 
@@ -16,29 +17,6 @@ export function DiffQuote({ lines, left }: { lines: readonly QuotedLine[]; left:
       {lines.map(({ text, cut }, at) => <span key={at}>{cut ? `${text}…` : text}</span>)}
       {left > 0 && <span className="combine-view__diff-quote-more">{`… ${left} more ${left === 1 ? 'line' : 'lines'}`}</span>}
     </div>
-  );
-}
-
-function Button({ button, card, describedBy }: {
-  button: CardButton;
-  card: PlacedCard['card'];
-  describedBy?: string | undefined;
-}) {
-  const comments = useContext(DiffCommentsContext);
-  const listed = useContext(DiffRowContext);
-  const blocked = comments?.cardsOff === true && button.action !== 'show';
-  const press = useControl((event) => {
-    // A double-click's second click presses nothing, nor does one on a button that was just moved there.
-    if (blocked || event.detail > 1 || (event.detail === 1 && listed?.cardsMoved() === true)) return;
-    if (button.action !== 'show') listed?.cardPressed(card.id);
-    comments?.act?.(card.id, button.action);
-  });
-  return (
-    <button ref={press} type="button" aria-disabled={blocked ? 'true' : undefined} title={button.title}
-      aria-describedby={describedBy}
-      tabIndex={listed?.active === false ? -1 : undefined}>
-      {button.label}
-    </button>
   );
 }
 
@@ -74,21 +52,6 @@ export function keepEvents(element: HTMLElement | null): (() => void) | undefine
 
 export const DiffComment = memo(function DiffComment({ placed }: { placed: PlacedCard }) {
   const { card, side, start, end, lost } = placed;
-  const text = useRef<HTMLDivElement>(null);
-  /** More was written than the card shows, or fits on a finished one's line. */
-  const [cut, setCut] = useState(false);
-  useLayoutEffect(() => {
-    const element = text.current;
-    if (element === null) return;
-    const read = () => setCut([...element.children].some((part) => part.scrollHeight > part.clientHeight + 1
-      || part.scrollWidth > part.clientWidth + 1));
-    read();
-    if (typeof ResizeObserver === 'undefined') return;
-    const resize = new ResizeObserver(read);
-    resize.observe(element);
-    return () => resize.disconnect();
-  }, [card]);
-
   const listen = useCallback(keepEvents, []);
 
   const one = start === end;
@@ -98,9 +61,11 @@ export const DiffComment = memo(function DiffComment({ placed }: { placed: Place
   const listed = useContext(DiffRowContext);
   const link = listed !== undefined && isAbout(card.anchor, listed.threads) ? card.anchor.about!.url : null;
   const toThread = useControl(() => { if (link !== null) listed?.showThread(link); });
-  const more: CardButton = { action: 'show', label: 'Show all' };
-  const alsoId = useId();
-  const sends = ({ action }: CardButton) => action === 'send' || action === 'send_again' || action === 'send_draft';
+  const comments = useContext(DiffCommentsContext);
+  const act = (action: CardAction) => {
+    if (action !== 'show') listed?.cardPressed(card.id);
+    comments?.act?.(card.id, action);
+  };
   return (
     <div
       ref={listen}
@@ -124,20 +89,8 @@ export const DiffComment = memo(function DiffComment({ placed }: { placed: Place
         <strong>{card.label}</strong>
       </p>
       {quoted.length > 0 && <DiffQuote lines={quoted} left={card.anchor.end - card.anchor.start + 1 - quoted.length} />}
-      <div className="combine-view__diff-comment-text" ref={text} data-answered={card.said === null ? undefined : 'true'}>
-        {!card.finished && <p>{card.text}</p>}
-        {card.said !== null && <p>{`${card.said.by}: ${card.said.text}`}</p>}
-        {card.finished && card.said === null && <p>{card.text}</p>}
-        {card.note !== null && !card.finished && <p className="combine-view__diff-comment-note">{card.note}</p>}
-      </div>
-      <div className="combine-view__diff-comment-buttons">
-        {card.buttons.map((button) => (
-          <Button key={button.action} button={button} card={card}
-            describedBy={card.also !== undefined && sends(button) ? alsoId : undefined} />
-        ))}
-        {cut && <Button button={more} card={card} />}
-      </div>
-      {card.also !== undefined && <p id={alsoId} className="combine-view__diff-comment-note">{card.also}</p>}
+      <CommentBody card={card} off={comments?.cardsOff === true} reachable={listed?.active !== false}
+        moved={() => listed?.cardsMoved() === true} act={act} />
     </div>
   );
 });

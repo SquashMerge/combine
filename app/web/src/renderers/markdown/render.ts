@@ -3,6 +3,7 @@ import type { Renderer } from '../../model/render';
 import { failureFrom, refuseOversizedSource, wrapFragment } from '../outcome';
 import { sanitize } from '../sanitize/sanitize';
 import { highlightBudget, highlightCode } from './highlight';
+import { blockLines } from './lines';
 import { labelTasks, taskLists } from './tasks';
 import './markdown.css';
 
@@ -33,9 +34,13 @@ export const renderMarkdown: Renderer = async (source, maxBytes) => {
     const refused = refuseOversizedSource(source, maxBytes);
     if (refused) return refused;
     budget = highlightBudget();
+    const env = {};
+    const tokens = md.parse(source, env);
+    const html = md.renderer.render(tokens, md.options, env);
     return {
       ok: true,
-      fragment: wrapFragment('combine-markdown', labelTasks(sanitize(md.render(source), 'html'))),
+      fragment: wrapFragment('combine-markdown', labelTasks(sanitize(html, 'html'))),
+      lines: blockLines(tokens),
     };
   } catch (e) {
     return failureFrom(e);

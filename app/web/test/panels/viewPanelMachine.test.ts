@@ -209,6 +209,14 @@ describe('viewPanelMachine fetching', () => {
     expect(run.state.shown).toEqual({ revision: '6', status: 'rendered', error: null });
   });
 
+  it('F5 hands on the source lines that came with the drawing, and none that did not', () => {
+    const run = new Run();
+    const lines = [[1, 1], [3, 4]] as const;
+    run.show('6', { ok: true, fragment: document.createDocumentFragment(), lines });
+    run.show('7');
+    expect(run.effects.flatMap((effect) => (effect.kind === 'show' ? [effect.lines] : []))).toEqual([lines, undefined]);
+  });
+
   it('F5 shows a render failure as an error and clears the content', () => {
     const run = new Run();
     run.entry(listed('5'));

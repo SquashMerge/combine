@@ -15,7 +15,9 @@ import { type LastAgents, currentLastAgent } from '../model/lastAgent';
 import {
   COMMENT_TARGET, newKey, type StoredThreadEntry,
   type CommentBox,
+  type CommentAnchor,
   type CommentPlace,
+  type CommentReach,
   type DiffAnchor,
   type DraftPlace,
   EMPTY_THREAD_ENTRY,
@@ -24,8 +26,9 @@ import {
   type PickedBy,
   REQUEST_MAX_BYTES,
   linesFixed,
-  pathTooLong,
-  sameLines,
+  sameAnchor,
+  subjectOf,
+  unquotable,
   type PanelThreads,
   type RowChoice,
   type ThreadAction,
@@ -38,11 +41,12 @@ import {
   isUnfinished,
   removedName,
 } from '../model/panelThreads';
+import { type DrawnDiagram, type DrawnNote, type PassagePlace, placePart, placePassage } from '../model/passage';
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
 import type { BoundDiff } from '../renderers/view/binder';
-import { type DrawnDiff, type GoTo, locate, placeInList, placeOf } from '../renderers/view/diffComments';
+import { type DrawnDiff, locate, placeInList, placeOf } from '../renderers/view/diffComments';
 import { isMacPlatform, shortcutLabel } from './platform';
 
 /** How long after a watch is answered a thread the host didn't push again is kept. */
@@ -82,6 +86,86 @@ export const sameDiff = (a: DrawnDiff, b: DrawnDiff): boolean => {
     && was.every((file, at) => file.path === is[at]!.path && file.patch === is[at]!.patch);
 };
 
+/** What a panel draws, as its comments need it: which are on it, and where. */
+interface Drawing {
+  /** Of the comments it can have, as `subjectOf` names it. */
+  subject: string;
+  /** Another one when what is drawn changed. */
+  key: DrawnDiff | string;
+  place: (anchor: CommentAnchor) => CommentPlace;
+  rank: (anchor: CommentAnchor) => number;
+  draftPlace: (anchor: CommentAnchor) => DraftPlace;
+}
+
+/** Past every place in a drawing, for listing what isn't in it after what is. */
+const LAST = 1e12;
+
+const UNCHECKED: DraftPlace = { type: 'unchecked' };
+
+function diffDrawing(diff: DrawnDiff): Drawing {
+  const located = new WeakMap<DiffAnchor, { node: BoundDiff | undefined }>();
+  return {
+    subject: `diff:${diff.subject?.id ?? ''}`,
+    key: diff,
+    place: (anchor) => (anchor.type === 'diff' ? placeInList(anchor, diff) : { at: 'other' }),
+    rank(anchor) {
+      if (anchor.type !== 'diff') return LAST;
+      const files = [...diff.files];
+      let file = files.findIndex(({ path }) => path === anchor.path);
+      // A path can be there twice, and the comment is on the one that has its lines. Looked for only
+      // then, and kept: this is in a sort that runs at each letter typed.
+      if (files.some(({ path }, at) => at > file && path === anchor.path)) {
+        let known = located.get(anchor);
+        if (known === undefined) located.set(anchor, known = { node: locate(anchor, diff).node });
+        if (known.node !== undefined) file = files.indexOf(known.node);
+      }
+      return (file === -1 ? files.length : file) * 1e9 + anchor.start;
+    },
+    draftPlace: (anchor) => (anchor.type === 'diff' ? draftPlace(anchor, diff) : UNCHECKED),
+  };
+}
+
+function textDrawing(drawn: DrawnNote | DrawnDiagram, key: string): Drawing {
+  /** Each is looked for once in a drawing. */
+  const found = new WeakMap<CommentAnchor, PassagePlace>();
+  const placeOfPassage = (anchor: Extract<CommentAnchor, { type: 'passage' }>): PassagePlace => {
+    let place = found.get(anchor);
+    if (place === undefined) found.set(anchor, place = placePassage(anchor, drawn));
+    return place;
+  };
+  return {
+    subject: subjectOf(drawn),
+    key,
+    place(anchor) {
+      if (anchor.type === 'diff') return { at: 'other' };
+      if (anchor.type === 'part') {
+        const place = placePart(anchor, drawn);
+        if (place.at !== 'found') return { at: place.at };
+        return { at: 'here', ...(place.text === anchor.text ? {} : { label: place.text }) };
+      }
+      const place = placeOfPassage(anchor);
+      if (!('first' in place)) return { at: place.at };
+      return { at: place.at === 'found' ? 'here' : 'changed', start: place.first, end: place.last };
+    },
+    rank(anchor) {
+      if (anchor.type === 'diff') return LAST;
+      if (anchor.type === 'part') {
+        const place = placePart(anchor, drawn);
+        return place.at === 'found' ? place.index : LAST;
+      }
+      const place = placeOfPassage(anchor);
+      return 'first' in place ? place.start : LAST + anchor.start;
+    },
+    draftPlace(anchor) {
+      const { at, start, end } = this.place(anchor);
+      if (at === 'lost' || at === 'changed') return { type: 'lost' };
+      // A part has no lines to name.
+      if (at !== 'here' || start === undefined || end === undefined) return UNCHECKED;
+      return { type: 'at', start, end, section: 0, blob: null };
+    },
+  };
+}
+
 /** The threads as the shell holds them, with the whole store. */
 export type ShellThreads = PanelThreads<ThreadStore>;
 
@@ -109,7 +193,7 @@ export function unsentComments(entry: ThreadEntry): number {
   const text = unsavedComment(entry);
   // A draft with these words on these lines is counted once: it is what a save with a lost reply stored.
   const counted = box === null || text === ''
-    || drafts.some((draft) => draft.id === box.id || (draft.text === text && sameLines(draft.anchor, box.anchor)));
+    || drafts.some((draft) => draft.id === box.id || (draft.text === text && sameAnchor(draft.anchor, box.anchor)));
   return drafts.length + (counted ? 0 : 1);
 }
 
@@ -135,14 +219,13 @@ export class ThreadStore implements ThreadControls {
   private readonly dismissed = new Set<string>();
   /** By space, the closed panels its newest full list named. */
   private readonly closed = new Map<string, ReadonlySet<string>>();
-  /** The diff each panel draws now, which only the panel that draws it knows. */
-  private readonly diffs = new Map<string, DrawnDiff>();
-  private diffChanges = 0;
-  /** Where lines were found in a diff, so that each keystroke in a box doesn't look again. */
-  private readonly places = new WeakMap<DiffAnchor, { diff: DrawnDiff; place: CommentPlace }>();
-  private readonly located = new WeakMap<DiffAnchor, { diff: DrawnDiff; node: BoundDiff | undefined }>();
-  /** How to go to lines of the diff each panel draws. */
-  private readonly reaches = new Map<string, GoTo>();
+  /** What each panel draws now that comments can be on, which only the panel that draws it knows. */
+  private readonly drawings = new Map<string, Drawing>();
+  private drawingChanges = 0;
+  /** Where something was found in a drawing, so that each keystroke in a box doesn't look again. */
+  private readonly places = new WeakMap<CommentAnchor, { drawing: Drawing; place: CommentPlace }>();
+  /** How to go to a comment in what each panel draws. */
+  private readonly reaches = new Map<string, CommentReach>();
   /** How many threads draw each panel now. */
   private readonly drawing = new Map<string, number>();
 
@@ -388,45 +471,59 @@ export class ThreadStore implements ThreadControls {
 
   /** What the panel's diff draws now, or `null` once it draws none. */
   report(space: SpaceKey, panel: string, drawn: DrawnDiff | null): void {
+    const before = this.drawings.get(keyOf(space, panel))?.key;
+    const diff = typeof before === 'object' ? before : undefined;
+    if (drawn !== null) {
+      if (diff === undefined || !sameDiff(diff, drawn)) this.draw(space, panel, diffDrawing(drawn));
+    } else if (diff !== undefined) this.draw(space, panel, null);
+  }
+
+  /**
+   * The Markdown or the diagram the panel draws now, or `null` once it draws none. `key` names what is
+   * shown and its revision: the same one again changes nothing.
+   */
+  reportText(space: SpaceKey, panel: string, key: string, drawn: DrawnNote | DrawnDiagram | null): void {
+    const before = this.drawings.get(keyOf(space, panel))?.key;
+    if (drawn !== null) {
+      if (before !== key) this.draw(space, panel, textDrawing(drawn, key));
+    } else if (typeof before === 'string') this.draw(space, panel, null);
+  }
+
+  private draw(space: SpaceKey, panel: string, drawing: Drawing | null): void {
     const key = keyOf(space, panel);
-    const before = this.diffs.get(key);
-    if (drawn === null) {
-      if (!this.diffs.delete(key)) return;
-      this.change(space, panel, () => ({ diff: null }));
-    } else {
-      if (before !== undefined && sameDiff(before, drawn)) return;
-      this.diffs.set(key, drawn);
-      this.diffChanges += 1;
-      this.change(space, panel, () => ({ diff: { subject: drawn.subject?.id ?? null, change: this.diffChanges } }));
+    if (drawing === null) {
+      this.drawings.delete(key);
+      this.change(space, panel, () => ({ shown: null }));
+      return;
     }
+    this.drawings.set(key, drawing);
+    this.drawingChanges += 1;
+    this.change(space, panel, () => ({ shown: { subject: drawing.subject, change: this.drawingChanges } }));
   }
 
-  rank(space: SpaceKey, panel: string, anchor: DiffAnchor): number {
-    const diff = this.diffs.get(keyOf(space, panel));
-    const files = [...(diff?.files ?? [])];
-    let file = files.findIndex(({ path }) => path === anchor.path);
-    // A path can be there twice, and the comment is on the one that has its lines. Looked for only
-    // then, and kept: this is in a sort that runs at each letter typed.
-    if (diff !== undefined && files.some(({ path }, at) => at > file && path === anchor.path)) {
-      let known = this.located.get(anchor);
-      if (known?.diff !== diff) this.located.set(anchor, known = { diff, node: locate(anchor, diff).node });
-      if (known.node !== undefined) file = files.indexOf(known.node);
-    }
-    return (file === -1 ? files.length : file) * 1e9 + anchor.start;
+  rank(space: SpaceKey, panel: string, anchor: CommentAnchor): number {
+    const drawing = this.drawings.get(keyOf(space, panel));
+    if (drawing !== undefined) return drawing.rank(anchor);
+    return anchor.type === 'part' ? 0 : anchor.start;
   }
 
-  place(space: SpaceKey, panel: string, anchor: DiffAnchor): CommentPlace | null {
-    const diff = this.diffs.get(keyOf(space, panel));
-    if (diff === undefined) return null;
+  place(space: SpaceKey, panel: string, anchor: CommentAnchor): CommentPlace | null {
+    const drawing = this.drawings.get(keyOf(space, panel));
+    if (drawing === undefined) return null;
     const known = this.places.get(anchor);
-    if (known?.diff === diff) return known.place;
-    const place = placeInList(anchor, diff);
-    this.places.set(anchor, { diff, place });
+    if (known?.drawing === drawing) return known.place;
+    const place = drawing.place(anchor);
+    this.places.set(anchor, { drawing, place });
     return place;
   }
 
-  /** The panel's diff goes to lines by `go`, until the returned call. */
-  reach(space: SpaceKey, panel: string, go: GoTo): () => void {
+  /** As a send names it: `unchecked` while nothing is drawn. */
+  private placeOfDraft(key: string, anchor: CommentAnchor): DraftPlace {
+    return this.drawings.get(key)?.draftPlace(anchor) ?? UNCHECKED;
+  }
+
+  /** The panel goes to a comment by `go`, until the returned call. */
+  reach(space: SpaceKey, panel: string, go: CommentReach): () => void {
     const key = keyOf(space, panel);
     this.reaches.set(key, go);
     return () => {
@@ -434,7 +531,7 @@ export class ThreadStore implements ThreadControls {
     };
   }
 
-  goTo(space: SpaceKey, panel: string, anchor: DiffAnchor, to?: 'thread'): void {
+  goTo(space: SpaceKey, panel: string, anchor: CommentAnchor, to?: 'thread'): void {
     this.reaches.get(keyOf(space, panel))?.(anchor, to);
   }
 
@@ -442,16 +539,16 @@ export class ThreadStore implements ThreadControls {
     this.change(space, panel, (entry) => ({ scrollTo: id, ...(entry.expanded ? {} : { expanded: true, order }) }));
   }
 
-  /** The box goes to lines just picked. One with text on other lines is saved first. */
+  /** The box goes to what was just picked. One with text on something else is saved first. */
   pick(
-    space: SpaceKey, panel: string, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
+    space: SpaceKey, panel: string, anchor: CommentAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
     expected: ActionSession | null, text = '',
   ): void {
     const entry = this.entry(space, panel);
     if (entry.gone || entry.out) return;
     const box = entry.open ? entry.comment : null;
     // Lines made longer or shorter are the same comment, and so is the same pick again.
-    if (box !== null && ((extended && !linesFixed(box)) || sameLines(box.anchor, anchor))) {
+    if (box !== null && ((extended && !linesFixed(box)) || sameAnchor(box.anchor, anchor))) {
       const next = box.id === null ? { ...box, anchor, by } : { ...box, by };
       this.change(space, panel, () => ({ comment: next, wantsFocus: true }));
       return;
@@ -494,7 +591,7 @@ export class ThreadStore implements ThreadControls {
     const text = entry.drafts[COMMENT_TARGET] ?? '';
     const saved = entry.thread?.drafts.find((draft) => draft.id === box.id);
     // An empty new comment, or one as it was opened, leaves nothing, and an edit left so changes nothing.
-    if (text.trim() === '' || text === saved?.text || text === box.opened || pathTooLong(box.anchor.path)) {
+    if (text.trim() === '' || text === saved?.text || text === box.opened || unquotable(box.anchor)) {
       this.change(space, panel, commentDone);
       then?.();
     } else if (entry.out) {
@@ -550,12 +647,11 @@ export class ThreadStore implements ThreadControls {
         if (stored.differs || send === undefined || !current()) return stored;
         // Stored: from here the box edits that draft, whatever becomes of the send.
         this.change(space, panel, (now) => (now.comment === null ? {} : { comment: { ...now.comment, id: stored.id } }));
-        const diff = this.diffs.get(key);
         await port.actOnPanelThread(space.hostId, space.path, panel, {
           type: 'send_drafts',
           drafts: (send.ids ?? [stored.id]).flatMap((each) => {
             const anchor = each === stored.id ? box.anchor : drafts.find((draft) => draft.id === each)?.anchor;
-            return anchor === undefined ? [] : [{ id: each, place: draftPlace(anchor, diff) }];
+            return anchor === undefined ? [] : [{ id: each, place: this.placeOfDraft(key, anchor) }];
           }),
           ...(send.terminal === null ? {} : { terminal: send.terminal }),
         }, expected);
@@ -588,12 +684,12 @@ export class ThreadStore implements ThreadControls {
       }
     }
     const drafts = entry.thread?.drafts ?? [];
-    const diff = this.diffs.get(keyOf(space, panel));
+    const key = keyOf(space, panel);
     return this.act(space, panel, {
       type: 'send_drafts',
       drafts: ids.flatMap((id) => {
         const draft = drafts.find((each) => each.id === id);
-        return draft === undefined ? [] : [{ id, place: draftPlace(draft.anchor, diff) }];
+        return draft === undefined ? [] : [{ id, place: this.placeOfDraft(key, draft.anchor) }];
       }),
       ...(terminal === null ? {} : { terminal }),
     }, expected);

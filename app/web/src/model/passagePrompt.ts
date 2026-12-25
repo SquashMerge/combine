@@ -3,38 +3,7 @@
  * daemon writes it by the same rules (`core/threads.rs`); `test/fixtures/diff-quotes.json` holds both to one text.
  */
 import { QUOTE_MAX_BYTES, quotedLines, utf8Bytes } from './commentPrompt';
-import { quotedPath } from './panelThreads';
-
-/** A passage as it is drawn, with the source lines it comes from. */
-export interface PassageAnchor {
-  type: 'passage';
-  /** The project file the panel shows; `null` for Markdown of the panel's own. */
-  file: string | null;
-  start: number;
-  end: number;
-  text: string;
-  /** The text is only the start of what was picked. */
-  cut: boolean;
-  /** The drawn text around it. */
-  before: string;
-  after: string;
-  /** The text stood in one place only when it was picked. */
-  only: boolean;
-  /** It wasn't found when the comment was sent. */
-  lost: boolean;
-}
-
-/** A part of a Mermaid diagram. */
-export interface PartAnchor {
-  type: 'part';
-  kind: 'node' | 'group';
-  /** Its ID in the diagram's source. */
-  id: string;
-  /** Its label, which may be empty. */
-  text: string;
-  cut: boolean;
-  lost: boolean;
-}
+import { type PartAnchor, type PassageAnchor, quotedPath } from './panelThreads';
 
 /** The most the line with a passage's two neighbours takes. */
 const NEIGHBOURS_MAX_BYTES = 512;
