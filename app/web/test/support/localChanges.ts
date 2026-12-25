@@ -15,11 +15,17 @@ export const CHANGES: ResultChanges = {
   doing: null, conflicts: 0, newFilesLeftOut: 0,
 };
 
+/** The subject the daemon files comments under: one ID whatever the base, which the label names. */
+export function changesSubject({ base, commit }: ResultChanges) {
+  return { id: '5c5c5c5c5c5c5c5c', label: `local changes since ${base}${commit === null ? '' : ` (${commit.slice(0, 7)})`}` };
+}
+
 export function changesAnnouncement(resultId: string, changes: Partial<ResultChanges> = {}): ResultAnnouncement {
+  const what = { ...CHANGES, ...changes };
   return {
     resultId: resultId as DecimalU64, generation: '1' as DecimalU64, targetGeneration: '1' as DecimalU64,
     descriptorHash: 'h', recordType: RECORD_TYPE, bytes: 100, records: 2, errors: 0, recordsCapped: false,
-    asOfMs: 1_000, finishedMs: 1_000, mark: 'current', freshPublication: true, changes: { ...CHANGES, ...changes },
+    asOfMs: 1_000, finishedMs: 1_000, mark: 'current', freshPublication: true, changes: what, subject: changesSubject(what),
   };
 }
 

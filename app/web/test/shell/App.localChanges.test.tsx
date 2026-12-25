@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
 import type { DecimalU64 } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
+import type { DiffAnchor, PanelThread } from '../../src/model/panelThreads';
 import type { PanelSummary, ResultAnnouncement, ScalarValue } from '../../src/model/panels';
 import type { JsonObject } from '../../src/model/records';
 import { forgetPanelView } from '../../src/panels/panelViewMemory';
@@ -11,13 +12,15 @@ import {
   type Layout, file, files, foldButton, isOpen, layOut, lineAt, offsetOf, read, row, settle,
 } from '../support/diffPanel';
 import { fakeXtermFactory } from '../support/fakeXterm';
-import { CHANGES_PANEL, DIFF_KIND, changesAnnouncement, changesPage, changesSummary } from '../support/localChanges';
+import {
+  CHANGES, CHANGES_PANEL, DIFF_KIND, changesAnnouncement, changesPage, changesSubject, changesSummary,
+} from '../support/localChanges';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
-import { HOST_A, host, snapshot, space } from '../support/snapshots';
+import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
 
 const PATH = '/src/alpha';
 const NATIVE = '7' as DecimalU64;
@@ -45,7 +48,9 @@ async function mount(panels: string[]) {
   const layouts = new MemoryLayoutPort();
   let request = '0' as DecimalU64;
   layouts.onWatch = (_host, _space, id) => { request = id; };
-  render(<App port={new MemoryHostsPort(snapshot([host('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH)])]))}
+  render(<App port={new MemoryHostsPort(snapshot([host('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH, [
+    terminal('term-1', 'codex', 'codex', 'running', agent('working')),
+  ])], { id: 'herdr-core', instance: 'core-a' })]))}
     clientStatePort={new MemoryClientStatePort(new Map([[HOST_A, saved()]]))} layoutPort={layouts} panelPort={port}
     terminalPort={new MemoryTerminalPort()} createAdapter={fakeXtermFactory().factory} />);
   await waitFor(() => expect(layouts.calls.filter((call) => call.kind === 'watch')).toHaveLength(1));
@@ -67,7 +72,10 @@ async function mount(panels: string[]) {
     if (port.kindSends.length === 1) await act(async () => port.kindSends[0]!.resolve(DIFF_KIND));
     settle(sized);
   };
-  return { port, layouts, list, settings, publish };
+  const push = (thread: PanelThread) => act(() => port.emit({
+    kind: 'thread', nativeSession: NATIVE, hostId: HOST_A, space: PATH, panel: CHANGES_PANEL, thread,
+  }));
+  return { port, layouts, list, settings, publish, push };
 }
 
 const viewedButton = (index: number) => within(row(index)).getByRole('button', { name: 'Viewed' });
@@ -132,4 +140,102 @@ it('a save keeps my place', async () => {
   read(sized, 3, 1);
   expect([isOpen(0), isOpen(1), isOpen(3)]).toEqual([false, false, true]);
   expect([isViewed(1), isViewed(2)]).toEqual([true, false]);
+});
+
+const SUBJECT = changesSubject(CHANGES);
+const field = () => screen.getByTestId('thread-text') as HTMLTextAreaElement;
+const click = async (element: HTMLElement) => { await act(async () => { fireEvent.click(element, { detail: 1 }); }); };
+
+/** Picks line `n` of one side of a file by its line number. */
+async function pick(fileAt: number, side: 'old' | 'new', n: number) {
+  const numbers = row(fileAt).querySelector(`.combine-view__diff-row[data-${side}-line="${n}"]`)!
+    .querySelectorAll<HTMLElement>('.combine-view__diff-num');
+  const cell = numbers[side === 'old' ? 0 : numbers.length - 1]!;
+  const clientY = cell.closest('.combine-view__diff-row')!.getBoundingClientRect().top + 9;
+  await act(async () => {
+    fireEvent.mouseDown(cell, { button: 0, buttons: 1, clientY });
+    fireEvent.mouseUp(cell, { button: 0 });
+    fireEvent.click(cell, { detail: 1 });
+  });
+}
+
+it('local lines take comments', async () => {
+  const app = await mount([CHANGES_PANEL]);
+  app.settings();
+  const added = { path: 'src/new.ts', patch: 'index 0000000..c3c3c3c 100644\n@@ -0,0 +1,2 @@\n+one\n+two\n' };
+  await app.publish(changesAnnouncement('10'), [file(0, 8), added]);
+
+  const comment = async (fileAt: number, side: 'old' | 'new', n: number) => {
+    await pick(fileAt, side, n);
+    fireEvent.change(field(), { target: { value: `about ${side} ${n}` } });
+    await click(screen.getByRole('button', { name: 'Add comment' }));
+    await act(async () => app.port.threadDrafts.at(-1)!.resolve(String(app.port.threadDrafts.length) as DecimalU64));
+  };
+  await comment(1, 'new', 2);
+  await comment(0, 'new', 5);
+  await comment(0, 'old', 5);
+
+  expect(app.port.threadDrafts.map((call) => call.draft.anchor)).toMatchObject([
+    { path: 'src/new.ts', side: 'new', start: 2, blob: 'c3c3c3c', subject: SUBJECT },
+    { path: 'src/file-0.ts', side: 'new', start: 5, blob: 'b1b1b1b', subject: SUBJECT },
+    { path: 'src/file-0.ts', side: 'old', start: 5, blob: 'a1a1a1a', subject: SUBJECT },
+  ]);
+  expect(SUBJECT.label).toBe('local changes since origin/main (1a2b3c4)');
+});
+
+it('comments follow a changing folder', async () => {
+  const app = await mount([CHANGES_PANEL]);
+  app.settings();
+  const first = file(0, 8);
+  const other = file(1, 8);
+  await app.publish(changesAnnouncement('10'), [first, other]);
+  const anchor: DiffAnchor = {
+    type: 'diff', path: first.path, side: 'new', section: 0, start: 3, end: 3, blob: 'b1b1b1b',
+    lines: [{ text: 'line 3', changed: false, cut: false }], subject: SUBJECT, lost: false,
+  };
+  app.push({
+    agent: null, hold: null, otherApp: null, requests: [],
+    drafts: [{ id: '1' as DecimalU64, text: 'Why?', anchor, createdMs: 1, updatedMs: 1 }],
+  });
+  const card = () => document.querySelector('[data-comment="1"]');
+  /** Where a send would say the draft's lines are now. */
+  const place = async () => {
+    await click(screen.getByRole('button', { name: /^Send 1/ }));
+    const sent = app.port.threadActions.at(-1)!;
+    await act(async () => sent.resolve());
+    return sent.action.type === 'send_drafts' ? sent.action.drafts[0]!.place : null;
+  };
+  await click(screen.getByRole('button', { name: 'Show requests' }));
+  expect(card()).not.toBeNull();
+
+  // Two lines more above it, in a new blob.
+  const lines = first.patch.split('\n').slice(2);
+  const moved = ['index a1a1a1a..c2c2c2c 100644', '@@ -1,8 +1,10 @@', '+top', '+top too', ...lines].join('\n');
+  await app.publish(changesAnnouncement('20'), [{ ...first, patch: moved }, other]);
+  expect(await place()).toMatchObject({ type: 'at', start: 5, end: 5 });
+
+  // The line itself changes.
+  const edited = first.patch.replace(' line 3', '+line three').replace('a1a1a1a..b1b1b1b', 'a1a1a1a..d4d4d4d');
+  await app.publish(changesAnnouncement('30'), [{ ...first, patch: edited }, other]);
+  expect(await place()).toEqual({ type: 'lost' });
+  expect(screen.getAllByText('Outdated').length).toBeGreaterThan(0);
+  expect(screen.getAllByText(/line 3/).length).toBeGreaterThan(0);
+
+  // The file goes back to the base's.
+  await app.publish(changesAnnouncement('40'), [other]);
+  expect(screen.getByText(/This file is no longer in the diff/)).toBeTruthy();
+
+  // Another base: the same subject, so the draft is still here.
+  await app.publish(changesAnnouncement('50', { base: 'HEAD' }), [first, other]);
+  expect(card()).not.toBeNull();
+  expect(await place()).toMatchObject({ type: 'at', start: 3 });
+
+  // The folder changes under an open box.
+  await pick(1, 'new', 2);
+  fireEvent.change(field(), { target: { value: 'still typing' } });
+  const box = field();
+  await app.publish(changesAnnouncement('60'), [first, file(1, 8, 'a1a1a1a..e5e5e5e')]);
+  expect(field()).toBe(box);
+  expect(box.value).toBe('still typing');
+  expect(document.activeElement).toBe(box);
 });

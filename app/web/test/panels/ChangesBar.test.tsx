@@ -264,8 +264,8 @@ describe('a base is chosen and saved', () => {
 describe('a wrong base can be put right', () => {
   it.each([
     ['an unknown base', 'failed', 'There is no branch or commit "gone" here.', 'gone'],
-    ['a base that is no name', 'invalid_params', "the space setting git.base isn't a branch or commit name", '--output=x'],
-    ['a setting that is no text', 'invalid_params', 'the setting git.base must be a string', 5],
+    ['a base that is no name', 'invalid_params', `"--output=x" isn't a branch or commit.`, '--output=x'],
+    ['a setting that is no text', 'invalid_params', "5 isn't a branch or commit.", 5],
   ])('%s', async (_name, code, message, value) => {
     const panel = mount({ summary: failed(code, message), settings: settings(value) });
     expect(screen.getByText(message)).toBeTruthy();
