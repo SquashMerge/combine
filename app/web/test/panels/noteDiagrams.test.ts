@@ -6,6 +6,7 @@ import { attachRenderedLinks } from '../../src/panels/renderedLinks';
 import { drawDiagram, renderSource } from '../../src/renderers/lazy';
 import * as limits from '../../src/renderers/outcome';
 import { stubCanvas } from '../support/canvas';
+import shared from '../fixtures/note-diagram-limits.json';
 import { cspViolations } from '../support/cspPolicy';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 
@@ -144,10 +145,8 @@ describe('501, 13: a block that can’t be drawn', () => {
     ]);
   });
 
-  it('keeps the one line of a message that says what is wrong', () => {
-    expect(reasonOf('Parse error on line 2:\n A-->\n-----^\nExpecting \'X\', got \'EOF\'')).toBe('Expecting \'X\', got \'EOF\'');
-    expect(reasonOf('Lexical error on line 2. Unrecognized text.\n A %\n---^')).toBe('Lexical error. Unrecognized text.');
-    expect(reasonOf('No diagram type detected for the given text.')).toBe('No diagram type detected for the given text.');
+  it.each(shared.messages)('501, 23: says as the daemon does: $name', ({ message, shown }) => {
+    expect(reasonOf(message)).toBe(shown);
   });
 });
 
@@ -157,7 +156,7 @@ describe('501, 14: limits', () => {
   it('a block’s source', async () => {
     const pad = (bytes: number) => fence(`${'é'.repeat(4)}${'x'.repeat(bytes - 9)}`);
     const { root } = await show([pad(20_000), pad(20_001)].join('\n\n'), fake());
-    expect(said(root)).toEqual(['drawn', 'Not drawn: its source is larger than 20,000 bytes']);
+    expect(said(root)).toEqual(['drawn', shared.notDrawn.sourceBytes]);
   });
 
   it('a block’s edges, with Pele', async () => {
@@ -173,18 +172,43 @@ describe('501, 14: limits', () => {
 
   it('how many, all their source and all their drawings', async () => {
     const many = await show(Array.from({ length: 51 }, () => fence('a')).join('\n\n'), fake());
-    expect(said(many.root).slice(48)).toEqual(['drawn', 'drawn', 'Not drawn: this document has more than 50 diagrams']);
+    expect(said(many.root).slice(48)).toEqual(['drawn', 'drawn', shared.notDrawn.diagrams]);
 
     const block = fence('x'.repeat(19_999));
     const long = await show([...Array.from({ length: 5 }, () => block), '```mermaid\n```'].join('\n\n'), fake());
     expect(said(long.root)).toEqual(Array(6).fill('drawn'));
     const longer = await show([...Array.from({ length: 5 }, () => block), fence('a')].join('\n\n'), fake());
-    expect(said(longer.root).at(-1)).toBe('Not drawn: the diagrams of this document have more than 100,000 bytes of source');
+    expect(said(longer.root).at(-1)).toBe(shared.notDrawn.documentSourceBytes);
 
     const eight = Array.from({ length: 8 }, () => fence('a'));
     expect(said((await show(eight.join('\n\n'), fake(500_000))).root)).toEqual(Array(8).fill('drawn'));
     const nine = await show([...eight, fence('b')].join('\n\n'), fake(500_000));
-    expect(said(nine.root)[8]).toBe('Not drawn: the drawings of this document have more than 4,000,000 characters');
+    expect(said(nine.root)[8]).toBe(shared.notDrawn.documentSvgCharacters);
+  });
+
+  it('501, 23: are the daemon’s', () => {
+    expect(shared.limits).toEqual({
+      sourceBytes: limits.MAX_BLOCK_BYTES,
+      edges: limits.MAX_BLOCK_EDGES,
+      svgCharacters: limits.MAX_BLOCK_SVG_CHARACTERS,
+      diagrams: limits.MAX_NOTE_DIAGRAMS,
+      documentSourceBytes: limits.MAX_NOTE_SOURCE_BYTES,
+      documentSvgCharacters: limits.MAX_NOTE_SVG_CHARACTERS,
+    });
+  });
+
+  it('501, 23: count as the daemon does', async () => {
+    const [large, almost] = [fence('x'.repeat(20_000)), fence('x'.repeat(19_999))];
+    // One too large is one of the 50, and its source isn't in the document's.
+    const many = await show([large, ...Array.from({ length: 50 }, () => fence('a'))].join('\n\n'), fake());
+    expect(said(many.root)).toEqual([shared.notDrawn.sourceBytes, ...Array(49).fill('drawn'), shared.notDrawn.diagrams]);
+    const five = await show([almost, large, almost, almost, almost, almost].join('\n\n'), fake());
+    expect(said(five.root)).toEqual(['drawn', shared.notDrawn.sourceBytes, ...Array(4).fill('drawn')]);
+    // The first past a limit of the document ends the drawing, for small ones and for one too large.
+    const draw = fake();
+    const ended = await show([...Array.from({ length: 6 }, () => almost), large, fence('a')].join('\n\n'), draw);
+    expect(said(ended.root)).toEqual([...Array(5).fill('drawn'), ...Array(3).fill(shared.notDrawn.documentSourceBytes)]);
+    expect(draw).toHaveBeenCalledTimes(5);
   });
 
   it('stops drawing at the first past the drawings’ limit', async () => {

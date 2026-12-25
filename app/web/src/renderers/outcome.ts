@@ -5,7 +5,7 @@ type RenderFailure = Extract<RenderOutcome, { ok: false }>;
 export const MAX_SOURCE_BYTES = 204_800;
 /** The largest project file a file panel draws: what the daemon reads of one. */
 export const MAX_FILE_BYTES = 2_097_152;
-/** Of one Mermaid block of a Markdown document. */
+/** Of one Mermaid block of a Markdown document. The daemon has the same limits: `test/fixtures/note-diagram-limits.json`. */
 export const MAX_BLOCK_BYTES = 20_000;
 export const MAX_BLOCK_EDGES = 500;
 export const MAX_BLOCK_SVG_CHARACTERS = 500_000;

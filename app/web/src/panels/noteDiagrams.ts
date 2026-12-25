@@ -53,13 +53,17 @@ function blocksOf(root: Element, lines: readonly BlockLines[]): Block[] {
 }
 
 /**
- * The one line of a message of Pele's that says what is wrong. A syntax error's starts with a line
- * number within the block, and quotes the source with a pointer below it.
+ * What a message of Pele's says, in one line, as the daemon tells an agent (`core/note_diagrams.rs`). A
+ * syntax error's starts with a line number within the block and quotes the source with a pointer below
+ * it, and says what is wrong after that. A lexical error says it before.
  */
 export function reasonOf(message: string): string {
-  const lines = message.split('\n').map((line) => line.trim()).filter((line) => line !== '');
-  const last = lines.at(-1) ?? '';
-  return (/^-*\^$/.test(last) ? lines[0]! : last).replace(/ (?:on|at) line \d+/, '');
+  const lines = message.split('\n').map((line) => line.trim());
+  const pointer = lines.map((line) => /^-*\^$/.test(line)).lastIndexOf(true);
+  const said = lines.slice(pointer + 1).filter((line) => line !== '').join(' ');
+  if (said !== '' || pointer === -1) return said;
+  const first = lines[0]!;
+  return /^.*? on line [\d.:]*(.*)$/.exec(first)?.[1]!.trim() || first;
 }
 
 function failed({ message, line }: RenderError, first: number): string {
@@ -154,18 +158,23 @@ export class NoteDiagrams {
     }
   }
 
-  /** Why each block isn't to be drawn, by the limits of a document, from its start; `null` for one that is. */
+  /**
+   * Why each block isn't to be drawn, by the limits; `null` for one that is. The daemon counts the same
+   * way (`mcp_server/note_diagrams.rs`): in document order, up to the first block past one of the document's.
+   */
   private refusals(blocks: readonly Block[]): (string | null)[] {
-    let [diagrams, bytes, size] = [0, 0, 0];
-    return blocks.map((block) => {
-      if (block.bytes > MAX_BLOCK_BYTES) return `its source is larger than ${count(MAX_BLOCK_BYTES)} bytes`;
-      diagrams += 1;
-      if (diagrams > MAX_NOTE_DIAGRAMS) return `this document has more than ${count(MAX_NOTE_DIAGRAMS)} diagrams`;
+    let [bytes, size] = [0, 0];
+    let ended: string | null = null;
+    return blocks.map((block, i) => {
+      if (i >= MAX_NOTE_DIAGRAMS) ended ??= `this document has more than ${count(MAX_NOTE_DIAGRAMS)} diagrams`;
+      if (ended !== null) return ended;
+      if (block.bytes > MAX_BLOCK_BYTES) return `its source is more than ${count(MAX_BLOCK_BYTES)} bytes`;
       bytes += block.bytes;
-      if (bytes > MAX_NOTE_SOURCE_BYTES) return `the diagrams of this document have more than ${count(MAX_NOTE_SOURCE_BYTES)} bytes of source`;
+      if (bytes > MAX_NOTE_SOURCE_BYTES) ended = `this document's diagrams have more than ${count(MAX_NOTE_SOURCE_BYTES)} bytes of source`;
       const drawn = this.drawn.get(block.pre);
       if (drawn?.ok === true) size += drawn.size;
-      return size > MAX_NOTE_SVG_CHARACTERS ? `the drawings of this document have more than ${count(MAX_NOTE_SVG_CHARACTERS)} characters` : null;
+      if (size > MAX_NOTE_SVG_CHARACTERS) ended ??= `this document's diagrams are more than ${count(MAX_NOTE_SVG_CHARACTERS)} characters of SVG`;
+      return ended;
     });
   }
 
