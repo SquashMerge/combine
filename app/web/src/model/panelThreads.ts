@@ -107,12 +107,17 @@ export interface PassageAnchor {
   lost: boolean;
 }
 
-/** The text, that text after `before`, that text before `after`, and that text between the two. */
+/**
+ * The text, that text after `before`, that text before `after`, that text between the two, and the
+ * `gap` between the two, whatever is in it. Of a text kept only by its start, `gap` says that `after`
+ * stood once, right after its end.
+ */
 export interface Only {
   text: boolean;
   before: boolean;
   after: boolean;
   both: boolean;
+  gap: boolean;
 }
 
 /** A part of a Mermaid diagram. */
@@ -283,6 +288,7 @@ function parseOnly(value: unknown, what: string): Only {
     before: flag(r['before'], `${what}.before`),
     after: flag(r['after'], `${what}.after`),
     both: flag(r['both'], `${what}.both`),
+    gap: flag(r['gap'], `${what}.gap`),
   };
 }
 

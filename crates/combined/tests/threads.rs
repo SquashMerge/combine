@@ -741,6 +741,7 @@ fn passage() -> PassageAnchor {
             before: true,
             after: true,
             both: true,
+            gap: true,
         },
         lost: false,
     }
@@ -1534,7 +1535,15 @@ fn a_passage_has_limits() {
                 before: false,
                 after: false,
                 both: false,
+                gap: false,
             }
+        }),
+        on(&|at| at.only.gap = false),
+        // What follows a text kept only by its start says nothing of that start.
+        on(&|at| {
+            at.cut = true;
+            (at.only.text, at.only.before) = (false, false);
+            (at.only.after, at.only.both) = (false, false);
         }),
         on(&|at| (at.before, at.after) = (String::new(), String::new())),
         of(&|at| at.id = "$".to_owned() + &"p".repeat(504)),
@@ -1563,6 +1572,10 @@ fn a_passage_has_limits() {
         on(&|at| at.only.before = false),
         on(&|at| at.only.after = false),
         on(&|at| at.only.both = false),
+        on(&|at| {
+            (at.only.text, at.only.before) = (false, false);
+            (at.only.after, at.only.both) = (false, false);
+        }),
         on(&|at| (at.only.text, at.only.before, at.only.both) = (false, false, false)),
         on(&|at| (at.only.text, at.only.after, at.only.both) = (false, false, false)),
         of(&|at| at.id = String::new()),

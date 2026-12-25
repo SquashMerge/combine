@@ -113,7 +113,7 @@ const resolve = async (run: () => void) => { await act(async () => { run(); }); 
 const marks = () => [...document.querySelectorAll<HTMLElement>('.panel-comments-mark')];
 
 const on = (text: string, line: number, file: string | null = 'docs/plan.md'): PassageAnchor =>
-  ({ type: 'passage', file, start: line, end: line, text, before: '', after: '', cut: false, only: { text: true, before: true, after: true, both: true }, lost: false });
+  ({ type: 'passage', file, start: line, end: line, text, before: '', after: '', cut: false, only: { text: true, before: true, after: true, both: true, gap: true }, lost: false });
 const thread = (...anchors: PassageAnchor[]): PanelThread => ({
   agent: { terminal: 'term-1' as TermId, app: 'codex' }, hold: null, otherApp: null, requests: [],
   drafts: anchors.map((anchor, at): PanelDraft => ({ id: String(at + 1) as DecimalU64, text: `draft ${at + 1}`, anchor, createdMs: 1, updatedMs: 1 })),

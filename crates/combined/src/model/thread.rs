@@ -100,13 +100,15 @@ pub struct PassageAnchor {
 }
 
 /// What stood in one place only when a passage was picked: its text, that text after `before`, that
-/// text before `after`, and that text between the two.
+/// text before `after`, that text between the two, and the `gap` between the two whatever is in it.
+/// Of a passage kept only by its start, `gap` says that `after` stood once, right after its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Only {
     pub text: bool,
     pub before: bool,
     pub after: bool,
     pub both: bool,
+    pub gap: bool,
 }
 
 /// A part of a Mermaid diagram.

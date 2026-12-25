@@ -141,6 +141,7 @@ export function passageAt(note: DrawnNote, from: number, to: number): PassageAnc
       // What follows one kept only by its start doesn't touch it.
       after: once(text, words.cut ? kept : kept + words.after),
       both: single(between(words, text)) !== undefined,
+      gap: words.cut ? tells(words.after) && single(places(text, words.after)) === end : gapOf(words, text) !== undefined,
     },
   };
 }
@@ -195,10 +196,9 @@ function cutRange({ start, end, text, after }: PassageAnchor, note: DrawnNote, a
   return { ...range, last: Math.max(range.last, Math.min(range.first + end - start, bottom)) };
 }
 
-/** What stands between the neighbours of a passage that isn't there any more. */
-function rewritten({ text: words, before, after }: PassageAnchor, note: DrawnNote): PassageRange | undefined {
+/** The only place between two neighbours that tell one, near each other; its white space too. */
+function gapOf({ before, after }: Pick<PassageAnchor, 'before' | 'after'>, text: string): [start: number, end: number] | undefined {
   if (!tells(before) || !tells(after)) return undefined;
-  const { text } = note;
   // With the passage gone, one break or space is left of the two that were around it.
   const joined = before.at(-1) === after[0] && isSpace(after, 0) ? 1 : 0;
   let gap: [start: number, end: number] | undefined;
@@ -212,8 +212,15 @@ function rewritten({ text: words, before, after }: PassageAnchor, note: DrawnNot
       gap = [start, Math.max(start, start - joined + end)];
     }
   }
+  return gap;
+}
+
+/** What stands between the neighbours of a passage that isn't there any more. */
+function rewritten(anchor: PassageAnchor, note: DrawnNote): PassageRange | undefined {
+  const { text } = note;
+  const gap = gapOf(anchor, text);
   // The old words between them are another passage's: this one's place would have been found.
-  if (gap === undefined || text.slice(...gap).includes(words)) return undefined;
+  if (gap === undefined || text.slice(...gap).includes(anchor.text)) return undefined;
   const [start, end] = trimmed(text, ...gap);
   return start === end ? rangeAt(note, gap[0], gap[0]) : rangeAt(note, start, end);
 }

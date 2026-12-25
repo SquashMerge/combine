@@ -607,6 +607,9 @@ fn check_passage(passage: &PassageAnchor) -> Result<(), ThreadRefusal> {
     if (only.before || only.after) && !only.both {
         return refuse("a text that stood once with one side stood once with both");
     }
+    if only.gap && !only.both && !passage.cut {
+        return refuse("a text whose neighbours have one gap stood once between them");
+    }
     check_drawn(&passage.text)
 }
 

@@ -278,7 +278,7 @@ describe('another program where the agent was', () => {
 
 it('17: leaves out what is on a passage or a part, which no diff draws', () => {
   const passage = {
-    type: 'passage' as const, file: null, start: 1, end: 1, text: 'one', cut: false, before: '', after: '', only: { text: true, before: true, after: true, both: true }, lost: false,
+    type: 'passage' as const, file: null, start: 1, end: 1, text: 'one', cut: false, before: '', after: '', only: { text: true, before: true, after: true, both: true, gap: true }, lost: false,
   };
   const app = mount(thread([request('open', [user('sent')], { anchor: passage })], { drafts: [{ ...draft('6'), anchor: passage }, draft('7')] }));
   expect(app.cards().map(({ id }) => id)).toEqual(['7']);

@@ -54,9 +54,9 @@ describe('11: the lines of a selection', () => {
     expect(on(drawn, 'We wait longer')).toEqual({
       type: 'passage', file: 'docs/plan.md', start: 3, end: 4, text: 'We wait longer', cut: false,
       before: `${'x'.repeat(59)}\n`, after: `.\n${'😀'.repeat(58)}`, lost: false,
-      only: { text: true, before: true, after: true, both: true },
+      only: { text: true, before: true, after: true, both: true, gap: true },
     });
-    expect(on(await note('one\n\none'), 'one').only).toEqual({ text: false, before: false, after: true, both: true });
+    expect(on(await note('one\n\none'), 'one').only).toEqual({ text: false, before: false, after: true, both: true, gap: false });
   });
 
   it('leaves out white space at its ends, and is none when it is nothing else', async () => {
@@ -113,7 +113,7 @@ describe('12: finding a passage again', () => {
   it('twice, by both neighbours, by one of them, or not at all', async () => {
     const twice = await doc(NEAR, 'We wait.', NEXT, 'Between.', 'We wait.', 'End.');
     const anchor = on(twice, 'We wait.');
-    expect(anchor.only).toEqual({ text: false, before: true, after: true, both: true });
+    expect(anchor.only).toEqual({ text: false, before: true, after: true, both: true, gap: true });
     expect(where(anchor, twice)).toBe('found 3-3 "We wait."');
     expect(where(on(twice, 'We wait.', 'We wait.', 1), twice)).toBe('found 9-9 "We wait."');
     expect(where(anchor, await doc(NEAR, 'We wait.', 'Another.', 'Between.', 'We wait.', 'End.'))).toBe('found 3-3 "We wait."');
@@ -166,7 +166,7 @@ describe('12a: steps that end alike', () => {
   it('the last one rewritten or removed is not found in the one before', async () => {
     const drawn = await doc(step(1), step(2));
     const anchor = done(drawn, 1);
-    expect(anchor.only).toEqual({ text: false, before: false, after: false, both: true });
+    expect(anchor.only).toEqual({ text: false, before: false, after: false, both: true, gap: false });
     expect(where(anchor, drawn)).toBe('found 11-11 "Done when green."');
     expect(where(anchor, await doc(step(1), ['Step 2', 'Try it by hand.']))).toBe('lost');
     expect(where(anchor, await doc(step(1)))).toBe('lost');
@@ -200,7 +200,7 @@ describe('12a: steps that end alike', () => {
     const drawn = (second = 'Done when green.') =>
       doc([suite, 'Done when green.', 'One.'], [suite, second, next], [suite, 'Done when green.', next], ['Four.', 'Done when green.', next]);
     const anchor = done(await drawn(), 1);
-    expect(anchor.only).toEqual({ text: false, before: false, after: false, both: false });
+    expect(anchor.only).toEqual({ text: false, before: false, after: false, both: false, gap: false });
     expect(where(anchor, await drawn())).toBe('lost');
     expect(where(anchor, await drawn('Try it by hand.'))).toBe('lost');
   });
@@ -208,7 +208,7 @@ describe('12a: steps that end alike', () => {
   it('two neighbours that name different places name none', async () => {
     const next = 'Ask the owner before anything is deleted from the shared folder.';
     const anchor = done(await doc([NEAR, 'Done when green.', next], ['Other.', 'Done when green.']), 0);
-    expect(anchor.only).toEqual({ text: false, before: true, after: true, both: true });
+    expect(anchor.only).toEqual({ text: false, before: true, after: true, both: true, gap: true });
     expect(where(anchor, await doc([NEAR, 'Done when green.', 'One.'], ['Two.', 'Done when green.', next]))).toBe('lost');
   });
 
@@ -222,7 +222,7 @@ describe('12a: steps that end alike', () => {
   it('one that was removed leaves its neighbour to the one before it', async () => {
     const drawn = await doc(['Top.'], step(1), step(2), ['Then we write the notes for the release, and tell the owner.']);
     const anchor = done(drawn, 1);
-    expect(anchor.only).toEqual({ text: false, before: false, after: true, both: true });
+    expect(anchor.only).toEqual({ text: false, before: false, after: true, both: true, gap: false });
     expect(where(anchor, await doc(['Top.'], step(1), ['Then we write the notes for the release, and tell the owner.']))).toBe('lost');
     expect(where(anchor, await doc(['Top.'], ['Step 1', 'Try it by hand.', 'Done when green.'], ['Then we write the notes for the release, and tell the owner.']))).toBe('lost');
     // With another step above, nothing is lost.
@@ -349,7 +349,7 @@ describe('rules of single cases', () => {
   it('places that overlap are two', async () => {
     const drawn = await note(`${NEAR}\n\nha ha ha`);
     expect(on(drawn, 'ha ha').only.text).toBe(false);
-    expect(placePassage({ ...on(drawn, 'ha ha'), before: '', after: 'x', only: { text: true, before: true, after: true, both: true } }, drawn)).toEqual({ at: 'lost' });
+    expect(placePassage({ ...on(drawn, 'ha ha'), before: '', after: 'x', only: { text: true, before: true, after: true, both: true, gap: true } }, drawn)).toEqual({ at: 'lost' });
   });
 
   it('the end of one kept by its start is looked for up to 20,000 characters on', async () => {

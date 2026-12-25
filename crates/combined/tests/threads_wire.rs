@@ -1901,6 +1901,7 @@ fn passage() -> PassageAnchor {
             before: true,
             after: true,
             both: true,
+            gap: true,
         },
         lost: false,
     }

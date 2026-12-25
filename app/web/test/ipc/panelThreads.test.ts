@@ -192,8 +192,8 @@ it('reads comments on a passage and on a part of a diagram', () => {
   const [passage, part] = contract.panelThreadDrawnAnchors as [Record<string, unknown>, Record<string, unknown>];
   expect(parse(passage)).toEqual(passage);
   expect(parse({ ...passage, file: 'docs/plan.md' })).toEqual({ ...passage, file: 'docs/plan.md' });
-  for (const flag of ['text', 'before', 'after', 'both']) {
-    const only = { text: true, before: true, after: true, both: true, [flag]: false };
+  for (const flag of ['text', 'before', 'after', 'both', 'gap']) {
+    const only = { text: true, before: true, after: true, both: true, gap: true, [flag]: false };
     expect(parse({ ...passage, only })).toEqual({ ...passage, only });
   }
   expect(parse(part)).toEqual(part);
@@ -202,7 +202,8 @@ it('reads comments on a passage and on a part of a diagram', () => {
     [passage, { file: undefined }, 'file'], [passage, { start: '41' }, 'start'], [passage, { end: -1 }, 'end'],
     [passage, { text: null }, 'text'], [passage, { cut: 0 }, 'cut'], [passage, { before: undefined }, 'before'],
     [passage, { after: undefined }, 'after'], [passage, { only: undefined }, 'only'], [passage, { only: { text: true, before: true } }, 'only.after'],
-    [passage, { only: { text: true, before: true, after: true } }, 'only.both'], [passage, { lost: undefined }, 'lost'],
+    [passage, { only: { text: true, before: true, after: true } }, 'only.both'],
+    [passage, { only: { text: true, before: true, after: true, both: true } }, 'only.gap'], [passage, { lost: undefined }, 'lost'],
     [part, { kind: 'edge' }, 'kind'], [part, { id: 7 }, 'id'], [part, { text: undefined }, 'text'], [part, { cut: undefined }, 'cut'],
   ] as const) expect(() => parse({ ...anchor, ...patch })).toThrow(`thread draft.anchor.${name}`);
 });
