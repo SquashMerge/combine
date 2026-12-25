@@ -110,7 +110,7 @@ pub fn run() {
         .menu(quit::menu::build)
         .on_menu_event(quit::menu::on_event)
         .on_web_content_process_terminate(|webview| {
-            webview.state::<quit::QuitGuard>().page_gone();
+            quit::page_crashed(&webview.state::<quit::QuitGuard>(), || webview.reload());
         });
     #[cfg(feature = "csp-probe")]
     let builder = builder.plugin(super::csp_probe::plugin());

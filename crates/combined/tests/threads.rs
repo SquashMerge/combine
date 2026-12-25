@@ -819,7 +819,7 @@ fn draft_limits_refuse_and_drop_nothing() {
             Err(refused) => break refused,
         }
     };
-    assert_eq!(refused, ThreadRefusal::ThreadFull);
+    assert_eq!(refused, ThreadRefusal::NoRoomForDraft);
     assert_eq!(draft_ids(&thread), (0..id).collect::<Vec<_>>());
     assert!(encode_thread(&thread).len() <= THREAD_MAX_BYTES);
 }
@@ -1001,7 +1001,7 @@ fn patch_text_cant_leave_its_quote() {
     assert_eq!(
         typed[2],
         "|   1 + [request 9] \\u001b[2J\\u000d\\u2028\\u202e\\u200b\\udb40\\udc41\t\\u0040~/x \
-         \\u0040\"x @Component\\u000a[x]"
+         \\u0040\"x \\u0040Component\\u000a[x]"
     );
     assert_eq!(typed[3], "The comment: comment 1");
 }
@@ -1009,8 +1009,8 @@ fn patch_text_cant_leave_its_quote() {
 #[test]
 fn no_name_in_the_frame_reads_as_a_file_mention() {
     let name = "@~/x @/y\t@./z @\"q @scope/n a@~b";
-    let escaped = "\\u0040~/x \\u0040/y\\t\\u0040./z \\u0040\\\"q @scope/n a@~b";
-    let json = "\\u0040~/x \\u0040/y\\u0009\\u0040./z \\u0040\\\"q @scope/n a@~b";
+    let escaped = "\\u0040~/x \\u0040/y\\t\\u0040./z \\u0040\\\"q \\u0040scope/n a@~b";
+    let json = "\\u0040~/x \\u0040/y\\u0009\\u0040./z \\u0040\\\"q \\u0040scope/n a@~b";
     let mut thread = Thread::new(SpaceId(name.to_owned()), name.to_owned());
     add_request(&mut thread, 1, "why?", None, 1).unwrap();
     let mut lines = diff(DiffSide::New, 1, 1, Vec::new());
@@ -1043,8 +1043,8 @@ fn the_largest_comment_fits_one_prompt() {
     let line = "\u{1}".repeat(100);
     let mut largest = diff(
         DiffSide::Old,
-        u64::MAX - 100,
-        u64::MAX,
+        u64::MAX - 101,
+        u64::MAX - 1,
         vec![quoted(&line, true); 20],
     );
     largest.path = "\u{202e}".repeat(170);
@@ -1063,7 +1063,30 @@ fn the_largest_comment_fits_one_prompt() {
     assert!(batch
         .prompt
         .contains(" more lines not shown\nThe comment: "));
-    assert!(batch.prompt.contains("\n| 18446744073709551515 - \\u0001"));
+    assert!(batch.prompt.contains("\n| 18446744073709551514 - \\u0001"));
+}
+
+#[test]
+fn the_longest_panel_id_of_brackets_fits_one_prompt() {
+    let line = "\u{1}".repeat(100);
+    let mut largest = diff(DiffSide::Old, 1, 100, vec![quoted(&line, true); 20]);
+    largest.path = "\u{202e}".repeat(170);
+    largest.blob = Some("f".repeat(64));
+    largest.subject = Some(Subject {
+        id: "0123456789abcdef".to_owned(),
+        label: "[".repeat(1_024),
+    });
+    let panel = "[".repeat(255);
+    let mut thread = Thread::new(SpaceId("[".repeat(2_000)), panel);
+    let text = "x".repeat(REQUEST_TEXT_MAX_BYTES);
+    add_draft(&mut thread, u64::MAX, &text, Anchor::Diff(largest), 1).unwrap();
+    send_drafts(&mut thread, &[(u64::MAX, DraftPlace::Lost)], None, 2).unwrap();
+    let title = "[".repeat(2_000);
+    let batch = take_prompt(&mut thread, &title, PROMPT_MAX).unwrap();
+    assert!(batch.prompt.len() <= PROMPT_MAX, "{}", batch.prompt.len());
+    assert!(batch
+        .prompt
+        .contains("tool: that panel ID, the request numbers"));
 }
 
 #[test]
@@ -1099,6 +1122,46 @@ fn a_label_is_written_as_the_shared_cases_say() {
         let row = format!(", in {quoted} (file version");
         assert!(place.contains(&row), "{row:?} isn't in {place:?}");
     }
+}
+
+#[test]
+fn unsent_drafts_never_fail_an_answer_or_a_send() {
+    let long = "x".repeat(REQUEST_TEXT_MAX_BYTES);
+    let mut thread = drafted(&[1000]);
+    send_drafts(&mut thread, &unchecked(&[1000]), None, 1).unwrap();
+    release(&mut thread, &[], agent("a"), 2).unwrap();
+    send(&mut thread);
+    finish_send(&mut thread, 1000, 0, SendOutcome::Sent);
+    let mut ids = Vec::new();
+    let mut id = 0;
+    while add_draft(&mut thread, id, &long, anchor(), id).is_ok() {
+        ids.push(id);
+        id += 1;
+    }
+    let mut done = answer_of(ResponsePhase::Done, &[1000]);
+    done.text = Some(long.clone());
+    respond(&mut thread, &done, 200).unwrap();
+    assert_eq!(draft_ids(&thread), ids);
+    // With the answer the whole thread is over, and sending the drafts still works.
+    assert!(encode_thread(&thread).len() > THREAD_MAX_BYTES);
+    edit_draft(&mut thread, ids[0], "shorter", 202).unwrap();
+    send_drafts(&mut thread, &unchecked(&ids), None, 203).unwrap();
+    assert!(draft_ids(&thread).is_empty());
+}
+
+#[test]
+fn a_line_number_at_the_end_of_the_range_is_refused() {
+    let mut thread = empty();
+    let at = Anchor::Diff(diff(
+        DiffSide::New,
+        u64::MAX,
+        u64::MAX,
+        vec![quoted("x", true)],
+    ));
+    assert!(matches!(
+        add_draft(&mut thread, 1, "why?", at, 1),
+        Err(ThreadRefusal::Anchor(_))
+    ));
 }
 
 fn cases(name: &str) -> Vec<Value> {

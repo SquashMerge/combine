@@ -675,16 +675,15 @@ export const PATH_QUOTED_MAX_BYTES = 1_024;
 /** With the brackets, so that nothing in a path reads as one of the markers of the daemon's frame. */
 const UNSEEN = /[\p{Cc}\p{Cf}\u2028\u2029[\]]/u;
 
-/** An `@` an agent program would read as the mention of a file outside the project. */
-const fileMention = (before: string, at: string, next: string | undefined): boolean =>
-  at === '@' && (before === ' ' || before === '\t') && ['/', '~', '.', '"'].includes(next ?? '');
+/** An `@` an agent program could read as the mention of a file: any but one that goes on a word. */
+const fileMention = (before: string, at: string): boolean => at === '@' && !/^[A-Za-z0-9]$/.test(before);
 
 /** The characters of a name, each as it is typed: what can't be seen is escaped too. */
 export function typedCharacters(name: string): string[] {
   const characters = [...name];
   return characters.map((character, index) => {
     if (character === '"' || character === '\\') return `\\${character}`;
-    if (!UNSEEN.test(character) && !fileMention(characters[index - 1] ?? ' ', character, characters[index + 1])) {
+    if (!UNSEEN.test(character) && !fileMention(characters[index - 1] ?? ' ', character)) {
       return character;
     }
     return Array.from({ length: character.length }, (_, at) =>

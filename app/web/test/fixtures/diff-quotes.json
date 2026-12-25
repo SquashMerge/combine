@@ -114,8 +114,23 @@
       "quote": [
         "|   1   \\u0040~/x see \\u0040/etc/passwd",
         "|   2   a\t\\u0040\"x y\" \\u0040../up \\u0040./here",
-        "|   3   @Component @scope/name @src/file",
-        "|   4   me@.example a@~b @"
+        "|   3   \\u0040Component \\u0040scope/name \\u0040src/file",
+        "|   4   me@.example a@~b \\u0040"
+      ]
+    }
+,
+    {
+      "name": "an @ after anything but a letter or digit is written out, whatever follows",
+      "side": "new",
+      "start": 1,
+      "end": 2,
+      "lines": [
+        { "text": "\u00a0@/a\u1680@/b\u2003@/c\u202f@/d\u205f@/e\u3000@/f", "changed": false, "cut": false },
+        { "text": "[@/etc/passwd] (@x) 。@a、@b？@c！@d é@e _@f x9@g", "changed": false, "cut": false }
+      ],
+      "quote": [
+        "|   1   \u00a0\\u0040/a\u1680\\u0040/b\u2003\\u0040/c\u202f\\u0040/d\u205f\\u0040/e\u3000\\u0040/f",
+        "|   2   [\\u0040/etc/passwd] (\\u0040x) 。\\u0040a、\\u0040b？\\u0040c！\\u0040d é\\u0040e _\\u0040f x9@g"
       ]
     }
   ],
@@ -127,13 +142,14 @@
     { "path": "docs/[1] café.md", "quoted": "\"docs/\\u005b1\\u005d café.md\"" },
     { "path": "x @~/.ssh/id_rsa", "quoted": "\"x \\u0040~/.ssh/id_rsa\"" },
     { "path": "@./a b @/c @\"d", "quoted": "\"\\u0040./a b \\u0040/c \\u0040\\\"d\"" },
-    { "path": "types/@scope/x a@~b", "quoted": "\"types/@scope/x a@~b\"" }
+    { "path": "types/@scope/x a@~b", "quoted": "\"types/\\u0040scope/x a@~b\"" },
+    { "path": "a\u3000@/b", "quoted": "\"a\u3000\\u0040/b\"" }
   ],
   "labels": [
     { "label": "acme/widgets#12", "quoted": "\"acme/widgets#12\"" },
     { "label": "a \"b\" \\ [c]", "quoted": "\"a \\\"b\\\" \\\\ \\u005bc\\u005d\"" },
     { "label": "zero\u200bwidth\udb40\udc41", "quoted": "\"zero\\u200bwidth\\udb40\\udc41\"" },
-    { "label": "x\n@~/y", "quoted": "\"x\\u000a@~/y\"" },
+    { "label": "x\n@~/y", "quoted": "\"x\\u000a\\u0040~/y\"" },
     { "label": "see @~/.ssh", "quoted": "\"see \\u0040~/.ssh\"" },
     { "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "quoted": "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"" },
     { "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "quoted": "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…\"" },

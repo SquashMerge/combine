@@ -651,10 +651,12 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
             {comment !== null && comment.id !== null && (
               <button
                 type="button"
-                aria-disabled={out || offered.session === null ? 'true' : undefined}
+                aria-disabled={out || offline !== null || offered.session === null ? 'true' : undefined}
+                title={offline ?? undefined}
                 onClick={(event) => {
-                  if (event.detail > 1 || out || offered.session === null || comment.id === null) return;
+                  if (event.detail > 1 || out || offline !== null || offered.session === null || comment.id === null) return;
                   void store.act(space, panel, { type: 'remove', id: comment.id }, offered.session);
+                  if (event.detail > 0) field.current?.focus();
                 }}
               >
                 Delete

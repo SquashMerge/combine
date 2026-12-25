@@ -1740,3 +1740,31 @@ fn drafts_go_only_with_their_panel() {
     let thread = late.wait(PANEL, |thread| !thread.drafts.is_empty());
     assert_eq!(drafts(&thread), [(kept, "kept")]);
 }
+
+#[test]
+fn drafts_need_a_watched_space_and_a_panel_in_sight() {
+    let rig = rig();
+    let mut window = rig.window();
+    let draft = window.draft(PANEL, "and this?");
+    let mut idle = Window {
+        client: WireClient::open(&rig.server.socket).0,
+        space: rig.home.0.clone(),
+        threads: BTreeMap::new(),
+        requests: 1,
+    };
+    let unwatched = idle.save(PANEL, None, Some(anchor()), "why?");
+    assert_eq!(unwatched.unwrap_err().0, ErrorCode::InvalidRequest);
+    let unknown = window.save("nothing", None, Some(anchor()), "why?");
+    assert_eq!(unknown.unwrap_err().0, ErrorCode::UnknownPanel);
+    let send = ThreadAction::SendDrafts {
+        drafts: vec![DraftSend {
+            id: draft,
+            place: DraftPlace::Unchecked,
+        }],
+        terminal: None,
+    };
+    assert_eq!(
+        window.act("nothing", send).unwrap_err().0,
+        ErrorCode::UnknownPanel
+    );
+}

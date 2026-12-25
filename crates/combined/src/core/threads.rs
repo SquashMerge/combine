@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::event_delivery::{escape_name, file_mention};
+use super::event_delivery::file_mention;
 use crate::core::{check_prompt_text, escape_text};
 use crate::model::{
     AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace,
@@ -34,6 +34,7 @@ pub const HELD_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const REMINDER_MAX_BYTES: usize = 1_000;
 const TITLE_SHOWN_MAX_BYTES: usize = 128;
 const SPACE_SHOWN_MAX_BYTES: usize = 256;
+const PANEL_REPEATED_MAX_BYTES: usize = 300;
 const VERSION: u32 = 1;
 
 /// Why a thread refuses a change. A refused change leaves the thread as it was.
@@ -49,6 +50,8 @@ pub enum ThreadRefusal {
     AlreadyAnswered,
     TooManyOpen,
     ThreadFull,
+    /// A comment doesn't fit beside what the thread holds.
+    NoRoomForDraft,
     /// The text breaks a rule: the rule's words.
     Text(String),
     /// A question names more than one request.
@@ -76,6 +79,9 @@ impl fmt::Display for ThreadRefusal {
                 "the panel already has {OPEN_REQUESTS_MAX} unfinished requests"
             ),
             ThreadRefusal::ThreadFull => f.write_str("the panel's thread is full"),
+            ThreadRefusal::NoRoomForDraft => f.write_str(
+                "no room for this comment: send or delete comments, or remove finished requests",
+            ),
             ThreadRefusal::Text(why) => f.write_str(why),
             ThreadRefusal::OneQuestion => f.write_str("a question names exactly one request"),
             ThreadRefusal::Repeated(id) => write!(f, "request {id} is named twice"),
@@ -272,7 +278,7 @@ pub fn add_draft(
         created_ms: now_ms,
         updated_ms: now_ms,
     });
-    commit(thread, next, &[], true)
+    commit_draft(thread, next, true)
 }
 
 /// New text for a draft, whose lines stay the same.
@@ -289,9 +295,10 @@ pub fn edit_draft(
         .iter_mut()
         .find(|draft| draft.id == id)
         .ok_or(ThreadRefusal::UnknownDraft(id))?;
+    let grows = text.len() > draft.text.len();
     draft.text = text.to_owned();
     draft.updated_ms = now_ms;
-    commit(thread, next, &[], true)
+    commit_draft(thread, next, grows)
 }
 
 /// Turns drafts into queued requests, in the order given: all of them, or none. `agent` is the
@@ -337,7 +344,8 @@ pub fn send_drafts(
     if open_requests(&next) > OPEN_REQUESTS_MAX {
         return Err(ThreadRefusal::TooManyOpen);
     }
-    commit(thread, next, &sent, true)
+    // The drafts had their room when they were saved.
+    commit(thread, next, &sent, false)
 }
 
 /// The user removes a draft, or a finished request.
@@ -396,6 +404,9 @@ fn check_anchor(anchor: &Anchor) -> Result<(), ThreadRefusal> {
     }
     if diff.start > diff.end {
         return refuse("the first line is past the last");
+    }
+    if diff.end == u64::MAX {
+        return refuse("a line number is out of range");
     }
     if diff.blob.as_deref().is_some_and(|blob| !is_blob_id(blob)) {
         return refuse("a blob ID is 4 to 64 hex digits");
@@ -495,7 +506,7 @@ pub fn close_request(thread: &mut Thread, id: u64, now_ms: u64) -> Result<(), Th
     request.phase = RequestPhase::Closed;
     request.progress = None;
     request.updated_ms = now_ms;
-    make_room(thread, &[id]);
+    make_room(thread, &[id], false);
     Ok(())
 }
 
@@ -808,29 +819,43 @@ fn answerable(thread: &Thread, id: u64) -> Result<usize, ThreadRefusal> {
 }
 
 /// Keeps `next`, unless it adds text and doesn't fit even without the other finished requests.
+/// Unsent drafts don't count, so they never make a request or an answer fail.
 fn commit(
     thread: &mut Thread,
     mut next: Thread,
     keep: &[u64],
     adds_text: bool,
 ) -> Result<(), ThreadRefusal> {
-    if !make_room(&mut next, keep) && adds_text {
+    if !make_room(&mut next, keep, false) && adds_text {
         return Err(ThreadRefusal::ThreadFull);
     }
     *thread = next;
     Ok(())
 }
 
+/// [`commit`] for a saved draft, which has to fit beside the requests and the other drafts.
+fn commit_draft(thread: &mut Thread, mut next: Thread, grows: bool) -> Result<(), ThreadRefusal> {
+    if !make_room(&mut next, &[], true) && grows {
+        return Err(ThreadRefusal::NoRoomForDraft);
+    }
+    *thread = next;
+    Ok(())
+}
+
 /// Drops the longest finished requests past the caps, never one of `keep`. False when the
-/// thread is still over its size.
-fn make_room(thread: &mut Thread, keep: &[u64]) -> bool {
+/// thread is still over its size, counting its drafts only with `drafts`.
+fn make_room(thread: &mut Thread, keep: &[u64], drafts: bool) -> bool {
     loop {
         let finished = thread
             .requests
             .iter()
             .filter(|request| request.phase.finished())
             .count();
+        let kept = (!drafts).then(|| std::mem::take(&mut thread.drafts));
         let over = encode_thread(thread).len() > THREAD_MAX_BYTES;
+        if let Some(kept) = kept {
+            thread.drafts = kept;
+        }
         if finished <= FINISHED_REQUESTS_MAX && !over {
             return true;
         }
@@ -885,14 +910,20 @@ fn header(thread: &Thread, title: &str, count: usize, comments: bool, more: usiz
             " They are the user's own words.",
         )
     };
-    let title = escape_name(title, TITLE_SHOWN_MAX_BYTES);
+    let title = escape_text(title, TITLE_SHOWN_MAX_BYTES);
     // A JSON string that reads back as the ID, so `respond` takes what it says.
     let panel = quoted_path(&thread.panel);
-    let space = escape_name(&thread.space.0, SPACE_SHOWN_MAX_BYTES);
+    // Said once when it is long, so that a prompt of one request stays within its size.
+    let again = if panel.len() <= PANEL_REPEATED_MAX_BYTES {
+        format!("panel {panel}")
+    } else {
+        "that panel ID".to_owned()
+    };
+    let space = escape_text(&thread.space.0, SPACE_SHOWN_MAX_BYTES);
     let words = if comments { "" } else { words };
     let mut header = format!(
         "[combine request] The user wrote {requests} on the panel \"{title}\" (ID {panel}) in \
-         \"{space}\".{words} Answer on the panel with Combine's respond tool: panel {panel}, \
+         \"{space}\".{words} Answer on the panel with Combine's respond tool: {again}, \
          the request numbers, and phase \"start\" when you begin, \"needs-reply\" to ask one \
          question, \"done\" with a short text when finished. The user reads the panel, not this \
          terminal."
@@ -1026,9 +1057,8 @@ fn quote_line(number: u64, width: usize, side: DiffSide, line: &QuotedLine) -> S
     };
     let mut out = format!("| {number:>width$} {sign} ");
     let mut before = ' ';
-    let mut chars = line.text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if file_mention(before, c, chars.peek()) || (c != '\t' && unseen(c)) {
+    for c in line.text.chars() {
+        if file_mention(before, c) || (c != '\t' && unseen(c)) {
             push_code_units(&mut out, c);
         } else {
             out.push(c);
@@ -1055,11 +1085,11 @@ fn quoted(name: &str, max_bytes: usize) -> String {
     let mut out = String::from("\"");
     let mut keep = out.len();
     let mut before = ' ';
-    let mut chars = name.chars().peekable();
-    while let Some(c) = chars.next() {
+
+    for c in name.chars() {
         match c {
             '"' | '\\' => out.extend(['\\', c]),
-            c if unseen(c) || matches!(c, '[' | ']') || file_mention(before, c, chars.peek()) => {
+            c if unseen(c) || matches!(c, '[' | ']') || file_mention(before, c) => {
                 push_code_units(&mut out, c);
             }
             c => out.push(c),

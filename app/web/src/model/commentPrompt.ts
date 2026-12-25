@@ -18,8 +18,8 @@ export const utf8Bytes = (text: string): number => new TextEncoder().encode(text
 const units = (text: string): string => [...Array(text.length).keys()]
   .map((at) => `\\u${text.charCodeAt(at).toString(16).padStart(4, '0')}`).join('');
 
-/** What can't be seen, but for the tab, and an `@` that reads as a file outside the project. */
-const ESCAPED = /(?!\t)[\p{Cc}\p{Cf}\u2028\u2029]|(?<=^|[ \t])@(?=[/~."])/gu;
+/** What can't be seen, but for the tab, and an `@` that could read as the mention of a file. */
+const ESCAPED = /(?!\t)[\p{Cc}\p{Cf}\u2028\u2029]|(?<![A-Za-z0-9])@/gu;
 
 function quoteLine(number: number, width: number, side: DiffAnchor['side'], { text, changed, cut }: QuotedLine): string {
   const sign = !changed ? ' ' : side === 'old' ? '-' : '+';

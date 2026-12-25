@@ -128,6 +128,19 @@ impl QuitGuard {
     }
 }
 
+/// The page's process ended: what it held is lost, and reloading it brings the window back. Taking
+/// this event replaces the runtime's own handler, which did the reload.
+#[cfg(any(target_os = "macos", test))]
+pub fn page_crashed<E: std::fmt::Display>(
+    guard: &QuitGuard,
+    reload: impl FnOnce() -> Result<(), E>,
+) {
+    guard.page_gone();
+    if let Err(error) = reload() {
+        eprintln!("combine: could not reload the window after its page ended: {error}");
+    }
+}
+
 /// Whether to refuse this way out for now. The page is then asking, or was just asked to.
 pub fn holds<R: Runtime>(app: &AppHandle<R>, leave: Leave) -> bool {
     let Some(guard) = app.try_state::<QuitGuard>() else {
@@ -387,5 +400,18 @@ mod tests {
         invoke("answerQuit", &contract["answerQuitInvokes"]["leave"]).unwrap();
         assert!(!holds(handle, Leave::Reload));
         assert!(invoke("answerQuit", &json!({"answer": "keep"})).is_err());
+    }
+
+    #[test]
+    fn a_crashed_page_is_reloaded_once_it_holds_nothing() {
+        let guard = QuitGuard::default();
+        guard.ways().count(3);
+        let mut reloaded = 0;
+        page_crashed(&guard, || -> Result<(), String> {
+            reloaded += 1;
+            assert_eq!(guard.ways().way(Leave::Reload, Instant::now()), Way::Open);
+            Ok(())
+        });
+        assert_eq!(reloaded, 1);
     }
 }

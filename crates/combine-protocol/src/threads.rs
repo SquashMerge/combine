@@ -1,6 +1,7 @@
 //! The request threads of panels (version 24): what the user asks about a panel, the agent's
 //! answers and why a request waits. Request numbers come from the daemon.
 
+use crate::codec::deserialize_present;
 use serde::{Deserialize, Serialize};
 
 use crate::{RequestId, TermId};
@@ -36,9 +37,54 @@ pub struct SavePanelDraft {
 
 /// What a comment is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", from = "FlatAnchor")]
 pub enum Anchor {
     Diff(DiffAnchor),
+}
+
+// The tagged types a client sends are read through flat records: serde's own decoder for a tagged
+// enum keeps every value of the object, unknown fields included, in a tree many times the frame's
+// size.
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnchorTag {
+    Diff,
+}
+
+#[derive(Deserialize)]
+struct FlatAnchor {
+    #[serde(rename = "type")]
+    tag: AnchorTag,
+    path: String,
+    side: DiffSide,
+    section: u32,
+    start: u64,
+    end: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    blob: Option<String>,
+    lines: Vec<QuotedLine>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    subject: Option<Subject>,
+    lost: bool,
+}
+
+impl From<FlatAnchor> for Anchor {
+    fn from(flat: FlatAnchor) -> Anchor {
+        match flat.tag {
+            AnchorTag::Diff => Anchor::Diff(DiffAnchor {
+                path: flat.path,
+                side: flat.side,
+                section: flat.section,
+                start: flat.start,
+                end: flat.end,
+                blob: flat.blob,
+                lines: flat.lines,
+                subject: flat.subject,
+                lost: flat.lost,
+            }),
+        }
+    }
 }
 
 /// Lines of one side of one hunk of a diff, `start` to `end` inclusive. `lines` are their text
@@ -83,7 +129,7 @@ pub struct Subject {
 
 /// Where a draft's lines are when it is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatPlace")]
 pub enum DraftPlace {
     At {
         start: u64,
@@ -96,6 +142,42 @@ pub enum DraftPlace {
     Lost,
     /// Nobody looked.
     Unchecked,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PlaceTag {
+    At,
+    Lost,
+    Unchecked,
+}
+
+#[derive(Deserialize)]
+struct FlatPlace {
+    #[serde(rename = "type")]
+    tag: PlaceTag,
+    start: Option<u64>,
+    end: Option<u64>,
+    section: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    blob: Option<Option<String>>,
+}
+
+impl TryFrom<FlatPlace> for DraftPlace {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatPlace) -> Result<DraftPlace, Self::Error> {
+        Ok(match flat.tag {
+            PlaceTag::At => DraftPlace::At {
+                start: flat.start.ok_or("missing field `start`")?,
+                end: flat.end.ok_or("missing field `end`")?,
+                section: flat.section.ok_or("missing field `section`")?,
+                blob: flat.blob.ok_or("missing field `blob`")?,
+            },
+            PlaceTag::Lost => DraftPlace::Lost,
+            PlaceTag::Unchecked => DraftPlace::Unchecked,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +196,7 @@ pub struct PanelThreadAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatAction")]
 pub enum ThreadAction {
     /// Binds the thread to `terminal`, which releases every queued message, and queues again
     /// the last message of each of `requests` that was sent or may have been.
@@ -135,6 +217,49 @@ pub enum ThreadAction {
     Remove {
         id: u64,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ActionTag {
+    Send,
+    Close,
+    SendDrafts,
+    Remove,
+}
+
+#[derive(Deserialize)]
+struct FlatAction {
+    #[serde(rename = "type")]
+    tag: ActionTag,
+    requests: Option<Vec<u64>>,
+    drafts: Option<Vec<DraftSend>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    terminal: Option<Option<TermId>>,
+    id: Option<u64>,
+}
+
+impl TryFrom<FlatAction> for ThreadAction {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatAction) -> Result<ThreadAction, Self::Error> {
+        Ok(match flat.tag {
+            ActionTag::Send => ThreadAction::Send {
+                requests: flat.requests.ok_or("missing field `requests`")?,
+                terminal: flat.terminal.flatten().ok_or("missing field `terminal`")?,
+            },
+            ActionTag::Close => ThreadAction::Close {
+                id: flat.id.ok_or("missing field `id`")?,
+            },
+            ActionTag::SendDrafts => ThreadAction::SendDrafts {
+                drafts: flat.drafts.ok_or("missing field `drafts`")?,
+                terminal: flat.terminal.ok_or("missing field `terminal`")?,
+            },
+            ActionTag::Remove => ThreadAction::Remove {
+                id: flat.id.ok_or("missing field `id`")?,
+            },
+        })
+    }
 }
 
 /// The request or action was accepted and queued to be saved; nothing says it was delivered.
