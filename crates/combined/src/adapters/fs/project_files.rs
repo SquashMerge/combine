@@ -218,6 +218,18 @@ impl ProjectFiles for FsProjectFiles {
         }
     }
 
+    fn same_file(
+        &self,
+        space: &SpaceId,
+        path: &FollowedPath,
+        among: &[FollowedPath],
+    ) -> Option<FollowedPath> {
+        let root = project_folder(space).ok()?;
+        let target = resolve(&root, path).ok()?;
+        let same = |other: &&FollowedPath| resolve(&root, other).is_ok_and(|to| to == target);
+        among.iter().find(same).cloned()
+    }
+
     fn follow(&self, space: &SpaceId, paths: &[FollowedPath]) {
         let mut followed = self.shared.lock();
         let before = followed.paths.remove(space).unwrap_or_default();

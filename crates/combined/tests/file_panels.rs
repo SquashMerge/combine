@@ -1040,6 +1040,23 @@ fn landing(rig: &Rig, id: &str, file: &str) -> OpenLanding {
 }
 
 #[test]
+fn the_paths_of_live_panels_come_first() {
+    let mut rig = Rig::shown("one");
+    rig.store.close(&space(), "p", rig.t()).unwrap();
+    let (gone, _) = rig.create(file_panel("docs/a.md")).unwrap();
+    rig.create(file_panel("docs/z.md")).unwrap();
+    let mut paths = rig.store.file_panel_paths(&space());
+    assert_eq!(paths.pop(), Some(path(PLAN)));
+    paths.sort();
+    assert_eq!(paths, [path("docs/a.md"), path("docs/z.md")]);
+    rig.store.remove(&space(), &gone.id, rig.t()).unwrap();
+    assert_eq!(
+        rig.store.file_panel_paths(&space()),
+        [path("docs/z.md"), path(PLAN)]
+    );
+}
+
+#[test]
 fn an_open_answer_ignores_the_revision() {
     let mut rig = Rig::new();
     let (view, made) = rig.create(file_panel(PLAN)).unwrap();

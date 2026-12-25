@@ -6,6 +6,7 @@ mod daemon_support;
 mod panel_support;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -518,6 +519,54 @@ fn opening_a_closed_file_shows_its_panel_in_the_tile() {
     send_open(&rig, &mut client, 7, PLAN, Some("main"));
     assert_eq!(opened(&client, 7), Ok(id.clone()));
     wait_tiles(&rig, &[&id], &[]);
+}
+
+/// `link.md`, a link to the plan.
+fn link(rig: &PanelRig) {
+    symlink(PLAN, PathBuf::from(&rig.space.0).join("link.md")).unwrap();
+}
+
+#[test]
+fn another_path_to_an_open_file_shows_its_panel() {
+    let (rig, mut client) = opener();
+    link(&rig);
+    send_open(&rig, &mut client, 5, PLAN, Some("side"));
+    let id = opened(&client, 5).unwrap();
+    wait_tiles(&rig, &[], &[&id]);
+    send_open(&rig, &mut client, 6, "link.md", Some("main"));
+    assert_eq!(opened(&client, 6), Ok(id.clone()));
+    wait_tiles(&rig, &[], &[&id]);
+
+    let (view, _) = rig.wait_state(&id, PanelState::Validated);
+    client.send(&ClientMessage::ClosePanel(combine_protocol::ClosePanel {
+        request: RequestId(7),
+        space: rig.space.0.clone(),
+        panel: id.clone(),
+        revision: view.revision,
+    }));
+    wait_tiles(&rig, &[], &[]);
+    send_open(&rig, &mut client, 8, "link.md", Some("main"));
+    assert_eq!(opened(&client, 8), Ok(id.clone()));
+    wait_tiles(&rig, &[&id], &[]);
+    assert_eq!(rig.list_ids(), [id]);
+}
+
+/// Both look for their file before either has a panel.
+#[test]
+fn two_paths_to_one_file_opened_at_once_make_one_panel() {
+    let (rig, mut client) = opener();
+    link(&rig);
+    fs::write(PathBuf::from(&rig.space.0).join("other.md"), "other").unwrap();
+    send_open(&rig, &mut client, 5, "other.md", Some("main"));
+    let other = opened(&client, 5).unwrap();
+    let mut second = rig.client();
+    watch_panels(&mut second, &rig.space, 1);
+    send_open(&rig, &mut client, 6, PLAN, Some("main"));
+    send_open(&rig, &mut second, 6, "link.md", Some("side"));
+    let id = opened(&client, 6).unwrap();
+    assert_ne!(id, other);
+    assert_eq!(opened(&second, 6), Ok(id));
+    assert_eq!(rig.list_ids().len(), 2);
 }
 
 #[test]

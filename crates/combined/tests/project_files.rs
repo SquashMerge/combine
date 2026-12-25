@@ -282,6 +282,45 @@ fn a_link_inside_the_project_is_read() {
 }
 
 #[test]
+fn a_file_is_known_by_another_path() {
+    let project = Project::new();
+    project.write("docs/plan.md", "plan");
+    project.write("docs/other.md", "plan");
+    symlink("docs/plan.md", project.at("link.md")).unwrap();
+    symlink("docs", project.at("folder")).unwrap();
+    let outside = project.scratch.path().join("outside.md");
+    fs::write(&outside, "plan").unwrap();
+    symlink(&outside, project.at("out.md")).unwrap();
+    symlink(&outside, project.at("out2.md")).unwrap();
+    let same = |path: &str, among: &[&str]| {
+        let among: Vec<FollowedPath> = among.iter().map(|path| followed(path)).collect();
+        let found = project
+            .files
+            .same_file(&project.space, &followed(path), &among);
+        found.map(|path| path.to_string())
+    };
+    let plan = Some("docs/plan.md".to_owned());
+    assert_eq!(same("link.md", &["docs/other.md", "docs/plan.md"]), plan);
+    assert_eq!(same("folder/plan.md", &["docs/plan.md", "link.md"]), plan);
+    assert_eq!(
+        same("docs/plan.md", &["link.md"]).as_deref(),
+        Some("link.md")
+    );
+    // The same text isn't the same file.
+    assert_eq!(same("docs/other.md", &["docs/plan.md", "link.md"]), None);
+    // What can't be shown is never the same file.
+    assert_eq!(same("gone.md", &["gone.md", "docs/plan.md"]), None);
+    assert_eq!(same("out.md", &["out2.md"]), None);
+    // A disk that ignores case has one file for both.
+    if project.at("DOCS/PLAN.MD").exists() {
+        assert_eq!(
+            same("DOCS/PLAN.MD", &["docs/other.md", "docs/plan.md"]),
+            plan
+        );
+    }
+}
+
+#[test]
 fn a_link_that_leaves_the_project_is_refused() {
     let project = Project::new();
     let outside = project.scratch.path().join("outside");

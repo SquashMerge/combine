@@ -114,6 +114,15 @@ pub trait ProjectFiles: Send + Sync {
         path: &FollowedPath,
         max_bytes: usize,
     ) -> Result<FollowedText, FileProblem>;
+    /// The first of `among` that leads to the file `path` leads to, with links followed and in
+    /// the letters the disk has. None when `path` leads to no file that [`ProjectFiles::read`]
+    /// would open. Blocks on the file system.
+    fn same_file(
+        &self,
+        space: &SpaceId,
+        path: &FollowedPath,
+        among: &[FollowedPath],
+    ) -> Option<FollowedPath>;
     /// Reports changes of these files of the space, and of no others, on
     /// [`ProjectFiles::changes`]. None ends the space's watch. A file that wasn't followed
     /// before is reported once at the start, so an edit made since the caller read it isn't

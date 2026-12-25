@@ -3390,6 +3390,14 @@ impl PanelStore {
             .unwrap_or_default()
     }
 
+    /// The paths of the space's file panels, those of live panels before those of closed ones.
+    pub fn file_panel_paths(&self, space: &SpaceId) -> Vec<FollowedPath> {
+        self.spaces
+            .get(space)
+            .map(SpaceState::file_panel_paths)
+            .unwrap_or_default()
+    }
+
     /// Says whether the space rests. While it does, no followed file is read for a change or to
     /// try again; what is due then is read once the space no longer rests.
     pub fn rest_followed(&mut self, space: &SpaceId, rests: bool) {

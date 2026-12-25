@@ -185,6 +185,15 @@ impl SpaceState {
         paths.into_iter().cloned().collect()
     }
 
+    /// The paths of the space's file panels, those of live panels before those of closed ones.
+    pub(super) fn file_panel_paths(&self) -> Vec<FollowedPath> {
+        let live = self.records.values().filter_map(Record::live_path);
+        let closed = self.records.values().filter(|rec| rec.closed);
+        live.chain(closed.filter_map(Record::followed_path))
+            .cloned()
+            .collect()
+    }
+
     /// A read of `path` for the panel ended. The first text fills the revision that waits for
     /// it; another text takes a new revision; a problem never does.
     pub(super) fn on_followed(

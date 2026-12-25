@@ -11,6 +11,7 @@ use combine_protocol::{
 };
 use serde_json::Value;
 
+use super::same_file::TurnedCreate;
 use super::{ConnectionId, Deferred, PanelOut, PendingCreate, Server, SETTING_SAVES_MAX};
 use crate::core::SaveRefusal;
 use crate::core::{
@@ -75,6 +76,14 @@ pub(super) struct FilesListed {
 impl ClientCreateCall {
     pub(super) fn conn(&self) -> ConnectionId {
         self.conn
+    }
+
+    /// The space and the project file the client opens, if it opens one.
+    pub(super) fn file(&mut self) -> Option<(&SpaceId, &mut FollowedPath)> {
+        match &mut self.what {
+            Wanted::File(path) => Some((&self.space, path)),
+            Wanted::Plugin { .. } => None,
+        }
     }
 }
 
@@ -196,15 +205,21 @@ impl Server {
             return self.refuse_request(call.conn, call.request, ErrorCode::InvalidRequest, why);
         }
         if self.panel_lane_idle() && self.parked_create.is_none() {
-            self.run_client_create(call);
+            self.run_client_create(call, &[]);
         } else {
             self.panel_deferred.push_back(Deferred::ClientCreate(call));
         }
     }
 
     /// Runs a create whose turn has come: the lane is idle. The answer waits in
-    /// `client_creates` until the create's file work has ended.
-    pub(super) fn run_client_create(&mut self, call: ClientCreateCall) {
+    /// `client_creates` until the create's file work has ended. `known` is as
+    /// [`Server::past_file_lookup`] takes it.
+    pub(super) fn run_client_create(&mut self, call: ClientCreateCall, known: &[FollowedPath]) {
+        let Some(TurnedCreate::Client(call)) =
+            self.past_file_lookup(TurnedCreate::Client(call), known)
+        else {
+            return;
+        };
         let ClientCreateCall {
             conn,
             request,
