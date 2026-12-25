@@ -175,6 +175,77 @@ describe('a newer revision', () => {
     expect(topOf(now) - scroller.scrollTop).toBe(-7);
   });
 
+  describe('501: a figure is laid over a block', () => {
+    const code = (words: string) => `\`\`\`mermaid\n${words}\n\`\`\``;
+    /** Gives each block a drawing `high` lines high. */
+    const laid = (high: number) => (root: Element) => { for (const pre of root.querySelectorAll('pre')) figure(pre, high); };
+    const figure = (pre: Element, high: number) => {
+      putFigure(pre);
+      pre.querySelector('.combine-figure')!.textContent = `×${high}`;
+    };
+    const drawWith = async (reader: MarkdownReader, source: string[], lay: (root: Element) => void) => {
+      const outcome = await renderMarkdown(source.join('\n\n'));
+      if (!outcome.ok) throw new Error(outcome.error.message);
+      reader.draw(outcome.fragment, null, lay);
+    };
+    const place = () => topOf(host.querySelector('pre')!) - scroller.scrollTop;
+
+    it('10: before the place is found, so a drawing at the top edge keeps it through an edit', async () => {
+      const reader = mount();
+      await drawWith(reader, ['a', code('One'), ...lines(1, 20)], laid(8));
+      scroll(6 * LINE);
+      expect(place()).toBe(-5 * LINE);
+      await drawWith(reader, ['a', code('One two'), ...lines(1, 20)], laid(8));
+      expect(place()).toBe(-5 * LINE);
+      await drawWith(reader, ['new', 'a', code('One two'), ...lines(1, 20)], laid(8));
+      expect(place()).toBe(-5 * LINE);
+      expect([...host.querySelectorAll(`.${CHANGED_CLASS}`)].map((block) => block.nodeName)).toEqual(['P', 'PRE']);
+      scroll(0);
+      await drawWith(reader, ['newer', 'a', code('One three'), ...lines(1, 20)], laid(3));
+      expect(scroller.scrollTop).toBe(0);
+    });
+
+    it('10: and after the blocks were told apart, so it is no change of its own', async () => {
+      const reader = mount();
+      await drawWith(reader, ['a', code('One')], laid(2));
+      const pre = host.querySelector('pre');
+      await drawWith(reader, ['a', code('One')], laid(4));
+      expect(host.querySelector('pre')).toBe(pre);
+      expect(host.querySelector(`.${CHANGED_CLASS}`)).toBeNull();
+      const { outerHTML } = (await renderMarkdown(code('One')) as { fragment: DocumentFragment }).fragment.querySelector('pre')!;
+      const same = document.createElement('div');
+      same.innerHTML = outerHTML;
+      expect([reader.has(same.firstElementChild!, null), reader.has(same.firstElementChild!, 'other.md'), reader.has(same, null)]).toEqual([true, false, false]);
+    });
+
+    it('11: a late one above, below and at the edge leaves the reader’s place', async () => {
+      const reader = mount();
+      await draw(reader, [code('x ×6'), ...lines(1, 20)]);
+      scroll(8 * LINE);
+      const line = at('line 3');
+      reader.change(() => figure(host.querySelector('pre')!, 2));
+      expect(at('line 3')).toBe(line);
+      // Into the block, and it gets higher.
+      scroll(LINE);
+      reader.change(() => figure(host.querySelector('pre')!, 9));
+      expect(place()).toBe(-LINE);
+      // Shorter than what is scrolled past: what is below it is at the edge, not further up.
+      scroll(5 * LINE);
+      reader.change(() => figure(host.querySelector('pre')!, 3));
+      expect(at('line 1')).toBe(0);
+      expect(place()).toBe(-3 * LINE);
+    });
+
+    it('18: a scroll whose event hasn’t come is taken before the change', async () => {
+      const reader = mount();
+      await draw(reader, [code('x ×6'), ...lines(1, 20)]);
+      scroll(10 * LINE, false);
+      const line = at('line 5');
+      reader.change(() => figure(host.querySelector('pre')!, 2));
+      expect(at('line 5')).toBe(line);
+    });
+  });
+
   it('starts at the top when nothing of the old one is left', async () => {
     const reader = mount();
     await draw(reader, lines(1, 20));

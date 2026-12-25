@@ -50,6 +50,12 @@ function characterAt(text: string, at: number): readonly [start: number, end: nu
   return [from, from + (text.codePointAt(from)! > 0xffff ? 2 : 1)];
 }
 
+/** A line goes 4 px around its box, and the block is as wide as the document, where the line would be cut off. */
+function insideOf(pre: Element): DOMRect {
+  const { left, top, width, height } = pre.getBoundingClientRect();
+  return new DOMRect(left + 4, top + 4, width - 8, height - 8);
+}
+
 /** One drawn revision of a Markdown document. Its text is read when first needed: a big document's takes a moment. */
 export class MarkdownDrawing implements Drawing {
   readonly what = 'document';
@@ -136,7 +142,7 @@ export class MarkdownDrawing implements Drawing {
       // The end of one kept only by its start may be pages away.
       bottom: () => (anchor.cut ? null : this.boxAt(Math.max(start, end - 1)))?.bottom ?? top()?.bottom ?? null,
       ranges: () => (start < end ? [rangeOf(this.text, start, end)] : []),
-      boxes: () => this.covers().filter(({ from, to }) => start < to && end > from).map(({ pre }) => pre.getBoundingClientRect()),
+      boxes: () => this.covers().filter(({ from, to }) => start < to && end > from).map(({ pre }) => insideOf(pre)),
       reveal: (scroller) => {
         const range = this.character(start);
         if (range !== null) revealRange(range, scroller);

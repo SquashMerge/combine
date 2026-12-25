@@ -1,7 +1,7 @@
 import type { SiteAccess } from '../model/panelView';
 import type { LogPause } from '../model/logPause';
 import type { TableSession, TableToolbarSlot } from '../model/tableSession';
-import type { RenderOutcome, Renderer, RendererName } from '../model/render';
+import type { DiagramOutcome, RenderOutcome, Renderer, RendererName } from '../model/render';
 import type { RecordsDescriptor, RecordsResult } from '../model/records';
 import { failure, failureFrom } from './outcome';
 import type { drawViewTable, renderRecords as drawRecords } from './records/render';
@@ -13,6 +13,8 @@ const NOT_AVAILABLE: Record<RendererName, string> = {
   markdown: 'The markdown renderer is not available.',
   records: 'The records renderer is not available.',
 };
+
+const loadMermaid = () => import('./mermaid/render');
 
 /**
  * The one place the renderers are loaded, and what the view panel calls. Each renderer module
@@ -28,13 +30,28 @@ export async function renderSource(
   try {
     render =
       renderer === 'mermaid'
-        ? (await import('./mermaid/render')).renderMermaid
+        ? (await loadMermaid()).renderMermaid
         : (await import('./markdown/render')).renderMarkdown;
   } catch {
     return failure(NOT_AVAILABLE[renderer]);
   }
   try {
     return await render(source, maxBytes);
+  } catch (e) {
+    return failureFrom(e);
+  }
+}
+
+/** Draws one Mermaid block of a Markdown document. Never rejects. */
+export async function drawDiagram(source: string): Promise<DiagramOutcome> {
+  let draw: (source: string) => Promise<DiagramOutcome>;
+  try {
+    draw = (await loadMermaid()).renderBlock;
+  } catch {
+    return failure(NOT_AVAILABLE.mermaid);
+  }
+  try {
+    return await draw(source);
   } catch (e) {
     return failureFrom(e);
   }

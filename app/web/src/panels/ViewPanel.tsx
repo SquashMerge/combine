@@ -4,13 +4,14 @@ import type { HostId } from '../model/ids';
 import type { PanelEntry } from '../model/panels';
 import type { PanelThreads } from '../model/panelThreads';
 import type { RenderOutcome, RendererName } from '../model/render';
-import { renderSource } from '../renderers/lazy';
+import { drawDiagram, renderSource } from '../renderers/lazy';
 import { MAX_FILE_BYTES } from '../renderers/outcome';
 import { DiagramDrawing } from './diagramParts';
 import { MarkdownDrawing } from './drawing';
 import { FindBar, type ListenForShortcut } from './FindBar';
 import { MarkdownReader } from './markdownReader';
 import { MarkedTextView } from './MarkedTextView';
+import { NoteDiagrams } from './noteDiagrams';
 import { PanelComments } from './PanelComments';
 import { attachRenderedLinks } from './renderedLinks';
 import { forgetPanelView } from './panelViewMemory';
@@ -67,6 +68,7 @@ export function ViewPanel({
   const scroller = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const reader = useRef<MarkdownReader | null>(null);
+  const diagrams = useRef<NoteDiagrams | null>(null);
   /** The fetch whose answer the panel still wants. */
   const wanted = useRef<{ token: number; abort: () => void } | null>(null);
   /** The document or the diagram on screen. A Markdown document is one element through all its revisions. */
@@ -103,13 +105,23 @@ export function ViewPanel({
           );
           return;
         }
-        case 'render':
+        case 'render': {
+          const { token } = effect;
+          const { path } = current.current;
+          const isWanted = () => current.current.rendering?.token === token;
           void (
-            current.current.path === null
+            path === null
               ? render(effect.renderer, effect.source)
               : render(effect.renderer, effect.source, MAX_FILE_BYTES)
-          ).then((outcome) => dispatch({ kind: 'rendered', token: effect.token, outcome }));
+          ).then(async (outcome) => {
+            const root = outcome.ok && outcome.lines !== undefined && isWanted() ? outcome.fragment.firstElementChild : null;
+            if (outcome.ok && root !== null) {
+              await diagrams.current?.prepare(root, outcome.lines ?? [], (block) => reader.current?.has(block, path) === true, isWanted);
+            }
+            dispatch({ kind: 'rendered', token, outcome });
+          });
           return;
+        }
         case 'report':
           port
             .reportRender(hostId, {
@@ -125,17 +137,21 @@ export function ViewPanel({
             );
           return;
         case 'clear':
+          diagrams.current?.stop();
           reader.current?.clear();
           setDrawing(null);
           return;
         case 'show': {
-          if (effect.fragment === null) reader.current?.clear();
-          else reader.current?.draw(effect.fragment, current.current.path);
+          const { fragment, lines = [] } = effect;
+          diagrams.current?.stop();
+          if (fragment === null) reader.current?.clear();
+          else reader.current?.draw(fragment, current.current.path, (root) => diagrams.current?.lay(root, lines));
           const drawn = content.current?.firstElementChild ?? null;
           const { path, drawn: revision } = current.current;
           setDrawing(drawn?.classList.contains('combine-markdown') === true
-            ? new MarkdownDrawing(drawn, effect.lines ?? [], path, revision ?? '')
+            ? new MarkdownDrawing(drawn, lines, path, revision ?? '')
             : drawn?.classList.contains('combine-mermaid') === true ? new DiagramDrawing(drawn, revision ?? '') : null);
+          void diagrams.current?.rest();
         }
       }
     }
@@ -146,7 +162,11 @@ export function ViewPanel({
     if (scroller.current === null || content.current === null) return undefined;
     const drawn = new MarkdownReader(scroller.current, content.current, hostId, space, panelId);
     reader.current = drawn;
+    const figures = new NoteDiagrams(drawDiagram, (change) => drawn.change(change));
+    diagrams.current = figures;
     return () => {
+      figures.stop();
+      diagrams.current = null;
       drawn.dispose();
       reader.current = null;
     };

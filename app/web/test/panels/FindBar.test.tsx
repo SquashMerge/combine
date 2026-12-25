@@ -11,6 +11,18 @@ import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { LINUX_PLATFORM, setPlatform } from '../support/platform';
 import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
 
+/** Blocks get their figures by hand here. */
+vi.mock('../../src/panels/noteDiagrams', async (original) => {
+  const { NoteDiagrams, ...rest } = await original<typeof import('../../src/panels/noteDiagrams')>();
+  return {
+    ...rest,
+    NoteDiagrams: class extends NoteDiagrams {
+      override lay(): void {}
+      override async prepare(): Promise<void> {}
+    },
+  };
+});
+
 const LINE = 20;
 const VIEW = 100;
 let scrollTop = 0;
@@ -554,7 +566,7 @@ describe('a new revision while it is open', () => {
 
 describe('501, 6: a document with Mermaid blocks', () => {
   const chart = (label: string) => `\`\`\`mermaid\nflowchart TD\n  A[${label}] --> B\n\`\`\``;
-  const put = () => act(() => { for (const pre of document.querySelectorAll('pre')) putFigure(pre); });
+  const put = (state: 'code' | 'drawn' = 'drawn') => act(() => { for (const pre of document.querySelectorAll('pre')) putFigure(pre, state); });
   const found = () => [...document.querySelectorAll('pre')].map((pre) => pre.getAttribute('data-find'));
 
   it('finds a word of a label in the hidden source, outlines its drawing, and counts in order', async () => {
@@ -611,6 +623,7 @@ describe('501, 6: a document with Mermaid blocks', () => {
     const store = new ThreadStore(new MemoryPanelPort());
     const space: ThreadSpace = { terminals: [], agents: [], session: { connectionNumber: '1' as DecimalU64, instance: 'c' }, instance: 'c', lastAgent: null };
     await mount({ 1: doc('first', chart('Load it')) }, { threads: { store, space: () => space } });
+    put('code');
     press();
     type('load');
     expect(found()).toEqual([null]);

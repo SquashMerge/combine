@@ -16,6 +16,23 @@ import { FIGURE_STATES, putFigure } from '../support/figure';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
 
+/** Blocks get their figures by hand here, but for a test that asks for the real ones. */
+const real = vi.hoisted(() => ({ diagrams: false }));
+vi.mock('../../src/panels/noteDiagrams', async (original) => {
+  const { NoteDiagrams, ...rest } = await original<typeof import('../../src/panels/noteDiagrams')>();
+  return {
+    ...rest,
+    NoteDiagrams: class extends NoteDiagrams {
+      override lay(...laid: Parameters<InstanceType<typeof NoteDiagrams>['lay']>): void {
+        if (real.diagrams) super.lay(...laid);
+      }
+      override async prepare(...asked: Parameters<InstanceType<typeof NoteDiagrams>['prepare']>): Promise<void> {
+        if (real.diagrams) await super.prepare(...asked);
+      }
+    },
+  };
+});
+
 const LINE = 20;
 const VIEW = 200;
 /** Where the view starts in the window. */
@@ -337,7 +354,7 @@ describe('501: a document with Mermaid blocks', () => {
   const NOTE = ['Above it.', CHART, 'Below it.', 'One two three.'].join('\n\n');
   const pres = () => [...document.querySelectorAll('pre')];
   const put = (state: (typeof FIGURE_STATES)[number] = 'drawn') => act(() => { for (const pre of pres()) putFigure(pre, state); });
-  const outlined = () => [...document.querySelectorAll<HTMLElement>('.panel-comments-outline')].map(({ style, dataset }) => [Number.parseInt(style.top, 10) / LINE, dataset.look]);
+  const outlined = () => [...document.querySelectorAll<HTMLElement>('.panel-comments-outline')].map(({ style, dataset }) => [(Number.parseInt(style.top, 10) - 4) / LINE, dataset.look]);
   /** What the button would comment on, by pressing it. */
   const picked = (app: Awaited<ReturnType<typeof mount>>) => {
     if (add() === null) return null;
@@ -429,6 +446,7 @@ describe('501: a document with Mermaid blocks', () => {
   it('5: a comment on hidden source has its mark beside the drawing and an outline, and is tinted when the source shows', async () => {
     const app = await mount(NOTE);
     await app.push([], [draft('1', await on(NOTE, 'A[One')), draft('2', await on(NOTE, 'Below'))]);
+    put('code');
     expect(outlined()).toEqual([]);
     put();
     expect([tops(), outlined()]).toEqual([[1, 2], [[1, 'comment']]]);
@@ -439,6 +457,20 @@ describe('501: a document with Mermaid blocks', () => {
     expect([tops(), outlined()]).toEqual([[1, 2], []]);
     put();
     expect(outlined()).toEqual([[1, 'picked']]);
+  });
+
+  it('5: the block’s own button shows the source and the tint, and the drawing and the outline again', async () => {
+    real.diagrams = true;
+    const app = await mount(NOTE);
+    real.diagrams = false;
+    await vi.waitFor(() => expect(pres()[0]!.hasAttribute('data-drawn')).toBe(true), 10_000);
+    await app.push([], [draft('1', await on(NOTE, 'A[One'))]);
+    expect(outlined()).toEqual([[1, 'comment']]);
+    const button = pres()[0]!.querySelector('button')!;
+    click(button);
+    expect(outlined()).toEqual([]);
+    click(button);
+    expect(outlined()).toEqual([[1, 'comment']]);
   });
 });
 

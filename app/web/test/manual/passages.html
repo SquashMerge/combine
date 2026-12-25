@@ -3,7 +3,8 @@
   Checks in a real browser what jsdom can't lay out: comments on a Markdown panel. Run
   `npx vite --port <port>` in app/web and open /test/manual/passages.html; the results are JSON in
   #result. `?scene=<name>` draws one state for a picture instead: `marks`, `group`, `long`, `find`,
-  `changed` (its list, or with `&card` its card), `select` or `box`, with `&light` in the light theme. `?live` puts what draws
+  `changed` (its list, or with `&card` its card), `select`, `box`, or for Mermaid blocks `note`,
+  `note-source`, `note-limits`, `note-comments` or `note-find`, with `&light` in the light theme. `?live` puts what draws
   a state on `window.live`, for real mouse events from outside. No build includes this page.
 -->
 <html lang="en">

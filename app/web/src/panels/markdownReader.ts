@@ -137,9 +137,10 @@ export class MarkdownReader {
 
   /**
    * Draws a rendered revision of the project file `path`, or of the panel's own content. One that
-   * isn't Markdown is only put in the page. Another file than the last one starts at its top.
+   * isn't Markdown is only put in the page. Another file than the last one starts at its top. `lay` adds
+   * to the document on screen what its blocks aren't told apart by, before the reader's place is found.
    */
-  draw(fragment: DocumentFragment, path: string | null = null): void {
+  draw(fragment: DocumentFragment, path: string | null = null, lay: (root: Element) => void = () => {}): void {
     if (path !== this.path) {
       this.clear();
       this.path = path;
@@ -161,6 +162,7 @@ export class MarkdownReader {
       this.host.replaceChildren(fragment);
       this.wrapper = next;
       this.blocks = nextBlocks;
+      lay(next);
       this.resized?.observe(next);
       this.start = this.startOf(next);
       this.place = null;
@@ -176,6 +178,7 @@ export class MarkdownReader {
       const old = this.blocks;
       patch(this.wrapper, this.topKeys, [...next.children], topKeys);
       this.blocks = blocksOf(this.wrapper);
+      lay(this.wrapper);
       if (from !== null) this.carry(from, matches);
       this.mark(old, matches);
       // Where the document no longer reaches, the view is where the browser left it.
@@ -183,6 +186,24 @@ export class MarkdownReader {
     }
     this.topKeys = topKeys;
     this.keys = keys;
+    this.save();
+  }
+
+  /** Whether a top-level block of the next drawing of `path` is on screen now, and so will stay. */
+  has(block: Element, path: string | null): boolean {
+    return this.wrapper !== null && path === this.path && this.topKeys.includes(block.outerHTML);
+  }
+
+  /** Makes a change of the document's height, and keeps the reader's place through it. */
+  change(make: () => void): void {
+    this.follow();
+    const block = this.place === null ? undefined : this.blocks[this.place.block];
+    const before = block?.getBoundingClientRect().height ?? 0;
+    make();
+    const after = block?.getBoundingClientRect().height ?? 0;
+    // As for an edited block: one that got shorter than what is scrolled past ends at the edge.
+    if (this.place !== null && after < before) this.place = { ...this.place, offset: Math.max(this.place.offset, -after) };
+    if (!this.settle()) this.read();
     this.save();
   }
 

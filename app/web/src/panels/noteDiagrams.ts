@@ -1,0 +1,245 @@
+/** Draws the Mermaid blocks of a Markdown document, each in a figure beside its source (`figure.ts`). */
+import type { BlockLines, DiagramOutcome, RenderError } from '../model/render';
+import {
+  MAX_BLOCK_BYTES, MAX_NOTE_DIAGRAMS, MAX_NOTE_SOURCE_BYTES, MAX_NOTE_SVG_CHARACTERS,
+} from '../renderers/outcome';
+import { COVERED, FIGURE_CLASS, FIGURE_EVENT, isFigure } from './figure';
+import { isBlock } from './findInText';
+
+/** How long the document waits for its drawings before it is shown without the rest. */
+export const DRAW_BUDGET_MS = 100;
+/** A drawing wider than its tile gets no smaller than this part of its size, and scrolls sideways then. */
+const SMALLEST = 0.6;
+
+interface Block {
+  pre: Element;
+  source: string;
+  bytes: number;
+  /** The document's line on which its source starts. */
+  line: number;
+}
+
+type Drawn = { ok: true; drawing: Element; size: number } | Extract<DiagramOutcome, { ok: false }>;
+
+interface Figure {
+  element: HTMLElement;
+  /** What it says in place of a drawing; `null` for a drawing. */
+  said: string | null;
+  button: HTMLButtonElement;
+}
+
+const count = (n: number): string => n.toLocaleString('en-US');
+
+const isMermaid = (code: Element): boolean =>
+  [...code.classList].some((name) => name.toLowerCase() === 'language-mermaid');
+
+/** The Mermaid blocks of a drawn document, whose block elements `lines` has in the same order. */
+function blocksOf(root: Element, lines: readonly BlockLines[]): Block[] {
+  const found: Block[] = [];
+  let at = 0;
+  const visit = (parent: Element): void => {
+    for (const child of parent.children) {
+      if (isFigure(child)) continue;
+      if (isBlock(child)) at += 1;
+      if (child.nodeName !== 'CODE' || parent.nodeName !== 'PRE' || !isMermaid(child)) visit(child);
+      else {
+        const source = child.textContent ?? '';
+        found.push({ pre: parent, source, bytes: new TextEncoder().encode(source).byteLength, line: lines[at - 1]?.[0] ?? 1 });
+      }
+    }
+  };
+  if (root.querySelector('pre > code[class]') !== null) visit(root);
+  return found;
+}
+
+/**
+ * The one line of a message of Pele's that says what is wrong. A syntax error's starts with a line
+ * number within the block, and quotes the source with a pointer below it.
+ */
+export function reasonOf(message: string): string {
+  const lines = message.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  const last = lines.at(-1) ?? '';
+  return (/^-*\^$/.test(last) ? lines[0]! : last).replace(/ (?:on|at) line \d+/, '');
+}
+
+function failed({ message, line }: RenderError, first: number): string {
+  return `Couldn't draw this diagram${line === undefined ? '' : `, line ${first + line - 1}`}: ${reasonOf(message)}`;
+}
+
+/** Another task, so that the page can be painted and the user is heard between two drawings. */
+const nextTask = (): Promise<void> => new Promise((done) => { setTimeout(done, 0); });
+
+export class NoteDiagrams {
+  /** By its `pre`, which stays through the revisions that don't change it: nothing is drawn twice. */
+  private readonly drawn = new WeakMap<Element, Drawn>();
+  private readonly figures = new WeakMap<Element, Figure>();
+  /** Those of the document on screen. */
+  private blocks: readonly Block[] = [];
+  private deadline = 0;
+  /** What `prepare` started, which can outlast it. */
+  private preparing: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly draw: (source: string) => Promise<DiagramOutcome>,
+    /** Runs a change of the document's height with the reader's place kept. */
+    private readonly inPlace: (change: () => void) => void,
+  ) {}
+
+  /**
+   * Draws the blocks of a document that isn't on screen yet, until the time is up. Those of a top-level
+   * block that `isShown` are left out: it stays, with its drawing. A renderer that is slow to load holds
+   * the document no longer than that either.
+   */
+  async prepare(
+    root: Element, lines: readonly BlockLines[], isShown: (block: Element) => boolean, isWanted: () => boolean,
+  ): Promise<void> {
+    const deadline = performance.now() + DRAW_BUDGET_MS;
+    this.deadline = deadline;
+    const blocks = blocksOf(root, lines);
+    this.preparing = Promise.resolve();
+    if (blocks.length === 0) return;
+    const known = new Map<Element, boolean>();
+    const stays = ({ pre }: Block): boolean => {
+      let top = pre;
+      while (top.parentElement !== null && top.parentElement !== root) top = top.parentElement;
+      if (!known.has(top)) known.set(top, isShown(top));
+      return known.get(top) as boolean;
+    };
+    this.preparing = this.fill(blocks, (block) => !stays(block), async () => isWanted() && performance.now() < deadline);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<void>((done) => { timer = setTimeout(done, DRAW_BUDGET_MS); });
+    await Promise.race([this.preparing, late]);
+    clearTimeout(timer);
+  }
+
+  /** Puts the figures into the document, which is on screen now. */
+  lay(root: Element, lines: readonly BlockLines[]): void {
+    this.blocks = blocksOf(root, lines);
+    this.apply();
+  }
+
+  /** Draws what `prepare` didn't, with the page free between two drawings once its time is up. */
+  async rest(): Promise<void> {
+    const { blocks, deadline } = this;
+    const isShown = () => this.blocks === blocks;
+    const show = () => {
+      if (!isShown()) return;
+      let news: Element[] = [];
+      this.inPlace(() => { news = this.apply(); });
+      news.forEach(tell);
+    };
+    await this.preparing;
+    show();
+    await this.fill(blocks, () => true, async () => {
+      if (performance.now() >= deadline) await nextTask();
+      return isShown();
+    }, show);
+  }
+
+  /** The document is gone, or the panel. */
+  stop(): void {
+    this.blocks = [];
+  }
+
+  private async fill(
+    blocks: readonly Block[], isOurs: (block: Block) => boolean, mayGoOn: () => Promise<boolean>, each = () => {},
+  ): Promise<void> {
+    for (;;) {
+      const refused = this.refusals(blocks);
+      const next = blocks.find((block, i) => refused[i] === null && !this.drawn.has(block.pre) && isOurs(block));
+      if (next === undefined || !(await mayGoOn())) return;
+      const outcome = await this.draw(next.source);
+      this.drawn.set(next.pre, outcome.ok ? asDrawn(outcome) : outcome);
+      each();
+    }
+  }
+
+  /** Why each block isn't to be drawn, by the limits of a document, from its start; `null` for one that is. */
+  private refusals(blocks: readonly Block[]): (string | null)[] {
+    let [diagrams, bytes, size] = [0, 0, 0];
+    return blocks.map((block) => {
+      if (block.bytes > MAX_BLOCK_BYTES) return `its source is larger than ${count(MAX_BLOCK_BYTES)} bytes`;
+      diagrams += 1;
+      if (diagrams > MAX_NOTE_DIAGRAMS) return `this document has more than ${count(MAX_NOTE_DIAGRAMS)} diagrams`;
+      bytes += block.bytes;
+      if (bytes > MAX_NOTE_SOURCE_BYTES) return `the diagrams of this document have more than ${count(MAX_NOTE_SOURCE_BYTES)} bytes of source`;
+      const drawn = this.drawn.get(block.pre);
+      if (drawn?.ok === true) size += drawn.size;
+      return size > MAX_NOTE_SVG_CHARACTERS ? `the drawings of this document have more than ${count(MAX_NOTE_SVG_CHARACTERS)} characters` : null;
+    });
+  }
+
+  /** Gives each block the figure it should have now, and returns those whose figure is another one. */
+  private apply(): Element[] {
+    const news: Element[] = [];
+    const refused = this.refusals(this.blocks);
+    this.blocks.forEach((block, i) => {
+      const drawn = this.drawn.get(block.pre);
+      const reason = refused[i];
+      const said = reason != null ? `Not drawn: ${reason}`
+        : drawn === undefined || drawn.ok ? null
+          : drawn.limit === true ? `Not drawn: ${drawn.error.message}` : failed(drawn.error, block.line);
+      if (said === null && drawn === undefined) return;
+      if (this.show(block.pre, i + 1, said, drawn?.ok === true ? drawn.drawing : null)) news.push(block.pre);
+    });
+    return news;
+  }
+
+  /** Whether the figure is another one now. What it says can change without its block: a line, or a limit. */
+  private show(pre: Element, nth: number, said: string | null, drawing: Element | null): boolean {
+    let figure = this.figures.get(pre);
+    const was = figure?.said;
+    if (figure === undefined) {
+      const element = document.createElement('div');
+      element.className = FIGURE_CLASS;
+      figure = { element, said, button: this.button(pre) };
+      this.figures.set(pre, figure);
+      pre.prepend(element);
+    }
+    figure.said = said;
+    const name = `Show source, diagram ${nth}`;
+    if (figure.button.getAttribute('aria-label') !== name) figure.button.setAttribute('aria-label', name);
+    if (was === said) return false;
+    if (said !== null || drawing === null) {
+      const note = document.createElement('div');
+      note.className = 'combine-figure-note';
+      note.textContent = said;
+      figure.element.replaceChildren(note);
+      pre.removeAttribute(COVERED);
+    } else {
+      // Above the drawing, so that it stays under the pointer when the block's height changes.
+      figure.element.replaceChildren(figure.button, drawing);
+      pre.toggleAttribute(COVERED, figure.button.getAttribute('aria-pressed') !== 'true');
+    }
+    return true;
+  }
+
+  private button(pre: Element): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'combine-figure-source';
+    button.textContent = 'Source';
+    button.setAttribute('aria-pressed', 'false');
+    button.addEventListener('click', () => {
+      const source = button.getAttribute('aria-pressed') !== 'true';
+      this.inPlace(() => {
+        button.setAttribute('aria-pressed', String(source));
+        button.textContent = source ? 'Diagram' : 'Source';
+        pre.toggleAttribute(COVERED, !source);
+      });
+      tell(pre);
+    });
+    return button;
+  }
+}
+
+/** Tells comments and find, which may have no other sign of it. */
+const tell = (pre: Element): void => { pre.dispatchEvent(new CustomEvent(FIGURE_EVENT, { bubbles: true })); };
+
+function asDrawn({ fragment, size }: Extract<DiagramOutcome, { ok: true }>): Drawn {
+  const drawing = fragment.firstElementChild as Element;
+  const svg = drawing.querySelector('svg');
+  const width = Number(svg?.getAttribute('width'));
+  if (svg != null && width > 0) svg.style.minWidth = `${Math.round(width * SMALLEST)}px`;
+  return { ok: true, drawing, size };
+}
