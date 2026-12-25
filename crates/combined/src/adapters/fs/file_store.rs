@@ -376,6 +376,11 @@ pub(super) fn read_bounded(path: &Path, max_bytes: usize) -> io::Result<Bounded>
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)?;
+    read_opened(file, max_bytes)
+}
+
+/// [`read_bounded`] of a file that is open already.
+pub(super) fn read_opened(file: std::fs::File, max_bytes: usize) -> io::Result<Bounded> {
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Ok(Bounded::NotRegular);

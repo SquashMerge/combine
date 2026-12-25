@@ -2,15 +2,16 @@
 //! followed file twice a second, and a listing of the project's Markdown files. Nothing here
 //! writes, renames or removes a file.
 //!
-//! The confinement isn't race-free, as the project folder check isn't: a process that can modify
-//! the project can swap a folder for a link between the check and the read. Opening the checked
-//! path with no link followed in any part of it would close that on macOS: share the helper that
-//! #479's git index reader brings, once it is on main.
+//! A read finds where the path leads, checks that, and opens exactly that place: a link put there
+//! in between isn't followed. The git adapter opens the files git lists in the same way, with
+//! code of its own, since adapters don't call each other.
 //!
 //! A change is found by a stat, not by FSEvents, which has reported minutes late (#320, #329).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -19,7 +20,7 @@ use std::time::Duration;
 use futures::stream::{self, BoxStream, StreamExt};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use super::file_store::{content_hash, read_bounded, Bounded};
+use super::file_store::{content_hash, read_opened, Bounded};
 use super::file_watch::Stamp;
 use crate::model::{json_len, names_git, FollowedPath, SpaceId, FOLLOWED_PATH_MAX_BYTES};
 use crate::ports::{
@@ -164,6 +165,39 @@ fn resolve(root: &Path, path: &FollowedPath) -> Result<PathBuf, FileProblem> {
     Ok(target)
 }
 
+/// Opens `target`, a path without links, and follows none that was put in any part of it since.
+fn open_unlinked(target: &Path) -> io::Result<File> {
+    #[cfg(target_os = "macos")]
+    const UNLINKED: i32 = libc::O_NOFOLLOW_ANY;
+    #[cfg(not(target_os = "macos"))]
+    const UNLINKED: i32 = libc::O_NOFOLLOW;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | UNLINKED)
+        .open(target)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // The flag covers the last part only, so ask where the open file is. One that a save
+        // has replaced since has a note after its path.
+        let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        let mut replaced = target.as_os_str().to_owned();
+        replaced.push(" (deleted)");
+        if opened != target && opened.as_os_str() != replaced {
+            return Err(io::Error::other("a folder on the way was replaced"));
+        }
+    }
+    Ok(file)
+}
+
+/// Reads `target`, a path without links, as [`read_opened`] does.
+fn read_unlinked(target: &Path, max_bytes: usize) -> io::Result<Bounded> {
+    if !std::fs::symlink_metadata(target)?.is_file() {
+        return Ok(Bounded::NotRegular);
+    }
+    read_opened(open_unlinked(target)?, max_bytes)
+}
+
 impl ProjectFiles for FsProjectFiles {
     fn read(
         &self,
@@ -173,7 +207,7 @@ impl ProjectFiles for FsProjectFiles {
     ) -> Result<FollowedText, FileProblem> {
         let root = project_folder(space).map_err(FileProblem::Unreadable)?;
         let target = resolve(&root, path)?;
-        match read_bounded(&target, max_bytes).map_err(|error| problem_of(&error))? {
+        match read_unlinked(&target, max_bytes).map_err(|error| problem_of(&error))? {
             Bounded::Bytes(bytes) => {
                 let hash = content_hash(&bytes);
                 let text = String::from_utf8(bytes).map_err(|_| FileProblem::InvalidUtf8)?;
@@ -320,6 +354,25 @@ mod tests {
         entries: 100,
         bytes: 1_000,
     };
+
+    #[test]
+    fn a_link_put_on_the_checked_path_is_not_followed() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("combine-swap-{}", std::process::id()));
+        for folder in ["docs", "outside"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+            std::fs::write(base.join(folder).join("a.md"), folder).unwrap();
+        }
+        let target = base.join("docs/a.md");
+        let before = read_unlinked(&target, 100);
+        std::fs::remove_dir_all(base.join("docs")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("docs")).unwrap();
+        let after = read_unlinked(&target, 100);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(matches!(before, Ok(Bounded::Bytes(bytes)) if bytes == b"docs"));
+        assert!(after.is_err());
+    }
 
     #[test]
     fn a_folder_no_listed_file_can_be_in_costs_no_entries() {
