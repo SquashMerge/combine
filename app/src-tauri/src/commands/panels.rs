@@ -16,15 +16,16 @@
 
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
-    EmitEvent, ErrorCode, EventPayload, ExecutionManifest, GetExecutionManifest, GetKind, GetPanel,
-    GetPanelResult, HostId, ManifestParam, PageRefusalCode, PageRequestedOutcome, Panel,
-    PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelRefreshProvenance,
-    PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend, PanelState, PanelSummary,
-    PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
-    PluginPanel, PluginScope, PluginTarget, RecordsJson, RefreshKind, RenderStatus, Renderer,
-    ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement,
-    ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing,
-    SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat, Subject,
+    EmitEvent, ErrorCode, EventPayload, ExecutionManifest, FollowedFile, GetExecutionManifest,
+    GetKind, GetPanel, GetPanelResult, HostId, ManifestParam, PageRefusalCode,
+    PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime, PanelRefresh,
+    PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend,
+    PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType, PinPanel,
+    PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget, RecordsJson,
+    RefreshKind, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestPage,
+    RequestPanelRefresh, ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark, SaveSetting,
+    ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins,
+    StringFormat, Subject,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -202,7 +203,7 @@ impl From<PluginPanel> for IpcPluginPanel {
             },
             selection_empty: plugin.selection_empty,
             failed_generation: plugin.failed_generation.map(DecimalU64),
-            source_approval: plugin.source_approval,
+            source_approval: plugin.source_approval.map(|target| *target),
         }
     }
 }
@@ -219,6 +220,27 @@ pub struct IpcPanelSummary {
     pub created_by: Option<IpcCreatedBy>,
     pub lifetime: PanelLifetime,
     pub plugin: Option<IpcPluginPanel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<IpcFollowedFile>,
+}
+
+/// The project file a panel shows, and why its last text is all there is to show now. The path is
+/// as the daemon wrote it: the webview compares it to tell when a panel names another file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcFollowedFile {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl From<FollowedFile> for IpcFollowedFile {
+    fn from(file: FollowedFile) -> Self {
+        IpcFollowedFile {
+            path: file.path,
+            problem: file.problem.map(|problem| panel_error_text(&problem)),
+        }
+    }
 }
 
 impl From<PanelSummary> for IpcPanelSummary {
@@ -236,6 +258,7 @@ impl From<PanelSummary> for IpcPanelSummary {
             created_by: summary.created_by.map(Into::into),
             lifetime: summary.lifetime,
             plugin: summary.plugin.map(Into::into),
+            file: summary.file.map(|file| (*file).into()),
         }
     }
 }
@@ -1976,6 +1999,7 @@ mod tests {
                 }),
                 lifetime: PanelLifetime::Persistent,
                 plugin: None,
+                file: None,
             },
             PanelSummary {
                 id: "notes".to_string(),
@@ -1987,6 +2011,7 @@ mod tests {
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
                 plugin: None,
+                file: None,
             },
         ]
     }
@@ -2059,6 +2084,7 @@ mod tests {
             created_by: Some(CreatedBy::User),
             lifetime: PanelLifetime::Persistent,
             plugin: Some(plugin),
+            file: None,
         };
         let mut listing = Panels {
             request: None,
@@ -2115,12 +2141,12 @@ mod tests {
                         announcement: None,
                         selection_empty: false,
                         failed_generation: None,
-                        source_approval: Some(PluginTarget {
+                        source_approval: Some(Box::new(PluginTarget {
                             name: "gh".to_string(),
                             scope: PluginHome::Project {
                                 path: "/work".to_string(),
                             },
-                        }),
+                        })),
                     },
                 ),
             ],
@@ -2332,10 +2358,10 @@ mod tests {
         let mut plugin = paged_list().panels.remove(0).plugin.unwrap();
         plugin.kind = plugin_list().panels.remove(1).plugin.unwrap().kind;
         plugin.reference = "gh@2/issue-detail".into();
-        plugin.source_approval = Some(PluginTarget {
+        plugin.source_approval = Some(Box::new(PluginTarget {
             name: "gh".into(),
             scope: PluginHome::Host {},
-        });
+        }));
         let snapshot = DaemonMessage::DetailModalState(DetailModalState {
             space: "/work".into(),
             activation,
@@ -3075,6 +3101,7 @@ mod tests {
             }),
             lifetime: PanelLifetime::Scratch,
             plugin: None,
+            file: None,
         };
         let panels: IpcPanelList = Panels {
             request: None,
@@ -3133,6 +3160,38 @@ mod tests {
     /// A plugin panel's failure summary longer than the general 256-char display limit crosses
     /// the panels event whole; a longer message is cut to 400 chars with the mark, as plain
     /// text (#206).
+    #[test]
+    fn a_file_panel_names_its_file_as_the_contract_does() {
+        let entry = |path: &str, problem: Option<&str>| {
+            let summary = PanelSummary {
+                id: "plan".to_string(),
+                title: Some("Plan".to_string()),
+                renderer: Renderer::Markdown,
+                revision: 7,
+                state: PanelState::Validated,
+                error: None,
+                created_by: None,
+                lifetime: PanelLifetime::Persistent,
+                plugin: None,
+                file: Some(Box::new(FollowedFile {
+                    path: path.to_string(),
+                    problem: problem.map(str::to_string),
+                })),
+            };
+            serde_json::to_value(IpcPanelSummary::from(summary)).expect("it serializes")
+        };
+        assert_eq!(
+            json!([
+                entry("docs/plan.md", None),
+                entry("docs/plan.md", Some("the file doesn't exist"))
+            ]),
+            fixture("ipc-contract.json")["filePanels"]
+        );
+        // The path isn't cut: two long ones must not look the same.
+        let long = format!("{}/plan.md", "d".repeat(1_000));
+        assert_eq!(entry(&long, None)["file"]["path"], long);
+    }
+
     #[test]
     fn a_plugin_failure_summary_crosses_the_panels_event_whole() {
         let summary = "the loader returned no records and 1 error; the first is source_failed: gh \

@@ -5131,7 +5131,7 @@ fn plugin_panels_lists_live_plugin_panels_with_the_last_good_spec() {
             revision: made.revision,
             file: match plugin_body("PROJ") {
                 PanelBody::Plugin(file) => file,
-                PanelBody::Static(_) => unreachable!(),
+                PanelBody::Static(_) | PanelBody::File(_) => unreachable!(),
             },
             created_by: None,
         }]

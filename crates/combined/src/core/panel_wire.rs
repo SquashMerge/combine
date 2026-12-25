@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 
 use combine_protocol::{
-    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, ManifestParam, Panel,
-    PanelError, PanelLifetime, PanelPinned, PanelRefresh, PanelResult, PanelState, PanelSummary,
-    PanelTypeListing, Panels, ParamListing, ParamSource, ParamType, PluginAvailability,
-    PluginEntry, PluginPanel, PluginScope, RefreshKind, Renderer, RequestId, ResultAnnouncement,
-    ResultJson, ResultMark, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, SpacePlugins, StringFormat, WireMessage,
+    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, FollowedFile,
+    ManifestParam, Panel, PanelError, PanelLifetime, PanelPinned, PanelRefresh, PanelResult,
+    PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamSource, ParamType,
+    PluginAvailability, PluginEntry, PluginPanel, PluginScope, RefreshKind, Renderer, RequestId,
+    ResultAnnouncement, ResultJson, ResultMark, ScalarValue, SettingsListing, SettingsState,
+    SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat, WireMessage,
 };
 
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
@@ -57,7 +57,7 @@ fn summary(
     settings: Option<&HostSettings>,
 ) -> PanelSummary {
     let (state, error, plugin) = match &view.file.body {
-        PanelBody::Static(_) => (view.state, failed_error(view), None),
+        PanelBody::Static(_) | PanelBody::File(_) => (view.state, failed_error(view), None),
         PanelBody::Plugin(file) => match announcement {
             Some(announced) => (
                 announced.state,
@@ -99,6 +99,16 @@ fn summary(
             Lifetime::Scratch => PanelLifetime::Scratch,
         },
         plugin,
+        file: match &view.file.body {
+            PanelBody::File(path) => Some(Box::new(FollowedFile {
+                path: path.as_str().to_owned(),
+                problem: view
+                    .followed_problem
+                    .as_ref()
+                    .map(|problem| problem.message.clone()),
+            })),
+            PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+        },
     }
 }
 
@@ -125,7 +135,8 @@ fn plugin_panel(announced: &PanelAnnouncement, settings: Option<&HostSettings>) 
         failed_generation: announced.failed_generation,
         source_approval: settings
             .filter(|_| announced.state == PanelState::Failed)
-            .and_then(|settings| announced.sources.as_ref()?.to_review(settings)),
+            .and_then(|settings| announced.sources.as_ref()?.to_review(settings))
+            .map(Box::new),
     }
 }
 

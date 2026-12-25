@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use crate::core::panels::{PanelSkip, PANEL_FILE, PANEL_MAX_BYTES, SLOT_RULE};
 use crate::core::records_panel::records_parts;
 use crate::model::{
-    valid_param_name, PanelBody, PanelId, PluginPanelFile, PluginRef, SpaceId, TileId,
-    ViewPanelFile, PARAMS_MAX,
+    valid_param_name, FollowedPath, FollowedPathRefusal, PanelBody, PanelId, PluginPanelFile,
+    PluginRef, SpaceId, TileId, ViewPanelFile, PARAMS_MAX,
 };
 
 pub const MERMAID_FILE: &str = "diagram.mmd";
@@ -22,6 +22,8 @@ pub const SCRATCH_FILE: &str = "scratch.json";
 pub const DS_STORE: &str = ".DS_Store";
 /// The largest source the daemon validates.
 pub const SOURCE_MAX_BYTES: usize = 204_800;
+/// The largest text a file panel shows.
+pub const FOLLOWED_MAX_BYTES: usize = SOURCE_MAX_BYTES;
 /// The bound a content file is read with: a source this big is still hashed, so the echo of a
 /// daemon write is ignored.
 pub const CONTENT_READ_MAX_BYTES: usize = MAX_FRAME_LEN as usize;
@@ -34,6 +36,7 @@ pub(crate) const TITLE_RULE: &str =
     "must be a string of 1 to 1024 bytes with no control characters";
 pub(crate) const KEY_RULE: &str = "must be a string of 1 to 256 bytes with no control characters";
 const RENDERER_RULE: &str = "must be \"mermaid\", \"markdown\" or \"records\"";
+const FILE_RENDERER_RULE: &str = "only a markdown panel can name a file";
 const PARAMS_NAME_RULE: &str =
     "has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter";
 const CREATED_BY_RULE: &str =
@@ -46,6 +49,28 @@ pub fn content_file(renderer: Renderer) -> &'static str {
         Renderer::Markdown => MARKDOWN_FILE,
         Renderer::Records => RECORDS_FILE,
     }
+}
+
+/// The content file a panel with `body` has in its folder: none for a plugin panel, whose data a
+/// loader makes, and for a file panel, whose text is a project file.
+pub fn content_name(body: &PanelBody) -> Option<&'static str> {
+    match body {
+        PanelBody::Static(renderer) => Some(content_file(*renderer)),
+        PanelBody::Plugin(_) | PanelBody::File(_) => None,
+    }
+}
+
+/// The project file `input` names, as a person or an agent writes it: relative to the project's
+/// folder `root`, or absolute and under it as text.
+pub fn followed_path(root: &str, input: &str) -> Result<FollowedPath, FollowedPathRefusal> {
+    if !input.starts_with('/') {
+        return FollowedPath::parse(input.strip_prefix("./").unwrap_or(input));
+    }
+    let inside = input
+        .strip_prefix(root.trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .ok_or(FollowedPathRefusal::Outside)?;
+    FollowedPath::parse(inside)
 }
 
 /// The bound a read of `file` is given.
@@ -177,17 +202,37 @@ pub fn parse_view_panel(folder: &str, bytes: &[u8]) -> Result<ViewPanelFile, Pan
                 "panel.json has both renderer and plugin; a panel is one or the other".to_owned(),
             ))
         }
+        (None, Some(_)) if root.contains_key("file") => {
+            return Err(PanelSkip::Text(
+                "panel.json has both file and plugin; a panel is one or the other".to_owned(),
+            ))
+        }
         (None, Some(plugin)) => PanelBody::Plugin(plugin_body(root, plugin)?),
         (renderer, None) => {
             if root.contains_key("params") {
                 return Err(field("params", "goes only with plugin"));
             }
-            PanelBody::Static(match renderer.and_then(Value::as_str) {
+            let renderer = match renderer.and_then(Value::as_str) {
                 Some("mermaid") => Renderer::Mermaid,
                 Some("markdown") => Renderer::Markdown,
                 Some("records") => Renderer::Records,
                 Some(_) | None => return Err(field("renderer", RENDERER_RULE)),
-            })
+            };
+            match (root.get("file"), renderer) {
+                (None, renderer) => PanelBody::Static(renderer),
+                (Some(file), Renderer::Markdown) => {
+                    let path = file
+                        .as_str()
+                        .ok_or_else(|| field("file", "must be a string"))?;
+                    PanelBody::File(
+                        FollowedPath::parse(path)
+                            .map_err(|refusal| PanelSkip::Text(format!("file: {refusal}")))?,
+                    )
+                }
+                (Some(_), Renderer::Mermaid | Renderer::Records) => {
+                    return Err(PanelSkip::Text(FILE_RENDERER_RULE.to_owned()))
+                }
+            }
         }
     };
     let title = optional_text(root, "title", TITLE_RULE, valid_title)?;
@@ -219,6 +264,8 @@ struct ViewPanelJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     renderer: Option<Renderer>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     plugin: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     params: BTreeMap<&'a str, &'a Value>,
@@ -239,11 +286,16 @@ fn pretty(value: &impl Serialize) -> Vec<u8> {
 }
 
 /// The bytes of `panel.json`: pretty JSON with a trailing newline. It writes only the fields of
-/// a [`ViewPanelFile`]. A static panel's worst case is 3,747 bytes, within [`PANEL_MAX_BYTES`];
-/// a plugin panel's size depends on its parameter values, which the caller checks against it.
+/// a [`ViewPanelFile`]. A static panel's worst case is 3,747 bytes and a file panel's 5,806,
+/// within [`PANEL_MAX_BYTES`]; a plugin panel's size depends on its parameter values, which the
+/// caller checks against it.
 pub fn encode_view_panel(file: &ViewPanelFile) -> Vec<u8> {
+    let followed = match &file.body {
+        PanelBody::File(path) => Some(path.as_str()),
+        PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+    };
     let (renderer, plugin, params) = match &file.body {
-        PanelBody::Static(renderer) => (Some(*renderer), None, BTreeMap::new()),
+        PanelBody::Static(_) | PanelBody::File(_) => (file.body.renderer(), None, BTreeMap::new()),
         PanelBody::Plugin(body) => (
             None,
             Some(body.reference.to_string()),
@@ -256,6 +308,7 @@ pub fn encode_view_panel(file: &ViewPanelFile) -> Vec<u8> {
     pretty(&ViewPanelJson {
         version: 1,
         renderer,
+        file: followed,
         plugin,
         params,
         title: file.title.as_deref(),

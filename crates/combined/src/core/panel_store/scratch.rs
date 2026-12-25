@@ -15,12 +15,12 @@ use super::{
 };
 use crate::core::layout_sync::store_error_detail;
 use crate::core::panel_file::{
-    content_file, encode_scratch_meta, encode_view_panel, parse_scratch_meta, parse_view_panel,
+    content_name, encode_scratch_meta, encode_view_panel, parse_scratch_meta, parse_view_panel,
     SCRATCH_FILE, SCRATCH_FILE_MAX_BYTES,
 };
 use crate::core::panels::{panel_folder_refusal, PanelSkip, PANELS_DIR, PANEL_FILE};
 use crate::core::spawn::PanelRead;
-use crate::model::{Lifetime, Millis, SpaceId};
+use crate::model::{Lifetime, Millis, PanelBody, SpaceId};
 use crate::ports::{FileMark, ScratchDir, ScratchListing};
 
 /// Why a scratch folder's name can't be one of ours, if it can't.
@@ -611,7 +611,7 @@ impl SpaceState {
         }
         match &load.file {
             None if file == PANEL_FILE => self.scratch_json(out, dir, got),
-            Some((parsed, _)) if parsed.body.renderer().map(content_file) == Some(file) => {
+            Some((parsed, _)) if content_name(&parsed.body) == Some(file) => {
                 self.scratch_content(out, dir, file, got, ids);
             }
             None | Some(_) => {}
@@ -623,11 +623,15 @@ impl SpaceState {
         let skip = match got {
             Got::Bytes { bytes, hash } => match parse_view_panel(id, &bytes) {
                 Ok(file) => {
-                    let Some(renderer) = file.body.renderer() else {
-                        self.scratch_skipped(out, dir, "a plugin panel can't be a scratch panel");
+                    let Some(content) = content_name(&file.body) else {
+                        let kind = match file.body {
+                            PanelBody::File(_) => "file",
+                            PanelBody::Plugin(_) | PanelBody::Static(_) => "plugin",
+                        };
+                        let why = format!("a {kind} panel can't be a scratch panel");
+                        self.scratch_skipped(out, dir, &why);
                         return;
                     };
-                    let content = content_file(renderer);
                     if let Some(load) = self.scratch_reading.get_mut(id) {
                         load.file = Some((file, FileMark::Hash(hash)));
                     }

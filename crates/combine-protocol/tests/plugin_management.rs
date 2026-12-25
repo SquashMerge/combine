@@ -607,12 +607,12 @@ fn a_plugin_panel_omits_source_approval_when_there_is_none() {
     let panel: PluginPanel = serde_json::from_str(&linked).unwrap();
     assert_eq!(
         panel.source_approval,
-        Some(PluginTarget {
+        Some(Box::new(PluginTarget {
             name: "linear".into(),
             scope: PluginHome::Project {
                 path: "/work".into()
             },
-        })
+        }))
     );
     assert_eq!(serde_json::to_string(&panel).unwrap(), linked);
 

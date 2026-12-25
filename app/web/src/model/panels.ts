@@ -101,6 +101,17 @@ export interface PanelSummary {
   lifetime: PanelLifetime;
   /** Null for a static panel. The parsers always fill it; a missing field reads as null. */
   plugin?: PluginPanel | null;
+  /** The project file the panel shows; absent when it shows none. */
+  file?: FollowedFile;
+}
+
+/**
+ * `path` is relative to the project's folder. `problem` says why the file can't be shown now, while
+ * the panel still shows its last text.
+ */
+export interface FollowedFile {
+  path: string;
+  problem?: string;
 }
 
 /** A persistent panel closed this run, its files kept; ⌘K can reopen it. */
@@ -836,8 +847,18 @@ function parseRecordsResult(value: unknown, what: string, recordBytes: unknown, 
   return result;
 }
 
+function parseFollowedFile(value: unknown, what: string): FollowedFile {
+  const r = asRecord(value, what);
+  const problem = r['problem'];
+  return {
+    path: str(r['path'], `${what}.path`),
+    ...(problem === undefined ? {} : { problem: str(problem, `${what}.problem`) }),
+  };
+}
+
 function parseSummary(value: unknown, what: string): PanelSummary {
   const r = asRecord(value, what);
+  const file = r['file'];
   return {
     id: str(r['id'], `${what}.id`),
     title: nullableStr(r['title'], `${what}.title`),
@@ -848,6 +869,7 @@ function parseSummary(value: unknown, what: string): PanelSummary {
     createdBy: parseCreatedBy(r['createdBy'], `${what}.createdBy`),
     lifetime: parseLifetime(r['lifetime'], `${what}.lifetime`),
     plugin: parsePlugin(r['plugin'], `${what}.plugin`),
+    ...(file === undefined ? {} : { file: parseFollowedFile(file, `${what}.file`) }),
   };
 }
 

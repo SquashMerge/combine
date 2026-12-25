@@ -32,6 +32,11 @@ impl WatchPause {
         WatchPause::default()
     }
 
+    /// The spaces that rest now.
+    pub fn paused(&self) -> &BTreeSet<SpaceId> {
+        &self.paused
+    }
+
     /// The user closed a space of the folder `space`, so nobody is about to come back to it: it
     /// is paused as soon as nothing uses it, if that happens within [`WATCH_GRACE`].
     pub fn closed(&mut self, space: SpaceId, now: Millis) {

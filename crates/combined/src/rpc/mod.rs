@@ -19,7 +19,7 @@ use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
     AgentInbox, CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine,
-    Monotonic, PluginHost, ProjectDirs, ScratchStore, ThreadStore, WallClock,
+    Monotonic, PluginHost, ProjectDirs, ProjectFiles, ScratchStore, ThreadStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -155,6 +155,8 @@ pub struct ServerParts {
     pub wall_clock: Arc<dyn WallClock>,
     /// Where scratch panels live.
     pub scratch: Arc<dyn ScratchStore>,
+    /// The project files that panels follow.
+    pub project_files: Arc<dyn ProjectFiles>,
     pub panel_timing: PanelTiming,
     /// Calls to the panel API from embedders. `spawn` fills it; the MCP channels use the
     /// server's own.

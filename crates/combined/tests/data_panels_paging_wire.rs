@@ -1111,7 +1111,13 @@ fn a_failed_catch_up_still_names_a_plugin_with_an_unapproved_source() {
     let mut client = world.rig.client();
     let first = watch(&world, &mut client, 1);
     let link = |panel: &combine_protocol::PanelSummary| {
-        panel.plugin.as_ref().unwrap().source_approval.clone()
+        panel
+            .plugin
+            .as_ref()
+            .unwrap()
+            .source_approval
+            .as_deref()
+            .cloned()
     };
     assert_eq!(link(entry(&first, "heard")), None, "only a failed panel");
     load_two_pages(&world, &mut client);

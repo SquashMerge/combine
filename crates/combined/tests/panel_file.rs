@@ -5,10 +5,13 @@ use combine_protocol::{
     ResultJson, WireMessage, MAX_FRAME_LEN,
 };
 use combined::core::{
-    content_file, encode_scratch_meta, encode_view_panel, panel_file_bound, panel_reply_len,
-    parse_scratch_meta, parse_view_panel, PanelSkip, PANEL_MAX_BYTES, RECORDS_FILE,
+    content_file, encode_scratch_meta, encode_view_panel, followed_path, panel_file_bound,
+    panel_reply_len, parse_scratch_meta, parse_view_panel, PanelSkip, PANEL_MAX_BYTES,
+    RECORDS_FILE,
 };
-use combined::model::{PanelBody, PluginPanelFile, PluginRef, SpaceId, ViewPanelFile};
+use combined::model::{
+    FollowedPath, PanelBody, PluginPanelFile, PluginRef, SpaceId, ViewPanelFile,
+};
 
 fn space() -> SpaceId {
     SpaceId("/work/app".to_owned())
@@ -117,6 +120,74 @@ fn the_largest_view_panel_file_encodes_within_8192() {
     assert_eq!(bytes.len(), 3_747);
     assert!(bytes.len() <= PANEL_MAX_BYTES as usize);
     assert_eq!(parse_view_panel("p", &bytes), Ok(file));
+}
+
+#[test]
+fn the_largest_file_panel_encodes_within_8192() {
+    let file = ViewPanelFile {
+        body: PanelBody::File(FollowedPath::parse(&format!("{}.md", "\"".repeat(1_021))).unwrap()),
+        title: Some("\"".repeat(1024)),
+        idempotency_key: Some("\"".repeat(256)),
+        created_by: Some(CreatedBy::Agent {
+            slot: Some("\"".repeat(256)),
+        }),
+        placement: Some("\"".repeat(256)),
+    };
+    let bytes = encode_view_panel(&file);
+    assert_eq!(bytes.len(), 5_806);
+    assert!(bytes.len() <= PANEL_MAX_BYTES as usize);
+    assert_eq!(parse_view_panel("p", &bytes), Ok(file));
+}
+
+#[test]
+fn a_file_goes_only_with_the_markdown_renderer() {
+    let refused = |json: &str| parse(json).unwrap_err().reason();
+    let body = parse(r#"{"version":1,"renderer":"markdown","file":"docs/plan.md"}"#)
+        .unwrap()
+        .body;
+    assert_eq!(
+        body,
+        PanelBody::File(FollowedPath::parse("docs/plan.md").unwrap())
+    );
+    for renderer in ["mermaid", "records"] {
+        assert_eq!(
+            refused(&format!(
+                r#"{{"version":1,"renderer":"{renderer}","file":"a.md"}}"#
+            )),
+            "only a markdown panel can name a file"
+        );
+    }
+    assert_eq!(
+        refused(r#"{"version":1,"plugin":"gh@1/issues","file":"a.md"}"#),
+        "panel.json has both file and plugin; a panel is one or the other"
+    );
+    assert_eq!(
+        refused(r#"{"version":1,"renderer":"markdown","file":"../a.md"}"#),
+        "file: the path leads outside the project"
+    );
+    assert!(refused(r#"{"version":1,"renderer":"markdown","file":7}"#).contains("must be a string"));
+}
+
+#[test]
+fn a_typed_path_becomes_one_in_the_project() {
+    let root = "/work/app";
+    for (input, stored) in [
+        ("docs/plan.md", "docs/plan.md"),
+        ("./docs/plan.md", "docs/plan.md"),
+        ("/work/app/docs/plan.md", "docs/plan.md"),
+    ] {
+        assert_eq!(followed_path(root, input).unwrap().as_str(), stored);
+    }
+    assert_eq!(followed_path("/", "/a.md").unwrap().as_str(), "a.md");
+    for (input, why) in [
+        ("/work/apple/plan.md", "the path leads outside the project"),
+        ("/work/app", "the path leads outside the project"),
+        ("../plan.md", "the path leads outside the project"),
+        ("/work/app/.git/x.md", "the path leads into .git"),
+        ("main.rs", "only .md and .markdown files can be shown"),
+    ] {
+        assert_eq!(followed_path(root, input).unwrap_err().to_string(), why);
+    }
 }
 
 #[test]

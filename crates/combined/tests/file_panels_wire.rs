@@ -1,0 +1,282 @@
+#![cfg(feature = "test-support")]
+//! File panels through the daemon: a project file on the real file system, shown in a panel, as a
+//! client sees it over the socket (#380).
+
+mod daemon_support;
+mod panel_support;
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use combine_protocol::{
+    ClientMessage, DaemonMessage, ErrorCode, FollowedFile, GetPanel, GetPanelResult, PanelState,
+    PanelSummary, Panels, RequestId,
+};
+use combined::core::{PanelCreate, LAYOUT_FILE};
+use combined::model::{FollowedPath, PanelBody};
+use daemon_support::{wait_until, WireClient};
+use panel_support::{markdown, named, next_panels, watch_panels, PanelRig, ANSWER_WAIT};
+use serde_json::Value;
+
+const PLAN: &str = "docs/plan.md";
+/// Longer than two checks of the followed files and a debounce.
+const QUIET: Duration = Duration::from_millis(1_400);
+
+fn file_panel(id: &str) -> PanelCreate {
+    named(
+        id,
+        PanelCreate {
+            body: PanelBody::File(FollowedPath::parse(PLAN).unwrap()),
+            ..markdown("")
+        },
+    )
+}
+
+fn plan(rig: &PanelRig) -> PathBuf {
+    PathBuf::from(&rig.space.0).join(PLAN)
+}
+
+fn write(rig: &PanelRig, text: &str) {
+    fs::create_dir_all(plan(rig).parent().unwrap()).unwrap();
+    fs::write(plan(rig), text).unwrap();
+}
+
+/// Saves as an editor does: whole, with a rename over the file.
+fn save(rig: &PanelRig, text: &str) {
+    let temp = plan(rig).with_extension("tmp");
+    fs::write(&temp, text).unwrap();
+    fs::rename(temp, plan(rig)).unwrap();
+}
+
+/// A daemon whose panel `plan` shows `docs/plan.md`, which holds `one`, and a client that
+/// watches the space and was told so.
+fn shown() -> (PanelRig, WireClient, PanelSummary) {
+    let rig = PanelRig::new();
+    rig.spawn_terminal();
+    write(&rig, "one");
+    rig.create_when_loaded(file_panel("plan")).unwrap();
+    let mut client = rig.client();
+    let (_, first) = watch_panels(&mut client, &rig.space, 1);
+    let entry = entry_until(&client, first, |entry| entry.state == PanelState::Validated);
+    (rig, client, entry)
+}
+
+fn entry(panels: &Panels) -> Option<PanelSummary> {
+    panels.panels.iter().find(|e| e.id == "plan").cloned()
+}
+
+/// The entry of `plan` once `until` holds of it, in `first` or a later push.
+fn entry_until(
+    client: &WireClient,
+    first: Panels,
+    until: impl Fn(&PanelSummary) -> bool,
+) -> PanelSummary {
+    let mut panels = first;
+    loop {
+        if let Some(entry) = entry(&panels).filter(|entry| until(entry)) {
+            return entry;
+        }
+        panels = next_panels(client, ANSWER_WAIT).expect("the panel never got there");
+    }
+}
+
+fn pushed(client: &WireClient, until: impl Fn(&PanelSummary) -> bool) -> PanelSummary {
+    let next = next_panels(client, ANSWER_WAIT).expect("no panels were pushed");
+    entry_until(client, next, until)
+}
+
+fn source(rig: &PanelRig, client: &mut WireClient, request: u64) -> (u64, String) {
+    client.send(&ClientMessage::GetPanel(GetPanel {
+        request: RequestId(request),
+        space: rig.space.0.clone(),
+        panel: "plan".to_owned(),
+    }));
+    loop {
+        match client.recv() {
+            DaemonMessage::Panel(panel) => return (panel.revision, panel.source),
+            DaemonMessage::Error(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+}
+
+fn file(problem: Option<&str>) -> Option<Box<FollowedFile>> {
+    Some(Box::new(FollowedFile {
+        path: PLAN.to_owned(),
+        problem: problem.map(str::to_owned),
+    }))
+}
+
+#[test]
+fn a_save_reaches_the_client_as_a_new_revision() {
+    let (rig, mut client, first) = shown();
+    assert_eq!(first.file, file(None));
+    assert_eq!(first.title.as_deref(), Some(PLAN));
+    assert_eq!(
+        source(&rig, &mut client, 5),
+        (first.revision, "one".to_owned())
+    );
+
+    write(&rig, "two, and longer");
+    let next = pushed(&client, |entry| entry.revision > first.revision);
+    assert_eq!(next.state, PanelState::Validated);
+    assert_eq!(next.file, file(None));
+    assert_eq!(
+        source(&rig, &mut client, 6),
+        (next.revision, "two, and longer".to_owned())
+    );
+}
+
+#[test]
+fn an_atomic_save_shows_no_problem() {
+    let (rig, mut client, first) = shown();
+    save(&rig, "two, and longer");
+    let next = pushed(&client, |entry| {
+        assert_eq!(entry.file, file(None), "a problem was shown");
+        entry.revision > first.revision
+    });
+    assert_eq!(
+        source(&rig, &mut client, 5),
+        (next.revision, "two, and longer".to_owned())
+    );
+    assert!(next_panels(&client, QUIET).is_none(), "one save, one push");
+}
+
+#[test]
+fn a_deleted_file_shows_its_problem_beside_the_text() {
+    let (rig, mut client, first) = shown();
+    fs::remove_file(plan(&rig)).unwrap();
+    let gone = pushed(&client, |entry| entry.file != file(None));
+    assert_eq!(gone.file, file(Some("the file doesn't exist")));
+    assert_eq!(
+        (gone.state, gone.revision),
+        (PanelState::Validated, first.revision)
+    );
+    assert_eq!(gone.error, None);
+    assert_eq!(source(&rig, &mut client, 5).1, "one");
+}
+
+#[test]
+fn a_restart_reads_the_file_again() {
+    let (mut rig, client, _) = shown();
+    drop(client);
+    write(&rig, "meanwhile");
+    rig.restart();
+    rig.spawn_terminal();
+    rig.wait_panels_served();
+    let (_, text) = rig.wait_state("plan", PanelState::Validated);
+    assert_eq!(text, "meanwhile");
+
+    fs::remove_file(plan(&rig)).unwrap();
+    rig.restart();
+    rig.spawn_terminal();
+    rig.wait_panels_served();
+    let (view, text) = rig.wait_state("plan", PanelState::Failed);
+    assert_eq!(text, "");
+    assert_eq!(view.error.unwrap().code, "file_missing");
+    // It is followed though it was never there for this daemon.
+    write(&rig, "back");
+    assert_eq!(rig.wait_state("plan", PanelState::Validated).1, "back");
+}
+
+#[test]
+fn remove_never_touches_the_file() {
+    let (rig, client, _) = shown();
+    // The file changes while the panel is removed.
+    write(&rig, "changing");
+    rig.panels.remove(&rig.space, "plan").unwrap();
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .bytes("panels/plan/panel.json")
+        .is_none()));
+    assert_eq!(rig.remove_count("panels/plan/content.md"), 0);
+    assert_eq!(fs::read_to_string(plan(&rig)).unwrap(), "changing");
+    write(&rig, "after");
+    let deadline = Instant::now() + QUIET;
+    while let Some(panels) =
+        next_panels(&client, deadline.saturating_duration_since(Instant::now()))
+    {
+        assert!(
+            panels.panels.is_empty() || panels.panels[0].state == PanelState::Validated,
+            "{panels:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(plan(&rig)).unwrap(), "after");
+    assert_eq!(rig.write_count("panels/plan/content.md"), 0);
+}
+
+#[test]
+fn a_file_panel_has_no_loader_result() {
+    let (rig, mut client, _) = shown();
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request: RequestId(9),
+        space: rig.space.0.clone(),
+        panel: "plan".to_owned(),
+        result_id: 1,
+    }));
+    loop {
+        if let DaemonMessage::Error(error) = client.recv() {
+            assert_eq!(error.request, Some(RequestId(9)));
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+            return;
+        }
+    }
+}
+
+/// The panels of the tiles `main` and `side` of the stored layout.
+fn tiles(rig: &PanelRig) -> Option<[Value; 2]> {
+    let layout: Value = serde_json::from_slice(&rig.bytes(LAYOUT_FILE)?).unwrap();
+    let root = &layout["root"];
+    Some([root["a"]["panels"].clone(), root["b"]["panels"].clone()])
+}
+
+fn two_tiles(rig: &PanelRig, side: &str) {
+    let layout = format!(
+        r#"{{"version":1,"root":{{"type":"split","dir":"h","ratio":0.5,
+        "a":{{"type":"tile","id":"main","panels":[],"active":null}},
+        "b":{{"type":"tile","id":"side","panels":[{side}],"active":null}}}}}}"#
+    );
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, layout.into_bytes());
+}
+
+#[test]
+fn a_create_for_an_open_file_places_only_a_panel_in_no_tile() {
+    let rig = PanelRig::new();
+    rig.spawn_terminal();
+    write(&rig, "one");
+    two_tiles(&rig, "");
+    let in_tile = |tile: &str| PanelCreate {
+        placement: Some(tile.to_owned()),
+        ..file_panel("plan")
+    };
+    let wait = |expected: [Value; 2]| {
+        assert!(
+            wait_until(ANSWER_WAIT, || tiles(&rig).as_ref() == Some(&expected)),
+            "{:?}",
+            tiles(&rig)
+        );
+    };
+    let empty = || serde_json::json!([]);
+    let plan = || serde_json::json!(["plan"]);
+    rig.create_when_loaded(in_tile("side")).unwrap();
+    wait([empty(), plan()]);
+    let writes = rig.write_count(LAYOUT_FILE);
+
+    // It is in a tile, so it stays there.
+    let again = rig.create(PanelCreate {
+        id: None,
+        ..in_tile("main")
+    });
+    assert_eq!(again.unwrap().id, "plan");
+    std::thread::sleep(QUIET);
+    assert_eq!(tiles(&rig), Some([empty(), plan()]));
+    assert_eq!(rig.write_count(LAYOUT_FILE), writes);
+
+    // Its tab goes, and the panel stays: it lands where the next call says.
+    two_tiles(&rig, "");
+    wait([empty(), empty()]);
+    std::thread::sleep(QUIET);
+    rig.create(in_tile("main")).unwrap();
+    wait([plan(), empty()]);
+}

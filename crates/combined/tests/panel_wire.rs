@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use combine_protocol::{
-    CreatedBy, DaemonMessage, ErrorCode, PanelError, PanelLifetime, PanelState, Panels, ParamType,
-    PluginAvailability, PluginScope, Renderer, RequestId, ScalarValue, SettingsState, SkippedPanel,
-    StringFormat, WireMessage,
+    CreatedBy, DaemonMessage, ErrorCode, FollowedFile, PanelError, PanelLifetime, PanelState,
+    Panels, ParamType, PluginAvailability, PluginScope, Renderer, RequestId, ScalarValue,
+    SettingsState, SkippedPanel, StringFormat, WireMessage,
 };
 use combined::core::{
     closed_summary, panel_reply, panel_summary, panels_loading, panels_message, pin_answer,
@@ -15,7 +15,8 @@ use combined::core::{
     PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
 };
 use combined::model::{
-    parse_plugin_manifest, Lifetime, PanelBody, Release, Scope, SpaceId, ViewPanelFile,
+    parse_plugin_manifest, FollowedPath, Lifetime, PanelBody, Release, Scope, SpaceId,
+    ViewPanelFile,
 };
 
 fn view(space: &SpaceId, id: &str, state: PanelState) -> PanelView {
@@ -39,6 +40,7 @@ fn view(space: &SpaceId, id: &str, state: PanelState) -> PanelView {
             column: None,
             snippet: None,
         }),
+        followed_problem: None,
         file_error: None,
         dropped: None,
         read_only: false,
@@ -736,4 +738,40 @@ fn a_message_that_cannot_be_framed_at_all_is_an_internal_error() {
         }
         other => panic!("not an error: {other:?}"),
     }
+}
+
+#[test]
+fn a_file_panel_is_listed_as_markdown_with_its_file() {
+    let space = SpaceId("/work/app".to_owned());
+    let mut shown = view(&space, "p", PanelState::Validated);
+    shown.file.body = PanelBody::File(FollowedPath::parse("docs/plan.md").unwrap());
+    let file = |problem: Option<&str>| {
+        Some(Box::new(FollowedFile {
+            path: "docs/plan.md".to_owned(),
+            problem: problem.map(str::to_owned),
+        }))
+    };
+    let entry = panel_summary(&shown, None);
+    assert_eq!(
+        (entry.renderer, entry.state, entry.error, entry.plugin),
+        (Renderer::Markdown, PanelState::Validated, None, None)
+    );
+    assert_eq!(entry.file, file(None));
+
+    shown.followed_problem = shown.error.clone();
+    assert_eq!(panel_summary(&shown, None).file, file(Some("broken")));
+    let reply = panel_reply(RequestId(1), &shown, "# plan").unwrap();
+    assert_eq!((reply.source.as_str(), reply.error), ("# plan", None));
+
+    // Without a text the panel's own error says why.
+    let mut failed = view(&space, "p", PanelState::Failed);
+    failed.file.body = shown.file.body.clone();
+    let entry = panel_summary(&failed, None);
+    assert_eq!(entry.error.unwrap().code, "bad");
+    assert_eq!(entry.file, file(None));
+    assert_eq!(closed_summary(&failed).renderer, Renderer::Markdown);
+    assert_eq!(
+        panel_summary(&view(&space, "p", PanelState::Validated), None).file,
+        None
+    );
 }

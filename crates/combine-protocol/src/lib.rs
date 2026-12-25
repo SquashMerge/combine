@@ -84,8 +84,8 @@ pub use layout::{
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
 pub use panels::{detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX};
 pub use panels::{
-    ClosedPanel, CreatedBy, PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelState,
-    PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
+    ClosedPanel, CreatedBy, FollowedFile, PanelError, PanelKind, PanelLifetime, PanelRefresh,
+    PanelState, PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
 };
 pub use plugin_management::{
     CopyFix, CopyState, FileChange, InstallAction, InstalledPlugin, KeptSources,

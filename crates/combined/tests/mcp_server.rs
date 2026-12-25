@@ -162,6 +162,7 @@ fn view(id: &str, revision: u64, state: PanelState, lifetime: Lifetime) -> Panel
         revision,
         state,
         error: None,
+        followed_problem: None,
         file_error: None,
         dropped: None,
         read_only: false,

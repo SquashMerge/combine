@@ -17,6 +17,7 @@ use crate::adapters::fs::git_probe::FsGitProbe;
 use crate::adapters::fs::host_id;
 use crate::adapters::fs::host_trust::FsHostTrust;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
+use crate::adapters::fs::project_files::FsProjectFiles;
 use crate::adapters::fs::scratch_store::FsScratchStore;
 use crate::adapters::fs::thread_store::FsThreadStore;
 use crate::adapters::loader::{DiagramLimits, LoaderLimits};
@@ -243,6 +244,9 @@ pub fn server_parts_with_panels(
     let mut terminals = TerminalList::new(Box::new(FsGitProbe), backend_info);
     terminals.set_agent_state(backend.capabilities().agent_state);
     let clock = MonotonicClock::new();
+    let project_files = FsProjectFiles::start().map_err(|error| {
+        StartError::Runtime(format!("cannot start the check of followed files: {error}"))
+    })?;
     Ok(ServerParts {
         driver: Driver::new(core, backend),
         terminals,
@@ -258,6 +262,7 @@ pub fn server_parts_with_panels(
         diagram_check: panels.diagram_check,
         wall_clock: panels.wall_clock,
         scratch: panels.scratch,
+        project_files: Arc::new(project_files),
         panel_timing: panels.timing,
         panel_calls: None,
         caller_identity: None,

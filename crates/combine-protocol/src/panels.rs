@@ -172,13 +172,13 @@ pub struct PluginPanel {
     )]
     pub failed_generation: Option<u64>,
     /// The installed plugin whose sources to review, when the failed panel's plugin declares one
-    /// that isn't approved. Omitted otherwise.
+    /// that isn't approved. Omitted otherwise, and boxed as `PanelSummary::file` is.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::codec::deserialize_present"
     )]
-    pub source_approval: Option<PluginTarget>,
+    pub source_approval: Option<Box<PluginTarget>>,
 }
 
 pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";
@@ -214,7 +214,9 @@ pub struct DetailModalView {
 
 /// One panel of a space, as `panels` lists it: its current revision, and that
 /// revision's state. `error` is set while `state` is `failed`. `lifetime` says
-/// where the panel lives. `plugin` is `null` for a static panel.
+/// where the panel lives. `plugin` is `null` for a static panel. `file` is set for a Markdown
+/// panel that follows a project file, and left out for every other; it is boxed because a frame
+/// can hold thousands of entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelSummary {
     pub id: String,
@@ -227,4 +229,16 @@ pub struct PanelSummary {
     pub lifetime: PanelLifetime,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub plugin: Option<PluginPanel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Box<FollowedFile>>,
+}
+
+/// The project file a panel shows. `path` is relative to the project's folder. `problem` says why
+/// the file can't be shown now, while the panel still shows its last text; a panel that has no
+/// text is `failed` and its `error` says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowedFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }

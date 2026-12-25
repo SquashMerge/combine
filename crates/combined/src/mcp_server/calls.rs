@@ -803,12 +803,12 @@ fn panel_json(
             .collect()
     });
     match &view.file.body {
-        PanelBody::Static(renderer) => to_json(&PanelResult {
+        PanelBody::Static(_) | PanelBody::File(_) => to_json(&PanelResult {
             panel: &view.id,
             revision: view.revision,
             state: view.state,
             error: view.error.as_ref(),
-            renderer: Some(*renderer),
+            renderer: view.file.body.renderer(),
             lifetime: lifetime_name(view.lifetime),
             title: view.file.title.as_deref(),
             placement: view.file.placement.as_deref(),
@@ -1162,6 +1162,7 @@ fn shown_title(panel: &PanelId, panels: &[PanelView]) -> Option<String> {
     let view = panels.iter().find(|view| view.id == panel.as_str())?;
     view.file.title.clone().or_else(|| match &view.file.body {
         PanelBody::Plugin(file) => Some(file.reference.to_string()),
+        PanelBody::File(path) => Some(path.as_str().to_owned()),
         PanelBody::Static(_) => None,
     })
 }

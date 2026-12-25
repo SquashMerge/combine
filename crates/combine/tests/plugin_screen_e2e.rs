@@ -492,7 +492,7 @@ fn names(items: &[&str]) -> Vec<String> {
 }
 
 fn link_of(panel: &PanelSummary) -> Option<PluginTarget> {
-    panel.plugin.as_ref()?.source_approval.clone()
+    panel.plugin.as_ref()?.source_approval.as_deref().cloned()
 }
 
 /// A host with the tracker plugin installed, its source approved and one panel of it running.

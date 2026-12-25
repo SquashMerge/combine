@@ -856,10 +856,10 @@ mod tests {
                         announcement: None,
                         selection_empty: false,
                         failed_generation: None,
-                        source_approval: Some(PluginTarget {
+                        source_approval: Some(Box::new(PluginTarget {
                             name: "gh".into(),
                             scope: PluginHome::Host {},
-                        }),
+                        })),
                     },
                 }],
             })

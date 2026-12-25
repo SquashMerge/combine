@@ -3184,6 +3184,7 @@ mod tests {
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
                 plugin: None,
+                file: None,
             }],
             closed: Vec::new(),
             skipped: Vec::new(),

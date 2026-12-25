@@ -19,7 +19,7 @@ use crate::core::event_bus::{BuiltIn, BuiltInNote};
 use crate::core::layout_sync::store_error_detail;
 use crate::core::machine::Core;
 use crate::core::panel_file::{
-    clip_text, content_file, created_by_refusal, encode_view_panel, panel_reply_len,
+    clip_text, content_name, created_by_refusal, encode_view_panel, panel_reply_len,
     parse_view_panel, valid_idempotency_key, valid_placement, valid_title, CONTENT_READ_MAX_BYTES,
     KEY_RULE, PANEL_ERROR_TEXT_MAX, PLACEMENT_RULE, SCRATCH_FILE, SOURCE_MAX_BYTES, TITLE_RULE,
 };
@@ -31,15 +31,18 @@ use crate::core::records::RecordTypeRegistry;
 use crate::core::records_panel::check_records_file;
 use crate::core::spawn::PanelRead;
 use crate::model::{
-    ContentHash, Lifetime, Millis, PanelBody, PanelPresence, PluginPanelFile, PluginRef, SpaceId,
-    ViewPanelFile,
+    ContentHash, FollowedPath, Lifetime, Millis, PanelBody, PanelPresence, PluginPanelFile,
+    PluginRef, SpaceId, ViewPanelFile,
 };
 use crate::ports::{
-    DiagramCheckError, DiagramVerdict, DirListing, EntryKind, FileMark, ScratchDir, ScratchListing,
-    StoreError,
+    DiagramCheckError, DiagramVerdict, DirListing, EntryKind, FileMark, FileProblem, FollowedText,
+    ScratchDir, ScratchListing, StoreError,
 };
 
+mod followed;
 mod scratch;
+
+use followed::FollowState;
 
 /// The most diagram checks that run at once.
 pub const MAX_CHECKS_IN_FLIGHT: usize = 2;
@@ -113,7 +116,7 @@ pub struct PanelCreate {
     pub idempotency_key: Option<String>,
     pub created_by: Option<CreatedBy>,
     pub placement: Option<String>,
-    /// The source of a static panel; empty for a plugin panel.
+    /// The source of a static panel; ignored for a plugin or file panel.
     pub content: String,
 }
 
@@ -134,6 +137,8 @@ pub struct PanelView {
     pub revision: u64,
     pub state: PanelState,
     pub error: Option<PanelError>,
+    /// Why the file a file panel follows can't be shown now, while its last text still is.
+    pub followed_problem: Option<PanelError>,
     pub file_error: Option<String>,
     pub dropped: Option<u64>,
     /// The latest read of the panel's files came from the fallback copy.
@@ -223,6 +228,12 @@ pub enum PanelEffect {
         ticket: SaveTicket,
         at: PanelFolder,
         files: Vec<(&'static str, FileMark)>,
+    },
+    /// Read the project file a panel follows; answer with [`PanelStore::apply_followed`].
+    ReadFollowed {
+        space: SpaceId,
+        panel: String,
+        path: FollowedPath,
     },
     /// Check a Mermaid source; answer with [`PanelStore::apply_check`].
     Check {
@@ -570,6 +581,8 @@ struct Record {
     reopen_refused: Option<ReopenRefusal>,
     /// The last body a `Changed` or `PluginChanged` event told the caller about was a plugin's.
     wire_plugin: bool,
+    /// What is known of the file a file panel follows; unused for the others.
+    follow: FollowState,
 }
 
 impl Record {
@@ -610,12 +623,13 @@ impl Record {
             reopen_wanted: false,
             reopen_refused: None,
             wire_plugin,
+            follow: FollowState::default(),
         }
     }
 
-    /// The content file of a static panel; a plugin panel has none.
+    /// The content file of a static panel; the others have none.
     fn content(&self) -> Option<&'static str> {
-        self.file.body.renderer().map(content_file)
+        content_name(&self.file.body)
     }
 
     fn live(&self) -> bool {
@@ -1075,10 +1089,11 @@ impl SpaceState {
             space: self.id.clone(),
             id: id.to_owned(),
             lifetime: rec.lifetime,
-            file: rec.file.clone(),
+            file: shown_file(&rec.file),
             revision: rec.revision,
             state: rec.state,
             error: if rec.live() { rec.error.clone() } else { None },
+            followed_problem: rec.follow.problem_beside_text().cloned(),
             file_error: rec.file_error.clone(),
             dropped: rec.dropped,
             read_only: rec.read_only,
@@ -1090,10 +1105,11 @@ impl SpaceState {
             space: self.id.clone(),
             id: entry.id.clone(),
             lifetime: entry.lifetime,
-            file: entry.file.clone(),
+            file: shown_file(&entry.file),
             revision: entry.revision,
             state: PanelState::Removed,
             error: None,
+            followed_problem: None,
             file_error: None,
             dropped: None,
             read_only: false,
@@ -1171,12 +1187,14 @@ impl SpaceState {
                 space: self.id.clone(),
                 panel: id.to_owned(),
             },
-            PanelBody::Static(_) | PanelBody::Plugin(_) => PanelEvent::Changed {
-                space: self.id.clone(),
-                panel: id.to_owned(),
-                revision: rec.revision,
-                state: PanelState::Removed,
-            },
+            PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::File(_) => {
+                PanelEvent::Changed {
+                    space: self.id.clone(),
+                    panel: id.to_owned(),
+                    revision: rec.revision,
+                    state: PanelState::Removed,
+                }
+            }
         }
     }
 
@@ -1232,7 +1250,8 @@ impl SpaceState {
     // ---- validation
 
     /// Starts validating the record's current source. `core_error` is what the core's own
-    /// checks found; Markdown ends validated at once and Mermaid is queued.
+    /// checks found; Markdown ends validated at once and Mermaid is queued. A file panel's state
+    /// comes from what was read of its file.
     fn begin_validation(&mut self, out: &mut Out, id: &str, core_error: Option<PanelError>) {
         let renderer = {
             let Some(rec) = self.records.get_mut(id) else {
@@ -1249,6 +1268,10 @@ impl SpaceState {
             rec.reopen_refused = None;
             rec.file.body.renderer()
         };
+        if self.settle_followed(out, id) {
+            self.changed(out, id);
+            return;
+        }
         let Some(renderer) = renderer else {
             // A plugin panel has no source to check; it is usable as soon as its file is read.
             if let Some(rec) = self.records.get_mut(id) {
@@ -1303,6 +1326,9 @@ impl SpaceState {
                 why: "a plugin panel is persistent".to_owned(),
             });
         }
+        if create.lifetime == Lifetime::Scratch && matches!(create.body, PanelBody::File(_)) {
+            return Err(invalid_field("lifetime", FILE_LIFETIME_RULE));
+        }
         if create.lifetime == Lifetime::Persistent
             && create.body.renderer() == Some(Renderer::Records)
         {
@@ -1344,7 +1370,23 @@ impl SpaceState {
                 return Ok((self.view_of(id, rec), false));
             }
         }
+        let followed = match &create.body {
+            PanelBody::File(path) => Some(path.clone()),
+            PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+        };
+        if let Some(view) = followed
+            .as_ref()
+            .and_then(|path| self.live_file_panel(path))
+        {
+            return Ok((view, false));
+        }
         placement()?;
+        if let Some(id) = followed
+            .as_ref()
+            .and_then(|path| self.closed_file_panel(path))
+        {
+            return self.show_closed(out, &id, ids).map(|view| (view, false));
+        }
         let file = ViewPanelFile {
             body: create.body,
             title: create.title,
@@ -1392,7 +1434,7 @@ impl SpaceState {
                 });
             }
         }
-        if let Some(renderer) = file.body.renderer() {
+        if let PanelBody::Static(renderer) = file.body {
             let encoded = panel_reply_len(&self.id, &id, renderer, &create.content);
             if encoded > MAX_FRAME_LEN as usize {
                 return Err(PanelApiError::TooLarge { encoded });
@@ -1402,13 +1444,13 @@ impl SpaceState {
         let revision = ids.take_id();
         let content = match file.body {
             PanelBody::Static(_) => create.content,
-            PanelBody::Plugin(_) => String::new(),
+            PanelBody::Plugin(_) | PanelBody::File(_) => String::new(),
         };
         let core_error = file
             .body
             .renderer()
             .and_then(|renderer| content_error(renderer, &content));
-        let content_name = file.body.renderer().map(content_file);
+        let content_name = content_name(&file.body);
         let mut rec = Record::new(file, content, revision);
         rec.hidden = core_error.is_some();
         rec.pending.extend(content_name);
@@ -1464,6 +1506,9 @@ impl SpaceState {
         }
         if update.content.is_some() && rec.file.body.renderer() == Some(Renderer::Records) {
             return Err(invalid_field("content", RECORDS_CONTENT_RULE));
+        }
+        if update.content.is_some() && matches!(rec.file.body, PanelBody::File(_)) {
+            return Err(invalid_field("content", FILE_CONTENT_RULE));
         }
         if rec.read_only {
             return Err(PanelApiError::ReadOnly);
@@ -1571,6 +1616,7 @@ impl SpaceState {
         }
         rec.state = PanelState::Removed;
         rec.closed = true;
+        rec.drop_followed();
         rec.selection_member = None;
         rec.pending.clear();
         rec.save_retry_at = None;
@@ -1956,10 +2002,13 @@ impl SpaceState {
                     rec.state = state;
                     rec.error = error;
                 }
-                if rec.state == PanelState::Validating {
+                let (state, revision) = (rec.state, rec.revision);
+                if !self.settle_followed(out, id) && state == PanelState::Validating {
                     let key = (self.id.clone(), id.to_owned());
-                    if out.in_flight.get(&key) != Some(&rec.revision) {
-                        rec.wants_check = true;
+                    if out.in_flight.get(&key) != Some(&revision) {
+                        if let Some(rec) = self.records.get_mut(id) {
+                            rec.wants_check = true;
+                        }
                         out.enqueue(key);
                     }
                 }
@@ -2060,10 +2109,10 @@ impl SpaceState {
                         self.folders.insert(id.to_owned(), FolderState::Reading);
                         self.skipped.remove(id);
                     }
-                    match parsed.file.body.renderer() {
-                        Some(renderer) => {
+                    match content_name(&parsed.file.body) {
+                        Some(content) => {
                             self.reading.insert(id.to_owned(), parsed);
-                            self.emit_read(out, id, content_file(renderer));
+                            self.emit_read(out, id, content);
                         }
                         None => {
                             self.reading.remove(id);
@@ -2197,7 +2246,7 @@ impl SpaceState {
         let Some(parsed) = self.reading.get(id) else {
             return;
         };
-        if parsed.file.body.renderer().map(content_file) != Some(file) {
+        if content_name(&parsed.file.body) != Some(file) {
             return;
         }
         let Some(parsed) = self.reading.remove(id) else {
@@ -2207,7 +2256,7 @@ impl SpaceState {
     }
 
     /// Both files of the panel were read: `got` is the content file's result, and `Missing` for a
-    /// plugin panel, which has none.
+    /// plugin or file panel, which has none.
     #[allow(clippy::too_many_arguments)]
     fn finish_read(
         &mut self,
@@ -2220,6 +2269,7 @@ impl SpaceState {
         ids: &mut dyn IdSource,
     ) {
         let renderer = parsed.file.body.renderer();
+        let content = content_name(&parsed.file.body);
         let reopening = self.records.get(id).is_some_and(|rec| rec.reopen_wanted);
         let (mark, source, core_error) = match got {
             Got::Failed(detail) => {
@@ -2230,8 +2280,8 @@ impl SpaceState {
                         rec.known.0 = parsed.json_mark;
                     }
                 }
-                if let Some(renderer) = renderer {
-                    self.read_failed(out, id, content_file(renderer), detail, now);
+                if let Some(content) = content {
+                    self.read_failed(out, id, content, detail, now);
                 }
                 return;
             }
@@ -2298,7 +2348,7 @@ impl SpaceState {
                 if rec.reopen_wanted {
                     // A reopen shows a panel only when a load would: missing
                     // content is refused here, though discovery reads it as empty.
-                    let refusal = match (renderer.map(content_file), &core_error, &pair.1) {
+                    let refusal = match (content, &core_error, &pair.1) {
                         (Some(file), _, FileMark::Missing) => {
                             Some(ReopenRefusal::ContentMissing { file })
                         }
@@ -2330,11 +2380,16 @@ impl SpaceState {
                 }
                 rec.conflict_read = false;
                 rec.revision = ids.take_id();
+                let same_file = matches!((&rec.file.body, &parsed.file.body),
+                    (PanelBody::File(old), PanelBody::File(new)) if old == new);
                 rec.file = parsed.file;
                 if rec.selection_reference().is_none() {
                     rec.selection_omitted = false;
                 }
-                rec.source = source;
+                if !same_file {
+                    rec.source = source;
+                    rec.follow = FollowState::default();
+                }
                 rec.hidden = false;
                 rec.known = pair;
                 rec.file_error = None;
@@ -2635,6 +2690,7 @@ impl SpaceState {
             self.reread_at.remove(&id);
             self.request_read(out, &id);
         }
+        self.tick_followed(out, now);
         let retries: Vec<String> = self
             .records
             .iter()
@@ -2682,6 +2738,7 @@ impl SpaceState {
             .chain(rereads)
             .chain(saves)
             .chain(checks)
+            .chain(self.followed_deadline())
             .min()
     }
 
@@ -2761,6 +2818,19 @@ fn bump_range(range: &mut Option<(Millis, Millis)>, now: Millis) {
 const RECORDS_LIFETIME_RULE: &str =
     "a records panel is a scratch panel; the user pins it to keep it";
 const RECORDS_CONTENT_RULE: &str = "a records panel's records can't be changed; create a new panel";
+
+const FILE_LIFETIME_RULE: &str = "must be persistent: a file panel is never a scratch panel";
+const FILE_CONTENT_RULE: &str =
+    "can't be changed: a file panel has no content; edit the file itself";
+
+/// `file` as it is shown: a file panel without a title has its path as one.
+fn shown_file(file: &ViewPanelFile) -> ViewPanelFile {
+    let mut shown = file.clone();
+    if let (None, PanelBody::File(path)) = (&shown.title, &shown.body) {
+        shown.title = Some(path.as_str().to_owned());
+    }
+    shown
+}
 
 fn invalid_field(field: &'static str, rule: &str) -> PanelApiError {
     PanelApiError::InvalidField {
@@ -3125,7 +3195,7 @@ impl PanelStore {
                     file: file.clone(),
                     created_by: rec.file.created_by.clone(),
                 }),
-                PanelBody::Static(_) => None,
+                PanelBody::Static(_) | PanelBody::File(_) => None,
             })
             .collect()
     }
@@ -3259,6 +3329,38 @@ impl PanelStore {
         if let Some(state) = self.spaces.get_mut(space) {
             state.on_change(path, now);
         }
+    }
+
+    /// The project files the space's live panels follow, each once.
+    pub fn followed_files(&self, space: &SpaceId) -> Vec<FollowedPath> {
+        self.spaces
+            .get(space)
+            .map(SpaceState::followed_files)
+            .unwrap_or_default()
+    }
+
+    /// A project file that panels of the space follow may have changed.
+    pub fn apply_followed_change(&mut self, space: &SpaceId, path: &FollowedPath, now: Millis) {
+        if let Some(state) = self.spaces.get_mut(space) {
+            state.followed_changed(path, now);
+        }
+    }
+
+    /// What a [`PanelEffect::ReadFollowed`] found. Dropped when the panel follows another file by
+    /// now.
+    pub fn apply_followed(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        path: &FollowedPath,
+        read: Result<FollowedText, FileProblem>,
+        now: Millis,
+        ids: &mut dyn IdSource,
+    ) {
+        self.in_space(space, |state, out| {
+            state.on_followed(out, panel, path, read, now, ids);
+        });
+        self.finish();
     }
 
     /// Reads the space's panels again at once: nothing reported its changes for a while.

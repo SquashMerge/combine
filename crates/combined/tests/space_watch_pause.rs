@@ -21,7 +21,9 @@ use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{
     LayoutTiming, PanelCreate, PanelTiming, PanelUpdate, LAYOUT_FILE, SCRATCH_TTL_MS, WATCH_GRACE,
 };
-use combined::model::{AgentState, AgentStatus, BusEvent, Scope, SpaceId, TermGroup};
+use combined::model::{
+    AgentState, AgentStatus, BusEvent, FollowedPath, PanelBody, Scope, SpaceId, TermGroup,
+};
 use combined::ports::StoreError;
 use combined::rpc::ServeOptions;
 use combined::testing::{
@@ -303,6 +305,34 @@ impl Rig {
 }
 
 // ---- when a space rests
+
+#[test]
+fn a_resting_space_follows_no_file_and_shows_it_as_it_is_when_used_again() {
+    let rig = rig();
+    let plan = Path::new(&rig.home.0).join("plan.md");
+    std::fs::write(&plan, "one").unwrap();
+    let file = FollowedPath::parse("plan.md").unwrap();
+    rig.server
+        .panels
+        .create(
+            &rig.home,
+            PanelCreate {
+                body: PanelBody::File(file),
+                ..named("plan", markdown(""))
+            },
+        )
+        .unwrap();
+    rig.wait_source("plan", "one");
+    rig.rest();
+    std::fs::write(&plan, "while it rests").unwrap();
+    // Longer than two checks of the followed files.
+    std::thread::sleep(Duration::from_millis(1_300));
+    assert_eq!(rig.source("plan"), "one");
+    rig.come_back();
+    rig.wait_source("plan", "while it rests");
+    std::fs::write(&plan, "used again").unwrap();
+    rig.wait_source("plan", "used again");
+}
 
 #[test]
 fn a_space_left_behind_is_unwatched_once_after_ten_minutes() {
