@@ -1441,6 +1441,7 @@ fn testing_files_start_with_the_feature_gate() {
             "file_store.rs",
             "host_trust.rs",
             "loader_engine.rs",
+            "local_changes.rs",
             "mod.rs",
             "panel_server.rs",
             "scratch_dir.rs",

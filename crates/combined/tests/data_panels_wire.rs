@@ -18,11 +18,11 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
-    ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
-    GetPanelResult, PageRequestedOutcome, PanelLifetime, PanelState, ParamSource,
-    PluginAvailability, RefreshKind, Renderer, ReopenPanel, RequestId, RequestPage, ResultMark,
-    SaveSetting, TermId, UnwatchLayout, WatchLayout, WireMessage,
+    read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, AttachmentId,
+    ClientMessage, ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage,
+    GetExecutionManifest, GetKind, GetPanelResult, Input, PageRequestedOutcome, PanelLifetime,
+    PanelState, ParamSource, PluginAvailability, RefreshKind, Renderer, ReopenPanel, RequestId,
+    RequestPage, ResultMark, SaveSetting, TermId, UnwatchLayout, WatchLayout, WireMessage,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
@@ -6084,7 +6084,7 @@ impl PausedClient {
     }
 
     /// Attached to `term`, with everything up to `started` and the screen that follows it read.
-    fn attach(&mut self, term: &TermId) {
+    fn attach(&mut self, term: &TermId) -> AttachmentId {
         self.send(&[ClientMessage::Attach(Attach {
             request: RequestId(2),
             terminal: term.clone(),
@@ -6103,8 +6103,36 @@ impl PausedClient {
             },
             instance: None,
         })]);
+        let attachment = loop {
+            if let DaemonMessage::Attached(attached) = self.recv() {
+                break attached.attachment;
+            }
+        };
         while !matches!(self.recv(), DaemonMessage::Started(_)) {}
         while !matches!(self.recv(), DaemonMessage::Data(_)) {}
+        attachment
+    }
+
+    /// Sends `messages` and waits, still not reading, until the daemon has taken every one of
+    /// them: the key typed after them has reached `world`'s terminal.
+    fn send_and_see_taken(
+        &mut self,
+        world: &World,
+        attachment: AttachmentId,
+        messages: &[ClientMessage],
+    ) {
+        let typed = world.rig.control.typed_input(&world.term).len();
+        self.send(messages);
+        self.send(&[ClientMessage::Input(Input {
+            attachment,
+            bytes: b"k".to_vec(),
+        })]);
+        assert!(wait_until(ANSWER_WAIT, || world
+            .rig
+            .control
+            .typed_input(&world.term)
+            .len()
+            > typed));
     }
 
     fn pull(&self, request: u64, result_id: u64) -> ClientMessage {
@@ -6167,11 +6195,13 @@ fn a_result_still_being_written_counts_toward_the_limit() {
     world.run_to_result("p", 0, &big_log_result());
     let id = announced(&world, "p").result_id;
     let mut paused = PausedClient::watching(&world);
+    let attachment = paused.attach(&world.term);
 
     paused.send(&[paused.pull(10, id)]);
     paused.wait_for_bytes();
+    // All read while the first is still being written: none may find a place it has freed.
     let more: Vec<ClientMessage> = (11..16).map(|request| paused.pull(request, id)).collect();
-    paused.send(&more);
+    paused.send_and_see_taken(&world, attachment, &more);
 
     let mut results = Vec::new();
     let mut refused = Vec::new();
@@ -6209,16 +6239,25 @@ fn output_waits_behind_one_result_while_the_writer_is_busy() {
     let id = announced(&world, "p").result_id;
     let term = world.term.clone();
     let mut paused = PausedClient::watching(&world);
-    paused.attach(&term);
+    let attachment = paused.attach(&term);
+    let stats = world.rig.server.stats();
 
     paused.send(&[paused.pull(10, id)]);
     paused.wait_for_bytes();
-    // A second pull while the first frame is going out, then a few flushes for it.
-    paused.send(&[paused.pull(11, id)]);
-    std::thread::sleep(Duration::from_millis(100));
+    // A second pull while the first frame is going out, then a flush for it.
+    let flushed = stats.flushes();
+    let second = paused.pull(11, id);
+    paused.send_and_see_taken(&world, attachment, &[second]);
+    assert!(wait_until(ANSWER_WAIT, || stats.flushes() > flushed));
     world.rig.control.emit(&term, b"output behind one frame");
-    std::thread::sleep(Duration::from_millis(100));
-    paused.send(&[paused.pull(12, id)]);
+    assert!(wait_until(ANSWER_WAIT, || world
+        .rig
+        .control
+        .pending_output(&term)
+        == 0));
+    // The key after it shows the daemon is done with that output, before the client reads on.
+    let third = paused.pull(12, id);
+    paused.send_and_see_taken(&world, attachment, &[third]);
 
     let mut seen = Vec::new();
     let mut output = Vec::new();
@@ -6232,7 +6271,10 @@ fn output_waits_behind_one_result_while_the_writer_is_busy() {
             }),
             DaemonMessage::Data(data) => {
                 output.extend_from_slice(&data.bytes);
-                if seen.last() != Some(&"data") {
+                // The fake echoes the keys typed, which aren't the output looked for.
+                let emitted = b"output behind one frame";
+                if !seen.contains(&"data") && output.windows(emitted.len()).any(|at| at == emitted)
+                {
                     seen.push("data");
                 }
             }
@@ -6245,7 +6287,6 @@ fn output_waits_behind_one_result_while_the_writer_is_busy() {
         "{:?}",
         String::from_utf8_lossy(&output)
     );
-    assert!(output.ends_with(b"output behind one frame"));
 }
 
 #[test]
