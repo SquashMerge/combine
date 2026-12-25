@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 
 interface ConfirmDialogProps {
@@ -6,6 +6,7 @@ interface ConfirmDialogProps {
   text: string;
   children?: ReactNode;
   confirmLabel: string;
+  cancelLabel?: string;
   /** The confirm button reads as destructive. */
   danger?: boolean;
   /**
@@ -29,11 +30,14 @@ export function ConfirmDialog({
   text,
   children,
   confirmLabel,
+  cancelLabel = 'Cancel',
   danger = false,
   keyHeld = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  // One may be over another.
+  const id = useId();
   const cancel = useRef<HTMLButtonElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
   const details = useRef<HTMLDivElement>(null);
@@ -110,11 +114,11 @@ export function ConfirmDialog({
         className="confirm-close"
         role="alertdialog"
         aria-modal="true"
-        aria-labelledby="confirm-close-title"
-        aria-describedby="confirm-close-text"
+        aria-labelledby={`${id}-title`}
+        aria-describedby={`${id}-text`}
       >
-        <h2 id="confirm-close-title">{title}</h2>
-        <p id="confirm-close-text">{text}</p>
+        <h2 id={`${id}-title`}>{title}</h2>
+        <p id={`${id}-text`}>{text}</p>
         {children != null && (
           <div ref={details} className="confirm-details" role="region" aria-label="Confirmation details" tabIndex={0}>
             {children}
@@ -130,7 +134,7 @@ export function ConfirmDialog({
               onCancel();
             }}
           >
-            Cancel
+            {cancelLabel}
           </button>
           <button
             ref={confirm}

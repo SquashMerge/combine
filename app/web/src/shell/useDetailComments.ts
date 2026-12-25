@@ -66,6 +66,8 @@ const REFUSED = new Set(['unknown_terminal', 'invalid_request', 'not_supported',
 
 export const countOf = (count: number): string => `${count} ${count === 1 ? 'comment' : 'comments'}`;
 
+export const countUnsent = (count: number): string => `${count} unsent ${count === 1 ? 'comment' : 'comments'}`;
+
 /** What the box would leave: its text as a draft. An empty one leaves nothing, or its draft as it was. */
 function withBox({ drafts, box }: DetailEntry, id: DecimalU64): readonly DetailDraft[] {
   if (box === null || box.text.trim() === '') return drafts;
@@ -137,6 +139,11 @@ export class DetailCommentStore {
       key.space.hostId === hostId && key.space.path === path && !this.popups.has(id) && entry.drafts.length > 0
         ? [key.subject] : [])));
   }
+
+  /** Of every space, with what is in a box and what is being sent. */
+  unsentInAll = (): number => [...this.entries.values()].reduce((sum, { entry }) => sum + unsent(entry), 0);
+
+  unsureInAll = (): boolean => [...this.entries.values()].some(({ entry }) => entry.unsure !== null);
 
   /** A popup shows this diff's comments until the returned call, which makes a draft of the box's text. */
   show(key: DetailKey): () => void {

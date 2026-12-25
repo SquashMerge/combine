@@ -59,3 +59,6 @@ export const APP_SETTINGS_COMMAND = 'app_settings';
 export const SET_APP_SETTINGS_COMMAND = 'set_app_settings';
 export const HERDR_LOOK_COMMAND = 'herdr_look';
 export const HERDR_LOOK_EVENT = 'herdr-look-changed';
+export const SET_UNSENT_COMMENTS_COMMAND = 'set_unsent_comments';
+export const ANSWER_QUIT_COMMAND = 'answer_quit';
+export const QUIT_REQUESTED_EVENT = 'quit-requested';

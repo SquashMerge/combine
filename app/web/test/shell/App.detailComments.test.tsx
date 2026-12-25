@@ -18,6 +18,7 @@ import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { type HeldDetail, holdDetailActivations, MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
+import { MemoryQuitPort } from '../support/memoryQuitPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
 
@@ -119,16 +120,17 @@ async function mount() {
   }], String(revision += 1));
   const hosts = new MemoryHostsPort(view());
   const prompts = new MemoryPromptPort();
+  const quit = new MemoryQuitPort();
   const plugins = new MemoryPluginManagementPort();
   const state: ClientState = {
     ...defaultClientState(), lastSpace: { spaceId: PATH, selectedAtMs: '5' as DecimalU64 }, spaces: { [PATH]: emptySpaceState(PATH) },
   };
-  render(<App terminalPort={new MemoryTerminalPort()} port={hosts} promptPort={prompts} pluginManagementPort={plugins}
+  render(<App terminalPort={new MemoryTerminalPort()} port={hosts} promptPort={prompts} quitPort={quit} pluginManagementPort={plugins}
     clientStatePort={new MemoryClientStatePort(new Map([[HOST_A, state]]))} layoutPort={layouts} panelPort={daemon} />);
   await flush();
   let layoutRevision = 0;
   const app = {
-    daemon, owners, prompts, hosts,
+    daemon, owners, prompts, quit, hosts,
     async layout(tabs = [MAIN, REVIEW], path = PATH) {
       act(() => layouts.push(HOST_A, {
         space: path, layoutRevision: String(layoutRevision += 1) as DecimalU64, tabs, readOnly: false, error: null, dropped: null,
@@ -449,4 +451,66 @@ it('69: the popup’s strip and its outcome leave the focus where the user is', 
   await flush();
   expect(strip().textContent).toBe('Sent 1 comment to claude. The answer comes in its terminal.');
   expect(document.activeElement).toBe(row(1));
+});
+
+describe('77: quitting', () => {
+  const asks = () => screen.queryByRole('alertdialog', { name: /^Quit and drop/ });
+  const ask = async (app: Awaited<ReturnType<typeof mount>>) => { act(() => app.quit.request('quit')); await flush(); };
+
+  it('asks over the popup, and Escape there goes back to the text being written', async () => {
+    const app = await mount();
+    await app.open();
+    await pick(3);
+    write('Half a thought');
+    await ask(app);
+    expect(asks()).not.toBeNull();
+    expect(document.activeElement).toBe(button('Keep open'));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await flush();
+    expect(asks()).toBeNull();
+    expect(document.activeElement).toBe(box());
+    expect(box()!.value).toBe('Half a thought');
+    expect(app.quit.answers).toEqual(['shown']);
+  });
+
+  it('asks for a draft left in a space, from a terminal and back to it, and no shortcut opens a thing over it', async () => {
+    const app = await mount();
+    await leave(app);
+    await app.go('beta');
+    await app.go('alpha');
+    // Stands for xterm's own field.
+    const terminal = document.createElement('textarea');
+    document.querySelector('.tile-body')!.append(terminal);
+    act(() => terminal.focus());
+    await ask(app);
+    expect(document.activeElement).toBe(button('Keep open'));
+    for (const key of [',', 'k']) fireEvent.keyDown(document.activeElement!, { key, metaKey: true });
+    await flush();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    // The palette is no exception.
+    expect(document.querySelector('.palette-backdrop')).toBeNull();
+    // Its Tab stays in the question.
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
+    expect(document.activeElement).toBe(button('Quit anyway'));
+    await click(button('Keep open'));
+    expect(document.activeElement).toBe(terminal);
+    expect(left()).toHaveLength(1);
+  });
+
+  it('lies over another dialog, and only the question goes', async () => {
+    const app = await mount();
+    await leave(app);
+    await app.go('beta');
+    await app.go('alpha');
+    fireEvent.keyDown(document.body, { key: ',', metaKey: true });
+    await flush();
+    const settings = screen.getByRole('dialog');
+    const before = document.activeElement;
+    expect(settings.contains(before)).toBe(true);
+    await ask(app);
+    expect(settings.compareDocumentPosition(asks()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await flush();
+    expect([asks(), screen.getByRole('dialog'), document.activeElement]).toEqual([null, settings, before]);
+  });
 });

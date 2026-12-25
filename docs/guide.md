@@ -279,6 +279,7 @@ Panels in a space coordinate through **selection keys** such as `selected_issue`
   - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**.
   - **Comments on a pull request:** on the **Diff** tab, comment on lines as in a panel. The comments stay as drafts in the popup until you press **Send**, which types all of them into the agent you chose, as one message. The answer comes in that agent's terminal. Nothing is posted to GitHub.
   - **Closing with comments not sent** asks first: **Keep open**, or **Discard and close**. If the popup goes for another reason, such as a related link or another space, the comments stay: open the pull request again, or press **Show** on the line in the space.
+  - **Quitting** (`Cmd+Q`), closing the window and reloading also ask while a popup's comments aren't sent. Quitting from the Dock or the app switcher, and logging out, don't ask, and drop them. If the window has hung, quit again after 2 seconds.
   - If Combine can't tell whether a message arrived, it says so. Look in the agent's terminal before you press **Send again**.
   - Dismiss with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
   - If the popup's execution manifest isn't approved yet, click **Review and approve** right inside the popup.

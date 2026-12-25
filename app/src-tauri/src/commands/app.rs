@@ -7,8 +7,8 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
 use super::{
-    clipboard, hosts, layout, look, open_url, panels, plugin_management, space_management, spawn,
-    state, terminal_actions, threads,
+    clipboard, hosts, layout, look, open_url, panels, plugin_management, quit, space_management,
+    spawn, state, terminal_actions, threads,
 };
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
@@ -74,7 +74,9 @@ macro_rules! with_commands {
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
             terminal_actions::send_prompt,
-            terminal_actions::end_subscription
+            terminal_actions::end_subscription,
+            quit::set_unsent_comments,
+            quit::answer_quit
             $($extra)*
         )
     };
@@ -100,7 +102,16 @@ fn close_streams(app: &AppHandle) {
 pub fn run() {
     // Built apart from the builder, so the runtime is named here rather than inferred.
     type Handler = fn(tauri::ipc::Invoke) -> bool;
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .manage(quit::QuitGuard::default())
+        .plugin(quit::plugin());
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(quit::menu::build)
+        .on_menu_event(quit::menu::on_event)
+        .on_web_content_process_terminate(|webview| {
+            webview.state::<quit::QuitGuard>().page_gone();
+        });
     #[cfg(feature = "csp-probe")]
     let builder = builder.plugin(super::csp_probe::plugin());
     #[cfg(not(feature = "csp-probe"))]
@@ -144,13 +155,19 @@ pub fn run() {
         })
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Started {
+                webview.state::<quit::QuitGuard>().page_gone();
                 close_streams(webview.app_handle());
             }
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
-                close_streams(window.app_handle());
+        .on_window_event(|window, event| match event {
+            _ if window.label() != "main" => {}
+            WindowEvent::CloseRequested { api, .. } => {
+                if quit::holds(window.app_handle(), quit::Leave::Quit) {
+                    api.prevent_close();
+                }
             }
+            WindowEvent::Destroyed => close_streams(window.app_handle()),
+            _ => {}
         })
         .invoke_handler(handler)
         .build(tauri::generate_context!())

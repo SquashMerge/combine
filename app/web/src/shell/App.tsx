@@ -30,6 +30,7 @@ import type {
   OpenUrlPort,
   PanelPort,
   PromptPort,
+  QuitPort,
   PluginManagementPort,
   SpaceManagementPort,
   SpawnPort,
@@ -118,6 +119,7 @@ import { draftOf } from '../model/panelThreads';
 import { useThreadEntry } from '../panels/RequestThread';
 import { LeftComments } from './DetailComments';
 import { useDetailComments } from './useDetailComments';
+import { type Asked, QuitQuestion } from './QuitQuestion';
 import { usePanelThreads } from './usePanelThreads';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
 import { DetailModal } from './DetailModal';
@@ -177,6 +179,7 @@ interface AppProps {
   terminalActionPort?: TerminalActionPort;
   promptPort?: PromptPort;
   openUrlPort?: OpenUrlPort;
+  quitPort?: QuitPort;
   terminalPort: TerminalPort;
   createAdapter?: XtermAdapterFactory;
   newTileId?: () => string;
@@ -498,6 +501,7 @@ export function App({
   terminalActionPort,
   promptPort,
   openUrlPort,
+  quitPort,
   terminalPort,
   createAdapter,
   newTileId,
@@ -591,6 +595,7 @@ export function App({
   const [lastAgents, setLastAgents] = useState<LastAgents>(new Map());
   const threads = usePanelThreads(panelPort, snapshot, lastAgents);
   const detailComments = useDetailComments(promptPort, threads);
+  const [quitAsked, setQuitAsked] = useState<Asked | null>(null);
   // A tile gained the focus by a click or the keyboard; `n` makes a repeat on the same tile a new gesture.
   const [focusGesture, setFocusGesture] = useState<{ tile: string; n: number } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
@@ -2728,10 +2733,10 @@ export function App({
   const modalOpen =
     detail !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
     || modalPanel !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
-    || managementView !== null || pluginsView !== null;
+    || managementView !== null || pluginsView !== null || quitAsked !== null;
   overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null
     || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
-    || shownMovePicker !== null || managementView !== null || pluginsView !== null;
+    || shownMovePicker !== null || managementView !== null || pluginsView !== null || quitAsked !== null;
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
   const openSettings = useCallback(() => {
@@ -3418,6 +3423,9 @@ export function App({
           ? { relatedDetail: { ...relatedDetail, sourceActivation: shownDetail.owner.activation } } : {})}
         {...(openUrlPort === undefined ? {} : { openUrlPort })}
       />
+    )}
+    {quitPort !== undefined && detailComments !== undefined && (
+      <QuitQuestion port={quitPort} store={detailComments.store} asked={quitAsked} onAsked={setQuitAsked} />
     )}
     </TerminalLookContext.Provider>
   );
