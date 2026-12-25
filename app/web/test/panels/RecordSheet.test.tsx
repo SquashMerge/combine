@@ -531,6 +531,18 @@ describe('16: where it is', () => {
     }
   });
 
+  it('leaves the active row in sight, asked for by the palette with the focus beside the rows', async () => {
+    await mount(TABLE, items(1, 2));
+    focus(row('/0'));
+    focus(section().querySelector('input')!);
+    for (const [line, placed] of [[420, 'top'], [140, 'bottom']] as const) {
+      place(500, line);
+      act(() => { showActiveRecord(section()); });
+      expect([shows('hidden'), layer().dataset.placed]).toEqual(['secret 1', placed]);
+      press('Escape', {}, sheet()!);
+    }
+  });
+
   it('moves out of the way of the next row, and with the panel’s width', async () => {
     await mount(LIST, items(1, 2));
     place(400, 140);

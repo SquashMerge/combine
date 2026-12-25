@@ -130,17 +130,16 @@ export function drawLog(
   // A resize clamps the scroll position to the new end and fires `scroll` too, but moving up; only
   // a scroll down to the end is the user's way back to the tail.
   let lastTop = 0;
-  let revealing = false;
+  let revealed: number | null = null;
   scroller.addEventListener('scroll', () => {
     const top = scroller.scrollTop;
     const distance = scroller.scrollHeight - scroller.clientHeight - top;
     const movedDown = top > lastTop;
     lastTop = top;
     // Scrolled to show a line: the end of the log then isn't the user's way back to the tail.
-    if (revealing) {
-      revealing = false;
-      return;
-    }
+    const shown = top === revealed;
+    revealed = null;
+    if (shown) return;
     if (distance > TAIL_SLACK) {
       if (userScrolling) pause.pause();
       else if (!pause.isPaused) toEnd();
@@ -186,7 +185,8 @@ export function drawLog(
         const by = box.top < view.top ? box.top - view.top : Math.max(0, box.bottom - view.bottom);
         const before = scroller.scrollTop;
         scroller.scrollTop += by;
-        revealing = scroller.scrollTop !== before;
+        // The event comes later, maybe after another line that needed no scroll.
+        if (scroller.scrollTop !== before) revealed = scroller.scrollTop;
       },
     },
   }));

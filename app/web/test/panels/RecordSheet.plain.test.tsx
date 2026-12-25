@@ -14,8 +14,10 @@ const ROWS = 'combine/row@1';
 const LOG = 'combine/log@1';
 
 let written: string[];
+let width: number;
 beforeEach(() => {
   written = [];
+  width = 700;
   vi.stubGlobal('navigator', Object.create(navigator, {
     platform: { value: 'MacIntel' }, clipboard: { value: { writeText: async (text: string) => { written.push(text); } } },
   }));
@@ -28,7 +30,7 @@ beforeEach(() => {
   });
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     if (this.matches('.records-log-scroller')) return new DOMRect(0, 0, 700, 100);
-    if (this.matches('.data-panel, .data-panel-content')) return new DOMRect(0, 0, 700, 400);
+    if (this.matches('.data-panel, .data-panel-content')) return new DOMRect(0, 0, width, 100);
     const at = this.matches('.records-log-line') ? [...this.parentElement!.children].indexOf(this) : -1;
     return at < 0 ? new DOMRect(0, 0, 0, 0) : new DOMRect(0, at * LINE - this.parentElement!.scrollTop, 700, LINE);
   });
@@ -182,6 +184,63 @@ describe('20: a log', () => {
     expect(shows('text')).toBe('line 6');
     for (let at = 0; at < 6; at += 1) fireEvent.click(button('Previous'));
     expect([shows('text'), log().scrollTop, button('Previous').getAttribute('aria-disabled')]).toEqual(['line 0', 0, 'true']);
+  });
+
+  it('stays paused when a step without a scroll comes before the first one’s scroll is heard', async () => {
+    await mount(LOG, lines(0, 7));
+    log().scrollTop = 20;
+    showFields(log());
+    fireEvent.click(button('Next'));
+    fireEvent.click(button('Previous'));
+    fireEvent.scroll(log());
+    expect([shows('text'), log().scrollTop, isPaused()]).toEqual(['line 5', 40, true]);
+    // The reader's own way back to the end still resumes it.
+    log().scrollTop = 0;
+    fireEvent.scroll(log());
+    log().scrollTop = 40;
+    fireEvent.scroll(log());
+    expect(isPaused()).toBe(false);
+  });
+
+  it('in a narrow panel the sheet leaves the line in sight, as it opens and after each step', async () => {
+    width = 500;
+    await mount(LOG, lines(0, 20));
+    const placed = () => document.querySelector<HTMLElement>('.record-sheet-layer')!.dataset.placed;
+    log().scrollTop = 200;
+    showFields(log());
+    expect([shows('text'), placed()]).toEqual(['line 14', 'top']);
+    const seen = [1, 2, 3, 4].map(() => {
+      fireEvent.click(button('Previous'));
+      return [shows('text'), placed()];
+    });
+    expect(seen).toEqual([['line 13', 'top'], ['line 12', 'bottom'], ['line 11', 'bottom'], ['line 10', 'bottom']]);
+    for (let at = 0; at < 5; at += 1) fireEvent.click(button('Next'));
+    // Scrolled into sight at the bottom first.
+    expect([shows('text'), log().scrollTop, placed()]).toEqual(['line 15', 220, 'top']);
+  });
+
+  it('a right-click from elsewhere brings the focus to the log, so Escape closes the sheet', async () => {
+    await mount(LOG, lines(0, 7));
+    act(() => screen.getByLabelText('Elsewhere').focus());
+    fireEvent.contextMenu(line('line 2'), { button: 2 });
+    fireEvent.click(menuItem('Show all fields'));
+    expect([shows('text'), document.activeElement]).toEqual(['line 2', log()]);
+    press('Escape');
+    expect(sheet()).toBeNull();
+  });
+
+  it('a click on the line it shows isn’t another line, though the log has just moved up', async () => {
+    const { append } = await mount(LOG, lines(0, 5));
+    fireEvent.contextMenu(line('line 2'), { button: 2 });
+    fireEvent.click(menuItem('Show all fields'));
+    await append(lines(5, 4_996));
+    const body = sheet()!.querySelector('.record-sheet-body');
+    const chosen = log().children[2] as HTMLElement;
+    act(() => {
+      section().querySelector<HTMLElement>('.records-log-pause')!.click();
+      chosen.click();
+    });
+    expect([shows('text'), sheet()!.querySelector('.record-sheet-body') === body]).toEqual(['line 2', true]);
   });
 
   it('a right-click takes that line, and the next one another', async () => {

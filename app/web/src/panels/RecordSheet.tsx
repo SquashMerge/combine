@@ -154,6 +154,14 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
     return shown.records.length === 1 ? recordAt(shown.records, shown.keys, 0) : null;
   }, [panel]);
 
+  /** What of the open sheet's record is drawn, for the sheet to leave in sight: the row or the line in it the reader was on last. */
+  const inSight = useCallback((): Element | null => {
+    const last = place.current;
+    const row = rowOf(last);
+    if (row !== null && panel.current?.contains(row) === true && (index.current === null || indexOf(row) === index.current)) return last;
+    return panel.current?.querySelector(`[data-view-at="/${index.current}"], .records-log-line[aria-current]`) ?? null;
+  }, [panel]);
+
   /** Gives the focus back to where the reader was, else to the record's row, else to the panel. */
   const giveBack = useCallback(() => {
     const root = scope();
@@ -224,7 +232,8 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
       const at = recordOf(row);
       if (at === null) return;
       const { view, read } = latest.current;
-      const same = view !== null ? found : findRecord(read()?.records ?? [], read()?.keys, sheet.at);
+      const now = view === null ? read() : null;
+      const same = now === null ? found : findRecord(now.records, now.keys, sheet.at, now.log !== undefined);
       if (at.index !== same?.index) open(at);
     };
     // A click on the row that has the focus already: it took the focus as the sheet's record went. The
@@ -259,7 +268,8 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
       event.preventDefault();
       document.getSelection()?.removeAllRanges();
       // The row the menu is for is the one the reader comes back to, as after a click.
-      if (!row.contains(document.activeElement)) row.focus({ preventScroll: true });
+      // A log's line takes no focus; its log does.
+      if (!row.contains(document.activeElement)) (row.closest<HTMLElement>('.records-log-scroller') ?? row).focus({ preventScroll: true });
       // By key it has no point of its own, so it opens at the row.
       const box = event.clientX === 0 && event.clientY === 0 ? row.getBoundingClientRect() : null;
       setMenu({ at, x: box === null ? event.clientX : box.left + LINE, y: box === null ? event.clientY : box.top + Math.min(box.height, LINE) });
@@ -286,14 +296,13 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
     };
   }, [open, panel, recordOf, scope]);
 
-  // A log's line has no focus to show which one it is.
   const log = closes ? undefined : shown?.log;
   const line = found?.index ?? null;
-  const opening = sheet?.opening;
-  useLayoutEffect(() => { log?.mark(line, stepped.current); stepped.current = false; });
-  useLayoutEffect(() => () => {
-    if (opening !== undefined) latest.current.read()?.log?.mark(null, false);
-  }, [opening]);
+  const mark = () => {
+    log?.mark(line, stepped.current);
+    stepped.current = false;
+  };
+  const unmark = useCallback(() => latest.current.read()?.log?.mark(null, false), []);
   const step = (by: number) => {
     const at = shown === null || line === null ? null : recordAt(shown.records, shown.keys, line + by);
     if (at === null) return;
@@ -304,7 +313,7 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
     <>
       {sheet !== null && !closes && (
         <Sheet {...sheet} step={log === undefined || shown === null ? null : { by: step, first: (line ?? 0) <= 0, last: line === null || line >= shown.records.length - 1 }}
-          gone={found === null} panel={panel} layer={layer} place={place} nowMs={nowMs}
+          gone={found === null} panel={panel} layer={layer} inSight={inSight} mark={mark} unmark={unmark} nowMs={nowMs}
           openUrlPort={openUrlPort} giveBack={giveBack} onClose={() => setSheet(null)} />
       )}
       {menu !== null && (
@@ -339,7 +348,7 @@ interface Box {
   top: boolean;
 }
 
-function Sheet({ at, recordType, opening, step, gone, panel, layer, place, nowMs, openUrlPort, giveBack, onClose }: {
+function Sheet({ at, recordType, opening, step, gone, panel, layer, inSight, mark, unmark, nowMs, openUrlPort, giveBack, onClose }: {
   at: ShownRecord;
   recordType: string;
   opening: number;
@@ -348,7 +357,9 @@ function Sheet({ at, recordType, opening, step, gone, panel, layer, place, nowMs
   gone: boolean;
   panel: RefObject<HTMLElement | null>;
   layer: RefObject<HTMLDivElement | null>;
-  place: RefObject<HTMLElement | null>;
+  inSight: () => Element | null;
+  mark: () => void;
+  unmark: () => void;
   nowMs: number;
   openUrlPort: OpenUrlPort;
   giveBack: () => void;
@@ -368,15 +379,18 @@ function Sheet({ at, recordType, opening, step, gone, panel, layer, place, nowMs
     const start = Math.min(Math.max(outer.top, content?.top ?? outer.top), outer.bottom);
     const height = outer.bottom - start;
     const wide = outer.width >= WIDE;
-    const at = rowOf(place.current) !== null ? place.current : element.querySelector('.records-log-line[aria-current]');
-    const line = at?.getBoundingClientRect() ?? null;
+    const line = inSight()?.getBoundingClientRect() ?? null;
     // The sheet takes the half with less of the row in it, or of the first line of one higher than a half.
     const top = !wide && line !== null && line.top + (line.height > height / 2 ? LINE : line.height) / 2 > start + height / 2;
     setBox((before) => {
       const next = { wide, height, top: stays && before !== null ? before.top : top };
       return before?.wide === wide && before.height === height && before.top === next.top ? before : next;
     });
-  }, [panel, place]);
+  }, [inSight, panel]);
+  // A log's line has no focus to show which one it is. It is marked, and scrolled into sight, before the
+  // sheet looks for it.
+  useLayoutEffect(mark);
+  useLayoutEffect(() => unmark, [unmark]);
   useLayoutEffect(() => measure(), [measure, opening]);
   useEffect(() => {
     const element = panel.current;
