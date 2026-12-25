@@ -1300,3 +1300,50 @@ fn a_second_save_changes_the_fingerprint() {
     assert_ne!(after, before);
     assert_eq!(scratch.check(&scratch.repo, &adapter), after);
 }
+
+#[test]
+fn a_link_on_the_way_is_never_followed() {
+    let scratch = Scratch::new();
+    scratch.write("dir/file", "inside\n");
+    scratch.commit("dir");
+    let outside = scratch.path("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "outside\n").unwrap();
+    fs::remove_dir_all(scratch.repo.join("dir")).unwrap();
+    symlink(&outside, scratch.repo.join("dir")).unwrap();
+
+    let adapter = scratch.adapter();
+    let before = scratch.check(&scratch.repo, &adapter);
+    fs::write(outside.join("file"), "changed outside\n").unwrap();
+    assert_eq!(scratch.check(&scratch.repo, &adapter), before);
+
+    // A file that couldn't be opened, were it looked for there.
+    fs::set_permissions(outside.join("file"), fs::Permissions::from_mode(0o000)).unwrap();
+    let changes = scratch.read();
+    assert_eq!(
+        summary(&changes),
+        [("dir", Added, 1, 0), ("dir/file", Deleted, 0, 1)]
+    );
+}
+
+#[test]
+fn a_linked_index_is_not_read() {
+    let scratch = Scratch::new();
+    scratch.write("f", "changed\n");
+    let index = scratch.repo.join(".git/index");
+    let elsewhere = scratch.path("elsewhere");
+    fs::rename(&index, &elsewhere).unwrap();
+    symlink(&elsewhere, &index).unwrap();
+
+    let refused = Err(ChangesError::Failed {
+        command: "index",
+        status: None,
+    });
+    assert_eq!(scratch.read_base("HEAD"), refused);
+    let folder = scratch.repo.to_str().unwrap();
+    assert!(scratch
+        .adapter()
+        .check(folder, None, &Cancel::default())
+        .is_err());
+    assert_eq!(scratch.private_folders(), 0);
+}

@@ -280,7 +280,7 @@ impl GitLocalChanges {
             "--show-object-format",
             "--show-prefix",
         ]);
-        command.args(["--git-path", "index", "--git-path", "objects"]);
+        command.args(["--absolute-git-dir", "--git-path", "objects"]);
         for (name, _) in UNDER_WAY {
             command.args(["--git-path", name]);
         }
@@ -295,7 +295,7 @@ impl GitLocalChanges {
             .split(|byte| *byte == b'\n')
             .collect();
         // A folder name may hold a newline: then the lines aren't the ones asked for.
-        let [top, format, prefix, index, objects, ref states @ ..] = lines[..] else {
+        let [top, format, prefix, git_dir, objects, ref states @ ..] = lines[..] else {
             return Err(failed("rev-parse", None));
         };
         let empty = EMPTY.iter().find(|(name, ..)| name.as_bytes() == format);
@@ -303,7 +303,9 @@ impl GitLocalChanges {
         let (Some(&(_, empty_tree, empty_blob)), Ok(states)) = (empty, states) else {
             return Err(failed("rev-parse", None));
         };
-        let top = PathBuf::from(os(top));
+        // Without links, so that opening through one can be refused.
+        let real = |path| fs::canonicalize(os(path)).map_err(|_| failed("rev-parse", None));
+        let top = real(top)?;
         if !holds(&top, &folder) {
             return Err(ChangesError::NoRepository);
         }
@@ -312,7 +314,7 @@ impl GitLocalChanges {
             folder,
             top,
             prefix: prefix.to_vec(),
-            index: PathBuf::from(os(index)),
+            index: real(git_dir)?.join("index"),
             objects: program::quoted(objects),
             states,
             empty_tree,
@@ -386,6 +388,10 @@ impl GitLocalChanges {
         limit: &Limit<'_>,
     ) -> Result<Look, ChangesError> {
         let (repository, partial) = self.open(folder, limit)?;
+        // Git would follow a link there, or wait on a pipe.
+        if fs::symlink_metadata(&repository.index).is_ok_and(|index| !index.is_file()) {
+            return Err(failed("index", None));
+        }
         let (base_name, other) = self.base(&repository, base, limit)?;
         let private = PrivateFolder::new(&self.indexes).map_err(|_| failed("status", None))?;
         let objects = private.objects();
@@ -453,10 +459,7 @@ impl GitLocalChanges {
             .take(parse::FILES_MAX)
         {
             limit.check().map_err(|halt| halted("status", halt))?;
-            hash_stat(
-                &mut hash,
-                fs::symlink_metadata(repository.top.join(os(path))),
-            );
+            hash_stat(&mut hash, index::metadata(&repository.top, path));
         }
         let fingerprint = Fingerprint(ContentHash(hash.finalize().into()).to_hex());
         Ok(Look {

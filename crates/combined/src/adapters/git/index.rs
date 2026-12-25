@@ -1,8 +1,8 @@
 //! The private folder of one check or read: where git's new objects go, and the copy of the
 //! index a read works on. The daemon's own file work is bounded as git is: only regular files
-//! are read, and no open waits.
+//! are read, no open waits, and no link a repository holds is followed.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,12 @@ use super::program::os;
 
 const INDEX_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const CHUNK: usize = 1024 * 1024;
+/// Refuses to open through a link: on macOS in any part of the path, elsewhere in its last,
+/// with the parts before it walked by [`reach`].
+#[cfg(target_os = "macos")]
+const UNLINKED: i32 = libc::O_NOFOLLOW_ANY;
+#[cfg(not(target_os = "macos"))]
+const UNLINKED: i32 = libc::O_NOFOLLOW;
 
 /// Makes `root` empty and only the daemon's: what an earlier daemon left goes.
 pub(super) fn clear(root: &Path) -> io::Result<()> {
@@ -47,9 +53,9 @@ impl PrivateFolder {
     }
 
     /// Copies the repository's index, if it has one, with its modified time: git decides by it
-    /// whether to look into a file saved in the same instant.
+    /// whether to look into a file saved in the same instant. A link there isn't followed.
     pub fn copy_index(&self, source: &Path, limit: &Limit<'_>) -> Result<(), Halt> {
-        let mut from = match open(source, 0) {
+        let mut from = match open(source, UNLINKED) {
             Ok(from) => from,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(_) => return Err(Halt::Broken),
@@ -96,6 +102,63 @@ fn open(path: &Path, flags: i32) -> io::Result<File> {
         .open(path)
 }
 
+/// A path git listed, reached from the top folder. `folder` holds open what `path` goes
+/// through.
+struct Reached {
+    path: PathBuf,
+    _folder: Option<File>,
+}
+
+/// Steps from `top` to the folder of `path`, opening each from the one before it, so that none
+/// can be a link, also one put there meanwhile.
+#[cfg(target_os = "linux")]
+fn reach(top: &Path, path: &[u8]) -> io::Result<Reached> {
+    use std::os::fd::AsRawFd;
+
+    let through = |folder: &File| PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+    let step = |folder: &Path, flags: i32| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | flags)
+            .open(folder)
+    };
+    let mut names = path.split(|byte| *byte == b'/');
+    let name = names.next_back().unwrap_or_default();
+    let mut folder = step(top, 0)?;
+    for part in names {
+        folder = step(&through(&folder).join(os(part)), libc::O_NOFOLLOW)?;
+    }
+    Ok(Reached {
+        path: through(&folder).join(os(name)),
+        _folder: Some(folder),
+    })
+}
+
+/// Looks at each folder from `top` to the one of `path`. macOS has no way to a file from an
+/// open folder, so only an open of the path itself is safe from a link put there meanwhile.
+#[cfg(not(target_os = "linux"))]
+fn reach(top: &Path, path: &[u8]) -> io::Result<Reached> {
+    let mut folder = top.to_path_buf();
+    let mut names = path.split(|byte| *byte == b'/');
+    let name = names.next_back().unwrap_or_default();
+    for part in names {
+        folder.push(os(part));
+        if !fs::symlink_metadata(&folder)?.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+    }
+    folder.push(os(name));
+    Ok(Reached {
+        path: folder,
+        _folder: None,
+    })
+}
+
+/// What `lstat` says of a path git listed. Behind a link there is nothing, as git sees it.
+pub(super) fn metadata(top: &Path, path: &[u8]) -> io::Result<Metadata> {
+    fs::symlink_metadata(reach(top, path)?.path)
+}
+
 /// What the daemon finds at a path git listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Found {
@@ -110,9 +173,12 @@ pub(super) enum Found {
 
 /// Looks at `path`, given from `top` in git's bytes, without following a link.
 pub(super) fn look(top: &Path, path: &[u8]) -> Found {
-    let path = top.join(os(path));
-    let about = match fs::symlink_metadata(&path) {
-        Ok(about) => about,
+    let looked = reach(top, path).and_then(|reached| {
+        let about = fs::symlink_metadata(&reached.path)?;
+        Ok((reached, about))
+    });
+    let (reached, about) = match looked {
+        Ok(looked) => looked,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Found::Gone
         }
@@ -127,7 +193,7 @@ pub(super) fn look(top: &Path, path: &[u8]) -> Found {
     if !about.is_file() {
         return Found::Unreadable;
     }
-    let opened = open(&path, libc::O_NOFOLLOW).and_then(|file| file.metadata());
+    let opened = open(&reached.path, UNLINKED).and_then(|file| file.metadata());
     match opened {
         Ok(about) if about.is_file() => {
             let runs = std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o111 != 0;
