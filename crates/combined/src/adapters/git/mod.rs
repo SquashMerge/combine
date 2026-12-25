@@ -38,7 +38,7 @@ const READ_LIMIT: Duration = Duration::from_secs(30);
 const ANSWER_MAX: usize = 1024 * 1024;
 /// The most bytes of new files one read takes: git hashes each one whole, also one it shows as
 /// binary, and must do so within its limit.
-const NEW_BYTES_MAX: u64 = 512 * 1024 * 1024;
+const NEW_BYTES_MAX: u64 = 256 * 1024 * 1024;
 /// The automatic base is the first of these there is.
 const AUTOMATIC: [&str; 5] = [
     "refs/remotes/origin/HEAD",
@@ -337,8 +337,10 @@ impl GitLocalChanges {
                 _ => true,
             },
         };
+        // A bare repository is none, also one inside another's folder.
         let holder = folder
             .ancestors()
+            .take_while(|holder| !is_bare(holder))
             .find(|holder| holder.join(".git").symlink_metadata().is_ok());
         match holder {
             Some(holder) if !owns(holder) || !owns(&holder.join(".git")) => {
@@ -673,6 +675,11 @@ fn old_git(needs: &'static str, (major, minor): (u32, u32)) -> ChangesError {
 fn holds_repository(folder: &Path, dot_git: &Path) -> bool {
     !folder.starts_with(dot_git)
         && (dot_git.is_file() || dot_git.join("HEAD").symlink_metadata().is_ok())
+}
+
+/// Whether `folder` looks like a repository with no working tree of its own.
+fn is_bare(folder: &Path) -> bool {
+    folder.join("HEAD").is_file() && folder.join("objects").is_dir()
 }
 
 /// Whether `top` is `folder` or a folder that holds it, whatever path leads to either.

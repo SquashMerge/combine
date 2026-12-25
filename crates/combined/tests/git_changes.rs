@@ -734,7 +734,9 @@ fn what_cannot_be_read_is_said() {
         "[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = /bin/false\n",
     )
     .unwrap();
-    for folder in [&plain, &bare, &dressed, &scratch.repo.join(".git")] {
+    let inner = scratch.repo.join("inner.git");
+    scratch.git(&["init", "-q", "--bare", inner.to_str().unwrap()]);
+    for folder in [&plain, &bare, &dressed, &scratch.repo.join(".git"), &inner] {
         assert_eq!(
             scratch.read_folder(folder, ""),
             Err(ChangesError::NoRepository),
@@ -1356,8 +1358,8 @@ fn big_new_files_are_left_out_and_counted() {
         file.set_len(mebibytes * 1024 * 1024).unwrap();
     };
     // Sparse, so they take no disk. Together the first two pass the limit on the sum.
-    sized("a", 300);
-    sized("b", 300);
+    sized("a", 200);
+    sized("b", 200);
     sized("huge", 2048);
     scratch.write("small", "s\n");
 
