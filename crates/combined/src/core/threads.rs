@@ -992,7 +992,24 @@ pub fn take_prompt(thread: &mut Thread, title: &str, max_bytes: usize) -> Option
     if sends.is_empty() {
         return None;
     }
-    for (id, index) in &sends {
+    mark_sending(thread, &sends);
+    Some(Batch { sends, prompt })
+}
+
+/// The same for the thread of a Start: its prompt is the queued text alone.
+pub fn take_start(thread: &mut Thread) -> Option<Batch> {
+    let (.., position, index) = waiting(thread).min()?;
+    let request = &thread.requests[position];
+    let Some(ThreadMessage::User { text, .. }) = request.messages.get(index) else {
+        return None;
+    };
+    let (prompt, sends) = (text.clone(), vec![(request.id, index)]);
+    mark_sending(thread, &sends);
+    Some(Batch { sends, prompt })
+}
+
+fn mark_sending(thread: &mut Thread, sends: &[(u64, usize)]) {
+    for (id, index) in sends {
         let message = thread
             .requests
             .iter_mut()
@@ -1002,7 +1019,6 @@ pub fn take_prompt(thread: &mut Thread, title: &str, max_bytes: usize) -> Option
             *delivery = Delivery::Sending;
         }
     }
-    Some(Batch { sends, prompt })
 }
 
 /// An agent's text as it is kept: control characters other than line feed and tab are spaces.

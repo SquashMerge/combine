@@ -14,6 +14,8 @@ const DONE: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"typ
 const REOPEN: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"reopen"}}"#;
 const SET: &str = r#"{"type":"item_set","request":7,"item":41}"#;
 const EMPTY: &str = r#"{"type":"tracker","items":[]}"#;
+/// The list doesn't fit a frame.
+const UNSENT: &str = r#"{"type":"tracker","items":null}"#;
 const LIST: &str = r#"{"type":"tracker","items":[{"id":41,"space":"/work","title":"Split the tests","status":"todo","detail":"Why","links":[{"url":"https://example.com/1"}],"owner":{"terminal":"hc:t8","app":"codex","presence":"other_program"},"written_ms":1,"checked_ms":2,"status_ms":1,"done_by":null,"start":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":"other_program","requests":[],"other_app":"claude-code","drafts":[]}},{"id":42,"space":"/work","title":"Pick a name","status":"done","detail":null,"links":[],"owner":null,"written_ms":1,"checked_ms":1,"status_ms":3,"done_by":"user","start":null}]}"#;
 
 fn list() -> DaemonMessage {
@@ -59,7 +61,7 @@ fn list() -> DaemonMessage {
         ..first.clone()
     };
     DaemonMessage::Tracker(Tracker {
-        items: vec![first, second],
+        items: Some(vec![first, second]),
     })
 }
 
@@ -89,10 +91,14 @@ fn the_daemon_messages_round_trip() {
         request: RequestId(7),
         item: 41,
     });
-    let empty = DaemonMessage::Tracker(Tracker { items: Vec::new() });
+    let empty = DaemonMessage::Tracker(Tracker {
+        items: Some(Vec::new()),
+    });
+    let unsent = DaemonMessage::Tracker(Tracker { items: None });
     for (json, message, tag) in [
         (SET, set, "item_set"),
         (EMPTY, empty, "tracker"),
+        (UNSENT, unsent, "tracker"),
         (LIST, list(), "tracker"),
     ] {
         assert_eq!(message.encode().unwrap(), control_frame(json));
@@ -132,7 +138,7 @@ fn an_oversized_list_is_refused() {
     let DaemonMessage::Tracker(mut tracker) = list() else {
         unreachable!()
     };
-    tracker.items[0].title = "x".repeat(MAX_FRAME_LEN as usize);
+    tracker.items.as_mut().unwrap()[0].title = "x".repeat(MAX_FRAME_LEN as usize);
     let refused = DaemonMessage::Tracker(tracker).encode();
     assert!(matches!(refused, Err(EncodeError::FrameTooLarge { .. })));
 }

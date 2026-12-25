@@ -21,8 +21,9 @@ pub const DONE_ITEMS_MAX: usize = 50;
 pub const DONE_ITEM_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// All items, encoded. The list is sent whole in a frame of 1 MiB; the rest is for what is
 /// computed for each item and for a Start that waits.
-pub const TRACKER_MAX_BYTES: usize = 850 * 1024;
+pub const TRACKER_MAX_BYTES: usize = 800 * 1024;
 const VERSION: u32 = 1;
+const START_THREAD: &str = ".item/";
 
 /// The items of every space of the host. A refused call changes no item, except that done ones
 /// past their time are dropped by any call.
@@ -327,6 +328,24 @@ impl Tracker {
             self.revision += 1;
         }
     }
+}
+
+/// What a Start types, all of it: nothing an agent wrote.
+pub fn start_text(item: u64) -> String {
+    format!(
+        "start item {item} (the user pressed Start in the Combine Tracker: read it with \
+         tracker_list, then keep its status right with tracker_update)"
+    )
+}
+
+/// The panel ID a Start's request thread is kept under. No panel's ID starts with a dot.
+pub fn start_thread_id(item: u64) -> String {
+    format!("{START_THREAD}{item}")
+}
+
+/// The item whose Start is kept under this panel ID, if it is one.
+pub fn started_item(panel: &str) -> Option<u64> {
+    panel.strip_prefix(START_THREAD)?.parse().ok()
 }
 
 fn set_status(item: &mut TrackerItem, status: ItemStatus, by: DoneBy, now_ms: u64) {

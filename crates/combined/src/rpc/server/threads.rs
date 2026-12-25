@@ -1,6 +1,7 @@
 //! The request threads of panels: the client's sends, the typing of queued messages, their
 //! outcomes and the pushes. What a thread may do is `core::threads`; a send takes the
-//! terminal's send slot, as `send_prompt` does.
+//! terminal's send slot, as `send_prompt` does. The Start of a tracker item is a thread too, under
+//! an ID no panel can have; it reaches clients inside its item.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,16 +18,17 @@ use super::{ConnectionId, Server};
 use crate::core::{
     add_draft, add_request, answer_question, close_request, comment_sent, edit_draft, finish_send,
     hold, keyed, oldest_queued, other_program, release, remove, respond, restore_thread,
-    rewrite_draft, send_drafts, sent_differs, take_prompt, DeliveryFacts, DeliveryView, Hold,
-    HoldFacts, Keyed, PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket,
-    ThreadRefusal, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    rewrite_draft, send_drafts, sent_differs, start_text, start_thread_id, started_item,
+    take_prompt, take_start, DeliveryFacts, DeliveryView, Hold, HoldFacts, Keyed, PanelApiError,
+    PromptStart, Responded, Response, SendOutcome, SendTicket, ThreadRefusal, HELD_MAX_AGE_MS,
+    HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
     AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, Only,
     PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
     RequestOrigin, RequestPhase, Said, SpaceId, Subject, TermState, Thread, ThreadAgent,
-    ThreadMessage,
+    ThreadMessage, TrackerItem,
 };
 use crate::ports::{BackendError, BackendResult, NoThreadStore, PromptOutcome, ThreadStore};
 
@@ -34,7 +36,7 @@ use crate::ports::{BackendError, BackendResult, NoThreadStore, PromptOutcome, Th
 pub(super) type ThreadKey = (SpaceId, String);
 
 /// Why a client's send or action is refused.
-type Refusal = (ErrorCode, String);
+pub(super) type Refusal = (ErrorCode, String);
 
 /// One prompt of a thread whose send is running.
 struct ThreadSend {
@@ -118,6 +120,7 @@ impl Server {
         // First: a workspace panel may already hold the ID of an ended scratch panel.
         self.drop_left_over();
         let idle = self.panel_lane_idle();
+        self.drop_withdrawn_starts();
         if idle {
             self.hide_gone_threads();
         }
@@ -158,10 +161,30 @@ impl Server {
             if before != now_held {
                 self.thread_changed(&key);
             }
-            if idle && now_held.is_none() {
+            // The panels may be behind while their files are read; the items never are.
+            let current = idle || started_item(&key.1).is_some();
+            if current && now_held.is_none() {
                 self.send_thread(&key);
                 view = self.delivery.view();
             }
+        }
+    }
+
+    /// Deletes each Start whose item isn't there for it any more. The items are never behind, as
+    /// the panels are while their files are read, and none comes back.
+    fn drop_withdrawn_starts(&mut self) {
+        let gone: Vec<ThreadKey> = self
+            .threads
+            .threads
+            .iter()
+            .filter(|(key, thread)| {
+                started_item(&key.1).is_some()
+                    && self.thread_presence(key, thread) == PanelPresence::Gone
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in gone {
+            self.drop_thread(&key);
         }
     }
 
@@ -174,6 +197,9 @@ impl Server {
         // Those with nothing but a binding go first when there are too many, then the oldest.
         let mut hidden = Vec::new();
         for (key, thread) in &self.threads.threads {
+            if started_item(&key.1).is_some() {
+                continue;
+            }
             let empty = thread.requests.is_empty() && thread.drafts.is_empty();
             match (self.panels.presence(&key.0, &key.1), thread.hidden_ms) {
                 (PanelPresence::Shown, Some(_)) => moved.push((key.clone(), None)),
@@ -246,11 +272,29 @@ impl Server {
         !self.ever_watched.contains(space) && !self.unwatched.contains_key(space)
     }
 
+    /// Whether what the thread is about is there. An item is while the thread's agent can still
+    /// be told to start it, also in a space at rest: the terminal list covers every space.
+    fn thread_presence(&self, key: &ThreadKey, thread: &Thread) -> PanelPresence {
+        let (space, panel) = key;
+        match started_item(panel) {
+            Some(item)
+                if self
+                    .tracker
+                    .awaits_start(space, item, thread.agent.as_ref()) =>
+            {
+                PanelPresence::Shown
+            }
+            Some(_) => PanelPresence::Gone,
+            None => self.panels.presence(space, panel),
+        }
+    }
+
     fn thread_hold(&self, key: &ThreadKey, view: &DeliveryView) -> Option<Hold> {
         let thread = self.threads.threads.get(key)?;
-        let (space, panel) = key;
-        let presence = match self.panels.presence(space, panel) {
-            PanelPresence::Shown if self.at_rest(space) => PanelPresence::Away,
+        let presence = match self.thread_presence(key, thread) {
+            PanelPresence::Shown if started_item(&key.1).is_none() && self.at_rest(&key.0) => {
+                PanelPresence::Away
+            }
             presence => presence,
         };
         let terminal = thread.agent.as_ref().map(|agent| &agent.terminal);
@@ -344,14 +388,18 @@ impl Server {
         let Some(status) = self.terminals.terminal_agent(&terminal).cloned() else {
             return;
         };
-        let title = self
-            .panels
-            .get(&key.0, &key.1)
-            .ok()
-            .and_then(|(view, _)| view.file.title)
-            .unwrap_or_else(|| key.1.clone());
-        let limit = self.delivery.limits().prompt_max_bytes;
-        let Some(batch) = take_prompt(&mut next, &title, limit) else {
+        let batch = if started_item(&key.1).is_some() {
+            take_start(&mut next)
+        } else {
+            let title = self
+                .panels
+                .get(&key.0, &key.1)
+                .ok()
+                .and_then(|(view, _)| view.file.title)
+                .unwrap_or_else(|| key.1.clone());
+            take_prompt(&mut next, &title, self.delivery.limits().prompt_max_bytes)
+        };
+        let Some(batch) = batch else {
             return;
         };
         let facts = DeliveryFacts {
@@ -491,7 +539,9 @@ impl Server {
         args: RespondArgs,
     ) -> Result<Responded, RespondError> {
         let key = (space, args.panel);
-        if self.hidden(&key) && self.panels.presence(&key.0, &key.1) != PanelPresence::Shown {
+        let away =
+            self.hidden(&key) && self.panels.presence(&key.0, &key.1) != PanelPresence::Shown;
+        if away || check_panel_id(&key).is_err() {
             return Err(RespondError::Panel(PanelApiError::UnknownPanel {
                 id: key.1,
             }));
@@ -554,6 +604,10 @@ impl Server {
     }
 
     fn thread_changed(&mut self, key: &ThreadKey) {
+        if started_item(&key.1).is_some() {
+            self.tracker.raise();
+            return;
+        }
         let layouts = &self.layouts;
         for (conn, state) in &mut self.conns {
             if layouts.watched(*conn) == Some(&key.0) {
@@ -568,7 +622,9 @@ impl Server {
             .threads
             .threads
             .iter()
-            .filter(|(key, thread)| key.0 == *space && thread.hidden_ms.is_none())
+            .filter(|(key, thread)| {
+                key.0 == *space && thread.hidden_ms.is_none() && started_item(&key.1).is_none()
+            })
             .map(|(key, _)| key.clone())
             .collect();
         if let Some(state) = self.conns.get_mut(&conn) {
@@ -660,6 +716,7 @@ impl Server {
         named: Option<String>,
     ) -> Result<Taken, Refusal> {
         self.check_watched(conn, &key.0)?;
+        check_panel_id(key)?;
         self.check_shown(key)?;
         let named = match reply_to {
             Some(_) => None,
@@ -708,6 +765,7 @@ impl Server {
         named: Option<String>,
     ) -> Result<Taken, Refusal> {
         self.check_watched(conn, &key.0)?;
+        check_panel_id(key)?;
         self.check_shown(key)?;
         let mut thread = self.thread_or_new(key);
         let now = self.wall.now_unix_ms();
@@ -760,6 +818,7 @@ impl Server {
         action: ThreadAction,
     ) -> Result<(), Refusal> {
         self.check_watched(conn, &key.0)?;
+        check_panel_id(key)?;
         let now = self.wall.now_unix_ms();
         let thread = match action {
             ThreadAction::Send { requests, terminal } => {
@@ -832,7 +891,11 @@ impl Server {
     }
 
     /// The agent of a terminal a send names, which must take a typed prompt.
-    fn thread_agent(&self, space: &SpaceId, terminal: TermId) -> Result<ThreadAgent, Refusal> {
+    pub(super) fn thread_agent(
+        &self,
+        space: &SpaceId,
+        terminal: TermId,
+    ) -> Result<ThreadAgent, Refusal> {
         if self.terminals.space_of_terminal(&terminal).as_ref() != Some(space) {
             return Err((
                 ErrorCode::UnknownTerminal,
@@ -867,6 +930,57 @@ impl Server {
             app: app.unwrap_or_default().to_owned(),
             terminal,
         })
+    }
+
+    /// The user pressed Start on an item whose owner is `agent`. A press while the last one
+    /// waits or is being typed changes nothing, except that one a day old counts as new.
+    pub(super) fn press_start(
+        &mut self,
+        item: u64,
+        space: &SpaceId,
+        agent: ThreadAgent,
+    ) -> Result<(), Refusal> {
+        let key = (space.clone(), start_thread_id(item));
+        let mut thread = self.thread_or_new(&key);
+        let now = self.wall.now_unix_ms();
+        let terminal = agent.terminal.clone();
+        match thread.requests.first().map(|request| request.id) {
+            None => {
+                let id = self.driver.core_mut().take_id();
+                add_request(&mut thread, id, &start_text(item), Some(agent), None, now)
+                    .map_err(refused)?;
+            }
+            Some(id) => {
+                let waiting = oldest_queued(&thread)
+                    .is_some_and(|queued| now.saturating_sub(queued) < HELD_MAX_AGE_MS);
+                if waiting {
+                    return Ok(());
+                }
+                // It leaves a line that is being typed alone.
+                release(&mut thread, &[id], agent, now).map_err(refused)?;
+            }
+        }
+        self.threads.held.remove(&terminal);
+        self.keep_thread(thread);
+        Ok(())
+    }
+
+    /// The user withdraws a Start. What was typed stays typed.
+    pub(super) fn drop_start(&mut self, item: u64, space: &SpaceId) {
+        self.drop_thread(&(space.clone(), start_thread_id(item)));
+    }
+
+    /// An item's Start as clients see it.
+    pub(super) fn start_message(
+        &self,
+        item: &TrackerItem,
+        view: &DeliveryView,
+        instance: &str,
+    ) -> Option<wire::PanelThread> {
+        let key = (item.space.clone(), start_thread_id(item.id));
+        let thread = self.threads.threads.get(&key)?;
+        let hold = self.thread_hold(&key, view);
+        Some(wire_thread(thread, hold, self.other_app(thread), instance))
     }
 
     fn answer_thread_call(
@@ -912,6 +1026,18 @@ impl Taken {
     }
 }
 
+/// An ID with a dot first isn't a panel's: the threads of Starts are out of reach of what acts on
+/// panels.
+fn check_panel_id(key: &ThreadKey) -> Result<(), Refusal> {
+    if key.1.starts_with('.') {
+        return Err((
+            ErrorCode::UnknownPanel,
+            format!("the space has no panel {}", key.1),
+        ));
+    }
+    Ok(())
+}
+
 /// The key a client gives a new comment or request.
 fn client_key(key: Option<String>) -> Result<String, Refusal> {
     match key {
@@ -928,7 +1054,7 @@ fn refused(refusal: ThreadRefusal) -> Refusal {
 }
 
 /// The thread as clients see it: an agent of another backend instance isn't named.
-fn wire_thread(
+pub(super) fn wire_thread(
     thread: &Thread,
     hold: Option<Hold>,
     other_app: Option<String>,

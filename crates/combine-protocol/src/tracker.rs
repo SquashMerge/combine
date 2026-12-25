@@ -9,8 +9,10 @@ use crate::{PanelThread, RequestId, TermId};
 /// `terminals` answer when there is something to tell, then at each change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tracker {
-    /// In the order they were added.
-    pub items: Vec<TrackerItem>,
+    /// In the order they were added. `null` when they don't fit one frame, so that a client never
+    /// takes a list it can't be sent for an empty one.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub items: Option<Vec<TrackerItem>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

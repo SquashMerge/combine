@@ -146,7 +146,7 @@ impl Window {
     fn next(&mut self) -> DaemonMessage {
         let message = self.client.recv();
         if let DaemonMessage::Tracker(tracker) = &message {
-            self.items = Some(tracker.items.clone());
+            self.items = tracker.items.clone();
         }
         message
     }
@@ -275,7 +275,7 @@ fn a_busy_window_gets_the_newest_list() {
     let mut lists = Vec::new();
     while let Ok(Some(message)) = read_message::<DaemonMessage, _>(&mut busy) {
         if let DaemonMessage::Tracker(tracker) = message {
-            lists.push(tracker.items[40].title.clone());
+            lists.push(tracker.items.unwrap()[40].title.clone());
         }
     }
     // One was being written and one was ready behind it; then comes the newest.
@@ -325,7 +325,7 @@ fn a_refused_action_says_why() {
     let id = add(&server, "One");
     let mut window = Window::open(&server.socket);
     let invalid = |why: &str| Err((ErrorCode::InvalidRequest, why.to_owned()));
-    for action in [ItemAction::Done, ItemAction::Reopen] {
+    for action in [ItemAction::Done, ItemAction::Reopen, ItemAction::DropStart] {
         assert_eq!(
             window.act(id + 1, action),
             invalid("That item isn't on the list any more")
@@ -339,11 +339,6 @@ fn a_refused_action_says_why() {
         window.act(id, ItemAction::Reopen),
         invalid("This space already has 50 open items; finish or remove some first")
     );
-    let terminal = TermId("fake:1".to_owned());
-    for action in [ItemAction::Start { terminal }, ItemAction::DropStart] {
-        let (code, _) = window.act(id, action).unwrap_err();
-        assert_eq!(code, ErrorCode::NotSupported);
-    }
 
     // One that isn't sent the list can't act on it.
     let mut blind = Window::connect(&server.socket);

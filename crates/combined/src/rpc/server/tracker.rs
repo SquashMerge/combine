@@ -1,5 +1,6 @@
 //! The Tracker on the server: what agents and the user do to its items, whether their owners are
-//! there, and the list every client is sent. What may happen to an item is `core::tracker`.
+//! there, and the list every client is sent. What may happen to an item is `core::tracker`; a Start
+//! is a request thread (`threads`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use combine_protocol::{
     self as wire, ActOnItem, DaemonMessage, ErrorCode, ErrorMessage, ItemAction, ItemSet, TermId,
 };
 
+use super::threads::Refusal;
 use super::{ConnState, ConnectionId, Server};
 use crate::core::{other_program, ItemCall, TerminalList, Tracker, TrackerCall, TrackerRefusal};
 use crate::model::{DoneBy, ItemLink, ItemStatus, SpaceId, TermState, ThreadAgent, TrackerItem};
@@ -47,6 +49,27 @@ impl KeptTracker {
         self.tracker.revision()
     }
 
+    /// Something a client sees of an item changed that isn't kept with it.
+    pub(super) fn raise(&mut self) {
+        self.tracker.raise();
+    }
+
+    /// Whether the item still waits for `agent`, its owner, to be told to start it.
+    pub(super) fn awaits_start(
+        &self,
+        space: &SpaceId,
+        id: u64,
+        agent: Option<&ThreadAgent>,
+    ) -> bool {
+        self.tracker.items().iter().any(|item| {
+            item.id == id
+                && item.space == *space
+                && item.status == ItemStatus::Todo
+                && item.owner.is_some()
+                && item.owner.as_ref() == agent
+        })
+    }
+
     /// Lets the store go, which waits for its last write.
     pub(super) fn close(&mut self) {
         self.store = Arc::new(NoTrackerStore);
@@ -83,7 +106,7 @@ impl Server {
             .collect();
         if self.tracker.presence != now {
             self.tracker.presence = now;
-            self.tracker.tracker.raise();
+            self.tracker.raise();
         }
     }
 
@@ -98,11 +121,14 @@ impl Server {
             })
             .then(|| {
                 let kept = &self.tracker;
-                let items = kept.tracker.items().iter();
+                let view = self.delivery.view();
+                let instance = self.backend_instance();
+                let items = kept.tracker.items().iter().map(|item| {
+                    let start = self.start_message(item, &view, &instance);
+                    wire_item(item, kept.presence.get(&item.id).copied(), start)
+                });
                 DaemonMessage::Tracker(wire::Tracker {
-                    items: items
-                        .map(|item| wire_item(item, kept.presence.get(&item.id).copied(), None))
-                        .collect(),
+                    items: Some(items.collect()),
                 })
             })
     }
@@ -153,13 +179,6 @@ impl Server {
         } = message;
         let watching = self.conns.get(&conn).is_some_and(|state| state.watching);
         let now_ms = self.wall.now_unix_ms();
-        let refused = |refusal: TrackerRefusal| {
-            let why = match refusal {
-                TrackerRefusal::UnknownItem(_) => "That item isn't on the list any more".to_owned(),
-                other => other.to_string(),
-            };
-            (ErrorCode::InvalidRequest, why)
-        };
         let done = match action {
             _ if !watching => Err((
                 ErrorCode::InvalidRequest,
@@ -168,18 +187,20 @@ impl Server {
             ItemAction::Done => self
                 .tracker
                 .change(|tracker| tracker.finish(item, now_ms))
+                .map(drop)
                 .map_err(refused),
             ItemAction::Reopen => self
                 .tracker
                 .change(|tracker| tracker.reopen(item, now_ms))
+                .map(drop)
                 .map_err(refused),
-            ItemAction::Start { .. } | ItemAction::DropStart => Err((
-                ErrorCode::NotSupported,
-                "This host can't start items yet".to_owned(),
-            )),
+            ItemAction::Start { terminal } => self.start_item(item, terminal),
+            ItemAction::DropStart => self
+                .listed(item)
+                .map(|known| self.drop_start(item, &known.space)),
         };
         let answer = match done {
-            Ok(_) => DaemonMessage::ItemSet(ItemSet { request, item }),
+            Ok(()) => DaemonMessage::ItemSet(ItemSet { request, item }),
             Err((code, message)) => DaemonMessage::Error(ErrorMessage {
                 code,
                 message,
@@ -189,6 +210,42 @@ impl Server {
         };
         self.queue_terminal_out(conn, answer);
     }
+
+    fn listed(&self, id: u64) -> Result<TrackerItem, Refusal> {
+        let mut items = self.tracker.tracker.items().iter();
+        items
+            .find(|item| item.id == id)
+            .cloned()
+            .ok_or_else(|| refused(TrackerRefusal::UnknownItem(id)))
+    }
+
+    /// Only the owner is told, and only while it is the agent the user saw in `terminal`.
+    fn start_item(&mut self, id: u64, terminal: TermId) -> Result<(), Refusal> {
+        let item = self.listed(id)?;
+        let refused = |why: &str| (ErrorCode::InvalidRequest, why.to_owned());
+        if item.status != ItemStatus::Todo {
+            return Err(refused("The item isn't a to-do any more"));
+        }
+        let changed = || refused("The item's agent has changed");
+        let owner = item
+            .owner
+            .filter(|owner| owner.terminal == terminal)
+            .ok_or_else(changed)?;
+        let agent = self.thread_agent(&item.space, terminal)?;
+        if agent != owner {
+            return Err(changed());
+        }
+        self.press_start(id, &item.space, owner)
+    }
+}
+
+/// A refusal in words for the user.
+fn refused(refusal: TrackerRefusal) -> Refusal {
+    let why = match refusal {
+        TrackerRefusal::UnknownItem(_) => "That item isn't on the list any more".to_owned(),
+        other => other.to_string(),
+    };
+    (ErrorCode::InvalidRequest, why)
 }
 
 fn presence(
@@ -259,25 +316,31 @@ fn wire_item(
 
 #[cfg(test)]
 mod tests {
+    use super::super::threads::wire_thread;
     use super::*;
-    use crate::core::{encode_items, DONE_ITEMS_MAX, OPEN_ITEMS_HOST_MAX, TRACKER_MAX_BYTES};
-    use crate::model::{ItemDone, APP_MAX_BYTES};
+    use crate::core::{
+        add_request, encode_items, start_text, start_thread_id, take_start, Hold, DONE_ITEMS_MAX,
+        OPEN_ITEMS_HOST_MAX, TRACKER_MAX_BYTES,
+    };
+    use crate::model::{ItemDone, Thread, APP_MAX_BYTES};
     use combine_protocol::{WireMessage as _, MAX_FRAME_LEN};
 
-    /// The longest line a Start types is under this.
-    const START_TEXT: usize = 200;
-
-    /// As full as the store may be, with every item's owner elsewhere and a Start on each open
-    /// one, the list still fits a frame. An oversized one would never reach a client.
+    /// As full as the store may be of items without an owner, when each then gets one, which isn't
+    /// measured, and each open one a Start: the list still fits a frame.
     #[test]
     fn the_fullest_list_fits_a_frame() {
         let app = "a".repeat(APP_MAX_BYTES);
-        let terminal = TermId("t".repeat(128));
+        let owner = ThreadAgent {
+            instance: String::new(),
+            terminal: TermId("t".repeat(128)),
+            app: app.clone(),
+        };
+        let space = SpaceId("/p".to_owned());
         let item = |at: usize| {
             let done = at >= OPEN_ITEMS_HOST_MAX;
             TrackerItem {
                 id: u64::MAX,
-                space: SpaceId("/p".to_owned()),
+                space: space.clone(),
                 title: "t".to_owned(),
                 status: if done {
                     ItemStatus::Done
@@ -287,11 +350,7 @@ mod tests {
                 detail: None,
                 links: Vec::new(),
                 key: None,
-                owner: Some(ThreadAgent {
-                    instance: String::new(),
-                    terminal: terminal.clone(),
-                    app: app.clone(),
-                }),
+                owner: None,
                 written_ms: u64::MAX,
                 checked_ms: u64::MAX,
                 status_ms: u64::MAX,
@@ -309,39 +368,29 @@ mod tests {
         items[0].title = "t".repeat(left + 1);
         assert_eq!(encode_items(&items).len(), TRACKER_MAX_BYTES);
 
-        let start = || wire::PanelThread {
-            agent: Some(wire::ThreadAgent {
-                terminal: terminal.clone(),
-                app: app.clone(),
-            }),
-            hold: Some(wire::ThreadHold::PanelUnavailable),
-            requests: vec![wire::ThreadRequest {
-                id: u64::MAX,
-                origin: wire::ThreadOrigin::Panel,
-                reached: false,
-                phase: wire::ThreadPhase::Working,
-                progress: None,
-                messages: vec![wire::ThreadMessage::User {
-                    text: "s".repeat(START_TEXT),
-                    at_ms: u64::MAX,
-                    queued_ms: u64::MAX,
-                    delivery: wire::ThreadDelivery::Sending,
-                }],
-                created_ms: u64::MAX,
-                updated_ms: u64::MAX,
-                anchor: None,
-            }],
-            other_app: Some(app.clone()),
-            drafts: Vec::new(),
+        let start = || {
+            let mut thread = Thread::new(space.clone(), start_thread_id(u64::MAX));
+            add_request(
+                &mut thread,
+                u64::MAX,
+                &start_text(u64::MAX),
+                Some(owner.clone()),
+                None,
+                u64::MAX,
+            )
+            .unwrap();
+            take_start(&mut thread).unwrap();
+            wire_thread(&thread, Some(Hold::OtherProgram), Some(app.clone()), "")
         };
         let items = items
-            .iter()
-            .map(|item| {
-                let start = item.done.is_none().then(start);
-                wire_item(item, Some(Presence::OtherProgram), start)
+            .into_iter()
+            .map(|mut item| {
+                item.owner = Some(owner.clone());
+                let start = item.done.is_none().then(&start);
+                wire_item(&item, Some(Presence::OtherProgram), start)
             })
             .collect();
-        let frame = DaemonMessage::Tracker(wire::Tracker { items }).encode();
+        let frame = DaemonMessage::Tracker(wire::Tracker { items: Some(items) }).encode();
         let size = frame.expect("the list is larger than a frame").len();
         // Room for fields still to come.
         assert!(size + 32 * 1024 <= MAX_FRAME_LEN as usize, "{size}");

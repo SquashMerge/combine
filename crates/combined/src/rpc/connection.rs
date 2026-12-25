@@ -215,9 +215,16 @@ fn malformed(error: &DecodeError) -> DaemonMessage {
 }
 
 /// Writes one message. A message too large for a frame is replaced by an `internal` error that
-/// names its kind and carries the request it answers, if any.
+/// names its kind and carries the request it answers, if any. A Tracker list is replaced by one
+/// that says it couldn't be sent.
 fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), WriteError> {
     match write_message(out, message) {
+        Err(WriteError::Encode(EncodeError::FrameTooLarge { .. }))
+            if matches!(message, DaemonMessage::Tracker(_)) =>
+        {
+            let unsent = combine_protocol::Tracker { items: None };
+            write_message(out, &DaemonMessage::Tracker(unsent))
+        }
         Err(WriteError::Encode(EncodeError::FrameTooLarge { .. }))
             if !matches!(message, DaemonMessage::SpaceManagementResult(_)) =>
         {
@@ -360,6 +367,28 @@ mod tests {
             Err(WriteError::Encode(EncodeError::FrameTooLarge { .. })),
         ));
         assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_tracker_never_looks_empty() {
+        use combine_protocol::{ItemStatus, Tracker, TrackerItem};
+
+        let item = TrackerItem {
+            id: 1,
+            space: "/work".into(),
+            title: "x".repeat(MAX_FRAME_LEN as usize),
+            status: ItemStatus::Todo,
+            detail: None,
+            links: Vec::new(),
+            owner: None,
+            written_ms: 1,
+            checked_ms: 1,
+            status_ms: 1,
+            done_by: None,
+            start: None,
+        };
+        let list = |items| DaemonMessage::Tracker(Tracker { items });
+        assert_eq!(written(list(Some(vec![item]))), list(None));
     }
 
     fn expect_internal(message: DaemonMessage, what: &str, request: RequestId) {
