@@ -53,10 +53,14 @@ export interface ListSection {
   grow: () => void;
   /** Where the pointer is, also after the list was away. */
   pointer: () => { x: number; y: number } | null;
+  /** Whether the pointer and the focus are in the rail, the list included. */
+  within: () => { pointer: boolean; focus: boolean };
 }
 
 /** How long a press by pointer does nothing after an agent took away the row that was there: a hand that was on its way. */
 const TAKEN_MS = 400;
+/** And how near that place the press must be, in px: one on another row or a group's name counts. */
+const TAKEN_NEAR = 12;
 
 /** What the page was like before an update. */
 interface Before {
@@ -85,10 +89,13 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   // The part the pointer is on, and whether the pointer is in the list at all, with its empty room.
   const pointed = useRef<string | null>(null);
   const pointing = useRef(false);
-  // When an agent last took away the row the pointer was on.
-  const taken = useRef(-Infinity);
+  const position = useRef({ x: 0, y: 0 });
+  // When and where an agent last took away the row the pointer was on.
+  const taken = useRef({ at: -Infinity, x: 0, y: 0 });
   // Where the user's own press may change a height with the next update: the section grows with it and shows it.
   const growing = useRef<string | null>(null);
+  // Set for a late answer while the user is elsewhere in the rail: its row is shown, and the section stays as it is.
+  const staying = useRef(false);
   // The item whose detail the user opened, until it is on the page.
   const opening = useRef<string | null>(null);
   /** The Done or Reopen that is out: its row goes, and with `keyed` the focus moves on to the next one. */
@@ -165,13 +172,17 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     refocus(element, before);
     // Once its row has gone where it was sent, the press is over.
     const sent = leaving.current;
-    if (before.under !== null && before.under !== sent?.row && heightOf(element, before.under) === undefined) taken.current = performance.now();
+    if (before.under !== null && before.under !== sent?.row && heightOf(element, before.under) === undefined) {
+      taken.current = { at: performance.now(), ...position.current };
+    }
     const item = sent === null ? undefined : view.groups.flatMap(({ rows }) => rows).find(({ key }) => key === sent.row)?.item;
     if (sent !== null && (item === undefined || (item.status === 'done') === (sent.act === 'done'))) leaving.current = null;
     const own = growing.current;
     growing.current = null;
     const grows = own !== null && heightOf(element, own) !== before.growing;
-    if (grows) section?.grow();
+    const stays = staying.current;
+    staying.current = false;
+    if (grows && !stays) section?.grow();
     else section?.keep(before.section);
     if (grows) {
       release(box);
@@ -198,10 +209,13 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     if (found !== null && box.contains(found)) {
       pointing.current = true;
       pointed.current = placeAt(found);
+      position.current = at!;
     }
+    const moved = ({ clientX, clientY }: PointerEvent) => { position.current = { x: clientX, y: clientY }; };
     const over = (event: PointerEvent) => {
       pointing.current = true;
       pointed.current = placeAt(event.target);
+      moved(event);
     };
     const out = () => {
       pointing.current = false;
@@ -209,9 +223,11 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
       leave.current();
     };
     box.addEventListener('pointerover', over);
+    box.addEventListener('pointermove', moved);
     box.addEventListener('pointerleave', out);
     return () => {
       box.removeEventListener('pointerover', over);
+      box.removeEventListener('pointermove', moved);
       box.removeEventListener('pointerleave', out);
     };
   }, [scroller, pointer]);
@@ -238,7 +254,11 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   /** An answer may come late: its row is shown only while the user isn't at another one. */
   const showAnswer = (row: TrackerRow): void => {
     const wanted = wantedPlace();
-    if (wanted === null || wanted === row.key) growing.current = row.key;
+    if (wanted !== null && wanted !== row.key) return;
+    growing.current = row.key;
+    const within = section?.within();
+    staying.current = within !== undefined
+      && ((within.pointer && !pointing.current) || (within.focus && !list.current!.contains(document.activeElement)));
   };
 
   const settle = (row: TrackerRow, press: Omit<Press, 'statusMs'>): void => {
@@ -289,7 +309,9 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
       // The second half of a double click would act on what the first one put under the pointer.
       // Nor does a press count that was meant for a row an agent has just taken away.
       onClickCapture={(event) => {
-        if (event.detail === 0 || (event.detail === 1 && performance.now() - taken.current > TAKEN_MS)) return;
+        const { at, x, y } = taken.current;
+        const near = performance.now() - at <= TAKEN_MS && Math.hypot(event.clientX - x, event.clientY - y) <= TAKEN_NEAR;
+        if (event.detail === 0 || (event.detail === 1 && !near)) return;
         event.preventDefault();
         event.stopPropagation();
       }}

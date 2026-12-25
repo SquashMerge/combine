@@ -98,6 +98,7 @@ export const TrackerSection = memo(function TrackerSection({
     },
     grow,
     pointer: () => pointer.current,
+    within: () => ({ pointer: pointerIn.current, focus: place.current?.closest('nav')?.contains(document.activeElement) === true }),
   }), [grow, held]);
   const after = (before: unknown): void => {
     drawnNow.current = true;

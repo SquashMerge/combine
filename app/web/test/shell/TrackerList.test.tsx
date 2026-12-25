@@ -555,10 +555,17 @@ describe('what the user points at stays', () => {
     vi.spyOn(performance, 'now').mockImplementation(() => at);
     const { actions, push } = mount([item(1), item(2), item(3), item(4)]);
     fireEvent.pointerOver(done('Item 2'));
+    fireEvent.pointerMove(done('Item 2'), { clientX: 40, clientY: 100 });
     push([item(1), item(3), item(4)]);
     at += 100;
-    click(done('Item 3'));
+    fireEvent.click(done('Item 3'), { detail: 1, clientX: 45, clientY: 106 });
     expect(actions.itemCalls).toEqual([]);
+    // One a row further on was meant for that one.
+    const folded = () => group('Waiting for you').getAttribute('aria-expanded');
+    fireEvent.click(group('Waiting for you'), { detail: 1, clientX: 40, clientY: 60 });
+    expect(folded()).toBe('false');
+    fireEvent.click(group('Waiting for you'), { detail: 1, clientX: 40, clientY: 60 });
+    expect(folded()).toBe('true');
     key(done('Item 4'));
     fireEvent.pointerOver(done('Item 3'));
     at += 301;
@@ -642,6 +649,24 @@ describe('the section keeps its height while the user is in the rail', () => {
     await act(async () => port.reject('No reply'));
     expect(within(row('Item 1')).getByRole('alert')).toBeTruthy();
     expect(height()).toBe('100px');
+  });
+
+  it.each(['pointer', 'focus'])('and when the refusal comes while the %s is on a space', async (what) => {
+    const port = new MemoryTerminalActionPort();
+    inRail([item(1)], port);
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.style.height === '' ? this.textContent!.length : Number.parseInt(this.style.height, 10);
+    });
+    port.defer();
+    click(button('Item 1', 'Done'));
+    if (what === 'focus') act(() => aSpace().focus());
+    else fireEvent.pointerOver(aSpace());
+    const was = document.querySelector<HTMLElement>('.tracker-place')!.offsetHeight;
+    vi.mocked(reveal).mockClear();
+    await act(async () => port.reject('No reply'));
+    expect(height()).toBe(`${was}px`);
+    // The reason is scrolled into sight all the same.
+    expect(vi.mocked(reveal)).toHaveBeenCalledTimes(1);
   });
 
   it('knows the pointer again after the list was empty', async () => {
