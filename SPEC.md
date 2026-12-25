@@ -1,4 +1,4 @@
-# Combine — Spec (rev 182)
+# Combine — Spec (rev 183)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev TBD (#381: the Tracker in the daemon):**
+**Changes from rev 182 (#381: the Tracker in the daemon):**
 
 - **Persistence.** The daemon can keep what agents register for the user, the items of every space, in `<daemon data>/tracker.json`. The list in the app follows.
 - **Wire: joins protocol 24.** `tracker` sends every client the whole list, and `act_on_item`, answered `item_set`, is what the user does to an item (Version 24 messages (#381)).
