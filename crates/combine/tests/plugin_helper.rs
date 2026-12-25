@@ -407,8 +407,8 @@ fn list_offers_absent_starters() {
         list["starters"],
         json!([
             { "name": "github", "release": "2.3.0" },
-            { "name": "jira", "release": "2.1.1" },
-            { "name": "linear", "release": "1.0.1" },
+            { "name": "jira", "release": "2.2.0" },
+            { "name": "linear", "release": "1.1.0" },
         ])
     );
     assert_eq!(list["starters_missing"], false);
@@ -420,7 +420,7 @@ fn list_offers_absent_starters() {
     assert_eq!(review["action"], json!({ "type": "install" }));
     assert!(!scene.cfg().exists(), "a preview writes nothing");
     let outcome = scene.confirm(&of);
-    assert_eq!(outcome["release"], "1.0.1");
+    assert_eq!(outcome["release"], "1.1.0");
     assert!(outcome["guidance"]
         .as_str()
         .unwrap()
@@ -433,7 +433,7 @@ fn list_offers_absent_starters() {
     assert_eq!(
         scene.row("linear"),
         json!({
-            "target": host("linear"), "release": "1.0.1", "project": "not_project",
+            "target": host("linear"), "release": "1.1.0", "project": "not_project",
             "copy": { "type": "good" }, "update": null, "needs_approval": [],
             "needs_approval_count": 0
         })
@@ -445,7 +445,7 @@ fn list_offers_an_update() {
     let scene = Scene::new();
     scene.install(&scene.starter_copy("linear", "1.0.0"), None);
     let row = scene.row("linear");
-    assert_eq!(row["update"], "1.0.1");
+    assert_eq!(row["update"], "1.1.0");
     assert_eq!(row["needs_approval"], json!(["linear"]));
     assert_eq!(row["needs_approval_count"], 1);
 
@@ -460,7 +460,7 @@ fn list_offers_an_update() {
         json!([{ "type": "pins_may_break", "from": "1.0.0" }])
     );
     scene.confirm(&of);
-    assert_eq!(scene.record("linear").release.to_string(), "1.0.1");
+    assert_eq!(scene.record("linear").release.to_string(), "1.1.0");
     assert_eq!(scene.row("linear")["update"], Value::Null);
 }
 
@@ -471,7 +471,7 @@ fn a_project_starter_updates_in_its_scope() {
     scene.install(&scene.starter_copy("linear", "1.0.0"), Some(&project));
     let row = scene.row("linear");
     assert_eq!(row["project"], "present");
-    assert_eq!(row["update"], "1.0.1");
+    assert_eq!(row["update"], "1.1.0");
 
     let of = starter(in_project("linear", &project));
     let (review, _) = scene.reviewed(&of);
@@ -488,7 +488,7 @@ fn a_project_starter_updates_in_its_scope() {
         install.scope,
         Scope::Project(project.to_str().unwrap().to_owned())
     );
-    assert_eq!(install.release.to_string(), "1.0.1");
+    assert_eq!(install.release.to_string(), "1.1.0");
 }
 
 #[test]
@@ -504,7 +504,7 @@ fn the_same_starter_gives_no_offer() {
 #[test]
 fn a_changed_copy_is_reported() {
     let scene = Scene::new();
-    let copy = scene.starter_copy("linear", "1.0.1");
+    let copy = scene.starter_copy("linear", "1.1.0");
     scene.install(&copy, None);
     let row = scene.row("linear");
     assert_eq!(row["copy"], json!({ "type": "differs" }));
@@ -512,7 +512,7 @@ fn a_changed_copy_is_reported() {
     let before = scene.files();
     assert_eq!(
         scene.refusal(&starter(host("linear"))),
-        "The installed linear 1.0.1 isn't the copy that ships with Combine. To use the shipped one, uninstall linear, then install it again."
+        "The installed linear 1.1.0 isn't the copy that ships with Combine. To use the shipped one, uninstall linear, then install it again."
     );
     assert_eq!(scene.files(), before);
 }
@@ -520,12 +520,12 @@ fn a_changed_copy_is_reported() {
 #[test]
 fn a_newer_install_is_not_downgraded() {
     let scene = Scene::new();
-    scene.install(&scene.starter_copy("linear", "1.0.2"), None);
+    scene.install(&scene.starter_copy("linear", "1.1.1"), None);
     assert_eq!(scene.row("linear")["update"], Value::Null);
     let before = scene.files();
     assert_eq!(
         scene.refusal(&starter(host("linear"))),
-        "linear 1.0.2 is installed, which is newer than the 1.0.1 that ships with Combine on this host."
+        "linear 1.1.1 is installed, which is newer than the 1.1.0 that ships with Combine on this host."
     );
     assert_eq!(scene.files(), before);
 }
@@ -545,7 +545,7 @@ fn a_missing_starter_tree_keeps_the_list() {
     assert_eq!(list["starters_missing"], true);
     assert_eq!(
         list["starters"],
-        json!([{ "name": "jira", "release": "2.1.1" }])
+        json!([{ "name": "jira", "release": "2.2.0" }])
     );
     assert_eq!(list["installed"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -1081,7 +1081,7 @@ fn an_unreadable_project_is_unknown() {
     let row = scene.row("linear");
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(row["project"], "unknown");
-    assert_eq!(row["update"], "1.0.1");
+    assert_eq!(row["update"], "1.1.0");
 }
 
 #[test]
@@ -1115,7 +1115,7 @@ fn an_uninstall_says_what_stays_and_removes_the_record() {
     );
     assert_eq!(
         scene.confirm(&of),
-        json!({ "type": "done", "release": "1.0.1", "guidance": null, "needs_approval": false })
+        json!({ "type": "done", "release": "1.1.0", "guidance": null, "needs_approval": false })
     );
     assert!(scene.trust().plugins().is_empty());
     assert_eq!(scene.settings_text(), settings);
@@ -1222,7 +1222,7 @@ fn an_update_replaces_a_broken_copy() {
     scene.break_copy("linear");
     let row = scene.row("linear");
     assert_eq!(row["copy"], json!({ "type": "unusable", "fix": "update" }));
-    assert_eq!(row["update"], "1.0.1");
+    assert_eq!(row["update"], "1.1.0");
     assert_eq!(row["needs_approval"], json!([]));
     assert_eq!(row["needs_approval_count"], 0);
 
@@ -1241,7 +1241,7 @@ fn an_update_replaces_a_broken_copy() {
 #[test]
 fn a_foreign_broken_copy_can_be_reinstalled() {
     let scene = Scene::new();
-    scene.install(&scene.starter_copy("linear", "1.0.1"), None);
+    scene.install(&scene.starter_copy("linear", "1.1.0"), None);
     scene.break_copy("linear");
     assert_eq!(
         scene.row("linear")["copy"],
@@ -1297,13 +1297,13 @@ fn a_damaged_copy_another_install_uses_names_that_install() {
     fs::remove_file(store.join(&shared.hash).join("plugin.json")).unwrap();
     let said = |named: &str| {
         format!(
-            "Combine's plugin folder on this host can't be used: {} doesn't hold the files of linear that it should, and linear 1.0.1 ({named}) uses the same folder. Repair or uninstall that install first, then review again.",
+            "Combine's plugin folder on this host can't be used: {} doesn't hold the files of linear that it should, and linear 1.1.0 ({named}) uses the same folder. Repair or uninstall that install first, then review again.",
             store.display()
         )
     };
 
     // The host has nothing, and a project uses the folder an install would write.
-    let other = record(&in_proj, "1.0.1", &shared.hash);
+    let other = record(&in_proj, "1.1.0", &shared.hash);
     write(TrustFile::empty().with_install(other.clone()).unwrap());
     let before = scene.files();
     assert_eq!(

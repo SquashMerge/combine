@@ -1470,7 +1470,7 @@ mod tests {
             }
         }));
         let (review, _) = scene.apply();
-        assert!(review.contains("1.0.0 -> 1.0.1 (update)"), "{review}");
+        assert!(review.contains("1.0.0 -> 1.1.0 (update)"), "{review}");
         assert!(review.contains("timeout: 8000 ms"), "{review}");
         assert!(
             review.contains("previous extra tool grants discarded: 1"),
@@ -1595,12 +1595,12 @@ mod tests {
 
     #[test]
     fn legacy_jira_release_upgrades() {
-        legacy_upgrade(Starter::Jira, "2.1.0", "2.1.1");
+        legacy_upgrade(Starter::Jira, "2.1.0", "2.2.0");
     }
 
     #[test]
     fn legacy_linear_release_upgrades() {
-        legacy_upgrade(Starter::Linear, "1.0.0", "1.0.1");
+        legacy_upgrade(Starter::Linear, "1.0.0", "1.1.0");
     }
 
     #[test]
@@ -1649,7 +1649,7 @@ mod tests {
         let trust = read_doc(dir, TRUST_FILE, TRUST_MAX_BYTES).unwrap();
         let settings = read_doc(dir, SETTINGS_FILE, SETTINGS_MAX_BYTES).unwrap();
         let out = scene.no_terminal();
-        assert!(out.starts_with("Up to date: linear 1.0.1"), "{out}");
+        assert!(out.starts_with("Up to date: linear 1.1.0"), "{out}");
         assert!(out.contains(&scene.trust().plugins()[0].hash));
         assert_eq!(trust, read_doc(dir, TRUST_FILE, TRUST_MAX_BYTES).unwrap());
         assert_eq!(
@@ -1790,7 +1790,7 @@ mod tests {
 
     #[test]
     fn refuses_conflicting_or_newer_install() {
-        for (release, message) in [("1.0.1", "different hash"), ("1.0.2", "newer than shipped")] {
+        for (release, message) in [("1.1.0", "different hash"), ("1.1.1", "newer than shipped")] {
             let scene = Scene::new(Starter::Linear);
             scene.legacy(release);
             assert!(
@@ -2301,7 +2301,7 @@ mod tests {
             assert!(scene.settings().mcp().approvals().is_empty());
             let trust = scene.trust();
             if installed {
-                assert_eq!(trust.plugins()[0].release, Release::parse("1.0.1").unwrap());
+                assert_eq!(trust.plugins()[0].release, Release::parse("1.1.0").unwrap());
             } else {
                 assert_eq!(trust.plugins(), &[legacy]);
             }
@@ -2482,7 +2482,7 @@ mod tests {
             if installed {
                 assert_eq!(
                     scene.trust().plugins()[0].release,
-                    Release::parse("1.0.1").unwrap()
+                    Release::parse("1.1.0").unwrap()
                 );
             } else {
                 assert_eq!(scene.trust().plugins(), &[legacy]);
@@ -2684,7 +2684,7 @@ mod tests {
                 Phase::SettingsSync,
                 true,
                 true,
-                "linear 1.0.1 was installed. The sources were saved and may already be approved",
+                "linear 1.1.0 was installed. The sources were saved and may already be approved",
             ),
         ] {
             let scene = Scene::new(Starter::Linear);

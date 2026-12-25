@@ -118,7 +118,7 @@ def assert_linear_install(config, retained):
     lines = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                     for name, data in sorted(retained.items()))
     assert record["hash"] == hashlib.sha256(lines.encode("ascii")).hexdigest()
-    assert record["scope"] == "host" and record["name"] == "linear" and record["release"] == "1.0.1", record
+    assert record["scope"] == "host" and record["name"] == "linear" and record["release"] == "1.1.0", record
     assert not trust.get("manifests") and not trust.get("values"), trust
     installed = config / "plugins" / record["hash"]
     assert {entry.name: entry.read_bytes() for entry in installed.iterdir()} == retained

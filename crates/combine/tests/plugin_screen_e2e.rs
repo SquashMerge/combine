@@ -566,7 +566,7 @@ fn install_linear_from_the_app() {
     };
     assert_eq!(
         (release.as_str(), action),
-        ("1.0.1", InstallAction::Install {})
+        ("1.1.0", InstallAction::Install {})
     );
     assert_eq!(panels.len(), 2);
     assert_eq!(sources.len(), 1);
@@ -581,7 +581,7 @@ fn install_linear_from_the_app() {
     assert!(!app.confirm(offer), "the one click approved the sources");
     assert_eq!(
         app.host.installed(),
-        [("linear".to_string(), "1.0.1".to_string())]
+        [("linear".to_string(), "1.1.0".to_string())]
     );
     let settings = app.host.settings();
     assert_eq!(settings["mcp"]["servers"][0]["label"], "linear");
@@ -590,7 +590,7 @@ fn install_linear_from_the_app() {
         json!(LINEAR_TOOLS)
     );
     for line in [
-        "plugin install name=linear release=1.0.1 scope=host",
+        "plugin install name=linear release=1.1.0 scope=host",
         "source approve kind=mcp label=linear tools=get_issue,list_comments,list_issues",
     ] {
         app.server
@@ -599,7 +599,7 @@ fn install_linear_from_the_app() {
     let (installed, starters) = app.listed();
     assert_eq!(
         installed,
-        [("linear".to_string(), "1.0.1".to_string(), None, vec![])]
+        [("linear".to_string(), "1.1.0".to_string(), None, vec![])]
     );
     assert!(!starters.contains(&"linear".to_string()), "{starters:?}");
 
@@ -658,7 +658,7 @@ fn update_a_starter_from_the_app() {
     app.install_folder(&folder);
     let (installed, _) = app.listed();
     assert_eq!(installed[0].1, "1.0.0");
-    assert_eq!(installed[0].2.as_deref(), Some("1.0.1"));
+    assert_eq!(installed[0].2.as_deref(), Some("1.1.0"));
 
     let (offer, review) = app.review(starter("linear"));
     let PluginReview::Install {
@@ -690,7 +690,7 @@ fn update_a_starter_from_the_app() {
     app.confirm(offer);
     assert_eq!(
         app.host.installed(),
-        [("linear".to_string(), "1.0.1".to_string())]
+        [("linear".to_string(), "1.1.0".to_string())]
     );
     assert_eq!(
         app.host.settings()["mcp"]["approvals"]["linear"]["tools"],
