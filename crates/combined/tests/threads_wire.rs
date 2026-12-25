@@ -1309,10 +1309,11 @@ fn a_thread_hides_with_its_panel_and_comes_back_with_it() {
 fn past_the_cap_hidden_threads_with_nothing_go_first_then_the_oldest() {
     let mut rig = rig();
     rig.stop();
+    rig.server.wall.advance(1_000);
     let now = rig.server.wall.now_unix_ms();
     let gone = |at: usize| {
         let mut thread = Thread::new(rig.home.clone(), format!("gone-{at}"));
-        thread.hidden_ms = Some(now + at as u64);
+        thread.hidden_ms = Some(now - 1_000 + at as u64);
         thread
     };
     // The two oldest hold a request; of the rest, which hold nothing, the oldest two go.
@@ -1334,6 +1335,24 @@ fn past_the_cap_hidden_threads_with_nothing_go_first_then_the_oldest() {
     for (at, kept) in [(0, true), (1, true), (2, false), (3, false), (4, true)] {
         assert_eq!(left.contains(&format!("gone-{at}")), kept, "{at}");
     }
+}
+
+#[test]
+fn a_thread_hidden_while_the_clock_was_ahead_is_kept_only_a_day() {
+    let mut rig = rig();
+    rig.stop();
+    let now = rig.server.wall.now_unix_ms();
+    let mut thread = Thread::new(rig.home.clone(), "gone".to_owned());
+    thread.hidden_ms = Some(now + 10 * HIDDEN_THREAD_MS);
+    rig.seed(&thread);
+    rig.server.restart();
+    let dir = rig.threads_dir();
+    assert!(wait_until(ANSWER_WAIT, || FsThreadStore::new(dir.clone())
+        .load()
+        .iter()
+        .any(|thread| thread.hidden_ms == Some(now))));
+    rig.server.wall.advance(HIDDEN_THREAD_MS);
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&dir) == 0));
 }
 
 #[test]

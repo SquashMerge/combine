@@ -176,6 +176,11 @@ impl Server {
             let empty = thread.requests.is_empty() && thread.drafts.is_empty();
             match (self.panels.presence(&key.0, &key.1), thread.hidden_ms) {
                 (PanelPresence::Shown, Some(_)) => moved.push((key.clone(), None)),
+                // Hidden while the clock was ahead: its day starts over from now.
+                (_, Some(since)) if since > now => {
+                    moved.push((key.clone(), Some(now)));
+                    hidden.push((!empty, now, key.clone()));
+                }
                 (PanelPresence::Gone, None) => {
                     moved.push((key.clone(), Some(now)));
                     hidden.push((!empty, now, key.clone()));
