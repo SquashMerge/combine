@@ -13,10 +13,10 @@ use combined::model::{
 };
 use combined::ports::{
     AgentInbox, AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck,
-    FileMark, FileStore, GitEntry, GitProbe, HostDirectories, HostTrust, LoaderEngine, Monotonic,
-    NoCliSources, PluginHost, RunningCommand, ScratchStore, SettingsState, SettingsWatch,
-    SourceCatalog, SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink,
-    TerminalBackend, ThreadStore, ViewCheck, WallClock,
+    FileMark, FileStore, GitEntry, GitProbe, HostDirectories, HostTrust, LoaderEngine,
+    LocalChanges, Monotonic, NoCliSources, PluginHost, RunningCommand, ScratchStore, SettingsState,
+    SettingsWatch, SourceCatalog, SourceRunner, StoreError, StoreRevision, StoredFile,
+    StreamRunner, StreamSink, TerminalBackend, ThreadStore, ViewCheck, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -342,6 +342,7 @@ fn traits_are_object_safe() {
     fn _host_directories(_: &dyn HostDirectories) {}
     fn _attachment(_: &dyn Attachment) {}
     fn _git(_: &dyn GitProbe) {}
+    fn _local_changes(_: &dyn LocalChanges) {}
     fn _callers(_: &dyn CallerIdentity) {}
     fn _store(_: &dyn FileStore) {}
     fn _scratch(_: &dyn ScratchStore) {}

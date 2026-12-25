@@ -91,6 +91,21 @@ forbid = [
 reason = "Core, ports and model reach the world only through ports; adapters do the I/O."
 
 [[rust_path]]
+id = "processes-only-in-their-adapters"
+in = ["crates/combined/src/**"]
+except = [
+  # `core-does-no-io` forbids them here already.
+  "crates/combined/src/core.rs", "crates/combined/src/core/**",
+  "crates/combined/src/ports.rs", "crates/combined/src/ports/**",
+  "crates/combined/src/model.rs", "crates/combined/src/model/**",
+  "crates/combined/src/adapters/sources/**",
+  "crates/combined/src/adapters/plugin_host.rs",
+  "crates/combined/src/adapters/git/**",
+]
+forbid = ["std::process::Command", "tokio::process"]
+reason = "Only the sources, plugin helper and git adapters start programs."
+
+[[rust_path]]
 id = "js-engine-only-in-loader"
 in = ["**"]
 except = ["crates/combined/src/adapters/loader.rs", "crates/combined/src/adapters/loader/**"]
