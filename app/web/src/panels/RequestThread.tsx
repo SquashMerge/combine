@@ -17,6 +17,7 @@ import {
 import type { DecimalU64, TermId } from '../model/ids';
 import {
   type CommentBox,
+  type CommentPlace,
   type DiffAnchor,
   EMPTY_THREAD_ENTRY,
   type PanelDraft,
@@ -41,6 +42,7 @@ import {
   waitingRequests,
 } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
+import { DiffQuote } from '../renderers/view/DiffComment';
 import { focusPicked } from '../renderers/view/diffPick';
 
 /** A panel's entry, redrawing the caller when it changes. */
@@ -78,7 +80,7 @@ export function startingChoice(thread: PanelThread | null, space: ThreadSpace): 
 }
 
 /** The picked terminal if it can still be sent to, `null` for none, `undefined` if it has gone. */
-function picked(
+export function picked(
   choice: ThreadChoice | null, space: ThreadSpace, thread: PanelThread | null,
 ): TermId | null | undefined {
   if (choice === null || choice.terminal === null) return null;
@@ -106,7 +108,7 @@ function focusFallback(root: Element | null): void {
 const ownerOf = (element: Element): Element | null => element.closest('.tile, .records-modal');
 
 /** Redraws when an idle agent next reaches the age that leaves a request unanswered. */
-function useUnansweredTick(terminals: readonly ThreadTerminal[]): void {
+export function useUnansweredTick(terminals: readonly ThreadTerminal[]): void {
   const [ticks, tick] = useReducer((count: number) => count + 1, 0);
   const due = terminals
     .flatMap((terminal) => (terminal.idleSinceMs === undefined ? [] : [terminal.idleSinceMs + IDLE_UNANSWERED_MS]))
@@ -119,6 +121,11 @@ function useUnansweredTick(terminals: readonly ThreadTerminal[]): void {
   }, [next, ticks]);
 }
 
+/** The space's terminals, an idle one's time counted for each request from the later of its turning idle and that request's last change. */
+export const terminalsFor = (space: ThreadSpace, entry: Pick<ThreadEntry, 'changed'>, request: DecimalU64): ThreadTerminal[] =>
+  space.terminals.map((terminal) => (terminal.idleSinceMs === undefined ? terminal
+    : { ...terminal, idleSinceMs: Math.max(terminal.idleSinceMs, entry.changed[request]?.at ?? 0) }));
+
 interface AskProps {
   threads: PanelThreads;
   space: SpaceKey;
@@ -126,7 +133,7 @@ interface AskProps {
 }
 
 /** A box on a comment saves it first, and stays where it is if that isn't possible. */
-function openBox(threads: PanelThreads, space: SpaceKey, panel: string, replyTo: DecimalU64 | null = null): void {
+export function openBox(threads: PanelThreads, space: SpaceKey, panel: string, replyTo: DecimalU64 | null = null): void {
   const offered = threads.space(space);
   const open = () => threads.store.open(space, panel, startingChoice(threads.store.entry(space, panel).thread, offered), replyTo);
   if (threads.store.entry(space, panel).comment === null) open();
@@ -188,7 +195,7 @@ function AgentSelect({ space, value, none, disabled, seen, onChoose }: AgentSele
   );
 }
 
-const alsoSends = (waiting: number): string => `Also sends ${waiting} waiting ${waiting === 1 ? 'request' : 'requests'}`;
+export const alsoSends = (waiting: number): string => `Also sends ${waiting} waiting ${waiting === 1 ? 'request' : 'requests'}`;
 
 interface Shown {
   request: PanelRequest;
@@ -209,10 +216,11 @@ function summaryOf(shown: readonly Shown[]): { first: Shown | undefined; more: n
   return { first, more: unfinished.length - 1 };
 }
 
-/** Newest first, but a question waiting for its answer comes before everything. */
-function listed(shown: readonly Shown[]): Shown[] {
-  const asks = ({ request }: Shown): number => (request.phase === 'waiting' ? 1 : 0);
-  return [...shown].reverse().sort((a, b) => asks(b) - asks(a));
+/** The plain requests as the list opens with them: newest first, but a question waiting for its answer before everything. */
+export function listed(thread: PanelThread | null): DecimalU64[] {
+  const asks = (request: PanelRequest): number => (request.phase === 'waiting' ? 1 : 0);
+  return (thread?.requests ?? []).filter((request) => request.anchor === null).reverse()
+    .sort((a, b) => asks(b) - asks(a)).map(({ id }) => id);
 }
 
 /** The rows in the order the list was opened with, then what arrived since, oldest first. */
@@ -270,9 +278,46 @@ function RowButton({ id, label, blocked, title, close, describedBy, justMoved, o
   );
 }
 
+/** Drop comes first in its row, so that it is always in the same place. */
+export const dropFirst = (buttons: readonly ThreadButton[]): ThreadButton[] =>
+  [...buttons].sort((a, b) => Number(removes(b.action)) - Number(removes(a.action)));
+
 const removes = (action: ThreadButton['action']): boolean => action === 'close' || action === 'remove';
 
+const ELSEWHERE: Partial<Record<CommentPlace['at'], string>> = {
+  unloaded: "This file isn't loaded yet",
+  gone: 'This file is no longer in the diff',
+  hidden: 'These lines are no longer part of the diff',
+  outdated: 'Outdated',
+};
+
+/** Which lines a comment is on, as a button that goes there, and its code where the diff has it no more. */
+function Place({ anchor, place, onGo }: { anchor: DiffAnchor; place: CommentPlace | null; onGo: () => void }) {
+  const { at, start = anchor.start, end = anchor.end } = place ?? {};
+  const label = linesLabel({ ...anchor, start, end });
+  const lost = at === 'gone' || at === 'hidden' || at === 'outdated';
+  return (
+    <>
+      <p className="request-place">
+        {at === 'here' || at === 'moved' || at === 'hidden' || at === 'outdated' ? (
+          <button type="button" title="Show in the diff" onClick={(event) => {
+            // WebKit focuses no clicked button, and the focus is to stay here.
+            event.currentTarget.focus({ preventScroll: true });
+            onGo();
+          }}>
+            {label}
+          </button>
+        ) : label}
+        {at !== undefined && ELSEWHERE[at] !== undefined && <span className="request-note">{ELSEWHERE[at]}</span>}
+      </p>
+      {lost && <DiffQuote lines={anchor.lines} left={anchor.end - anchor.start + 1 - anchor.lines.length} />}
+    </>
+  );
+}
+
 interface RowProps extends Shown {
+  place: CommentPlace | null;
+  onGo: () => void;
   thread: PanelThread;
   entry: ThreadEntry;
   space: ThreadSpace;
@@ -317,7 +362,7 @@ function moveOn(row: Element | null, dropped: boolean): void {
   else focusFallback(ownerOf(row));
 }
 
-function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, justMoved }: RowProps) {
+function Row({ place, onGo, request, view, thread, entry, space, onAnswer, onAct, onChoose, justMoved }: RowProps) {
   const row = useRef<HTMLLIElement>(null);
   const bound = thread.agent?.terminal;
   const choice = entry.rows[request.id];
@@ -333,7 +378,7 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
   const also = others > 0 && sending && (view.agentSelect ? value : bound) !== undefined ? alsoSends(others) : null;
   return (
     <li ref={row} className="request-row" data-request={request.id} data-testid="thread-request">
-      {request.anchor !== null && <p className="request-place">{linesLabel(request.anchor)}</p>}
+      {request.anchor !== null && <Place anchor={request.anchor} place={place} onGo={onGo} />}
       {request.messages.map((message, index) => (
         <p key={index} className="request-message" data-author={message.from}>
           <span className="request-author">{message.from === 'user' ? 'You' : appName(message.by, message.by === null ? 'Agent' : 'The agent')}</span>
@@ -347,7 +392,7 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
       {view.buttons.length > 0 && (
         <div className="request-buttons">
           {/* Drop comes first, so that a button or a select that appears never takes its place. */}
-          {[...view.buttons].sort((a, b) => Number(removes(b.action)) - Number(removes(a.action))).map((button) => {
+          {dropFirst(view.buttons).map((button) => {
             const sends = button.action === 'send' || button.action === 'send_again';
             const terminal = sends ? (view.agentSelect ? value : bound) : undefined;
             const drawn = (
@@ -393,8 +438,10 @@ function Row({ request, view, thread, entry, space, onAnswer, onAct, onChoose, j
 }
 
 /** A comment not sent, in the list. */
-function DraftRow({ draft, off, sendOff, also, justMoved, onEdit, onDelete, onSend }: {
+function DraftRow({ draft, place, onGo, off, sendOff, also, justMoved, onEdit, onDelete, onSend }: {
   draft: PanelDraft;
+  place: CommentPlace | null;
+  onGo: () => void;
   off: boolean;
   /** No agent can be sent to now. */
   sendOff: boolean;
@@ -409,7 +456,7 @@ function DraftRow({ draft, off, sendOff, also, justMoved, onEdit, onDelete, onSe
   const alsoId = useId();
   return (
     <li ref={row} className="request-row" data-request={draft.id} data-testid="thread-draft">
-      <p className="request-place">{linesLabel(draft.anchor)}</p>
+      <Place anchor={draft.anchor} place={place} onGo={onGo} />
       <p className="request-message">{draft.text}</p>
       <p className="request-status">
         <strong>Not sent</strong>
@@ -663,12 +710,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   const offered = threads.space(space);
   const { thread, open, expanded, gone } = entry;
   const section = useRef<HTMLElement>(null);
-  // An idle agent's 30 s count for each request from the later of its turning idle and that request's last change.
-  const terminalsFor = (request: DecimalU64): ThreadTerminal[] => offered.terminals.map((terminal) =>
-    terminal.idleSinceMs === undefined
-      ? terminal
-      : { ...terminal, idleSinceMs: Math.max(terminal.idleSinceMs, entry.changed[request]?.at ?? 0) });
-  useUnansweredTick((thread?.requests ?? []).flatMap((request) => terminalsFor(request.id)));
+  useUnansweredTick((thread?.requests ?? []).flatMap((request) => terminalsFor(offered, entry, request.id)));
 
   // What a box left behind by another tab saves its comment with.
   const session = useRef(offered.session);
@@ -681,7 +723,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     ? []
     : thread.requests.map((request) => ({
         request,
-        view: requestView(request, thread, terminalsFor(request.id), now, off),
+        view: requestView(request, thread, terminalsFor(offered, entry, request.id), now, off),
       }));
 
   // A held request's select starts where the box's would, and from then on changes only by the user's pick.
@@ -711,6 +753,9 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   const drafts = thread?.drafts ?? [];
   const here = (anchor: DiffAnchor): boolean => entry.diff === null || (anchor.subject?.id ?? null) === entry.diff.subject;
   const rank = (anchor: DiffAnchor): number => store.rank(space, panel, anchor);
+  // Looked for only while the list is there to say it.
+  const place = (anchor: DiffAnchor | null) => (expanded && anchor !== null ? store.place(space, panel, anchor) : null);
+  const goTo = (anchor: DiffAnchor | null) => { if (anchor !== null) store.goTo(space, panel, anchor); };
   const comments = commentsOf(drafts, shown).sort((a, b) => rank(a.anchor) - rank(b.anchor) || Number(a.id) - Number(b.id));
   const mine = comments.flatMap((comment) => (comment.draft !== undefined && here(comment.anchor) ? [comment.draft] : []));
   const others = new Map<string, Comment[]>();
@@ -737,9 +782,9 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     ...shown.map(({ request, view }): [string, string] => [
       request.id,
       JSON.stringify([request.messages.length, view.label, view.note, view.buttons, view.agentSelect,
-        request.anchor === null ? 0 : rank(request.anchor)]),
+        request.anchor === null ? 0 : rank(request.anchor), place(request.anchor)?.at]),
     ]),
-    ...drafts.map((draft): [string, string] => [draft.id, JSON.stringify([draft.text, rank(draft.anchor), here(draft.anchor)])]),
+    ...drafts.map((draft): [string, string] => [draft.id, JSON.stringify([draft.text, rank(draft.anchor), here(draft.anchor), place(draft.anchor)?.at])]),
   ]);
   const drawnRows = useRef(rowsNow);
   /** The requests the user acted on whose next change hasn't been drawn: that one is the user's doing. */
@@ -842,7 +887,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     focusFallback(owner);
   };
   const rows = expanded ? inOrder(plain, entry.order) : [];
-  const toggle = () => store.toggle(space, panel, listed(plain).map(({ request }) => request.id));
+  const toggle = () => store.toggle(space, panel, listed(thread));
   const sendDrafts = (ids: DecimalU64[]) => {
     if (cantSend || offered.session === null || terminal === undefined) return;
     const call = store.sendDrafts(space, panel, ids, terminal, offered.session);
@@ -853,6 +898,8 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     <Row
       key={request.id}
       request={request}
+      place={place(request.anchor)}
+      onGo={() => goTo(request.anchor)}
       view={view}
       justMoved={justMoved}
       thread={thread!}
@@ -875,6 +922,8 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     <DraftRow
       key={comment.id}
       draft={comment.draft}
+      place={place(comment.anchor)}
+      onGo={() => goTo(comment.anchor)}
       off={offline !== null || offered.session === null || entry.out}
       sendOff={terminal === undefined}
       also={also}

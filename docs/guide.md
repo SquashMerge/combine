@@ -112,7 +112,7 @@ While a retry is running, the status line shows `· retrying…` until a new res
 
 Press the speech bubble on a tile (**Ask about this panel**), or **Ask** in a records popup, write what you want to know or change, pick the agent and press **Send** or `Cmd+Enter` (`Ctrl+Enter` on Linux). `Enter` alone starts a new line, and `Escape` closes the box and keeps what you wrote. Combine types the request into that agent's terminal. If it can't be typed yet, or no agent is chosen, the request waits and says why.
 
-Under the panel, one line says where the request that needs you most stands, such as **Working**, **claude asks** or **Done**. **Show** lists the requests with their answers, and there you can **Answer**, **Drop request** or send one again. Dropping a request doesn't stop the agent. **May not have arrived** means it may already have been typed: look at the agent's terminal before pressing **Send again**. Nothing opens or takes the keyboard by itself when an answer arrives.
+Under the panel, one line says where the request that needs you most stands, such as **Working**, **claude-code asks** or **Done**. **Show** lists the requests with their answers, and there you can **Answer**, **Drop request** or send one again. Dropping a request doesn't stop the agent. **May not have arrived** means it may already have been typed: look at the agent's terminal before pressing **Send again**. Nothing opens or takes the keyboard by itself when an answer arrives.
 
 In a records popup, the popup stays on its panel while the box is open. If the panel is removed while you are writing, the popup keeps your text for you to copy.
 
@@ -144,6 +144,11 @@ Each file has a header with its path, status and line counts. It stays at the to
 - **Changed files:** a wide panel lists the files as a tree beside the diff, and marks the one you are reading. Click a file to go to it. In a narrower panel, open the tree with the **Changed files** button at the left of the toolbar; a very narrow one has no room for it.
 - **Viewed:** press the dot at the right of a file's header or in the tree, or `V` on the file, once you have read it. The file folds and the dot becomes a tick. When the file changes, the tick goes and the file opens again. That includes a rebase onto a `main` that changed the same file. In a popup the ticks last until you quit Combine.
 - **Copying:** select code and copy it. Line numbers and signs are left out, and in two columns you get the side you started on. A long selection holds every line between its ends, folded files too. A line starting with `⋯` stands for lines the diff doesn't have. Select-all also picks up headers and notes, and only the lines near the screen.
+- **Comments:** click a line's number, drag over several, or press `C` on a line to comment on it. **Add comment** keeps the comment as a draft until you send it, and **Send now** sends it to an agent.
+  - **Under its lines:** each comment sits under the lines it is about, with where it stands and what the agent answered. You can edit, send, answer or drop it there. **Show all** opens the list under the panel, which has the whole text.
+  - **Counts:** a file's header and its row in the tree show how many comments aren't finished. A `?` means the agent is waiting for your answer. A folded file stays folded.
+  - **Going to one:** in the list, click a comment's file and lines to see them in the diff.
+  - **When the code changes:** a comment moves with its lines. If they are gone, it sits under the file's header with the code it was about, marked **Outdated**. Once it is finished too, it is only in the list.
 - **Colour:** code is coloured by the file's type. It is added as you reach each part; extremely long lines stay plain, and code that begins partway through a comment or a string can be coloured wrongly.
 - **Coming back:** a panel showing a list of files remembers your place, what you folded or marked viewed, the wrap setting and whether the tree is open.
 
@@ -380,6 +385,8 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **Diffs** | `Tab`, then `↓` or `↑` | Go into the file's lines |
 | **Diffs** | `↑` / `↓` / `Home` / `End` on a line | Move by line |
 | **Diffs** | `←` / `→` on a line | Scroll long lines sideways |
+| **Diffs** | `C` on a line | Comment on it |
+| **Diffs** | `Shift+C` on a line | Comment on its old side |
 | **Diffs** | `Escape` on a line | Go back to the file (a popup stays open) |
 | **Detail popup** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Switch tabs (**Detail**, **Checks**, **Diff**) |
 | **Dialogs & popups** | `Escape` | Close the active dialog, picker, palette or detail popup |

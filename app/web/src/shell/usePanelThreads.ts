@@ -15,6 +15,7 @@ import { type LastAgents, currentLastAgent } from '../model/lastAgent';
 import {
   COMMENT_TARGET,
   type CommentBox,
+  type CommentPlace,
   type DiffAnchor,
   type DraftPlace,
   EMPTY_THREAD_ENTRY,
@@ -39,7 +40,7 @@ import {
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
-import { type DrawnDiff, placeOf } from '../renderers/view/diffComments';
+import { type DiffPlace, type DrawnDiff, placeOf } from '../renderers/view/diffComments';
 import { isMacPlatform, shortcutLabel } from './platform';
 
 /** How long after a watch is answered a thread the host didn't push again is kept. */
@@ -108,6 +109,10 @@ export class ThreadStore implements ThreadControls {
   /** The diff each panel draws now, which only the panel that draws it knows. */
   private readonly diffs = new Map<string, DrawnDiff>();
   private diffChanges = 0;
+  /** Where lines were found in a diff, so that each keystroke in a box doesn't look again. */
+  private readonly places = new WeakMap<DiffAnchor, { diff: DrawnDiff; place: DiffPlace }>();
+  /** How to go to lines of the diff each panel draws. */
+  private readonly reaches = new Map<string, (anchor: DiffAnchor) => void>();
   /** How many threads draw each panel now. */
   private readonly drawing = new Map<string, number>();
 
@@ -332,6 +337,33 @@ export class ThreadStore implements ThreadControls {
     const files = [...(this.diffs.get(keyOf(space, panel))?.files ?? [])];
     const file = files.findIndex(({ path }) => path === anchor.path);
     return (file === -1 ? files.length : file) * 1e9 + anchor.start;
+  }
+
+  place(space: SpaceKey, panel: string, anchor: DiffAnchor): CommentPlace | null {
+    const diff = this.diffs.get(keyOf(space, panel));
+    if (diff === undefined) return null;
+    const known = this.places.get(anchor);
+    if (known?.diff === diff) return known.place;
+    const place = placeOf(anchor, diff);
+    this.places.set(anchor, { diff, place });
+    return place;
+  }
+
+  /** The panel's diff goes to lines by `go`, until the returned call. */
+  reach(space: SpaceKey, panel: string, go: (anchor: DiffAnchor) => void): () => void {
+    const key = keyOf(space, panel);
+    this.reaches.set(key, go);
+    return () => {
+      if (this.reaches.get(key) === go) this.reaches.delete(key);
+    };
+  }
+
+  goTo(space: SpaceKey, panel: string, anchor: DiffAnchor): void {
+    this.reaches.get(keyOf(space, panel))?.(anchor);
+  }
+
+  showRow(space: SpaceKey, panel: string, id: DecimalU64, order: readonly DecimalU64[]): void {
+    this.change(space, panel, (entry) => ({ scrollTo: id, ...(entry.expanded ? {} : { expanded: true, order }) }));
   }
 
   /** The box goes to lines just picked. One with text on other lines is saved first. */

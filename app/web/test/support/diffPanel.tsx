@@ -35,7 +35,8 @@ function laidOut(row: HTMLElement): number {
   const lines = row.querySelector<HTMLElement>('.combine-view__diff-lines');
   const last = lines?.lastElementChild as HTMLElement | null | undefined;
   const box = last == null ? null : diffBox(last, lineHeight);
-  return (box === null ? 28 : box.top + box.height) + (row.querySelector('.combine-view__diff-more') === null ? 0 : 36);
+  const own = row.querySelector<HTMLElement>('.combine-view__diff');
+  return (box === null ? own === null ? 28 : diffBox(own, lineHeight)!.height : box.top + box.height) + (box === null || row.querySelector('.combine-view__diff-more') === null ? 0 : 36);
 }
 
 /** A list of diffs laid out as the stylesheet would. */

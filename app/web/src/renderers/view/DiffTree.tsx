@@ -2,7 +2,9 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import type { BoundDiff } from './binder';
-import { CHEVRON_FOLDED, CHEVRON_OPEN, countsOf, DiffIcon, fileLabel, isRename, isViewed, ViewedIcon } from './diffList';
+import { commentsLabel } from './diffComments';
+import type { FileCards } from './diffComments';
+import { CHEVRON_FOLDED, CHEVRON_OPEN, CommentCount, countsOf, DiffIcon, fileLabel, isRename, isViewed, ViewedIcon } from './diffList';
 import { treeRows } from './diffTreeRows';
 import type { TreeRow } from './diffTreeRows';
 import { giveBackFocus } from './viewEvents';
@@ -22,7 +24,7 @@ export function showsTree(choice: 'shown' | 'hidden' | undefined, width: number)
   return width >= TREE_WIDTH && (choice === undefined ? width >= TREE_BESIDE_WIDTH : choice === 'shown');
 }
 
-const Row = memo(function Row({ row, at, node, current, viewed, active }: {
+const Row = memo(function Row({ row, at, node, current, viewed, active, comments, waiting }: {
   row: TreeRow;
   at: number;
   node: BoundDiff | undefined;
@@ -32,6 +34,9 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
   viewed: boolean;
   /** The tree's tab stop. */
   active: boolean;
+  /** The file's comments that aren't finished, and whether one waits for an answer. */
+  comments: number;
+  waiting: boolean;
 }) {
   const { additions, deletions } = node === undefined ? {} : countsOf(node);
   const folder = row.type === 'folder' ? row : null;
@@ -48,7 +53,7 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
       aria-setsize={row.size}
       aria-expanded={folder === null ? undefined : !folder.collapsed}
       aria-current={current ? 'true' : undefined}
-      aria-label={node === undefined ? row.name : fileLabel(node, false, viewed, row.name)}
+      aria-label={node === undefined ? row.name : fileLabel(node, false, viewed, row.name, commentsLabel(comments, waiting))}
       title={title}
       tabIndex={active ? 0 : -1}
       style={{ top: at * ROW_HEIGHT, paddingInlineStart: 4 + (row.level - 1) * INDENT }}
@@ -65,6 +70,7 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
           </span>
         )}
       </span>
+      {comments > 0 && <CommentCount count={comments} waiting={waiting} />}
       {node?.status && <span className="combine-view__diff-type">{node.status.slice(0, 1).toUpperCase()}</span>}
       {folder === null ? (
         <button type="button" className="combine-view__diff-viewed" aria-label="Viewed" aria-pressed={viewed}
@@ -78,9 +84,11 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
   );
 });
 
-export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, current, held, refocus, onCollapse, onShow, onView }: {
+export const DiffTree = memo(function DiffTree({ files, cards, viewed, collapsed, current, held, refocus, onCollapse, onShow, onView }: {
   /** The list's files; null and a file without a path have no row. */
   files: readonly (BoundDiff | null)[];
+  /** The comments of each file that has some. */
+  cards: ReadonlyMap<BoundDiff, FileCards>;
   viewed: ReadonlySet<string>;
   /** The collapsed folders' paths, which the list keeps while the tree is hidden. */
   collapsed: ReadonlySet<string>;
@@ -250,11 +258,16 @@ export const DiffTree = memo(function DiffTree({ files, viewed, collapsed, curre
         setFocused(null);
       }}>
       <div className="combine-view__diff-tree-rows" role="presentation" style={{ height: rows.length * ROW_HEIGHT }}>
-      {rows.map((row, at) => ((at < drawn.from || at >= drawn.to) && at !== activeRow ? null : (
-        <Row key={row.key} row={row} at={at} node={row.type === 'file' ? files[row.index]! : undefined}
-          current={at === currentRow} active={at === activeRow}
-          viewed={row.type === 'file' ? seen[row.index]! : row.files.every((index) => seen[index])} />
-      )))}
+      {rows.map((row, at) => {
+        if ((at < drawn.from || at >= drawn.to) && at !== activeRow) return null;
+        const node = row.type === 'file' ? files[row.index]! : undefined;
+        const on = node === undefined ? undefined : cards.get(node);
+        return (
+          <Row key={row.key} row={row} at={at} node={node}
+            current={at === currentRow} active={at === activeRow} comments={on?.count ?? 0} waiting={on?.waiting === true}
+            viewed={row.type === 'file' ? seen[row.index]! : row.files.every((index) => seen[index])} />
+        );
+      })}
       </div>
     </div>
   );

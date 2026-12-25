@@ -8,8 +8,10 @@
  *
  * `diff.html?timing` runs the timing instead: how long the parts take, on large made-up patches.
  * Run it on a quiet machine. `diff.html?comments` and `diff.html?timing&comments` run the same with lines
- * that can be commented on, and `diff.html?pick=900` draws one such panel that wide, to press on. `diff.html?tree` and `diff.html?tree=light` draw one panel with the tree
- * across the window, to look at. The patches are made up.
+ * that can be commented on, and `diff.html?pick=900` draws one such panel that wide, to press on.
+ * `diff.html?cards=900` draws one with a card in each state, `diff.html?scroll` times scrolling 5,000
+ * lines and `diff.html?scroll&cards` the same with 50 drafts. `diff.html?tree` and `diff.html?tree=light`
+ * draw one panel with the tree across the window, to look at. The patches are made up.
  */
 import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -25,7 +27,8 @@ import { resolveLook } from '../../src/model/look';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { View } from '../../src/renderers/view/View';
 import { DiffCommentsContext } from '../../src/renderers/view/diffComments';
-import type { DiffAnchor, DiffComments } from '../../src/renderers/view/diffComments';
+import type { DecimalU64 } from '../../src/model/ids';
+import type { DiffAnchor, DiffCard, DiffComments } from '../../src/renderers/view/diffComments';
 import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
 interface Check {
@@ -73,16 +76,27 @@ let offered = QUERY.has('comments') || QUERY.has('pick');
 const picks: DiffAnchor[] = [];
 Object.assign(window, { picks });
 
+/** The comments drawn, and how to draw others and go to one. */
+let cards: readonly DiffCard[] = [];
+let setCards: (next: readonly DiffCard[]) => void = () => {};
+let goTo: (anchor: DiffAnchor) => void = () => {};
+const reach: DiffComments['reach'] = (go) => {
+  goTo = go;
+  return () => {};
+};
+
 /** Takes the lines picked and marks them, as the panel's box will. */
 function Comments({ children }: { children: ReactNode }) {
   const [picked, setPicked] = useState<DiffComments['picked']>(null);
+  const [shown, setShown] = useState(cards);
+  setCards = setShown;
   const comments = useMemo((): DiffComments => ({
-    subject: null, picked,
+    subject: null, picked, reach, cards: shown,
     pick: (anchor) => {
       picks.push(anchor);
       setPicked({ anchor, fixed: false });
     },
-  }), [picked]);
+  }), [picked, shown]);
   return <DiffCommentsContext.Provider value={offered ? comments : undefined}>{children}</DiffCommentsContext.Provider>;
 }
 
@@ -1335,6 +1349,148 @@ async function picking(width: number): Promise<Check> {
   };
 }
 
+/** Lines of a made-up patch as a comment anchors them, found again by their text. */
+function anchorAt(file: { path: string; patch: string }, side: 'old' | 'new', start: number, end = start): DiffAnchor {
+  let n = 0;
+  const lines = file.patch.split('\n').slice(1).filter((line) => line !== '' && line[0] !== (side === 'new' ? '-' : '+'))
+    .flatMap((line) => ((n += 1) >= start && n <= end ? [{ text: line.slice(1), changed: false, cut: false }] : []));
+  return { type: 'diff', path: file.path, side, section: 0, start, end, blob: '', lines, subject: null, lost: false };
+}
+function cardAt(id: number, anchor: DiffAnchor, over: Partial<DiffCard> = {}): DiffCard {
+  return {
+    id: String(id) as DecimalU64, anchor, text: 'Return early only when max is set.', label: 'Not sent', said: null, note: null,
+    buttons: [{ action: 'edit', label: 'Edit' }, { action: 'remove', label: 'Delete' }, { action: 'send_draft', label: 'Send to codex' }],
+    finished: false, waiting: false, ...over,
+  };
+}
+
+const LONG_TEXT = `${'This paragraph goes on for a while, to fill more than the lines a card has. '.repeat(12)}\n${'unbroken'.repeat(40)}`;
+const DROP = { action: 'close', label: 'Drop request' } as const;
+const STATES: DiffCard[] = [
+  cardAt(1, { ...anchorAt(PAIRS[0]!, 'new', 2, 3), blob: 'c1c1c1c', lines: [
+    { text: 'const gone = wait;', changed: true, cut: false }, { text: `return ${'very '.repeat(60)}long;`, changed: true, cut: true },
+  ] }),
+  cardAt(2, anchorAt(PAIRS[0]!, 'new', 2, 3)),
+  cardAt(3, anchorAt(PAIRS[0]!, 'new', 3), { label: 'Working', note: 'Reading the tests', buttons: [DROP] }),
+  cardAt(4, anchorAt(PAIRS[0]!, 'old', 3), {
+    label: 'codex asks', waiting: true, said: { by: 'codex', text: 'Should max stay optional, or do all callers pass it?' },
+    buttons: [DROP, { action: 'answer', label: 'Answer' }],
+  }),
+  cardAt(5, anchorAt(PAIRS[0]!, 'new', 5), {
+    label: 'Done', finished: true, said: { by: 'codex', text: 'Done. The check now needs max to be positive, and the tests cover zero and none.' },
+    buttons: [{ action: 'remove', label: 'Remove' }],
+  }),
+  cardAt(6, anchorAt(PAIRS[0]!, 'new', 7), {
+    text: LONG_TEXT, label: 'Sent to codex', said: { by: 'codex', text: LONG_TEXT }, buttons: [DROP],
+  }),
+];
+
+/** Cards stay in the panel and on their side, and take the room they are laid out with. */
+async function cardLayout(width: number, wrapped: boolean): Promise<Check> {
+  offered = true;
+  cards = STATES;
+  const stage = await show(BARE, PAIRS, false, width);
+  if (wrapped) await toggleWrap(stage);
+  const file = fileRow(stage, 0);
+  const lines = one(file, '.combine-view__diff-lines').getBoundingClientRect();
+  const rects = () => all(file, '[data-comment]').map((each) => each.getBoundingClientRect());
+  const before = rects();
+  const inside = before.every((box) => box.left >= lines.left && box.right <= lines.right + 0.6 && box.width > 100);
+  const two = one(file, '.combine-view__diff').dataset.layout === 'two';
+  const sided = !two || all(file, '[data-cards] > [data-on]').every((each) => {
+    const box = each.getBoundingClientRect();
+    const middle = (lines.left + lines.right) / 2;
+    return each.dataset.on === 'old' ? box.right <= middle : box.left >= middle;
+  });
+  const chunks = all(file, '.combine-view__diff-chunk').map((each) => each.getBoundingClientRect());
+  const joined = chunks.every((box, at) => at === 0 || near(box.top, chunks[at - 1]!.bottom));
+  const next = near(fileRow(stage, 0).getBoundingClientRect().bottom, fileRow(stage, 1).getBoundingClientRect().top);
+  const strip = file.querySelector<HTMLElement>('.combine-view__diff-scroll');
+  if (strip !== null) strip.scrollLeft = 150;
+  await settle();
+  const after = rects();
+  const still = before.every((box, at) => near(box.left, after[at]!.left) && near(box.top, after[at]!.top));
+  const more = all(file, '[data-comment]').filter((each) => all(each, 'button').some(({ textContent }) => textContent === 'Show all'))
+    .map((each) => each.dataset.comment);
+  const spill = all(file, '[data-comment], [data-comment] button').filter((each) => {
+    const card = each.closest('[data-comment]')!.getBoundingClientRect();
+    return each.scrollWidth > each.clientWidth + 1 || each.getBoundingClientRect().right > card.right + 0.6;
+  }).length;
+  cards = [];
+  offered = QUERY.has('comments');
+  return {
+    name: `cards stay in view, on their side and in their room, at ${width}px${wrapped ? ', wrapped' : ''}`,
+    pass: inside && sided && joined && next && still && spill === 0 && more.join() === '5,6',
+    measured: { inside, two, sided, joined, next, still, spill, more, heights: before.map((box) => round(box.height)) },
+  };
+}
+
+/** A card above, at or below the line being read, and one that grows, moves it nowhere; going to one does. */
+async function cardsKeepLine(width: number): Promise<Check> {
+  offered = true;
+  cards = [];
+  const stage = await show(BARE, PAIRS, false, width);
+  await midFile(stage);
+  const list = scroller(stage);
+  const header = one(fileRow(stage, 1), 'h3').getBoundingClientRect().bottom;
+  const line = all(fileRow(stage, 1), '.combine-view__diff-row[data-new-line]').find((each) => each.getBoundingClientRect().top >= header)!;
+  const n = Number(line.dataset.newLine);
+  const top = () => all(fileRow(stage, 1), `.combine-view__diff-row[data-new-line="${n}"]`)[0]?.getBoundingClientRect().top ?? NaN;
+  const from = top();
+  const moved: number[] = [];
+  const at = (path: number, start: number, over: Partial<DiffCard> = {}) => cardAt(path * 100 + start, anchorAt(PAIRS[path]!, 'new', start), over);
+  for (const next of [
+    [at(1, n - 5)], [at(1, n - 5), at(0, 4)], [at(1, n - 5, { text: LONG_TEXT }), at(0, 4)], [at(1, n), at(1, n + 2)],
+    [at(1, n - 5, { finished: true })], [],
+  ]) {
+    flushSync(() => setCards(next));
+    await settle();
+    moved.push(round(top() - from));
+  }
+  const far = anchorAt(PAIRS[2]!, 'new', 57);
+  flushSync(() => setCards([cardAt(1, far), ...STATES]));
+  goTo(far);
+  await settleLayout();
+  const reached = one(fileRow(stage, 2), '.combine-view__diff-row[data-new-line="57"]').getBoundingClientRect().top;
+  const under = one(fileRow(stage, 2), 'h3').getBoundingClientRect().bottom;
+  offered = QUERY.has('comments');
+  return {
+    name: `cards move no line that is being read, and going to a comment shows its line, at ${width}px`,
+    pass: moved.every((by) => Math.abs(by) < 1) && near(reached - under, 36),
+    measured: { n, moved, reached: round(reached - under), height: list.clientHeight },
+  };
+}
+
+/** 5,000 lines, scrolled through; with `?cards` 50 of them have a draft. */
+async function scrolling(): Promise<Check[]> {
+  const file = {
+    path: 'src/example/five-thousand.ts',
+    patch: ['@@ -1,5000 +1,5000 @@', ...Array.from({ length: 5_000 }, (_, at) => ` const value_${at} = ${at};`), ''].join('\n'),
+  };
+  offered = true;
+  cards = QUERY.has('cards') ? Array.from({ length: 50 }, (_, at) => cardAt(at + 1, anchorAt(file, 'new', at * 100 + 40))) : [];
+  const first = await draw([file]);
+  await settleLayout();
+  one(host, 'h3 > button').click();
+  await settleLayout();
+  for (let step = 0; step < 9; step += 1) {
+    host.querySelector<HTMLElement>('.combine-view__diff-more')!.click();
+    await settle();
+  }
+  const times: number[] = [];
+  for (let pass = 0; pass < 2; pass += 1) {
+    one(host, '.combine-view__list-scroll').scrollTop = 0;
+    await settleLayout();
+    await mounts(times, 900, 100);
+  }
+  times.sort((a, b) => a - b);
+  const [median, worst] = [times[Math.floor(times.length / 2)] ?? Infinity, times.at(-1) ?? Infinity];
+  return [
+    { name: 'mounting a chunk of 5,000 lines, median', pass: median <= 16, measured: { ms: median, mounts: times.length, firstDraw: first.ms, untilDoneMs: round(performance.now()) } },
+    { name: 'mounting a chunk of 5,000 lines, worst', pass: worst <= 50, measured: { ms: worst } },
+  ];
+}
+
 /** The controls add nothing to what is selected or copied. */
 async function pickedCopy(): Promise<Check> {
   const before = offered;
@@ -1349,6 +1505,18 @@ async function run() {
   await document.fonts.load('12px "JetBrains Mono"');
   if (QUERY.has('timing')) {
     report(await timing().catch((error: unknown) => [{ name: 'the timing threw', pass: false, measured: String(error) }]));
+    return;
+  }
+  if (QUERY.has('scroll')) {
+    report(await scrolling().catch((error: unknown) => [{ name: 'the timing threw', pass: false, measured: String(error) }]));
+    return;
+  }
+  if (QUERY.has('cards')) {
+    offered = true;
+    cards = STATES;
+    const stage = await show(BARE, PAIRS, false, Number(QUERY.get('cards')));
+    (stage.firstElementChild as HTMLElement).style.height = stage.style.height = '1300px';
+    if (QUERY.has('wrap')) await toggleWrap(stage);
     return;
   }
   if (location.search.startsWith('?tree')) {
@@ -1388,6 +1556,8 @@ async function run() {
     () => shiftDrag(NARROW), () => shiftDrag(WIDE), () => edges(NARROW), () => edges(WIDE), () => treeInModal(NESTED, 'with many files'),
     () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
     () => picking(NARROW), () => picking(WIDE), pickedCopy,
+    () => cardLayout(240, false), () => cardLayout(420, true), () => cardLayout(NARROW, false), () => cardLayout(WIDE, false),
+    () => cardLayout(WIDE, true), () => cardsKeepLine(NARROW), () => cardsKeepLine(WIDE),
   ]) {
     try {
       checks.push(await check());

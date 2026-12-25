@@ -1,3 +1,6 @@
+import type { DecimalU64 } from '../../../src/model/ids';
+import { DiffCommentsContext } from '../../../src/renderers/view/diffComments';
+import type { DiffAnchor, DiffCard } from '../../../src/renderers/view/diffComments';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { DiffView } from '../../../src/model/panelView';
@@ -257,11 +260,11 @@ it('36: shows the file being read once a hidden tree is seen again', () => {
     files: list.map((each) => ({ node: 'diff' as const, ...each })), viewed: new Set<string>(), collapsed: new Set<string>(),
     held: { current: false }, onCollapse: vi.fn(), onShow: vi.fn(), onView: vi.fn(),
   };
-  const drawn = render(<DiffTree {...props} current={0} />);
+  const drawn = render(<DiffTree {...props} cards={new Map()} current={0} />);
   settle(layout);
   layout.dimensions.height = 0;
   settle(layout);
-  drawn.rerender(<DiffTree {...props} current={80} />);
+  drawn.rerender(<DiffTree {...props} cards={new Map()} current={80} />);
   expect(tree()!.scrollTop).toBe(0);
   layout.dimensions.height = HEIGHT;
   settle(layout);
@@ -449,4 +452,32 @@ it('42: has no button for one file, and adds the files of later pages', () => {
   expect(names()).toEqual(['src', 'file-0.ts', 'file-1.ts']);
   refresh([...files(2), { path: 'z.md', patch: patch(4) }]);
   expect(names()).toEqual(['src', 'file-0.ts', 'file-1.ts', 'z.md']);
+});
+
+it('45 and 46: counts a file’s comments of this diff that aren’t finished, and marks a wait for an answer', () => {
+  layout = layOut({ box: 1_200 });
+  const on = (path: string, subject: DiffAnchor['subject'] = null): DiffAnchor => ({
+    type: 'diff', path, side: 'new', section: 0, start: 2, end: 2, blob: 'b1b1b1b', lines: [], subject, lost: false,
+  });
+  const card = (id: number, anchor: DiffAnchor, over: Partial<DiffCard> = {}): DiffCard => ({
+    id: String(id) as DecimalU64, anchor, text: '', label: '', said: null, note: null, buttons: [], finished: false, waiting: false, ...over,
+  });
+  const cards = [
+    card(1, on('src/file-0.ts')), card(2, on('src/file-0.ts')), card(3, on('src/file-0.ts'), { finished: true }),
+    card(4, on('src/file-0.ts', { id: 'other', label: 'other' })), card(5, on('src/file-2.ts')),
+  ];
+  const tree = (shown: readonly DiffCard[]) => (
+    <DiffCommentsContext.Provider value={{ subject: null, picked: null, pick: undefined, cards: shown }}>{show(files(3))}</DiffCommentsContext.Provider>
+  );
+  const drawn = render(tree(cards));
+  settle(layout);
+  const counts = () => ['file-0.ts', 'file-1.ts', 'file-2.ts'].map((name) =>
+    node(name).querySelector('.combine-view__diff-commented')?.textContent);
+  expect(counts()).toEqual(['2', undefined, '1']);
+  expect(node('file-0.ts').getAttribute('aria-label')).toBe('file-0.ts, 2 comments');
+  drawn.rerender(tree(cards.map((each) => (each.id === '5' ? { ...each, waiting: true } : each))));
+  settle(layout);
+  expect(counts()).toEqual(['2', undefined, '1?']);
+  expect(node('file-2.ts').querySelector<HTMLElement>('.combine-view__diff-commented')!.dataset.waiting).toBe('true');
+  expect(node('file-2.ts').getAttribute('aria-label')).toBe('file-2.ts, 1 comment, waiting for your answer');
 });

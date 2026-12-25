@@ -5,7 +5,7 @@
 import { useEffect, useLayoutEffect } from 'react';
 import type { RefObject } from 'react';
 import type { BoundDiff, BoundItem, BoundNode } from './binder';
-import { parsedFile, rowsOf } from './diffList';
+import { parsedFile, rowsIn, rowsOf } from './diffList';
 import { CHUNK_ROWS } from './diffModel';
 import type { Columns, DisplayRow } from './diffModel';
 
@@ -38,7 +38,8 @@ function extendTo(event: MouseEvent): boolean {
   const diffOf = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)
     ?.closest('.combine-view__diff-lines');
   const to = diffOf(event.target as Node | null);
-  if (!selection?.anchorNode || !to) return false;
+  // A comment's card has no code: a drag over it goes on at the next line.
+  if (!selection?.anchorNode || !to || (event.target as Element).closest?.('[data-cards]')) return false;
   // WebKit's only has the older call.
   const caret = document.caretPositionFromPoint?.(event.clientX, event.clientY);
   const range = caret ? null : document.caretRangeFromPoint?.(event.clientX, event.clientY);
@@ -71,8 +72,9 @@ function extendByHand(event: MouseEvent): void {
 /** A press on one side of a two-column diff makes the other unselectable until the next press. */
 function pressSide(event: Event): void {
   stopDrag();
-  // A number there picks its line and leaves the selection alone.
-  if (event.target instanceof Element && event.target.closest('[data-pickable] .combine-view__diff-num[data-n]') !== null) return;
+  // A number there picks its line, and a card is no part of the code: both leave the selection alone.
+  if (event.target instanceof Element
+    && event.target.closest('[data-pickable] .combine-view__diff-num[data-n], .combine-view__diff-comment') !== null) return;
   if (event instanceof MouseEvent && event.shiftKey) extendByHand(event);
   const side = sideOf(event.target instanceof Node ? event.target : null);
   const root = document.documentElement;
@@ -233,7 +235,7 @@ function copyPart({ node, root }: Part, selected: Range, columns: Columns, side:
   const ends = new Map<number, HTMLElement>();
   for (const chunk of chunks) {
     if (!selected.intersectsNode(chunk)) continue;
-    ([...chunk.children] as HTMLElement[]).forEach((row, at) => {
+    rowsIn(chunk).forEach((row, at) => {
       if (!selected.intersectsNode(row)) return;
       const index = Number(chunk.dataset.chunk) * CHUNK_ROWS + at;
       if (first < 0) first = index;

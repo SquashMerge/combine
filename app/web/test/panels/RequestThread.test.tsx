@@ -1735,4 +1735,48 @@ describe('comments in the box', () => {
     expect(app.port.threadActions).toHaveLength(0);
     expect(app.store.entry(SPACE, 'p')).toMatchObject({ out: true, comment: { id: null }, drafts: { comment: 'new comment' } });
   });
+
+  /** The panel draws this diff. */
+  const drawing = (app: ReturnType<typeof mount>, files: { path: string; patch: string }[], complete = true) =>
+    act(() => app.store.report(SPACE, 'p', { files: files.map((file) => ({ node: 'diff' as const, ...file })), subject: null, complete }));
+  const PATCH = 'index 0000001..1a2b3c4 100644\n@@ -1,2 +1,3 @@\n one\n+retry()\n two\n';
+  const placeButton = (at: Element) => at.querySelector<HTMLButtonElement>('.request-place button');
+
+  it('43: a place is a button only where the diff has the file, with the lines’ present numbers', async () => {
+    const app = mount();
+    const gone = vi.fn();
+    act(() => { app.store.reach(SPACE, 'p', gone); });
+    app.push(holding([draftOn('1', 'one', lines(2)), draftOn('2', 'two', lines(9)), draftOn('3', 'three', lines(1, { path: 'no.ts' }))]));
+    show();
+    // With no diff drawn there is nowhere to go.
+    expect(draftRows().map(placeButton)).toEqual([null, null, null]);
+    drawing(app, [{ path: 'src/retry.ts', patch: PATCH }]);
+    const [first, second, third] = draftRows();
+    expect(placeButton(first!)!.textContent).toBe('src/retry.ts, new line 2');
+    expect(first!.querySelector('.combine-view__diff-quote')).toBeNull();
+    expect(second!.textContent).toContain('These lines are no longer part of the diff');
+    expect(second!.querySelector('.combine-view__diff-quote')!.textContent).toBe('retry()');
+    expect([placeButton(third!), third!.textContent!.includes('This file is no longer in the diff')]).toEqual([null, true]);
+    fireEvent.click(placeButton(first!)!);
+    expect(gone).toHaveBeenCalledWith(lines(2));
+    expect(document.activeElement).toBe(placeButton(first!));
+    drawing(app, [{ path: 'src/retry.ts', patch: PATCH.replace('1a2b3c4', '9a9b9c9').replace(' one', ' zero\n one') }], false);
+    expect(placeButton(draftRows()[0]!)!.textContent).toBe('src/retry.ts, new line 3');
+    expect(draftRows()[2]!.textContent).toContain("This file isn't loaded yet");
+    drawing(app, [{ path: 'src/retry.ts', patch: PATCH.replace('1a2b3c4', '9a9b9c9').replace('retry()', 'again()') }]);
+    expect(draftRows()[0]!.textContent).toContain('Outdated');
+  });
+
+  it('43: forgets the way to a diff that is no longer drawn', () => {
+    const app = mount();
+    const gone = vi.fn();
+    const next = vi.fn();
+    const leave = app.store.reach(SPACE, 'p', gone);
+    const leaveNext = app.store.reach(SPACE, 'p', next);
+    leave();
+    app.store.goTo(SPACE, 'p', lines(1));
+    leaveNext();
+    app.store.goTo(SPACE, 'p', lines(1));
+    expect([gone.mock.calls.length, next.mock.calls.length]).toEqual([0, 1]);
+  });
 });

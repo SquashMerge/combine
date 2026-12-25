@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { DetailPanelPort, OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
@@ -8,14 +8,13 @@ import {
 import { LogPause } from '../model/logPause';
 import { NATIVE_SITE } from '../model/panelView';
 import type { SiteAccess } from '../model/panelView';
-import type { DiffSubject, PanelThreads, ThreadControls } from '../model/panelThreads';
+import type { PanelThreads } from '../model/panelThreads';
 import type { PluginTarget } from '../model/pluginManagement';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession, type TableToolbarSlot } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
-import { type DiffComments, DiffCommentsContext, type DrawnDiff } from '../renderers/view/diffComments';
 import { fillsPanel } from '../renderers/view/diffList';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
 import { STATE_KEY } from '../renderers/view/schema';
@@ -24,8 +23,8 @@ import { isViewGesture, type SelectionValue, type ViewTrigger } from '../rendere
 import type { ViewSites } from '../renderers/view/viewSites';
 import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
-import { startingChoice } from './RequestThread';
 import { StateGlyph } from './StateGlyph';
+import { type DiffThreads, useDiffComments } from './useDiffComments';
 import {
   type DataState,
   type DrawnResult,
@@ -99,48 +98,6 @@ export type RelatedRefChange = ViewDrawIdentity & {
 /** A private modal View's port has no ordinary panel events, reports or plugin event emits. */
 type DataPanelPort = DetailPanelPort
   & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender' | 'emitPanelEvent'>>;
-
-/** The threads, as a panel that draws a diff uses them. */
-export interface DiffThreads extends ThreadControls {
-  report: (space: { hostId: HostId; path: string }, panel: string, drawn: DrawnDiff | null) => void;
-}
-
-/** What lets the panel's drawn diff be commented on; `undefined` where it can't be. */
-function useDiffComments(
-  threads: PanelThreads<DiffThreads> | undefined,
-  hostId: HostId,
-  path: string,
-  panel: string,
-  subject: DiffSubject | null,
-  connected: boolean,
-): DiffComments | undefined {
-  const space = useMemo(() => ({ hostId, path }), [hostId, path]);
-  const store = threads?.store;
-  const subscribe = useCallback((listener: () => void) => store?.subscribe(listener) ?? (() => {}), [store]);
-  // Only the box, so that typing in it redraws no panel.
-  const box = useSyncExternalStore(subscribe, () => {
-    const entry = store?.entry(space, panel);
-    return entry?.open === true ? entry.comment : null;
-  });
-  // Read as lines are picked, so that a new agent or session redraws no diff.
-  const offered = useRef(threads);
-  offered.current = threads;
-  const online = connected && threads !== undefined && threads.space(space).session !== null;
-  const anchor = box?.anchor;
-  const fixed = box?.id != null;
-  const picked = useMemo(() => (anchor === undefined ? null : { anchor, fixed }), [anchor, fixed]);
-  const report = useCallback(
-    (drawn: DrawnDiff | null) => store?.report(space, panel, drawn), [panel, space, store],
-  );
-  const pick = useMemo((): DiffComments['pick'] => (!online || store === undefined ? undefined : (lines, how) => {
-    const now = offered.current!.space(space);
-    store.pick(space, panel, lines, how.by, how.extended, startingChoice(store.entry(space, panel).thread, now), now.session);
-  }), [online, panel, space, store]);
-  return useMemo(
-    () => (store === undefined ? undefined : { subject, picked, pick, report }),
-    [pick, picked, report, store, subject],
-  );
-}
 
 export interface DataPanelProps {
   hostId: HostId;

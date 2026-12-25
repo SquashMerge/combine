@@ -1483,6 +1483,23 @@ li[data-dimmed="true"] > .terminal-entry .name {
   overflow-wrap: anywhere;
 }
 
+.request-place > .request-note {
+  margin-left: 8px;
+}
+
+.request-place > button {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
 .request-group {
   display: flex;
   flex: none;

@@ -590,6 +590,16 @@ export interface ThreadSpace {
   lastAgent: TermId | null;
 }
 
+/**
+ * Where a comment's lines are in the diff drawn now. `start` and `end` are there where the lines
+ * are, which may be elsewhere than they were.
+ */
+export interface CommentPlace {
+  at: 'here' | 'moved' | 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated';
+  start?: number;
+  end?: number;
+}
+
 /** What a drawn thread reads and does; the store that holds the entries is the shell's. */
 export interface ThreadControls {
   subscribe: (listener: () => void) => () => void;
@@ -626,6 +636,12 @@ export interface ThreadControls {
   ) => Promise<boolean>;
   /** Where lines come in the diff drawn now, for listing comments in its order. */
   rank: (space: SpaceKey, panel: string, anchor: DiffAnchor) => number;
+  /** Where the lines are in the diff drawn now; `null` while none is drawn. */
+  place: (space: SpaceKey, panel: string, anchor: DiffAnchor) => CommentPlace | null;
+  /** Has the diff drawn now go to the lines. */
+  goTo: (space: SpaceKey, panel: string, anchor: DiffAnchor) => void;
+  /** Opens the list, if it is closed with its plain requests in `order`, at one of its rows. */
+  showRow: (space: SpaceKey, panel: string, id: DecimalU64, order: readonly DecimalU64[]) => void;
 }
 
 export interface PanelThreads<Store extends ThreadControls = ThreadControls> {

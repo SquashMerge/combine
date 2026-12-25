@@ -5,7 +5,7 @@ import type { BoundDiff } from './binder';
 import { anchorOf, linesAround, placeOf } from './diffComments';
 import type { DiffAnchor, DiffComments, DiffRange, Picking } from './diffComments';
 import { drawnNode } from './diffCopy';
-import { findLine, LINE_ROWS, shownIndex } from './diffList';
+import { findLine, LINE_ROWS, rowsIn, shownIndex } from './diffList';
 import { CHUNK_ROWS } from './diffModel';
 import type { DiffFile, DiffLine, DisplayRow, Side } from './diffModel';
 import { giveBackFocus } from './viewEvents';
@@ -25,18 +25,20 @@ interface Drag {
   extended: boolean;
 }
 
-/** The first row that ends below `y`, by the rows mounted; the last one where none does. */
+/** The row at `y`, by the rows mounted, or the last one above it: a card is its line's. */
 function indexAt(lines: HTMLElement, y: number): number | null {
   const chunks = [...lines.querySelectorAll<HTMLElement>(':scope > [data-chunk]')];
   const chunk = chunks.find((each) => each.getBoundingClientRect().bottom > y) ?? chunks.at(-1);
   if (chunk === undefined) return null;
+  const rows = rowsIn(chunk);
   let low = 0;
-  let high = chunk.children.length - 1;
+  let high = rows.length - 1;
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    if (chunk.children[middle]!.getBoundingClientRect().bottom > y) high = middle;
+    if (rows[middle]!.getBoundingClientRect().bottom > y) high = middle;
     else low = middle + 1;
   }
+  if (low > 0 && rows[low]!.getBoundingClientRect().top > y) low -= 1;
   return Number(chunk.dataset.chunk) * CHUNK_ROWS + low;
 }
 

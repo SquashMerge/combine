@@ -2,17 +2,18 @@
  * One file of a diff: a header, and the lines near the viewport. Numbers and signs are drawn by
  * CSS from attributes, so the text of a diff is only its code.
  */
-import { memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, MouseEvent, ReactElement, ReactNode } from 'react';
 import { loadDiffColour } from '../lazy';
 import type { Colourer, Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
-import { DiffCommentsContext } from './diffComments';
-import type { DiffRange } from './diffComments';
+import { cardKey, cardsHeight, commentsLabel, DiffCommentsContext } from './diffComments';
+import type { DiffRange, PlacedCard } from './diffComments';
+import { DiffComment } from './DiffComment';
 import { useDiffCopy } from './diffCopy';
 import {
-  BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, countsOf, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
-  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useLineKeys, useSelectionEnds, ViewedIcon,
+  BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, CommentCount, countsOf, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
+  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useControl, useLineKeys, useSelectionEnds, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
 import { usePicking } from './diffPick';
@@ -150,7 +151,7 @@ function cells(row: LineRow, side: Side, colours: Colours | undefined, pickable:
   return side === 'old' ? [cell, signCell, number] : [number, signCell, cell];
 }
 
-function Row({ row, columns, first, colours, pickable = false, picked }: {
+function Row({ row, columns, first, colours, pickable = false, picked, comments = 0 }: {
   row: DisplayRow;
   columns: Columns;
   first: boolean;
@@ -158,6 +159,8 @@ function Row({ row, columns, first, colours, pickable = false, picked }: {
   pickable?: boolean;
   /** The side of this line that is picked. */
   picked?: Side | undefined;
+  /** How many comments are under the line. */
+  comments?: number;
 }): ReactElement {
   switch (row.type) {
     case 'line':
@@ -170,13 +173,14 @@ function Row({ row, columns, first, colours, pickable = false, picked }: {
         <span className="combine-view__diff-num" data-n={line?.[side]?.n ?? undefined} data-picked={picked === side ? 'true' : undefined}
           {...(pickable && line !== null && side === main ? control(line[side], side) : { 'aria-hidden': 'true' as const })} />
       );
+      const under = commentsLabel(comments);
       const state = picked === undefined ? '' : line?.old && line.new ? `, ${picked} line selected` : ', selected';
       return (
         <div
           className="combine-view__diff-row"
           role={line ? 'group' : undefined}
           tabIndex={line ? -1 : undefined}
-          aria-label={line ? `${lineLabel(line)}${state}` : undefined}
+          aria-label={line ? `${lineLabel(line)}${under === undefined ? '' : `, ${under}`}${state}` : undefined}
           data-kind={line ? line.kind : 'plain'}
           data-old-line={line?.old?.n ?? undefined}
           data-new-line={line?.new?.n ?? undefined}
@@ -226,25 +230,6 @@ function Row({ row, columns, first, colours, pickable = false, picked }: {
   }
 }
 
-/** A button of a diff: its pointer and keys reach neither the row nor the View, except Escape. */
-function useControl(press: () => void) {
-  const latest = useRef(press);
-  useLayoutEffect(() => { latest.current = press; });
-  return useCallback((button: HTMLButtonElement | null) => {
-    if (button === null) return;
-    const events = new AbortController();
-    const { signal } = events;
-    for (const type of ['click', 'dblclick', 'contextmenu']) {
-      button.addEventListener(type, (event) => event.stopPropagation(), { signal });
-    }
-    button.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') event.stopPropagation();
-    }, { signal });
-    button.addEventListener('click', () => latest.current(), { signal });
-    return () => events.abort();
-  }, []);
-}
-
 interface Chunk {
   rows: DisplayRow[];
   top: number;
@@ -263,6 +248,32 @@ function chunksOf(rows: DisplayRow[]): Chunk[] {
   return chunks;
 }
 
+/** The cards of a chunk, by the place of their row in it. */
+interface ChunkCards {
+  key: string;
+  height: number;
+  rows: ReadonlyMap<number, readonly PlacedCard[]>;
+}
+
+/** The cards by chunk, each under the last line it is on. One on a line past `count` isn't drawn. */
+function cardsByChunk(rows: readonly DisplayRow[], cards: readonly PlacedCard[]): ReadonlyMap<number, ChunkCards> {
+  const at = new Map<number, Map<number, PlacedCard[]>>();
+  for (const card of cards) {
+    const index = lineIndex(rows, { id: '', side: card.side, n: card.end, section: card.section, offset: 0 });
+    if (index < 0) continue;
+    const chunk = Math.floor(index / CHUNK_ROWS);
+    const inside = at.get(chunk) ?? new Map<number, PlacedCard[]>();
+    at.set(chunk, inside.set(index % CHUNK_ROWS, [...inside.get(index % CHUNK_ROWS) ?? [], card]));
+  }
+  return new Map([...at].map(([chunk, inside]) => {
+    const all = [...inside.values()].flat();
+    return [chunk, { key: all.map(cardKey).join(), height: cardsHeight(all), rows: inside }];
+  }));
+}
+
+const NO_CARDS: readonly PlacedCard[] = [];
+const NO_CHUNKS: ReadonlyMap<number, ChunkCards> = new Map();
+
 const kindOf = (row: DisplayRow | undefined): string | undefined => (row?.type === 'line' ? row.kind : undefined);
 
 interface ChunkProps {
@@ -276,6 +287,7 @@ interface ChunkProps {
   pickable: boolean;
   /** The picked range, cut to the chunk's own lines. */
   picked: DiffRange | null;
+  cards: ChunkCards | undefined;
 }
 
 /** The part of the range that is in these rows. */
@@ -292,11 +304,11 @@ function sameChunk(before: ChunkProps, after: ChunkProps): boolean {
   return before.rows === after.rows && before.index === after.index && before.columns === after.columns
     && before.before === after.before && before.pickable === after.pickable && before.picked?.side === after.picked?.side
     && before.picked?.section === after.picked?.section && before.picked?.start === after.picked?.start
-    && before.picked?.end === after.picked?.end && (before.colours === after.colours
+    && before.picked?.end === after.picked?.end && before.cards?.key === after.cards?.key && (before.colours === after.colours
       || after.rows.every((row) => row.type !== 'line' || (same(row.old) && same(row.new))));
 }
 
-const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colours, pickable, picked }: ChunkProps) {
+const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colours, pickable, picked, cards }: ChunkProps) {
   const sideOf = (row: DisplayRow): Side | undefined => {
     const n = picked !== null && row.type === 'line' && row.section === picked.section ? row[picked.side]?.n : undefined;
     return n != null && n >= picked!.start && n <= picked!.end ? picked!.side : undefined;
@@ -304,10 +316,22 @@ const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colour
   return (
     <div className="combine-view__diff-chunk" data-chunk={index}>
       {/* By position: a custom record's patch can repeat an address. */}
-      {rows.map((row, at) => (
-        <Row key={at} row={row} columns={columns} colours={colours} pickable={pickable} picked={sideOf(row)}
-          first={kindOf(row) !== (at === 0 ? before : kindOf(rows[at - 1]))} />
-      ))}
+      {rows.map((row, at) => {
+        const under = cards?.rows.get(at);
+        const drawn = (
+          <Row key={at} row={row} columns={columns} colours={colours} pickable={pickable} picked={sideOf(row)}
+            comments={under?.length} first={kindOf(row) !== (at === 0 ? before : kindOf(rows[at - 1]))} />
+        );
+        return under === undefined ? drawn : (
+          <Fragment key={at}>
+            {drawn}
+            {/* No row: what counts a chunk's rows skips it. */}
+            <div className="combine-view__diff-comments" data-cards="">
+              {under.map((placed) => <DiffComment key={placed.card.id} placed={placed} />)}
+            </div>
+          </Fragment>
+        );
+      })}
     </div>
   );
 }, sameChunk);
@@ -444,27 +468,50 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const count = rows === null ? 0 : Math.min(rows.length, steps * STEP_ROWS);
   const shown = useMemo(() => rows?.slice(0, count) ?? null, [rows, count]);
   const parts = useMemo(() => (shown === null ? [] : chunksOf(shown)), [shown]);
-  // Wrapped lines take what they take: a mounted chunk is measured, any other counts one line a row.
-  const [sizes, setSizes] = useState<{ of: unknown; width: number; heights: ReadonlyMap<number, number> }>(
-    { of: null, width: 0, heights: new Map() },
-  );
-  const heights = wrap && sizes.of === rows && sizes.width === width ? sizes.heights : undefined;
+  const cards = folded ? undefined : listed?.cards;
+  const placed = cards?.placed ?? NO_CARDS;
+  const under = useMemo(() => (shown === null || placed.length === 0 ? NO_CHUNKS : cardsByChunk(shown, placed)), [shown, placed]);
+  // Wrapped lines and cards take what they take: a mounted chunk is measured, any other counts one
+  // line a row and a usual card's height.
+  const [sizes, setSizes] = useState<{
+    of: unknown; width: number; wrap: boolean; heights: ReadonlyMap<number, { height: number; cards: string }>;
+  }>({ of: null, width: 0, wrap: false, heights: new Map() });
+  const heights = sizes.of === rows && sizes.width === width && sizes.wrap === wrap ? sizes.heights : undefined;
+  const cardsOf = (index: number) => under.get(index)?.key ?? '';
+  const varies = (index: number) => wrap || under.has(index);
   let below = 0;
-  const chunks = heights === undefined ? parts : parts.map((part, index) => {
-    const chunk = { ...part, top: below, height: heights.get(index) ?? part.height };
+  const chunks = !wrap && under.size === 0 ? parts : parts.map((part, index) => {
+    const known = varies(index) ? heights?.get(index) : undefined;
+    const chunk = { ...part, top: below,
+      height: known?.cards === cardsOf(index) ? known.height : part.height + (under.get(index)?.height ?? 0) };
     below += chunk.height;
     return chunk;
   });
-  useLayoutEffect(() => {
-    if (!wrap) return;
-    let next: Map<number, number> | undefined;
+  const measureChunks = () => {
+    if (!wrap && under.size === 0) return;
+    let next: Map<number, { height: number; cards: string }> | undefined;
     for (const element of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-chunk') ?? []) {
       const index = Number(element.dataset.chunk);
-      const height = element.getBoundingClientRect().height;
-      if (height > 0 && heights?.get(index) !== height) (next ??= new Map(heights)).set(index, height);
+      if (!varies(index)) continue;
+      const { height } = element.getBoundingClientRect();
+      const known = heights?.get(index);
+      if (height > 0 && (known?.height !== height || known.cards !== cardsOf(index))) {
+        (next ??= new Map(heights)).set(index, { height, cards: cardsOf(index) });
+      }
     }
-    if (next !== undefined) setSizes({ of: rows, width, heights: next });
-  });
+    if (next !== undefined) setSizes({ of: rows, width, wrap, heights: next });
+  };
+  useLayoutEffect(measureChunks);
+  // A card that gets another button may get another line, and draws nothing here.
+  const remeasure = useRef(measureChunks);
+  useLayoutEffect(() => { remeasure.current = measureChunks; });
+  const carded = under.size > 0;
+  useLayoutEffect(() => {
+    if (!carded || lines.current === null || typeof ResizeObserver === 'undefined') return;
+    const resize = new ResizeObserver(() => remeasure.current());
+    resize.observe(lines.current);
+    return () => resize.disconnect();
+  }, [carded]);
   const held = useSelectionEnds(lines, 'data-chunk', !folded);
   useDiffCopy(root, node, count);
   const offered = useContext(DiffCommentsContext);
@@ -503,7 +550,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     if (gap > 0) content.push(<div key={`gap-${index}`} style={{ height: gap }} />);
     gap = 0;
     content.push(<ChunkRows key={index} index={index} rows={chunk.rows} columns={columns} colours={colours}
-      pickable={pickable} picked={pickedIn(chunk.rows, picked)} before={kindOf(shown?.[index * CHUNK_ROWS - 1])} />);
+      pickable={pickable} picked={pickedIn(chunk.rows, picked)} cards={under.get(index)} before={kindOf(shown?.[index * CHUNK_ROWS - 1])} />);
   });
   if (gap > 0) content.push(<div key="gap-end" style={{ height: gap }} />);
   const left = rows === null ? 0 : rows.length - count;
@@ -657,7 +704,8 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     changed.deletions === undefined ? undefined : `−${changed.deletions}`,
     node.truncated ? 'partly loaded' : undefined,
   ];
-  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 80 : 38);
+  const commented = listed?.cards?.count ?? 0;
+  const taken = (commented > 0 ? 40 : 0) + counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 80 : 38);
   const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && two ? 2 : 1)) : Infinity;
   const [status, additions, deletions, partly] = counted;
   const section = file?.sections[0];
@@ -676,7 +724,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     >
       {node.path && (
         <h3 className="combine-view__diff-header" data-tall={rename && !two ? 'true' : undefined}>
-          <button ref={toggle} type="button" aria-expanded={!folded} aria-label={fileLabel(node, false)}
+          <button ref={toggle} type="button" aria-expanded={!folded} aria-label={fileLabel(node, false, false, node.path, commentsLabel(commented, listed?.cards?.waiting))}
             tabIndex={headerTabIndex}>
             <DiffIcon d={folded ? CHEVRON_FOLDED : CHEVRON_OPEN} />
             <span className="combine-view__diff-names">
@@ -697,6 +745,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
             {additions && <span className="combine-view__diff-additions">{additions}</span>}
             {deletions && <span className="combine-view__diff-deletions">{deletions}</span>}
             {partly && <span className="combine-view__diff-type">{partly}</span>}
+            {commented > 0 && <CommentCount count={commented} waiting={listed?.cards?.waiting === true} />}
           </button>
           {markable && (
             <button ref={mark} type="button" className="combine-view__diff-viewed" aria-label="Viewed"
@@ -705,6 +754,11 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
             </button>
           )}
         </h3>
+      )}
+      {cards !== undefined && cards.lost.length > 0 && (
+        <div className="combine-view__diff-comments">
+          {cards.lost.map((each) => <DiffComment key={each.card.id} placed={each} />)}
+        </div>
       )}
       {!folded && (
         <div

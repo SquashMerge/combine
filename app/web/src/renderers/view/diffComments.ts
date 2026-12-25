@@ -1,6 +1,7 @@
 /** Where a comment on lines of a diff points, and where those lines are in the diff drawn now. */
 import { createContext } from 'react';
-import type { DiffAnchor, DiffSubject, QuotedLine } from '../../model/panelThreads';
+import type { DiffAnchor, DiffSubject, QuotedLine, ThreadButton } from '../../model/panelThreads';
+import type { DecimalU64 } from '../../model/ids';
 import type { BoundDiff } from './binder';
 import { parsedFile } from './diffList';
 import type { DiffFile, DiffLine, Hunk, Side } from './diffModel';
@@ -158,6 +159,120 @@ export interface Picking {
   extended: boolean;
 }
 
+/** What a button of a card does. `show` opens the list at the comment. */
+export type CardAction = ThreadButton['action'] | 'edit' | 'send_draft' | 'show';
+
+export interface CardButton {
+  action: CardAction;
+  label: string;
+  title?: string | undefined;
+}
+
+/** A comment as the diff draws it. It is another object only when something it shows has changed. */
+export interface DiffCard {
+  id: DecimalU64;
+  anchor: DiffAnchor;
+  /** What the user wrote. */
+  text: string;
+  /** Where it stands, such as "Not sent". */
+  label: string;
+  /** What the agent wrote last. */
+  said: { by: string; text: string } | null;
+  /** Combine's own words on where it stands. */
+  note: string | null;
+  buttons: readonly CardButton[];
+  /** What else a send from the card takes along. */
+  also?: string | undefined;
+  finished: boolean;
+  /** The agent asked something. */
+  waiting: boolean;
+}
+
+/** A card and the lines it is on now, or was on where they are lost. */
+export interface PlacedCard {
+  card: DiffCard;
+  side: Side;
+  section: number;
+  start: number;
+  end: number;
+  lost?: 'outdated' | 'hidden';
+}
+
+/** The comments on one file. */
+export interface FileCards {
+  /** Another one when a card's words or place change, and with them its height. */
+  key: string;
+  /** Those under their lines, in the order they were made. */
+  placed: readonly PlacedCard[];
+  /** Those under the file's header, whose lines aren't in the diff any more. */
+  lost: readonly PlacedCard[];
+  /** Drafts and unfinished comments, the lost ones too. */
+  count: number;
+  /** One of them waits for the user's answer. */
+  waiting: boolean;
+}
+
+/** The quoted lines a card shows. */
+export const QUOTE_ON_CARD = 8;
+
+const versions = new WeakMap<DiffCard, number>();
+let version = 0;
+
+/** Names the card and its lines, for as long as neither changes. */
+export function cardKey({ card, side, section, start, end, lost }: PlacedCard): string {
+  let own = versions.get(card);
+  if (own === undefined) versions.set(card, own = version += 1);
+  return `${own}${side}${section}:${start}-${end}${lost ?? ''}`;
+}
+
+/** What a card takes until it is measured. */
+const cardHeight = ({ card, lost }: PlacedCard): number =>
+  (card.finished ? 32 : 72) + (lost === undefined ? 0 : 18 * Math.min(QUOTE_ON_CARD, card.anchor.lines.length));
+export const cardsHeight = (cards: readonly PlacedCard[]): number => cards.reduce((sum, card) => sum + cardHeight(card), 0);
+
+/**
+ * The cards of each file that has some. A finished comment whose lines are lost, and one whose file
+ * isn't there, is only in the list. `places` keeps what was found for these files and this subject.
+ */
+export function placeCards(
+  cards: readonly DiffCard[], drawn: DrawnDiff, places: WeakMap<DiffAnchor, DiffPlace>, before: ReadonlyMap<BoundDiff, FileCards>,
+): ReadonlyMap<BoundDiff, FileCards> {
+  if (cards.length === 0) return before.size === 0 ? before : new Map();
+  const nodes = new Map<string, BoundDiff>();
+  for (const file of drawn.files) if (file.path && !nodes.has(file.path)) nodes.set(file.path, file);
+  const files = new Map<BoundDiff, { placed: PlacedCard[]; lost: PlacedCard[] }>();
+  for (const card of cards) {
+    const { anchor } = card;
+    const node = nodes.get(anchor.path);
+    if (node === undefined) continue;
+    let place = places.get(anchor);
+    if (place === undefined) places.set(anchor, place = placeOf(anchor, { ...drawn, files: [node] }));
+    const { side, section } = anchor;
+    const here = place.at === 'here' || place.at === 'moved';
+    if (!here && (card.finished || (place.at !== 'outdated' && place.at !== 'hidden'))) continue;
+    let on = files.get(node);
+    if (on === undefined) files.set(node, on = { placed: [], lost: [] });
+    if (place.at === 'here' || place.at === 'moved') {
+      on.placed.push({ card, side, section: place.section, start: place.start, end: place.end });
+    } else on.lost.push({ card, side, section, start: anchor.start, end: anchor.end, lost: place.at as 'outdated' | 'hidden' });
+  }
+  const next = new Map<BoundDiff, FileCards>();
+  for (const [node, { placed, lost }] of files) {
+    const key = [...lost, ...placed].map(cardKey).join();
+    const old = before.get(node);
+    const open = [...lost, ...placed].filter(({ card }) => !card.finished);
+    next.set(node, old?.key === key ? old
+      : { key, placed, lost, count: open.length, waiting: open.some(({ card }) => card.waiting) });
+  }
+  return next.size === before.size && [...next].every(([node, file]) => before.get(node) === file) ? before : next;
+}
+
+/** A line, or what a file says of its comments. */
+export function commentsLabel(count: number, waiting = false): string | undefined {
+  return count === 0 ? undefined
+    : `${count} ${count === 1 ? 'comment' : 'comments'}${waiting ? ', waiting for your answer' : ''}`;
+}
+
 /** What the panel gives the diffs it draws, so that their lines can be commented on. */
 export interface DiffComments {
   /** What the diff drawn now is of. */
@@ -168,6 +283,14 @@ export interface DiffComments {
   pick: ((anchor: DiffAnchor, how: Picking) => void) | undefined;
   /** A list of diffs says what it draws, and `null` once it draws it no more. */
   report?: (drawn: DrawnDiff | null) => void;
+  /** The comments to draw, in the order they were made: none that is closed. */
+  cards?: readonly DiffCard[];
+  /** The cards' buttons are off, but for those that only show something. */
+  cardsOff?: boolean;
+  /** A button of a card was pressed. */
+  act?: (id: DecimalU64, action: CardAction) => void;
+  /** A list that fills its panel hands over how to go to a comment's lines, until the returned call. */
+  reach?: (go: (anchor: DiffAnchor) => void) => () => void;
 }
 
 export const DiffCommentsContext = createContext<DiffComments | undefined>(undefined);

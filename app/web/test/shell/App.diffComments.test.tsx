@@ -25,7 +25,9 @@ const KIND = {
 } satisfies JsonObject;
 const SUBJECT = { id: 'pr/1', label: 'acme/widgets#1' };
 
-function summary(id: string, resultId: string): PanelSummary {
+let layout: ReturnType<typeof layOut>;
+
+function summary(id: string, resultId: string, subject = SUBJECT): PanelSummary {
   return {
     id, title: id, renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null,
     createdBy: null, lifetime: 'persistent',
@@ -35,7 +37,7 @@ function summary(id: string, resultId: string): PanelSummary {
       announcement: {
         resultId: resultId as DecimalU64, generation: '1' as DecimalU64, targetGeneration: '1' as DecimalU64,
         descriptorHash: 'descriptor', recordType: 'plugin/items@1', bytes: 10, records: 2, errors: 0,
-        recordsCapped: false, asOfMs: 1, finishedMs: 1, mark: 'current', freshPublication: true, subject: SUBJECT,
+        recordsCapped: false, asOfMs: 1, finishedMs: 1, mark: 'current', freshPublication: true, subject,
       },
     },
   };
@@ -45,6 +47,8 @@ class Daemon extends MemoryPanelPort {
   records: FileRecord[] = files(3, 30);
   /** A cursor says there are pages still to load. */
   more = false;
+  /** What the diff is of. */
+  subject = SUBJECT;
 
   override fetchResult(_host: HostId, spacePath: string, panel: string, resultId: DecimalU64): Promise<PanelResultContent> {
     return Promise.resolve({
@@ -70,7 +74,7 @@ const flush = async () => {
 };
 
 async function mount({ records = files(3, 30), more = false } = {}) {
-  const layout = layOut();
+  layout = layOut();
   const daemon = new Daemon();
   daemon.records = records;
   daemon.more = more;
@@ -108,7 +112,7 @@ async function mount({ records = files(3, 30), more = false } = {}) {
       act(() => daemon.emit({
         kind: 'list', nativeSession: daemon.nativeSession, hostId: HOST_A, request: daemon.watchRequest,
         list: {
-          space: PATH, panels: ['rec', 'other', 'spare'].map((id) => summary(id, String(resultId))),
+          space: PATH, panels: ['rec', 'other', 'spare'].map((id) => summary(id, String(resultId), daemon.subject)),
           closedPanels: [], skipped: [], error: null,
         },
       }));
@@ -303,5 +307,98 @@ describe('comments on a diff in the window', () => {
     type('Kept');
     await app.layout([TABS[1]!]);
     expect(app.daemon.threadDrafts.map((call) => call.draft.text)).toEqual(['Kept']);
+  });
+
+  const sent = (id: string, at: DiffAnchor, over: Partial<PanelThread['requests'][number]> = {}): PanelThread['requests'][number] => ({
+    id: id as DecimalU64, origin: 'user', reached: true, phase: 'open', progress: null, createdMs: 1, updatedMs: 1, anchor: at,
+    messages: [{ from: 'user', text: `sent ${id}`, atMs: 1, queuedMs: 1, delivery: 'sent' }], ...over,
+  });
+  const cards = () => [...document.querySelectorAll<HTMLElement>('[data-comment]')].map((each) => each.dataset.comment);
+  const listRow = (id: string) => document.querySelector<HTMLElement>(`.request-list [data-request="${id}"]`)!;
+
+  it('43: the list goes to a comment’s lines and keeps the focus, and says why it can’t', async () => {
+    const app = await mount({ records: files(6, 100) });
+    const far = anchor('src/file-4.ts', { start: 60, end: 60, lines: [{ text: 'line 60', changed: false, cut: false }] });
+    await app.push(drafts(far, anchor('src/nowhere.ts')));
+    await click(screen.getByRole('button', { name: 'Show requests' }));
+    const go = within(listRow('1')).getByRole('button', { name: 'src/file-4.ts, new line 60' });
+    expect(lineAt(4, 60)?.getBoundingClientRect().top).not.toBe(64);
+    await click(go);
+    await flush();
+    settle(layout);
+    expect(lineAt(4, 60)!.getBoundingClientRect().top).toBe(64);
+    expect(document.activeElement).toBe(go);
+    expect(listRow('2').textContent).toContain('This file is no longer in the diff');
+    expect(listRow('2').querySelector('.request-place button')).toBeNull();
+    app.daemon.more = true;
+    await app.refresh(files(6, 100));
+    expect(listRow('2').textContent).toContain("This file isn't loaded yet");
+  });
+
+  it('41: a card sends, opens the box on its question and shows its row in the list', async () => {
+    const app = await mount();
+    const question = sent('9', anchor('src/file-0.ts'), { phase: 'waiting', messages: [
+      { from: 'user', text: 'Why?', atMs: 1, queuedMs: 1, delivery: 'sent' },
+      { from: 'agent', text: 'Which one?', atMs: 2, kind: 'question', by: { terminal: 'term-1' as TermId, app: 'codex' } },
+    ] });
+    await app.push({ ...drafts(anchor('src/file-0.ts')), requests: [question] });
+    expect(cards()).toEqual(['1', '9']);
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    const card = (id: string) => within(document.querySelector<HTMLElement>(`[data-comment="${id}"]`)!);
+    await click(card('9').getByRole('button', { name: 'Answer' }));
+    expect(document.activeElement).toBe(field());
+    await escape();
+    await click(card('1').getByText(/^Send to /));
+    expect(app.daemon.threadActions.at(-1)!.action).toMatchObject({ type: 'send_drafts', drafts: [{ id: '1', place: { type: 'at', start: 2, end: 2 } }] });
+    await resolve(() => app.daemon.threadActions.at(-1)!.resolve());
+    const said = card('9').getByText('codex: Which one?');
+    Object.defineProperty(said, 'scrollHeight', { value: 200 });
+    settle(layout);
+    await flush();
+    await click(card('9').getByRole('button', { name: 'Show all' }));
+    expect(listRow('9')).not.toBeNull();
+  });
+
+  it('29: an answer moves no focus, and is announced by the line under the panel alone', async () => {
+    const app = await mount();
+    const at = anchor('src/file-0.ts');
+    await app.push({ ...drafts(), requests: [sent('9', at)] });
+    act(() => lineAt(0, 6)!.focus());
+    await app.push({ ...drafts(), requests: [sent('9', at, { phase: 'waiting' })] });
+    expect(document.activeElement).toBe(lineAt(0, 6));
+    expect(box()).toBeNull();
+    expect(document.querySelector('[data-comment]')!.closest('[aria-live], [role="status"]')).toBeNull();
+  });
+
+  it('47: a refresh keeps the text and caret of the open box, and marks its lines where they are now', async () => {
+    const app = await mount();
+    await pick(3);
+    type('Why this?');
+    field().setSelectionRange(3, 5);
+    const before = field();
+    const [first, ...rest] = files(3, 30);
+    const lines = first!.patch.split('\n');
+    // Two lines more above it, in a new blob.
+    const moved = ['index a1a1a1a..c2c2c2c 100644', '@@ -1,30 +1,32 @@', '+top', '+top too', ...lines.slice(2)].join('\n');
+    await app.refresh([{ ...first!, patch: moved }, ...rest]);
+    expect(field()).toBe(before);
+    expect([field().value, field().selectionStart, field().selectionEnd]).toEqual(['Why this?', 3, 5]);
+    expect(document.activeElement).toBe(field());
+    const marked = [...document.querySelectorAll('.combine-view__diff-row')]
+      .filter((each) => each.querySelector('[data-picked]') !== null).map((each) => (each as HTMLElement).dataset.newLine);
+    expect(marked).toEqual(['5']);
+  });
+
+  it('48: the cards of a pull request go with it and come back, and another has none of them', async () => {
+    const app = await mount();
+    await app.push(drafts(anchor('src/file-0.ts')));
+    expect(cards()).toEqual(['1']);
+    app.daemon.subject = { id: 'pr/2', label: 'acme/widgets#2' };
+    await app.refresh(files(3, 30));
+    expect(cards()).toEqual([]);
+    expect(document.querySelector('.combine-view__diff-commented')).toBeNull();
+    app.daemon.subject = SUBJECT;
+    await app.refresh(files(3, 30));
+    expect(cards()).toEqual(['1']);
   });
 });
