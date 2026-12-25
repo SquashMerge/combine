@@ -3178,6 +3178,7 @@ mod tests {
             [
                 "append",
                 "approved",
+                "changesReviews",
                 "closed",
                 "created",
                 "disconnected",
