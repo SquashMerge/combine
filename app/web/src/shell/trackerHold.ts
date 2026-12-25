@@ -16,9 +16,16 @@ const topIn = (scroller: HTMLElement, part: HTMLElement): number =>
 export function placesOf(scroller: HTMLElement, wanted: string, leaves: boolean): Places {
   const all = parts(scroller);
   const at = all.findIndex((part) => part.dataset['place'] === wanted);
-  const tops = all.slice(0, at + 1).reverse().map((part) => ({ place: part.dataset['place'] ?? '', top: topIn(scroller, part) }));
-  // Of the parts above only those in sight say anything to the user.
-  return tops.filter(({ top }, index) => (index === 0 ? !leaves : top >= 0));
+  const edge = scroller.getBoundingClientRect().top;
+  const places: Places = [];
+  for (let index = at; index >= 0; index -= 1) {
+    const part = all[index]!;
+    const top = part.getBoundingClientRect().top - edge;
+    // Of the parts above only those in sight say anything to the user, and the rest are further up still.
+    if (index < at && top < 0) break;
+    if (index < at || !leaves) places.push({ place: part.dataset['place'] ?? '', top });
+  }
+  return places;
 }
 
 /** The nearest there is to a scroll position, and the room above or below that makes up the rest. */
@@ -56,7 +63,8 @@ export function rowRead(scroller: HTMLElement): string | null {
   const limits = scroller.getBoundingClientRect();
   const row = [...scroller.querySelectorAll<HTMLElement>('li[data-open]')].find((open) => {
     const { top, bottom } = open.getBoundingClientRect();
-    return bottom >= limits.top && top <= limits.bottom;
+    // Strictly: a folded list and its rows are all at 0, and nothing of them is in sight.
+    return bottom > limits.top && top < limits.bottom;
   });
   return row?.dataset['place'] ?? null;
 }
@@ -66,7 +74,14 @@ export function placeIn(scroller: HTMLElement, place: string | null): string | n
   const all = parts(scroller);
   if (place !== null && all.some((part) => part.dataset['place'] === place)) return place;
   const { bottom } = scroller.getBoundingClientRect();
-  return all.filter((part) => part.getBoundingClientRect().top < bottom).at(-1)?.dataset['place'] ?? null;
+  // The parts come from the top down, so not every one has to be measured.
+  let [first, end] = [0, all.length];
+  while (first < end) {
+    const middle = (first + end) >> 1;
+    if (all[middle]!.getBoundingClientRect().top < bottom) first = middle + 1;
+    else end = middle;
+  }
+  return all[first - 1]?.dataset['place'] ?? null;
 }
 
 /** What `keepHeight` needs to know from before an update. */
@@ -75,8 +90,11 @@ export interface SectionBefore {
   empty: boolean;
 }
 
-export const sectionBefore = (section: HTMLElement): SectionBefore =>
-  ({ height: section.offsetHeight, empty: section.childElementCount === 0 || section.hidden === true });
+/** One whose items have gone while its height is kept isn't empty: it still takes that room. */
+export const sectionBefore = (section: HTMLElement): SectionBefore => ({
+  height: section.offsetHeight,
+  empty: section.hidden === true || (section.childElementCount === 0 && section.style.height === ''),
+});
 
 /** Keeps the section's height. One that was empty may take room that is free, and else shows later. */
 export function keepHeight(section: HTMLElement, before: SectionBefore): void {

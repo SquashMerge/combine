@@ -242,6 +242,113 @@ describe('an error belongs to its press', () => {
   });
 });
 
+describe('only the newest press of a row counts', () => {
+  const page = { links: [{ url: 'https://a.example/' }] };
+  const link = () => button('Item 1', 'a.example');
+  function slowPages(pages: MemoryOpenUrlPort): ((done?: false) => void)[] {
+    const answers: ((done?: false) => void)[] = [];
+    pages.openUrl = () => new Promise((answer) => { answers.push(answer); });
+    return answers;
+  }
+  const alert = () => within(row('Item 1')).queryByRole('alert')?.textContent;
+
+  it.each(['refused', 'done'])('when an older Done is %s only after a newer one', async (how) => {
+    const { actions, push } = mount([item(1), item(2)]);
+    actions.defer();
+    key(button('Item 1', 'Done'));
+    push([item(1, { statusMs: NOW - 5 }), item(2)]);
+    key(button('Item 1', 'Done'));
+    await act(async () => (how === 'done' ? actions.resolve() : actions.reject('Old')));
+    expect(alert()).toBeUndefined();
+    // The newer one is still out: its buttons stay off, and the focus goes on once it is done.
+    expect(off(button('Item 1', 'Done'))).toBe(true);
+    await act(async () => actions.resolve());
+    expect(off(button('Item 1', 'Done'))).toBe(false);
+    push([item(2)]);
+    expect(document.activeElement).toBe(button('Item 2', 'Done'));
+  });
+
+  it('when a page does not open only after a Done that is out, or was refused', async () => {
+    const { actions, pages, push } = mount([item(1, page)]);
+    const answers = slowPages(pages);
+    actions.defer();
+    click(link());
+    push([item(1, { ...page, statusMs: NOW - 5 })]);
+    click(link());
+    click(button('Item 1', 'Done'));
+    await act(async () => answers[0]!(false));
+    await act(async () => answers[1]!(false));
+    expect(off(button('Item 1', 'Done'))).toBe(true);
+    expect(alert()).toBeUndefined();
+    click(link());
+    await act(async () => actions.reject('No reply'));
+    await act(async () => answers[2]!(false));
+    expect(alert()).toContain("Couldn't open");
+    click(link());
+    click(button('Item 1', 'Done'));
+    await act(async () => actions.reject('No reply'));
+    await act(async () => answers[3]!());
+    expect(alert()).toBe('No reply');
+  });
+
+  it('and of two pages', async () => {
+    const { pages } = mount([item(1, page)]);
+    const answers = slowPages(pages);
+    click(link());
+    click(link());
+    await act(async () => answers[1]!(false));
+    await act(async () => answers[0]!());
+    expect(alert()).toContain("Couldn't open");
+  });
+
+  it('and goes with its item, as what was open does: another one may get its ID', async () => {
+    const { actions, push } = mount([item(1, { detail: 'More' }), item(2)]);
+    actions.fail('No reply');
+    click(button('Item 1', 'Done'));
+    await settle();
+    click(screen.getByRole('button', { name: 'Item 1' }));
+    expect(alert()).toBe('No reply');
+    push([item(2)]);
+    push([item(1, { detail: 'More' }), item(2)]);
+    expect(alert()).toBeUndefined();
+    expect(row('Item 1').dataset['open']).toBeUndefined();
+  });
+});
+
+it('reads the clock only while there are items', () => {
+  vi.useFakeTimers({ now: NOW });
+  try {
+    const { push } = mount([]);
+    expect(vi.getTimerCount()).toBe(0);
+    push([item(1)]);
+    expect(vi.getTimerCount()).toBe(1);
+    push([]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('measures only what is in sight of a long list, open details or not', async () => {
+  const many = (title = 'Item 1') => Array.from({ length: 300 }, (_, n) => item(n + 1, { detail: `Text ${n + 1}`, ...(n === 0 ? { title } : {}) }));
+  const { push } = mount(many());
+  for (const id of [291, 292, 293]) click(screen.getByText(`Item ${id}`));
+  await screen.findByText('Text 293');
+  fireEvent.pointerOver(screen.getByText('Item 299'));
+  const all = [...document.querySelectorAll('[data-place]')];
+  const measured = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    const top = all.includes(this) ? 20 * all.indexOf(this) - 5_700 : 0;
+    return { top, bottom: top + 20, height: 20 } as DOMRect;
+  });
+  try {
+    push(many('Changed'));
+    expect(measured.mock.calls.length).toBeGreaterThan(5);
+    expect(measured.mock.calls.length).toBeLessThan(40);
+  } finally {
+    measured.mockRestore();
+  }
+});
+
 describe('the owner is as it is now', () => {
   const TODO = (presence: 'here' | 'moved' | 'other_program' | 'gone') => item(1, { status: 'todo', owner: { ...OWNER, presence } });
 
@@ -667,6 +774,32 @@ describe('the section keeps its height while the user is in the rail', () => {
     expect(height()).toBe(`${was}px`);
     // The reason is scrolled into sight all the same.
     expect(vi.mocked(reveal)).toHaveBeenCalledTimes(1);
+  });
+
+  it('also once it is empty, and when an item comes to it then', () => {
+    const push = inRail([item(1), item(2)]);
+    fireEvent.pointerOver(aSpace());
+    push([]);
+    push([item(3)]);
+    expect(height()).toBe('100px');
+  });
+
+  it('not for an open item in a folded tracker', () => {
+    const push = inRail([item(1), item(2), item(3)]);
+    click(screen.getByRole('button', { name: 'Item 1' }));
+    click(header());
+    push([item(1), item(2)]);
+    expect(height()).toBe('');
+  });
+
+  it('nor once the open item in sight has gone and the user is elsewhere', () => {
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 20, height: 20 } as DOMRect);
+    const push = inRail([item(1), item(2), item(3)]);
+    click(screen.getByRole('button', { name: 'Item 1' }));
+    push([item(1), item(2)]);
+    expect(height()).toBe('150px');
+    push([]);
+    expect(height()).toBe('');
   });
 
   it('knows the pointer again after the list was empty', async () => {

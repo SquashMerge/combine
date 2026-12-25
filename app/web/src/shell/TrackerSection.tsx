@@ -36,7 +36,7 @@ export const TrackerSection = memo(function TrackerSection({
   const [folds, setFolds] = useState<ReadonlyMap<ItemStatus, boolean>>(new Map());
   const scroller = useRef<HTMLDivElement>(null);
   const header = useRef<HTMLButtonElement>(null);
-  const minute = useNow(now);
+  const minute = useNow(now, hosts.some((host) => (host.tracker ?? []).length > 0));
   // A started item says "No answer yet" once its agent has been idle for long enough.
   const tick = useUnansweredTick(hosts.flatMap((host) => (host.tracker ?? []).map((item) => ({
     idleSinceMs: item.start === null || item.owner === null ? undefined : idleSince(host, item.owner.terminal, item),
@@ -106,7 +106,8 @@ export const TrackerSection = memo(function TrackerSection({
     const own = ownPress.current;
     ownPress.current = false;
     if (place.current === null) return;
-    if (own || before === null) grow();
+    // With what they read gone and the user elsewhere, no event would let go of the height later.
+    if (own || before === null || !held()) grow();
     else keepHeight(place.current, before as SectionBefore);
   };
 

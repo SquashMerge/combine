@@ -189,6 +189,16 @@ describe('when an item can start', () => {
   });
 });
 
+it('looks through the spaces of a host once, not for each item', () => {
+  const [idle, other] = [space(HOST_A, '/src/widgets', [terminal('hc:t8', 'codex')]), space(HOST_A, '/src/other', [terminal('hc:t9', 'x')])];
+  let looked = 0;
+  const { terminals } = other;
+  Object.defineProperty(other, 'terminals', { get: () => { looked += 1; return terminals; } });
+  const items = Array.from({ length: 50 }, (_, n) => item(String(n + 1), { owner: { ...HERE, terminal: 'hc:t9' as TermId } }));
+  expect(trackerView([hostWith(items, [], { spaces: [idle, other] })], NOW).groups[0]?.rows).toHaveLength(50);
+  expect(looked).toBe(1);
+});
+
 describe('once it was started', () => {
   type Delivery = Extract<ThreadMessage, { from: 'user' }>['delivery'];
   function start(delivery: Delivery, hold: HoldReason | null = null, patch: Partial<PanelRequest> = {}): PanelThread {

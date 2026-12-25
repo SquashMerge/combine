@@ -3,7 +3,7 @@
  * Nothing here draws or acts. An item's title is one safe line; its detail and links are an
  * agent's text, so a link's words are made here, from its address.
  */
-import type { HostView, ItemStatus, TerminalSummary, TrackerItem } from './hosts';
+import type { HostView, ItemStatus, SpaceView, TerminalSummary, TrackerItem } from './hosts';
 import { type HostId, type TermId, compareDecimalU64 } from './ids';
 import { type RequestView, appName, isUnfinished, requestView } from './panelThreads';
 import { agoText } from './records';
@@ -68,12 +68,22 @@ export interface TrackerView {
 /** Since when a terminal's agent is idle for this item's Start, as the app saw it; `undefined` if it isn't. */
 export type IdleSince = (host: HostView, terminal: TermId, item: TrackerItem) => number | undefined;
 
-function listed(host: HostView, id: TermId | undefined): { space: SpaceKey; terminal: TerminalSummary } | null {
+/** A host's spaces and terminals by name, so that not each of its many items looks through them all. */
+interface Listed {
+  spaces: ReadonlyMap<string, SpaceView>;
+  terminals: ReadonlyMap<TermId | undefined, { space: SpaceKey; terminal: TerminalSummary }>;
+}
+
+function listedOf(host: HostView): Listed {
+  const spaces = new Map<string, SpaceView>();
+  const terminals = new Map<TermId | undefined, { space: SpaceKey; terminal: TerminalSummary }>();
   for (const space of host.spaces) {
-    const terminal = space.terminals.find((candidate) => candidate.id === id);
-    if (terminal !== undefined) return { space: space.key, terminal };
+    if (!spaces.has(space.key.path)) spaces.set(space.key.path, space);
+    for (const terminal of space.terminals) {
+      if (!terminals.has(terminal.id)) terminals.set(terminal.id, { space: space.key, terminal });
+    }
   }
-  return null;
+  return { spaces, terminals };
 }
 
 const STATE_WORDS = {
@@ -86,13 +96,13 @@ const STATE_WORDS = {
 } as const;
 
 /** The item's agent in words, and whether it is there to be told something. */
-function ownerView(host: HostView, { owner }: TrackerItem): { text: string; here: TerminalSummary | null } {
+function ownerView(listed: Listed, { owner }: TrackerItem): { text: string; here: TerminalSummary | null } {
   if (owner === null) return { text: 'agent unknown', here: null };
   const name = appName(owner);
   const gone = { text: `${name} is gone`, here: null };
   switch (owner.presence) {
     case 'here': {
-      const terminal = listed(host, owner.terminal)?.terminal;
+      const terminal = listed.terminals.get(owner.terminal)?.terminal;
       if (terminal === undefined || terminal.state === 'exited') return gone;
       return { text: `${name}, ${STATE_WORDS[terminal.agent?.state ?? 'unknown']}`, here: terminal };
     }
@@ -114,15 +124,14 @@ function startOff(offline: string | null, agent: ReturnType<typeof ownerView>, n
 }
 
 /** Where the line leads: to the agent's terminal while it is listed, else to the item's space. */
-function placeOf(host: HostView, hostId: HostId, item: TrackerItem, offline: string | null): ItemPlace {
+function placeOf(listed: Listed, hostId: HostId, item: TrackerItem, offline: string | null): ItemPlace {
   if (offline !== null) return { kind: 'none', reason: offline };
-  const found = listed(host, item.owner?.terminal);
+  const found = listed.terminals.get(item.owner?.terminal);
   // A running terminal of an agent that is gone is another one's: a new backend gives IDs anew.
-  if (found !== null && (item.owner?.presence !== 'gone' || found.terminal.state === 'exited')) {
+  if (found !== undefined && (item.owner?.presence !== 'gone' || found.terminal.state === 'exited')) {
     return { kind: 'terminal', space: found.space, terminal: found.terminal.id };
   }
-  const space = host.spaces.find((candidate) => candidate.key.path === item.space);
-  if (space === undefined) return { kind: 'none', reason: "This space isn't there any more" };
+  if (!listed.spaces.has(item.space)) return { kind: 'none', reason: "This space isn't there any more" };
   return { kind: 'space', space: { hostId, path: item.space } };
 }
 
@@ -143,6 +152,7 @@ export function linkView(url: string): ItemLinkView | null {
 /** What a Start shows, from the words of a panel's request. No other agent can be chosen here. */
 function startedView(
   host: HostView,
+  listed: Listed,
   item: TrackerItem,
   off: string | null,
   offline: string | null,
@@ -154,7 +164,7 @@ function startedView(
   if (item.status !== 'todo' || thread === null || request === undefined) return null;
   // An agent that left the space, or whose terminal ID a new backend may have given away, is no longer there.
   const left = item.owner?.presence === 'gone' || item.owner?.presence === 'moved';
-  const there = left ? [] : (host.spaces.find((space) => space.key.path === item.space)?.terminals ?? []);
+  const there = left ? [] : (listed.spaces.get(item.space)?.terminals ?? []);
   const terminals = there.map((terminal) => {
     const since = idleSince(host, terminal.id, item);
     return since === undefined ? terminal : { ...terminal, idleSinceMs: since };
@@ -177,13 +187,13 @@ function startedView(
 const doneByText = ({ status, doneBy }: TrackerItem): string | null =>
   status !== 'done' ? null : doneBy === 'user' ? 'Done by you' : 'Done by an agent';
 
-function rowOf(host: HostView, hostId: HostId, item: TrackerItem, several: boolean, nowMs: number, idleSince: IdleSince): TrackerRow {
+function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem, several: boolean, nowMs: number, idleSince: IdleSince): TrackerRow {
   const session = actionSessionOf(host);
   const offline = session === null ? `${host.name} is offline` : null;
-  const agent = ownerView(host, item);
+  const agent = ownerView(listed, item);
   const off = startOff(offline, agent, appName(item.owner));
-  const started = startedView(host, item, off, offline, nowMs, idleSince);
-  const space = host.spaces.find((candidate) => candidate.key.path === item.space)?.name ?? folderName(item.space);
+  const started = startedView(host, listed, item, off, offline, nowMs, idleSince);
+  const space = listed.spaces.get(item.space)?.name ?? folderName(item.space);
   const age = agoText(item.checkedMs, nowMs);
   return {
     key: `${hostId}:${item.id}`,
@@ -193,7 +203,7 @@ function rowOf(host: HostView, hostId: HostId, item: TrackerItem, several: boole
     offline,
     line: [space, ...(several ? [host.name] : []), agent.text, age.replace(/ ago$/, '')],
     times: `Written ${agoText(item.writtenMs, nowMs)}, checked ${age}`,
-    place: placeOf(host, hostId, item, offline),
+    place: placeOf(listed, hostId, item, offline),
     links: item.links.flatMap(({ url }) => linkView(url) ?? []),
     doneBy: doneByText(item),
     start: item.status === 'todo' && started === null ? { off } : null,
@@ -214,7 +224,10 @@ export function trackerView(
   const rows = hosts.flatMap((host) => {
     const { hostId } = host;
     if (hostId === null) return [];
-    const own = (host.tracker ?? []).map((item) => rowOf(host, hostId, item, several, nowMs, idleSince));
+    const items = host.tracker ?? [];
+    if (items.length === 0) return [];
+    const listed = listedOf(host);
+    const own = items.map((item) => rowOf(host, listed, hostId, item, several, nowMs, idleSince));
     return own.sort((a, b) => compareDecimalU64(a.item.id, b.item.id));
   });
   // The sort is stable: equal times stay in the order of hosts, then of IDs.

@@ -2147,6 +2147,10 @@ export function App({
     },
     [endChoices, openTerminal, viewed],
   );
+  // One that stays the same for the Tracker, which would draw its every row again for a new one.
+  const newestView = useRef(openAndView);
+  newestView.current = openAndView;
+  const openFromTracker = useCallback((space: SpaceKey, id: TermId) => newestView.current(space, id), []);
   const selectSpaceFromPalette = useCallback(
     (space: SpaceKey) => {
       endChoices();
@@ -3050,7 +3054,7 @@ export function App({
             hosts={snapshot.hosts}
             port={terminalActionPort}
             openUrlPort={openUrlPort}
-            onShowTerminal={openAndView}
+            onShowTerminal={openFromTracker}
             onShowSpace={selectSpaceFromRail}
             idleSince={threads?.idleSince}
             now={now}

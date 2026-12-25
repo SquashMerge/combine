@@ -4,6 +4,7 @@ import { type ClientState, defaultClientState, emptySpaceState } from '../../src
 import type { HostView, TrackerItem } from '../../src/model/hosts';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import { App } from '../../src/shell/App';
+import { TrackerList } from '../../src/shell/TrackerList';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -12,9 +13,14 @@ import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
-import { HOST_A, snapshot, space, terminal } from '../support/snapshots';
+import { HOST_A, agent, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
 import { AGENT, NOW, OWNER, WIDGETS, codex, item, startOf, trackerHost } from '../support/trackerItems';
+
+vi.mock('../../src/shell/TrackerList', async (load) => {
+  const real = await load<typeof import('../../src/shell/TrackerList')>();
+  return { ...real, TrackerList: vi.fn(real.TrackerList) };
+});
 
 const HERE = '/src/alpha';
 const BUILD = terminal('term-1', 'build', 'make', 'running');
@@ -151,6 +157,20 @@ describe('looking isnt starting', () => {
     await act(async () => {});
     expect(shownSpace()).toBe('widgets');
   });
+});
+
+it('is not drawn again while the user goes from terminal to terminal', async () => {
+  const idle = terminal('term-3', 'Claude', 'claude', 'running', agent('idle'));
+  const spaces = [space(HOST_A, HERE, [BUILD, codex, idle])];
+  await mountApp([item(1, { status: 'todo', space: HERE })], { spaces });
+  const drawn = vi.mocked(TrackerList);
+  drawn.mockClear();
+  for (const id of ['term-3', AGENT, 'term-1']) {
+    click(document.querySelector(`li[data-term-id="${id}"] button`)!);
+    await act(async () => {});
+    expect(shownTerminal()).toBe(id);
+  }
+  expect(drawn).not.toHaveBeenCalled();
 });
 
 describe('a link opens the page', () => {

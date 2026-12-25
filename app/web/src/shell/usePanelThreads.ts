@@ -7,7 +7,7 @@
  * It is a store the drawn threads subscribe to, so that a keystroke redraws one thread and not the
  * window.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { PanelPort } from '../ipc/port';
 import type { HostsSnapshot, TerminalSummary } from '../model/hosts';
 import type { DecimalU64, TermId } from '../model/ids';
@@ -950,6 +950,12 @@ export function usePanelThreads(
     };
   }, [port, store]);
 
+  // The same one while only the agent used last changes: the Tracker draws its every row again for a new one.
+  const idleSince = useCallback<ItemIdleSince>((host, terminal, item) => {
+    const since = idle.get(idleKey(host.hostId ?? '', host.backend?.instance ?? null, terminal))?.since;
+    return since === undefined ? undefined : Math.max(since, starts.get(`${host.hostId}\n${item.id}`)?.at ?? 0);
+  }, [idle, starts]);
+
   return useMemo(() => {
     if (port === undefined) return undefined;
     if (snapshot !== null) {
@@ -958,10 +964,7 @@ export function usePanelThreads(
     }
     return {
       store,
-      idleSince(host, terminal, item) {
-        const since = idle.get(idleKey(host.hostId ?? '', host.backend?.instance ?? null, terminal))?.since;
-        return since === undefined ? undefined : Math.max(since, starts.get(`${host.hostId}\n${item.id}`)?.at ?? 0);
-      },
+      idleSince,
       space(space: SpaceKey): ThreadSpace {
         const host = snapshot?.hosts.find((candidate) => candidate.hostId === space.hostId);
         const terminals = host?.spaces.find((candidate) => sameSpace(candidate.key, space))?.terminals ?? [];
@@ -977,5 +980,5 @@ export function usePanelThreads(
         };
       },
     };
-  }, [idle, lastAgents, port, snapshot, starts, store]);
+  }, [idle, idleSince, lastAgents, port, snapshot, starts, store]);
 }

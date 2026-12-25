@@ -1,5 +1,5 @@
 /** What an agent wrote under a tracker item (#381): Markdown, with no HTML and links to web pages only. */
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
 import { useMarkdown } from '../renderers/view/markdown';
 import { BeforeUpdate } from './BeforeUpdate';
@@ -14,7 +14,8 @@ interface TrackerDetailProps {
   onDrawn: () => void;
 }
 
-export function TrackerDetail({ text, openUrlPort, onBefore, onDrawn }: TrackerDetailProps) {
+/** Not drawn again with the list: `onBefore` measures the page, once for each detail that is. */
+export const TrackerDetail = memo(function TrackerDetail({ text, openUrlPort, onBefore, onDrawn }: TrackerDetailProps) {
   const container = useRef<HTMLDivElement>(null);
   const result = useMarkdown([['', text]]);
   // While changed text is prepared the old one stays, so that the row keeps its height.
@@ -46,4 +47,4 @@ export function TrackerDetail({ text, openUrlPort, onBefore, onDrawn }: TrackerD
       {drawn?.ok === false && <p className="tracker-plain">{text}</p>}
     </div>
   );
-}
+});

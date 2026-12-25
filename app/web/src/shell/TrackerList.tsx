@@ -3,7 +3,7 @@
  * takes no focus, opens nothing and leaves what the user points at or reads where it is; only the
  * user's own press moves anything. Titles are plain text; no ID is ever shown.
  */
-import { type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
 import type { ItemStatus } from '../model/hosts';
 import type { TermId } from '../model/ids';
@@ -80,12 +80,42 @@ const placeAt = (target: EventTarget | null): string | null =>
   (target instanceof Element ? target.closest<HTMLElement>('[data-place]')?.dataset['place'] : null) ?? null;
 
 const heightOf = (list: HTMLElement, place: string | null): number | undefined =>
-  [...list.querySelectorAll<HTMLElement>('[data-place]')].find((part) => part.dataset['place'] === place)?.offsetHeight;
+  place === null ? undefined : [...list.querySelectorAll<HTMLElement>('[data-place]')].find((part) => part.dataset['place'] === place)?.offsetHeight;
+
+/** The newest presses of a row by their number: an answer to an older one says nothing any more. */
+interface Newest {
+  act: number;
+  /** Whether that Start, Done or Reopen has no answer yet. */
+  out: boolean;
+  page: number;
+}
+
+/** The same set or map if it holds nothing but `keys`. */
+const onlySet = (all: ReadonlySet<string>, keys: ReadonlySet<string>): ReadonlySet<string> =>
+  [...all].every((key) => keys.has(key)) ? all : new Set([...all].filter((key) => keys.has(key)));
+const onlyMap = <T,>(all: ReadonlyMap<string, T>, keys: ReadonlySet<string>): ReadonlyMap<string, T> =>
+  [...all.keys()].every((key) => keys.has(key)) ? all : new Map([...all].filter(([key]) => keys.has(key)));
 
 export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpace, folds, onFold, scroller, section, header }: TrackerListProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
   const list = useRef<HTMLDivElement>(null);
+  const calls = useRef(0);
+  const newestOf = useRef<ReadonlyMap<string, Newest>>(new Map());
+  // What the user opened or pressed goes with its item: an ID may come again for another one.
+  const items = useMemo(() => new Map(view.groups.flatMap(({ rows }) => rows.map((row) => [row.key, row.item] as const))), [view]);
+  const keys = useMemo(() => new Set(items.keys()), [items]);
+  const [known, setKnown] = useState(keys);
+  if (known !== keys) {
+    setKnown(keys);
+    setOpen(onlySet(open, keys));
+    setPresses(onlyMap(presses, keys));
+  }
+  const now = useRef({ items, presses });
+  useLayoutEffect(() => {
+    now.current = { items, presses };
+    newestOf.current = onlyMap(newestOf.current, keys);
+  });
   // The part the pointer is on, and whether the pointer is in the list at all, with its empty room.
   const pointed = useRef<string | null>(null);
   const pointing = useRef(false);
@@ -175,7 +205,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     if (before.under !== null && before.under !== sent?.row && heightOf(element, before.under) === undefined) {
       taken.current = { at: performance.now(), ...position.current };
     }
-    const item = sent === null ? undefined : view.groups.flatMap(({ rows }) => rows).find(({ key }) => key === sent.row)?.item;
+    const item = sent === null ? undefined : items.get(sent.row);
     if (sent !== null && (item === undefined || (item.status === 'done') === (sent.act === 'done'))) leaving.current = null;
     const own = growing.current;
     growing.current = null;
@@ -253,6 +283,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
 
   /** An answer may come late: its row is shown only while the user isn't at another one. */
   const showAnswer = (row: TrackerRow): void => {
+    if (now.current.items.get(row.key)?.statusMs !== row.item.statusMs) return;
     const wanted = wantedPlace();
     if (wanted !== null && wanted !== row.key) return;
     growing.current = row.key;
@@ -276,9 +307,24 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     growing.current = row.key;
     leaving.current = action.type === 'done' || action.type === 'reopen' ? { row: row.key, act: action.type, keyed } : null;
     settle(row, { out: true, error: null });
+    calls.current += 1;
+    const call = calls.current;
+    const note = (out: boolean) => {
+      newestOf.current = new Map(newestOf.current).set(row.key, { page: 0, ...newestOf.current.get(row.key), act: call, out });
+    };
+    note(true);
+    /** Whether this is still the row's newest press. */
+    const answered = (): boolean => {
+      if (newestOf.current.get(row.key)?.act !== call) return false;
+      note(false);
+      return true;
+    };
     port.actOnItem(row.hostId, row.item.id, action, row.session).then(
-      () => settle(row, { out: false, error: null }),
+      () => {
+        if (answered()) settle(row, { out: false, error: null });
+      },
       (cause: unknown) => {
+        if (!answered()) return;
         showAnswer(row);
         if (leaving.current?.row === row.key) leaving.current = null;
         settle(row, {
@@ -291,15 +337,17 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   };
 
   const openPage = async (row: TrackerRow, address: string): Promise<void> => {
+    calls.current += 1;
+    const call = calls.current;
+    newestOf.current = new Map(newestOf.current).set(row.key, { act: 0, out: false, ...newestOf.current.get(row.key), page: call });
     const opened = await openUrlPort.openUrl(address);
     const failed = opened === false ? "Couldn't open the page in the browser." : null;
-    setPresses((current) => {
-      const now = current.get(row.key);
-      if (now?.statusMs === row.item.statusMs && now.out) return current;
-      if (failed === null && (now?.error ?? null) === null) return current;
-      showAnswer(row);
-      return new Map(current).set(row.key, { statusMs: row.item.statusMs, out: false, error: failed });
-    });
+    const newest = newestOf.current.get(row.key);
+    if (newest?.page !== call || newest.out || newest.act > call) return;
+    if (now.current.items.get(row.key)?.statusMs !== row.item.statusMs) return;
+    if (failed === null && (now.current.presses.get(row.key)?.error ?? null) === null) return;
+    showAnswer(row);
+    settle(row, { out: false, error: failed });
   };
 
   return (
