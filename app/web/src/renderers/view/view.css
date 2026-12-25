@@ -48,6 +48,11 @@
   background: var(--raised);
 }
 
+/* A badge with nothing to say, such as unknown comment coverage, leaves no pill. */
+.combine-view__badge:empty {
+  display: none;
+}
+
 .combine-view__neutral { color: var(--text); }
 .combine-view__info { color: var(--lavender); }
 .combine-view__success { color: var(--success); }

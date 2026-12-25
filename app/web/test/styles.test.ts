@@ -488,6 +488,12 @@ describe('hidden buttons and the records modal', () => {
   });
 });
 
+describe('a View badge', () => {
+  it('draws no pill when it has nothing to say', () => {
+    expect(declarations('.combine-view__badge:empty').display).toBe('none');
+  });
+});
+
 describe('the data panel header', () => {
   it('keeps the word, the age and the pending note on one line, cut with an ellipsis', () => {
     expect(declarations('.data-panel-summary')).toMatchObject({

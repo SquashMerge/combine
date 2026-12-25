@@ -171,7 +171,7 @@ fn the_daemon_accepts_the_shipped_manifest() {
 
     let manifest = manifest();
     assert_eq!(manifest.name, "jira");
-    assert_eq!(manifest.release, Release::parse("2.1.1").unwrap());
+    assert_eq!(manifest.release, Release::parse("2.2.0").unwrap());
     assert_eq!(manifest.capabilities, [SIGN_IN, LOOKUP, LABEL, PR_READ]);
     let types: Vec<&str> = manifest.panels.keys().map(String::as_str).collect();
     assert_eq!(types, [DETAIL, PANEL]);
@@ -368,7 +368,7 @@ fn the_daemon_loads_the_installed_copy_from_its_store() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("2.1.1").unwrap(),
+        release: Release::parse("2.2.0").unwrap(),
         hash: hash.clone(),
         at_ms: 1,
     };
@@ -468,7 +468,7 @@ fn install() -> HostTrustSnapshot {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("2.1.1").unwrap(),
+        release: Release::parse("2.2.0").unwrap(),
         hash,
         at_ms: 1,
     };
@@ -1237,8 +1237,8 @@ async fn the_list_fills_the_shared_issue_kind_and_selects_by_ref() {
     for (release, hash, matches) in [
         ("1.0.0", installed.install.hash.as_str(), false),
         ("2.1.0", installed.install.hash.as_str(), false),
-        ("2.1.1", &"0".repeat(64), false),
-        ("2.1.1", installed.install.hash.as_str(), true),
+        ("2.2.0", &"0".repeat(64), false),
+        ("2.2.0", installed.install.hash.as_str(), true),
     ] {
         let pin = json!({"version": 1, "plugins": {"jira": {"release": release, "hash": hash}}});
         let lock = parse_plugin_lock(pin.to_string().as_bytes()).unwrap();
@@ -2526,6 +2526,7 @@ async fn comments_past_the_caps_are_counted_not_shown() {
     let record = result.record();
     assert_eq!(record["comments"].as_array().unwrap().len(), 100);
     assert_eq!(record["comments_total"], 150);
+    assert!(record.get("comments_coverage").is_none());
     assert_eq!(record["comments"][99]["body_markdown"], "note 99");
 
     let mut view = detail_view("PROJ-45");
@@ -2559,6 +2560,97 @@ async fn comments_past_the_caps_are_counted_not_shown() {
     let author = record["comments"][0]["author"].as_str().unwrap();
     assert_eq!(author.len(), 256);
     assert!(record.get("comments_total").is_none());
+    assert_eq!(record["comments_coverage"], "All comments shown");
+}
+
+/// A comment of `bytes` letters, as acli gives one.
+fn plain_comment(bytes: usize) -> Value {
+    json!({
+        "author": {"displayName": "Ada Example"},
+        "created": "2026-03-03T10:00:00Z",
+        "body": adf_doc(vec![adf_paragraph(vec![adf_text(&"c".repeat(bytes))])])
+    })
+}
+
+/// A total is 21 bytes shorter than the coverage it replaces, so a list just over the cap with the
+/// coverage would fit whole with a total, which the daemon refuses (#368).
+#[tokio::test]
+async fn a_total_is_never_only_the_comments_shown() {
+    const CAP: usize = 262_144;
+    let fixture = Fixture::new();
+    let run = |last: usize| {
+        let mut view = detail_view("PROJ-45");
+        view["fields"]["description"] =
+            adf_doc(vec![adf_paragraph(vec![adf_text(&"b".repeat(65_000))])]);
+        let mut comments = vec![plain_comment(15_000); 12];
+        comments.push(plain_comment(last));
+        view["fields"]["comment"] = json!({"total": 13, "comments": comments});
+        fixture.detail(
+            detail_params(),
+            selected_issue("PROJ-45"),
+            vec![auth_ok(), json_answer(LOOKUP, &view)],
+        )
+    };
+    let size = run(1).await.record().to_string().len();
+    for (over, shown) in [(0, 13), (1, 12), (21, 12)] {
+        let result = run(1 + CAP + over - size).await;
+        let record = result.record();
+        assert_eq!(
+            record["comments"].as_array().unwrap().len(),
+            shown,
+            "{over}"
+        );
+        if over == 0 {
+            assert_eq!(record.to_string().len(), CAP);
+            assert_eq!(record["comments_coverage"], "All comments shown");
+        } else {
+            assert_eq!(record["comments_total"], 13, "{over}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_a_total_coverage_is_said_only_of_comments_left_out() {
+    let fixture = Fixture::new();
+    for (comment, shown, coverage) in [
+        (None, 0, None),
+        (Some(json!({"comments": []})), 0, None),
+        (
+            Some(json!({"comments": vec![plain_comment(3); 2]})),
+            2,
+            None,
+        ),
+        (
+            Some(json!({"comments": vec![plain_comment(3); 101]})),
+            100,
+            Some("More comments not counted"),
+        ),
+        (
+            Some(json!({"comments": vec![plain_comment(15_000); 30]})),
+            17,
+            Some("More comments not counted"),
+        ),
+    ] {
+        let mut view = detail_view("PROJ-45");
+        if let Some(comment) = comment {
+            view["fields"]["comment"] = comment;
+        }
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_issue("PROJ-45"),
+                vec![auth_ok(), json_answer(LOOKUP, &view)],
+            )
+            .await;
+        let record = result.record();
+        assert_eq!(record["comments"].as_array().unwrap().len(), shown);
+        assert!(record.get("comments_total").is_none(), "{shown}");
+        assert_eq!(
+            record.get("comments_coverage").and_then(Value::as_str),
+            coverage,
+            "{shown}"
+        );
+    }
 }
 
 #[tokio::test]

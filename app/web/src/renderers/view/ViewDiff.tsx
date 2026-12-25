@@ -441,7 +441,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const lines = useRef<HTMLDivElement | null>(null);
   const strip = useRef<HTMLDivElement>(null);
   const [own, setOwn] = useState<DiffFolds>(NO_FOLDS);
-  const key = node.path || at;
+  const key = listed?.repeats.keys.get(at) ?? (node.path || at);
   const steps = openSteps(listed?.folds ?? own, key, node);
   const folded = steps === 0;
 
@@ -552,7 +552,9 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   // Only in a list that fills its panel, and for a file with a path to name.
   const comments = listed?.toggleViewed !== undefined && node.path ? offered : undefined;
   const pickable = comments?.pick !== undefined;
-  const { marked: picked, listen: listenToPicks, onKeyDown: pickByKey } = usePicking({ node, file, rows, comments });
+  const { marked: picked, listen: listenToPicks, onKeyDown: pickByKey } = usePicking({
+    node, equals: listed?.repeats.files.get(node), file, rows, comments,
+  });
   // Filled in below, once the mounted chunks are known.
   const mounts: Chunk[] = [];
   const colours = useColours(folded ? null : file, node.path, node.old_path, lines, () => {

@@ -296,7 +296,7 @@
                 "node": "fields",
                 "fields": [{ "label": "Comment coverage", "value": { "node": "badge", "text": "3", "tone": "warning" } }]
               },
-              { "node": "text", "text": "A number means partial and gives the source total.", "tone": "neutral" },
+              { "node": "text", "text": "A number means partial and gives the source total. A blank means the source didn't say.", "tone": "neutral" },
               {
                 "node": "list",
                 "paging": "button",
@@ -474,7 +474,8 @@
             "updated_at": "2026-01-02T03:04:00Z"
           },
           "body_markdown": "Issue **body**",
-          "comments": []
+          "comments": [],
+          "comments_coverage": "All comments shown"
         }
       ],
       "expected": {
@@ -516,7 +517,7 @@
                   { "label": "Comment coverage", "value": { "node": "badge", "text": "All comments shown", "tone": "neutral" } }
                 ]
               },
-              { "node": "text", "text": "A number means partial and gives the source total.", "tone": "neutral" },
+              { "node": "text", "text": "A number means partial and gives the source total. A blank means the source didn't say.", "tone": "neutral" },
               { "node": "empty", "text": "No comments." }
             ]
           },

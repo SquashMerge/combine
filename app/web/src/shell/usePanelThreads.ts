@@ -41,7 +41,8 @@ import {
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
-import { type DrawnDiff, type GoTo, placeInList, placeOf } from '../renderers/view/diffComments';
+import type { BoundDiff } from '../renderers/view/binder';
+import { type DrawnDiff, type GoTo, locate, placeInList, placeOf } from '../renderers/view/diffComments';
 import { isMacPlatform, shortcutLabel } from './platform';
 
 /** How long after a watch is answered a thread the host didn't push again is kept. */
@@ -139,6 +140,7 @@ export class ThreadStore implements ThreadControls {
   private diffChanges = 0;
   /** Where lines were found in a diff, so that each keystroke in a box doesn't look again. */
   private readonly places = new WeakMap<DiffAnchor, { diff: DrawnDiff; place: CommentPlace }>();
+  private readonly located = new WeakMap<DiffAnchor, { diff: DrawnDiff; node: BoundDiff | undefined }>();
   /** How to go to lines of the diff each panel draws. */
   private readonly reaches = new Map<string, GoTo>();
   /** How many threads draw each panel now. */
@@ -400,8 +402,16 @@ export class ThreadStore implements ThreadControls {
   }
 
   rank(space: SpaceKey, panel: string, anchor: DiffAnchor): number {
-    const files = [...(this.diffs.get(keyOf(space, panel))?.files ?? [])];
-    const file = files.findIndex(({ path }) => path === anchor.path);
+    const diff = this.diffs.get(keyOf(space, panel));
+    const files = [...(diff?.files ?? [])];
+    let file = files.findIndex(({ path }) => path === anchor.path);
+    // A path can be there twice, and the comment is on the one that has its lines. Looked for only
+    // then, and kept: this is in a sort that runs at each letter typed.
+    if (diff !== undefined && files.some(({ path }, at) => at > file && path === anchor.path)) {
+      let known = this.located.get(anchor);
+      if (known?.diff !== diff) this.located.set(anchor, known = { diff, node: locate(anchor, diff).node });
+      if (known.node !== undefined) file = files.indexOf(known.node);
+    }
     return (file === -1 ? files.length : file) * 1e9 + anchor.start;
   }
 

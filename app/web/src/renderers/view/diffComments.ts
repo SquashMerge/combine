@@ -126,44 +126,53 @@ function sameBlob(a: string | null, b: string | null): boolean {
   return length >= ID_CHARACTERS && a.slice(0, length) === b.slice(0, length);
 }
 
-/** Where the anchor's lines are now. It never guesses: lines found twice are outdated. */
-export function placeOf(anchor: DiffAnchor, { files, subject, complete }: DrawnDiff): DiffPlace {
-  if (anchor.subject?.id !== subject?.id) return { at: 'other' };
+/** A place, and the file it is in: for lost lines the one they may have been in, if any has the path. */
+export interface Located {
+  place: DiffPlace;
+  node?: BoundDiff;
+}
+
+/**
+ * Where the anchor's lines are now. It never guesses: lines found twice are outdated. An anchor names
+ * its file by the path alone, so where a custom record repeats one, all with that path are looked
+ * through: the first with the same version of the file has its lines, and any others must be unique.
+ */
+export function locate(anchor: DiffAnchor, { files, subject, complete }: DrawnDiff): Located {
+  if (anchor.subject?.id !== subject?.id) return { place: { at: 'other' } };
   const { side, start, end } = anchor;
-  let node: BoundDiff | undefined;
-  for (const file of files) {
-    if (file.path !== anchor.path) continue;
-    node = file;
-    break;
-  }
-  if (node === undefined) return { at: complete ? 'gone' : 'unloaded' };
-  const { sections } = parsedFile(node);
-  const blobOf = (section: number) => sections[section]![side === 'old' ? 'oldId' : 'newId'];
-  let same = false;
-  for (const [section, { hunks }] of sections.entries()) {
-    if (!sameBlob(blobOf(section), anchor.blob)) continue;
-    same = true;
+  const nodes: BoundDiff[] = [];
+  for (const file of files) if (file.path === anchor.path) nodes.push(file);
+  if (nodes.length === 0) return { place: { at: complete ? 'gone' : 'unloaded' } };
+  const sections = nodes.flatMap((node) => parsedFile(node).sections.map((each, section) => (
+    { node, section, hunks: each.hunks, blob: side === 'old' ? each.oldId : each.newId })));
+  let same: BoundDiff | undefined;
+  for (const { node, section, hunks, blob } of sections) {
+    if (!sameBlob(blob, anchor.blob)) continue;
+    same ??= node;
     const found = new Set(hunks.flatMap((hunk) => sideLines(hunk, side)).map(({ line }) => line.n)
       .filter((n) => n !== null && n >= start && n <= end));
-    if (found.size === end - start + 1) return { at: 'here', side, section, start, end, blob: blobOf(section) };
+    if (found.size === end - start + 1) return { node, place: { at: 'here', side, section, start, end, blob } };
   }
-  if (same) return { at: 'hidden' };
+  if (same !== undefined) return { node: same, place: { at: 'hidden' } };
+  const lost: Located = { node: nodes[0]!, place: { at: 'outdated' } };
   const quoted = anchor.lines;
-  if (quoted.length !== end - start + 1 || quoted.some(({ cut }) => cut)) return { at: 'outdated' };
-  let place: DiffPlace = { at: 'outdated' };
-  for (const [section, { hunks }] of sections.entries()) {
+  if (quoted.length !== end - start + 1 || quoted.some(({ cut }) => cut)) return lost;
+  let moved: Located | undefined;
+  for (const { node, section, hunks, blob } of sections) {
     for (const hunk of hunks) {
       const lines = sideLines(hunk, side);
       for (let from = 0; from + quoted.length <= lines.length; from += 1) {
         if (!quoted.every(({ text }, at) => lines[from + at]!.line.text === text)) continue;
-        if (place.at === 'moved') return { at: 'outdated' };
+        if (moved !== undefined) return lost;
         const [first, last] = [lines[from]!.line.n, lines[from + quoted.length - 1]!.line.n];
-        if (first !== null && last !== null) place = { at: 'moved', side, section, start: first, end: last, blob: blobOf(section) };
+        if (first !== null && last !== null) moved = { node, place: { at: 'moved', side, section, start: first, end: last, blob } };
       }
     }
   }
-  return place;
+  return moved ?? lost;
 }
+
+export const placeOf = (anchor: DiffAnchor, drawn: DrawnDiff): DiffPlace => locate(anchor, drawn).place;
 
 /** The same for the list of comments, which also says whether the review thread one is about is drawn. */
 export function placeInList(anchor: DiffAnchor, drawn: DrawnDiff): CommentPlace {
@@ -258,18 +267,24 @@ export const cardsHeight = (cards: readonly PlacedCard[]): number => cards.reduc
  * isn't there, is only in the list. `places` keeps what was found for these files and this subject.
  */
 export function placeCards(
-  cards: readonly DiffCard[], drawn: DrawnDiff, places: WeakMap<DiffAnchor, DiffPlace>, before: ReadonlyMap<BoundDiff, FileCards>,
+  cards: readonly DiffCard[], drawn: DrawnDiff, places: WeakMap<DiffAnchor, Located>, before: ReadonlyMap<BoundDiff, FileCards>,
 ): ReadonlyMap<BoundDiff, FileCards> {
   if (cards.length === 0) return before.size === 0 ? before : new Map();
-  const nodes = new Map<string, BoundDiff>();
-  for (const file of drawn.files) if (file.path && !nodes.has(file.path)) nodes.set(file.path, file);
+  const nodes = new Map<string, BoundDiff[]>();
+  for (const file of drawn.files) {
+    const equal = file.path ? nodes.get(file.path) : undefined;
+    if (equal !== undefined) equal.push(file);
+    else if (file.path) nodes.set(file.path, [file]);
+  }
   const files = new Map<BoundDiff, { placed: PlacedCard[]; lost: PlacedCard[] }>();
   for (const card of cards) {
     const { anchor } = card;
-    const node = nodes.get(anchor.path);
+    const equal = nodes.get(anchor.path);
+    if (equal === undefined) continue;
+    let located = places.get(anchor);
+    if (located === undefined) places.set(anchor, located = locate(anchor, { ...drawn, files: equal }));
+    const { place, node } = located;
     if (node === undefined) continue;
-    let place = places.get(anchor);
-    if (place === undefined) places.set(anchor, place = placeOf(anchor, { ...drawn, files: [node] }));
     const { side, section } = anchor;
     const here = place.at === 'here' || place.at === 'moved';
     if (!here && (card.finished || (place.at !== 'outdated' && place.at !== 'hidden'))) continue;

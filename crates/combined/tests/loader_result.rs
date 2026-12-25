@@ -690,6 +690,28 @@ fn detail_comments_total_is_a_safe_integer_greater_than_the_returned_count() {
 }
 
 #[test]
+fn issue_detail_coverage_is_one_of_two_and_never_beside_a_total() {
+    let (name, _, mut record) = details().into_iter().next().unwrap();
+    assert_eq!(name, "combine/issue_detail@1");
+    let descriptor = plain(name);
+    record["comments"] = json!([comment(0)]);
+    for coverage in ["All comments shown", "More comments not counted"] {
+        record["comments_coverage"] = json!(coverage);
+        assert!(
+            records(&descriptor, vec![record.clone()]).is_ok(),
+            "{coverage}"
+        );
+    }
+    record["comments_total"] = json!(2);
+    let error = refusal(records(&descriptor, vec![record.clone()]));
+    assert_eq!(error.pointer, "/comments_coverage");
+    record.as_object_mut().unwrap().remove("comments_total");
+    record["comments_coverage"] = json!("Some");
+    let error = refusal(records(&descriptor, vec![record]));
+    assert_eq!(error.pointer, "/comments_coverage");
+}
+
+#[test]
 fn detail_and_comment_objects_are_closed() {
     for (name, field, mut record) in details() {
         let descriptor = plain(name);

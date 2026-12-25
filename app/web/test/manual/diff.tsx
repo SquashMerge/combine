@@ -296,6 +296,30 @@ async function fold(): Promise<Check> {
   };
 }
 
+/** One path in two rows: a fold and a sideways offset are one file's, and the line read stays as the other folds. */
+async function repeatedPath(): Promise<Check> {
+  const twin = { ...PAIRS[1]!, path: PAIRS[0]!.path };
+  const stage = await show(BARE, [PAIRS[0]!, twin, PAIRS[2]!], false, WIDE);
+  await midFile(stage);
+  const strip = one(fileRow(stage, 1), '.combine-view__diff-scroll');
+  strip.scrollLeft = 120;
+  await settle();
+  const line = lineAtTop(stage)!;
+  const before = line.top();
+  one(fileRow(stage, 0), 'h3 > button').click();
+  await settleLayout();
+  const opens = [0, 1].map((index) => one(fileRow(stage, index), 'h3 > button').getAttribute('aria-expanded'));
+  const kept = one(fileRow(stage, 1), '.combine-view__diff-scroll').scrollLeft;
+  const moved = Math.abs(line.top() - before);
+  one(fileRow(stage, 0), 'h3 > button').click();
+  await settleLayout();
+  const first = one(fileRow(stage, 0), '.combine-view__diff-scroll').scrollLeft;
+  return {
+    name: 'two files with one path fold and scroll sideways apart',
+    pass: opens.join() === 'false,true' && kept === 120 && first === 0 && moved < 1.5, measured: { opens, kept, first, moved, key: line.key },
+  };
+}
+
 /** Enough files that the folded list is still taller than the panel. */
 const MANY = Array.from({ length: 60 }, (_, file) => record(file + 1, 150));
 
@@ -1574,7 +1598,8 @@ function lineAtTop(stage: ParentNode) {
     const n = line.dataset.newLine!;
     return {
       n: Number(n), key,
-      top: () => all(stage, `.combine-view__diff[data-key="${key}"] .combine-view__diff-row[data-new-line="${n}"]`)[0]?.getBoundingClientRect().top ?? NaN,
+      top: () => all(stage, '.combine-view__diff').find((each) => each.dataset.key === key)
+        ?.querySelector(`.combine-view__diff-row[data-new-line="${n}"]`)?.getBoundingClientRect().top ?? NaN,
     };
   }
   return null;
@@ -1637,7 +1662,8 @@ async function threadsKeepLine(width: number): Promise<Check> {
   const nudged = one(stage, '.combine-view__list-scroll > ul');
   const seen = await furthest(line, () => {
     nudged.style.transform = 'translateY(40px)';
-    setTimeout(() => { nudged.style.transform = ''; }, 60);
+    // By frames, not by time: a busy machine may paint none in a while.
+    beforePaint(() => beforePaint(() => beforePaint(() => { nudged.style.transform = ''; })));
   });
   // A picture or a font that comes late: nothing of the app's draws again for it.
   await show(REVIEWED, [with_(FIRST, []), with_(SECOND, [above([said('alice', RICH)])]), with_(THIRD, [])], false, width, true);
@@ -2089,10 +2115,10 @@ async function run() {
     return;
   }
   const checks: Check[] = [];
-  for (const check of QUERY.has('place') ? THREAD_CHECKS.slice(-3) : QUERY.has('threads') ? THREAD_CHECKS : [
+  for (const check of QUERY.has('repeats') ? [repeatedPath] : QUERY.has('place') ? THREAD_CHECKS.slice(-3) : QUERY.has('threads') ? THREAD_CHECKS : [
     () => sticky('the header is at the top of the scroller mid-file', BARE),
     () => sticky('the header is at the top of the scroller mid-file, with a section', SECTIONS),
-    ancestors, columns, heights, copy, sideways, fold, modal,
+    ancestors, columns, heights, copy, sideways, fold, repeatedPath, modal,
     () => foldAllFromHeader('fold one file from under its header, then all: the file stays at the top', true),
     () => foldAllFromHeader('fold all with a header exactly at the top: the file stays at the top', false),
     () => level(false), () => chips(false), () => level(true), () => chips(true), chipHeight, () => kept(false), () => kept(true),

@@ -1167,6 +1167,12 @@ fn check_detail(
     if let Some(ext) = list.get("ext") {
         check_ext(descriptor, ext).map_err(nested)?;
     }
+    if fields.contains_key("comments_total") && fields.contains_key("comments_coverage") {
+        return Err(record_violation(
+            index,
+            at("/comments_coverage", "must be absent beside comments_total"),
+        ));
+    }
     if let (Some(total), Some(comments)) = (
         fields.get("comments_total").and_then(Value::as_f64),
         fields.get("comments").and_then(Value::as_array),

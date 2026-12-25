@@ -42,7 +42,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("2.1.1").unwrap(),
+        release: Release::parse("2.2.0").unwrap(),
         hash: plugin_hash(&refs),
         at_ms: 1,
     };
@@ -50,7 +50,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         .unwrap_or_else(|refusal| panic!("{}", refusal.reason(&install)));
     assert_eq!(stored.files, files);
     assert_eq!(stored.manifest.name, "jira");
-    assert_eq!(stored.manifest.release, Release::parse("2.1.1").unwrap());
+    assert_eq!(stored.manifest.release, Release::parse("2.2.0").unwrap());
     assert_eq!(
         stored.manifest.capabilities,
         [

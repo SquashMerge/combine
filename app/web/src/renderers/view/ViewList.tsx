@@ -9,13 +9,13 @@ import type { BoundDiff, BoundItem, BoundNode } from './binder';
 import { cardFocus, cardMoved, cardOnScreen, focusedAgain, moved, placeNow } from './cardPlace';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { useCopiedList } from './diffCopy';
-import { cardsHeight, changedCards, commentsLabel, DiffCommentsContext, placeCards, placeOf } from './diffComments';
-import type { DiffAnchor, DiffCard, DiffPlace, FileCards, GoTo } from './diffComments';
+import { cardsHeight, changedCards, commentsLabel, DiffCommentsContext, locate, placeCards } from './diffComments';
+import type { DiffAnchor, DiffCard, FileCards, GoTo, Located } from './diffComments';
 import {
-  LINE_ROWS, columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, headerHeight, isAbsent, isViewed, lastLine, lineIndex, LINE_HEIGHT,
+  LINE_ROWS, columnsAt, DiffRowContext, DiffToolbar, diffRows, estimateHeight, fileLabel, fileNodeOf, findLine, headerHeight, isAbsent, isViewed, lastLine, lineIndex, LINE_HEIGHT,
   linesAreNext, lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openedThreads, openSteps, parsedFile, readUnstoredMarks,
   RENAME_HEADER_HEIGHT, rowsOf,
-  seenLine, stepsFor, tabTo, unstoredReviews, useSelectionEnds, withViewed, writeUnstoredMarks,
+  repeatsIn, seenLine, stepsFor, tabTo, unstoredReviews, useSelectionEnds, withViewed, writeUnstoredMarks,
 } from './diffList';
 import type { DiffFolds, DiffRowValue, Near, Reading } from './diffList';
 import type { Side } from './diffModel';
@@ -205,6 +205,7 @@ interface RowDiffs {
   width: number | null;
   near: Near | null;
   folds: DiffFolds;
+  repeats: DiffRowValue['repeats'];
   setSteps: DiffRowValue['setSteps'];
   toggleViewed: DiffRowValue['toggleViewed'];
   sideways: Map<string, number>;
@@ -242,22 +243,22 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   const visibility = useVisibilitySite();
   useViewTooltipOn(row, () => item.item.tooltip ?? '');
   useLayoutEffect(() => { updateViewVisibility(visibility, row.current, item.on, interaction, record); });
-  const { width, near, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways, cards, cardsMoved, cardPressed,
+  const { width, near, folds, repeats, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways, cards, cardsMoved, cardPressed,
     reviewsHidden, opened, holdCard, threads, showThread } = diffs ?? {};
   const from = near?.from;
   const to = near?.to;
   const fileRow = file !== undefined;
   // Replaced only when something a diff draws from changes, so most scrolling redraws no file.
   const context = useMemo((): DiffRowValue | undefined => (
-    width === undefined || folds === undefined || setSteps === undefined || sideways === undefined
+    width === undefined || folds === undefined || repeats === undefined || setSteps === undefined || sideways === undefined
       || wrap === undefined || reading === undefined || movedSideways === undefined
       || cardsMoved === undefined || cardPressed === undefined || reviewsHidden === undefined || opened === undefined
       || holdCard === undefined || threads === undefined || showThread === undefined ? undefined : {
-      active, fileRow, width, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
+      active, fileRow, width, folds, repeats, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
       cards, cardsMoved, cardPressed, reviewsHidden, opened, holdCard, threads, showThread,
       near: from === undefined || to === undefined ? null : { from, to },
     }
-  ), [active, fileRow, width, from, to, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
+  ), [active, fileRow, width, from, to, folds, repeats, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
     cards, cardsMoved, cardPressed, reviewsHidden, opened, holdCard, threads, showThread]);
   return (
     <li
@@ -284,7 +285,6 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
 }
 
 /** The key a diff's folds, sideways offset and reading line are kept under. */
-const diffKey = (diff: { node: BoundDiff; path: string }) => diff.node.path || diff.path;
 
 const foldsFrom = (kept: DiffView | undefined): DiffFolds => ({
   ...(kept?.all === undefined ? {} : { all: kept.all }),
@@ -310,8 +310,9 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const viewport = useViewBoundary<HTMLDivElement>();
   useViewTooltipOn(viewport, () => tooltip ?? '');
   const diffs = useMemo(
-    () => items.map(({ item }, index) => diffsIn(item, `${path}/items/${index}/item`)), [items, path],
+    () => diffRows(items, path), [items, path],
   );
+  const repeats = useMemo(() => repeatsIn(diffs), [diffs]);
   const drawsDiffs = diffs.some((found) => found.length > 0);
   const files = useMemo(() => items.map(({ item }) => fileNodeOf(item)), [items]);
   /** A root list of files fills its panel, under a toolbar. */
@@ -336,7 +337,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (fill) report?.({ files: inDiff, subject, complete, threads });
   }, [complete, fill, inDiff, report, subject, threads]);
   // The files with comments alone are parsed for them, and each comment is looked for once in a diff.
-  const places = useMemo(() => new WeakMap<DiffAnchor, DiffPlace>(), [complete, files, subject]);
+  const places = useMemo(() => new WeakMap<DiffAnchor, Located>(), [complete, files, subject]);
   const placedBefore = useRef(NO_FILE_CARDS);
   const drawnCards = fill ? comments?.cards ?? NO_COMMENTS : NO_COMMENTS;
   const placed = useMemo(() => placeCards(
@@ -390,7 +391,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   /** The line wasn't mounted when it was to be held, so it is held at the next draw too. */
   const owed = useRef(false);
   const keys = useMemo(() => new Map(items.map(({ at, item }, index) => {
-    const steps = diffs[index]!.map((diff) => openSteps(folds, diffKey(diff), diff.node));
+    const steps = diffs[index]!.map((diff) => openSteps(folds, diff.key, diff.node));
     const on = files[index] == null ? undefined : placed.get(files[index])?.key;
     return [at, JSON.stringify(steps.length === 0 ? shows(item)
       : [shows(item), steps, wrap, reviewsHidden, ...(on === undefined ? [] : [on])])];
@@ -402,7 +403,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     items.forEach(({ at }, index) => {
       const box = geometry.measured.get(at);
       const file = files[index];
-      const steps = file == null ? 0 : openSteps(folds, file.path || diffs[index]![0]!.path, file);
+      const steps = file == null ? 0 : openSteps(folds, diffs[index]![0]!.key, file);
       const on = file == null || steps === 0 ? undefined : placed.get(file);
       next.push(next[index]! + (box !== undefined && box.key === keys.get(at) ? box.height
         : file == null ? ESTIMATE : estimateHeight(file, steps, geometry.frame)
@@ -455,7 +456,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const [refocus, setRefocus] = useState<FocusPlace | null>(null);
   const refocusIndex = refocus === null || refocus.tree !== undefined ? -1
     : refocus.key !== null ? rowKeys.indexOf(refocus.key)
-    : refocus.file !== undefined ? diffs.findIndex((found) => found.some((diff) => diffKey(diff) === refocus.file))
+    : refocus.file !== undefined ? diffs.findIndex((found) => found.some((diff) => diff.key === refocus.file))
     : refocus.index < items.length ? refocus.index : -1;
   /** What the list knows of its position, in the words a table uses. */
   const [position] = useState(() => {
@@ -536,7 +537,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       return;
     }
     const base: DiffFolds = { ...next, files: new Map() };
-    const nodes = new Map(diffs.flat().map((diff) => [diffKey(diff), diff.node]));
+    const nodes = new Map(diffs.flat().map((diff) => [diff.key, diff.node]));
     const kept = [...next.files].filter(([key, steps]) => {
       const node = nodes.get(key);
       return node === undefined || steps !== openSteps(base, key, node);
@@ -573,7 +574,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   }
 
   const foldable = diffs.some((found) => found.some(({ node }) => node.path));
-  const anyOpen = diffs.some((found) => found.some(({ node }) => node.path && openSteps(folds, node.path, node) > 0));
+  const anyOpen = diffs.some((found) => found.some(({ node, key }) => node.path && openSteps(folds, key, node) > 0));
 
   function foldAll(): void {
     const host = viewport.current;
@@ -590,7 +591,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     // A viewed file starts folded whatever fold-all says, so unfolding it is its own.
     const files = anyOpen ? [] : diffs.flat().filter(({ node }) => isViewed(folds.viewed, node));
     const next: DiffFolds = {
-      all: anyOpen ? 'folded' : 'open', files: new Map(files.map((diff) => [diffKey(diff), 1])), viewed: folds.viewed,
+      all: anyOpen ? 'folded' : 'open', files: new Map(files.map((diff) => [diff.key, 1])), viewed: folds.viewed,
     };
     reading.current = null;
     setFolds(next);
@@ -750,7 +751,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     for (let at = first; at < drawn.items.length && inView(at); at += 1) shownRows.push(at);
     // A folded file with its header at the top is the one read, as the tree says, not the next one's line.
     const file = fill ? files[first] : null;
-    const folded = file != null && openSteps(folds, diffKey(diffs[first]![0]!), file) === 0;
+    const folded = file != null && openSteps(folds, diffs[first]![0]!.key, file) === 0;
     const line = folded ? null : lineInSight();
     const index = folded ? first : line !== null && line.index < drawn.items.length ? line.index
       : shownRows.find((at) => drawn.rowKeys[at] !== null) ?? shownRows[0] ?? first;
@@ -890,7 +891,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const item = items[index];
     const file = files[index];
     if (host === null || item === undefined || !file?.path) return;
-    unfold(file, file.path);
+    unfold(file, diffs[index]![0]!.key);
     // A new object, so a draw follows even when the row was the active one.
     setActive({ at: item.at, index });
     keyboardReveal.current = null;
@@ -909,8 +910,9 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
    * or the file's top when the lines are lost. It is held there as a file chosen in the tree is.
    */
   function showLine(anchor: DiffAnchor): void {
-    const index = files.findIndex((file) => file?.path === anchor.path);
-    const place = placeOf(anchor, { files: inDiff, subject, complete });
+    const { place, node } = locate(anchor, { files: inDiff, subject, complete });
+    if (node === undefined) return;
+    const index = files.indexOf(node);
     if (place.at === 'here' || place.at === 'moved') showAt(index, place.side, place.section, place.start);
     else if (place.at === 'outdated' || place.at === 'hidden') showFile(index);
   }
@@ -935,7 +937,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (popup) unstoredReviews.hidden = false;
     setReviewsHidden(false);
     // Last, since unfolding the file stores them as hidden.
-    keepDiffs(unfold(file, file.path), wrap, tree, false);
+    keepDiffs(unfold(file, diffs[index]![0]!.key), wrap, tree, false);
   }
 
   function showAt(index: number, side: Side, section: number, n: number): void {
@@ -956,7 +958,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const item = items[index];
     const file = files[index];
     if (host === null || item === undefined || file == null) return;
-    const key = diffKey(diffs[index]![0]!);
+    const key = diffs[index]![0]!.key;
     // As many steps as the line needs come with its hold.
     unfold(file, key);
     setActive({ at: item.at, index });
@@ -997,7 +999,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   /** Takes up folds that change one file, null where it isn't mounted, without moving what is read. */
   function changeFile(index: number, key: string, next: DiffFolds, file: HTMLElement | null): void {
     folding();
-    const node = diffs[index]?.find((diff) => diffKey(diff) === key)?.node;
+    const node = diffs[index]?.find((diff) => diff.key === key)?.node;
     const before = node === undefined ? 0 : openSteps(folds, key, node);
     const steps = node === undefined ? next.files.get(key) ?? 0 : openSteps(next, key, node);
     if (file !== null) holdFile(index, key, before > 0 && steps > before, file);
@@ -1016,7 +1018,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (!fill || !node?.path || isAbsent(node)) return;
     // Another list without stored state may have added marks to the ones they share.
     const base = memory === undefined ? { ...folds, viewed: readUnstoredMarks() } : folds;
-    changeFile(index, node.path, withViewed(base, node, !isViewed(folds.viewed, node)), file);
+    const { key } = diffs[index]![0]!;
+    changeFile(index, key, withViewed(base, node, key, !isViewed(folds.viewed, node)), file);
   }
 
   function markFromTree(index: number): void {
@@ -1030,7 +1033,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       const row = file.closest('li');
       if (row === null) return;
       const index = Number(row.dataset.viewIndex);
-      const node = diffs[index]?.find((diff) => diffKey(diff) === key)?.node;
+      const node = diffs[index]?.find((diff) => diff.key === key)?.node;
       const changed = new Map(folds.files);
       // The newest fold is last, so the oldest is what a full store drops. A viewed file starts
       // folded, so folding it stores nothing that would outlast its mark.
@@ -1068,7 +1071,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       markFile(index, row.querySelector<HTMLElement>('.combine-view__diff'));
       return true;
     }
-    const steps = openSteps(folds, file.path, file);
+    const { key } = diffs[index]![0]!;
+    const steps = openSteps(folds, key, file);
     const clicks = item.on?.click !== undefined || file.on?.click !== undefined;
     const next = name === 'ArrowLeft' ? 0
       : name === 'ArrowRight' ? Math.max(1, steps)
@@ -1078,7 +1082,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     typeAhead.reset();
     claimViewEvent(event);
     const drawn = row.querySelector<HTMLElement>('.combine-view__diff');
-    if (next !== steps && drawn !== null) setSteps(file.path, next, drawn);
+    if (next !== steps && drawn !== null) setSteps(key, next, drawn);
     return true;
   }
 
@@ -1176,7 +1180,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
    */
   function restoreLine(index: number, own: boolean, place: RowPlace, restored: DiffFolds): boolean {
     const file = files[index]!;
-    const key = diffKey(diffs[index]![0]!);
+    const key = diffs[index]![0]!.key;
     const line = own && place.line !== undefined ? placeIn(file, place.line) : null;
     const steps = openSteps(restored, key, file);
     // With no line there is no telling whether the file changed, so only a place in its header holds.
@@ -1213,7 +1217,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     reading.current = line;
     const { key } = line;
     // Its own row first: a custom View can list one path twice.
-    const drawsIt = (found: typeof diffs[number] | undefined) => found?.some((diff) => diffKey(diff) === key) === true;
+    const drawsIt = (found: typeof diffs[number] | undefined) => found?.some((diff) => diff.key === key) === true;
     const index = drawsIt(diffs[line.index]) ? line.index : diffs.findIndex(drawsIt);
     const gone = () => {
       reading.current = null;
@@ -1221,7 +1225,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       return offsets[Math.min(index === -1 ? line!.index : index, items.length - 1)]!;
     };
     if (index === -1) return refreshed ? gone() : top;
-    const node = diffs[index]!.find((diff) => diffKey(diff) === key)!.node;
+    const node = diffs[index]!.find((diff) => diff.key === key)!.node;
     const steps = openSteps(restored, line.key, node);
     const now = steps === 0 ? null : placeIn(node, line);
     if (now === null) {
@@ -1584,13 +1588,13 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
               diffs={diffs[index]!.length === 0 ? undefined : {
                 width: fill ? geometry.frame : null,
                 near: nearWindow(top, geometry.height, offsets[index]!, offsets[index + 1]! - offsets[index]!),
-                folds, setSteps, toggleViewed: fill ? toggleViewed : undefined, sideways, wrap, reading, movedSideways,
+                folds, repeats, setSteps, toggleViewed: fill ? toggleViewed : undefined, sideways, wrap, reading, movedSideways,
                 refocus: index === refocusIndex ? refocus! : undefined,
                 cards: file == null ? undefined : placed.get(file), cardsMoved, cardPressed,
                 reviewsHidden, opened, holdCard, threads, showThread: bringThread,
               }}
               file={named}
-              folded={named !== undefined && openSteps(folds, named.path!, named) === 0}
+              folded={named !== undefined && openSteps(folds, diffs[index]![0]!.key, named) === 0}
               viewed={named !== undefined && isViewed(folds.viewed, named)}
             >
               {child}

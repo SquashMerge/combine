@@ -36,14 +36,14 @@
                 "label": "Comment coverage",
                 "value": {
                   "node": "badge",
-                  "value": "{/comments_total:number|All comments shown}",
+                  "value": "{/comments_total:number}{/comments_coverage}",
                   "tone": "warning",
                   "tones": { "All comments shown": "neutral" }
                 }
               }
             ]
           },
-          { "node": "text", "value": "A number means partial and gives the source total." },
+          { "node": "text", "value": "A number means partial and gives the source total. A blank means the source didn't say." },
           {
             "node": "list",
             "items": "/comments",
