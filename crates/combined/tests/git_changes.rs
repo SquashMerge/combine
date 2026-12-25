@@ -2,6 +2,8 @@
 //! `GitLocalChanges` against the host's git, in scratch repositories with their own `HOME` and
 //! git settings.
 
+mod git_support;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileTimes, OpenOptions};
@@ -12,121 +14,18 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use combined::adapters::git::{default_programs, GitConfig, GitLocalChanges};
+use combined::adapters::git::GitLocalChanges;
 use combined::model::{
-    BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, NotABase, Operation, BASE_MAX_BYTES,
+    BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, FollowedPath, NotABase, Operation,
+    BASE_MAX_BYTES,
 };
-use combined::ports::{Cancel, LocalChanges};
-use combined::testing::{wait_until, write_executable, ShortTempDir};
+use combined::ports::{BaseVersion, Cancel, LocalChanges};
+use combined::testing::{wait_until, write_executable};
+use git_support::{alive, Scratch};
 
 const BOUND: Duration = Duration::from_secs(30);
 
-/// A scratch folder with a repository, the home its git runs in and the daemon's data folder.
-struct Scratch {
-    temp: ShortTempDir,
-    git: PathBuf,
-    repo: PathBuf,
-}
-
 impl Scratch {
-    /// A repository on `main` with no commit.
-    fn empty() -> Scratch {
-        let temp = ShortTempDir::new();
-        let git = default_programs()
-            .into_iter()
-            .find(|path| path.is_file())
-            .expect("these tests need git");
-        for folder in ["home", "data", "repo"] {
-            fs::create_dir(temp.path().join(folder)).unwrap();
-        }
-        let repo = temp.path().join("repo");
-        let scratch = Scratch { temp, git, repo };
-        scratch.git(&["init", "-q", "-b", "main"]);
-        scratch
-    }
-
-    /// A repository with one commit of `f` and `g`.
-    fn new() -> Scratch {
-        let scratch = Scratch::empty();
-        scratch.write("f", "one\ntwo\nthree\n");
-        scratch.write("g", "four\nfive\nsix\n");
-        scratch.commit("first");
-        scratch
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.temp.path().join(name)
-    }
-
-    fn plain_git(&self, folder: &Path, args: &[&str]) -> Command {
-        let mut command = Command::new(&self.git);
-        command
-            .current_dir(folder)
-            .args(args)
-            .env_clear()
-            .env("HOME", self.path("home"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
-        command
-    }
-
-    fn git_in(&self, folder: &Path, args: &[&str]) -> String {
-        let output = self.plain_git(folder, args).output().unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        self.git_in(&self.repo, args)
-    }
-
-    fn write(&self, name: impl AsRef<Path>, content: impl AsRef<[u8]>) {
-        let path = self.repo.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
-    fn append(&self, name: &str, content: &[u8]) {
-        let path = self.path(name);
-        let mut text = fs::read(&path).unwrap_or_default();
-        text.extend_from_slice(content);
-        fs::write(path, text).unwrap();
-    }
-
-    fn commit(&self, message: &str) -> String {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", message]);
-        self.git(&["rev-parse", "HEAD"])
-    }
-
-    fn config(&self) -> GitConfig {
-        let mut config = GitConfig::new(self.path("data"), Some(self.path("home").into()));
-        config.environment = vec![("GIT_CONFIG_NOSYSTEM".into(), "1".into())];
-        config
-    }
-
-    fn adapter(&self) -> GitLocalChanges {
-        GitLocalChanges::new(self.config()).unwrap()
-    }
-
-    /// The adapter with a script for git, which runs the real one as `$git`.
-    fn with_script(&self, script: &str, change: impl FnOnce(&mut GitConfig)) -> GitLocalChanges {
-        let path = self.path("git-script");
-        let real = self.git.display();
-        write_executable(&path, &format!("#!/bin/sh\ngit='{real}'\n{script}\n"));
-        let mut config = self.config();
-        config.programs = vec![path];
-        change(&mut config);
-        GitLocalChanges::new(config).unwrap()
-    }
-
     fn read_folder(&self, folder: &Path, base: &str) -> Result<Changes, ChangesError> {
         let base = BaseName::parse(base).unwrap();
         self.adapter()
@@ -148,9 +47,17 @@ impl Scratch {
             .0
     }
 
-    /// How many private indexes are left.
-    fn private_folders(&self) -> usize {
-        fs::read_dir(self.path("data/changes")).unwrap().count()
+    /// `path` as the automatic base has it.
+    fn base_text(&self, path: &str, adapter: &GitLocalChanges) -> String {
+        let folder = self.repo.to_str().unwrap();
+        let path = FollowedPath::parse(path).unwrap();
+        let found = adapter
+            .file_base(folder, &path, None, None, 1_000, &Cancel::default())
+            .unwrap();
+        match found.version {
+            BaseVersion::Text { text, .. } => text,
+            other => panic!("{path}: {other:?}"),
+        }
     }
 }
 
@@ -953,7 +860,7 @@ const FILTERS: [(&[u8], &str); 6] = [
 
 /// Files each filter and diff driver applies to, changed and new.
 fn filtered_files(scratch: &Scratch, attributes: &str) {
-    let mut text = b"*.drv diff=drv\n".to_vec();
+    let mut text = b"*.drv diff=drv\npage.md filter=a.b diff=drv\n".to_vec();
     for (name, tag) in FILTERS {
         // An attribute's value holds no space.
         if !name.contains(&b' ') {
@@ -966,7 +873,9 @@ fn filtered_files(scratch: &Scratch, attributes: &str) {
     for tag in names.clone() {
         scratch.write(format!("tracked.{tag}"), "tracked\n");
     }
+    scratch.write("page.md", "tracked\n");
     scratch.commit("filtered");
+    scratch.write("page.md", "changed, and longer\n");
     for tag in names {
         scratch.write(format!("tracked.{tag}"), "changed, and longer\n");
         scratch.write(format!("new.{tag}"), "new\n");
@@ -1004,6 +913,7 @@ fn runs_nothing(scratch: &Scratch, mark: &Path, expected: &[&str]) -> Changes {
     let folder = scratch.repo.to_str().unwrap();
     adapter.check(folder, None, &Cancel::default()).unwrap();
     let changes = adapter.read(folder, None, &Cancel::default()).unwrap();
+    assert_eq!(scratch.base_text("page.md", &adapter), "tracked\n");
     assert_eq!(marks(mark), Vec::<String>::new());
 
     for args in [
@@ -1058,7 +968,7 @@ fn nothing_a_repository_names_runs() {
     // Git before 2.54 knows no hook named in the settings.
     expected.push(if named_hooks { "hook-0" } else { "hook-file" });
     let changes = runs_nothing(&scratch, &mark, &expected);
-    assert_eq!(changes.files.len(), 2 * (FILTERS.len() + 1) + 1);
+    assert_eq!(changes.files.len(), 2 * (FILTERS.len() + 1) + 2);
 }
 
 #[test]
@@ -1116,6 +1026,7 @@ fn leaves_it_as_it_was(scratch: &Scratch, shown: &[&str]) {
         .read(scratch.repo.to_str().unwrap(), None, &Cancel::default())
         .unwrap();
     assert_eq!(paths(&changes), shown);
+    assert_eq!(scratch.base_text("page.md", &adapter), "page\n");
     let after = snapshot(&git);
     let changed: Vec<&OsStr> = before
         .keys()
@@ -1130,6 +1041,8 @@ fn leaves_it_as_it_was(scratch: &Scratch, shown: &[&str]) {
 #[test]
 fn the_repository_is_never_written() {
     let scratch = Scratch::new();
+    scratch.write("page.md", "page\n");
+    scratch.commit("page");
     scratch.git(&["config", "core.splitIndex", "true"]);
     scratch.git(&["update-index", "--split-index"]);
     scratch.write("f", "changed\n");
@@ -1146,6 +1059,7 @@ fn the_repository_is_never_written() {
         fs::rename(&scratch.repo, &moved).unwrap();
         scratch.repo = moved;
         scratch.write("in/kept", "k\n");
+        scratch.write("page.md", "page\n");
         scratch.write("out/deep/left", "l\n");
         scratch.commit("folders");
         scratch.git(&["sparse-checkout", "init", "--cone", "--sparse-index"]);
@@ -1205,16 +1119,6 @@ fn settings_dont_change_the_diff() {
           [status]\n\trelativePaths = true\n\tshowUntrackedFiles = no\n",
     );
     assert_eq!(scratch.read().files, plain.files);
-}
-
-/// Whether the process `pid` names is still there.
-fn alive(pid: &str) -> bool {
-    Command::new("/bin/kill")
-        .args(["-0", pid.trim()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
 }
 
 #[test]
