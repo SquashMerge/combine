@@ -448,7 +448,7 @@ interface RowProps {
 }
 
 function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, onDrawn }: RowProps) {
-  const { item, started, offline } = row;
+  const { item, started, actionsOff, offline } = row;
   const id = useId();
   const busy = press?.out === true;
   const terminal = item.owner?.terminal;
@@ -514,8 +514,8 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
         ))}
         <span className="tracker-actions">
           {row.start !== null && action('start', 'Start', row.start.off)}
-          {started?.buttons.map((button) => action(button.action, button.label, offline))}
-          {item.status === 'done' ? action('reopen', 'Reopen', offline) : action('done', 'Done', offline)}
+          {started?.buttons.map((button) => action(button.action, button.label, actionsOff))}
+          {item.status === 'done' ? action('reopen', 'Reopen', actionsOff) : action('done', 'Done', actionsOff)}
         </span>
       </div>
       {press?.error != null && <p className="tracker-error" role="alert">{press.error}</p>}

@@ -66,6 +66,22 @@ describe('it shows when there is something', () => {
     expect(document.querySelectorAll('button')).toHaveLength(0);
   });
 
+  it('says that the newest list could not be sent, with the last one and its actions off, and is never empty then', async () => {
+    const { actions, push } = mount([item(1)], { trackerUnsent: true });
+    expect(tracker()!.textContent).toContain("The newest list of mini couldn't be sent, so what shows may be old.");
+    expect(header().textContent).toContain('1 waiting for you');
+    const done = button('Item 1', /^Done: The newest list/);
+    expect(off(done)).toBe(true);
+    click(done);
+    push([item(1)]);
+    expect(off(button('Item 1', 'Done'))).toBe(false);
+    expect(actions.itemCalls).toEqual([]);
+    push([], { trackerUnsent: true });
+    expect(tracker()!.textContent).toContain("The list of mini couldn't be sent.");
+    push([]);
+    expect(tracker()).toBeNull();
+  });
+
   it('has the number of items that wait for the user, and the groups that hold any', () => {
     mount([item(1), item(2), item(3, { status: 'todo' }), item(4, { status: 'in_progress' })]);
     expect(header().textContent).toBe('▾Tracker2 waiting for you');

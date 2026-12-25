@@ -194,6 +194,7 @@ mod tests {
                 instance: None,
             }),
             tracker: Vec::new(),
+            tracker_unsent: false,
         }
     }
 

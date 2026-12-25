@@ -10,7 +10,7 @@
                                      "agent": { "state": "blocked", "word": null, "kind": "permission", "progress": 40, "msg": "Allow Bash?", "app": "claude-code", "turn": "3" },
                                      "subscribed": "prompt", "promptRefusal": null },
                                    { "id": "hc:t9", "name": "prime-1", "command": "prime-agent run", "state": "running", "agent": null, "subscribed": null, "promptRefusal": null } ], "sessions": [] } ],
-      "tracker": [ { "id": "9007199254740993", "space": "/Users/example/src/trellis", "title": "Review the retry change before I merge", "status": "waiting_on_operator",
+      "trackerUnsent": true, "tracker": [ { "id": "9007199254740993", "space": "/Users/example/src/trellis", "title": "Review the retry change before I merge", "status": "waiting_on_operator",
                      "detail": "It now stops after **3** tries.", "links": [ { "url": "https://github.com/acme/widgets/pull/12" } ],
                      "owner": { "terminal": "hc:t8", "app": "claude-code", "presence": "here" },
                      "writtenMs": 1700000000000, "checkedMs": 1700000060000, "statusMs": 1700000000000, "doneBy": null, "start": null },
@@ -27,11 +27,11 @@
       "connection": { "kind": "dropped", "reason": "connection closed", "detail": null, "retryInMs": 4000 },
       "spacesLive": false, "connectionNumber": "0",
       "spaces": [ { "key": { "hostId": "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c", "path": "/Users/example/src/mimir" }, "name": "mimir", "terminals": [], "sessions": [ { "id": "s12", "agent": "OpenCode", "title": "Fix the build" }, { "id": "s13", "agent": "OpenCode", "title": null } ] } ],
-      "backend": null, "tracker": [] },
+      "backend": null, "tracker": [], "trackerUnsent": false },
     { "name": "work-mbp", "hostId": null,
       "connection": { "kind": "failed", "message": "SSH authentication to work-mbp.local failed. Run `ssh work-mbp.local` once in a terminal to check your login; if your key has a passphrase, run `ssh-add` first. Then retry.", "detail": "example@work-mbp.local: Permission denied (publickey)." },
-      "spacesLive": false, "connectionNumber": "0", "spaces": [], "backend": null, "tracker": [] },
-    { "name": "spare", "hostId": null, "connection": { "kind": "reconnecting", "attempt": 2 }, "spacesLive": false, "connectionNumber": "0", "spaces": [], "backend": null, "tracker": [] },
-    { "name": "new", "hostId": null, "connection": { "kind": "connecting" }, "spacesLive": false, "connectionNumber": "0", "spaces": [], "backend": null, "tracker": [] }
+      "spacesLive": false, "connectionNumber": "0", "spaces": [], "backend": null, "tracker": [], "trackerUnsent": false },
+    { "name": "spare", "hostId": null, "connection": { "kind": "reconnecting", "attempt": 2 }, "spacesLive": false, "connectionNumber": "0", "spaces": [], "backend": null, "tracker": [], "trackerUnsent": false },
+    { "name": "new", "hostId": null, "connection": { "kind": "connecting" }, "spacesLive": false, "connectionNumber": "0", "spaces": [], "backend": null, "tracker": [], "trackerUnsent": false }
   ]
 }

@@ -225,8 +225,7 @@ impl SessionPhase for LivePhase {
         // backend instance: a pinned panel must not attach or resume before it knows the
         // session's instance, whatever the registry still shows from the last session.
         let mut session: Option<u64> = None;
-        // The daemon sends its Tracker before the first `terminals`, or has no items. In place of
-        // one that doesn't fit a frame it sends an error that names no request.
+        // The daemon sends its Tracker before the first `terminals`, or has no items.
         let mut tracked = false;
         let native_session = registration.generation();
         let management_reply = |reply| events.management_reply(reply);
@@ -337,7 +336,7 @@ impl SessionPhase for LivePhase {
                             notify_detail(registration.watch_spaces(&list.spaces));
                             if !tracked {
                                 tracked = true;
-                                events.tracker(host_id, Vec::new());
+                                events.tracker(host_id, Some(Vec::new()));
                             }
                             let instance = list.backend.instance.clone();
                             match (session, instance) {
@@ -562,7 +561,6 @@ impl SessionPhase for LivePhase {
                             events.spawn_reply(host_id, SpawnReply::Spawned(spawned));
                         }
                         DaemonMessage::Error(error) => {
-                            tracked |= error.request.is_none() && error.attachment.is_none();
                             if let Some(request) = error.request {
                                 if registration.emit_reply(request, None, |pending| {
                                     events.session_panels(
@@ -2400,6 +2398,7 @@ mod tests {
                 connection_number: DecimalU64(1),
                 backend: None,
                 tracker: Vec::new(),
+                tracker_unsent: false,
             }],
         );
         let events = Arc::new(RegistryEvents(Mutex::new(registry)));
@@ -2471,8 +2470,8 @@ mod tests {
         fn spaces(&self, _: &HostId, _: Vec<SpaceView>, _: BackendView) {
             self.0.lock().expect("events").push("spaces".to_string());
         }
-        fn tracker(&self, _: &HostId, items: Vec<combine_protocol::TrackerItem>) {
-            let event = format!("tracker of {}", items.len());
+        fn tracker(&self, _: &HostId, items: Option<Vec<combine_protocol::TrackerItem>>) {
+            let event = format!("tracker of {:?}", items.map(|items| items.len()));
             self.0.lock().expect("events").push(event);
         }
     }
@@ -2495,32 +2494,35 @@ mod tests {
     #[test]
     fn only_a_first_terminal_list_empties_the_tracker() {
         let terminals = || DaemonMessage::Terminals(list());
-        let error = |message: &str, request| {
+        let refused = || {
             DaemonMessage::Error(ErrorMessage {
                 code: ErrorCode::Internal,
-                message: message.to_string(),
-                request,
+                message: "no list now".to_string(),
+                request: Some(RequestId(1)),
                 attachment: None,
             })
         };
-        let refused = || error("no list now", Some(RequestId(1)));
-        let too_large = || error("a tracker message is larger than one frame", None);
-        let tracker = || DaemonMessage::Tracker(combine_protocol::Tracker { items: Vec::new() });
+        let tracker = |items| DaemonMessage::Tracker(combine_protocol::Tracker { items });
         assert_eq!(tracker_events(&[]), [""; 0]);
         assert_eq!(tracker_events(&[refused()]), [""; 0]);
         assert_eq!(
             tracker_events(&[refused(), terminals(), terminals()]),
-            ["tracker of 0", "spaces", "spaces"]
+            ["tracker of Some(0)", "spaces", "spaces"]
         );
-        // There are items, though they didn't come: the last ones stay.
+        // There are items, though they were too many to send.
         assert_eq!(
-            tracker_events(&[too_large(), terminals(), terminals()]),
-            ["spaces", "spaces"]
+            tracker_events(&[tracker(None), terminals(), terminals()]),
+            ["tracker of None", "spaces", "spaces"]
         );
         // The one tracker event is the message itself.
         assert_eq!(
-            tracker_events(&[tracker(), terminals(), refused(), terminals()]),
-            ["tracker of 0", "spaces", "spaces"]
+            tracker_events(&[
+                tracker(Some(Vec::new())),
+                terminals(),
+                refused(),
+                terminals()
+            ]),
+            ["tracker of Some(0)", "spaces", "spaces"]
         );
     }
 

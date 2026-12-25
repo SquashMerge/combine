@@ -55,7 +55,18 @@ describe('the list is read', () => {
   it('takes a host without one as having no items', () => {
     expect(snapshotWith(undefined)?.tracker).toEqual([]);
     expect(snapshotWith('later')?.tracker).toEqual([]);
-    expect(trackerView([host('mini', HOST_A, { kind: 'connected' })], NOW)).toEqual({ waiting: 0, groups: [] });
+    expect(trackerView([host('mini', HOST_A, { kind: 'connected' })], NOW)).toEqual({ unsent: [], waiting: 0, groups: [] });
+  });
+
+  it('names the hosts whose newest list was too large, and keeps the last one', () => {
+    expect(loadFixtureSnapshot().hosts.map(({ trackerUnsent }) => trackerUnsent)).toContain(true);
+    const [mini, studio] = [hostWith([item('1')], undefined, { trackerUnsent: true }), { ...hostWith([]), name: 'studio', hostId: HOST_B }];
+    const view = trackerView([mini, { ...studio, trackerUnsent: true }], NOW);
+    expect(view.unsent).toEqual(["The newest list of mini couldn't be sent, so what shows may be old.", "The list of studio couldn't be sent."]);
+    // Nothing can be done with an old one, only looked at.
+    const off = "The newest list couldn't be sent, so this may be old";
+    expect(view.groups[0]?.rows[0]).toMatchObject({ session: null, actionsOff: off, offline: null, start: { off }, place: { kind: 'terminal' } });
+    expect(trackerView([studio], NOW).unsent).toEqual([]);
   });
 
   it.each<[string, (bad: any) => unknown]>([

@@ -106,15 +106,23 @@ impl HostRegistry {
         }
     }
 
-    /// Replaces the Tracker of the host with this ID, and says whether that changed anything.
-    pub fn replace_tracker(&mut self, host_id: &HostId, items: Vec<TrackerItem>) -> bool {
-        let items: Vec<TrackerItemView> = items.into_iter().map(Into::into).collect();
+    /// Replaces the Tracker of the host with this ID, and says whether that changed anything. With
+    /// `None`, a list too large to be sent, the last one stays and is marked as such.
+    pub fn replace_tracker(&mut self, host_id: &HostId, items: Option<Vec<TrackerItem>>) -> bool {
         let host = self
             .hosts
             .iter_mut()
-            .find(|host| host.host_id.as_ref() == Some(host_id) && host.tracker != items);
+            .find(|host| host.host_id.as_ref() == Some(host_id));
         let Some(host) = host else { return false };
-        host.tracker = items;
+        let unsent = items.is_none();
+        let items: Option<Vec<TrackerItemView>> =
+            items.map(|items| items.into_iter().map(Into::into).collect());
+        let changed = items.as_ref().is_some_and(|items| *items != host.tracker);
+        if !changed && host.tracker_unsent == unsent {
+            return false;
+        }
+        host.tracker = items.unwrap_or_else(|| std::mem::take(&mut host.tracker));
+        host.tracker_unsent = unsent;
         self.revision += 1;
         true
     }
@@ -189,6 +197,7 @@ mod tests {
             connection_number: DecimalU64(0),
             backend: None,
             tracker: Vec::new(),
+            tracker_unsent: false,
         }
     }
 
@@ -562,10 +571,21 @@ mod tests {
             let ids = |host: &HostView| host.tracker.iter().map(|item| item.id.0).collect();
             hosts.iter().map(ids).collect()
         };
-        assert!(registry.replace_tracker(&host_id(HOST_B), vec![item.clone()]));
+        let list = || Some(vec![item.clone()]);
+        assert!(registry.replace_tracker(&host_id(HOST_B), list()));
         assert_eq!(ids(&registry), [vec![], vec![7]]);
-        assert!(!registry.replace_tracker(&host_id(HOST_B), vec![item]));
-        assert!(registry.replace_tracker(&host_id(HOST_B), Vec::new()));
+        assert!(!registry.replace_tracker(&host_id(HOST_B), list()));
+        // One that couldn't be sent leaves the last one, and says so until one comes.
+        let unsent = |registry: &HostRegistry| registry.snapshot().hosts[1].tracker_unsent;
+        assert!(registry.replace_tracker(&host_id(HOST_B), None));
+        assert!(!registry.replace_tracker(&host_id(HOST_B), None));
+        assert_eq!(
+            (ids(&registry), unsent(&registry)),
+            (vec![vec![], vec![7]], true)
+        );
+        assert!(registry.replace_tracker(&host_id(HOST_B), list()));
+        assert!(!unsent(&registry));
+        assert!(registry.replace_tracker(&host_id(HOST_B), Some(Vec::new())));
         assert_eq!(ids(&registry), [Vec::<u64>::new(), vec![]]);
     }
 }

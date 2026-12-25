@@ -123,6 +123,13 @@
   color: var(--text-muted);
 }
 
+.tracker-unsent {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .tracker-row > .tracker-note {
   overflow-wrap: anywhere;
 }

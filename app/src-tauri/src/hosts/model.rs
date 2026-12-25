@@ -140,6 +140,8 @@ pub struct HostView {
     pub backend: Option<BackendView>,
     /// The host's Tracker, in the daemon's order. A dropped host keeps its last one.
     pub tracker: Vec<TrackerItemView>,
+    /// The newest Tracker was too large to be sent: `tracker` is the last one that was.
+    pub tracker_unsent: bool,
 }
 
 /// One thing an agent registered for the user. `space` and a link's address cross unchanged; the
@@ -525,6 +527,7 @@ mod tests {
             connection_number: DecimalU64(connection_number),
             backend,
             tracker: Vec::new(),
+            tracker_unsent: false,
         }
     }
 
@@ -725,6 +728,7 @@ mod tests {
             ],
         };
         snapshot.hosts[0].tracker = sample_tracker();
+        snapshot.hosts[0].tracker_unsent = true;
         let file = fixture("hosts-snapshot.json");
         assert_eq!(serde_json::to_value(&snapshot).expect("serialize"), file);
         let parsed: HostsSnapshot = serde_json::from_value(file).expect("deserialize");

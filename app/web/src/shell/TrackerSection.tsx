@@ -114,7 +114,7 @@ export const TrackerSection = memo(function TrackerSection({
   return (
     <>
       <BeforeUpdate read={section.before} after={after} />
-      <div ref={place} className="tracker-place">{view.groups.length > 0 && <section className="tracker" aria-label="Tracker">
+      <div ref={place} className="tracker-place">{(view.groups.length > 0 || view.unsent.length > 0) && <section className="tracker" aria-label="Tracker">
         <h2>
           <button ref={header} type="button" aria-expanded={!folded} aria-controls={id} onClick={() => { ownPress.current = true; setFolded(!folded); }}>
             <span aria-hidden="true">{folded ? '▸' : '▾'}</span>
@@ -127,6 +127,7 @@ export const TrackerSection = memo(function TrackerSection({
           </button>
         </h2>
         <div ref={scroller} id={id} className="tracker-body" hidden={folded}>
+          {view.unsent.map((line) => <p key={line} className="tracker-unsent">{line}</p>)}
           <TrackerList
             view={view}
             port={port}

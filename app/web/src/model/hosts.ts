@@ -120,6 +120,8 @@ export interface HostView {
   backend: BackendView | null;
   /** The host's Tracker, in the daemon's order; the last one of a host that dropped. None is empty. */
   tracker?: TrackerItem[];
+  /** The newest Tracker was too large to be sent: `tracker` is the last one that was. */
+  trackerUnsent?: boolean;
 }
 
 export interface ConfigStatus {
@@ -341,6 +343,7 @@ function parseHost(value: unknown, what: string): HostView {
     connectionNumber: parseDecimalU64(r['connectionNumber']),
     backend: parseBackend(r['backend'], `${what}.backend`),
     tracker: parseTracker(r['tracker']),
+    trackerUnsent: r['trackerUnsent'] === true,
   };
   if (host.hostId === null && host.spaces.length > 0) {
     throw new ModelError(`${what} has spaces but no hostId`);

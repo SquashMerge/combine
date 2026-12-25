@@ -154,8 +154,8 @@ pub trait HostEvents: Send + Sync {
     fn host_id(&self, name: &str, host_id: &HostId);
     /// The seam S4 uses to publish a host's spaces.
     fn spaces(&self, host_id: &HostId, spaces: Vec<SpaceView>, backend: BackendView);
-    /// The host's whole Tracker, in place of the one before.
-    fn tracker(&self, _host_id: &HostId, _items: Vec<TrackerItem>) {}
+    /// The host's whole Tracker, in place of the one before; `None` is one too large to be sent.
+    fn tracker(&self, _host_id: &HostId, _items: Option<Vec<TrackerItem>>) {}
     /// A space's layout: the reply to a request, or a push when `request` is `None`.
     fn layout(&self, _host_id: &HostId, _request: Option<RequestId>, _snapshot: LayoutSnapshot) {}
     /// The daemon refused a layout request. `message` is trimmed external text.

@@ -197,7 +197,7 @@ impl HostEvents for Inner {
     }
 
     /// Publishes only a change: most hosts have no items, and say so at each connect.
-    fn tracker(&self, host_id: &HostId, items: Vec<TrackerItem>) {
+    fn tracker(&self, host_id: &HostId, items: Option<Vec<TrackerItem>>) {
         let mut registry = self.registry();
         if registry.replace_tracker(host_id, items) {
             self.sink.publish(&registry.snapshot());
@@ -317,6 +317,7 @@ impl HostsService {
                 connection_number: DecimalU64(0),
                 backend: None,
                 tracker: Vec::new(),
+                tracker_unsent: false,
             })
             .collect();
         let status = ConfigStatus {
@@ -981,6 +982,7 @@ mod tests {
             connection_number: DecimalU64(0),
             backend: None,
             tracker: Vec::new(),
+            tracker_unsent: false,
         };
         let registry = Mutex::new(HostRegistry::new(
             ConfigStatus {

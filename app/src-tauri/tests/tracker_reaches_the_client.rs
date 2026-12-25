@@ -21,9 +21,10 @@ use combine_app::hosts::service::{HostsService, ServiceDeps, SessionSendError, S
 use combine_app::hosts::session::LayoutSink;
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_app::hosts::terminal_actions::TerminalActionReply;
+use combine_app::hosts::threads::IpcThreadMessage;
 use combine_protocol::{
     ActOnItem, ClientMessage, ErrorCode, HostId, ItemAction, ItemDoneBy, ItemSet, ItemStatus,
-    LayoutSnapshot, OwnerPresence, RequestId,
+    LayoutSnapshot, OwnerPresence, RequestId, TermId, ThreadDelivery, ThreadHold,
 };
 use combined::core::{ItemFields, TrackerCall};
 use combined::model::{self as daemon, AgentState, AgentStatus, TermGroup};
@@ -32,6 +33,7 @@ use support::{write_hosts, PanelDaemon, ScratchDir};
 
 const HOST: &str = "00000000-0000-4000-8000-000000000381";
 const DEADLINE: Duration = Duration::from_secs(30);
+const WAITING: daemon::ItemStatus = daemon::ItemStatus::WaitingOnOperator;
 
 /// Records every snapshot published and every answer to an action.
 struct Recorder {
@@ -88,10 +90,12 @@ impl Rig {
     fn start(scratch: &ScratchDir) -> Rig {
         let mut config = FakeConfig::default();
         config.capabilities.agent_state = true;
+        config.capabilities.prompt_delivery = true;
+        config.capabilities.submit_guard = true;
         let mut daemon = PanelDaemon::with_config(scratch, "core", HOST, config);
         daemon.keep_tracker(true);
         daemon.start();
-        add(&daemon, "Review the retry change");
+        add(&daemon, "Review the retry change", WAITING);
         let client_dir = scratch.path.join("client");
         write_hosts(
             &client_dir,
@@ -173,6 +177,44 @@ impl Rig {
         )
     }
 
+    /// The terminal's agent as it is from now on, once the client has heard of it.
+    fn agent(&self, app: &str, state: AgentState) -> HostView {
+        let term = &self.daemon.term;
+        let mut status = AgentStatus::new(state);
+        status.app = Some(app.to_string());
+        // A grouped terminal's space is where it works now.
+        let group = TermGroup {
+            key: term.0.clone(),
+            space_name: None,
+            tab_name: None,
+        };
+        self.daemon.control.set_group(term, Some(group));
+        self.daemon.control.set_agent(term, Some(status));
+        self.wait("the agent's status", |host| {
+            let mut terminals = host.spaces.iter().flat_map(|space| &space.terminals);
+            let agent = terminals.find(|terminal| terminal.id == *term);
+            let agent = agent.and_then(|terminal| terminal.agent.as_ref());
+            agent.is_some_and(|agent| format!("{:?}", agent.state) == format!("{state:?}"))
+        })
+    }
+
+    /// Waits until the item's Start is as told: its message's delivery and why it waits.
+    fn started(&self, item: u64, delivery: ThreadDelivery, hold: Option<ThreadHold>) {
+        self.wait("the Start", |host| {
+            let item = host.tracker.iter().find(|it| it.id.0 == item);
+            let Some(start) = item.and_then(|item| item.start.as_ref()) else {
+                return false;
+            };
+            let [request] = &start.requests[..] else {
+                panic!("a Start is one request: {start:?}");
+            };
+            let [IpcThreadMessage::User { delivery: is, .. }] = &request.messages[..] else {
+                panic!("with one message of the user's: {request:?}");
+            };
+            (*is, start.hold) == (delivery, hold)
+        });
+    }
+
     fn reply(&self) -> TerminalActionReply {
         self.replies.recv_timeout(DEADLINE).expect("an answer")
     }
@@ -201,12 +243,12 @@ impl Rig {
     }
 }
 
-fn add(daemon: &PanelDaemon, title: &str) -> u64 {
+fn add(daemon: &PanelDaemon, title: &str, status: daemon::ItemStatus) -> u64 {
     let call = TrackerCall::Add {
         key: None,
         fields: ItemFields {
             title: Some(title.to_string()),
-            status: Some(daemon::ItemStatus::WaitingOnOperator),
+            status: Some(status),
             ..ItemFields::default()
         },
     };
@@ -233,22 +275,9 @@ fn the_list_reaches_the_webview() {
 
     // A later list of terminals says nothing about the items. The next push replaces them.
     let term = rig.daemon.term.clone();
-    let mut status = AgentStatus::new(AgentState::Working);
-    status.app = Some("combinetest".to_string());
-    // A grouped terminal's space is where it works now.
-    let group = TermGroup {
-        key: term.0.clone(),
-        space_name: None,
-        tab_name: None,
-    };
-    rig.daemon.control.set_group(&term, Some(group));
-    rig.daemon.control.set_agent(&term, Some(status));
-    let host = rig.wait("the agent's status", |h| {
-        let mut terminals = h.spaces.iter().flat_map(|space| &space.terminals);
-        terminals.any(|terminal| terminal.id == term && terminal.agent.is_some())
-    });
+    let host = rig.agent("combinetest", AgentState::Working);
     assert_eq!(titles(&host.tracker), [FIRST]);
-    add(&rig.daemon, SECOND);
+    add(&rig.daemon, SECOND, WAITING);
     let host = rig.wait("the second item", |h| h.tracker.len() == 2);
     assert_eq!(titles(&host.tracker), [FIRST, SECOND]);
     assert_eq!(titles(&rig.published()), [FIRST, SECOND]);
@@ -325,6 +354,70 @@ fn a_stale_action_isnt_sent() {
         message: "That item isn't on the list any more".to_string(),
     };
     assert_eq!(rig.reply(), error);
+
+    rig.service.stop();
+    rig.daemon.stop();
+}
+
+#[test]
+fn start_and_drop_request_reach_the_agent_and_come_back() {
+    let scratch = ScratchDir::new();
+    let mut rig = Rig::start(&scratch);
+    let term = rig.daemon.term.clone();
+    let start = || ItemAction::Start {
+        terminal: term.clone(),
+    };
+    let act = |item: u64, action: ItemAction| {
+        let request = rig.act(item, action, &rig.session()).expect("sent");
+        (request, rig.reply())
+    };
+    let set = |item: u64, action: ItemAction| {
+        let (request, reply) = act(item, action);
+        assert_eq!(
+            reply,
+            TerminalActionReply::ItemSet(ItemSet { request, item })
+        );
+    };
+    let refused = |item: u64, action: ItemAction, why: &str| {
+        let (request, reply) = act(item, action);
+        let error = TerminalActionReply::Error {
+            request,
+            code: ErrorCode::InvalidRequest,
+            message: why.to_string(),
+        };
+        assert_eq!(reply, error);
+    };
+
+    // An agent with a question in its terminal isn't typed to: the Start waits, and can be dropped.
+    rig.agent("claude-code", AgentState::Blocked);
+    let item = add(&rig.daemon, "Split the tests", daemon::ItemStatus::Todo);
+    set(item, start());
+    rig.started(item, ThreadDelivery::Queued, Some(ThreadHold::Blocked));
+    assert_eq!(rig.published(), rig.host().tracker);
+    set(item, ItemAction::DropStart);
+    let host = rig.wait("the Start to go", |host| {
+        host.tracker.iter().all(|item| item.start.is_none())
+    });
+    assert_eq!(host.tracker.len(), 2, "the item stays");
+
+    // Once it is idle the next Start is typed, and only that one.
+    rig.agent("claude-code", AgentState::Idle);
+    set(item, start());
+    rig.started(item, ThreadDelivery::Sent, None);
+    let prompts = rig.daemon.control.prompts();
+    let [prompt] = &prompts[..] else {
+        panic!("one prompt: {prompts:?}");
+    };
+    assert_eq!(prompt.term, term);
+    assert!(prompt.text.starts_with(&format!("start item {item} ")));
+
+    // The refusals are sentences for the row.
+    let other = ItemAction::Start {
+        terminal: TermId("another".to_string()),
+    };
+    refused(item, other, "The item's agent has changed");
+    let first = rig.host().tracker[0].id.0;
+    refused(first, start(), "The item isn't a to-do any more");
 
     rig.service.stop();
     rig.daemon.stop();

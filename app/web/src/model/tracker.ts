@@ -42,8 +42,9 @@ export interface TrackerRow {
   key: string;
   hostId: HostId;
   item: TrackerItem;
-  /** The session to act in. Without one every action is off, and `offline` says why. */
+  /** The session to act in. Without one every action is off, and `actionsOff` says why. */
   session: ActionSession | null;
+  actionsOff: string | null;
   offline: string | null;
   /** The parts of the line under the title: the space, the host if there are several, the agent and the age. */
   line: string[];
@@ -59,6 +60,8 @@ export interface TrackerRow {
 }
 
 export interface TrackerView {
+  /** A line for each host whose newest list couldn't be sent: what shows of it is old. */
+  unsent: string[];
   /** How many items wait for the user, on the hosts that are there: the Dock counts the same. */
   waiting: number;
   /** Without the empty ones. */
@@ -116,8 +119,8 @@ function ownerView(listed: Listed, { owner }: TrackerItem): { text: string; here
 }
 
 /** Why the item's agent can't be told to start now, or `null` when it can. */
-function startOff(offline: string | null, agent: ReturnType<typeof ownerView>, name: string): string | null {
-  if (offline !== null) return offline;
+function startOff(actionsOff: string | null, agent: ReturnType<typeof ownerView>, name: string): string | null {
+  if (actionsOff !== null) return actionsOff;
   if (agent.here === null) return agent.text;
   if (agent.here.agent === null) return `${name} reports no status`;
   return agent.here.promptRefusal;
@@ -155,7 +158,7 @@ function startedView(
   listed: Listed,
   item: TrackerItem,
   off: string | null,
-  offline: string | null,
+  actionsOff: string | null,
   nowMs: number,
   idleSince: IdleSince,
 ): StartView | null {
@@ -169,7 +172,7 @@ function startedView(
     const since = idleSince(host, terminal.id, item);
     return since === undefined ? terminal : { ...terminal, idleSinceMs: since };
   });
-  const { label, note, spinner, disabled, buttons } = requestView(request, thread, terminals, nowMs, offline);
+  const { label, note, spinner, disabled, buttons } = requestView(request, thread, terminals, nowMs, actionsOff);
   return {
     label,
     note: note?.replace(/ Choose another agent\.$/, '') ?? null,
@@ -188,11 +191,14 @@ const doneByText = ({ status, doneBy }: TrackerItem): string | null =>
   status !== 'done' ? null : doneBy === 'user' ? 'Done by you' : 'Done by an agent';
 
 function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem, several: boolean, nowMs: number, idleSince: IdleSince): TrackerRow {
-  const session = actionSessionOf(host);
-  const offline = session === null ? `${host.name} is offline` : null;
+  const live = actionSessionOf(host);
+  const offline = live === null ? `${host.name} is offline` : null;
+  // An old list may name an item or an agent as it no longer is.
+  const actionsOff = offline ?? (host.trackerUnsent === true ? UNSENT : null);
+  const session = actionsOff === null ? live : null;
   const agent = ownerView(listed, item);
-  const off = startOff(offline, agent, appName(item.owner));
-  const started = startedView(host, listed, item, off, offline, nowMs, idleSince);
+  const off = startOff(actionsOff, agent, appName(item.owner));
+  const started = startedView(host, listed, item, off, actionsOff, nowMs, idleSince);
   const space = listed.spaces.get(item.space)?.name ?? folderName(item.space);
   const age = agoText(item.checkedMs, nowMs);
   return {
@@ -200,6 +206,7 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
     hostId,
     item,
     session,
+    actionsOff,
     offline,
     line: [space, ...(several ? [host.name] : []), agent.text, age.replace(/ ago$/, '')],
     times: `Written ${agoText(item.writtenMs, nowMs)}, checked ${age}`,
@@ -234,10 +241,17 @@ export function trackerView(
   rows.sort((a, b) => a.item.statusMs - b.item.statusMs);
   const groups = GROUPS.map((group) => ({ ...group, rows: rows.filter((row) => row.item.status === group.status) }));
   return {
+    unsent: hosts.filter((host) => host.trackerUnsent === true).map(unsentText),
     waiting: rows.filter((row) => row.offline === null && row.item.status === 'waiting_on_operator').length,
     groups: groups.filter((group) => group.rows.length > 0),
   };
 }
+
+const UNSENT = "The newest list couldn't be sent, so this may be old";
+
+const unsentText = ({ name, tracker = [] }: HostView): string => (tracker.length === 0
+  ? `The list of ${name} couldn't be sent.`
+  : `The newest list of ${name} couldn't be sent, so what shows may be old.`);
 
 /** What a screen reader is told when the number changes. */
 export const waitingText = (waiting: number): string => `Tracker: ${waiting} waiting for you`;
