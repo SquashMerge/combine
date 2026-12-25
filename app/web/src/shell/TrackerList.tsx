@@ -3,7 +3,7 @@
  * takes no focus, opens nothing and leaves what the user points at or reads where it is; only the
  * user's own press moves anything. Titles are plain text; no ID is ever shown.
  */
-import { type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useCallback, useId, useMemo, useRef, useState } from 'react';
+import { type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
 import type { ItemStatus } from '../model/hosts';
 import type { TermId } from '../model/ids';
@@ -11,8 +11,8 @@ import type { SpaceKey } from '../model/space';
 import type { ItemAction } from '../model/terminalActions';
 import type { TrackerRow, TrackerView } from '../model/tracker';
 import { TrackerDetail } from '../panels/TrackerDetail';
-import { BeforeUpdate } from './BeforeUpdate';
-import { type Places, hold, placesOf, release, reveal, rowRead } from './trackerHold';
+import { BeforeUpdate } from '../panels/BeforeUpdate';
+import { type Places, hold, placeIn, placesOf, release, reveal, rowRead } from './trackerHold';
 
 /** The groups the rail shows open until the user folds them. */
 const OPEN_AT_FIRST: ReadonlySet<ItemStatus> = new Set<ItemStatus>(['waiting_on_operator', 'todo']);
@@ -24,6 +24,8 @@ interface Press {
   statusMs: number;
   out: boolean;
   error: string | null;
+  /** How the item's Start stood when it was pressed: once that changes, its error is old. */
+  start?: string;
 }
 
 export interface TrackerListProps {
@@ -64,8 +66,10 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
   const list = useRef<HTMLDivElement>(null);
+  // The part the pointer is on, and whether the pointer is in the list at all, with its empty room.
   const pointed = useRef<string | null>(null);
-  // Where the user's own press will change a height, once: the section grows with it and shows it.
+  const pointing = useRef(false);
+  // Where the user's own press may change a height with the next update: the section grows with it and shows it.
   const growing = useRef<string | null>(null);
   // The item whose detail the user opened, until it is on the page.
   const opening = useRef<string | null>(null);
@@ -74,17 +78,25 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
 
   const shownOpen = (status: ItemStatus): boolean => folds.get(status) ?? OPEN_AT_FIRST.has(status);
 
-  /** The place not to move: where the focus is, or the pointer, or else an open item in sight. */
+  /** The place not to move: where the focus is, or the pointer or what is over it, or else an open item in sight. */
   const wantedPlace = (): string | null => {
     const element = list.current;
     const box = scroller.current;
     if (element === null || box === null) return null;
     if (element.contains(document.activeElement)) return placeAt(document.activeElement);
-    if (pointed.current !== null) return pointed.current;
+    if (pointing.current) return placeIn(box, pointed.current);
     return rowRead(box);
   };
 
+  // What the page was like before the change under way: a detail is drawn after the list, or later.
+  const previous = useRef<Before | null>(null);
   const read = (): Before => {
+    const before = pageNow();
+    previous.current = before;
+    return before;
+  };
+
+  const pageNow = (): Before => {
     const element = list.current;
     const box = scroller.current;
     if (element === null || box === null) return { focus: null, places: null, growing: undefined };
@@ -131,9 +143,13 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     if (element === null || box === null) return;
     const before = value as Before;
     refocus(element, before);
+    // Once its row has gone where it was sent, the press is over.
+    const sent = leaving.current;
+    const item = sent === null ? undefined : view.groups.flatMap(({ rows }) => rows).find(({ key }) => key === sent.row)?.item;
+    if (sent !== null && (item === undefined || (item.status === 'done') === (sent.act === 'done'))) leaving.current = null;
     const own = growing.current;
+    growing.current = null;
     if (own !== null && heightOf(element, own) !== before.growing) {
-      growing.current = null;
       onGrow?.();
       release(box);
       reveal(box, own);
@@ -146,8 +162,39 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     if (scroller.current !== null && wantedPlace() === null) release(scroller.current);
   };
 
+  // On what scrolls, not on the rows: when they go, the pointer rests on the room they leave.
+  const leave = useRef(left);
+  leave.current = left;
+  useEffect(() => {
+    const box = scroller.current;
+    if (box === null) return;
+    const over = (event: PointerEvent) => {
+      pointing.current = true;
+      pointed.current = placeAt(event.target);
+    };
+    const out = () => {
+      pointing.current = false;
+      pointed.current = null;
+      leave.current();
+    };
+    box.addEventListener('pointerover', over);
+    box.addEventListener('pointerleave', out);
+    return () => {
+      box.removeEventListener('pointerover', over);
+      box.removeEventListener('pointerleave', out);
+    };
+  }, [scroller]);
+
+  const newest = useRef(read);
+  newest.current = read;
+  const beforeDetail = useCallback(() => { newest.current(); }, []);
   const drawn = useCallback((place: string) => {
-    if (scroller.current === null || opening.current !== place) return;
+    if (scroller.current === null) return;
+    if (opening.current !== place) {
+      const places = previous.current?.places ?? null;
+      if (places !== null) hold(scroller.current, places);
+      return;
+    }
     opening.current = null;
     onGrow?.();
     release(scroller.current);
@@ -159,7 +206,9 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   };
   const pressOf = (row: TrackerRow): Press | null => {
     const press = presses.get(row.key);
-    return press?.statusMs === row.item.statusMs ? press : null;
+    if (press === undefined || press.statusMs !== row.item.statusMs) return null;
+    const old = press.start !== undefined && press.start !== JSON.stringify(row.item.start);
+    return old && press.error !== null ? null : press;
   };
 
   const act = (row: TrackerRow, action: ItemAction, keyed: boolean): void => {
@@ -172,7 +221,11 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
       (cause: unknown) => {
         growing.current = row.key;
         if (leaving.current?.row === row.key) leaving.current = null;
-        settle(row, { out: false, error: cause instanceof Error ? cause.message : String(cause) });
+        settle(row, {
+          out: false,
+          error: cause instanceof Error ? cause.message : String(cause),
+          ...(action.type === 'start' || action.type === 'drop_start' ? { start: JSON.stringify(row.item.start) } : {}),
+        });
       },
     );
   };
@@ -180,11 +233,11 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   const openPage = async (row: TrackerRow, address: string): Promise<void> => {
     const opened = await openUrlPort.openUrl(address);
     const failed = opened === false ? "Couldn't open the page in the browser." : null;
-    if (failed !== null) growing.current = row.key;
     setPresses((current) => {
       const now = current.get(row.key);
       if (now?.statusMs === row.item.statusMs && now.out) return current;
       if (failed === null && (now?.error ?? null) === null) return current;
+      growing.current = row.key;
       return new Map(current).set(row.key, { statusMs: row.item.statusMs, out: false, error: failed });
     });
   };
@@ -193,8 +246,12 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     <div
       ref={list}
       className="tracker-groups"
-      onPointerOver={(event) => { pointed.current = placeAt(event.target); }}
-      onPointerLeave={() => { pointed.current = null; left(); }}
+      // The second half of a double click would act on what the first one put under the pointer.
+      onClickCapture={(event) => {
+        if (event.detail <= 1) return;
+        event.preventDefault();
+        event.stopPropagation();
+      }}
       onBlur={(event: FocusEvent) => {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) queueMicrotask(left);
       }}
@@ -220,7 +277,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
               press={pressOf(row)}
               onToggle={() => {
                 growing.current = row.key;
-                opening.current = open.has(row.key) ? null : row.key;
+                opening.current = open.has(row.key) || row.item.detail === null ? null : row.key;
                 setOpen((current) => {
                   const next = new Set(current);
                   if (!next.delete(row.key)) next.add(row.key);
@@ -233,6 +290,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
               }}
               onAct={(action, keyed) => act(row, action, keyed)}
               onOpenPage={(address) => openPage(row, address)}
+              onBefore={beforeDetail}
               onDrawn={drawn}
             />
           ))}
@@ -274,10 +332,11 @@ interface RowProps {
   onShow: () => void;
   onAct: (action: ItemAction, keyed: boolean) => void;
   onOpenPage: (address: string) => Promise<void>;
+  onBefore: () => void;
   onDrawn: (place: string) => void;
 }
 
-function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onDrawn }: RowProps) {
+function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, onDrawn }: RowProps) {
   const { item, started, offline } = row;
   const id = useId();
   const busy = press?.out === true;
@@ -351,7 +410,7 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onDrawn }:
       {press?.error != null && <p className="tracker-error" role="alert">{press.error}</p>}
       {open && (
         <div id={id}>
-          {item.detail !== null && <TrackerDetail text={item.detail} openUrlPort={linkPort} onDrawn={detailDrawn} />}
+          {item.detail !== null && <TrackerDetail text={item.detail} openUrlPort={linkPort} onBefore={onBefore} onDrawn={detailDrawn} />}
         </div>
       )}
     </li>

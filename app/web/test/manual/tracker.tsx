@@ -4,7 +4,8 @@
  * and the one being read where they are, that a list too long scrolls inside its 40% with Settings in
  * sight, and that the rows of the spaces don't move. `tracker.html?scene=many` and the other names in
  * `SCENES` draw one state to look at, with `&light` in the light theme and `&width=420` for the rail's
- * width. All items are made up.
+ * width. `?live=done` and the other names in `LIVE` answer a press as a daemon does, for a real mouse:
+ * `window.live` has what was sent and opened. All items are made up.
  */
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -70,6 +71,10 @@ const pages = new MemoryOpenUrlPort();
 const hostsPort = new MemoryHostsPort({ revision: '0' as never, config: { path: '/cfg/hosts.json', error: null }, hosts: [] });
 const none = () => {};
 
+let port: Pick<MemoryTerminalActionPort, 'actOnItem'> = actions;
+let select: (key: { path: string }) => void = none;
+let open: { openUrl: (url: string) => Promise<void | false> } = pages;
+
 function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false): void {
   const hosts = [trackerHost(items, { spaces: SPACES, ...patch })];
   if (more) hosts.push({ ...trackerHost([item(1, { title: 'Say which release this goes in', owner: claude })]), name: 'studio', hostId: HOST_B });
@@ -77,9 +82,9 @@ function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false)
     <div className="shell">
       <SpaceRail
         snapshot={{ revision: '1' as never, config: { path: '/cfg/hosts.json', error: null }, hosts }}
-        selected={SPACES[0]!.key} port={hostsPort} onSelect={none} onSelectTerminal={none} onToggleAllSpaces={none} onOpenSettings={none}
+        selected={SPACES[0]!.key} port={hostsPort} onSelect={select} onSelectTerminal={none} onToggleAllSpaces={none} onOpenSettings={none}
         tracker={(
-          <TrackerSection hosts={hosts} port={actions} openUrlPort={pages} onShowTerminal={none} onShowSpace={none} now={() => NOW} />
+          <TrackerSection hosts={hosts} port={port} openUrlPort={open} onShowTerminal={none} onShowSpace={none} now={() => NOW} />
         )}
       />
     </div>,
@@ -96,7 +101,7 @@ const rail = () => document.querySelector('nav')!;
 const slot = () => document.querySelector<HTMLElement>('.tracker-place')!;
 /** The pointer goes from the list out of the rail. */
 const leave = () => {
-  document.querySelector('.tracker-groups')?.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+  document.querySelector('.tracker-body')?.dispatchEvent(new PointerEvent('pointerleave'));
   rail().dispatchEvent(new PointerEvent('pointerleave'));
 };
 
@@ -202,6 +207,32 @@ async function checks(): Promise<void> {
   draw([...long.filter((each) => each.title !== 'Item 3'), plain(3, { status: 'done', doneBy: 'user' })]);
   same('after a press on Done the next row is where it was', third, y(row('Item 4')));
 
+  // An item opened while it had no detail; an agent gives it one later.
+  draw([]); draw(long);
+  button('Item 1').click();
+  await settle();
+  body().scrollTop = 150;
+  over(row('Item 6').querySelector('.tracker-actions')!);
+  const sixth = y(row('Item 6'));
+  draw(long.map((each) => (each.title === 'Item 1' ? { ...each, detail: DETAIL } : each)));
+  await settle();
+  same('a detail that comes to an item opened before', sixth, y(row('Item 6')));
+  const longer = y(row('Item 6'));
+  draw(long.map((each) => (each.title === 'Item 1' ? { ...each, detail: `${DETAIL}\n\n${DETAIL}` } : each)));
+  await settle();
+  same('and one that gets longer', longer, y(row('Item 6')));
+  leave();
+
+  // The row under the pointer goes, and then one above it: what is in sight stays.
+  draw([]); draw(long.map((each) => ({ ...each, detail: null })));
+  body().scrollTop = 200;
+  over(row('Item 6').querySelector('.tracker-actions')!);
+  draw(long.filter((each) => each.title !== 'Item 6'));
+  const seventh = y(row('Item 7'));
+  draw(long.filter((each) => each.title !== 'Item 6' && each.title !== 'Item 1'));
+  same('the row pointed at goes, then one above', seventh, y(row('Item 7')));
+  leave();
+
   add('no sideways scroll', body().scrollWidth <= body().clientWidth, [body().scrollWidth, body().clientWidth]);
   const failed = results.filter(({ pass }) => !pass).length;
   document.getElementById('result')!.textContent = `${failed === 0 ? 'PASS' : 'FAIL'} ${results.length - failed}/${results.length}\n${JSON.stringify(results, null, 1)}`;
@@ -224,5 +255,42 @@ async function scene(name: string): Promise<void> {
   await settle();
 }
 
+const few = (count: number, patch: Partial<TrackerItem> = {}) => Array.from({ length: count }, (_, n) => item(n + 1, { owner: claude, ...patch }));
+const LIVE: Record<string, TrackerItem[]> = {
+  done: few(12),
+  three: few(3),
+  start: [todo(1), todo(2)],
+  sent: [todo(1, { start: startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) }), todo(2)],
+  detail: few(12, { detail: Array.from({ length: 8 }, (_, n) => `[Page ${n}](https://a.example/${n})`).join('\n\n') }),
+};
+
+/** Items a press changes some 20 ms later, as with a daemon of this machine. */
+function live(name: string): void {
+  let items = LIVE[name]!;
+  const log: string[] = [];
+  const set = (next: TrackerItem[]) => { items = next; draw(items); };
+  document.getElementById('result')!.hidden = true;
+  select = ({ path }) => { log.push(`rail:${path}`); };
+  open = { openUrl: async (url) => { log.push(`url:${url}`); } };
+  port = {
+    actOnItem: (_host, id, action) => {
+      log.push(`${action.type}:${id}`);
+      return new Promise((answer) => setTimeout(() => {
+        set(items.map((each) => {
+          if (each.id !== id) return each;
+          if (action.type === 'done') return { ...each, status: 'done', doneBy: 'user', statusMs: NOW };
+          if (action.type === 'reopen') return { ...each, status: 'waiting_on_operator', doneBy: null, statusMs: NOW + 1 };
+          return { ...each, start: action.type === 'start' ? startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) : null };
+        }));
+        answer();
+      }, 20));
+    },
+  };
+  (window as unknown as { live: unknown }).live = { log, set, item, all: () => items };
+  set(items);
+}
+
 const wanted = QUERY.get('scene');
-void (wanted === null ? checks() : scene(wanted));
+const moving = QUERY.get('live');
+if (moving !== null) live(moving);
+else void (wanted === null ? checks() : scene(wanted));

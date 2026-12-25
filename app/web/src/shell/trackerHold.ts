@@ -40,7 +40,8 @@ export function hold(scroller: HTMLElement, places: Places): void {
     if (part === undefined) continue;
     const to = scrollFor(topIn(scroller, part) + scroller.scrollTop - top, scroller.scrollHeight - scroller.clientHeight);
     room(scroller, to.above, to.below);
-    scroller.scrollTop = to.scrollTop;
+    // The browser cuts it to a whole pixel, which would add up over many updates.
+    scroller.scrollTop = Math.round(to.scrollTop);
     return;
   }
 }
@@ -58,6 +59,14 @@ export function rowRead(scroller: HTMLElement): string | null {
     return bottom >= limits.top && top <= limits.bottom;
   });
   return row?.dataset['place'] ?? null;
+}
+
+/** The part of this name, or with none there the last one in sight: the pointer is then in the room under it. */
+export function placeIn(scroller: HTMLElement, place: string | null): string | null {
+  const all = parts(scroller);
+  if (place !== null && all.some((part) => part.dataset['place'] === place)) return place;
+  const { bottom } = scroller.getBoundingClientRect();
+  return all.filter((part) => part.getBoundingClientRect().top < bottom).at(-1)?.dataset['place'] ?? null;
 }
 
 /** What `keepHeight` needs to know from before an update. */

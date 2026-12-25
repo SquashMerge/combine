@@ -191,6 +191,50 @@ describe('start says what happens', () => {
     push([typed]);
     expect(row('Item 1').textContent).toContain('No answer yet');
   });
+
+  it('says so also when nothing else happens in the app', () => {
+    vi.useFakeTimers({ now: NOW });
+    try {
+      const typed = started({
+        reached: true, messages: [{ from: 'user', text: 'Start it', atMs: NOW - 10_000, queuedMs: NOW - 10_000, delivery: 'sent' }],
+      }, null);
+      const since = () => NOW - 10_000;
+      render(
+        <TrackerSection
+          hosts={[trackerHost([typed])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} idleSince={since} now={Date.now}
+        />,
+      );
+      expect(row('Item 1').textContent).toContain('Sent to codex');
+      act(() => { vi.advanceTimersByTime(21_000); });
+      expect(row('Item 1').textContent).toContain('No answer yet');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('an error belongs to its press', () => {
+  it('and goes when the Start did arrive after all', async () => {
+    const { actions, push } = mount([item(1, { status: 'todo' })]);
+    actions.fail('The connection was lost.');
+    click(button('Item 1', 'Start'));
+    await settle();
+    expect(within(row('Item 1')).getByRole('alert').textContent).toBe('The connection was lost.');
+    push([item(1, { status: 'todo', start: startOf({}) })]);
+    expect(within(row('Item 1')).queryByRole('alert')).toBeNull();
+  });
+
+  it('and to the status the item had then', async () => {
+    const { actions, push } = mount([item(1)]);
+    actions.fail('no');
+    click(button('Item 1', 'Done'));
+    await settle();
+    expect(screen.getByRole('alert')).toBeTruthy();
+    push([item(1, { status: 'done', doneBy: 'agent', statusMs: NOW })]);
+    push([item(1, { statusMs: NOW + 1 })]);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 });
 
 describe('the owner is as it is now', () => {
@@ -228,6 +272,53 @@ describe('the owner is as it is now', () => {
     expect(within(row('Item 1')).queryByRole('button', { name: /gadgets/ })).toBeNull();
     const line = row('Item 1').querySelector<HTMLElement>('.tracker-line')!;
     expect(line.title).toContain("This space isn't there any more");
+  });
+});
+
+describe('the second half of a double click', () => {
+  const second = (element: Element) => fireEvent.click(element, { detail: 2 });
+
+  it('does nothing in the list, whatever is under it by then', async () => {
+    const { actions, pages, push, showTerminal } = mount([
+      item(1, { detail: '[a](https://a.example/)', links: [{ url: 'https://b.example/' }] }), item(2, { status: 'todo' }), item(3, { status: 'todo', start: startOf({}) }),
+    ]);
+    click(screen.getByRole('button', { name: 'Item 1' }));
+    const link = await screen.findByRole('link', { name: 'a' });
+    second(link);
+    for (const one of [...row('Item 1').querySelectorAll('button'), ...row('Item 2').querySelectorAll('button'), ...row('Item 3').querySelectorAll('button'), group('To do')]) second(one);
+    await settle();
+    expect([actions.itemCalls, pages.urls, showTerminal.mock.calls]).toEqual([[], [], []]);
+    expect(row('Item 1').hasAttribute('data-open')).toBe(true);
+    expect(titles()).toHaveLength(3);
+    click(link);
+    click(button('Item 2', 'Start'));
+    await settle();
+    expect(pages.urls).toEqual(['https://a.example/']);
+    push([item(1)]);
+    // By key every press counts, however soon.
+    key(button('Item 1', 'Done'));
+    await settle();
+    expect(actions.itemCalls.map(({ item: id, action }) => [id, action.type])).toEqual([['2', 'start'], ['1', 'done']]);
+  });
+
+  it('nor on a space the list has made room for', () => {
+    const chosen = vi.fn();
+    render(
+      <nav>
+        <button type="button" onClick={chosen}>space</button>
+        <TrackerSection
+          hosts={[trackerHost([item(1)])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} now={() => NOW}
+        />
+      </nav>,
+    );
+    const space = screen.getByRole('button', { name: 'space' });
+    click(header());
+    second(space);
+    expect(chosen).not.toHaveBeenCalled();
+    click(space);
+    second(space);
+    expect(chosen).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -290,6 +381,27 @@ describe('done moves on', () => {
     const { push } = mount(three());
     act(() => button('Item 1', 'Done').focus());
     push([item(2), item(3)]);
+    expect(document.activeElement).toBe(header());
+  });
+
+  it('nor once the user\'s own Done is over', async () => {
+    const { push } = mount(three());
+    key(button('Item 1', 'Done'));
+    await settle();
+    push([done(1), item(2), item(3)]);
+    const again = item(1, { statusMs: NOW + 1 });
+    push([item(2), item(3), again]);
+    act(() => button('Item 1', 'Done').focus());
+    push([item(2), item(3), done(1)]);
+    expect(document.activeElement).toBe(header());
+  });
+
+  it('goes to the header after a press with the pointer on the button that has the focus', async () => {
+    const { push } = mount(three());
+    act(() => button('Item 1', 'Done').focus());
+    click(button('Item 1', 'Done'));
+    await settle();
+    push([done(1), item(2), item(3)]);
     expect(document.activeElement).toBe(header());
   });
 

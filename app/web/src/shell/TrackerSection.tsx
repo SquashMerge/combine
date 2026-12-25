@@ -10,7 +10,7 @@ import type { SpaceKey } from '../model/space';
 import { type IdleSince, trackerView, waitingText } from '../model/tracker';
 import { useUnansweredTick } from '../panels/RequestThread';
 import { useNow } from '../panels/useNow';
-import { BeforeUpdate } from './BeforeUpdate';
+import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { TrackerList } from './TrackerList';
 import { type SectionBefore, freeHeight, keepHeight, rowRead, sectionBefore } from './trackerHold';
 import './tracker.css';
@@ -65,10 +65,21 @@ export const TrackerSection = memo(function TrackerSection({
     const left = () => queueMicrotask(() => { if (!held()) grow(); });
     const over = () => { pointerIn.current = true; };
     const out = () => { pointerIn.current = false; left(); };
+    // A double click that began in the section ends there: its first half may have put a space row under the pointer.
+    let began = false;
+    const clicked = (event: MouseEvent) => {
+      if (event.detail <= 1) began = event.target instanceof Node && place.current?.contains(event.target) === true;
+      else if (began) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    rail.addEventListener('click', clicked, true);
     rail.addEventListener('pointerover', over);
     rail.addEventListener('pointerleave', out);
     rail.addEventListener('focusout', left);
     return () => {
+      rail.removeEventListener('click', clicked, true);
       rail.removeEventListener('pointerover', over);
       rail.removeEventListener('pointerleave', out);
       rail.removeEventListener('focusout', left);

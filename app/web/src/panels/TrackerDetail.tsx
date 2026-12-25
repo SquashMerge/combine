@@ -2,16 +2,19 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
 import { useMarkdown } from '../renderers/view/markdown';
+import { BeforeUpdate } from './BeforeUpdate';
 import { attachRenderedLinks } from './renderedLinks';
 
 interface TrackerDetailProps {
   text: string;
   openUrlPort: OpenUrlPort;
+  /** The page is about to change here. */
+  onBefore: () => void;
   /** The text is on the page, after it was loading or changed. */
   onDrawn: () => void;
 }
 
-export function TrackerDetail({ text, openUrlPort, onDrawn }: TrackerDetailProps) {
+export function TrackerDetail({ text, openUrlPort, onBefore, onDrawn }: TrackerDetailProps) {
   const container = useRef<HTMLDivElement>(null);
   const result = useMarkdown([['', text]]);
   // While changed text is prepared the old one stays, so that the row keeps its height.
@@ -28,13 +31,16 @@ export function TrackerDetail({ text, openUrlPort, onDrawn }: TrackerDetailProps
     const element = container.current;
     if (element === null || fragment === undefined) return;
     element.append(fragment.cloneNode(true));
-    drawnCallback.current();
     return () => element.replaceChildren();
   }, [fragment]);
+  useLayoutEffect(() => {
+    if (drawn !== null) drawnCallback.current();
+  }, [drawn]);
   useEffect(() => (container.current === null ? undefined : attachRenderedLinks(container.current, openUrlPort)), [openUrlPort]);
 
   return (
     <div className="tracker-detail">
+      <BeforeUpdate read={onBefore} after={() => {}} />
       <div ref={container} />
       {drawn === null && <p>Loading…</p>}
       {drawn?.ok === false && <p className="tracker-plain">{text}</p>}
