@@ -522,7 +522,12 @@ fn the_diff_view_binds_local_changes() {
         .unwrap();
         for (name, pointer) in item.iter().filter(|(name, _)| *name != "node") {
             let found = record.pointer(pointer.as_str().unwrap());
-            assert!(found.is_some() || name == "old_path", "{name} of {record}");
+            // Reviewers' threads are a pull request's: a change in the folder never has any.
+            if name == "threads" {
+                assert_eq!(found, None, "{record}");
+            } else {
+                assert!(found.is_some() || name == "old_path", "{name} of {record}");
+            }
         }
     }
 }
