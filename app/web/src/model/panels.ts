@@ -24,6 +24,12 @@ export interface PanelError {
   snippet: string | null;
 }
 
+/** A project's Markdown files, by path in the project; `truncated` when a bound left files out, or may have. */
+export interface ProjectFiles {
+  files: string[];
+  truncated: boolean;
+}
+
 export type CreatedBy = { type: 'user' } | { type: 'agent'; slot: string | null };
 
 /** Where a panel lives: in the project's `.workspace/`, or in the daemon's own data. */
@@ -281,6 +287,7 @@ export type PanelsChanged =
   | { kind: 'closed' | 'pinned' | 'reopened'; hostId: string; request: DecimalU64; space: string; panel: string }
   | { kind: 'space_plugins'; hostId: string; request: DecimalU64 | null; plugins: SpacePlugins }
   | { kind: 'created'; hostId: string; request: DecimalU64; space: string; panel: string }
+  | ({ kind: 'files'; hostId: string; request: DecimalU64; space: string } & ProjectFiles)
   | { kind: 'setting_saved'; hostId: string; request: DecimalU64; space: string; key: string; approved: boolean }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | {
@@ -1196,6 +1203,15 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         space: str(r['space'], 'panels event.space'),
         panel: str(r['panel'], 'panels event.panel'),
       };
+    case 'files':
+      return {
+        kind: 'files',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        space: str(r['space'], 'panels event.space'),
+        files: array(r['files'], 'panels event.files').map((file, i) => str(file, `panels event.files[${String(i)}]`)),
+        truncated: bool(r['truncated'], 'panels event.truncated'),
+      };
     case 'setting_saved':
       return {
         kind: 'setting_saved',
@@ -1276,7 +1292,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     }
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "setting_saved", "error", "append" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "setting_saved", "error", "append" or "disconnected"');
   }
 }
 
@@ -1433,10 +1449,17 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
-  /** Resolves with the ID of the panel a `create_and_place` request made. */
+  /** Resolves with the ID of the panel a `create_and_place` made, or an `open_file` found or made. */
   async waitCreated(hostId: HostId | string, request: DecimalU64): Promise<string> {
     const event = await this.waitEvent(hostId, request);
     if (event.kind === 'created') return event.panel;
+    throw unexpectedReply();
+  }
+
+  /** Resolves with the files a `list_files` request asked for. */
+  async waitFiles(hostId: HostId | string, request: DecimalU64): Promise<ProjectFiles> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind === 'files') return { files: event.files, truncated: event.truncated };
     throw unexpectedReply();
   }
 

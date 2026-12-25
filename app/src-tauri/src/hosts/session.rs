@@ -506,6 +506,9 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PanelCreated(created) => {
                             panel_reply(PanelReply::Created(created));
                         }
+                        DaemonMessage::Files(files) => {
+                            panel_reply(PanelReply::Files(files));
+                        }
                         DaemonMessage::SettingSaved(saved) => {
                             panel_reply(PanelReply::SettingSaved(saved));
                         }
@@ -694,7 +697,7 @@ mod tests {
         PanelResultAppend, PanelState, PanelSummary, RecordsJson, Renderer, ResultDescriptor,
         ResultJson,
     };
-    use combine_protocol::{PanelCreated, SettingSaved, SettingsListing, SettingsState};
+    use combine_protocol::{Files, PanelCreated, SettingSaved, SettingsListing, SettingsState};
 
     use super::super::attachments::StreamId;
     use super::super::link::{ticking_reader, Connector, Link};
@@ -3346,7 +3349,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_created_and_setting_saved_reach_the_panel_sink() {
+    fn panel_created_files_and_setting_saved_reach_the_panel_sink() {
         let (mut rig, received) = layout_rig();
         let host = host_id(HOST_A);
         let created = PanelCreated {
@@ -3362,6 +3365,17 @@ mod tests {
         assert_eq!(
             recv(&received),
             LayoutEvent::PanelReply(host.clone(), PanelReply::Created(created))
+        );
+        let files = Files {
+            request: RequestId(23),
+            space: "/work".to_string(),
+            files: vec!["README.md".to_string()],
+            truncated: true,
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::Files(files.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host.clone(), PanelReply::Files(files))
         );
         let saved = SettingSaved {
             request: RequestId(22),

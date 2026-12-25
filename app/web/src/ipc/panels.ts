@@ -38,6 +38,8 @@ import {
   APPROVE_PANEL_COMMAND,
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
+  LIST_FILES_COMMAND,
+  OPEN_FILE_COMMAND,
   DETAIL_MODAL_CALL_COMMAND,
   EMIT_PANEL_EVENT_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
@@ -399,6 +401,14 @@ export function createTauriPanelPort(): PanelPort {
     async createAndPlace(hostId, space, plugin, params, title, tile) {
       const id = await send(CREATE_AND_PLACE_COMMAND, hostId, { hostId, space, plugin, params, title, tile });
       return replies.waitCreated(hostId, id);
+    },
+    async openFile(hostId, space, path, tile) {
+      const id = await send(OPEN_FILE_COMMAND, hostId, { hostId, space, path, tile });
+      return replies.waitCreated(hostId, id);
+    },
+    async listFiles(hostId, space) {
+      const id = await send(LIST_FILES_COMMAND, hostId, { hostId, space });
+      return replies.waitFiles(hostId, id);
     },
     async saveSetting(hostId, space, key, value, expected) {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });

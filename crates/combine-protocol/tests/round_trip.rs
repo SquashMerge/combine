@@ -398,6 +398,16 @@ fn create_and_place_round_trips() {
 }
 
 #[test]
+fn open_file_round_trips() {
+    round_trip!(client_goldens(), "open_file", "open_file", ClientMessage);
+}
+
+#[test]
+fn list_files_round_trips() {
+    round_trip!(client_goldens(), "list_files", "list_files", ClientMessage);
+}
+
+#[test]
 fn save_setting_round_trips() {
     round_trip!(
         client_goldens(),
@@ -515,6 +525,11 @@ fn panel_created_round_trips() {
         "panel_created",
         DaemonMessage
     );
+}
+
+#[test]
+fn files_round_trips() {
+    round_trip!(daemon_goldens(), "files", "files", DaemonMessage);
 }
 
 #[test]
@@ -757,6 +772,7 @@ fn cursor_helper_names_each_event_cursor() {
         ("execution_manifest", None),
         ("panel_approved", None),
         ("panel_created", None),
+        ("files", None),
         ("setting_saved", None),
         ("space_plugins", None),
         ("setting_conflict_error", None),

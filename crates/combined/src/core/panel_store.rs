@@ -108,6 +108,17 @@ pub enum CreateLanding {
     Lost,
 }
 
+/// How an opened file's panel stands ([`PanelStore::open_landing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenLanding {
+    /// Open, and in its file.
+    Landed,
+    /// Open, with its first write still to land.
+    Writing,
+    /// Closed, gone or showing something else.
+    Gone,
+}
+
 /// A request to make a panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelCreate {
@@ -3303,6 +3314,22 @@ impl PanelStore {
             None => CreateLanding::Lost,
             Some(rec) if rec.is_create_save() => CreateLanding::Writing,
             Some(_) => CreateLanding::Landed,
+        }
+    }
+
+    /// How the panel `id` that an open of `path` found or made stands, whatever its revision: the
+    /// file's text may have changed since.
+    pub fn open_landing(&self, space: &SpaceId, id: &str, path: &FollowedPath) -> OpenLanding {
+        let rec = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id))
+            .filter(|rec| rec.live())
+            .filter(|rec| matches!(&rec.file.body, PanelBody::File(shown) if shown == path));
+        match rec {
+            None => OpenLanding::Gone,
+            Some(rec) if rec.is_create_save() => OpenLanding::Writing,
+            Some(_) => OpenLanding::Landed,
         }
     }
 

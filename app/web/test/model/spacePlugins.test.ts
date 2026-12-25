@@ -149,6 +149,6 @@ describe('parsePanelsChanged created and setting_saved', () => {
   });
 
   it('names_the_new_kinds_in_the_unknown_kind_error', () => {
-    expect(() => parsePanelsChanged({ kind: 'other', hostId: 'h' })).toThrow('"space_plugins", "created", "setting_saved"');
+    expect(() => parsePanelsChanged({ kind: 'other', hostId: 'h' })).toThrow('"space_plugins", "created", "files", "setting_saved"');
   });
 });

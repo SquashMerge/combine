@@ -452,6 +452,17 @@
     "space": "/work",
     "panel": "panel-3"
   },
+  "files": {
+    "kind": "files",
+    "hostId": "host-1",
+    "request": "20",
+    "space": "/work",
+    "files": [
+      "README.md",
+      "docs/plan.md"
+    ],
+    "truncated": true
+  },
   "settingSaved": {
     "kind": "setting_saved",
     "hostId": "host-1",

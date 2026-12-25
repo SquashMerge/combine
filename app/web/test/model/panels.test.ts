@@ -358,6 +358,7 @@ describe('parsePanelsChanged', () => {
       'pinned',
       'reopened',
       'created',
+      'files',
       'settingSaved',
       'spacePlugins',
       'disconnected',

@@ -3,9 +3,9 @@
 
 use combine_protocol::{PanelState, Renderer};
 use combined::core::{
-    parse_view_panel, FileWrite, IdSource, PanelApiError, PanelCreate, PanelEffect, PanelEvent,
-    PanelFolder, PanelRead, PanelStore, PanelTiming, PanelUpdate, PanelView, SaveEnd, SaveReport,
-    SaveTicket,
+    parse_view_panel, FileWrite, IdSource, OpenLanding, PanelApiError, PanelCreate, PanelEffect,
+    PanelEvent, PanelFolder, PanelRead, PanelStore, PanelTiming, PanelUpdate, PanelView, SaveEnd,
+    SaveReport, SaveTicket,
 };
 use combined::model::{ContentHash, FollowedPath, Lifetime, Millis, PanelBody, SpaceId};
 use combined::ports::{
@@ -1033,4 +1033,57 @@ fn a_file_panel_cannot_be_pinned() {
         rig.store.pin(&space(), "p", Millis(0)),
         Err(PanelApiError::NotScratch { .. })
     ));
+}
+
+fn landing(rig: &Rig, id: &str, file: &str) -> OpenLanding {
+    rig.store.open_landing(&space(), id, &path(file))
+}
+
+#[test]
+fn an_open_answer_ignores_the_revision() {
+    let mut rig = Rig::new();
+    let (view, made) = rig.create(file_panel(PLAN)).unwrap();
+    assert!(made);
+    assert_eq!(landing(&rig, &view.id, PLAN), OpenLanding::Writing);
+    let (files, _) = rig.finish_save();
+    assert_eq!(files.len(), 1);
+    rig.answer(&view.id, text("one"));
+    rig.touched(PLAN);
+    rig.tick(DEBOUNCE);
+    rig.answer(&view.id, text("two"));
+    assert!(rig.get(&view.id).0.revision > view.revision);
+    assert_eq!(landing(&rig, &view.id, PLAN), OpenLanding::Landed);
+}
+
+#[test]
+fn an_open_answer_refuses_a_panel_that_is_gone() {
+    let closed = |rig: &mut Rig| rig.store.close(&space(), "p", rig.t()).unwrap();
+    let removed = |rig: &mut Rig| rig.store.remove(&space(), "p", rig.t()).unwrap();
+    let moved = |rig: &mut Rig| rig.json_on_disk("p", &json("docs/other.md", "Plan"));
+    let plain = |rig: &mut Rig| {
+        rig.json_on_disk("p", r#"{"version":1,"renderer":"markdown"}"#);
+        let at = PanelFolder::Workspace {
+            space: space(),
+            panel: "p".to_owned(),
+        };
+        let read = PanelRead::Found {
+            bytes: b"mine".to_vec(),
+            hash: hash_of(b"mine"),
+        };
+        rig.store
+            .apply_read(&at, "content.md", read, Millis(0), &mut rig.ids);
+    };
+    let changes: [&dyn Fn(&mut Rig); 4] = [
+        &|rig| drop(closed(rig)),
+        &|rig| drop(removed(rig)),
+        &moved,
+        &plain,
+    ];
+    for change in changes {
+        let mut rig = Rig::shown("one");
+        assert_eq!(landing(&rig, "p", PLAN), OpenLanding::Landed);
+        change(&mut rig);
+        assert_eq!(landing(&rig, "p", PLAN), OpenLanding::Gone);
+    }
+    assert_eq!(landing(&Rig::new(), "p", PLAN), OpenLanding::Gone);
 }

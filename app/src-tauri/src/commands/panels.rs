@@ -17,7 +17,7 @@
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
     EmitEvent, ErrorCode, EventPayload, ExecutionManifest, FollowedFile, GetExecutionManifest,
-    GetKind, GetPanel, GetPanelResult, HostId, ManifestParam, PageRefusalCode,
+    GetKind, GetPanel, GetPanelResult, HostId, ListFiles, ManifestParam, OpenFile, PageRefusalCode,
     PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime, PanelPart, PanelRefresh,
     PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend,
     PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType, PinPanel,
@@ -694,6 +694,13 @@ pub enum IpcPanelsEvent {
         space: String,
         panel: String,
     },
+    Files {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        files: Vec<String>,
+        truncated: bool,
+    },
     SettingSaved {
         host_id: String,
         request: DecimalU64,
@@ -1181,6 +1188,13 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             space: created.space,
             panel: created.panel,
         },
+        PanelReply::Files(listed) => IpcPanelsEvent::Files {
+            host_id,
+            request: listed.request.into(),
+            space: listed.space,
+            files: listed.files,
+            truncated: listed.truncated,
+        },
         PanelReply::SettingSaved(saved) => IpcPanelsEvent::SettingSaved {
             host_id,
             request: saved.request.into(),
@@ -1479,6 +1493,39 @@ fn create_place(
                 title,
                 tile,
             })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn open_at(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    path: String,
+    tile: Option<String>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::OpenFile(OpenFile {
+                request,
+                space,
+                path,
+                tile,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn list_markdown(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::ListFiles(ListFiles { request, space })
         })
         .map(Into::into)
         .map_err(|err| err.to_string())
@@ -1959,6 +2006,31 @@ pub fn create_and_place(
     )
 }
 
+/// Asks a host to open a project file in its panel and place it in `tile` (or wherever the daemon
+/// picks when the webview names none). The answer arrives as a `panels-changed` event; the result
+/// is the request ID it carries.
+#[tauri::command]
+pub fn open_file(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    path: String,
+    tile: Option<String>,
+) -> Result<DecimalU64, String> {
+    open_at(&service.outbound(), host_id, space, path, tile)
+}
+
+/// Asks a host for a project's Markdown files. The answer arrives as a `panels-changed` event; the
+/// result is the request ID it carries.
+#[tauri::command]
+pub fn list_files(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+) -> Result<DecimalU64, String> {
+    list_markdown(&service.outbound(), host_id, space)
+}
+
 /// Asks a host to save one of a space's settings, as it was shown: the daemon refuses the save if
 /// the file's value is no longer `expected` (`None` means the key is absent). The answer arrives
 /// as a `panels-changed` event; the result is the request ID it carries.
@@ -2305,6 +2377,8 @@ mod tests {
             contract["commands"]["createAndPlace"],
             stringify!(create_and_place)
         );
+        assert_eq!(contract["commands"]["openFile"], stringify!(open_file));
+        assert_eq!(contract["commands"]["listFiles"], stringify!(list_files));
         assert_eq!(
             contract["commands"]["saveSetting"],
             stringify!(save_setting)
@@ -2965,6 +3039,19 @@ mod tests {
                 ),
             ),
             (
+                "files",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::Files(combine_protocol::Files {
+                        request: RequestId(20),
+                        space: "/work".to_string(),
+                        files: vec!["README.md".to_string(), "docs/plan.md".to_string()],
+                        truncated: true,
+                    }),
+                ),
+            ),
+            (
                 "settingSaved",
                 reply_event(
                     &host,
@@ -3016,6 +3103,7 @@ mod tests {
                 "created",
                 "disconnected",
                 "error",
+                "files",
                 "kind",
                 "kindError",
                 "kindResult",
@@ -3498,6 +3586,43 @@ mod tests {
             outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
             Some(RequestKind::Panel)
         );
+    }
+
+    #[test]
+    fn open_file_and_list_files_send_their_requests() {
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        let (host, space) = ("h".to_string(), "/work".to_string());
+        let path = "docs/plan.md".to_string();
+        let tile = Some("side".to_string());
+        open_at(
+            &outbound,
+            host.clone(),
+            space.clone(),
+            path.clone(),
+            tile.clone(),
+        )
+        .expect("sent");
+        list_markdown(&outbound, host.clone(), space.clone()).expect("sent");
+        let sent = [
+            ClientMessage::OpenFile(OpenFile {
+                request: RequestId(1),
+                space: space.clone(),
+                path,
+                tile,
+            }),
+            ClientMessage::ListFiles(ListFiles {
+                request: RequestId(2),
+                space,
+            }),
+        ];
+        for (request, message) in [RequestId(1), RequestId(2)].into_iter().zip(sent) {
+            assert_eq!(rx.try_recv().ok(), Some(Outgoing::Message(message)));
+            assert_eq!(
+                outbound.kind_of(&HostId(host.clone()), request),
+                Some(RequestKind::Panel)
+            );
+        }
     }
 
     #[test]

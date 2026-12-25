@@ -386,6 +386,28 @@ describe('createTauriPanelPort', () => {
     });
   });
 
+  it('openFile invokes open_file and resolves with the panel ID', async () => {
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() => emit(fixture.created));
+      return '18';
+    });
+    await expect(createTauriPanelPort().openFile(host, '/work', 'docs/plan.md', 't1')).resolves.toBe('panel-3');
+    expect(invoke).toHaveBeenCalledWith('open_file', {
+      hostId: host, space: '/work', path: 'docs/plan.md', tile: 't1',
+    });
+  });
+
+  it('listFiles invokes list_files and resolves with the files', async () => {
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() => emit(fixture.files));
+      return '20';
+    });
+    await expect(createTauriPanelPort().listFiles(host, '/work')).resolves.toEqual({
+      files: ['README.md', 'docs/plan.md'], truncated: true,
+    });
+    expect(invoke).toHaveBeenCalledWith('list_files', { hostId: host, space: '/work' });
+  });
+
   it('createAndPlace rejects with the daemon code of a refusal', async () => {
     invoke.mockImplementation(async () => {
       queueMicrotask(() =>

@@ -405,6 +405,26 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             ),
         ),
         (
+            "open_file",
+            ClientMessage::OpenFile(OpenFile {
+                request: RequestId(26),
+                space: s(SPACE),
+                path: s("docs/plan.md"),
+                tile: None,
+            }),
+            control_frame(
+                r#"{"type":"open_file","request":26,"space":"/Users/me/src/trellis","path":"docs/plan.md","tile":null}"#,
+            ),
+        ),
+        (
+            "list_files",
+            ClientMessage::ListFiles(ListFiles {
+                request: RequestId(27),
+                space: s(SPACE),
+            }),
+            control_frame(r#"{"type":"list_files","request":27,"space":"/Users/me/src/trellis"}"#),
+        ),
+        (
             "save_setting",
             ClientMessage::SaveSetting(SaveSetting {
                 request: RequestId(25),
@@ -1046,6 +1066,18 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"panel_created","request":24,"space":"/Users/me/src/trellis","panel":"panel-7"}"#,
+            ),
+        ),
+        (
+            "files",
+            DaemonMessage::Files(Files {
+                request: RequestId(27),
+                space: s(SPACE),
+                files: vec![s("README.md"), s("docs/plan.md")],
+                truncated: true,
+            }),
+            control_frame(
+                r#"{"type":"files","request":27,"space":"/Users/me/src/trellis","files":["README.md","docs/plan.md"],"truncated":true}"#,
             ),
         ),
         (

@@ -375,7 +375,7 @@ fn v11_result_manifest_and_approval_requests_get_invalid_request_from_core() {
 }
 
 #[test]
-fn v12_create_and_save_requests_get_invalid_request_from_core() {
+fn create_open_list_and_save_requests_get_invalid_request_from_core() {
     let requests = [
         (
             wire::ClientMessage::CreateAndPlace(wire::CreateAndPlace {
@@ -397,6 +397,22 @@ fn v12_create_and_save_requests_get_invalid_request_from_core() {
                 expected: None,
             }),
             error(PANEL, 42),
+        ),
+        (
+            wire::ClientMessage::OpenFile(wire::OpenFile {
+                request: wire::RequestId(43),
+                space: "/work/repo".to_string(),
+                path: "docs/plan.md".to_string(),
+                tile: None,
+            }),
+            error(PANEL, 43),
+        ),
+        (
+            wire::ClientMessage::ListFiles(wire::ListFiles {
+                request: wire::RequestId(44),
+                space: "/work/repo".to_string(),
+            }),
+            error(PANEL, 44),
         ),
     ];
     for (message, reply) in requests {

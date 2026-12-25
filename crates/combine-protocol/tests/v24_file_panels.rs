@@ -3,7 +3,8 @@
 mod common;
 
 use combine_protocol::*;
-use common::{control_frame, decode_client, decode_daemon};
+use common::{control_frame, decode_client, decode_daemon, golden_json, patched};
+use serde_json::json;
 
 fn entry(tail: &str) -> String {
     format!(
@@ -99,5 +100,27 @@ fn a_part_says_where_the_next_one_starts() {
         });
         assert_eq!(message.encode().unwrap(), control_frame(&json));
         assert_eq!(decode_daemon(&json).unwrap(), message);
+    }
+}
+
+#[test]
+fn an_open_names_its_tile_or_says_null() {
+    let base = golden_json("open_file");
+    for tile in [None, Some("a")] {
+        match decode_client(&patched(&base, "/tile", Some(json!(tile)))).unwrap() {
+            ClientMessage::OpenFile(open) => assert_eq!(open.tile.as_deref(), tile),
+            other => panic!("expected open_file, got {other:?}"),
+        }
+    }
+    for field in ["request", "space", "path", "tile"] {
+        assert!(decode_client(&patched(&base, &format!("/{field}"), None)).is_err());
+    }
+}
+
+#[test]
+fn a_listing_needs_every_field() {
+    let base = golden_json("files");
+    for field in ["request", "space", "files", "truncated"] {
+        assert!(decode_daemon(&patched(&base, &format!("/{field}"), None)).is_err());
     }
 }

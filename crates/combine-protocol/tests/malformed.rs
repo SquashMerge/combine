@@ -260,6 +260,8 @@ fn v5_message_types_keep_their_direction() {
         "reopen_panel",
         "mcp_open",
         "create_and_place",
+        "open_file",
+        "list_files",
         "save_setting",
         "end_subscription",
     ] {
@@ -283,6 +285,7 @@ fn v5_message_types_keep_their_direction() {
         "panel_reopened",
         "mcp_opened",
         "panel_created",
+        "files",
         "setting_saved",
         "space_plugins",
         "subscription_ended",

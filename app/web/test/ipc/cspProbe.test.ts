@@ -165,6 +165,19 @@ describe('withCspProbe', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it('forwards_open_and_list_to_the_wrapped_port', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const opened = port.openFile(host, '/work', 'docs/plan.md', 't1');
+    const listed = port.listFiles(host, '/work');
+    expect(inner.opens).toMatchObject([{ hostId: host, space: '/work', path: 'docs/plan.md', tile: 't1' }]);
+    expect(inner.lists).toMatchObject([{ hostId: host, space: '/work' }]);
+    inner.opens[0]!.resolve('panel-3');
+    inner.lists[0]!.resolve({ files: [], truncated: false });
+    await expect(opened).resolves.toBe('panel-3');
+    await expect(listed).resolves.toEqual({ files: [], truncated: false });
+  });
+
   it('forwards_create_and_save_to_the_wrapped_port', async () => {
     const inner = new MemoryPanelPort();
     const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));

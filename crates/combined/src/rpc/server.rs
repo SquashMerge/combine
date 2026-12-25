@@ -88,10 +88,10 @@ use crate::ports::{
     DiagramCheckError, DiagramVerdict, FileChange, FileMark, FollowedChange, HostDirectories,
     HostTrust, HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
     LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
-    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, Monotonic, ReadHostDirectory, RunFence,
-    ScheduledLoaderRequest, ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof,
-    SpaceManagementWork, StoreError, TerminalBackend, Trace, TrustState, TrustWriteError,
-    WallClock,
+    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, Monotonic, ProjectFiles,
+    ReadHostDirectory, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
+    SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork, StoreError, TerminalBackend,
+    Trace, TrustState, TrustWriteError, WallClock,
 };
 #[cfg(feature = "test-support")]
 use crate::ports::{LoaderEmitProbe, LoaderMailbox};
@@ -99,7 +99,7 @@ use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
 use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
 use mcp_events::{push_event_streams, DirectEventBudget};
-use picker::{ClientCreateAnswer, ClientCreateCall};
+use picker::{ClientCreateAnswer, ClientCreateCall, FilesListed};
 use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
 use threads::{ThreadKey, Threads};
@@ -241,6 +241,8 @@ struct ConnState {
     image_paste: Option<ImagePaste>,
     /// The `save_setting` requests not answered yet, at most [`SETTING_SAVES_MAX`].
     saves: usize,
+    /// Whether a `list_files` of the connection is being answered.
+    listing: bool,
     /// The plugin listing of the watched space may have changed since the connection's last
     /// `space_plugins`.
     plugins_stale: bool,
@@ -1332,6 +1334,8 @@ enum Wake {
     /// A prompt send ended: with its outcome, or `Aborted` when delivery cancelled it.
     Delivered(SendTicket, Result<DeliveryResult, Aborted>),
     SubscribeChecked(inbox::CheckedSubscribe),
+    /// A project's Markdown files were listed.
+    FilesListed(FilesListed),
     /// An image paste's write ended.
     ImagePut(ImagePutDone),
     /// A scheduled loader run ended, or the engine had no place for it.
@@ -1783,6 +1787,9 @@ struct Server {
     client_answers: Vec<ClientAnswer>,
     /// Client creates the store has taken, answered at the next idle point.
     client_creates: Vec<ClientCreateAnswer>,
+    project_files: Arc<dyn ProjectFiles>,
+    /// The `list_files` listings that run beside the loop.
+    listings: FuturesUnordered<BoxFuture<'static, FilesListed>>,
     render: RenderStatuses,
     diagram_check: Arc<dyn DiagramCheck>,
     wall: Arc<dyn WallClock>,
@@ -2032,7 +2039,11 @@ pub async fn serve_watched(
         setup_queue: VecDeque::new(),
         panel_watch: None,
         followed: Some(project_files.changes()),
-        panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch, project_files),
+        panel_io: PanelIo::new(
+            Arc::clone(&file_store_for_lane),
+            scratch,
+            Arc::clone(&project_files),
+        ),
         served_told: BTreeMap::new(),
         follow_told: BTreeMap::new(),
         panel_running: None,
@@ -2043,6 +2054,8 @@ pub async fn serve_watched(
         delete_failures: Vec::new(),
         client_answers: Vec::new(),
         client_creates: Vec::new(),
+        project_files,
+        listings: FuturesUnordered::new(),
         render: RenderStatuses::new(),
         diagram_check,
         wall: wall_clock,
@@ -3409,6 +3422,7 @@ impl Server {
                 Some(key) = self.threads.recoveries.next(), if !self.threads.recoveries.is_empty() => Wake::ThreadStored(key),
                 Some(done) = self.subscribing.next(), if !self.subscribing.is_empty() => Wake::SubscribeChecked(done),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
+                Some(done) = self.listings.next(), if !self.listings.is_empty() => Wake::FilesListed(done),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
                 Some(intent) = async { self.loader_emits.as_mut()?.recv().await }, if loader_mailbox_ready => Wake::LoaderEmit(intent),
                 Some(wake) = self.stream_rx.recv() => Wake::Stream(wake),
@@ -3568,6 +3582,7 @@ impl Server {
                 }
                 Wake::TrustChanged => self.reread_host_trust(),
                 Wake::Approved(done) => self.approval_done(done),
+                Wake::FilesListed(done) => self.files_listed(done),
                 Wake::SchedulerTick => {
                     self.scheduler_armed = false;
                     self.scheduler.tick(self.clock.now());
@@ -3742,6 +3757,7 @@ impl Server {
                 prompts: 0,
                 image_paste: None,
                 saves: 0,
+                listing: false,
                 plugins_stale: false,
                 plugins_sent: None,
                 panels_stale: false,
@@ -3847,6 +3863,8 @@ impl Server {
                     }
                     ClientMessage::ApprovePanel(approve) => self.approve_panel(conn, approve),
                     ClientMessage::CreateAndPlace(create) => self.create_and_place(conn, create),
+                    ClientMessage::OpenFile(open) => self.open_file(conn, open),
+                    ClientMessage::ListFiles(list) => self.list_files(conn, list),
                     ClientMessage::SaveSetting(save) => self.save_setting(conn, save),
                     ClientMessage::ClosePanel(ClosePanel {
                         request,
@@ -6023,7 +6041,11 @@ impl Server {
     /// The panel replies `conn` is owed or has left unread.
     fn client_replies_held(&self, conn: ConnectionId) -> usize {
         let unread = self.conns.get(&conn).map_or(0, |state| {
-            panel_replies(state) + state.selection_out.len() + state.approvals + state.saves
+            panel_replies(state)
+                + state.selection_out.len()
+                + state.approvals
+                + state.saves
+                + usize::from(state.listing)
         });
         let waiting = self
             .panel_deferred
@@ -15847,6 +15869,41 @@ mod tests {
                                 result.result_id != offered.result_id)))
                 ));
             }
+        }
+
+        #[tokio::test]
+        async fn a_second_listing_waits_for_the_first() {
+            let mut rig = Rig::new().await;
+            let conn = rig.connect();
+            rig.watch(conn, 1);
+            let ask = |rig: &mut Rig, request| {
+                let before = rig.server.conns[&conn].panel_out.len();
+                let list = combine_protocol::ListFiles {
+                    request: RequestId(request),
+                    space: rig.space.0.clone(),
+                };
+                rig.server
+                    .handle_event(ConnEvent::Message(conn, ClientMessage::ListFiles(list)));
+                rig.server.conns[&conn].panel_out.len() - before
+            };
+            assert_eq!(ask(&mut rig, 2), 0);
+            assert_eq!(rig.server.client_replies_held(conn), 1);
+            // The first runs until the loop takes its answer.
+            assert_eq!(ask(&mut rig, 3), 1);
+            assert!(matches!(
+                rig.server.conns[&conn].panel_out.back(),
+                Some(PanelOut::Error(error))
+                    if error.request == Some(RequestId(3))
+                        && error.message == "the project's files are still being listed"
+            ));
+            let done = rig.server.listings.next().await.unwrap();
+            rig.server.files_listed(done);
+            assert_eq!(rig.server.conns[&conn].panel_out.len(), 2);
+            assert_eq!(ask(&mut rig, 4), 0);
+            // An answer whose connection left goes nowhere.
+            rig.server.remove(conn);
+            let done = rig.server.listings.next().await.unwrap();
+            rig.server.files_listed(done);
         }
 
         #[tokio::test]

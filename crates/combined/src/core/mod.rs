@@ -134,9 +134,9 @@ pub use panel_file::{
     SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use panel_store::{
-    CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, PanelApiError, PanelCreate,
-    PanelEffect, PanelEvent, PanelFolder, PanelList, PanelStore, PanelTiming, PanelUpdate,
-    PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket,
+    CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, OpenLanding, PanelApiError,
+    PanelCreate, PanelEffect, PanelEvent, PanelFolder, PanelList, PanelStore, PanelTiming,
+    PanelUpdate, PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket,
     MAX_CHECKS_IN_FLIGHT, REMOVED_IDS_MAX, SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
 };
 pub use panel_wire::{

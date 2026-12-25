@@ -154,6 +154,8 @@ fn the_client_has_three_new_requests() {
                     "automatic_reply",
                     "space_management",
                     "plugin_management",
+                    "open_file",
+                    "list_files",
                 ]
                 .contains(name)
         })
