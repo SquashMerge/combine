@@ -6,6 +6,7 @@ import {
   DIFF, DIFFS, file, files, foldButton, header, isOpen, type Layout, layOut, lineAt, offsetOf, placeOf, read, row, settle,
   show, toTop, viewport,
 } from '../../support/diffPanel';
+import { reviewed, REVIEWED, thread } from '../../support/reviewThreads';
 
 let layout: Layout;
 beforeEach(() => {
@@ -200,4 +201,16 @@ it('22: leaves V to an action the View gave it', () => {
   key('v', 0);
   expect(send).toHaveBeenCalledOnce();
   expect(isViewed(0)).toBe(false);
+});
+
+it('32: a file stays viewed as its review threads change, and its count follows', () => {
+  const records = (...on: Parameters<typeof reviewed>[1]) => [file(0), reviewed(file(1), on), file(2)];
+  const redraw = draw(records(), REVIEWED);
+  mark(1);
+  const count = () => header(1).querySelector('.combine-view__diff-reviewed')?.textContent;
+  expect([isViewed(1), isOpen(1), count()]).toEqual([true, false, undefined]);
+  redraw(records(thread('a', 3), thread('b', 4)));
+  expect([isViewed(1), isOpen(1), count()]).toEqual([true, false, '2']);
+  redraw(records(thread('a', 3), thread('b', 4, { resolved: true })));
+  expect([isViewed(1), isOpen(1), count()]).toEqual([true, false, '1']);
 });

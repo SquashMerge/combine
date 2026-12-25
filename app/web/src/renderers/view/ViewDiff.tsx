@@ -4,16 +4,21 @@
  */
 import { Fragment, memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, MouseEvent, ReactElement, ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { loadDiffColour } from '../lazy';
 import type { Colourer, Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
 import { cardKey, cardsHeight, commentsLabel, DiffCommentsContext } from './diffComments';
 import type { DiffRange, PlacedCard } from './diffComments';
 import { DiffComment } from './DiffComment';
+import { ReviewThread } from './ReviewThread';
+import { leftOut, openThreads, placedHeight, placeThreads, reviewsLabel, threadKey, threadsLabel } from './reviewThreads';
+import type { PlacedThread } from './reviewThreads';
+import { OPEN_URL_ATTRIBUTE } from '../links';
 import { useDiffCopy } from './diffCopy';
 import {
-  BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, CommentCount, countsOf, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
-  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useControl, useLineKeys, useSelectionEnds, ViewedIcon,
+  BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, CommentCount, countsOf, DiffIcon, DiffRowContext, fileLabel, isAbsent, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
+  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useControl, useLineKeys, useSelectionEnds, ReviewCount, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
 import { usePicking } from './diffPick';
@@ -151,7 +156,7 @@ function cells(row: LineRow, side: Side, colours: Colours | undefined, pickable:
   return side === 'old' ? [cell, signCell, number] : [number, signCell, cell];
 }
 
-function Row({ row, columns, first, colours, pickable = false, picked, comments = 0 }: {
+function Row({ row, columns, first, colours, pickable = false, picked, comments = 0, threads = 0 }: {
   row: DisplayRow;
   columns: Columns;
   first: boolean;
@@ -161,6 +166,8 @@ function Row({ row, columns, first, colours, pickable = false, picked, comments 
   picked?: Side | undefined;
   /** How many comments are under the line. */
   comments?: number;
+  /** How many of the reviewers' threads are. */
+  threads?: number;
 }): ReactElement {
   switch (row.type) {
     case 'line':
@@ -173,14 +180,14 @@ function Row({ row, columns, first, colours, pickable = false, picked, comments 
         <span className="combine-view__diff-num" data-n={line?.[side]?.n ?? undefined} data-picked={picked === side ? 'true' : undefined}
           {...(pickable && line !== null && side === main ? control(line[side], side) : { 'aria-hidden': 'true' as const })} />
       );
-      const under = commentsLabel(comments);
+      const under = [threadsLabel(threads), commentsLabel(comments)].filter(Boolean).join(', ');
       const state = picked === undefined ? '' : line?.old && line.new ? `, ${picked} line selected` : ', selected';
       return (
         <div
           className="combine-view__diff-row"
           role={line ? 'group' : undefined}
           tabIndex={line ? -1 : undefined}
-          aria-label={line ? `${lineLabel(line)}${under === undefined ? '' : `, ${under}`}${state}` : undefined}
+          aria-label={line ? `${lineLabel(line)}${under === '' ? '' : `, ${under}`}${state}` : undefined}
           data-kind={line ? line.kind : 'plain'}
           data-old-line={line?.old?.n ?? undefined}
           data-new-line={line?.new?.n ?? undefined}
@@ -252,26 +259,43 @@ function chunksOf(rows: DisplayRow[]): Chunk[] {
 interface ChunkCards {
   key: string;
   height: number;
-  rows: ReadonlyMap<number, readonly PlacedCard[]>;
+  rows: ReadonlyMap<number, UnderLine>;
+}
+
+/** What is under one line: the reviewers' threads, then the user's own comments. */
+interface UnderLine {
+  threads: readonly PlacedThread[];
+  cards: readonly PlacedCard[];
 }
 
 /** The cards by chunk, each under the last line it is on. One on a line past `count` isn't drawn. */
-function cardsByChunk(rows: readonly DisplayRow[], cards: readonly PlacedCard[]): ReadonlyMap<number, ChunkCards> {
-  const at = new Map<number, Map<number, PlacedCard[]>>();
-  for (const card of cards) {
-    const index = lineIndex(rows, { id: '', side: card.side, n: card.end, section: card.section, offset: 0 });
-    if (index < 0) continue;
+function cardsByChunk(
+  rows: readonly DisplayRow[], threads: readonly PlacedThread[], cards: readonly PlacedCard[],
+): ReadonlyMap<number, ChunkCards> {
+  const at = new Map<number, Map<number, { threads: PlacedThread[]; cards: PlacedCard[] }>>();
+  const under = ({ side, section, end }: PlacedThread | PlacedCard) => {
+    const index = lineIndex(rows, { id: '', side, n: end, section, offset: 0 });
+    if (index < 0) return undefined;
     const chunk = Math.floor(index / CHUNK_ROWS);
-    const inside = at.get(chunk) ?? new Map<number, PlacedCard[]>();
-    at.set(chunk, inside.set(index % CHUNK_ROWS, [...inside.get(index % CHUNK_ROWS) ?? [], card]));
-  }
+    const inside = at.get(chunk) ?? new Map<number, { threads: PlacedThread[]; cards: PlacedCard[] }>();
+    const line = inside.get(index % CHUNK_ROWS) ?? { threads: [], cards: [] };
+    at.set(chunk, inside.set(index % CHUNK_ROWS, line));
+    return line;
+  };
+  for (const thread of threads) under(thread)?.threads.push(thread);
+  for (const card of cards) under(card)?.cards.push(card);
   return new Map([...at].map(([chunk, inside]) => {
-    const all = [...inside.values()].flat();
-    return [chunk, { key: all.map(cardKey).join(), height: cardsHeight(all), rows: inside }];
+    const all = [...inside.values()];
+    return [chunk, {
+      key: all.map((line) => [...line.threads.map(threadKey), ...line.cards.map(cardKey)].join()).join(';'),
+      height: all.reduce((sum, line) => sum + placedHeight(line.threads) + cardsHeight(line.cards), 0),
+      rows: inside,
+    }];
   }));
 }
 
 const NO_CARDS: readonly PlacedCard[] = [];
+const NO_THREADS: readonly PlacedThread[] = [];
 const NO_CHUNKS: ReadonlyMap<number, ChunkCards> = new Map();
 
 const kindOf = (row: DisplayRow | undefined): string | undefined => (row?.type === 'line' ? row.kind : undefined);
@@ -320,14 +344,15 @@ const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colour
         const under = cards?.rows.get(at);
         const drawn = (
           <Row key={at} row={row} columns={columns} colours={colours} pickable={pickable} picked={sideOf(row)}
-            comments={under?.length} first={kindOf(row) !== (at === 0 ? before : kindOf(rows[at - 1]))} />
+            comments={under?.cards.length} threads={under?.threads.length} first={kindOf(row) !== (at === 0 ? before : kindOf(rows[at - 1]))} />
         );
         return under === undefined ? drawn : (
           <Fragment key={at}>
             {drawn}
             {/* No row: what counts a chunk's rows skips it. */}
             <div className="combine-view__diff-comments" data-cards="">
-              {under.map((placed) => <DiffComment key={placed.card.id} placed={placed} />)}
+              {under.threads.map(({ thread }) => <ReviewThread key={`review:${thread.id}`} thread={thread} />)}
+              {under.cards.map((placed) => <DiffComment key={placed.card.id} placed={placed} />)}
             </div>
           </Fragment>
         );
@@ -470,7 +495,13 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const parts = useMemo(() => (shown === null ? [] : chunksOf(shown)), [shown]);
   const cards = folded ? undefined : listed?.cards;
   const placed = cards?.placed ?? NO_CARDS;
-  const under = useMemo(() => (shown === null || placed.length === 0 ? NO_CHUNKS : cardsByChunk(shown, placed)), [shown, placed]);
+  const absent = isAbsent(node);
+  // A file that has no lines to come near has its threads at once.
+  const threads = !folded && listed?.reviewsHidden !== true && node.threads !== undefined && (file !== null || node.patch === '')
+    ? placeThreads(node) : null;
+  const reviewed = threads?.placed ?? NO_THREADS;
+  const under = useMemo(() => (shown === null || placed.length + reviewed.length === 0 ? NO_CHUNKS
+    : cardsByChunk(shown, reviewed, placed)), [shown, placed, reviewed]);
   // Wrapped lines and cards take what they take: a mounted chunk is measured, any other counts one
   // line a row and a usual card's height.
   const [sizes, setSizes] = useState<{
@@ -508,7 +539,8 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const carded = under.size > 0;
   useLayoutEffect(() => {
     if (!carded || lines.current === null || typeof ResizeObserver === 'undefined') return;
-    const resize = new ResizeObserver(() => remeasure.current());
+    // At once, so the line being read is put back before a card of another height is painted.
+    const resize = new ResizeObserver(() => flushSync(() => remeasure.current()));
     resize.observe(lines.current);
     return () => resize.disconnect();
   }, [carded]);
@@ -611,6 +643,8 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     if (element === null) return;
     const events = new AbortController();
     element.addEventListener('click', (event) => {
+      // A link in a reviewer's text opens whatever is selected.
+      if (event.target instanceof Element && event.target.closest(`a[${OPEN_URL_ATTRIBUTE}]`) !== null) return;
       const selection = document.getSelection();
       if (lines.current !== null && selection !== null && !selection.isCollapsed && selection.rangeCount > 0
         && selection.getRangeAt(0).intersectsNode(lines.current)) event.stopPropagation();
@@ -685,7 +719,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
       listed.setSteps(key, steps + 1, root.current);
     } else setOwn({ ...own, files: new Map([[key, steps + 1]]) });
   });
-  const markable = listed?.toggleViewed !== undefined;
+  const markable = listed?.toggleViewed !== undefined && !absent;
   const viewed = markable && isViewed(listed.folds.viewed, node);
   const mark = useControl(() => {
     if (root.current === null) return;
@@ -698,17 +732,20 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
 
   const rename = isRename(node);
   const changed = countsOf(node);
-  const counted = [
+  const counted = absent ? ['Not in the diff any more'] : [
     node.status,
     changed.additions === undefined ? undefined : `+${changed.additions}`,
     changed.deletions === undefined ? undefined : `−${changed.deletions}`,
     node.truncated ? 'partly loaded' : undefined,
   ];
   const commented = listed?.cards?.count ?? 0;
-  const taken = (commented > 0 ? 40 : 0) + counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 80 : 38);
+  const open = openThreads(node);
+  const taken = (commented > 0 ? 40 : 0) + (open > 0 ? 40 : 0) + counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 80 : 38);
   const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && two ? 2 : 1)) : Infinity;
   const [status, additions, deletions, partly] = counted;
   const section = file?.sections[0];
+  const missing = leftOut(node);
+  const listings = threads === null ? 0 : threads.listed.length + missing;
 
   return (
     <div
@@ -724,7 +761,8 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     >
       {node.path && (
         <h3 className="combine-view__diff-header" data-tall={rename && !two ? 'true' : undefined}>
-          <button ref={toggle} type="button" aria-expanded={!folded} aria-label={fileLabel(node, false, false, node.path, commentsLabel(commented, listed?.cards?.waiting))}
+          <button ref={toggle} type="button" aria-expanded={!folded} aria-label={fileLabel(node, false, false, node.path,
+            [reviewsLabel(open), commentsLabel(commented, listed?.cards?.waiting)].filter(Boolean).join(', '))}
             tabIndex={headerTabIndex}>
             <DiffIcon d={folded ? CHEVRON_FOLDED : CHEVRON_OPEN} />
             <span className="combine-view__diff-names">
@@ -745,6 +783,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
             {additions && <span className="combine-view__diff-additions">{additions}</span>}
             {deletions && <span className="combine-view__diff-deletions">{deletions}</span>}
             {partly && <span className="combine-view__diff-type">{partly}</span>}
+            {open > 0 && <ReviewCount open={open} />}
             {commented > 0 && <CommentCount count={commented} waiting={listed?.cards?.waiting === true} />}
           </button>
           {markable && (
@@ -755,12 +794,23 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
           )}
         </h3>
       )}
-      {cards !== undefined && cards.lost.length > 0 && (
+      {!folded && (listings > 0 || (cards !== undefined && cards.lost.length > 0)) && (
         <div className="combine-view__diff-comments">
-          {cards.lost.map((each) => <DiffComment key={each.card.id} placed={each} />)}
+          {threads?.listed.map(({ thread, why }) => (
+            <ReviewThread key={`review:${thread.id}`} thread={thread} why={why} absent={absent} />
+          ))}
+          {threads !== null && missing > 0 && (
+            <p className="combine-view__diff-thread-note">
+              {`${missing} more review ${missing === 1 ? 'thread isn’t' : 'threads aren’t'} loaded.`}
+            </p>
+          )}
+          {cards?.lost.map((each) => <DiffComment key={each.card.id} placed={each} />)}
         </div>
       )}
-      {!folded && (
+      {!folded && absent && listed?.reviewsHidden === true && (
+        <p className="combine-view__empty">The reviewers’ comments are hidden.</p>
+      )}
+      {!folded && !absent && (
         <div
           ref={body}
           className="combine-view__diff-body"

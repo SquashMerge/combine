@@ -8,17 +8,23 @@ export const ROW = 28;
 /**
  * Where a diff's header, lines and chunks sit within their list row, stacked as the stylesheet
  * stacks them: a 28px header, 24px fold lines, 18px rows unless `line` says otherwise. A comment's
- * card has 90px, 30px when it is finished.
+ * card has 90px, 30px when it is finished, and 40px more for each reply of a reviewer's it shows.
  */
 export function diffBox(element: HTMLElement, line: (row: HTMLElement) => number): { top: number; height: number } | null {
   const file = element.closest<HTMLElement>('.combine-view__diff');
   if (file === null) return null;
   const header = file.querySelector('h3') === null ? 0 : 28;
   if (element.tagName === 'H3') return { top: 0, height: header };
-  const cards = (box: Element | null) => [...box?.children ?? []]
-    .reduce((sum, card) => sum + ((card as HTMLElement).dataset.finished === undefined ? 90 : 30), 0);
+  const cardHeight = (card: Element) => ((card as HTMLElement).dataset.finished === undefined ? 90 : 30)
+    + 40 * card.querySelectorAll('.combine-view__diff-thread-reply').length;
+  const cards = (box: Element | null) => [...box?.children ?? []].reduce((sum, card) => sum + cardHeight(card), 0);
   const rowHeight = (row: Element) => row.classList.contains('combine-view__diff-fold') ? 24
     : row.classList.contains('combine-view__diff-comments') ? cards(row) : line(row as HTMLElement);
+  const parent = element.parentElement;
+  if (parent?.classList.contains('combine-view__diff-comments')) {
+    const before = [...parent.children].slice(0, [...parent.children].indexOf(element));
+    return { top: diffBox(parent, line)!.top + before.reduce((sum, card) => sum + cardHeight(card), 0), height: cardHeight(element) };
+  }
   const lost = file.querySelector(':scope > .combine-view__diff-comments');
   if (lost !== null && element === lost) return { top: header, height: cards(lost) };
   let top = header + cards(lost);

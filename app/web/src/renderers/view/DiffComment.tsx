@@ -1,6 +1,7 @@
 /** A comment under its lines in a diff. It only reads: the box writes, and the list holds the whole of it. */
 import { memo, useCallback, useContext, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { QuotedLine } from '../../model/panelThreads';
+import { OPEN_URL_ATTRIBUTE } from '../links';
 import { DiffCommentsContext, QUOTE_ON_CARD } from './diffComments';
 import type { CardButton, PlacedCard } from './diffComments';
 import { DiffRowContext, useControl } from './diffList';
@@ -41,6 +42,36 @@ function Button({ button, card, describedBy }: {
   );
 }
 
+/** A link of a reviewer's text, or of the card itself, which the panel opens. */
+const LINK = `a[${OPEN_URL_ATTRIBUTE}]`;
+
+/**
+ * A card's presses, clicks and keys reach neither the row nor the View, except Escape, and a click
+ * or Enter on a link, which the panel that holds the View opens.
+ */
+export function keepEvents(element: HTMLElement | null): (() => void) | undefined {
+  if (element === null) return;
+  const events = new AbortController();
+  const { signal } = events;
+  const onLink = ({ target }: Event) => target instanceof Element && target.closest(LINK) !== null;
+  // No text is selected from here, and the focus stays where it is.
+  element.addEventListener('mousedown', (event) => event.preventDefault(), { signal });
+  element.addEventListener('click', (event) => {
+    if (!onLink(event)) event.stopPropagation();
+  }, { signal });
+  for (const type of ['dblclick', 'contextmenu']) {
+    element.addEventListener(type, (event) => event.stopPropagation(), { signal });
+  }
+  element.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' && !(event.key === 'Enter' && onLink(event))) event.stopPropagation();
+  }, { signal });
+  // A held key presses once. The buttons let no key bubble up to here.
+  element.addEventListener('keydown', (event) => {
+    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+  }, { capture: true, signal });
+  return () => events.abort();
+}
+
 export const DiffComment = memo(function DiffComment({ placed }: { placed: PlacedCard }) {
   const { card, side, start, end, lost } = placed;
   const text = useRef<HTMLDivElement>(null);
@@ -58,25 +89,7 @@ export const DiffComment = memo(function DiffComment({ placed }: { placed: Place
     return () => resize.disconnect();
   }, [card]);
 
-  // Its presses, clicks and keys reach neither the row nor the View, except Escape.
-  const listen = useCallback((element: HTMLElement | null) => {
-    if (element === null) return;
-    const events = new AbortController();
-    const { signal } = events;
-    // No text is selected from here, and the focus stays where it is.
-    element.addEventListener('mousedown', (event) => event.preventDefault(), { signal });
-    for (const type of ['click', 'dblclick', 'contextmenu']) {
-      element.addEventListener(type, (event) => event.stopPropagation(), { signal });
-    }
-    element.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') event.stopPropagation();
-    }, { signal });
-    // A held key presses once. The buttons let no key bubble up to here.
-    element.addEventListener('keydown', (event) => {
-      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-    }, { capture: true, signal });
-    return () => events.abort();
-  }, []);
+  const listen = useCallback(keepEvents, []);
 
   const one = start === end;
   const lines = `${side} ${one ? `line ${start}` : `lines ${start}–${end}`}`;

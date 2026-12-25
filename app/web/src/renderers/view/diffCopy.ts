@@ -74,7 +74,7 @@ function pressSide(event: Event): void {
   stopDrag();
   // A number there picks its line, and a card is no part of the code: both leave the selection alone.
   if (event.target instanceof Element
-    && event.target.closest('[data-pickable] .combine-view__diff-num[data-n], .combine-view__diff-comment') !== null) return;
+    && event.target.closest('[data-pickable] .combine-view__diff-num[data-n], .combine-view__diff-comment, .combine-view__diff-thread') !== null) return;
   if (event instanceof MouseEvent && event.shiftKey) extendByHand(event);
   const side = sideOf(event.target instanceof Node ? event.target : null);
   const root = document.documentElement;

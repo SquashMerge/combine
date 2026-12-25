@@ -5,7 +5,9 @@ import { PanelRequestError, type PanelEntry } from '../../src/model/panels';
 import type { JsonObject } from '../../src/model/records';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
 import { forgetPanelView, PanelSites } from '../../src/panels/panelViewMemory';
+import type { DiffCard } from '../../src/renderers/view/diffComments';
 import { KIND_HASH, PANEL, SPACE, pageContent, pagedAnnouncement, pagedSummary } from '../fixtures/paging';
+import { reviewed, thread, unplaced } from '../support/reviewThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { diffBox, geometry } from '../support/viewGeometry';
 
@@ -47,7 +49,7 @@ interface Shown {
   storedView?: unknown;
 }
 
-function mount(first: Shown = {}) {
+function mount(first: Shown = {}, kind = KIND, more: Partial<DataPanelProps> = {}) {
   const port = new MemoryPanelPort();
   let saved: unknown;
   // Null is a stored state with no entry; undefined is one not read yet.
@@ -61,6 +63,7 @@ function mount(first: Shown = {}) {
     return {
       hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session: 1, connected: true, port, entry, storedView,
       onPanelView: (value) => { saved = value; },
+      ...more,
     };
   };
   const rendered = render(<DataPanel {...props()} />);
@@ -82,7 +85,7 @@ function mount(first: Shown = {}) {
       while (port.kindSends.length > kinds) {
         const pending = port.kindSends[kinds]!;
         kinds += 1;
-        await act(async () => pending.resolve(KIND));
+        await act(async () => pending.resolve(kind));
       }
       settle();
     },
@@ -497,4 +500,24 @@ it('42: gives the focus of a tree that is gone to the file being read, far down 
   await refresh(panel, '20', range(0, 30));
   expect(screen.queryAllByRole('treeitem')).toEqual([]);
   expect(focused()).toBe(rowNamed(20));
+});
+
+it('38: takes the threads away when a refresh has none, and keeps the user’s own comments and marks', async () => {
+  const kind = { ...KIND, view: { node: 'list', item: { node: 'diff', patch: '/patch', path: '/path', threads: '/threads' } } };
+  const card: DiffCard = {
+    id: '1' as DecimalU64, text: 'Mine.', label: 'Not sent', said: null, note: null, buttons: [], finished: false, waiting: false,
+    anchor: { type: 'diff', path: 'src/file-0.ts', side: 'new', section: 0, start: 3, end: 3, blob: 'b1b1b1b',
+      lines: [{ text: 'line 3', changed: false, cut: false }], subject: null, lost: false },
+  };
+  const panel = mount({}, kind, { privateView: true, comments: { subject: null, picked: null, pick: () => {}, cards: [card] } });
+  const withThreads = [reviewed(file(0), [thread('a', 3), unplaced('b', { outdated: true })], { total: 2, loaded: 2 }), file(1)];
+  await panel.pull(withThreads as unknown as JsonObject[]);
+  mark(1);
+  const drawn = () => [...document.querySelectorAll<HTMLElement>('[data-thread], [data-comment]')].map((each) => each.dataset.thread ?? each.textContent);
+  expect(drawn()).toEqual(['b', 'a', expect.stringContaining('Mine.')]);
+  panel.show({ resultId: '20' });
+  await panel.pull(range(0, 1));
+  expect(drawn()).toEqual([expect.stringContaining('Mine.')]);
+  expect(screen.queryByRole('button', { name: /^Reviews/ })).toBeNull();
+  expect([0, 1].map(viewed)).toEqual([false, true]);
 });

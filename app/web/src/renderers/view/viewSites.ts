@@ -3,6 +3,13 @@ import type { LinePlace, SiteAccess } from '../../model/panelView';
 import type { FocusTooltip } from './viewEvents';
 import type { TableToolbarSlot } from '../../model/tableSession';
 
+/** A button or a link of a card in a diff, by its position among them. */
+export interface CardFocus {
+  id: string;
+  kind: 'button' | 'a';
+  nth: number;
+}
+
 /** Where the focus was in a list that a newer draw replaces. */
 export interface FocusPlace {
   /** The row's key, its first diff's or the focused one's, and its position where it has neither. */
@@ -12,6 +19,8 @@ export interface FocusPlace {
   /** On the lines' region, and the line in it. */
   lines: boolean;
   line: LinePlace | undefined;
+  /** On a control of a card, which is under that line. */
+  card?: CardFocus;
   /** On this row of the file tree instead. */
   tree: string | undefined;
   tooltip: FocusTooltip;

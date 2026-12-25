@@ -8,6 +8,7 @@ import { type DetailCall, type DetailView, type ExecutionManifest, type PanelRes
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DetailModal } from '../../src/shell/DetailModal';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { thread } from '../support/reviewThreads';
 import { HOST_A } from '../support/snapshots';
 import { FakeResizeObserver } from '../support/terminalDom';
 import { diffBox, geometry } from '../support/viewGeometry';
@@ -194,6 +195,25 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
     [{ path: 'src/import.ts', patch: '', truncated: false }], { page: { next_cursor: null, truncated: true } }, later)));
   expect(await screen.findByText('src/import.ts')).toBeTruthy();
   expect(modal.port.pageRequests).toHaveLength(1);
+});
+
+it('30 and 33: shows the reviewers’ threads again, and closed, in the next popup', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const record = { path: 'src/config.ts', patch: widePatch, truncated: false, threads: {
+    total: 1, all: { total: 1, loaded: 1 }, items: [thread('t', 1, { resolved: true })],
+  } } as unknown as JsonObject;
+  const card = () => document.querySelector<HTMLElement>('[data-thread="t"]');
+  for (let opening = 0; opening < 2; opening += 1) {
+    const modal = renderModal([diff]);
+    await modal.draw(diff, 'diff', [record]);
+    const reviews = await screen.findByRole('button', { name: /^Reviews/ });
+    expect(card()!.dataset.finished).toBe('true');
+    fireEvent.click(within(card()!).getByRole('button'));
+    await waitFor(() => expect(card()!.dataset.finished).toBeUndefined());
+    fireEvent.click(reviews);
+    expect(card()).toBeNull();
+    modal.unmount();
+  }
 });
 
 it('32a: folds a file in the modal, and names and reaches its Patch region', async () => {

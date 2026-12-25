@@ -7,6 +7,7 @@ import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
 import { bindView, errorText } from '../../../src/renderers/view/binder';
 import type { BoundNode, ViewError } from '../../../src/renderers/view/binder';
 import { useMarkdown } from '../../../src/renderers/view/markdown';
+import { threadsHeight } from '../../../src/renderers/view/reviewThreads';
 import { validateBoundInputs } from '../../../src/renderers/view/validate';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
@@ -79,7 +80,7 @@ function estimate(item: BoundNode): number {
   const lines = node.patch.split('\n').length - (node.patch.endsWith('\n') ? 1 : 0);
   // At this width a rename keeps its old path on a second header line.
   const header = !node.path ? 0 : node.old_path && node.old_path !== node.path ? 46 : 28;
-  return header + 18 * Math.max(1, lines);
+  return header + 18 * Math.max(1, lines) + threadsHeight(node);
 }
 
 function verify(node: BoundNode, root: Element, covered: Set<string>): void {
@@ -157,7 +158,11 @@ function verify(node: BoundNode, root: Element, covered: Set<string>): void {
       expect(file.className).toBe('combine-view__diff');
       expect(file.querySelector('.combine-view__diff-path')?.textContent).toBe(node.path || undefined);
       expect(file.querySelector('.combine-view__diff-cut') !== null).toBe(node.truncated === true);
-      if (node.patch === '') {
+      if (node.path && node.patch === '' && !node.binary && !node.truncated && (node.threads?.total ?? 0) > 0) {
+        // It is there only for its review threads.
+        expect(file.querySelector('.combine-view__empty')).toBeNull();
+        expect(file.querySelector('h3')?.textContent).toContain('Not in the diff any more');
+      } else if (node.patch === '') {
         expect(file.querySelector(node.binary ? '.combine-view__diff-note' : '.combine-view__empty')?.textContent)
           .toBe(node.binary ? 'Binary file, contents not shown.' : 'No patch text.');
       } else {
