@@ -542,6 +542,8 @@ export interface CommentBox {
   by: PickedBy;
   /** The drafts there were as a save was tried: another with this text and these lines is that save, stored. */
   before: readonly DecimalU64[] | null;
+  /** The words an edit opened with: left as they are, it changes nothing. */
+  opened?: string;
 }
 
 /** The entry of a panel nothing is known about. */

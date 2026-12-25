@@ -1780,3 +1780,224 @@ describe('comments in the box', () => {
     expect([gone.mock.calls.length, next.mock.calls.length]).toEqual([0, 1]);
   });
 });
+
+describe('comments, after review', () => {
+  type App_ = ReturnType<typeof mount>;
+  const entry = (app: App_) => app.store.entry(SPACE, 'p');
+  const sentOn = (id: string, text: string, anchor = lines(12)) => request('open', [user('queued', text)], { id: id as DecimalU64, anchor });
+  const actions = (app: App_) => app.port.threadActions.map((call) => call.action);
+  const saves = (app: App_) => app.port.threadDrafts.map((call) => call.draft);
+  const resolveSave = (app: App_, at: number, id = '1') => settleCall(() => app.port.threadDrafts[at]!.resolve(id as DecimalU64));
+  const lose = (call: { reject: (cause: Error) => void } | undefined) => settleCall(() => call!.reject(new Error('connection lost')));
+  const reconnect = (app: App_) => {
+    app.offered.session = { connectionNumber: '2' as DecimalU64, instance: 'core-a' };
+    app.redraw();
+  };
+  const write = (app: App_, text = 'Keep me') => {
+    pick(app, lines(12));
+    type(text);
+  };
+
+  it('a lost save seen stored before the call fails closes the box', async () => {
+    const app = mount();
+    write(app);
+    await press('Add comment');
+    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
+    expect(box()).not.toBeNull();
+    await lose(app.port.threadDrafts[0]);
+    expect(box()).toBeNull();
+  });
+
+  it('after a new connection, saves only once the thread is read again', async () => {
+    const app = mount();
+    app.push(holding([draftOn('9', 'other', lines(3))]));
+    write(app);
+    await press('Add comment');
+    await lose(app.port.threadDrafts[0]);
+    reconnect(app);
+    await press('Add comment');
+    expect(saves(app)).toHaveLength(1);
+    expect(screen.getByRole('alert').textContent).toContain('still being read');
+    // It never arrived.
+    app.push(holding([draftOn('9', 'other', lines(3))]));
+    await press('Add comment');
+    expect(saves(app)).toHaveLength(2);
+    expect(saves(app)[1]).not.toHaveProperty('id');
+  });
+
+  it('words typed after a lost save go to the draft it stored', async () => {
+    const app = mount();
+    write(app);
+    await press('Add comment');
+    await lose(app.port.threadDrafts[0]);
+    type('Keep me too');
+    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
+    expect(field().value).toBe('Keep me too');
+    await press('Save');
+    expect(saves(app)[1]).toMatchObject({ id: '1', text: 'Keep me too' });
+  });
+
+  it('Send now whose save reply is lost leaves one unsent draft, and says why', async () => {
+    const app = mount();
+    write(app);
+    await press('Send now');
+    await lose(app.port.threadDrafts[0]);
+    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
+    expect(box()).toBeNull();
+    expect(screen.getByRole('alert').textContent).toContain('connection lost');
+    expect(actions(app)).toHaveLength(0);
+  });
+
+  it('Send now whose send never arrived sends the stored draft again', async () => {
+    const app = mount();
+    write(app);
+    await press('Send now');
+    await resolveSave(app, 0);
+    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
+    await lose(app.port.threadActions[0]);
+    expect(field().value).toBe('Keep me');
+    await press('Send now');
+    expect(saves(app)[1]).toMatchObject({ id: '1' });
+  });
+
+  it.each(['before', 'after'])('Send now whose send reply is lost, seen sent %s the failure, stores nothing more', async (when) => {
+    const app = mount();
+    write(app);
+    await press('Send now');
+    await resolveSave(app, 0);
+    if (when === 'before') app.push(holding([], [sentOn('1', 'Keep me')]));
+    await lose(app.port.threadActions[0]);
+    if (when === 'after') app.push(holding([], [sentOn('1', 'Keep me')]));
+    expect(box()).toBeNull();
+    expect([saves(app).length, actions(app).length]).toEqual([1, 1]);
+  });
+
+  it('words typed on a comment sent meanwhile go on as a new one, saying so', async () => {
+    const app = mount();
+    write(app);
+    await press('Send now');
+    await resolveSave(app, 0);
+    await lose(app.port.threadActions[0]);
+    type('One more thing');
+    app.push(holding([], [sentOn('1', 'Keep me')]));
+    expect(screen.getByRole('alert').textContent).toContain('already sent');
+    await press('Add comment');
+    expect(saves(app)[1]).toMatchObject({ text: 'One more thing' });
+    expect(saves(app)[1]).not.toHaveProperty('id');
+  });
+
+  const editing = async (app: App_) => {
+    app.push(holding([draftOn('1', 'old words', lines(12))]));
+    show();
+    await press('Edit');
+  };
+
+  it('Send on a draft edited in the box stores the words first and sends once', async () => {
+    const app = mount();
+    await editing(app);
+    type('new words');
+    act(() => { void app.store.sendDrafts(SPACE, 'p', ['1' as DecimalU64], T8, app.offered.session!); });
+    expect(actions(app)).toHaveLength(0);
+    expect(saves(app)).toMatchObject([{ id: '1', text: 'new words' }]);
+    await resolveSave(app, 0);
+    expect(actions(app)).toMatchObject([{ type: 'send_drafts', drafts: [{ id: '1' }] }]);
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(box()).toBeNull();
+  });
+
+  it('Send on a draft open unchanged closes the box, and nothing is stored again', async () => {
+    const app = mount();
+    await editing(app);
+    act(() => { void app.store.sendDrafts(SPACE, 'p', ['1' as DecimalU64], T8, app.offered.session!); });
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(box()).toBeNull();
+    expect(saves(app)).toHaveLength(0);
+  });
+
+  it('a box on a draft another window sent closes', async () => {
+    const app = mount();
+    await editing(app);
+    app.push(holding([], [sentOn('1', 'old words')]));
+    expect(box()).toBeNull();
+  });
+
+  it('an edit left as it was opened writes nothing over newer words', async () => {
+    const app = mount();
+    await editing(app);
+    app.push(holding([draftOn('1', 'better words', lines(12))]));
+    await settleCall(() => fireEvent.keyDown(field(), { key: 'Escape' }));
+    expect(box()).toBeNull();
+    expect(saves(app)).toHaveLength(0);
+  });
+
+  it('Edit puts the caret after the text', async () => {
+    const app = mount();
+    await editing(app);
+    expect([field().selectionStart, document.activeElement]).toEqual(['old words'.length, field()]);
+  });
+
+  it('a removed panel keeps the request and the comment', () => {
+    const app = mount({ asks: true });
+    listedPanels(app, ['p']);
+    ask();
+    type('a request');
+    write(app, 'a comment');
+    listedPanels(app, []);
+    const gone = app.store.goneIn(SPACE, 'x') ?? app.store.goneHomeless(SPACE, new Set())!;
+    expect(Object.values(app.store.entry(SPACE, gone).drafts)).toEqual(['a comment\n\na request']);
+  });
+
+  it('a thread no longer drawn saves nothing for a panel being closed', async () => {
+    const app = mount();
+    const left = app.store.mounted(SPACE, 'p', () => app.offered.session);
+    write(app);
+    app.store.dismiss(SPACE, 'p');
+    cleanup();
+    left();
+    await act(async () => {});
+    expect(saves(app)).toHaveLength(0);
+  });
+
+  it('other diffs are grouped by diff, not by label', () => {
+    const app = mount();
+    act(() => app.store.report(SPACE, 'p', { files: [], subject: { id: 'pr/1', label: 'one' }, complete: true }));
+    app.push(holding([
+      draftOn('1', 'a', lines(1, { subject: { id: 'pr/2', label: 'same' } })),
+      draftOn('2', 'b', lines(2, { subject: { id: 'pr/3', label: 'same' } })),
+    ]));
+    show();
+    expect(screen.getAllByRole('button', { name: 'Send 1 to codex' })).toHaveLength(2);
+  });
+
+  it('with drafts of another diff only, the list still has the agent select', () => {
+    const app = mount();
+    act(() => app.store.report(SPACE, 'p', { files: [], subject: { id: 'pr/1', label: 'one' }, complete: true }));
+    app.push(holding([draftOn('1', 'a', lines(1, { subject: { id: 'pr/2', label: 'two' } }))], [], null));
+    show();
+    expect(selects()).toHaveLength(1);
+  });
+
+  it('keeps Send off while the select says to choose an agent', () => {
+    const app = mount();
+    app.push(holding([draftOn('1', 'a', lines(1))]));
+    act(() => app.store.choose(SPACE, 'p', { terminal: null, seen: null, instance: 'core-a' }));
+    show();
+    expect(chosen()).toBe('Choose an agent');
+    expect(off(screen.getByRole('button', { name: 'Send 1' }))).toBe(true);
+    expect(off(within(draftRows()[0]!).getByRole('button', { name: 'Send' }))).toBe(true);
+  });
+
+  it.each([['the closed line', false], ['the list’s head', true]])(
+    'ignores a click on %s’s send button just after a redraw moved it', async (_name, open) => {
+      // The buttons lie lower once the second comment is drawn.
+      vi.spyOn(Element.prototype, 'getBoundingClientRect')
+        .mockImplementation(() => ({ top: document.body.textContent!.includes('Send 2') ? 40 : 0, left: 0 }) as DOMRect);
+      const app = mount();
+      app.push(holding([draftOn('1', 'a', lines(1))]));
+      if (open) show();
+      app.push(holding([draftOn('1', 'a', lines(1)), draftOn('2', 'b', lines(2))]));
+      await press('Send 2 to codex');
+      expect(actions(app)).toHaveLength(0);
+      vi.restoreAllMocks();
+    });
+});

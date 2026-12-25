@@ -8,6 +8,7 @@ import { DataPanel } from '../panels/DataPanel';
 import { RemovedText, RequestThread, useThreadEntry } from '../panels/RequestThread';
 import { useGlobalShortcut } from './useGlobalShortcut';
 import { droppedBy } from './ConfirmClosePanel';
+import { unsentComments } from './usePanelThreads';
 import { type ShellThreads, sendHint } from './usePanelThreads';
 
 /** What Tab can stop on: the drawn panel's controls (a table's filter, a log's scroller) and the buttons. */
@@ -89,8 +90,8 @@ export function RecordsModal({
   const [shown, setShown] = useState<DecimalU64 | null>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const spaceKey = useMemo(() => ({ hostId, path: space }), [hostId, space]);
-  const { thread } = useThreadEntry(threads, spaceKey, panel.id);
-  const lost = droppedBy(thread?.requests.filter(isUnfinished).length ?? 0, thread?.drafts.length ?? 0);
+  const entry = useThreadEntry(threads, spaceKey, panel.id);
+  const lost = droppedBy(entry.thread?.requests.filter(isUnfinished).length ?? 0, unsentComments(entry));
   // Close asks once, in the footer, while there is something it would drop.
   const [closing, setClosing] = useState(false);
   const asking = closing && lost !== null;

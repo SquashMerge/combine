@@ -197,6 +197,15 @@ export function AgentSelect({ space, value, none, disabled, seen, onChoose }: Ag
 
 export const alsoSends = (waiting: number): string => `Also sends ${waiting} waiting ${waiting === 1 ? 'request' : 'requests'}`;
 
+/** The label of the select's entry that names no terminal, or `null` when there is none. */
+function noAgent(thread: PanelThread | null, space: ThreadSpace): string | null {
+  const bound = thread?.agent ?? null;
+  if (bound === null) return 'No agent yet';
+  // With another program there, the bound one is named no more.
+  const there = thread!.otherApp !== null || space.agents.some((agent) => agent.id === bound.terminal);
+  return there ? null : `${appName(bound)} (gone)`;
+}
+
 interface Shown {
   request: PanelRequest;
   view: RequestView;
@@ -532,17 +541,12 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   // Only after a click: a box drawn again, after a tab switch or a reconnect, takes no focus.
   useEffect(() => {
     if (!entry.wantsFocus) return;
-    field.current?.focus();
+    if (field.current !== null) focusAtEnd(field.current);
     store.focused(space, panel);
   }, [entry.wantsFocus, panel, space, store]);
 
   const terminal = picked(entry.choice, offered, thread);
-  const bound = thread?.agent ?? null;
-  // With another program there, the bound one is named no more.
-  const named = thread !== null && thread.otherApp === null;
-  const none = bound === null
-    ? 'No agent yet'
-    : !named || offered.agents.some((agent) => agent.id === bound.terminal) ? null : `${appName(bound)} (gone)`;
+  const none = noAgent(thread, offered);
   const chosen = terminal !== undefined && (terminal !== null || none !== null);
   const question = replyTo === null ? undefined : thread?.requests.find((request) => request.id === replyTo);
   const answered = replyTo !== null && question?.phase !== 'waiting';
@@ -671,6 +675,12 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   );
 }
 
+/** Focuses a box with the caret after its text, where writing goes on. */
+export function focusAtEnd(field: HTMLTextAreaElement): void {
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+
 const copy = (text: string): void => void navigator.clipboard?.writeText(text).catch(() => undefined);
 
 /** The text kept of a removed panel, in one line, where another panel's thread is open. */
@@ -764,17 +774,22 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   const goTo = (anchor: DiffAnchor | null) => { if (anchor !== null) store.goTo(space, panel, anchor); };
   const comments = commentsOf(drafts, shown).sort((a, b) => rank(a.anchor) - rank(b.anchor) || Number(a.id) - Number(b.id));
   const mine = comments.flatMap((comment) => (comment.draft !== undefined && here(comment.anchor) ? [comment.draft] : []));
-  const others = new Map<string, Comment[]>();
+  const others = new Map<string, { label: string; group: Comment[] }>();
   for (const comment of comments) {
     if (here(comment.anchor)) continue;
-    const label = comment.anchor.subject?.label || 'Another diff';
-    others.set(label, [...(others.get(label) ?? []), comment]);
+    const subject = comment.anchor.subject?.id ?? '';
+    const held = others.get(subject) ?? { label: comment.anchor.subject?.label || 'Another diff', group: [] };
+    held.group.push(comment);
+    others.set(subject, held);
   }
   const plain = shown.filter(({ request }) => request.anchor === null);
 
   // The agent drafts go to: the box's pick, else where a pick would start.
   const choice = entry.choice ?? (thread === null ? null : startingChoice(thread, offered));
-  const terminal = picked(choice, offered, thread);
+  const none = noAgent(thread, offered);
+  const selected = picked(choice, offered, thread);
+  // As in the box: naming no terminal is a pick only where the select offers it.
+  const terminal = selected === null && none === null ? undefined : selected;
   // Sending drafts to an agent releases every waiting request of the thread with them.
   const waiting = thread === null ? 0 : waitingRequests(thread.requests);
   const also = typeof terminal === 'string' && waiting > 0 ? alsoSends(waiting) : null;
@@ -802,7 +817,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   /** Looks at the buttons again; with `mark`, one found elsewhere was moved under the pointer. */
   const measure = useCallback((mark: boolean): void => {
     const before = lastPlaces.current;
-    const now = list.current === null ? null : placesOf(list.current);
+    const now = section.current === null ? null : placesOf(section.current);
     lastPlaces.current = now;
     if (!mark || before === null || now === null) return;
     for (const [button, place] of now) {
@@ -834,14 +849,17 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   const changed = [...new Set([...rowsNow.keys(), ...drawnRows.current.keys()])]
     .filter((id) => rowsNow.get(id) !== drawnRows.current.get(id));
   const asked = changed.every((id) => (own.current.get(id)?.until ?? 0) >= Date.now());
-  if (changed.length > 0 && !asked && list.current !== null) places.current = placesOf(list.current);
+  // Buttons the user's own change brings, such as a list just opened, didn't move under the pointer.
+  if (changed.length > 0 && !asked && drawnUserState.current === userState && section.current !== null) {
+    places.current = placesOf(section.current);
+  }
   useLayoutEffect(() => {
     drawnRows.current = rowsNow;
     for (const id of changed) own.current.delete(id);
     const before = places.current;
     places.current = null;
-    if (before !== null && list.current !== null) {
-      for (const [button, place] of placesOf(list.current)) {
+    if (before !== null && section.current !== null) {
+      for (const [button, place] of placesOf(section.current)) {
         if (before.get(button) !== place) movedAt.current.set(button, Date.now());
       }
     }
@@ -850,15 +868,16 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     drawnUserState.current = userState;
   });
   // The panel around the thread can change size with no redraw here.
+  const guarded = expanded || mine.length > 0;
   useEffect(() => {
     const owner = section.current === null ? null : ownerOf(section.current);
-    if (!expanded || owner === null || typeof ResizeObserver === 'undefined') return;
+    if (!guarded || owner === null || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => measure(true));
     for (const element of [owner, ...owner.querySelectorAll(':scope > *, .records-modal-body > *')]) {
       observer.observe(element);
     }
     return () => observer.disconnect();
-  }, [expanded, measure]);
+  }, [guarded, measure]);
   const justMoved = (button: string): boolean => Date.now() - (movedAt.current.get(button) ?? -SETTLE_MS) < SETTLE_MS;
 
   // What had the focus in the box left with it: the user closed it, or sent the answer.
@@ -1000,38 +1019,36 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
       )}
       {mine.length > 0 && !expanded && also !== null && <p id={alsoId} className="request-note">{also}</p>}
       {/* Not beside the box: a short tile has no room for both. */}
-      {expanded && mine.length > 0 && !open && (
+      {expanded && drafts.length > 0 && !open && (
         <div className="request-buttons request-drafts">
           <AgentSelect
             space={offered}
             value={terminal}
-            none={thread?.agent == null ? 'No agent yet'
-              // With another program there, the bound one is named no more.
-              : thread.otherApp !== null || offered.agents.some((candidate) => candidate.id === thread.agent!.terminal)
-                ? null
-                : `${appName(thread.agent)} (gone)`}
+            none={none}
             disabled={entry.out}
             seen={thread?.otherApp ?? null}
             onChoose={(chosen) => store.choose(space, panel, chosen)}
           />
-          <RowButton id="drafts:send" label={sendAll(mine)} blocked={cantSend || terminal === undefined}
-            describedBy={also === null ? undefined : alsoId}
-            title={offline ?? undefined} justMoved={justMoved} onPress={() => sendDrafts(mine.map((draft) => draft.id))} />
-          {also !== null && <p id={alsoId} className="request-note">{also}</p>}
+          {mine.length > 0 && (
+            <RowButton id="drafts:send" label={sendAll(mine)} blocked={cantSend || terminal === undefined}
+              describedBy={also === null ? undefined : alsoId}
+              title={offline ?? undefined} justMoved={justMoved} onPress={() => sendDrafts(mine.map((draft) => draft.id))} />
+          )}
+          {mine.length > 0 && also !== null && <p id={alsoId} className="request-note">{also}</p>}
         </div>
       )}
       {expanded && thread !== null && (
         <ul ref={list} className="request-list" aria-label="Requests" onScroll={() => measure(false)}>
           {comments.filter((comment) => here(comment.anchor)).map(commentRow)}
           {rows.map(requestRow)}
-          {[...others].map(([label, group], index) => {
+          {[...others].map(([subject, { label, group }], index) => {
             const unsent = group.flatMap((comment) => (comment.draft === undefined ? [] : [comment.draft]));
             return (
-              <Fragment key={label}>
+              <Fragment key={subject}>
                 <li className="request-group">
                   <span>{label}</span>
                   {unsent.length > 0 && (
-                    <RowButton id={`${label}:send`} label={sendAll(unsent)} blocked={cantSend || terminal === undefined}
+                    <RowButton id={`${subject}:send`} label={sendAll(unsent)} blocked={cantSend || terminal === undefined}
                       describedBy={also === null ? undefined : `${alsoId}-${index}`}
                       justMoved={justMoved} onPress={() => sendDrafts(unsent.map((draft) => draft.id))} />
                   )}

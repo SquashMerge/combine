@@ -6,7 +6,7 @@
 import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { type DiffSubject, linesLabel } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
-import { AgentSelect, composing, picked, Place, RowButton } from '../panels/RequestThread';
+import { AgentSelect, composing, picked, Place, RowButton, focusAtEnd } from '../panels/RequestThread';
 import { focusPicked } from '../renderers/view/diffPick';
 import {
   countOf, type DetailBox, type DetailCommentsOffer, type DetailEntry, type DetailKey, unquotable, unsent, useDetailEntry,
@@ -166,7 +166,7 @@ function Box({ offer: { store }, at, box, wantsFocus }: {
   // Only after a click or a key: a box drawn again takes no focus.
   useEffect(() => {
     if (!wantsFocus) return;
-    field.current?.focus();
+    if (field.current !== null) focusAtEnd(field.current);
     store.focused(at);
   }, [at, store, wantsFocus]);
   const refused = unquotable(box);

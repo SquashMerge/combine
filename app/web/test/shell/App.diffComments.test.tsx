@@ -49,6 +49,7 @@ class Daemon extends MemoryPanelPort {
   more = false;
   /** What the diff is of. */
   subject = SUBJECT;
+  lifetime: PanelSummary['lifetime'] = 'persistent';
 
   override fetchResult(_host: HostId, spacePath: string, panel: string, resultId: DecimalU64): Promise<PanelResultContent> {
     return Promise.resolve({
@@ -73,11 +74,12 @@ const flush = async () => {
   for (let i = 0; i < 6; i += 1) await act(async () => { await vi.advanceTimersByTimeAsync(0); });
 };
 
-async function mount({ records = files(3, 30), more = false } = {}) {
+async function mount({ records = files(3, 30), more = false, lifetime = 'persistent' as PanelSummary['lifetime'] } = {}) {
   layout = layOut();
   const daemon = new Daemon();
   daemon.records = records;
   daemon.more = more;
+  daemon.lifetime = lifetime;
   daemon.autoAnswer((panel): PanelContent => ({
     space: PATH, id: panel, revision: '1' as DecimalU64, renderer: 'records', source: '', state: 'validated',
     error: null, descriptor: parseDescriptor({ record_type: 'combine/row@1', columns: [] })!, result: parseResult({ records: [] })!,
@@ -112,7 +114,7 @@ async function mount({ records = files(3, 30), more = false } = {}) {
       act(() => daemon.emit({
         kind: 'list', nativeSession: daemon.nativeSession, hostId: HOST_A, request: daemon.watchRequest,
         list: {
-          space: PATH, panels: ['rec', 'other', 'spare'].map((id) => summary(id, String(resultId), daemon.subject)),
+          space: PATH, panels: ['rec', 'other', 'spare'].map((id) => ({ ...summary(id, String(resultId), daemon.subject), lifetime: daemon.lifetime })),
           closedPanels: [], skipped: [], error: null,
         },
       }));
@@ -400,5 +402,79 @@ describe('comments on a diff in the window', () => {
     app.daemon.subject = SUBJECT;
     await app.refresh(files(3, 30));
     expect(cards()).toEqual(['1']);
+  });
+});
+
+describe('closing a panel with a comment in the box', () => {
+  type App_ = Awaited<ReturnType<typeof mount>>;
+  const ask = async (confirm: string) => {
+    await click(screen.getByRole('button', { name: 'Close panel rec' }));
+    const question = screen.getByRole('alertdialog');
+    const said = question.textContent;
+    await click(within(question).getByRole('button', { name: confirm }));
+    return said;
+  };
+  const closes = (app: App_) => app.daemon.actions.filter((action) => action.kind === 'close');
+  /** The daemon takes the panel out of its list and the layout. */
+  async function gone(app: App_, closed: boolean) {
+    act(() => app.daemon.emit({
+      kind: 'list', nativeSession: app.daemon.nativeSession, hostId: HOST_A, request: null,
+      list: {
+        space: PATH, panels: ['other', 'spare'].map((id) => summary(id, '10')), skipped: [], error: null,
+        closedPanels: closed ? [{ id: 'rec', title: 'rec', renderer: 'records' }] : [],
+      },
+    }));
+    await flush();
+    await app.layout([{ id: 'main', name: 'Main', root: tile('t1', ['other']) }, TABS[1]!]);
+  }
+  async function write() {
+    const app = await mount();
+    await pick(3);
+    type('Why?');
+    return app;
+  }
+
+  it('a persistent one stores the comment first, once', async () => {
+    const app = await write();
+    await ask('Close');
+    expect(app.daemon.threadDrafts.map((call) => call.draft)).toMatchObject([{ panel: 'rec', text: 'Why?' }]);
+    expect(closes(app)).toHaveLength(0);
+    await resolve(() => app.daemon.threadDrafts[0]!.resolve('1' as DecimalU64));
+    expect(closes(app)).toHaveLength(1);
+    await resolve(() => closes(app)[0]!.resolve());
+    await gone(app, true);
+    expect(app.daemon.threadDrafts).toHaveLength(1);
+    expect(box()).toBeNull();
+  });
+
+  it('waits for a save already out, and makes no second one', async () => {
+    const app = await write();
+    await click(screen.getByRole('button', { name: 'Add comment' }));
+    await ask('Close');
+    expect(closes(app)).toHaveLength(0);
+    await resolve(() => app.daemon.threadDrafts[0]!.resolve('1' as DecimalU64));
+    expect(closes(app)).toHaveLength(1);
+    expect(app.daemon.threadDrafts).toHaveLength(1);
+  });
+
+  it('keeps the text to copy when it can’t be stored', async () => {
+    const app = await write();
+    await ask('Close');
+    await resolve(() => app.daemon.threadDrafts[0]!.reject(new Error('no')));
+    await resolve(() => closes(app)[0]!.resolve());
+    await gone(app, true);
+    expect(field().value).toBe('Why?');
+    expect(screen.getByRole('button', { name: 'Copy text' })).toBeTruthy();
+    expect(app.daemon.threadDrafts).toHaveLength(1);
+  });
+
+  it('a scratch one counts it among what is lost, and stores nothing', async () => {
+    const app = await mount({ lifetime: 'scratch' });
+    await pick(3);
+    type('Why?');
+    expect(await ask('Close and delete')).toContain('It also drops 1 comment you haven\'t sent.');
+    await resolve(() => closes(app)[0]!.resolve());
+    await gone(app, false);
+    expect(app.daemon.threadDrafts).toHaveLength(0);
   });
 });

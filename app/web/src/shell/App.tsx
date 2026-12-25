@@ -120,7 +120,7 @@ import { useThreadEntry } from '../panels/RequestThread';
 import { LeftComments } from './DetailComments';
 import { useDetailComments } from './useDetailComments';
 import { type Asked, QuitQuestion } from './QuitQuestion';
-import { usePanelThreads } from './usePanelThreads';
+import { usePanelThreads, unsentComments } from './usePanelThreads';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
 import { DetailModal } from './DetailModal';
 import {
@@ -1841,7 +1841,8 @@ export function App({
 
   const sendPanelAction = useCallback(
     (
-      action: { kind: 'close'; revision: DecimalU64 } | { kind: 'pin' },
+      // `keeps`: a persistent panel, whose comment being written is stored before it closes.
+      action: { kind: 'close'; revision: DecimalU64; keeps?: boolean } | { kind: 'pin' },
       space: SpaceKey,
       panel: string,
       label: string,
@@ -1856,9 +1857,13 @@ export function App({
       const key = busyKey(spaceId, panel);
       setPanelActionError(null);
       setBusyActions((current) => new Set(current).add(key));
+      const close = (revision: DecimalU64) => panelPort.closePanel(space.hostId, space.path, panel, revision);
+      const saving = action.kind === 'close' && action.keeps === true
+        ? (threads?.store.saveForClose(space, panel) ?? null)
+        : null;
       const request =
         action.kind === 'close'
-          ? panelPort.closePanel(space.hostId, space.path, panel, action.revision)
+          ? (saving === null ? close(action.revision) : saving.then(() => close(action.revision)))
           : panelPort.pinPanel(space.hostId, space.path, panel);
       request
         .then(
@@ -3194,7 +3199,7 @@ export function App({
           lifetime={shownQuestion.lifetime}
           keyHeld={shownQuestion.keyHeld}
           unfinished={questionThread.thread?.requests.filter(isUnfinished).length ?? 0}
-          drafts={questionThread.thread?.drafts.length ?? 0}
+          drafts={unsentComments(questionThread)}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
             setConfirmClose(null);
@@ -3205,7 +3210,8 @@ export function App({
             const current = layout.currentSnapshot(space);
             if (current === null || current.readOnly) return;
             if (!questionStillMatches(layout.currentPanels(space), shownQuestion)) return;
-            sendPanelAction({ kind: 'close', revision }, space, panel, label);
+            const keeps = shownQuestion.lifetime === 'persistent';
+            sendPanelAction({ kind: 'close', revision, keeps }, space, panel, label);
           }}
         />
       )}
