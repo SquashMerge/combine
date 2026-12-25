@@ -16,11 +16,11 @@
         "pull-requests.js",
         "sources.json"
       ],
-      "tree_hash": "0b21615de1d542da8397f5e6bc9d966b58462e078ef15f07794c622b425799e2"
+      "tree_hash": "96bf38d133a52811c10416b19244c206946d8316e263601df304c43d4d01a8c6"
     },
     {
       "name": "jira",
-      "release": "2.1.1",
+      "release": "2.2.0",
       "files": [
         "README.md",
         "issue-detail.js",
@@ -28,11 +28,11 @@
         "plugin.json",
         "sources.json"
       ],
-      "tree_hash": "f3a7f1b79bdb52b68d32812b23580637bf3f1dfb3b8a38566182526e79048932"
+      "tree_hash": "a38bb9c52be42574c0f9fc680fcb9a324e627fdc3f39930d05cd1df9e2737b3f"
     },
     {
       "name": "linear",
-      "release": "1.0.1",
+      "release": "1.1.0",
       "files": [
         "README.md",
         "issue-detail.js",
@@ -40,7 +40,7 @@
         "plugin.json",
         "sources.json"
       ],
-      "tree_hash": "3bcdaa0f74a762fb35ac78bb3a4c3e36194b421e177dcea30f7fd6d9224b96cd"
+      "tree_hash": "fc7d98f33f6f948656f45be7d51b97748683e0e017e5acfbfb57278836dbd93c"
     }
   ]
 }
