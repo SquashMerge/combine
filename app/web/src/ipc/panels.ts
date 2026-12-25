@@ -322,6 +322,7 @@ export function createTauriPanelPort(): PanelPort {
         if (
           parsed.kind === 'list' ||
           parsed.kind === 'space_plugins' ||
+          parsed.kind === 'changes_reviews' ||
           parsed.kind === 'disconnected' ||
           parsed.kind === 'append' ||
           parsed.kind === 'selection_reply' ||

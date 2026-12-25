@@ -8,6 +8,7 @@ import {
   type PanelList,
   type PanelsEvent,
   type SpacePanelsView,
+  type ChangesReviews,
   type SpacePlugins,
   isLoadingList,
 } from '../model/panels';
@@ -102,6 +103,8 @@ export interface SpaceLayoutView {
   currentPanels: (space: SpaceKey) => PanelList | null;
   /** The selected space's plugin listing; null without a panel port, while the host is not connected or before one has come. */
   plugins: SpacePlugins | null;
+  /** The view behind Reviews in the selected space's Local changes; null while the host has named none. */
+  reviews: ChangesReviews | null;
   /** The newest plugin listing received for the space, under the same conditions as `currentPanels`. */
   currentPlugins: (space: SpaceKey) => SpacePlugins | null;
   /** The newest layout received for the space, under the same conditions as `currentPanels`. */
@@ -192,6 +195,8 @@ export function useSpaceLayout(
   const [panelsListening, setPanelsListening] = useState<PanelPort | null>(null);
   const [panelsHeld, setPanelsHeld] = useState<PanelsHeld | null>(null);
   const [pluginsHeld, setPluginsHeld] = useState<PluginsHeld | null>(null);
+  // The host says nothing to a watch of a space without a view, so each new watch starts with none.
+  const [reviewsHeld, setReviewsHeld] = useState<{ hostId: HostId; reviews: ChangesReviews } | null>(null);
   const updateHeld = useCallback((change: (current: Held | null) => Held | null) => {
     heldRef.current = change(heldRef.current);
     setHeld(heldRef.current);
@@ -269,6 +274,7 @@ export function useSpaceLayout(
       watchedReconnect.current = reconnect;
       selectionRef.current?.onWatch(next);
       panelWatch.current = newPanelWatch();
+      setReviewsHeld(null);
       queue.current?.onDisconnected();
       updatePanelsHeld((current) =>
         current !== null && current.hostId === next.hostId && current.space === next.path
@@ -316,6 +322,7 @@ export function useSpaceLayout(
     if (next === null) {
       selectionRef.current?.onWatch(null);
       panelWatch.current = newPanelWatch();
+      setReviewsHeld(null);
       watchGeneration.current += 1;
       if (prev !== null) endLayoutSession();
       queue.current?.onDisconnected();
@@ -421,6 +428,7 @@ export function useSpaceLayout(
       if (target === null || event.hostId !== target.hostId) return;
       if (event.kind === 'disconnected') {
         panelWatch.current = newPanelWatch();
+        setReviewsHeld(null);
         selectionRef.current?.onAuthority(target, event.nativeSession, null);
         setReconnect((value) => value + 1);
         panelsSessionRef.current += 1;
@@ -445,6 +453,12 @@ export function useSpaceLayout(
           listing: event.plugins,
           connected: true,
         }));
+        return;
+      }
+      if (event.kind === 'changes_reviews') {
+        const { reviews } = event;
+        if (reviews.space !== target.path) return;
+        setReviewsHeld({ hostId: target.hostId, reviews });
         return;
       }
       if (event.kind !== 'list') return;
@@ -714,6 +728,9 @@ export function useSpaceLayout(
       : null;
   }, [panelPort, selected, pluginsHeld]);
 
+  const reviews = selected !== null && reviewsHeld?.hostId === selected.hostId && reviewsHeld.reviews.space === selected.path
+    ? reviewsHeld.reviews : null;
+
   return useMemo(
     () => ({
       snapshot,
@@ -722,6 +739,7 @@ export function useSpaceLayout(
       panels,
       pageAttempts,
       plugins,
+      reviews,
       readOnlySpaces: readOnly,
       layoutSession,
       currentLayoutSession,
@@ -750,6 +768,7 @@ export function useSpaceLayout(
       panels,
       pageAttempts,
       plugins,
+      reviews,
       readOnly,
       layoutSession,
       currentLayoutSession,

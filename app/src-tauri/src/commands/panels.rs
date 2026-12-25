@@ -765,6 +765,14 @@ pub enum IpcPanelsEvent {
         key: String,
         reason: combine_protocol::SelectionClearReason,
     },
+    /// Without a `view` or an `error` the space has no view any more.
+    ChangesReviews {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        view: Option<Box<IpcDetailView>>,
+        error: Option<IpcPanelError>,
+    },
     PageRequested {
         host_id: String,
         native_session: DecimalU64,
@@ -828,6 +836,18 @@ pub struct IpcDetailView {
     state: PanelState,
     error: Option<IpcPanelError>,
     plugin: IpcPluginPanel,
+}
+
+impl From<combine_protocol::DetailModalView> for IpcDetailView {
+    fn from(view: combine_protocol::DetailModalView) -> Self {
+        IpcDetailView {
+            panel: view.panel,
+            title: display_text(&view.title),
+            state: view.state,
+            error: view.error.map(Into::into),
+            plugin: view.plugin.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -944,16 +964,7 @@ pub(super) fn detail_event(delivery: &DetailDelivery) -> IpcPanelsEvent {
             detail_outcome,
         },
         DetailEvent::State(views) => IpcDetailEvent::State {
-            views: views
-                .into_iter()
-                .map(|view| IpcDetailView {
-                    panel: view.panel,
-                    title: display_text(&view.title),
-                    state: view.state,
-                    error: view.error.map(Into::into),
-                    plugin: view.plugin.into(),
-                })
-                .collect(),
+            views: views.into_iter().map(Into::into).collect(),
         },
         DetailEvent::Reply { call_id, reply } => IpcDetailEvent::Reply {
             call_id,
@@ -1067,6 +1078,13 @@ pub fn session_event(
             outcome,
         ),
         SessionPanels::Detail(detail) => detail_event(&detail),
+        SessionPanels::Reviews(reviews) => IpcPanelsEvent::ChangesReviews {
+            host_id: host_id.0.clone(),
+            native_session: DecimalU64(native_session),
+            space: reviews.space,
+            view: reviews.view.map(|view| Box::new(view.into())),
+            error: reviews.error.map(Into::into),
+        },
         SessionPanels::SelectionCleared(clear) => IpcPanelsEvent::SelectionCleared {
             host_id: host_id.0.clone(),
             native_session: DecimalU64(native_session),
@@ -2845,6 +2863,7 @@ mod tests {
                         panel_type: "prs".to_string(),
                         title: "Pull requests".to_string(),
                         produces: "combine/row@1".to_string(),
+                        fills: None,
                         params: vec![
                             ParamListing {
                                 title: Some("State".to_string()),
@@ -2960,6 +2979,26 @@ mod tests {
             ("selectionCleared", session_event(&host, 1, SessionPanels::SelectionCleared(combine_protocol::SelectionCleared {
                 space: "/work".into(), key: "selected_issue".into(), reason: combine_protocol::SelectionClearReason::NoSetter,
             }))),
+            ("changesReviews", session_event(&host, 1, SessionPanels::Reviews(Box::new(combine_protocol::ChangesReviews {
+                space: "/work".into(),
+                view: Some(combine_protocol::DetailModalView {
+                        panel: "@reviews/branch".into(),
+                        title: "Reviews".into(),
+                        state: combine_protocol::PanelState::Untrusted,
+                        error: None,
+                        plugin: combine_protocol::PluginPanel {
+                            reference: "github@2/branch-review".into(),
+                            kind: None,
+                            refresh: None,
+                            manifest_hash: None,
+                            announcement: None,
+                            selection_empty: false,
+                            failed_generation: None,
+                            source_approval: None,
+                        },
+                    }),
+                error: None,
+            })))),
             ("list", list_event(&host, 1, list(Some(7)))),
             ("push", list_event(&host, 1, list(None))),
             ("plugins", list_event(&host, 1, plugin_list())),

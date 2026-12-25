@@ -363,6 +363,7 @@ describe('parsePanelsChanged', () => {
       'selectionRefused',
       'selectionUnavailable',
       'selectionCleared',
+      'changesReviews',
       'list',
       'push',
       'plugins',

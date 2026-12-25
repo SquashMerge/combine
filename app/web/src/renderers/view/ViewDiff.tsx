@@ -17,7 +17,7 @@ import type { PlacedThread } from './reviewThreads';
 import { OPEN_URL_ATTRIBUTE } from '../links';
 import { useDiffCopy } from './diffCopy';
 import {
-  BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, CommentCount, countsOf, DiffIcon, DiffRowContext, fileLabel, isAbsent, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
+  absentText, BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, CommentCount, countsOf, DiffIcon, DiffRowContext, fileLabel, isAbsent, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
   offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useControl, useLineKeys, useSelectionEnds, ReviewCount, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
@@ -736,7 +736,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
 
   const rename = isRename(node);
   const changed = countsOf(node);
-  const counted = absent ? ['Not in the diff any more'] : [
+  const counted = absent ? [absentText(node)] : [
     node.status,
     changed.additions === undefined ? undefined : `+${changed.additions}`,
     changed.deletions === undefined ? undefined : `−${changed.deletions}`,

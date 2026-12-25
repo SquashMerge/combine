@@ -130,6 +130,8 @@ The line at the top says what the files are compared with. Press it to choose:
 
 The choice is the space setting `git.base`, so every Local changes panel of the space follows it. Next to it you see the commit, a merge or rebase under way with its conflicts, and how many files aren't shown. Combine only reads the repository: it never writes to it, and runs none of its hooks or filters.
 
+**Reviews** in that line puts the review comments on your branch's open pull request on the files here. Press it, and approve it the first time; the menu on it turns it off again. A comment sits under the lines it was written on if they are here exactly once, and otherwise at the top of its file as **Not in these changes**. **Address this** works as on a pull request's diff. The panel type behind it, GitHub's **Branch reviews**, can also be opened on its own. The choice is the space setting `git.reviews`.
+
 *Local changes come with the release after 0.1.0.*
 
 ### Working with tables

@@ -130,7 +130,7 @@ function Reply({ comment, whole, now, onCut }: { comment: Comment; whole: boolea
 const stateOf = ({ resolved, outdated }: BoundThread): string =>
   (resolved ? outdated ? 'Resolved, outdated' : 'Resolved' : outdated ? 'Outdated' : 'Open');
 
-const WHY = { hidden: 'Not in the diff shown', file: 'On the file' } as const;
+const WHY = { hidden: 'Not in the diff shown', file: 'On the file', local: 'Not in these changes' } as const;
 
 /** Its first line of words, for a card that is a line itself. */
 const excerpt = ({ hidden, body_markdown }: Comment): string =>
@@ -228,7 +228,7 @@ export const ReviewThread = memo(function ReviewThread({ thread, node, section, 
   const lines = from === undefined || to === undefined ? undefined
     : from === to ? `${side} line ${to}` : `${side} lines ${from}–${to}`;
   const state = stateOf(thread);
-  const note = why === undefined || why === 'outdated' || (absent && why === 'hidden') ? undefined : WHY[why];
+  const note = why === undefined || why === 'outdated' || (absent && why !== 'file') ? undefined : WHY[why];
   const said = [`Review thread by ${first.author}`, lines === undefined ? undefined : ` on ${lines.replace('–', ' to ')}`].join('');
   const quoted = why === undefined || line ? [] : was?.lines.slice(-QUOTE_ON_CARD) ?? [];
   const between = open ? comments.slice(1) : last === null ? [] : [last];

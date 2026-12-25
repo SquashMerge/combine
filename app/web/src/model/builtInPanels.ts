@@ -61,6 +61,12 @@ export const CHANGES_PANEL_TYPE: PanelTypeListing = {
 
 /** The space setting that names what every Local changes panel of the space compares with. */
 export const CHANGES_BASE_SETTING = 'git.base';
+/** The space setting that names the panel type behind Reviews in Local changes; empty for none. */
+export const REVIEWS_SETTING = 'git.reviews';
+/** The kind a panel type fills to show a branch's review threads. */
+export const BRANCH_REVIEW_KIND = 'combine@1/branch-review';
+/** The handle of a space's private view of them. */
+export const REVIEWS_PANEL = '@reviews/branch';
 
 /** Whether `reference` is a panel that comes with Combine, which no plugin has to provide. */
 export function isBuiltInPanel(reference: string): boolean {

@@ -32,6 +32,8 @@ describe('sheetLines', () => {
     const lines = sheetLines(full.input) ?? [];
     expect(lines.at(-1)).toBe(`  manifest hash: ${full.input.manifestHash}`);
     expect(lines.at(-2)).toBe('  also: p2, p3');
+    const reviewed = sheetLines({ ...full.input, also: ['p2', '@reviews/branch'] });
+    expect(reviewed?.at(-2)).toBe('  also: p2, Reviews in Local changes');
   });
 });
 

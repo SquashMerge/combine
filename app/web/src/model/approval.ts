@@ -1,4 +1,5 @@
 import type { ExecutionManifest, ManifestParam } from './panels';
+import { REVIEWS_PANEL } from './builtInPanels';
 
 /**
  * The approval sheet of a plugin panel: the lines `combine trust approve` shows (the CLI's
@@ -529,7 +530,10 @@ export function sheetLines(execution: ExecutionManifest): string[] | null {
       lines.push(`    ${key} = ${quoteValue(value)} (${state})`);
     }
   }
-  if (execution.also.length > 0) lines.push(`  also: ${execution.also.join(', ')}`);
+  if (execution.also.length > 0) {
+    const also = execution.also.map((panel) => (panel === REVIEWS_PANEL ? 'Reviews in Local changes' : panel));
+    lines.push(`  also: ${also.join(', ')}`);
+  }
   lines.push(`  manifest hash: ${execution.manifestHash}`);
   return lines;
 }

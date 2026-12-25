@@ -1,0 +1,286 @@
+// @vitest-environment jsdom
+/** #488: Reviews in a Local changes panel: its button and states, and the threads it puts on the files. */
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import branchKind from '../../../../crates/combined/src/core/kinds/branch-review.json';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import {
+  type ChangesReviews, type PanelResultContent, type PluginEntry, type ScalarValue, type SettingsListing,
+  type SpacePlugins,
+} from '../../src/model/panels';
+import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
+import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import type { PageAttempts } from '../../src/panels/laterPages';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
+import { file, layOut, settle } from '../support/diffPanel';
+import { CHANGES_PANEL, DIFF_KIND, changesAnnouncement, changesPage, changesSummary } from '../support/localChanges';
+import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { reviewed, thread } from '../support/reviewThreads';
+
+const HOST = 'host-1' as HostId;
+const SPACE = '/work';
+const HANDLE = '@reviews/branch';
+const KIND_HASH = 'b4'.repeat(32);
+const TYPE = 'github@2/branch-review';
+
+const settings = (chosen?: ScalarValue): SettingsListing => ({
+  state: 'loaded', values: new Map(chosen === undefined ? [] : [['git.reviews', chosen]]), reason: null,
+});
+
+const entry = (name: string, title: string, fills = 'combine@1/branch-review'): PluginEntry => ({
+  name, major: 2, release: '2.3.0', scope: 'host', description: null, availability: 'available', message: null,
+  types: [{ reference: `${name}@2/branch-review`, panelType: 'branch-review', title, produces: 'combine/diff@1', fills, params: [] }],
+});
+const listed = (...plugins: PluginEntry[]): SpacePlugins => ({ space: SPACE, plugins, skipped: [], settings: settings() });
+
+const view = (resultId: string | null, over: Partial<NonNullable<ChangesReviews['view']>> = {}, errors = 0): ChangesReviews => ({
+  space: SPACE,
+  error: null,
+  view: {
+    panel: HANDLE, title: 'Reviews', state: 'validated', error: null,
+    plugin: {
+      reference: TYPE, kind: { id: 'combine/branch-review', hash: KIND_HASH }, refresh: null, manifestHash: 'm',
+      announcement: resultId === null ? null : { ...changesAnnouncement(resultId), errors },
+    },
+    ...over,
+  },
+});
+
+/** A thread of the pull request on its line 41, written on `text`. */
+const on = (id: string, text: string, resolved = false) => thread(id, 41, {
+  resolved, was: { start: 41, end: 41, lines: [{ text, changed: false, cut: false }] },
+});
+const theirs = (path: string, ...items: ReturnType<typeof on>[]) =>
+  reviewed({ path, status: 'Modified', additions: 0, deletions: 0, patch: '' }, items) as unknown as JsonObject;
+
+const reviewsContent = (resultId: string, records: JsonObject[]): PanelResultContent => ({
+  space: SPACE, panel: HANDLE, resultId: resultId as DecimalU64, descriptorHash: 'h', kindHash: KIND_HASH,
+  descriptor: parseDescriptor({ record_type: 'combine/diff@1' })!,
+  result: parseResult({ records })!, appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  forgetPanelView(HOST, SPACE, CHANGES_PANEL);
+});
+
+interface Shown {
+  chosen: ScalarValue | undefined;
+  announced: ChangesReviews | null;
+  plugins: SpacePlugins | null;
+  connected: boolean;
+}
+
+function mount(over: Partial<Shown> = {}, truncated = false) {
+  const layout = layOut();
+  const port = new MemoryPanelPort();
+  const opened = new MemoryOpenUrlPort();
+  const approve = vi.fn();
+  let shown: Shown = { chosen: TYPE, announced: null, plugins: listed(entry('github', 'Branch reviews')), connected: true, ...over };
+  const summary = changesSummary(changesAnnouncement('10'));
+  const pageAttempts = {
+    canAuto: () => false, startAuto: () => false, startButton: () => true, isLive: () => true,
+    currentFirstPage: () => summary.plugin?.announcement ?? null,
+  } as unknown as PageAttempts;
+  const element = () => {
+    const props: DataPanelProps = {
+      hostId: HOST, space: SPACE, panelId: CHANGES_PANEL, focused: false, session: 1, nativeSession: '7' as DecimalU64,
+      port, pageAttempts, connected: shown.connected, settings: settings(shown.chosen), storedView: null,
+      now: () => 2_000, openUrlPort: opened, onReviewApprove: approve,
+      reviews: { announced: shown.announced, plugins: shown.plugins },
+      entry: { kind: 'listed', summary },
+    };
+    return <DataPanel {...props} />;
+  };
+  const rendered = render(element());
+  const sends = () => port.resultSends.filter(({ panel }) => panel === HANDLE);
+  const harness = {
+    port,
+    opened,
+    approve,
+    sends,
+    show(next: Partial<Shown>) {
+      shown = { ...shown, ...next };
+      rendered.rerender(element());
+    },
+    /** The local changes arrive and are drawn. */
+    async local(records: JsonObject[] = [file(1, 20)]) {
+      const send = await waitFor(() => {
+        const found = port.resultSends.find(({ panel }) => panel === CHANGES_PANEL);
+        expect(found).toBeDefined();
+        return found!;
+      });
+      await act(async () => send.resolve(changesPage(SPACE, send.resultId, records, truncated)));
+      await act(async () => port.kindSends.find(({ hash }) => hash !== KIND_HASH)?.resolve(DIFF_KIND));
+      settle(layout);
+    },
+    /** The host answers the newest read of the view's result. */
+    async theirs(records: JsonObject[]) {
+      const send = sends().at(-1)!;
+      await act(async () => {
+        port.kindSends.filter(({ hash }) => hash === KIND_HASH).at(-1)!.resolve(branchKind as unknown as JsonObject);
+        send.resolve(reviewsContent(send.resultId, records));
+      });
+      settle(layout);
+    },
+  };
+  return harness;
+}
+
+const bar = () => within(screen.getByTestId('changes-bar'));
+const button = (name: string | RegExp) => bar().getByRole('button', { name });
+const card = () => screen.queryAllByRole('group', { name: /^Review thread by alice on new line 9/ })[0] ?? null;
+
+async function drawn(records = [theirs('src/file-1.ts', on('a', 'line 9'))], over: Partial<Shown> = {}, truncated = false) {
+  const panel = mount({ announced: view('20'), ...over }, truncated);
+  await panel.local();
+  await panel.theirs(records);
+  return panel;
+}
+
+describe('turning Reviews on and off', () => {
+  it('with one panel type, saves it at once', async () => {
+    const panel = mount({ chosen: undefined });
+    await panel.local();
+    fireEvent.click(button('Reviews'));
+    expect(panel.port.saves.map(({ key, value, expected }) => [key, value, expected])).toEqual([['git.reviews', TYPE, null]]);
+    expect(panel.sends()).toEqual([]);
+  });
+
+  it('with several, asks which', async () => {
+    const panel = mount({
+      chosen: '', plugins: listed(entry('github', 'Branch reviews'), entry('other', 'Reviews'), entry('third', 'Diff', 'combine@1/diff')),
+    });
+    fireEvent.click(button('Reviews'));
+    expect(screen.getAllByRole('menuitemradio').map((each) => each.textContent))
+      .toEqual(['Branch reviews (github)', 'Reviews (other)', 'Off']);
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Reviews (other)' }));
+    expect(panel.port.saves.map(({ value, expected }) => [value, expected])).toEqual([['other@2/branch-review', '']]);
+  });
+
+  it('with none, says so and saves nothing', () => {
+    const panel = mount({ chosen: undefined, plugins: listed() });
+    fireEvent.click(button('Reviews'));
+    expect(screen.getByText('No installed plugin shows branch reviews. GitHub 2.3 does.')).toBeTruthy();
+    expect(panel.port.saves).toEqual([]);
+  });
+
+  it('waits for the plugin list', () => {
+    mount({ chosen: undefined, plugins: null });
+    expect(button('Reviews').getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('turns off from the menu, and the threads go', async () => {
+    const panel = await drawn();
+    fireEvent.click(button(/^Reviews:/));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Off' }));
+    expect(panel.port.saves.map(({ value, expected }) => [value, expected])).toEqual([['', TYPE]]);
+    panel.show({ chosen: '' });
+    expect(card()).toBeNull();
+    expect(button('Reviews')).toBeTruthy();
+  });
+
+  it('says why a save was refused', async () => {
+    const panel = mount({ chosen: undefined });
+    fireEvent.click(button('Reviews'));
+    await act(async () => panel.port.saves[0]!.reject(Object.assign(new Error('busy'), { code: 'busy' }) as never));
+    expect(screen.getByRole('alert').textContent).toBe('Couldn\'t change Reviews: busy');
+  });
+});
+
+describe('the bar says how the view is, and none of it touches the diff', () => {
+  const rows = () => screen.getByTestId('view-list').querySelectorAll('li.combine-view__list-item').length;
+
+  it('reading, a setting that names nothing, and a view that failed', async () => {
+    const panel = mount();
+    await panel.local();
+    expect(button('Reviews: reading…')).toBeTruthy();
+    panel.show({ announced: { space: SPACE, view: null, error: { code: 'x', message: 'names no panel type', line: null, column: null, snippet: null } } });
+    expect(button('Couldn\'t load reviews').title).toBe('names no panel type');
+    panel.show({ announced: view(null, { state: 'failed', error: { code: 'x', message: 'gh is signed out', line: null, column: null, snippet: null } }) });
+    expect(button('Couldn\'t load reviews').title).toBe('gh is signed out');
+    expect(rows()).toBe(1);
+  });
+
+  it('an unapproved view offers the usual review', async () => {
+    const panel = mount({ announced: view(null, { state: 'untrusted' }) });
+    await panel.local();
+    expect(button('Reviews need your approval')).toBeTruthy();
+    fireEvent.click(button('Review and approve'));
+    expect(panel.approve).toHaveBeenCalledWith(HANDLE);
+    expect(panel.sends()).toEqual([]);
+  });
+
+  it('a result with an error in it, or one that can\'t be read', async () => {
+    const panel = mount({ announced: view('20', {}, 1) });
+    await panel.local();
+    await panel.theirs([]);
+    expect(button('Couldn\'t load reviews')).toBeTruthy();
+    panel.show({ announced: view('21') });
+    await act(async () => panel.sends().at(-1)!.reject(Object.assign(new Error('the result is gone'), { code: 'x' }) as never));
+    expect(button('Couldn\'t load reviews').title).toBe('the result is gone');
+    expect(rows()).toBe(1);
+  });
+
+  it('open threads, with the pull request as a link', async () => {
+    const panel = await drawn([theirs('src/file-1.ts', on('a', 'line 9'), on('b', 'line 3', true))]);
+    expect(button('Reviews: 1 open')).toBeTruthy();
+    fireEvent.click(button('Pull request #12, in the browser'));
+    expect(panel.opened.urls).toEqual(['https://example.com/pull/12']);
+    expect(card()).toBeTruthy();
+  });
+
+  it('none open, with and without threads', async () => {
+    await drawn([theirs('src/file-1.ts', on('a', 'line 9', true))]);
+    expect(button('Reviews: none open')).toBeTruthy();
+    expect(bar().getByRole('button', { name: /Pull request #12/ })).toBeTruthy();
+    cleanup();
+    vi.restoreAllMocks();
+    await drawn([]);
+    expect(button('Reviews: none open')).toBeTruthy();
+    expect(bar().queryByRole('button', { name: /Pull request/ })).toBeNull();
+  });
+});
+
+describe('the threads follow the view', () => {
+  it('a branch switch starts a new view, and the old threads go at once', async () => {
+    const panel = await drawn();
+    panel.show({ announced: view(null) });
+    expect(card()).toBeNull();
+    expect(button('Reviews: reading…')).toBeTruthy();
+  });
+
+  it('a new watch that says nothing has none', async () => {
+    const panel = await drawn();
+    panel.show({ announced: null });
+    expect(card()).toBeNull();
+  });
+
+  it('a run that read the same leaves the cards as they are', async () => {
+    const records = [theirs('src/file-1.ts', on('a', 'line 9'))];
+    const panel = await drawn(records);
+    const before = card();
+    panel.show({ announced: view('21') });
+    expect(card()).toBe(before);
+    await panel.theirs(records);
+    expect(card()).toBe(before);
+    panel.show({ announced: view('22') });
+    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'), on('b', 'line 3'))]);
+    expect(button('Reviews: 2 open')).toBeTruthy();
+  });
+
+  it('a lost connection keeps what is drawn', async () => {
+    const panel = await drawn();
+    panel.show({ connected: false, announced: null });
+    expect(card()).toBeTruthy();
+  });
+
+  it('a diff cut for its size doesn\'t say a file has no change', async () => {
+    await drawn([theirs('src/gone.ts', on('a', 'line 9'))], {}, true);
+    expect(screen.getByText('Not among the files shown')).toBeTruthy();
+    expect(screen.queryByText('No changes here')).toBeNull();
+  });
+});

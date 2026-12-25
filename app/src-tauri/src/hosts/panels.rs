@@ -22,6 +22,8 @@ pub enum SessionPanels {
         outcome: SelectionOutcome,
     },
     SelectionCleared(SelectionCleared),
+    /// The view behind Reviews beside the watched space's local changes.
+    Reviews(Box<combine_protocol::ChangesReviews>),
     DetailSelection {
         pending: PendingSelection,
         outcome: SelectionOutcome,

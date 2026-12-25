@@ -309,3 +309,39 @@ describe('useSpaceLayout panels', () => {
     expect(rendered.currentPlugins({ hostId: HOST_A, path: '/src/two' })).toBeNull();
   });
 });
+
+describe('the view behind Reviews', () => {
+  const reviews = (path: string): PanelsEvent => ({
+    kind: 'changes_reviews', hostId: HOST_A, nativeSession: '1' as DecimalU64,
+    reviews: { space: path, view: null, error: { code: 'x', message: 'no', line: null, column: null, snippet: null } },
+  });
+
+  it('is the watched space\'s, and each new watch starts with none', async () => {
+    const layoutPort = new MemoryLayoutPort();
+    const panelPort = new MemoryPanelPort();
+    const view = mount(layoutPort, panelPort);
+    await settle();
+    act(() => panelPort.emit(reviews('/src/two')));
+    expect(view.result.current.reviews).toBeNull();
+    act(() => panelPort.emit(reviews('/src/one')));
+    expect(view.result.current.reviews?.space).toBe('/src/one');
+    // The host says nothing of a space without a view, so coming back must not show the old one.
+    view.rerender({ hosts: hosts(), selected: { hostId: HOST_A, path: '/src/two' } });
+    await settle();
+    view.rerender({ hosts: hosts(), selected: ONE });
+    await settle();
+    expect(view.result.current.reviews).toBeNull();
+  });
+
+  it('is forgotten over a reconnect', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    act(() => panelPort.emit(reviews('/src/one')));
+    view.rerender({ hosts: hosts(false), selected: ONE });
+    await settle();
+    view.rerender({ hosts: hosts(), selected: ONE });
+    await settle();
+    expect(view.result.current.reviews).toBeNull();
+  });
+});

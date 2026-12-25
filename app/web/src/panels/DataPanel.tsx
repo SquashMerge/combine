@@ -3,9 +3,12 @@ import type { DetailPanelPort, OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
   type DetailSource, type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type PanelSummary,
-  type RelatedDetailSource, type ResultAnnouncement, type SettingsListing, PanelRequestError,
+  type RelatedDetailSource, type ResultAnnouncement, type SettingsListing, type SpacePlugins, type ChangesReviews,
+  PanelRequestError,
 } from '../model/panels';
-import { CHANGES_BASE_SETTING, CHANGES_REFERENCE } from '../model/builtInPanels';
+import {
+  BRANCH_REVIEW_KIND, CHANGES_BASE_SETTING, CHANGES_REFERENCE, REVIEWS_PANEL, REVIEWS_SETTING,
+} from '../model/builtInPanels';
 import { LogPause } from '../model/logPause';
 import { NATIVE_SITE } from '../model/panelView';
 import type { SiteAccess } from '../model/panelView';
@@ -25,6 +28,7 @@ import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
 import type { ViewSites } from '../renderers/view/viewSites';
 import { ChangesBar } from './ChangesBar';
+import { useBranchReviews } from './useBranchReviews';
 import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
@@ -122,6 +126,8 @@ export interface DataPanelProps {
   openUrlPort?: OpenUrlPort;
   /** The space's settings as last listed, for the bar of a Local changes panel; null until they are. */
   settings?: SettingsListing | null;
+  /** What a Local changes panel's Reviews is made of. */
+  reviews?: ReviewsSource;
   /** Asked for by the Review and approve button of an untrusted panel. */
   onReviewApprove?: (panel: string) => void;
   /** Asked for by the Review sources button of a failed panel with a source not approved. */
@@ -224,6 +230,17 @@ interface DrawProblem {
   isLive(): boolean;
 }
 
+export interface ReviewsSource {
+  /** What the host last said of the space's view; null while it has said nothing. */
+  announced: ChangesReviews | null;
+  plugins: SpacePlugins | null;
+}
+
+/** The installed panel types that can fill Reviews; null until the plugins are listed. */
+const reviewTypes = (listed: SpacePlugins | null) => (listed === null ? null : listed.plugins
+  .filter(({ availability }) => availability === 'available')
+  .flatMap(({ types }) => types.filter(({ fills }) => fills === BRANCH_REVIEW_KIND)));
+
 /**
  * Draws a records panel, plugin or static: a header saying in a glyph and a word what state it is
  * in, then its kind View or default records renderer. Each panel identity owns its requests and
@@ -247,6 +264,7 @@ function DataPanelInstance({
   privateView = false,
   openUrlPort,
   settings = null,
+  reviews,
   onReviewApprove,
   onReviewPrivateApprove,
   onReviewSources,
@@ -913,6 +931,14 @@ function DataPanelInstance({
   const saveSetting = port.saveSetting?.bind(port);
   const changesBar = !privateView && entry.kind === 'listed' && entry.summary.plugin?.reference === CHANGES_REFERENCE
     && view.state !== 'missing-plugin' && saveSetting !== undefined;
+  const chosenReviews = settings?.values.get(REVIEWS_SETTING) ?? '';
+  const branch = useBranchReviews(
+    port, hostId, space, reviews?.announced ?? null, connected, changesBar && chosenReviews !== '',
+  );
+  // Whether a file that isn't among those drawn is known not to have changed.
+  const everyFile = pages?.more !== true && pages?.missing !== true && pages?.truncated !== true
+    && drawn?.view?.content.result.page?.truncated !== true;
+  const join = useMemo(() => branch.join?.(everyFile), [branch.join, everyFile]);
   // The daemon left files out for their number or size: the bar says so, in files.
   const firstFiles = changesBar && view.content && pages?.truncated === true && !pages.more ? pages.loaded : null;
   const toolbarStatus: ToolbarStatus | null = view.word === null ? null : {
@@ -1230,6 +1256,14 @@ function DataPanelInstance({
           save={(value, expected) => saveSetting(hostId, space, CHANGES_BASE_SETTING, value, expected)}
           refresh={shownActions === undefined || view.retryable ? null
             : async () => await shownActions.readSession()?.refresh?.({ kind: 'click' }) === 'admitted'}
+          reviews={reviews === undefined ? undefined : {
+            chosen: chosenReviews,
+            types: reviewTypes(reviews.plugins),
+            state: branch.state,
+            save: (value, expected) => saveSetting(hostId, space, REVIEWS_SETTING, value, expected),
+            approve: onReviewApprove === undefined ? undefined : () => onReviewApprove(REVIEWS_PANEL),
+            open: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
+          }}
         />
       )}
       {view.word !== null && !onTable && (
@@ -1312,6 +1346,7 @@ function DataPanelInstance({
       {views.map((draw) => (
         <KindResultView
           comments={draw === shown && view.content ? comments : undefined}
+          join={join}
           key={draw.token}
           draw={draw}
           preparing={draw === preparing}

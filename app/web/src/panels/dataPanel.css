@@ -166,6 +166,19 @@
   min-width: 11ch;
 }
 
+.changes-reviews,
+.changes-approve {
+  flex: none;
+}
+
+.changes-pull {
+  flex: none;
+  border: 0;
+  background: none;
+  color: var(--lavender);
+  text-decoration: underline;
+}
+
 .changes-details {
   flex: 1 1 260px;
   min-width: 0;

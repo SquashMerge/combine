@@ -1,12 +1,27 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import type { HostId } from '../model/ids';
 import type { GitOperation, ResultChanges, ScalarValue, SettingsListing } from '../model/panels';
-import { CHANGES_BASE_SETTING } from '../model/builtInPanels';
+import { CHANGES_BASE_SETTING, REVIEWS_SETTING } from '../model/builtInPanels';
 import { PanelRequestError } from '../model/panels';
 import { displayCell } from '../model/records';
 import { shownError } from './dataPanelView';
 import { keepTypedBase, typedBase } from './panelViewMemory';
+import type { ReviewsState } from './useBranchReviews';
+
+/** Reviews, the threads of the branch's pull request on the files. */
+export interface ReviewsOffer {
+  /** The panel type that shows them, as the space's settings name it; empty while Reviews is off. */
+  chosen: ScalarValue;
+  /** The installed panel types that can; null until the host has listed the plugins. */
+  types: readonly { reference: string; title: string }[] | null;
+  /** Null while off. */
+  state: ReviewsState | null;
+  save: (value: string, expected: ScalarValue | null) => Promise<unknown>;
+  /** Reviews the view's manifest; absent where nothing can be approved. */
+  approve: (() => void) | undefined;
+  open: (url: string) => void;
+}
 
 export interface ChangesBarProps {
   hostId: HostId;
@@ -30,6 +45,7 @@ export interface ChangesBarProps {
    * result to refresh.
    */
   refresh: (() => Promise<boolean>) | null;
+  reviews?: ReviewsOffer | undefined;
 }
 
 /** The base's setting for automatic. A setting can't be removed, so it is saved as this. */
@@ -71,6 +87,19 @@ function nameOf(value: ScalarValue, resolved: string | null): string {
   return base === LAST_COMMIT ? 'the last commit' : displayCell(base);
 }
 
+const NO_REVIEW_TYPE = 'No installed plugin shows branch reviews. GitHub 2.3 does.';
+
+/** What the Reviews button reads. */
+function reviewsLabelOf(state: ReviewsState | null): string {
+  switch (state?.kind) {
+    case undefined: return 'Reviews';
+    case 'reading': return 'Reviews: reading…';
+    case 'approval': return 'Reviews need your approval';
+    case 'failed': return 'Couldn\'t load reviews';
+    case 'shown': return state.open === 0 ? 'Reviews: none open' : `Reviews: ${state.open.toLocaleString('en-US')} open`;
+  }
+}
+
 /** Why the base can't be changed now, or null when it can. */
 function blockedBy(connected: boolean, settings: SettingsListing | null): string | null {
   if (!connected) return "This host isn't connected";
@@ -93,7 +122,7 @@ type Failure =
  * after a failed one, when a wrong base has to be put right.
  */
 export function ChangesBar({
-  hostId, space, panelId, connected, settings, changes, resultId, loadFailed, firstFiles, save, refresh,
+  hostId, space, panelId, connected, settings, changes, resultId, loadFailed, firstFiles, save, refresh, reviews,
 }: ChangesBarProps) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
@@ -101,7 +130,7 @@ export function ChangesBar({
   const field = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
   const [restored] = useState(() => typedBase(hostId, space, panelId));
-  const [open, setOpen] = useState<'menu' | 'dialog' | null>(restored === undefined ? null : 'dialog');
+  const [open, setOpen] = useState<'menu' | 'dialog' | 'reviews' | 'no-reviews' | null>(restored === undefined ? null : 'dialog');
   const [text, setText] = useState(restored?.text ?? '');
   // What the dialog's save expects: the value it opened over, until a conflict has named another.
   const expected = useRef<{ value: ScalarValue | null } | null>(
@@ -156,14 +185,14 @@ export function ChangesBar({
       field.current?.focus();
       field.current?.select();
     }
-    if (open !== 'menu') return;
+    if (open !== 'menu' && open !== 'reviews') return;
     const items = [...(root.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? [])];
     (items.find((item) => item.getAttribute('aria-checked') === 'true') ?? items[0])?.focus();
   }, [open]);
 
   // A press anywhere else closes the menu. The dialog stays, so what was typed isn't lost.
   useEffect(() => {
-    if (open !== 'menu') return;
+    if (open === null || open === 'dialog') return;
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && root.current?.contains(event.target) === true) return;
       setOpen(null);
@@ -201,7 +230,7 @@ export function ChangesBar({
 
   // A menu of choices that can't be made closes; the dialog stays, for what was typed.
   useEffect(() => {
-    if (blocked !== null && open === 'menu') close();
+    if (blocked !== null && open !== null && open !== 'dialog') close();
   }, [blocked, open]);
 
   // Refresh gives way to Retry when a read fails: the focus goes there, not to the page.
@@ -250,6 +279,25 @@ export function ChangesBar({
         ? { kind: 'conflict', was: over ?? AUTOMATIC }
         : { kind: 'failed', message: shownError(error instanceof Error ? error.message : String(error)) });
       if (open === 'menu') close();
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  }
+
+  const [reviewsProblem, setReviewsProblem] = useState<string | null>(null);
+  async function chooseReviews(next: string) {
+    if (reviews === undefined || blocked !== null || saving) return;
+    setReviewsProblem(null);
+    close();
+    if (next === reviews.chosen) return;
+    setSaving(true);
+    try {
+      await reviews.save(next, settings?.values.get(REVIEWS_SETTING) ?? null);
+    } catch (error) {
+      if (!mounted.current) return;
+      setReviewsProblem(error instanceof PanelRequestError && error.code === 'setting_conflict'
+        ? 'Reviews was changed elsewhere, so your choice wasn\'t saved.'
+        : `Couldn't change Reviews: ${shownError(error instanceof Error ? error.message : String(error))}`);
     } finally {
       if (mounted.current) setSaving(false);
     }
@@ -327,6 +375,42 @@ export function ChangesBar({
             {reading ? 'Reading…' : 'Refresh'}
           </button>
         )}
+        {reviews !== undefined && (
+          <>
+            <button type="button" className="changes-reviews"
+              aria-haspopup={reviews.chosen !== '' || (reviews.types?.length ?? 0) > 1 ? 'menu' : undefined}
+              aria-expanded={open === 'reviews'}
+              aria-disabled={blocked !== null || (reviews.chosen === '' && reviews.types === null) ? 'true' : undefined}
+              title={reviews.state?.kind === 'failed' && reviews.state.reason !== null ? shownError(reviews.state.reason)
+                : reviews.chosen === '' ? 'Show the review threads of this branch\'s pull request on the files' : undefined}
+              onClick={() => {
+                if (blocked !== null || saving) return;
+                setFailure(null);
+                setReviewsProblem(null);
+                if (open === 'reviews' || open === 'no-reviews') return setOpen(null);
+                if (reviews.chosen !== '') return setOpen('reviews');
+                const types = reviews.types;
+                if (types === null) return;
+                if (types.length === 1) return void chooseReviews(types[0]!.reference);
+                setOpen(types.length === 0 ? 'no-reviews' : 'reviews');
+              }}>
+              {reviewsLabelOf(reviews.state)}
+            </button>
+            {reviews.state?.kind === 'shown' && reviews.state.pull !== null && (
+              <button type="button" className="changes-pull" title={reviews.state.pull.url}
+                aria-label={`Pull request #${reviews.state.pull.number}, in the browser`}
+                onClick={() => reviews.open((reviews.state as { pull: { url: string } }).pull.url)}>
+                #{reviews.state.pull.number}
+              </button>
+            )}
+            {reviews.state?.kind === 'approval' && reviews.approve !== undefined && (
+              <button type="button" className="changes-approve" aria-disabled={connected ? undefined : 'true'}
+                onClick={() => { if (connected) reviews.approve?.(); }}>
+                Review and approve
+              </button>
+            )}
+          </>
+        )}
         {/* One line, cut with `…`: a refresh that says more never moves the files. */}
         {said.length > 0 && (
           <span className="changes-details" title={said.join(' · ')}>
@@ -350,6 +434,18 @@ export function ChangesBar({
           })}
         </div>
       )}
+      {open === 'reviews' && reviews !== undefined && (
+        <div className="changes-popover changes-menu" role="menu" aria-label="Reviews" onKeyDown={onMenuKey}>
+          {reviews.types?.map(({ reference, title }) => (
+            <Fragment key={reference}>
+              {item(`${title} (${reference.split('@')[0]})`, reference === reviews.chosen, () => void chooseReviews(reference))}
+            </Fragment>
+          ))}
+          {item('Off', reviews.chosen === '', () => void chooseReviews(''))}
+        </div>
+      )}
+      {open === 'no-reviews' && <p className="data-panel-status" role="status">{NO_REVIEW_TYPE}</p>}
+      {reviewsProblem !== null && <p className="data-panel-error" role="alert">{reviewsProblem}</p>}
       {open === 'dialog' && (
         <form className="changes-popover changes-dialog" role="dialog" aria-labelledby={`${id}-label`}
           onSubmit={(event) => {

@@ -411,6 +411,11 @@ export interface BoundThreads {
   total: number;
   /** Of everything the diff is of, on a page's first file. */
   all?: { total: number; loaded: number };
+  /**
+   * Set by the app, never bound: the threads are another diff's than this one, and `absent` says why
+   * a file that is there only for them has no patch.
+   */
+  local?: { absent?: 'unchanged' | 'unseen' };
 }
 
 export interface BoundDiff {
