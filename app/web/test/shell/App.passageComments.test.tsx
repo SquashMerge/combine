@@ -12,6 +12,7 @@ import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { stubCanvas } from '../support/canvas';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
 
@@ -229,6 +230,31 @@ describe('comments on a Markdown panel in the window', () => {
     expect(document.activeElement).toBe(box());
     await escape();
     expect(document.activeElement).toBe(marks()[0]);
+  });
+
+  it('31: a click on a node opens the box on it, and its comment is sent with where it stands now', async () => {
+    stubCanvas();
+    const FLOW = 'flowchart TD\n  A[Load] --> B[Save]';
+    const app = await mount({ source: FLOW, renderer: 'mermaid', file: null });
+    await app.push(thread());
+    await click(document.querySelector<HTMLElement>('[data-id="B"] text')!);
+    await click(document.querySelector<HTMLElement>('.panel-comments-add')!);
+    expect(document.activeElement).toBe(box());
+    expect(screen.getByText('Node B, "Save"')).toBeTruthy();
+    type('Where to?');
+    await click(button('Add comment'));
+    const { anchor } = app.daemon.threadDrafts[0]!.draft;
+    expect(anchor).toEqual({ type: 'part', kind: 'node', id: 'B', text: 'Save', cut: false, lost: false });
+    await resolve(() => app.daemon.threadDrafts[0]!.resolve('1' as DecimalU64));
+    await app.push({ ...thread(), drafts: [{ id: '1' as DecimalU64, text: 'Where to?', anchor: anchor!, createdMs: 1, updatedMs: 1 }] });
+    expect(marks()).toHaveLength(1);
+    // A part has no lines to name, found or not looked for.
+    expect(await sentPlaces(app)).toEqual(['unchecked']);
+    await app.draw({ source: 'flowchart TD\n  A[Load]' });
+    expect(marks()).toHaveLength(0);
+    expect(await sentPlaces(app)).toEqual(['lost']);
+    await app.draw({ source: TEXT, renderer: 'markdown' });
+    expect(await sentPlaces(app)).toEqual(['unchecked']);
   });
 
   it('28: a tab switched or closed with text in the box keeps it as a draft', async () => {

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import { passageAt } from '../../src/model/passage';
-import type { PanelDraft, PanelRequest, PanelThread, PassageAnchor, ThreadMessage, ThreadSpace } from '../../src/model/panelThreads';
+import type { PanelDraft, PanelRequest, PanelThread, PartAnchor, PassageAnchor, ThreadMessage, ThreadSpace } from '../../src/model/panelThreads';
 import type { PanelEntry } from '../../src/model/panels';
 import { MarkdownDrawing } from '../../src/panels/drawing';
 import { tint } from '../../src/panels/highlights';
@@ -10,6 +10,7 @@ import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import type { ViewPanelProps } from '../../src/panels/ViewPanel';
 import { renderSource } from '../../src/renderers/lazy';
 import { type ShellThreads, ThreadStore } from '../../src/shell/usePanelThreads';
+import { stubCanvas } from '../support/canvas';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
 
@@ -30,17 +31,22 @@ class FakeHighlight extends Set<Range> {
 let marked: Map<string, FakeHighlight>;
 let scrollTop = 0;
 let cardHeight = 100;
+/** Where the parts of a diagram start, and how high each is. */
+let partTop = 0;
+let partHeight = 30;
 let resize: (() => void)[] = [];
 
 const rows = () => [...document.querySelectorAll('.combine-markdown :is(p, h1, li, pre, tr)')];
 const rect = (left: number, top: number, width: number, height: number) =>
   ({ left, top, width, height, right: left + width, bottom: top + height }) as DOMRect;
-const pageHeight = () => Math.max(VIEW, rows().length * LINE);
+const parts = () => [...document.querySelectorAll('.pele-node[data-id], .pele-cluster[data-id]')];
+const pageHeight = () => Math.max(VIEW, rows().length * LINE, parts().length === 0 ? 0 : 1_000);
 
 /** Each block is one line of 20 px, in a view 200 px high, and characters are 10 px wide. */
 beforeEach(() => {
   scrollTop = 0;
   cardHeight = 100;
+  [partTop, partHeight] = [0, 30];
   resize = [];
   marked = new Map();
   vi.stubGlobal('CSS', { ...globalThis.CSS, highlights: marked });
@@ -64,6 +70,8 @@ beforeEach(() => {
   });
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
     if (this.matches('.view-panel')) return rect(0, TOP, 500, VIEW);
+    const nth = parts().indexOf(this);
+    if (nth >= 0) return rect(50, TOP + partTop + nth * 2 * LINE - scrollTop, 100, partHeight);
     const at = rows().indexOf(this);
     return at < 0 ? rect(0, TOP - scrollTop, 500, pageHeight()) : rect(0, TOP + at * LINE - scrollTop, 500, LINE);
   });
@@ -89,18 +97,18 @@ const TEXT = ['# Plan', 'One two three.', 'Four five six.', 'Seven eight nine.',
 async function on(source: string, words: string, file: string | null = null): Promise<PassageAnchor> {
   const outcome = await renderSource('markdown', source);
   if (!outcome.ok) throw new Error(outcome.error.message);
-  const { note } = new MarkdownDrawing(outcome.fragment.firstElementChild!, outcome.lines ?? [], file, '');
+  const { drawn: note } = new MarkdownDrawing(outcome.fragment.firstElementChild!, outcome.lines ?? [], file, '');
   const start = note!.text.indexOf(words);
   return passageAt(note!, start, start + words.length)!;
 }
 
 const user = (text: string): ThreadMessage => ({ from: 'user', text, atMs: 1, queuedMs: 1, delivery: 'sent' });
 const agent = (kind: 'reply' | 'question' | 'done', text: string): ThreadMessage => ({ from: 'agent', text, atMs: 2, kind, by: AGENT });
-const sent = (id: string, phase: PanelRequest['phase'], anchor: PassageAnchor, ...answers: ThreadMessage[]): PanelRequest => ({
+const sent = (id: string, phase: PanelRequest['phase'], anchor: PassageAnchor | PartAnchor, ...answers: ThreadMessage[]): PanelRequest => ({
   id: id as DecimalU64, origin: 'user', reached: true, phase, progress: null, messages: [user(`Comment ${id}`), ...answers],
   createdMs: 1, updatedMs: 2, anchor,
 });
-const draft = (id: string, anchor: PassageAnchor): PanelDraft =>
+const draft = (id: string, anchor: PassageAnchor | PartAnchor): PanelDraft =>
   ({ id: id as DecimalU64, text: `Draft ${id}`, anchor, createdMs: 1, updatedMs: 1 });
 
 async function mount(source = TEXT, over: Partial<ViewPanelProps> = {}, entry: PanelEntry = listed('1')) {
@@ -281,21 +289,150 @@ describe('18, 20: the button on a selection', () => {
   });
 });
 
-it('16, 20: a diagram has no marks and no button, and its comments on a text are unchecked', async () => {
-  const app = await mount(TEXT, { render: async (renderer, source, max) => {
-    if (source !== 'graph') return renderSource(renderer, source, max);
-    const fragment = document.createDocumentFragment();
-    fragment.append(Object.assign(document.createElement('div'), { className: 'combine-mermaid' }));
-    return { ok: true, fragment };
-  } });
-  const anchor = await on(TEXT, 'Four');
-  await app.push([], [draft('1', anchor)]);
-  expect(marks()).toHaveLength(1);
-  await app.revise('graph');
-  expect([marks(), document.querySelector('.panel-comments')]).toEqual([[], null]);
-  expect(app.store.place(SPACE, 'p', anchor)).toEqual({ at: 'other' });
-  await app.revise(TEXT);
-  expect(marks()).toHaveLength(1);
+describe('comments on a diagram', () => {
+  const GRAPH = 'flowchart TD\n  A[Load] --> B{Retry?}\n  subgraph S[Store]\n  B\n  end\n  C[Docs]\n  click C "https://example.com"';
+  const node = (id: string, text: string): PartAnchor => ({ type: 'part', kind: 'node', id, text, cut: false, lost: false });
+  const part = (id: string) => document.querySelector(`[data-id="${id}"]`)!;
+  const inside = (id: string) => part(id).querySelector('text')!;
+  const outlines = (look: string) => [...document.querySelectorAll<HTMLElement>(`.panel-comments-outline[data-look="${look}"]`)]
+    .map(({ style }) => Number.parseInt(style.top, 10) / LINE);
+  /** The line a part is drawn on, by the stub above. */
+  const line = (id: string) => parts().indexOf(part(id)) * 2;
+  const diagram = (source = GRAPH, over: Partial<ViewPanelProps> = {}) => {
+    stubCanvas();
+    return mount(source, { render: (_renderer, text, max) => renderSource(text.startsWith('#') ? 'markdown' : 'mermaid', text, max), ...over });
+  };
+
+  it('31: a click picks a node or a group, and the button opens the box on it', async () => {
+    const app = await diagram();
+    fireEvent.mouseOver(inside('B'));
+    expect([outlines('over'), outlines('picked'), add()]).toEqual([[line('B')], [], null]);
+    fireEvent.mouseLeave(document.querySelector('.combine-mermaid')!);
+    expect(outlines('over')).toEqual([]);
+    click(inside('B'));
+    expect(outlines('picked')).toEqual([line('B')]);
+    expect(add()!.textContent).toBe('Comment');
+    click(part('S').querySelector('rect')!);
+    expect(outlines('picked')).toEqual([line('S')]);
+    click(add()!);
+    expect(app.entry()).toMatchObject({ open: true, comment: { by: 'pointer', id: null, anchor: { type: 'part', kind: 'group', id: 'S', text: 'Store' } } });
+    expect(add()).toBeNull();
+    // The box's own.
+    expect(outlines('picked')).toEqual([line('S')]);
+  });
+
+  it('31: it is let go by a click on empty ground, one outside and Escape, and a new revision keeps it', async () => {
+    const app = await diagram();
+    for (const letGo of [
+      () => click(document.querySelector('.combine-mermaid svg')!),
+      () => fireEvent.mouseDown(document.body),
+      () => fireEvent.keyDown(document.body, { key: 'Escape' }),
+    ]) {
+      click(inside('B'));
+      expect(add()).not.toBeNull();
+      letGo();
+      expect([add(), outlines('picked')]).toEqual([null, []]);
+    }
+    // With the focus in a field, Escape is that field's.
+    click(inside('B'));
+    const field = document.body.appendChild(document.createElement('input'));
+    fireEvent.keyDown(field, { key: 'Escape' });
+    expect(add()).not.toBeNull();
+    field.remove();
+    await app.revise(GRAPH.replace('Load', 'Load it'));
+    expect(add()).not.toBeNull();
+    await app.revise('flowchart TD\n  A --> C');
+    expect([add(), outlines('picked')]).toEqual([null, []]);
+  });
+
+  it('31: a click on a link opens it and picks nothing, and neither does the end of a selection', async () => {
+    const openUrl = vi.fn(async () => {});
+    await diagram(GRAPH, { openUrlPort: { openUrl } });
+    fireEvent.mouseOver(inside('C'));
+    click(inside('C'));
+    expect([openUrl.mock.calls.length, add(), outlines('over')]).toEqual([1, null, []]);
+    select(inside('B').firstChild!, 0, inside('B').firstChild!, 3);
+    click(inside('B'));
+    expect(add()).toBeNull();
+  });
+
+  it('nothing can be picked offline or without threads', async () => {
+    const app = await diagram();
+    click(inside('B'));
+    app.panel.update({ connected: false });
+    expect(add()).toBeNull();
+    click(inside('B'));
+    fireEvent.mouseOver(inside('B'));
+    expect([add(), outlines('over')]).toEqual([null, []]);
+    cleanup();
+    await diagram(GRAPH, { threads: undefined });
+    expect(document.querySelector('.panel-comments')).toBeNull();
+  });
+
+  it('the button of a group that goes on under the view is at the view’s end', async () => {
+    partHeight = 400;
+    await diagram();
+    click(part('S').querySelector('rect')!);
+    expect(add()!.style.top).toBe(`${VIEW - 28 - 4}px`);
+  });
+
+  it('32: a comment has an outline and a mark, and its card says what its part is called now', async () => {
+    const app = await diagram();
+    await app.push([sent('2', 'done', node('A', 'Load'), agent('done', 'Renamed.'))], [draft('1', node('B', 'Retry?'))]);
+    expect(tops()).toEqual([line('B'), line('A')].sort((a, b) => a - b));
+    expect(outlines('comment')).toEqual([line('B')]);
+    const mark = marks().find((each) => each.dataset.commentMark === '1')!;
+    expect(mark.getAttribute('aria-label')).toBe('Comment on node B, "Retry?", Not sent');
+    expect(document.querySelector('.panel-comments')!.getAttribute('aria-label')).toBe('Comments on this diagram');
+    click(mark);
+    expect([outlines('comment'), outlines('picked')]).toEqual([[], [line('B')]]);
+    expect(card()!.textContent).toContain('You · node B, "Retry?"Not sent');
+    await app.revise(GRAPH.replace('Retry?', 'Try again?'));
+    expect(card()!.textContent).toContain('You · node B, "Retry?"Now "Try again?"Not sent');
+    await app.revise('flowchart TD\n  A[Load]');
+    expect([marks().length, card()]).toEqual([1, null]);
+    expect(app.store.place(SPACE, 'p', node('B', 'Retry?'))).toEqual({ at: 'lost' });
+  });
+
+  it('33: a participant drawn twice has two outlines and one mark, at the first', async () => {
+    const app = await diagram('sequenceDiagram\n  U->>B: Hello');
+    await app.push([], [draft('1', node('U', 'U'))]);
+    const at = [...document.querySelectorAll('.pele-node[data-id="U"]')].map((each) => parts().indexOf(each) * 2);
+    expect(at).toHaveLength(2);
+    expect([outlines('comment'), tops()]).toEqual([at, [Math.min(...at)]]);
+  });
+
+  it('34: a revision that can’t be drawn leaves the drawing and its marks', async () => {
+    const app = await diagram();
+    await app.push([], [draft('1', node('B', 'Retry?'))]);
+    await app.revise('not a diagram').catch(() => {});
+    expect(document.querySelector('.view-panel-error')).not.toBeNull();
+    expect(marks()).toHaveLength(1);
+    expect(app.store.place(SPACE, 'p', node('B', 'Retry?'))).toEqual({ at: 'here' });
+  });
+
+  it('16: a comment on a text is elsewhere while the panel is a diagram, and one on a part while it is a text', async () => {
+    const app = await diagram(TEXT);
+    const anchor = await on(TEXT, 'Four');
+    await app.push([], [draft('1', anchor), draft('2', node('B', 'Retry?'))]);
+    expect(marks().map((each) => each.dataset.commentMark)).toEqual(['1']);
+    expect(app.store.place(SPACE, 'p', node('B', 'Retry?'))).toEqual({ at: 'other' });
+    await app.revise(GRAPH);
+    expect(marks().map((each) => each.dataset.commentMark)).toEqual(['2']);
+    expect([app.store.place(SPACE, 'p', anchor), app.store.place(SPACE, 'p', node('B', 'Retry?'))]).toEqual([{ at: 'other' }, { at: 'here' }]);
+  });
+
+  it('the list goes to a part that is out of view, and leaves one that is in view', async () => {
+    const app = await diagram();
+    await app.push([], [draft('1', node('B', 'Retry?'))]);
+    partTop = 300;
+    act(() => app.store.goTo(SPACE, 'p', node('B', 'Retry?')));
+    const top = 300 + line('B') * LINE;
+    expect(scrollTop).toBe(top - (VIEW - partHeight) / 2);
+    const there = scrollTop;
+    act(() => app.store.goTo(SPACE, 'p', node('B', 'Retry?')));
+    expect(scrollTop).toBe(there);
+  });
 });
 
 it('21: a new revision keeps the selection of an unchanged block, and the box keeps its words', async () => {

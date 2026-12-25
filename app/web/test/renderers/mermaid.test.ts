@@ -91,7 +91,7 @@ describe('renderMermaid', () => {
         const cleanEl = cleanElements[index] as Element;
         const expected = new Set(
           [...attributeNames(rawEl)].filter(
-            (name) => !DROPPED.has(name) && !name.startsWith('data-'),
+            (name) => !DROPPED.has(name) && (!name.startsWith('data-') || (name === 'data-id' && rawEl.localName === 'g')),
           ),
         );
         if (cleanEl.hasAttribute(OPEN_URL_ATTRIBUTE)) {
@@ -176,6 +176,18 @@ describe('renderMermaid', () => {
         }
       }
     });
+  });
+
+  it('30: keeps the ID of a node and a group as it is, and no other data attribute', async () => {
+    const ids = ['a:b', 'x\\y', 'url(q)', '<b>B</b>', 'javascript:alert(1)'];
+    const markup = `<svg xmlns="http://www.w3.org/2000/svg">${ids.map((id) => `<g data-id="${id.replaceAll('<', '&lt;')}" data-icon="x"/>`).join('')}<path data-id="p"/></svg>`;
+    const fragment = sanitize(markup, 'svg');
+    expect([...fragment.querySelectorAll('g')].map((g) => g.getAttribute('data-id'))).toEqual(ids);
+    expect([...fragment.querySelectorAll('*')].flatMap((el) => el.getAttributeNames()).filter((name) => name.startsWith('data-') && name !== 'data-id')).toEqual([]);
+    expect(fragment.querySelector('path')!.hasAttribute('data-id')).toBe(false);
+    expect(sanitize('<p data-id="1">t</p>', 'html').querySelector('p')!.hasAttribute('data-id')).toBe(false);
+    const drawn = fragmentOf(await renderMermaid('flowchart LR\n  a:b["x"] --> B'));
+    expect(drawn.querySelector('.pele-node')!.getAttribute('data-id')).toBe('a:b');
   });
 
   describe('errors and size', () => {

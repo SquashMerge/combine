@@ -1,18 +1,29 @@
 /** Scrolls a part of a drawn document to the middle of the view, unless `inView` says it is there. */
-export function revealRange(range: Range, scroller: Element, inView: () => boolean): void {
+export function revealRange(range: Range, scroller: Element, inView?: () => boolean): void {
+  revealBox(range.startContainer.parentElement, () => range.getBoundingClientRect(), scroller, inView);
+}
+
+/** The same for what has its box at `box`, inside `parent`. Of one higher than the view, its top is shown. */
+export function revealBox(
+  parent: Element | null, box: () => DOMRect, scroller: Element,
+  inView = () => {
+    const [at, { top }] = [box(), scroller.getBoundingClientRect()];
+    return at.top >= top && at.bottom <= top + scroller.clientHeight;
+  },
+): void {
   // A long line of code or a wide table scrolls sideways on its own.
-  for (let box = range.startContainer.parentElement; box !== null; box = box.parentElement) {
-    if (box.scrollWidth > box.clientWidth) {
-      const match = range.getBoundingClientRect();
-      const { left } = box.getBoundingClientRect();
-      if (match.left < left || match.right > left + box.clientWidth) {
-        box.scrollLeft += match.left - left - box.clientWidth / 2;
+  for (let around = parent; around !== null; around = around.parentElement) {
+    if (around.scrollWidth > around.clientWidth) {
+      const match = box();
+      const { left } = around.getBoundingClientRect();
+      if (match.left < left || match.right > left + around.clientWidth) {
+        around.scrollLeft += match.left - left - around.clientWidth / 2;
       }
     }
-    if (box === scroller) break;
+    if (around === scroller) break;
   }
   if (inView()) return;
-  const match = range.getBoundingClientRect();
+  const match = box();
   const { top } = scroller.getBoundingClientRect();
-  scroller.scrollTop += match.top - top - (scroller.clientHeight - match.height) / 2;
+  scroller.scrollTop += match.top - top - Math.max(0, scroller.clientHeight - match.height) / 2;
 }

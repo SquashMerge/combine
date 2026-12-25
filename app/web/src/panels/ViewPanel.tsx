@@ -6,6 +6,7 @@ import type { PanelThreads } from '../model/panelThreads';
 import type { RenderOutcome, RendererName } from '../model/render';
 import { renderSource } from '../renderers/lazy';
 import { MAX_FILE_BYTES } from '../renderers/outcome';
+import { DiagramDrawing } from './diagramParts';
 import { MarkdownDrawing } from './drawing';
 import { FindBar, type ListenForShortcut } from './FindBar';
 import { MarkdownReader } from './markdownReader';
@@ -68,10 +69,8 @@ export function ViewPanel({
   const reader = useRef<MarkdownReader | null>(null);
   /** The fetch whose answer the panel still wants. */
   const wanted = useRef<{ token: number; abort: () => void } | null>(null);
-  /** The Markdown document on screen, which is one element through all its revisions. */
-  const [drawing, setDrawing] = useState<MarkdownDrawing | null>(null);
-  /** The revision of the diagram on screen. */
-  const [diagram, setDiagram] = useState<string | null>(null);
+  /** The document or the diagram on screen. A Markdown document is one element through all its revisions. */
+  const [drawing, setDrawing] = useState<MarkdownDrawing | DiagramDrawing | null>(null);
   // Held in refs so the dispatcher stays one function for the panel's lifetime.
   const live = useRef({ hostId, space, panelId, port, render });
   live.current = { hostId, space, panelId, port, render };
@@ -128,7 +127,6 @@ export function ViewPanel({
         case 'clear':
           reader.current?.clear();
           setDrawing(null);
-          setDiagram(null);
           return;
         case 'show': {
           if (effect.fragment === null) reader.current?.clear();
@@ -136,8 +134,8 @@ export function ViewPanel({
           const drawn = content.current?.firstElementChild ?? null;
           const { path, drawn: revision } = current.current;
           setDrawing(drawn?.classList.contains('combine-markdown') === true
-            ? new MarkdownDrawing(drawn, effect.lines ?? [], path, revision ?? '') : null);
-          setDiagram(drawn?.classList.contains('combine-mermaid') === true ? revision : null);
+            ? new MarkdownDrawing(drawn, effect.lines ?? [], path, revision ?? '')
+            : drawn?.classList.contains('combine-mermaid') === true ? new DiagramDrawing(drawn, revision ?? '') : null);
         }
       }
     }
@@ -178,7 +176,7 @@ export function ViewPanel({
     return attachRenderedLinks(element, openUrlPort ?? INERT_OPEN_URL);
   }, [openUrlPort]);
 
-  const comments = usePassageComments(threads, hostId, space, panelId, connected, drawing, diagram);
+  const comments = usePassageComments(threads, hostId, space, panelId, connected, drawing);
   const view = viewState(state, entry);
   const text = viewMarked(state, entry, panelId);
   return (
@@ -189,9 +187,9 @@ export function ViewPanel({
       data-view-state={view}
       data-shown-revision={state.shown?.revision}
     >
-      {focused && drawing !== null && (
+      {focused && drawing instanceof MarkdownDrawing && (
         <FindBar drawing={drawing} scroller={scroller} listenForShortcut={listenForShortcut}
-          onComment={comments.pick === undefined ? undefined : (start, end) => { comments.pick?.(start, end, 'key'); }} />
+          onComment={comments.pick === undefined ? undefined : (start, end) => { comments.pick?.(drawing.anchor(start, end), 'key'); }} />
       )}
       {text.status !== null && (
         <p className="view-panel-status" role="status">

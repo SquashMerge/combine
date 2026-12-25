@@ -7,8 +7,9 @@ import type { PanelPort } from '../../src/ipc/port';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
 import { resolveLook } from '../../src/model/look';
-import type { CommentAnchor, PanelDraft, PanelRequest, PanelThread, PassageAnchor, ThreadMessage, ThreadSpace } from '../../src/model/panelThreads';
+import type { CommentAnchor, PanelDraft, PanelRequest, PanelThread, PartAnchor, PassageAnchor, ThreadMessage, ThreadSpace } from '../../src/model/panelThreads';
 import { passageAt } from '../../src/model/passage';
+import { DiagramDrawing } from '../../src/panels/diagramParts';
 import { MarkdownDrawing } from '../../src/panels/drawing';
 import { rangeOf } from '../../src/panels/findInText';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
@@ -57,9 +58,18 @@ if (attempt > 10) throw new RequestFailed(last);
 
 The page shows a line while it waits. It goes when the answer comes, and it takes no focus from what the user is typing.`;
 
+const FLOW = `flowchart TD
+  A["A request comes in"] --> B{"Is it a retry?"}
+  B -->|yes| C["Wait twice as long"]
+  B -->|no| D["Send it"]
+  subgraph S["The server"]
+    D --> E[("Store")]
+  end
+  C --> D`;
+
 const port = {
   fetchPanel: async () => ({
-    space: '/s', id: 'p', revision: String(revision) as DecimalU64, renderer: 'markdown', source, state: 'validated', error: null,
+    space: '/s', id: 'p', revision: String(revision) as DecimalU64, renderer, source, state: 'validated', error: null,
   }),
   reportRender: async () => true,
   savePanelDraft: async () => ({ id: '99' as DecimalU64, differs: false }),
@@ -74,6 +84,7 @@ const offered: ThreadSpace = {
 const threads: ShellThreads = { store, space: () => offered };
 
 let source = '';
+let renderer: 'markdown' | 'mermaid' = 'markdown';
 let revision = 0;
 let height: number | string = '100vh';
 const root = createRoot(document.getElementById('root')!);
@@ -91,7 +102,7 @@ function draw(): void {
       <div className="tile-body">
         <ViewPanel hostId={HOST} space="/s" panelId="p" focused session={1} connected port={port} threads={threads}
           listenForShortcut={listenForShortcut} entry={{ kind: 'listed', summary: {
-            id: 'p', title: null, renderer: 'markdown', revision: String(revision) as DecimalU64, state: 'validated',
+            id: 'p', title: null, renderer, revision: String(revision) as DecimalU64, state: 'validated',
             error: null, createdBy: null, lifetime: 'persistent', file: { path: FILE },
           } }} />
       </div>
@@ -100,8 +111,9 @@ function draw(): void {
   ));
 }
 
-async function show(next: string): Promise<void> {
+async function show(next: string, by: typeof renderer = 'markdown'): Promise<void> {
   source = next;
+  renderer = by;
   revision += 1;
   draw();
   while (panel().dataset.shownRevision !== String(revision)) await wait(5);
@@ -112,11 +124,20 @@ async function show(next: string): Promise<void> {
 async function on(from: string, first: string, last = first): Promise<PassageAnchor> {
   const outcome = await renderSource('markdown', from, MAX_FILE_BYTES);
   if (!outcome.ok) throw new Error(outcome.error.message);
-  const { note } = new MarkdownDrawing(outcome.fragment.firstElementChild!, outcome.lines ?? [], FILE, '');
+  const { drawn: note } = new MarkdownDrawing(outcome.fragment.firstElementChild!, outcome.lines ?? [], FILE, '');
   const start = note!.text.indexOf(first);
   if (start < 0) throw new Error(`no ${first}`);
   return passageAt(note!, start, note!.text.indexOf(last, start) + last.length)!;
 }
+
+const diagram = () => new DiagramDrawing(panel().querySelector('.combine-mermaid')!, '');
+const part = (id: string, kind: PartAnchor['kind'] = 'node') => diagram().anchor({ kind, id })!;
+const outlines = (look: string) => all(`.panel-comments-outline[data-look="${look}"]`);
+/** The comments on the drawn diagram. */
+const onParts = () => push([
+  sent('1', 'waiting', part('B'), 'How does it know?', agent('question', 'By the header, or by the count?')),
+  sent('2', 'done', part('C'), 'Up to when?', agent('done', 'The label says so now.')),
+], [draft('3', part('S', 'group'), 'Which one?')]);
 
 const user = (text: string): ThreadMessage => ({ from: 'user', text, atMs: 1, queuedMs: 1, delivery: 'sent' });
 const agent = (kind: 'reply' | 'question' | 'done', text: string): ThreadMessage => ({ from: 'agent', text, atMs: 2, kind, by: AGENT });
@@ -167,8 +188,19 @@ async function comments(): Promise<void> {
 }
 
 async function picture(name: string): Promise<void> {
-  await show(PLAN);
   document.getElementById('result')!.style.display = 'none';
+  if (name.startsWith('diagram')) {
+    await show(FLOW, 'mermaid');
+    await onParts();
+    if (name === 'diagram-card') await press(marks()[0]!);
+    if (name === 'diagram-pick') await press(panel().querySelector('[data-id="D"] text')!);
+    if (name === 'diagram-changed') {
+      await show(FLOW.replace('Wait twice as long', 'Wait up to a minute').replace(/ {2}subgraph[^]*end\n/, ''), 'mermaid');
+      await press(marks()[1]!);
+    }
+    return;
+  }
+  await show(PLAN);
   if (name === 'marks') await comments();
   else if (name === 'group') {
     const line = await on(PLAN, 'The first wait');
@@ -313,6 +345,29 @@ async function run(): Promise<void> {
   check('and so does a card', box(card()!).right <= box(marks()[0]!).left && box(card()!).left >= box(panel()).left, box(card()!).toJSON());
   key('Escape');
 
+  // A diagram, which scrolls in both directions.
+  height = 300;
+  await push([]);
+  await show(FLOW, 'mermaid');
+  panel().scrollTo(0, 0);
+  await frame();
+  const plain = { height: panel().scrollHeight, width: panel().scrollWidth };
+  await onParts();
+  const over = (outlined: Element, of: Element) => (['left', 'top', 'right', 'bottom'] as const).every((side) => Math.abs(box(outlined)[side] - box(of)[side]) <= 5);
+  const drawnPart = (id: string) => panel().querySelector(`.pele-node[data-id="${id}"], .pele-cluster[data-id="${id}"]`)!;
+  check('open comments outline their parts', outlines('comment').length === 2 && ['B', 'S'].every((id) => outlines('comment').some((each) => over(each, drawnPart(id)))),
+    [outlines('comment').map((each) => box(each).toJSON()), ['B', 'S'].map((id) => box(drawnPart(id)).toJSON())]);
+  check('and change no size', panel().scrollHeight === plain.height && panel().scrollWidth === plain.width, [plain, panel().scrollHeight, panel().scrollWidth]);
+  check('three marks', marks().length === 3, marks().length);
+  await press(drawnPart('E').querySelector('text')!);
+  const button = all('.panel-comments-add')[0];
+  check('a click on a part has the button in the view', button !== undefined && inView(button) && outlines('picked').some((each) => over(each, drawnPart('E'))), button && box(button).toJSON());
+  if (button !== undefined) await press(button);
+  await wait(50);
+  check('and the box opens on it', document.activeElement?.nodeName === 'TEXTAREA' && outlines('picked').some((each) => over(each, drawnPart('E'))), document.activeElement?.nodeName);
+  key('Escape');
+  await frame();
+
   // As large as a file may be, with 50 comments.
   const big = Array.from({ length: 6_000 }, (_, i) => `Paragraph ${i}. ${'Lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(3)}`).join('\n\n');
   await push([]);
@@ -337,13 +392,18 @@ if (QUERY.has('live')) {
   // For real mouse and wheel events, which only a program outside the page can send.
   document.getElementById('result')!.style.display = 'none';
   Object.assign(window, { live: {
-    PLAN, LONG, on, push, sent, draft, agent, comments, find, show, marks, card, panel,
+    PLAN, LONG, FLOW, onParts, on, push, sent, draft, agent, comments, find, show, marks, card, panel,
     async set(next: number) { height = next; draw(); await frame(); },
     /** The middle of the first or the last character of some drawn text. */
     at(words: string, end = false): string {
       const drawing = new MarkdownDrawing(panel().querySelector('.combine-markdown')!, [], null, '');
       const from = drawing.text.plain.indexOf(words) + (end ? words.length - 1 : 0);
       const { left, width, top, height: high } = box(rangeOf(drawing.text, from, from + 1));
+      return `${left + width / 2},${top + high / 2}`;
+    },
+    /** The middle of the label of a part. */
+    part(id: string): string {
+      const { left, width, top, height: high } = box(panel().querySelector(`[data-id="${id}"] text`)!);
       return `${left + width / 2},${top + high / 2}`;
     },
   } });

@@ -6,7 +6,7 @@ import { startOf } from './commentPrompt';
 import type { PartAnchor, PassageAnchor } from './panelThreads';
 
 /** The limits the daemon holds a passage to. */
-const TEXT_MAX_BYTES = 2_000;
+export const TEXT_MAX_BYTES = 2_000;
 const TEXT_MAX_LINES = 40;
 const NEIGHBOUR_CHARACTERS = 60;
 

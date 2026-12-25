@@ -82,6 +82,24 @@
   margin: 0;
 }
 
+/* Around a part of a diagram. It lies outside the part, whose own line has any colour. */
+.panel-comments > .panel-comments-outline {
+  box-sizing: content-box;
+  margin: -4px;
+  padding: 2px;
+  border: 2px solid var(--diff-mark);
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+.panel-comments > .panel-comments-outline[data-look="picked"] {
+  border-color: var(--lavender);
+}
+
+.panel-comments > .panel-comments-outline[data-look="over"] {
+  border-color: var(--control-border);
+}
+
 .panel-comments-add {
   z-index: 2;
   background: var(--raised);

@@ -835,9 +835,11 @@ export function aboutLabel(anchor: CommentAnchor): string | null {
   return `About ${anchor.about.said[0]?.author ?? 'a reviewer'}'s comment`;
 }
 
+export const lowerFirst = (text: string): string => text.replace(/^./, (first) => first.toLowerCase());
+
 /** A box on lines, as screen readers name it. */
 export const commentLabel = (anchor: CommentAnchor): string =>
-  [`Comment on ${namesPath(anchor) ? linesLabel(anchor) : linesLabel(anchor).replace(/^./, (first) => first.toLowerCase())}`, aboutLabel(anchor)?.replace('About', 'about')].filter(Boolean).join(', ');
+  [`Comment on ${namesPath(anchor) ? linesLabel(anchor) : lowerFirst(linesLabel(anchor))}`, aboutLabel(anchor)?.replace('About', 'about')].filter(Boolean).join(', ');
 
 const namesPath = (anchor: CommentAnchor): boolean =>
   anchor.type === 'diff' || (anchor.type === 'passage' && anchor.file !== null);
