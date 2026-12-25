@@ -8,6 +8,7 @@ import {
   CREATE_AND_PLACE_COMMAND,
   DETAIL_MODAL_CALL_COMMAND,
   CSP_PROBE_REPORT_COMMAND,
+  ACT_ON_PANEL_THREAD_COMMAND,
   EMIT_PANEL_EVENT_COMMAND,
   END_SUBSCRIPTION_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
@@ -28,6 +29,7 @@ import {
   REPORT_RENDER_COMMAND,
   RETRY_HOST_COMMAND,
   SAVE_SETTING_COMMAND,
+  SEND_PANEL_REQUEST_COMMAND,
   SET_SELECTION_COMMAND,
   SEND_PROMPT_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
@@ -101,6 +103,8 @@ const contract = JSON.parse(
     requestPage: string;
     requestPanelRefresh: string;
     emitPanelEvent: string;
+    sendPanelRequest: string;
+    actOnPanelThread: string;
     sendPrompt: string;
     endSubscription: string;
     cspProbeReport: string;
@@ -137,6 +141,8 @@ it('matches the shared ipc contract fixture', () => {
   expect(READ_CLIPBOARD_IMAGE_COMMAND).toBe(contract.commands.readClipboardImage);
   expect(OPEN_URL_COMMAND).toBe(contract.commands.openUrl);
   expect(PANELS_EVENT).toBe(contract.panelsEvent);
+  expect(SEND_PANEL_REQUEST_COMMAND).toBe(contract.commands.sendPanelRequest);
+  expect(ACT_ON_PANEL_THREAD_COMMAND).toBe(contract.commands.actOnPanelThread);
   expect(GET_PANEL_COMMAND).toBe(contract.commands.getPanel);
   expect(GET_PANEL_RESULT_COMMAND).toBe(contract.commands.getPanelResult);
   expect(GET_KIND_COMMAND).toBe(contract.commands.getKind);

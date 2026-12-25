@@ -146,7 +146,8 @@ pub trait HostEvents: Send + Sync {
             SessionPanels::SelectionReply { .. }
             | SessionPanels::SelectionCleared(_)
             | SessionPanels::DetailSelection { .. }
-            | SessionPanels::Detail(_) => {}
+            | SessionPanels::Detail(_)
+            | SessionPanels::Thread(_) => {}
         }
     }
     fn connection(&self, name: &str, state: ConnectionState);

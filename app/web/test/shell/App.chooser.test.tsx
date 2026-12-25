@@ -150,7 +150,7 @@ async function setup({ hosts = hostsOf(), root = twoTiles, withSpawn = false, wi
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   act(() => layoutPort.push(HOST_A, layoutOf(root)));
   act(() => panelPort.emit(listEvent()));
   act(() => panelPort.emitSpacePlugins(HOST_A, listing));

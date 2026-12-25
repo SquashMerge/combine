@@ -14,6 +14,8 @@ use serde::Serialize;
 pub enum SessionPanels {
     List(combine_protocol::Panels),
     Reply(PanelReply),
+    /// A panel's request thread as it is now.
+    Thread(combine_protocol::PanelThreadPush),
     Append(combine_protocol::PanelResultAppend),
     SelectionReply {
         pending: PendingSelection,
@@ -158,6 +160,8 @@ pub enum PanelReply {
     Created(PanelCreated),
     /// The daemon saved a space setting.
     SettingSaved(SettingSaved),
+    /// The daemon stored a panel request or an action on a thread.
+    ThreadDone(combine_protocol::PanelThreadDone),
     /// The daemon answered a `request_page`: refused, or how the page run ended.
     PageRequested(PageRequested),
     /// A View refresh's semantic reply or operational error, checked against its owner.

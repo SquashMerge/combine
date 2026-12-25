@@ -64,9 +64,9 @@ use crate::core::{
     ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
     PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
     PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
-    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
-    ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
-    ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
+    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, Responded,
+    ResultOutcome, ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport,
+    RunTicket, ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
     SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
     SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
     StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
@@ -75,7 +75,9 @@ use crate::core::{
     MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
 };
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
-use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
+use crate::mcp_server::{
+    id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan, RespondError,
+};
 use crate::model::{
     parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, HostSettings,
     LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId,
@@ -100,6 +102,7 @@ use mcp_events::{push_event_streams, DirectEventBudget};
 use picker::{ClientCreateAnswer, ClientCreateCall};
 use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
+use threads::{ThreadKey, Threads};
 
 mod image_paste;
 mod inbox;
@@ -108,6 +111,7 @@ mod picker;
 mod prompt;
 mod streams;
 mod subscription;
+mod threads;
 
 pub use streams::StreamParts;
 
@@ -210,6 +214,8 @@ struct ConnState {
     mcp: Option<McpLink>,
     /// Panel control replies, in the order they arose.
     panel_out: VecDeque<PanelOut>,
+    /// The threads to push at the next flush.
+    threads_out: BTreeSet<ThreadKey>,
     /// Manifest reads fenced by settings or lockfile I/O. These share the control reply cap.
     held_manifests: VecDeque<ManifestAsk>,
     selection_out: VecDeque<DaemonMessage>,
@@ -1347,6 +1353,7 @@ enum Wake {
     SetupDone(Result<Option<WatchSetup>, JoinError>),
     Housekeeping,
     WatchRetry,
+    ThreadStored(ThreadKey),
 }
 
 type EmitRemaining = Arc<dyn Fn() -> Duration + Send + Sync>;
@@ -1519,6 +1526,10 @@ struct ClientAnswer {
 enum PanelAnswer {
     /// The answer to a close or remove, which becomes an error when the panel's scratch folder
     /// couldn't be deleted.
+    Responded(
+        oneshot::Sender<Result<Result<Responded, RespondError>, PanelApiError>>,
+        Result<Result<Responded, RespondError>, PanelApiError>,
+    ),
     Ended(
         SpaceId,
         oneshot::Sender<Result<PanelView, PanelApiError>>,
@@ -1593,6 +1604,7 @@ impl PanelAnswer {
             PanelAnswer::Unsubscribed(reply, result) => drop(reply.send(result)),
             PanelAnswer::PluginPanels(reply, result) => drop(reply.send(result)),
             PanelAnswer::Refreshed(reply, result) => drop(reply.send(result)),
+            PanelAnswer::Responded(reply, result) => drop(reply.send(result)),
         }
     }
 }
@@ -1673,6 +1685,8 @@ struct Server {
     subscribing: Subscribing,
     /// The `send_prompt` requests whose send is running, to answer when it ends.
     prompt_calls: BTreeMap<SendTicket, PromptCall>,
+    /// The request threads of panels, and their sends that are running.
+    threads: Threads,
     /// The image pastes whose write is running, answered when each ends.
     image_puts: ImagePuts,
     /// The uploading and writing image pastes of every connection, at most
@@ -1852,6 +1866,7 @@ pub async fn serve_watched(
         clock,
         unused_clock,
         file_store,
+        threads,
         layout_timing,
         project_dirs,
         host_directories,
@@ -1967,6 +1982,7 @@ pub async fn serve_watched(
         subscribing: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
         prompt_calls: BTreeMap::new(),
+        threads: Threads::load(threads),
         image_puts: FuturesUnordered::new(),
         image_pastes_open: 0,
         paste_names: 0,
@@ -2072,6 +2088,8 @@ pub async fn serve_watched(
     let flushed = server.finish_layouts().await;
     server.stop_streams();
     server.close_all();
+    // Its last writes land while the data directory is still this daemon's.
+    server.threads.close();
     drop(lock);
     result.and(flushed)
 }
@@ -3375,6 +3393,7 @@ impl Server {
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
+                Some(key) = self.threads.recoveries.next(), if !self.threads.recoveries.is_empty() => Wake::ThreadStored(key),
                 Some(done) = self.subscribing.next(), if !self.subscribing.is_empty() => Wake::SubscribeChecked(done),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
@@ -3465,6 +3484,7 @@ impl Server {
                     self.terminal_actions.apply_result(ticket, result)
                 }
                 Wake::Delivered(ticket, result) => self.delivered(ticket, result),
+                Wake::ThreadStored(key) => self.thread_recovered(&key),
                 Wake::SubscribeChecked(done) => self.subscribe_checked(done),
                 Wake::ImagePut(done) => self.image_put_done(done),
                 Wake::LoaderEmit(intent) => self.loader_emit(intent),
@@ -3694,6 +3714,7 @@ impl Server {
                 management,
                 plugins: PluginConnection::default(),
                 panel_out: VecDeque::new(),
+                threads_out: BTreeSet::new(),
                 held_manifests: VecDeque::new(),
                 selection_out: VecDeque::new(),
                 detail: DetailConnection::default(),
@@ -3870,6 +3891,10 @@ impl Server {
                         TerminalAction::Remove,
                     ),
                     ClientMessage::SendPrompt(prompt) => self.send_prompt(conn, prompt),
+                    ClientMessage::SendPanelRequest(send) => self.send_panel_request(conn, send),
+                    ClientMessage::PanelThreadAction(action) => {
+                        self.panel_thread_action(conn, action)
+                    }
                     ClientMessage::PasteImage(paste) => self.paste_image(conn, paste),
                     ClientMessage::ImageData(data) => self.image_data(conn, data),
                     ClientMessage::EndSubscription(end) => self.end_subscription(conn, end),
@@ -4442,6 +4467,7 @@ impl Server {
             state.stream_appends.clear();
             state.result_offers.clear();
         }
+        self.offer_threads(conn, &space);
         let watched = space.clone();
         self.end_detail_watch(conn);
         match self.layouts.watch(conn, space, request.0, known, now) {
@@ -6312,6 +6338,7 @@ impl Server {
                 || !state.terminal_out.is_empty()
                 || !state.management.replies.is_empty()
                 || !state.panel_out.is_empty()
+                || (!state.threads_out.is_empty() && state.watch_unanswered.is_none())
                 || !state.selection_out.is_empty()
                 || state.detail.retired.is_some()
                 || state.detail.active.as_ref().is_some_and(|active| {
@@ -7135,6 +7162,7 @@ impl Server {
                 space,
                 create,
                 needs_placement,
+                creator,
                 reply,
             } => {
                 self.panels.add_space(&space, now);
@@ -7145,11 +7173,15 @@ impl Server {
                         space,
                         create,
                         needs_placement,
+                        creator,
                         reply,
                     });
                     return;
                 }
-                self.create_panel(space, create, needs_placement, reply)
+                self.create_panel(space, create, needs_placement, creator, reply)
+            }
+            PanelCall::Respond { space, args, reply } => {
+                PanelAnswer::Responded(reply, Ok(self.answer_requests(space, args)))
             }
             PanelCall::Update {
                 space,
@@ -7397,6 +7429,7 @@ impl Server {
         space: SpaceId,
         create: PanelCreate,
         needs_placement: bool,
+        creator: Option<TermId>,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
     ) -> PanelAnswer {
         let now = self.clock.now();
@@ -7439,6 +7472,7 @@ impl Server {
         if let Ok(outcome) = &result {
             if outcome.created {
                 self.place(&space, &outcome.view, needs_placement, now);
+                self.start_thread((space.clone(), outcome.view.id.clone()), creator);
                 if matches!(outcome.view.file.body, PanelBody::Plugin(_)) {
                     self.pending_creates.insert(
                         (space.clone(), outcome.view.id.clone()),
@@ -7739,12 +7773,13 @@ impl Server {
             space,
             create,
             needs_placement,
+            creator,
             reply,
         } = call
         else {
             return;
         };
-        let answer = self.create_panel(space, create, needs_placement, reply);
+        let answer = self.create_panel(space, create, needs_placement, creator, reply);
         self.panel_answers.push(answer);
         self.pump_panels();
     }
@@ -8106,6 +8141,7 @@ impl Server {
             self.accept_selection_changes();
             self.release_selection_changes();
             self.drive_detail_approvals();
+            self.pump_threads();
             self.pump_deliveries();
             if self.mark_active_spaces() {
                 continue;
@@ -8182,6 +8218,7 @@ impl Server {
         let max_bytes = self.options.max_pull_bytes;
         let wall_ms = self.wall.now_unix_ms();
         let settings = self.host_settings();
+        let thread_messages = self.thread_messages();
         let panel_world = PanelReadWorld {
             panels: &self.panels,
             scheduler: &self.scheduler,
@@ -8310,6 +8347,15 @@ impl Server {
                         batch.push(DaemonMessage::Panels(push));
                     }
                 }
+            }
+            if state.watch_unanswered.is_none() {
+                // After the watch's `panels`, so a client knows a panel before its thread.
+                batch.extend(
+                    std::mem::take(&mut state.threads_out)
+                        .iter()
+                        .filter(|key| watched == Some(&key.0))
+                        .filter_map(|key| thread_messages.get(key).cloned()),
+                );
             }
             if state.plugins_stale && state.watch_unanswered.is_none() && !plugins_answered {
                 if let Some(space) = watched {
@@ -9781,7 +9827,7 @@ mod tests {
     }
 
     #[cfg(feature = "test-support")]
-    mod acceptance {
+    pub(in crate::rpc::server) mod acceptance {
         use super::*;
         use crate::core::{
             DependentCacheLimits, PanelFolder, PanelRead, SchedulerSettings, PANEL_FILE,
@@ -9796,9 +9842,9 @@ mod tests {
         use combine_protocol::ManagedSpace;
         use serde_json::{json, Value};
 
-        struct Rig {
-            server: Server,
-            space: SpaceId,
+        pub(in crate::rpc::server) struct Rig {
+            pub(in crate::rpc::server) server: Server,
+            pub(in crate::rpc::server) space: SpaceId,
             store: Arc<MemoryFileStore>,
             trust: Arc<FixedHostTrust>,
             engine: HeldLoaderEngine,
@@ -9819,7 +9865,7 @@ mod tests {
         }
 
         impl Rig {
-            async fn new() -> Self {
+            pub(in crate::rpc::server) async fn new() -> Self {
                 Self::with_issue_paging(None).await
             }
 
@@ -10282,6 +10328,7 @@ mod tests {
                                 content: String::new(),
                             },
                             false,
+                            None,
                             reply,
                         ) else {
                             unreachable!()
@@ -16963,6 +17010,7 @@ mod tests {
                             content: "# Static".to_owned(),
                         },
                         false,
+                        None,
                         reply,
                     );
                     assert!(matches!(answer, PanelAnswer::View(_, Ok(_))));
@@ -17048,6 +17096,7 @@ mod tests {
                         content: String::new(),
                     },
                     false,
+                    None,
                     reply,
                 );
                 let PanelAnswer::View(_, Err(error)) = answer else {
@@ -17388,6 +17437,7 @@ mod tests {
                     content: "x".to_owned(),
                 },
                 needs_placement: true,
+                creator: None,
                 reply,
             });
             assert!(rig.server.parked_create.is_some());
@@ -17476,6 +17526,7 @@ mod tests {
                     content: "# Temporary".to_owned(),
                 },
                 needs_placement: false,
+                creator: None,
                 reply,
             });
             rig.drain_panels().await;

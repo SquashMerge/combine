@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use combine_protocol::{
-    ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels, PluginOp,
-    RequestId, SpaceManagementOp, SpacePlugins,
+    ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, PanelThreadAction, Panels,
+    PluginOp, RequestId, SendPanelRequest, SpaceManagementOp, SpacePlugins, TermId, ThreadAction,
 };
 
 use super::attachments::{Attachments, TerminalSink};
@@ -386,6 +386,50 @@ impl HostsService {
             kind,
             build,
         )
+    }
+
+    /// Sends a new request on a panel, or with `reply_to` an answer, through the session
+    /// `expected` names.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_panel_request(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        space: String,
+        panel: String,
+        text: String,
+        terminal: Option<TermId>,
+        reply_to: Option<u64>,
+    ) -> Result<RequestId, SessionSendError> {
+        self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
+            ClientMessage::SendPanelRequest(SendPanelRequest {
+                request,
+                space,
+                panel,
+                text,
+                terminal,
+                reply_to,
+            })
+        })
+    }
+
+    /// Sends an action on a panel's thread, on the same terms as `send_panel_request`.
+    pub fn act_on_panel_thread(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        space: String,
+        panel: String,
+        action: ThreadAction,
+    ) -> Result<RequestId, SessionSendError> {
+        self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
+            ClientMessage::PanelThreadAction(PanelThreadAction {
+                request,
+                space,
+                panel,
+                action,
+            })
+        })
     }
 
     /// Checks the public host/session under the same guard as enqueue. As in `send_in_session`,

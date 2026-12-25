@@ -75,7 +75,7 @@ async function mountApp(tabs: LayoutTab[]) {
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   act(() => layoutPort.push(HOST_A, layoutOf(tabs)));
   act(() => panelPort.emit({
     kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,

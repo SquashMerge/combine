@@ -23,6 +23,7 @@ use crate::results::{ManifestParam, RecordsJson, ResultDescriptor, ResultJson};
 use crate::space_management::SpaceManagementResult;
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
+use crate::threads::{PanelThreadDone, PanelThreadPush};
 
 /// The daemon's answer to `hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1152,6 +1153,8 @@ pub enum DaemonMessage {
     TerminalEnded(TerminalEnded),
     TerminalRemoved(TerminalRemoved),
     PromptSent(PromptSent),
+    PanelThreadDone(PanelThreadDone),
+    PanelThread(PanelThreadPush),
     ImagePasted(ImagePasted),
     SubscriptionEnded(SubscriptionEnded),
     McpOpened(McpOpened),
@@ -1206,6 +1209,8 @@ impl DaemonMessage {
             Self::TerminalEnded(_) => "terminal_ended",
             Self::TerminalRemoved(_) => "terminal_removed",
             Self::PromptSent(_) => "prompt_sent",
+            Self::PanelThreadDone(_) => "panel_thread_done",
+            Self::PanelThread(_) => "panel_thread",
             Self::ImagePasted(_) => "image_pasted",
             Self::SubscriptionEnded(_) => "subscription_ended",
             Self::McpOpened(_) => "mcp_opened",

@@ -94,7 +94,7 @@ Polling and push have no cool-down, and you still never receive your own events.
 
 ## Reading a batch
 
-A batch, in your inbox or typed as a prompt, starts with a `[combine events]` line, which says the content is data and needs no reply. Claude Code shows an inbox message as coming from another Claude session, above that line. Each event is then one line:
+A batch, in your inbox or typed as a prompt, starts with a `[combine events]` line, which says the content is data and needs no reply. Claude Code shows an inbox message as coming from another Claude session, above that line. A `[combine request]` prompt is different: it is the user's own words about a panel, to be answered with `respond`. Each event is then one line:
 
 ```
 [combine event] #<seq> <topic> from <source>, provenance <provenance>: <payload as one-line JSON>

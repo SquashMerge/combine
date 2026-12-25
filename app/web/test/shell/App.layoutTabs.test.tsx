@@ -138,7 +138,7 @@ async function mountApp({
   );
   await waitFor(() => expect(layoutPort.listenerCount()).toBe(1));
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panels.listenerCount()).toBe(1));
+  await waitFor(() => expect(panels.listenerCount()).toBe(2));
   act(() => layoutPort.push(HOST_A, layoutOf(tabs)));
   act(() => panels.emit({
     kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: watch,

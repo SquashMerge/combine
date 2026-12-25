@@ -179,6 +179,8 @@ impl IpcTerminalEvent {
             | DaemonMessage::TerminalEnded(_)
             | DaemonMessage::TerminalRemoved(_)
             | DaemonMessage::PromptSent(_)
+            | DaemonMessage::PanelThreadDone(_)
+            | DaemonMessage::PanelThread(_)
             | DaemonMessage::ImagePasted(_)
             | DaemonMessage::SubscriptionEnded(_)
             | DaemonMessage::McpOpened(_)

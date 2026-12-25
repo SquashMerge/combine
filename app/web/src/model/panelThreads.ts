@@ -1,0 +1,479 @@
+/**
+ * A panel's request thread (#378): the shapes the app backend sends, their parser, and what each
+ * request says about itself. What the user and the agent wrote is plain text, kept as written.
+ */
+import type { TerminalSummary } from './hosts';
+import { type DecimalU64, type TermId, ModelError, asRecord, parseDecimalU64, parseTermId } from './ids';
+import type { SpaceKey } from './space';
+import type { ActionSession } from './terminalActions';
+
+const PHASES = ['open', 'working', 'waiting', 'done', 'error', 'closed'] as const;
+const HOLDS = [
+  'panel_unavailable',
+  'no_agent',
+  'gone',
+  'other_program',
+  'old',
+  'blocked',
+  'busy',
+  'not_saved',
+] as const;
+const ORIGINS = ['user', 'panel'] as const;
+const DELIVERIES = ['queued', 'sending', 'sent', 'unsure'] as const;
+const REPLY_KINDS = ['reply', 'question', 'done', 'error'] as const;
+
+export type ThreadPhase = (typeof PHASES)[number];
+export type HoldReason = (typeof HOLDS)[number];
+
+export interface ThreadAgent {
+  terminal: TermId;
+  app: string;
+}
+
+export type ThreadMessage =
+  | { from: 'user'; text: string; atMs: number; queuedMs: number; delivery: (typeof DELIVERIES)[number] }
+  | { from: 'agent'; text: string; atMs: number; kind: (typeof REPLY_KINDS)[number]; by: ThreadAgent | null };
+
+export interface PanelRequest {
+  id: DecimalU64;
+  origin: (typeof ORIGINS)[number];
+  /** Whether it ever reached an agent. */
+  reached: boolean;
+  phase: ThreadPhase;
+  progress: string | null;
+  messages: ThreadMessage[];
+  createdMs: number;
+  updatedMs: number;
+}
+
+export interface PanelThread {
+  agent: ThreadAgent | null;
+  /** Why queued messages wait. */
+  hold: HoldReason | null;
+  /** The program now in the bound terminal where it is another one (`""` if unnamed), else `null`. */
+  otherApp: string | null;
+  requests: PanelRequest[];
+}
+
+/** The most UTF-8 bytes a request or an answer holds. */
+export const REQUEST_MAX_BYTES = 8192;
+
+/** A new request, or with `replyTo` the answer to that request's question. `terminal` picks the agent. */
+export interface NewPanelRequest {
+  space: string;
+  panel: string;
+  text: string;
+  terminal?: TermId;
+  replyTo?: DecimalU64;
+}
+
+/** `send` picks the agent and queues again each listed request's last message. */
+export type ThreadAction =
+  | { type: 'send'; requests: DecimalU64[]; terminal: TermId }
+  | { type: 'close'; id: DecimalU64 };
+
+function str(value: unknown, what: string): string {
+  if (typeof value !== 'string') throw new ModelError(`${what} must be a string`);
+  return value;
+}
+
+function time(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ModelError(`${what} must be a time in milliseconds`);
+  }
+  return value;
+}
+
+function word<T extends string>(words: readonly T[], value: unknown, what: string): T {
+  const found = words.find((entry) => entry === value);
+  if (found === undefined) throw new ModelError(`${what} is not a known value`);
+  return found;
+}
+
+function array(value: unknown, what: string): unknown[] {
+  if (!Array.isArray(value)) throw new ModelError(`${what} must be an array`);
+  return value;
+}
+
+function parseAgent(value: unknown, what: string): ThreadAgent | null {
+  if (value === null) return null;
+  const r = asRecord(value, what);
+  return { terminal: parseTermId(r['terminal'], `${what}.terminal`), app: str(r['app'], `${what}.app`) };
+}
+
+function parseMessage(value: unknown): ThreadMessage {
+  const r = asRecord(value, 'thread message');
+  const text = str(r['text'], 'thread message.text');
+  const atMs = time(r['atMs'], 'thread message.atMs');
+  switch (r['from']) {
+    case 'user':
+      return {
+        from: 'user',
+        text,
+        atMs,
+        queuedMs: time(r['queuedMs'], 'thread message.queuedMs'),
+        delivery: word(DELIVERIES, r['delivery'], 'thread message.delivery'),
+      };
+    case 'agent':
+      return {
+        from: 'agent',
+        text,
+        atMs,
+        kind: word(REPLY_KINDS, r['kind'], 'thread message.kind'),
+        by: parseAgent(r['by'], 'thread message.by'),
+      };
+    default:
+      throw new ModelError('thread message.from must be "user" or "agent"');
+  }
+}
+
+function parseRequest(value: unknown): PanelRequest {
+  const r = asRecord(value, 'thread request');
+  const reached = r['reached'];
+  if (typeof reached !== 'boolean') throw new ModelError('thread request.reached must be a boolean');
+  return {
+    id: parseDecimalU64(r['id']),
+    origin: word(ORIGINS, r['origin'], 'thread request.origin'),
+    reached,
+    phase: word(PHASES, r['phase'], 'thread request.phase'),
+    progress: r['progress'] === null ? null : str(r['progress'], 'thread request.progress'),
+    messages: array(r['messages'], 'thread request.messages').map(parseMessage),
+    createdMs: time(r['createdMs'], 'thread request.createdMs'),
+    updatedMs: time(r['updatedMs'], 'thread request.updatedMs'),
+  };
+}
+
+export function parsePanelThread(value: unknown): PanelThread {
+  const r = asRecord(value, 'panel thread');
+  return {
+    agent: parseAgent(r['agent'], 'panel thread.agent'),
+    hold: r['hold'] === null ? null : word(HOLDS, r['hold'], 'panel thread.hold'),
+    otherApp: r['otherApp'] === null ? null : str(r['otherApp'], 'panel thread.otherApp'),
+    requests: array(r['requests'], 'panel thread.requests').map(parseRequest),
+  };
+}
+
+/** How long an agent is idle before a request it was sent counts as unanswered. */
+export const IDLE_UNANSWERED_MS = 30_000;
+
+/** A terminal of the space. `idleSinceMs` is when the app first saw its agent idle or done. */
+export type ThreadTerminal = Pick<TerminalSummary, 'id' | 'state' | 'agent'> & { idleSinceMs?: number };
+
+export interface ThreadButton {
+  action: 'answer' | 'send' | 'send_again' | 'close';
+  label: string;
+}
+
+/** What one request shows. With `disabled`, every button and the agent select are off. */
+export interface RequestView {
+  label: string;
+  note: string | null;
+  spinner: boolean;
+  agentSelect: boolean;
+  buttons: ThreadButton[];
+  disabled: boolean;
+  urgency: Urgency;
+}
+
+/** Which request a collapsed thread shows first: a question, then a problem, then work under way. */
+export const URGENCY = { question: 0, problem: 1, working: 2, quiet: 3 } as const;
+export type Urgency = (typeof URGENCY)[keyof typeof URGENCY];
+
+const ANSWER: ThreadButton = { action: 'answer', label: 'Answer' };
+const SEND: ThreadButton = { action: 'send', label: 'Send' };
+const SEND_AGAIN: ThreadButton = { action: 'send_again', label: 'Send again' };
+const CLOSE: ThreadButton = { action: 'close', label: 'Drop request' };
+
+function view(
+  label: string,
+  note: string | null,
+  buttons: ThreadButton[],
+  extra: { spinner?: boolean; agentSelect?: boolean; urgency?: Urgency } = {},
+): RequestView {
+  const urgency = URGENCY.quiet;
+  return { label, note, buttons, spinner: false, agentSelect: false, disabled: false, urgency, ...extra };
+}
+
+/** The user's last message on a request, whose delivery says how far the request got. */
+function lastAsked(request: PanelRequest) {
+  return [...request.messages].reverse().find((message) => message.from === 'user');
+}
+
+const PROBLEM = { urgency: URGENCY.problem };
+
+const FINISHED_LABEL = { done: 'Done', error: "Couldn't do it", closed: 'Closed' } as const;
+
+function finishedNote(request: PanelRequest): string | null {
+  const asked = lastAsked(request);
+  // A first message queued again by Send again had arrived already.
+  if (!request.reached || (asked?.delivery === 'queued' && asked !== request.messages[0])) return 'Not sent';
+  return request.messages.at(-1)?.text ?? null;
+}
+
+/** A terminal that reports no program leaves the app's name empty. */
+export const appName = (agent: ThreadAgent | null, unnamed = 'The agent'): string => agent?.app || unnamed;
+
+/** What a row says where another program runs in the bound terminal, or `null`. */
+const runsThere = ({ otherApp }: PanelThread): string | null =>
+  otherApp === null ? null : `${otherApp || 'Another program'} runs there now`;
+
+function queuedView(thread: PanelThread): RequestView {
+  const agent = appName(thread.agent);
+  const changed = thread.hold === 'no_agent' || thread.hold === 'gone' ? null : runsThere(thread);
+  switch (changed === null ? thread.hold : 'other_program') {
+    case 'no_agent':
+      return view('Choose an agent', null, [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
+    case 'panel_unavailable':
+      return view('Waiting to send', "Combine can't read this panel now", [CLOSE], PROBLEM);
+    case 'blocked':
+      return view('Waiting to send', `${agent} is waiting for an answer in its terminal`, [CLOSE], PROBLEM);
+    case 'not_saved':
+      return view('Waiting to send', "Combine can't save this request. It keeps trying.", [CLOSE], PROBLEM);
+    case 'busy':
+    case null:
+      return view('Sending…', null, []);
+    case 'gone':
+      return view('Not sent', "The agent's terminal is gone. Choose another agent.", [SEND, CLOSE], {
+        agentSelect: true,
+        ...PROBLEM,
+      });
+    case 'other_program':
+      return view('Not sent', changed ?? 'Another program runs in that terminal now', [SEND, CLOSE], {
+        agentSelect: true,
+        ...PROBLEM,
+      });
+    case 'old':
+      return view('Not sent', 'Written over a day ago', [
+        { action: 'send', label: thread.agent === null ? 'Send' : `Send to ${appName(thread.agent, 'the agent')}` },
+        CLOSE,
+      ], PROBLEM);
+  }
+}
+
+function agentGone(agent: ThreadAgent | null, terminals: readonly ThreadTerminal[]): boolean {
+  const terminal = terminals.find((entry) => entry.id === agent?.terminal);
+  return terminal === undefined || terminal.state === 'exited';
+}
+
+function sentView(
+  request: PanelRequest,
+  thread: PanelThread,
+  terminals: readonly ThreadTerminal[],
+  nowMs: number,
+): RequestView {
+  const { agent } = thread;
+  const terminal = terminals.find((entry) => entry.id === agent?.terminal);
+  if (agent === null || terminal === undefined || agentGone(agent, terminals)) {
+    return view('The agent is gone', null, [SEND_AGAIN, CLOSE], { agentSelect: true, ...PROBLEM });
+  }
+  // The label names no program: the one sent to has left.
+  const changed = runsThere(thread);
+  if (changed !== null) return view('Sent', changed, [SEND_AGAIN, CLOSE], { agentSelect: true, ...PROBLEM });
+  const working = request.phase === 'working';
+  const label = working ? 'Working' : `Sent to ${appName(agent, 'the agent')}`;
+  const spinner = { spinner: working, urgency: working ? URGENCY.working : URGENCY.quiet };
+  const problem = { spinner: working, ...PROBLEM };
+  const status = terminal.agent?.state ?? 'unknown';
+  switch (status) {
+    case 'blocked':
+      return view(label, `${appName(agent)} is waiting in its terminal`, [CLOSE], problem);
+    case 'error':
+      return view(label, `${appName(agent)} reports an error in its terminal`, [SEND_AGAIN, CLOSE], problem);
+    case 'unknown':
+      return view(label, `${appName(agent)}'s status is unknown: look at its terminal`, [SEND_AGAIN, CLOSE], problem);
+    case 'idle':
+    case 'done': {
+      if (terminal.idleSinceMs === undefined || nowMs - terminal.idleSinceMs < IDLE_UNANSWERED_MS) break;
+      const last = request.messages.at(-1);
+      if (last?.from === 'agent' && last.kind === 'reply') return view('Replied', last.text, [CLOSE]);
+      return view(
+        'No answer yet',
+        `${appName(agent)} is idle and hasn't answered. If this keeps happening, restart the agent.`,
+        [SEND_AGAIN, CLOSE],
+        PROBLEM,
+      );
+    }
+    case 'working':
+      break;
+  }
+  return view(label, working ? request.progress : null, [CLOSE], spinner);
+}
+
+export function isUnfinished(request: PanelRequest): boolean {
+  return request.phase !== 'done' && request.phase !== 'error' && request.phase !== 'closed';
+}
+
+/** How many requests hold a message that the next send naming an agent takes with it. */
+export function waitingRequests(requests: readonly PanelRequest[]): number {
+  return requests.filter((request) => isUnfinished(request) && lastAsked(request)?.delivery === 'queued').length;
+}
+
+function onlineView(
+  request: PanelRequest,
+  thread: PanelThread,
+  terminals: readonly ThreadTerminal[],
+  nowMs: number,
+): RequestView {
+  if (request.phase === 'done' || request.phase === 'error' || request.phase === 'closed') {
+    return view(FINISHED_LABEL[request.phase], finishedNote(request), []);
+  }
+  if (request.phase === 'waiting') {
+    const question = [...request.messages]
+      .reverse()
+      .find((message) => message.from === 'agent' && message.kind === 'question');
+    const by = question?.from === 'agent' ? question.by : null;
+    const label = thread.otherApp === null ? `${appName(by)} asks` : 'Question';
+    return view(label, question?.text ?? null, [ANSWER, CLOSE], { urgency: URGENCY.question });
+  }
+  const asked = lastAsked(request);
+  switch (asked?.delivery) {
+    case 'queued':
+      return queuedView(thread);
+    case 'sending':
+      return view('Sending…', null, []);
+    case 'unsure': {
+      const changed = runsThere(thread);
+      return view(
+        'May not have arrived',
+        changed === null
+          ? "Check the agent's terminal first: it may have been typed"
+          : `${changed}. It may have been typed before.`,
+        [SEND_AGAIN, CLOSE],
+        { agentSelect: changed !== null || thread.hold === 'gone' || agentGone(thread.agent, terminals), ...PROBLEM },
+      );
+    }
+    default:
+      return sentView(request, thread, terminals, nowMs);
+  }
+}
+
+/**
+ * The label, note and buttons of a request: the first that fits of finished, a question, how far
+ * its last user message got, and what its agent's terminal says. `offline` is why the host can't
+ * be reached now, which takes the note's place and turns everything off.
+ */
+export function requestView(
+  request: PanelRequest,
+  thread: PanelThread,
+  terminals: readonly ThreadTerminal[],
+  nowMs: number,
+  offline: string | null = null,
+): RequestView {
+  const shown = onlineView(request, thread, terminals, nowMs);
+  return offline === null ? shown : { ...shown, note: offline, disabled: true };
+}
+
+/** A row's pick. `byUser` tells a pick from the default it was shown with. */
+export interface RowChoice extends ThreadChoice {
+  byUser: boolean;
+}
+
+/** The agent picked for a panel; a `null` terminal is the entry that names none. */
+export interface ThreadChoice {
+  terminal: TermId | null;
+  /** The thread's `otherApp` as the pick was made: a pick of the bound terminal stands only for it. */
+  seen: string | null;
+  /** The backend instance the terminal ID was picked from: another one may reuse it. */
+  instance: string | null;
+}
+
+export interface ThreadEntry {
+  thread: PanelThread | null;
+  /** By request ID, when that request last changed here. */
+  changed: Readonly<Record<string, { at: number; seen: string }>>;
+  /** Which arrival this thread is, for the sweep after a watch. */
+  arrival: number;
+  open: boolean;
+  expanded: boolean;
+  /** The rows in the order they had when the list was opened. */
+  order: readonly DecimalU64[];
+  /** One draft for a new request and one for each question, by `draftTarget`. */
+  drafts: Readonly<Record<string, string>>;
+  /** The request whose question the box answers, or `null` for a new request. */
+  replyTo: DecimalU64 | null;
+  /** The box's agent. */
+  choice: ThreadChoice | null;
+  /** By request ID, the agent of that row. */
+  rows: Readonly<Record<string, RowChoice>>;
+  /** The panel was removed while its box held text, which is all that is left of it. */
+  gone: boolean;
+  /** A send or an action is out: the panel's thread buttons are off and the text is read-only. */
+  out: boolean;
+  error: string | null;
+  /** The user asked for the box and it hasn't taken the focus yet. */
+  wantsFocus: boolean;
+  /** The request the user's own send stored, until the open list has scrolled to it. */
+  scrollTo: DecimalU64 | null;
+}
+
+/** The entry of a panel nothing is known about. */
+export const EMPTY_THREAD_ENTRY: ThreadEntry = {
+  thread: null,
+  changed: {},
+  arrival: 0,
+  open: false,
+  expanded: false,
+  order: [],
+  drafts: {},
+  replyTo: null,
+  choice: null,
+  rows: {},
+  gone: false,
+  out: false,
+  error: null,
+  wantsFocus: false,
+  scrollTo: null,
+};
+
+/** What the box is writing: the answer to a question, or a new request. */
+export const draftTarget = (entry: ThreadEntry): string => entry.replyTo ?? '';
+
+export const draftOf = (entry: ThreadEntry): string => entry.drafts[draftTarget(entry)] ?? '';
+
+/** A terminal of the space that a request can be sent to. */
+export interface ThreadAgentOption {
+  id: TermId;
+  name: string;
+}
+
+/** What a space offers its threads now. */
+export interface ThreadSpace {
+  terminals: ThreadTerminal[];
+  agents: ThreadAgentOption[];
+  /** What a send is bound to, or `null` while the host's list isn't live. */
+  session: ActionSession | null;
+  instance: string | null;
+  lastAgent: TermId | null;
+}
+
+/** What a drawn thread reads and does; the store that holds the entries is the shell's. */
+export interface ThreadControls {
+  subscribe: (listener: () => void) => () => void;
+  entry: (space: SpaceKey, panel: string) => ThreadEntry;
+  drawn: (space: SpaceKey, panel: string, tile: string | undefined) => void;
+  discard: (space: SpaceKey, panel: string) => void;
+  scrolled: (space: SpaceKey, panel: string) => void;
+  open: (space: SpaceKey, panel: string, choice: ThreadChoice, replyTo?: DecimalU64 | null) => void;
+  close: (space: SpaceKey, panel: string) => void;
+  focused: (space: SpaceKey, panel: string) => void;
+  toggle: (space: SpaceKey, panel: string, order: readonly DecimalU64[]) => void;
+  setDraft: (space: SpaceKey, panel: string, draft: string) => void;
+  choose: (space: SpaceKey, panel: string, choice: ThreadChoice) => void;
+  chooseRow: (space: SpaceKey, panel: string, request: DecimalU64, choice: RowChoice) => void;
+  send: (space: SpaceKey, panel: string, terminal: TermId | null, expected: ActionSession) => Promise<boolean>;
+  act: (space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession) => Promise<boolean>;
+}
+
+export interface PanelThreads<Store extends ThreadControls = ThreadControls> {
+  store: Store;
+  space: (space: SpaceKey) => ThreadSpace;
+}
+
+/**
+ * The name a removed panel's kept text goes by: apart from the panel's ID, which a new panel may
+ * take. A panel ID has no control character, so no panel is ever named this.
+ */
+export const removedName = (panel: string, removal: number): string => `${panel}\u0000${removal}`;
+
+/** The panel ID in a name from `removedName`, or the ID given. */
+export const panelOfName = (name: string): string => name.split('\u0000')[0]!;

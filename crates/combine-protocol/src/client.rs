@@ -17,6 +17,7 @@ use crate::plugin_management::PluginManagement;
 use crate::plugins::{CreateParams, ScalarValue};
 use crate::space_management::SpaceManagement;
 use crate::spawn::SpawnSource;
+use crate::threads::{PanelThreadAction, SendPanelRequest};
 
 /// The client's first frame. See the handshake in [`crate::client_handshake`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1092,6 +1093,8 @@ pub enum ClientMessage {
     ReopenPanel(ReopenPanel),
     EndTerminal(EndTerminal),
     SendPrompt(SendPrompt),
+    SendPanelRequest(SendPanelRequest),
+    PanelThreadAction(PanelThreadAction),
     PasteImage(PasteImage),
     RemoveTerminal(RemoveTerminal),
     EndSubscription(EndSubscription),
@@ -1147,6 +1150,8 @@ impl ClientMessage {
             Self::ReopenPanel(_) => "reopen_panel",
             Self::EndTerminal(_) => "end_terminal",
             Self::SendPrompt(_) => "send_prompt",
+            Self::SendPanelRequest(_) => "send_panel_request",
+            Self::PanelThreadAction(_) => "panel_thread_action",
             Self::PasteImage(_) => "paste_image",
             Self::RemoveTerminal(_) => "remove_terminal",
             Self::EndSubscription(_) => "end_subscription",

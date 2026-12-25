@@ -198,7 +198,7 @@ describe('App selection authority', () => {
     const panels = new MemoryPanelPort();
     const mounting = mount({ state, panels });
     await waitFor(() => expect(state.loads).toContain(HOST_A));
-    await waitFor(() => expect(panels.listenerCount()).toBe(1));
+    await waitFor(() => expect(panels.listenerCount()).toBe(2));
     act(() => panels.emit({
       kind: 'selection_cleared', hostId: HOST_A, nativeSession: NATIVE, space: PATH,
       key: 'selected_issue', reason: 'no_setter',

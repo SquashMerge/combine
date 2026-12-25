@@ -16,7 +16,7 @@ use combined::ports::{
     FileMark, FileStore, GitEntry, GitProbe, HostDirectories, HostTrust, LoaderEngine, Monotonic,
     NoCliSources, PluginHost, RunningCommand, ScratchStore, SettingsState, SettingsWatch,
     SourceCatalog, SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink,
-    TerminalBackend, ViewCheck, WallClock,
+    TerminalBackend, ThreadStore, ViewCheck, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -345,6 +345,7 @@ fn traits_are_object_safe() {
     fn _callers(_: &dyn CallerIdentity) {}
     fn _store(_: &dyn FileStore) {}
     fn _scratch(_: &dyn ScratchStore) {}
+    fn _threads(_: &dyn ThreadStore) {}
     fn _clock(_: &dyn WallClock) {}
     fn _diagram(_: &dyn DiagramCheck) {}
     fn _view(_: &dyn ViewCheck) {}

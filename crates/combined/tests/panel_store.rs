@@ -10,7 +10,7 @@ use combined::core::{
     PANELS_ENTRIES, SCRATCH_ID_OPEN, SCRATCH_TTL_MS,
 };
 use combined::model::{
-    ContentHash, Lifetime, Millis, PanelBody, PluginPanelFile, PluginRef, SpaceId,
+    ContentHash, Lifetime, Millis, PanelBody, PanelPresence, PluginPanelFile, PluginRef, SpaceId,
 };
 use combined::ports::{
     Capabilities, DiagramCheckError, DiagramFailure, DiagramVerdict, DirListing, EntryKind,
@@ -5083,4 +5083,243 @@ fn a_plugin_panel_json_removed_outside_is_a_hidden_change() {
     assert_eq!(plugin_change(&events), ["plug"]);
     assert!(got.is_empty());
     assert!(rig.store.is_plugin_panel(&space(), "plug"), "remembered");
+}
+
+// ---- presence, for request threads
+
+impl Rig {
+    fn presence(&self, id: &str) -> PanelPresence {
+        self.store.presence(&space(), id)
+    }
+
+    /// Applies the one delete asked for as done, or as failed.
+    fn end_delete(&mut self, fx: &[PanelEffect], end: SaveEnd) {
+        let ticket = match scratch_deletes(fx).first() {
+            Some((ticket, _)) => *ticket,
+            None => deletes(fx)[0].0,
+        };
+        self.store.apply_deleted(
+            ticket,
+            SaveReport {
+                written: Vec::new(),
+                end,
+            },
+            self.t(),
+        );
+    }
+
+    fn ended(&mut self) -> Vec<(SpaceId, String)> {
+        self.store.take_ended_scratch()
+    }
+}
+
+fn disk_full() -> SaveEnd {
+    SaveEnd::Failed {
+        file: "panel.json",
+        error: StoreError::Unavailable("disk".into()),
+    }
+}
+
+#[test]
+fn presence_follows_the_record_and_the_listings() {
+    use PanelPresence::{Away, Gone, Shown};
+
+    let mut store = PanelStore::new(PanelTiming::default());
+    store.start(Millis(0));
+    assert_eq!(store.presence(&space(), "x"), Away, "an unknown space");
+    store.add_space(&space(), Millis(0));
+    assert_eq!(store.presence(&space(), "x"), Away, "not loaded");
+
+    let mut rig = Rig::new();
+    assert_eq!(rig.presence("x"), Gone, "never there");
+    rig.saved("x", "a");
+    assert_eq!(rig.presence("x"), Shown);
+    rig.store.close(&space(), "x", rig.t()).unwrap();
+    assert_eq!(rig.presence("x"), Away, "closed");
+
+    rig.saved("y", "a");
+    rig.store.remove(&space(), "y", rig.t()).unwrap();
+    let fx = rig.fx();
+    assert_eq!(rig.presence("y"), Away, "its delete is out");
+    rig.end_delete(&fx, SaveEnd::Done);
+    assert_eq!(rig.presence("y"), Gone);
+
+    // A folder found but not read yet, then `panel.json` read and the content still out.
+    let mut rig = Rig::new();
+    rig.store.apply_change(&space(), "panels", rig.t());
+    rig.tick(rig.timing.debounce_ms);
+    rig.fx();
+    rig.store.apply_listing(&space(), listing(&["x"]), rig.t());
+    rig.fx();
+    assert_eq!(rig.presence("x"), Away, "being read");
+    rig.store.apply_read(
+        &at("x"),
+        "panel.json",
+        found(md_json()),
+        rig.t(),
+        &mut rig.ids,
+    );
+    rig.fx();
+    assert_eq!(rig.presence("x"), Away, "the content is out");
+
+    // An empty folder, and the same folder being read again.
+    rig.store
+        .apply_read(&at("x"), "content.md", found(b"a"), rig.t(), &mut rig.ids);
+    let mut rig = Rig::new();
+    rig.store.apply_change(&space(), "panels", rig.t());
+    rig.tick(rig.timing.debounce_ms);
+    rig.store.apply_listing(&space(), listing(&["e"]), rig.t());
+    rig.fx();
+    rig.store.apply_read(
+        &at("e"),
+        "panel.json",
+        PanelRead::Missing,
+        rig.t(),
+        &mut rig.ids,
+    );
+    rig.fx();
+    assert_eq!(rig.presence("e"), Gone, "an empty folder");
+    let fx = rig.outside("panels/e/panel.json");
+    assert!(reads(&fx).iter().any(|(id, _)| id == "e"), "{fx:?}");
+    assert_eq!(rig.presence("e"), Away, "read again");
+
+    // A scratch folder still loading.
+    let mut store = PanelStore::new(PanelTiming::default());
+    store.start(Millis(0));
+    store.add_space(&space(), Millis(0));
+    store.apply_listing(&space(), Ok(None), Millis(0));
+    store.apply_scratch_listing(
+        Ok(ScratchListing {
+            dirs: vec![sdir("s")],
+            truncated: false,
+        }),
+        Millis(0),
+    );
+    assert_eq!(store.presence(&space(), "s"), Away, "the folder is loading");
+
+    // A scratch close still out.
+    let mut rig = Rig::new();
+    rig.ssaved("s", "a", T);
+    rig.store.close(&space(), "s", rig.t()).unwrap();
+    let fx = rig.fx();
+    assert_eq!(rig.presence("s"), Away, "the close is out");
+    rig.end_delete(&fx, SaveEnd::Done);
+    assert_eq!(rig.presence("s"), Gone);
+
+    // A listing cut short says nothing of what it left out.
+    let mut rig = Rig::new();
+    rig.store.apply_change(&space(), "panels", rig.t());
+    rig.tick(rig.timing.debounce_ms);
+    rig.fx();
+    rig.store.apply_listing(
+        &space(),
+        Ok(Some(DirListing {
+            entries: Vec::new(),
+            truncated: true,
+        })),
+        rig.t(),
+    );
+    assert_eq!(rig.presence("x"), Away, "cut short");
+
+    // With a live record the panel is shown, whatever else is out.
+    let (mut rig, _) = Rig::shadowed();
+    assert_eq!(rig.presence("x"), Shown, "it shadows a workspace folder");
+    rig.store.pin(&space(), "x", rig.t()).unwrap();
+    assert_eq!(rig.presence("x"), Shown);
+    let mut rig = Rig::new();
+    rig.ssaved("p", "a", T);
+    rig.store.pin(&space(), "p", rig.t()).unwrap();
+    rig.finish_save();
+    assert!(!scratch_deletes(&rig.fx()).is_empty(), "the cleanup is out");
+    assert_eq!(rig.presence("p"), Shown);
+}
+
+/// What a listing or a read that failed left unsaid keeps a panel `Away`, never `Gone`.
+#[test]
+fn a_failed_listing_or_read_leaves_a_panel_away() {
+    use PanelPresence::{Away, Shown};
+    let gone = || StoreError::Unavailable("gone".into());
+
+    let mut rig = Rig::new();
+    rig.store.apply_change(&space(), "panels", rig.t());
+    rig.tick(rig.timing.debounce_ms);
+    rig.fx();
+    rig.store.apply_listing(&space(), Err(gone()), rig.t());
+    assert_eq!(rig.presence("x"), Away, "the listing failed");
+
+    let mut store = PanelStore::new(PanelTiming::default());
+    store.start(Millis(0));
+    store.add_space(&space(), Millis(0));
+    store.apply_listing(&space(), Ok(None), Millis(0));
+    store.apply_scratch_listing(Err(gone()), Millis(0));
+    assert_eq!(
+        store.presence(&space(), "x"),
+        Away,
+        "the scratch listing failed"
+    );
+
+    // A live panel whose file can't be read now.
+    let mut rig = Rig::with_folders(&[("p", "one")]);
+    assert_eq!(rig.presence("p"), Shown);
+    rig.outside("panels/p/panel.json");
+    rig.store.apply_read(
+        &at("p"),
+        "panel.json",
+        PanelRead::Failed("denied".to_owned()),
+        rig.t(),
+        &mut rig.ids,
+    );
+    assert_eq!(rig.presence("p"), Away, "unread");
+}
+
+#[test]
+fn a_final_scratch_end_is_told_once() {
+    let told = [(space(), "x".to_owned())];
+
+    let mut rig = Rig::new();
+    rig.ssaved("x", "a", T);
+    rig.store.close(&space(), "x", rig.t()).unwrap();
+    let fx = rig.fx();
+    assert!(rig.ended().is_empty(), "the delete isn't done");
+    rig.end_delete(&fx, SaveEnd::Done);
+    assert_eq!(rig.ended(), told);
+    assert!(rig.ended().is_empty(), "told once");
+
+    let mut rig = Rig::new();
+    rig.ssaved("x", "a", T);
+    rig.store.remove(&space(), "x", rig.t()).unwrap();
+    let fx = rig.fx();
+    rig.end_delete(&fx, disk_full());
+    assert!(rig.ended().is_empty(), "the panel is back");
+
+    let mut rig = Rig::from_scratch(&[("x", T)]);
+    rig.sweep(20_000 + EVERY, T + SCRATCH_TTL_MS);
+    assert_eq!(rig.ended(), told, "expired");
+
+    // Closed during a pin that then fails.
+    let mut rig = Rig::new();
+    rig.ssaved("x", "a", T);
+    rig.store.pin(&space(), "x", rig.t()).unwrap();
+    let fx = rig.fx();
+    let (ticket, _) = workspace_saves(&fx).remove(0);
+    rig.store.close(&space(), "x", rig.t()).unwrap();
+    assert!(rig.ended().is_empty(), "the pin is out");
+    rig.store.apply_saved(
+        ticket,
+        SaveReport {
+            written: Vec::new(),
+            end: SaveEnd::Conflict { file: "content.md" },
+        },
+        rig.t(),
+    );
+    assert_eq!(rig.ended(), told);
+
+    // A pin that works ends nothing.
+    let mut rig = Rig::new();
+    rig.ssaved("x", "a", T);
+    rig.store.pin(&space(), "x", rig.t()).unwrap();
+    rig.finish_save();
+    let fx = rig.fx();
+    rig.end_delete(&fx, SaveEnd::Done);
+    assert!(rig.ended().is_empty(), "it was pinned");
 }

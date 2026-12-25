@@ -43,6 +43,7 @@ mod status_push;
 mod streams;
 mod terminal_actions;
 mod terminal_list;
+mod threads;
 mod trust;
 mod watch_pause;
 
@@ -227,6 +228,13 @@ pub use terminal_actions::{
     MAX_TERMINAL_ACTIONS_IN_FLIGHT,
 };
 pub use terminal_list::{Departure, ListChange, TerminalList};
+pub use threads::{
+    add_request, answer_question, close_request, decode_thread, encode_thread, finish_send, hold,
+    oldest_queued, other_program, release, respond, restore_thread, take_prompt, Batch, Hold,
+    HoldFacts, Responded, Response, ResponsePhase, SendOutcome, ThreadRefusal,
+    FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES,
+    THREAD_MAX_BYTES,
+};
 pub use trust::{
     agent_approval, creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind,
     ManifestRead, PanelKinds, Problem, ProblemCode, TrustView, EXECUTION_MANIFEST_VERSION,

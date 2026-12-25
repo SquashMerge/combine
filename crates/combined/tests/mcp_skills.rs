@@ -689,7 +689,7 @@ fn discover_instructions_name_every_skill() {
     let legacy = legacy(&server, "initialize", r#"{"protocolVersion":"2025-06-18"}"#);
     assert_eq!(
         legacy["result"]["instructions"],
-        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID."
+        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID. When a prompt starts with [combine request], answer it with respond."
     );
 }
 

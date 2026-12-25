@@ -30,6 +30,7 @@ import {
   parsePanelsChanged,
 } from '../model/panels';
 import {
+  ACT_ON_PANEL_THREAD_COMMAND,
   APPROVE_PANEL_COMMAND,
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
@@ -43,6 +44,7 @@ import {
   PIN_PANEL_COMMAND,
   REQUEST_PAGE_COMMAND,
   REQUEST_PANEL_REFRESH_COMMAND,
+  SEND_PANEL_REQUEST_COMMAND,
   REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
   SAVE_SETTING_COMMAND,
@@ -291,7 +293,8 @@ export function createTauriPanelPort(): PanelPort {
           parsed.kind === 'disconnected' ||
           parsed.kind === 'append' ||
           parsed.kind === 'selection_reply' ||
-          parsed.kind === 'selection_cleared'
+          parsed.kind === 'selection_cleared' ||
+          parsed.kind === 'thread'
         ) {
           for (const listener of [...listeners]) listener(parsed);
         }
@@ -372,6 +375,19 @@ export function createTauriPanelPort(): PanelPort {
     async saveSetting(hostId, space, key, value, expected) {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });
       return replies.waitSettingSaved(hostId, id);
+    },
+    async sendPanelRequest(hostId, { space, panel, text, terminal, replyTo }, expected) {
+      const id = await send(SEND_PANEL_REQUEST_COMMAND, hostId, {
+        hostId, space, panel, text, terminal: terminal ?? null, replyTo: replyTo ?? null, expected,
+      });
+      // An answer makes no new request: it stays the one it answers.
+      const stored = (await replies.waitThreadDone(hostId, id)) ?? replyTo;
+      if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+      return stored;
+    },
+    async actOnPanelThread(hostId, space, panel, action, expected) {
+      const id = await send(ACT_ON_PANEL_THREAD_COMMAND, hostId, { hostId, space, panel, action, expected });
+      await replies.waitThreadDone(hostId, id);
     },
     async reportRender(hostId, report) {
       try {

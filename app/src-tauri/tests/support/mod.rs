@@ -9,10 +9,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use combine_app::hosts::local::{herdr_core_socket_refusal, SocketGuardEnv};
-use combine_app::hosts::panels::PanelReply;
+use combine_app::hosts::panels::{PanelReply, SessionPanels};
 use combine_app::hosts::session::LayoutSink;
 use combine_protocol::{
-    ErrorCode, HostId, LayoutSnapshot, Panels, RequestId, SpacePlugins, TermId,
+    ErrorCode, HostId, LayoutSnapshot, PanelThreadPush, Panels, RequestId, SpacePlugins, TermId,
 };
 use combined::adapters::fs::data_dir::DataDir;
 use combined::core::LayoutTiming;
@@ -402,6 +402,7 @@ pub enum PanelEvent {
 /// A [`LayoutSink`] that sends the layout, panel list, plugin listing and panel reply events down a channel.
 pub struct RecordingPanels {
     events: Mutex<Sender<PanelEvent>>,
+    threads: Mutex<Vec<PanelThreadPush>>,
 }
 
 impl RecordingPanels {
@@ -410,9 +411,16 @@ impl RecordingPanels {
         (
             Arc::new(RecordingPanels {
                 events: Mutex::new(tx),
+                threads: Mutex::default(),
             }),
             rx,
         )
+    }
+
+    /// The newest thread pushed for a panel. Kept apart from the events, since a push and the
+    /// reply to the request that made it arrive in either order.
+    pub fn thread(&self) -> Option<PanelThreadPush> {
+        self.threads.lock().expect("the threads").last().cloned()
     }
 
     fn record(&self, event: PanelEvent) {
@@ -439,5 +447,14 @@ impl LayoutSink for RecordingPanels {
 
     fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
         self.record(PanelEvent::PanelReply(host_id.clone(), reply));
+    }
+
+    fn session_panels(&self, host_id: &HostId, _: u64, event: SessionPanels) {
+        match event {
+            SessionPanels::List(list) => self.panels(host_id, list),
+            SessionPanels::Reply(reply) => self.panel_reply(host_id, reply),
+            SessionPanels::Thread(push) => self.threads.lock().expect("the threads").push(push),
+            _ => {}
+        }
     }
 }
