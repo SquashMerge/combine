@@ -271,7 +271,7 @@ describe('comments on a passage and on a part of a diagram', () => {
     type: 'diff', path: 'a.ts', side: 'new', section: 0, start: 1, end: 2, blob: null, lines: [], subject: null, lost: false,
   };
   const passage: PassageAnchor = {
-    type: 'passage', file: 'docs/plan.md', start: 41, end: 43, text: 'We wait.', cut: false, before: 'a', after: 'b', only: { text: true, before: true, after: true }, lost: false,
+    type: 'passage', file: 'docs/plan.md', start: 41, end: 43, text: 'We wait.', cut: false, before: 'a', after: 'b', only: { text: true, before: true, after: true, both: true }, lost: false,
   };
   const note: PassageAnchor = { ...passage, file: null, start: 3, end: 5 };
   const node: PartAnchor = { type: 'part', kind: 'node', id: 'B', text: 'Retry?', cut: false, lost: false };
@@ -289,7 +289,7 @@ describe('comments on a passage and on a part of a diagram', () => {
   });
 
   it('are the same comment by their words and neighbours, or by kind, ID and label, whatever the lines are now', () => {
-    expect(sameAnchor(passage, { ...passage, start: 50, end: 52, only: { text: false, before: false, after: false }, lost: true })).toBe(true);
+    expect(sameAnchor(passage, { ...passage, start: 50, end: 52, only: { text: false, before: false, after: false, both: false }, lost: true })).toBe(true);
     for (const other of [{ file: null }, { text: 'We' }, { before: 'x' }, { after: 'x' }]) {
       expect(sameAnchor(passage, { ...passage, ...other })).toBe(false);
     }

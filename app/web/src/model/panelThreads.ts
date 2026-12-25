@@ -107,11 +107,12 @@ export interface PassageAnchor {
   lost: boolean;
 }
 
-/** The text, that text after `before`, and that text before `after`. */
+/** The text, that text after `before`, that text before `after`, and that text between the two. */
 export interface Only {
   text: boolean;
   before: boolean;
   after: boolean;
+  both: boolean;
 }
 
 /** A part of a Mermaid diagram. */
@@ -277,7 +278,12 @@ function parseAbout(value: unknown, what: string): AboutThread {
 
 function parseOnly(value: unknown, what: string): Only {
   const r = asRecord(value, what);
-  return { text: flag(r['text'], `${what}.text`), before: flag(r['before'], `${what}.before`), after: flag(r['after'], `${what}.after`) };
+  return {
+    text: flag(r['text'], `${what}.text`),
+    before: flag(r['before'], `${what}.before`),
+    after: flag(r['after'], `${what}.after`),
+    both: flag(r['both'], `${what}.both`),
+  };
 }
 
 function parseAnchor(value: unknown, what: string): CommentAnchor {

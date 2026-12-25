@@ -268,6 +268,7 @@ fn a_thread_file_keeps_passages_and_parts() {
                 text: false,
                 before: true,
                 after: false,
+                both: true,
             },
             lost: false,
         });

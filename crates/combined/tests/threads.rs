@@ -740,6 +740,7 @@ fn passage() -> PassageAnchor {
             text: true,
             before: true,
             after: true,
+            both: true,
         },
         lost: false,
     }
@@ -1527,6 +1528,14 @@ fn a_passage_has_limits() {
         on(&|at| at.after = "\u{1f600}".repeat(60)),
         on(&|at| at.only.text = false),
         on(&|at| (at.only.text, at.only.before) = (false, false)),
+        on(&|at| {
+            at.only = Only {
+                text: false,
+                before: false,
+                after: false,
+                both: false,
+            }
+        }),
         on(&|at| (at.before, at.after) = (String::new(), String::new())),
         of(&|at| at.id = "$".to_owned() + &"p".repeat(504)),
         of(&|at| at.text = String::new()),
@@ -1553,6 +1562,9 @@ fn a_passage_has_limits() {
         on(&|at| at.after = "x".repeat(61)),
         on(&|at| at.only.before = false),
         on(&|at| at.only.after = false),
+        on(&|at| at.only.both = false),
+        on(&|at| (at.only.text, at.only.before, at.only.both) = (false, false, false)),
+        on(&|at| (at.only.text, at.only.after, at.only.both) = (false, false, false)),
         of(&|at| at.id = String::new()),
         of(&|at| at.id = "$".to_owned() + &"p".repeat(505)),
         of(&|at| at.id = "[".repeat(86)),

@@ -99,13 +99,14 @@ pub struct PassageAnchor {
     pub lost: bool,
 }
 
-/// What stood in one place only when a passage was picked: its text, that text after `before`, and
-/// that text before `after`.
+/// What stood in one place only when a passage was picked: its text, that text after `before`, that
+/// text before `after`, and that text between the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Only {
     pub text: bool,
     pub before: bool,
     pub after: bool,
+    pub both: bool,
 }
 
 /// A part of a Mermaid diagram.

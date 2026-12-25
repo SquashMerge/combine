@@ -604,6 +604,9 @@ fn check_passage(passage: &PassageAnchor) -> Result<(), ThreadRefusal> {
     if only.text && !(only.before && only.after) {
         return refuse("a text that stood once stood once with what is around it too");
     }
+    if (only.before || only.after) && !only.both {
+        return refuse("a text that stood once with one side stood once with both");
+    }
     check_drawn(&passage.text)
 }
 

@@ -197,7 +197,8 @@ it('reads comments on a passage and on a part of a diagram', () => {
   for (const [anchor, patch, name] of [
     [passage, { file: undefined }, 'file'], [passage, { start: '41' }, 'start'], [passage, { end: -1 }, 'end'],
     [passage, { text: null }, 'text'], [passage, { cut: 0 }, 'cut'], [passage, { before: undefined }, 'before'],
-    [passage, { after: undefined }, 'after'], [passage, { only: undefined }, 'only'], [passage, { only: { text: true, before: true } }, 'only.after'], [passage, { lost: undefined }, 'lost'],
+    [passage, { after: undefined }, 'after'], [passage, { only: undefined }, 'only'], [passage, { only: { text: true, before: true } }, 'only.after'],
+    [passage, { only: { text: true, before: true, after: true } }, 'only.both'], [passage, { lost: undefined }, 'lost'],
     [part, { kind: 'edge' }, 'kind'], [part, { id: 7 }, 'id'], [part, { text: undefined }, 'text'], [part, { cut: undefined }, 'cut'],
   ] as const) expect(() => parse({ ...anchor, ...patch })).toThrow(`thread draft.anchor.${name}`);
 });

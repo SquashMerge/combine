@@ -6,7 +6,7 @@ mod common;
 use combine_protocol::*;
 use common::{client_detail, control_frame, daemon_detail, decode_client, decode_daemon};
 
-const PASSAGE: &str = r#"{"type":"passage","file":"docs/plan.md","start":41,"end":43,"text":"We wait.","cut":false,"before":"again. ","after":" The cap","only":{"text":true,"before":true,"after":true},"lost":false}"#;
+const PASSAGE: &str = r#"{"type":"passage","file":"docs/plan.md","start":41,"end":43,"text":"We wait.","cut":false,"before":"again. ","after":" The cap","only":{"text":true,"before":true,"after":true,"both":true},"lost":false}"#;
 const PART: &str =
     r#"{"type":"part","kind":"group","id":"B","text":"Retry?","cut":true,"lost":false}"#;
 const NEW: &str = r#"{"type":"save_panel_draft","request":7,"space":"/work","panel":"plan","id":null,"anchor":ANCHOR,"text":"Why?","key":"0123456789abcdef0123456789abcdef"}"#;
@@ -25,6 +25,7 @@ fn passage() -> Anchor {
             text: true,
             before: true,
             after: true,
+            both: true,
         },
         lost: false,
     })
@@ -98,7 +99,7 @@ fn an_anchor_names_every_field_of_its_kind() {
                 (r#""before":"again. ","#, "before"),
                 (r#""after":" The cap","#, "after"),
                 (
-                    r#""only":{"text":true,"before":true,"after":true},"#,
+                    r#""only":{"text":true,"before":true,"after":true,"both":true},"#,
                     "only",
                 ),
                 (r#","lost":false"#, "lost"),
@@ -141,7 +142,7 @@ fn a_field_of_another_kind_is_ignored() {
         ),
         (
             PART,
-            r#""start":1,"end":2,"file":null,"only":{"text":false,"before":false,"after":false},"subject":null,"#,
+            r#""start":1,"end":2,"file":null,"only":{"text":false,"before":false,"after":false,"both":false},"subject":null,"#,
             part(),
         ),
     ] {

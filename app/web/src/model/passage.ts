@@ -132,14 +132,15 @@ export function passageAt(note: DrawnNote, from: number, to: number): PassageAnc
   // No character is more than two units long.
   const before = [...text.slice(Math.max(0, start - 2 * NEIGHBOUR_CHARACTERS), start)].slice(-NEIGHBOUR_CHARACTERS);
   const after = [...text.slice(end, end + 2 * NEIGHBOUR_CHARACTERS)].slice(0, NEIGHBOUR_CHARACTERS);
+  const words = { text: kept, cut: kept.length < all.length, before: before.join(''), after: after.join('') };
   return {
-    type: 'passage', file, start: first, end: last, text: kept, cut: kept.length < all.length,
-    before: before.join(''), after: after.join(''), lost: false,
+    type: 'passage', file, start: first, end: last, ...words, lost: false,
     only: {
       text: once(text, kept),
-      before: once(text, before.join('') + kept),
+      before: once(text, words.before + kept),
       // What follows one kept only by its start doesn't touch it.
-      after: once(text, kept.length < all.length ? kept : kept + after.join('')),
+      after: once(text, words.cut ? kept : kept + words.after),
+      both: single(between(words, text)) !== undefined,
     },
   };
 }
@@ -147,7 +148,9 @@ export function passageAt(note: DrawnNote, from: number, to: number): PassageAnc
 const tells = (neighbour: string): boolean => [...neighbour].length >= TELLING_CHARACTERS;
 
 /** The places where the passage has both its neighbours. An empty one is an end of the document. */
-function* between({ text, before, after, cut }: PassageAnchor, all: string): Generator<number> {
+function* between(
+  { text, before, after, cut }: Pick<PassageAnchor, 'text' | 'before' | 'after' | 'cut'>, all: string,
+): Generator<number> {
   const whole = before + text + (cut ? '' : after);
   const [first, last] = [before === '', !cut && after === ''];
   if (first ? !all.startsWith(whole) : last && !all.endsWith(whole)) return;
