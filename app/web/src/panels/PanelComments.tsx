@@ -9,7 +9,7 @@ import type { CardAction } from '../renderers/view/diffComments';
 import { CommentBody } from '../renderers/view/CommentBody';
 import { DiagramDrawing, type PickedPart } from './diagramParts';
 import { MarkdownDrawing } from './drawing';
-import { offsetOf } from './findInText';
+import { offsetOf, rangeOf } from './findInText';
 import { tint } from './highlights';
 import { focusFallback, ownerOf, Quote } from './RequestThread';
 import type { DrawnAnchor, PassageComments, PlacedComment } from './usePassageComments';
@@ -21,8 +21,6 @@ const MARK = 20;
 const GAP = 4;
 /** The least room a card is put into beside its passage. Below that it covers the passage. */
 const CARD_MIN = 120;
-/** The height of the button that opens the box. */
-const ADD = 28;
 /** How long a card's buttons take no click after something else moved them. */
 const SETTLE_MS = 500;
 /** How long after a press the card's next change is taken for its answer. */
@@ -410,18 +408,69 @@ interface PickProps<D> {
   pick: NonNullable<PassageComments['pick']>;
 }
 
-/** The button that opens the box: its right edge at `right`, and all of it on the page. */
-function AddButton({ button, layer, top, right, away = false, onPress }: {
+/** What the button that opens the box is for, in the page's coordinates. */
+interface Aim {
+  /** Around all that is picked. */
+  top: number;
+  bottom: number;
+  /** Its first character's left edge and its last one's right edge. */
+  left: number;
+  right: number;
+  /** The part of the page that is in view. */
+  view: { top: number; bottom: number };
+  /** Where the pointer picked it. */
+  pointer: Point | null;
+}
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+interface AddSize {
+  width: number;
+  height: number;
+  pageWidth: number;
+  pageHeight: number;
+}
+
+function aimAt(box: DOMRect, left: number, right: number, page: DOMRect, scroller: HTMLElement, pointer: Point | null): Aim {
+  const top = scroller.getBoundingClientRect().top - page.top;
+  return {
+    top: box.top - page.top, bottom: box.bottom - page.top, left: left - page.left, right: right - page.left,
+    view: { top, bottom: top + scroller.clientHeight }, pointer,
+  };
+}
+
+/**
+ * Under what is picked, or above it when only that is in view, so never over it. `over` is for a picked
+ * part that fills the view: the button is at the view's end then. It is beside the pointer, never under
+ * it, as the next click there is meant for what is picked.
+ */
+function placeAdd({ top, bottom, left, right, view, pointer }: Aim, { width, height, pageWidth, pageHeight }: AddSize, over: boolean) {
+  const [under, above] = [bottom + GAP, top - GAP - height];
+  const inView = (y: number) => y >= Math.max(0, view.top) && y + height <= Math.min(pageHeight, view.bottom);
+  const y = inView(under) ? under : inView(above) ? above : over ? view.bottom - GAP - height : under;
+  const last = Math.max(0, pageWidth - width);
+  let x = Math.max(0, Math.min(y === above ? left : right - width, last));
+  if (pointer !== null && pointer.y > y - GAP && pointer.y < y + height + GAP && pointer.x > x - GAP && pointer.x < x + width + GAP) {
+    x = pointer.x - 2 * GAP - width >= 0 ? pointer.x - 2 * GAP - width : Math.min(pointer.x + 2 * GAP, last);
+  }
+  return { top: Math.max(0, Math.min(y, pageHeight - height)), left: x };
+}
+
+/** The button that opens the box. */
+function AddButton({ button, layer, aim, over = false, away = false, onPress }: {
   button?: RefObject<HTMLButtonElement | null>;
   layer: RefObject<HTMLElement | null>;
-  top: number;
-  right: number;
+  aim: Aim;
+  over?: boolean;
   away?: boolean;
   onPress: () => void;
 }) {
   const own = useRef<HTMLButtonElement>(null);
   const ref = button ?? own;
-  const [size, setSize] = useState({ width: 0, height: 0, pageWidth: 0, pageHeight: 0 });
+  const [size, setSize] = useState<AddSize>({ width: 0, height: 0, pageWidth: 0, pageHeight: 0 });
   useLayoutEffect(() => {
     if (ref.current === null || layer.current === null) return;
     const next = {
@@ -429,20 +478,19 @@ function AddButton({ button, layer, top, right, away = false, onPress }: {
       pageWidth: layer.current.offsetWidth, pageHeight: layer.current.offsetHeight,
     };
     setSize((now) => (JSON.stringify(now) === JSON.stringify(next) ? now : next));
-  }, [layer, ref, right, top]);
+  }, [aim, layer, ref]);
   return (
     <button
       ref={ref}
       type="button"
       className="panel-comments-add"
       data-away={away ? '' : undefined}
-      style={{
-        top: Math.max(0, Math.min(top, size.pageHeight - size.height)),
-        left: Math.max(0, Math.min(right - size.width, size.pageWidth - size.width)),
-      }}
+      style={placeAdd(aim, size, over)}
       // The selection stays, and the focus where it is.
       onMouseDown={(event) => event.preventDefault()}
-      onClick={() => {
+      onClick={(event) => {
+        // The rest of a double or triple click on what is picked.
+        if (event.detail > 1) return;
         ignoreDoubleClick();
         onPress();
       }}
@@ -455,8 +503,7 @@ function AddButton({ button, layer, top, right, away = false, onPress }: {
 interface Selected {
   start: number;
   end: number;
-  top: number;
-  right: number;
+  aim: Aim;
 }
 
 /**
@@ -478,6 +525,8 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
   const button = useRef<HTMLButtonElement>(null);
   /** The pointer is down: the selection is still being made. */
   const pressing = useRef(false);
+  /** Where in the page the pointer was let go. A key that changes the selection forgets it. */
+  const pointer = useRef<Point | null>(null);
   const read = useCallback((): Selected | null => {
     const selection = document.getSelection();
     if (pressing.current || selection === null || selection.rangeCount === 0 || selection.isCollapsed) return null;
@@ -489,10 +538,14 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
     const [start, end] = trimmed(drawn.text, offsetOf(text, range.startContainer, range.startOffset),
       past ? drawn.text.length : offsetOf(text, range.endContainer, range.endOffset));
     const page = layer.current?.getBoundingClientRect();
-    if (start >= end || page === undefined) return null;
-    const at = drawing.character(end - 1)?.getBoundingClientRect();
-    return at === undefined ? null : { start, end, top: at.bottom - page.top + GAP, right: at.right - page.left };
-  }, [drawing, layer]);
+    const around = scroller.current;
+    if (start >= end || page === undefined || around === null) return null;
+    const [first, last] = [start, end - 1].map((at) => drawing.character(at)?.getBoundingClientRect());
+    // All of it: beside the last cell of a row, another one can go on further down.
+    const box = rangeOf(text, start, end).getBoundingClientRect();
+    return first === undefined || last === undefined ? null
+      : { start, end, aim: aimAt(box, first.left, last.right, page, around, pointer.current) };
+  }, [drawing, layer, scroller]);
   const update = useCallback(() => {
     const next = read();
     setSelected((now) => (JSON.stringify(now) === JSON.stringify(next) ? now : next));
@@ -505,25 +558,31 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
       if (button.current?.contains(target as Node) === true) return;
       pressing.current = true;
     };
-    const up = () => {
+    const up = (event: Event) => {
       if (!pressing.current) return;
       pressing.current = false;
+      const page = layer.current?.getBoundingClientRect();
+      pointer.current = event instanceof MouseEvent && page !== undefined
+        ? { x: event.clientX - page.left, y: event.clientY - page.top } : null;
       // A click in the selection clears it after this event.
       setTimeout(update, 0);
     };
+    const key = () => { pointer.current = null; };
     document.addEventListener('selectionchange', update);
+    window.addEventListener('keydown', key, true);
     window.addEventListener('mousedown', down, true);
     window.addEventListener('mouseup', up, true);
     window.addEventListener('dragend', up, true);
     window.addEventListener('blur', up);
     return () => {
       document.removeEventListener('selectionchange', update);
+      window.removeEventListener('keydown', key, true);
       window.removeEventListener('mousedown', down, true);
       window.removeEventListener('mouseup', up, true);
       window.removeEventListener('dragend', up, true);
       window.removeEventListener('blur', up);
     };
-  }, [update]);
+  }, [layer, update]);
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined' || scroller.current === null) return undefined;
     const resized = new ResizeObserver(update);
@@ -553,14 +612,16 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
     document.getSelection()?.removeAllRanges();
     setSelected(null);
   };
-  return <AddButton button={button} layer={layer} top={selected.top} right={selected.right} away={extending} onPress={press} />;
+  return <AddButton button={button} layer={layer} aim={selected.aim} away={extending} onPress={press} />;
 }
 
 /** Outlines the part of a diagram under the pointer, and has the button beside the one that was clicked. */
 function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing>) {
   const [over, setOver] = useState<PickedPart | null>(null);
   const [picked, setPicked] = useState<PickedPart | null>(null);
-  const [drawn, setDrawn] = useState<{ outlines: readonly Outline[]; button: { top: number; right: number } | null }>({ outlines: [], button: null });
+  const button = useRef<HTMLButtonElement>(null);
+  const pointer = useRef<Point | null>(null);
+  const [drawn, setDrawn] = useState<{ outlines: readonly Outline[]; button: Aim | null }>({ outlines: [], button: null });
   const update = useCallback(() => {
     const page = layer.current?.getBoundingClientRect();
     const around = scroller.current;
@@ -568,11 +629,7 @@ function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing
     const [at, under] = [picked, over].map((part) => (part === null ? null : drawing.boxOf(part)));
     const next = {
       outlines: [...(under == null ? [] : [outline(under, page, 'over')]), ...(at == null ? [] : [outline(at, page, 'picked')])],
-      // Of a group that goes on under the view, at the view's end.
-      button: at == null ? null : {
-        top: Math.min(at.bottom + GAP, around.getBoundingClientRect().top + around.clientHeight - GAP - ADD) - page.top,
-        right: at.right - page.left,
-      },
+      button: at == null ? null : aimAt(at, at.left, at.right, page, around, pointer.current),
     };
     setDrawn((now) => (JSON.stringify(now) === JSON.stringify(next) ? now : next));
   }, [drawing, layer, over, picked, scroller]);
@@ -589,9 +646,12 @@ function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing
     const { root } = drawing;
     const point = ({ target }: Event) => setOver(drawing.partAt(target));
     const leave = () => setOver(null);
-    const click = ({ target }: Event) => {
+    const click = (event: Event) => {
+      const { target, clientX, clientY } = event as MouseEvent;
       // The end of a selection of a label's text.
       if (document.getSelection()?.isCollapsed === false) return;
+      const page = layer.current?.getBoundingClientRect();
+      pointer.current = page === undefined ? null : { x: clientX - page.left, y: clientY - page.top };
       setPicked(drawing.partAt(target));
     };
     root.addEventListener('mouseover', point);
@@ -602,11 +662,11 @@ function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing
       root.removeEventListener('mouseleave', leave);
       root.removeEventListener('click', click);
     };
-  }, [drawing]);
+  }, [drawing, layer]);
   useEffect(() => {
     if (picked === null) return undefined;
     const elsewhere = ({ target }: Event) => {
-      if (target instanceof Node && (drawing.root.contains(target) || layer.current?.contains(target) === true)) return;
+      if (target instanceof Node && (drawing.root.contains(target) || button.current?.contains(target) === true)) return;
       setPicked(null);
     };
     // After a click in the diagram the focus is nowhere.
@@ -621,13 +681,13 @@ function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing
       document.removeEventListener('mousedown', elsewhere, true);
       window.removeEventListener('keydown', escape);
     };
-  }, [drawing, layer, picked]);
+  }, [drawing, picked]);
 
   return (
     <>
       <Outlines of={drawn.outlines} />
       {picked !== null && drawn.button !== null && (
-        <AddButton layer={layer} {...drawn.button} onPress={() => {
+        <AddButton button={button} layer={layer} aim={drawn.button} over onPress={() => {
           pick(drawing.anchor(picked), 'pointer');
           setPicked(null);
         }} />

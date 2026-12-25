@@ -192,6 +192,10 @@ it('reads comments on a passage and on a part of a diagram', () => {
   const [passage, part] = contract.panelThreadDrawnAnchors as [Record<string, unknown>, Record<string, unknown>];
   expect(parse(passage)).toEqual(passage);
   expect(parse({ ...passage, file: 'docs/plan.md' })).toEqual({ ...passage, file: 'docs/plan.md' });
+  for (const flag of ['text', 'before', 'after', 'both']) {
+    const only = { text: true, before: true, after: true, both: true, [flag]: false };
+    expect(parse({ ...passage, only })).toEqual({ ...passage, only });
+  }
   expect(parse(part)).toEqual(part);
   expect(parse({ ...part, kind: 'group' })).toEqual({ ...part, kind: 'group' });
   for (const [anchor, patch, name] of [

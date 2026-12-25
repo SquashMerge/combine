@@ -15,9 +15,11 @@
 /*
  * The marks have a margin of their own. It is there without marks too, so that one moves no text. Its
  * outer 16 px are the overlay scrollbar's, which lies there while the user scrolls and takes the click.
+ * Below, there is room for the Comment button under the last line.
  */
 .view-panel-page[data-comments] {
   padding-right: 48px;
+  padding-bottom: 24px;
 }
 
 .panel-comments-mark {

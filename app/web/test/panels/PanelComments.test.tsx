@@ -76,8 +76,8 @@ beforeEach(() => {
     return at < 0 ? rect(0, TOP - scrollTop, 500, pageHeight()) : rect(0, TOP + at * LINE - scrollTop, 500, LINE);
   });
   Range.prototype.getBoundingClientRect = function (this: Range) {
-    const at = rows().indexOf(this.startContainer.parentElement!.closest('p, h1, li, pre, tr')!);
-    return rect(this.startOffset * 10, TOP + at * LINE - scrollTop, this.toString().length * 10, LINE);
+    const [at, end] = [this.startContainer, this.endContainer].map((node) => rows().indexOf(node.parentElement!.closest('p, h1, li, pre, tr')!)) as [number, number];
+    return rect(this.startOffset * 10, TOP + at * LINE - scrollTop, this.toString().length * 10, (end - at + 1) * LINE);
   };
 });
 afterEach(() => {
@@ -208,6 +208,44 @@ describe('18, 20: the button on a selection', () => {
     expect(add()!.hasAttribute('data-away')).toBe(true);
     fireEvent.keyUp(document.body, { key: 'Shift', shiftKey: false });
     expect(add()!.hasAttribute('data-away')).toBe(false);
+  });
+
+  it('is under what is selected, above it when only that is in view, and beside the pointer', async () => {
+    const app = await mount();
+    const section = app.panel.section();
+    const at = () => [add()!.style.top, add()!.style.left];
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) { return this.matches('.panel-comments-add') ? 80 : 500; });
+    const pick = (words: string, x: number, y: number) => {
+      fireEvent.mouseDown(section, { detail: 1 });
+      select(text(words), 0, text(words), words.length);
+      fireEvent.mouseUp(section, { clientX: x, clientY: y });
+      return vi.waitFor(() => expect(add()).not.toBeNull());
+    };
+    const words = 'Filler 5.';
+    const row = rows().findIndex((each) => each.textContent!.startsWith(words));
+    scrollTop = 100;
+    await pick(words, 200, TOP + 5);
+    expect(at()).toEqual([`${(row + 1) * LINE + 4}px`, '10px']);
+    // The line at the view's end.
+    scrollTop = (row + 1) * LINE - VIEW;
+    await pick(words, 200, TOP + 5);
+    expect(at()).toEqual([`${row * LINE - 4 - 28}px`, '0px']);
+    // The pointer is where the button would be, with no room on its left.
+    await pick(words, 40, TOP + VIEW - LINE - 20);
+    expect(at()).toEqual([`${row * LINE - 4 - 28}px`, '48px']);
+    // A key that changes the selection forgets the pointer.
+    fireEvent.keyDown(section, { key: 'ArrowRight' });
+    select(text(words), 0, text(words), 5);
+    expect(at()[1]).toBe('0px');
+  });
+
+  it('takes no click that ends a triple click', async () => {
+    const app = await mount();
+    select(text('One'), 4, text('One'), 7);
+    click(add()!, 3);
+    expect(app.entry().open).toBe(false);
+    click(add()!);
+    expect(app.entry().open).toBe(true);
   });
 
   it('acts once for a double click, whose second half reaches nothing', async () => {
@@ -374,6 +412,18 @@ describe('comments on a diagram', () => {
     await diagram();
     click(part('S').querySelector('rect')!);
     expect(add()!.style.top).toBe(`${VIEW - 28 - 4}px`);
+  });
+
+  it('31: a press on a comment’s mark lets the picked part go', async () => {
+    const app = await diagram();
+    await app.push([sent('1', 'working', node('B', 'Two'))]);
+    click(part('A').querySelector('rect')!);
+    expect(add()).not.toBeNull();
+    fireEvent.mouseDown(add()!);
+    expect(add()).not.toBeNull();
+    fireEvent.mouseDown(marks()[0]!);
+    click(marks()[0]!);
+    expect([add(), card() === null]).toEqual([null, false]);
   });
 
   it('32: a comment has an outline and a mark, and its card says what its part is called now', async () => {
