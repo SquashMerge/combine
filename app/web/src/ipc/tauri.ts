@@ -89,7 +89,7 @@ export function createTauriOpenUrlPort(): OpenUrlPort {
       try {
         await invoke(OPEN_URL_COMMAND, { url });
       } catch {
-        // Refused or failed: the link stays inert.
+        return false;
       }
     },
   };

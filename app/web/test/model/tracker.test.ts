@@ -183,8 +183,8 @@ describe('when an item can start', () => {
   it('says who finished an item', () => {
     const done = (patch: Partial<TrackerItem>) => rowIn(hostWith([item('1', { status: 'done', ...patch })])).doneBy;
     expect(done({ doneBy: 'user' })).toBe('Done by you');
-    expect(done({ doneBy: 'agent' })).toBe('Done by codex');
-    expect(done({ doneBy: 'agent', owner: null })).toBe('Done by the agent');
+    // Its owner is there, but another agent of the space may have finished it.
+    expect(done({ doneBy: 'agent' })).toBe('Done by an agent');
     expect(rowIn(hostWith([item('1')])).doneBy).toBeNull();
   });
 });

@@ -28,7 +28,7 @@ describe('createTauriOpenUrlPort', () => {
     expect(calls).toEqual([{ cmd: OPEN_URL_COMMAND, args: { url: 'https://example.com/a' } }]);
   });
 
-  it('resolves silently when the command rejects', async () => {
+  it('resolves false, silently, when the command rejects', async () => {
     const spies = [
       vi.spyOn(console, 'error').mockImplementation(() => undefined),
       vi.spyOn(console, 'warn').mockImplementation(() => undefined),
@@ -40,7 +40,7 @@ describe('createTauriOpenUrlPort', () => {
       },
       { shouldMockEvents: true },
     );
-    await expect(createTauriOpenUrlPort().openUrl('file:///etc/passwd')).resolves.toBeUndefined();
+    await expect(createTauriOpenUrlPort().openUrl('file:///etc/passwd')).resolves.toBe(false);
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
   });
 });

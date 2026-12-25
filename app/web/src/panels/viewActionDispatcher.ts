@@ -25,12 +25,12 @@ export interface ViewActionContext {
   pluginEmit?(topic: string, payloadJson: string): void | Promise<void>;
 }
 
-type EffectResult = void | SelectionIntakeResult | Promise<void | SelectionIntakeResult | RefreshResult>;
+type EffectResult = void | false | SelectionIntakeResult | Promise<void | false | SelectionIntakeResult | RefreshResult>;
 
 function silently(run: () => EffectResult): void {
   try {
     const result = run();
-    if (result !== undefined && typeof result !== 'string') {
+    if (typeof result === 'object') {
       void result.catch(() => undefined);
     }
   } catch {

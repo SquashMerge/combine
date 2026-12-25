@@ -59,14 +59,14 @@ export interface TrackerRow {
 }
 
 export interface TrackerView {
-  /** How many items wait for the user. */
+  /** How many items wait for the user, on the hosts that are there: the Dock counts the same. */
   waiting: number;
   /** Without the empty ones. */
   groups: { status: ItemStatus; label: string; rows: TrackerRow[] }[];
 }
 
-/** When the app first saw a terminal's agent idle, if it is. */
-export type IdleSince = (host: HostView, terminal: TermId) => number | undefined;
+/** Since when a terminal's agent is idle for this item's Start, as the app saw it; `undefined` if it isn't. */
+export type IdleSince = (host: HostView, terminal: TermId, item: TrackerItem) => number | undefined;
 
 function listed(host: HostView, id: TermId | undefined): { space: SpaceKey; terminal: TerminalSummary } | null {
   for (const space of host.spaces) {
@@ -153,7 +153,7 @@ function startedView(
   const request = thread?.requests.filter(isUnfinished).at(-1);
   if (item.status !== 'todo' || thread === null || request === undefined) return null;
   const terminals = host.spaces.flatMap((space) => space.terminals).map((terminal) => {
-    const since = idleSince(host, terminal.id);
+    const since = idleSince(host, terminal.id, item);
     return since === undefined ? terminal : { ...terminal, idleSinceMs: since };
   });
   const { label, note, spinner, disabled, buttons } = requestView(request, thread, terminals, nowMs, offline);
@@ -170,10 +170,9 @@ function startedView(
   };
 }
 
-function doneByText({ status, doneBy, owner }: TrackerItem): string | null {
-  if (status !== 'done') return null;
-  return doneBy === 'user' ? 'Done by you' : `Done by ${appName(owner, 'the agent')}`;
-}
+/** Any agent of the space may finish an item, so the owner isn't named. */
+const doneByText = ({ status, doneBy }: TrackerItem): string | null =>
+  status !== 'done' ? null : doneBy === 'user' ? 'Done by you' : 'Done by an agent';
 
 function rowOf(host: HostView, hostId: HostId, item: TrackerItem, several: boolean, nowMs: number, idleSince: IdleSince): TrackerRow {
   const session = actionSessionOf(host);
@@ -219,7 +218,7 @@ export function trackerView(
   rows.sort((a, b) => a.item.statusMs - b.item.statusMs);
   const groups = GROUPS.map((group) => ({ ...group, rows: rows.filter((row) => row.item.status === group.status) }));
   return {
-    waiting: rows.filter((row) => row.item.status === 'waiting_on_operator').length,
+    waiting: rows.filter((row) => row.offline === null && row.item.status === 'waiting_on_operator').length,
     groups: groups.filter((group) => group.rows.length > 0),
   };
 }

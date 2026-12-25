@@ -179,8 +179,8 @@ export interface QuitPort {
 }
 
 export interface OpenUrlPort {
-  /** Asks the shell to open the URL in the system browser. Never rejects; a refusal is a no-op. */
-  openUrl(url: string): Promise<void>;
+  /** Asks the shell to open the URL in the system browser. Never rejects; resolves `false` when it wasn't opened. */
+  openUrl(url: string): Promise<false | void>;
 }
 
 export interface PanelPort {

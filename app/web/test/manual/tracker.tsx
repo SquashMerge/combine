@@ -1,0 +1,185 @@
+/**
+ * Draws the rail with the Tracker in a real layout engine. `tracker.html` checks what jsdom can't show:
+ * that an item that arrives, changes or goes leaves the row under the pointer, the one with the focus
+ * and the one being read where they are, that a list too long scrolls inside its 40% with Settings in
+ * sight, and that the rows of the spaces don't move. `tracker.html?scene=many` and the other names in
+ * `SCENES` draw one state to look at, with `&light` in the light theme and `&width=420` for the rail's
+ * width. All items are made up.
+ */
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import '../../src/shell/fonts';
+import '../../src/shell/tokens.css';
+import '../../src/shell/shell.css';
+import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
+import type { HostView, TrackerItem } from '../../src/model/hosts';
+import { resolveLook } from '../../src/model/look';
+import { applyLookToRoot } from '../../src/shell/applyLook';
+import { SpaceRail } from '../../src/shell/SpaceRail';
+import { TrackerSection } from '../../src/shell/TrackerSection';
+import { MemoryHostsPort } from '../support/memoryHostsPort';
+import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
+import { HOST_A, HOST_B, agent, space, terminal } from '../support/snapshots';
+import { AGENT, MINUTE, NOW, OWNER, WIDGETS, item, startOf, trackerHost } from '../support/trackerItems';
+
+const QUERY = new URLSearchParams(location.search);
+const LONG = 'Decide whether the retry change goes in before the release, or waits until the loader tests that fail now and then have been split and run twenty times';
+const PULL = [{ url: 'https://github.com/example/widgets/pull/412' }];
+const DETAIL = 'The retry now waits **twice as long**, up to a minute.\n\n- `loader.ts` has the change\n- the tests pass\n\n[The run](https://example.com/run) has the numbers.';
+const claude = { ...OWNER, app: 'Claude' };
+const TERMINALS = [
+  terminal(AGENT, 'Claude', 'claude', 'running', agent('idle')),
+  terminal('term-9', 'build', 'make watch', 'running'),
+];
+const SPACES = [space(HOST_A, WIDGETS, TERMINALS), ...['gadgets', 'site', 'tools'].map((name) => space(HOST_A, `/src/${name}`))];
+
+const ONE = [item(1, { title: 'Review the retry change before I merge', links: PULL, owner: claude, detail: DETAIL })];
+const todo = (id: number, patch: Partial<TrackerItem> = {}) => item(id, { status: 'todo', title: `Split the loader tests, part ${id}`, owner: claude, ...patch });
+const MANY = [
+  ...ONE,
+  ...Array.from({ length: 6 }, (_, n) => item(n + 2, { title: `Pick a name for setting ${n + 1}`, owner: claude, checkedMs: NOW - (n + 1) * 40 * MINUTE })),
+  todo(20), todo(21),
+  item(30, { status: 'in_progress', owner: claude }), item(31, { status: 'blocked', owner: claude }),
+  item(32, { status: 'done', doneBy: 'user', owner: claude }),
+];
+const SCENES: Record<string, { items: TrackerItem[]; patch?: Partial<HostView>; hosts?: boolean; open?: string[]; fail?: string }> = {
+  empty: { items: [] },
+  one: { items: ONE },
+  open: { items: ONE, open: [ONE[0]!.title] },
+  many: { items: MANY },
+  hosts: { items: MANY.slice(0, 2), hosts: true },
+  long: { items: [item(1, { title: LONG, owner: claude, links: [...PULL, { url: `https://${'long-'.repeat(11)}name.example.com/a` }] }), todo(2, { title: 'x'.repeat(120) })] },
+  gone: { items: [
+    todo(1, { owner: { ...claude, presence: 'gone' } }), todo(2, { owner: { ...claude, presence: 'other_program' } }),
+    todo(3, { owner: null, space: '/src/removed' }),
+  ] },
+  start: { items: [
+    todo(1), todo(2, { start: startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) }),
+    todo(3, { start: startOf({ messages: [{ from: 'user', text: 'Start', atMs: NOW, queuedMs: NOW, delivery: 'unsure' }] }, { agent: { terminal: AGENT, app: 'Claude' } }) }),
+  ] },
+  refused: { items: [todo(1)], fail: 'Claude is waiting for an answer in its terminal' },
+  offline: { items: [...ONE, todo(2), todo(3, { start: startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) })],
+    patch: { connection: { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } } },
+  done: { items: [item(1, { status: 'done', doneBy: 'user', owner: claude }), item(2, { status: 'done', doneBy: 'agent', owner: claude })], open: ['Done'] },
+};
+
+const root = createRoot(document.getElementById('root')!);
+const actions = new MemoryTerminalActionPort();
+const pages = new MemoryOpenUrlPort();
+const hostsPort = new MemoryHostsPort({ revision: '0' as never, config: { path: '/cfg/hosts.json', error: null }, hosts: [] });
+const none = () => {};
+
+function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false): void {
+  const hosts = [trackerHost(items, { spaces: SPACES, ...patch })];
+  if (more) hosts.push({ ...trackerHost([item(1, { title: 'Say which release this goes in', owner: claude })]), name: 'studio', hostId: HOST_B });
+  flushSync(() => root.render(
+    <div className="shell">
+      <SpaceRail
+        snapshot={{ revision: '1' as never, config: { path: '/cfg/hosts.json', error: null }, hosts }}
+        selected={SPACES[0]!.key} port={hostsPort} onSelect={none} onSelectTerminal={none} onToggleAllSpaces={none} onOpenSettings={none}
+        tracker={(
+          <TrackerSection hosts={hosts} port={actions} openUrlPort={pages} onShowTerminal={none} onShowSpace={none} now={() => NOW} />
+        )}
+      />
+    </div>,
+  ));
+}
+
+const settle = () => new Promise<void>((done) => { setTimeout(done, 150); });
+const button = (name: string): HTMLElement => [...document.querySelectorAll<HTMLElement>('.tracker button')].find((one) => one.textContent!.startsWith(name) || one.textContent!.includes(` (`) && one.textContent!.includes(name))!;
+const row = (title: string) => button(title).closest('li')!;
+const y = (element: Element) => Math.round(element.getBoundingClientRect().top * 10) / 10;
+const body = () => document.querySelector<HTMLElement>('.tracker-body')!;
+const over = (element: Element) => element.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+const leave = () => document.querySelector('.tracker-groups')!.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+
+async function checks(): Promise<void> {
+  const results: { name: string; pass: boolean; measured: unknown }[] = [];
+  const same = (name: string, was: number, is: number) => results.push({ name, pass: Math.abs(was - is) < 0.6, measured: { was, is } });
+  const add = (name: string, pass: boolean, measured: unknown) => results.push({ name, pass, measured });
+  const plain = (id: number, patch: Partial<TrackerItem> = {}) => item(id, { title: `Item ${id}`, owner: claude, ...patch });
+  const base = [plain(1), plain(2), plain(10, { status: 'todo' })];
+
+  draw([]);
+  const spaceRow = document.querySelector('.space-button')!;
+  const spaceAt = y(spaceRow);
+  draw(base);
+  same('the first items move no space row', spaceAt, y(spaceRow));
+
+  for (const [name, target] of [['above', 'Item 1'], ['in the middle', 'Item 2'], ['below', 'Item 10']] as const) {
+    draw([]); draw(base);
+    over(row(target).querySelector('.tracker-actions')!);
+    const at = y(row(target));
+    draw([...base, plain(3)]);
+    same(`an item that arrives, pointer on the row ${name}`, at, y(row(target)));
+    if (target !== 'Item 1') {
+      draw([...base.slice(1), plain(3)]);
+      same(`and one that goes above it, pointer on the row ${name}`, at, y(row(target)));
+    }
+    leave();
+    add(`the section has its own height after the pointer left (${name})`, body().style.height === '' && body().style.paddingTop === '', body().style.cssText);
+  }
+
+  draw([]); draw(base);
+  row('Item 10').querySelector<HTMLElement>('[data-act="done"]')!.focus();
+  const focusedAt = y(row('Item 10'));
+  draw([...base, plain(3), plain(4)]);
+  same('items that arrive over the row with the focus', focusedAt, y(row('Item 10')));
+  (document.activeElement as HTMLElement).blur();
+  await settle();
+  add('the section has its own height after the focus left', body().style.height === '', body().style.cssText);
+
+  const long = Array.from({ length: 12 }, (_, n) => plain(n + 1, n === 6 ? { detail: DETAIL } : {}));
+  draw([]); draw(long);
+  button('Item 7').click();
+  await settle();
+  const rail = document.querySelector('nav')!;
+  const section = document.querySelector('.tracker')!;
+  add('at most 40% of the rail', section.clientHeight <= rail.clientHeight * 0.4 + 1 && body().scrollHeight > body().clientHeight, [section.clientHeight, rail.clientHeight]);
+  const settings = document.querySelector('.rail-settings')!.getBoundingClientRect();
+  add('Settings stays in sight', settings.bottom <= innerHeight, settings.bottom);
+  const opened = row('Item 7').getBoundingClientRect();
+  const sight = body().getBoundingClientRect();
+  add('what the user opened is in sight', opened.top >= sight.top - 1 && opened.top < sight.bottom, [opened.top, sight.top]);
+  const reading = y(row('Item 7'));
+  draw(long.slice(2));
+  same('items that go over the one being read', reading, y(row('Item 7')));
+  draw(long.slice(2).map((each) => (each.title === 'Item 3' ? { ...each, title: `Item 3 ${LONG}` } : each)));
+  same('one that grows over the one being read', reading, y(row('Item 7')));
+  draw([...long, plain(40, { status: 'todo' })]);
+  same('and items that come back over it', reading, y(row('Item 7')));
+
+  draw([]); draw(long);
+  body().scrollTop = 0;
+  const third = y(row('Item 3'));
+  over(row('Item 3').querySelector('.tracker-actions')!);
+  row('Item 3').querySelector<HTMLElement>('[data-act="done"]')!.click();
+  await settle();
+  draw([...long.filter((each) => each.title !== 'Item 3'), plain(3, { status: 'done', doneBy: 'user' })]);
+  same('after a press on Done the next row is where it was', third, y(row('Item 4')));
+
+  add('no sideways scroll', body().scrollWidth <= body().clientWidth, [body().scrollWidth, body().clientWidth]);
+  const failed = results.filter(({ pass }) => !pass).length;
+  document.getElementById('result')!.textContent = `${failed === 0 ? 'PASS' : 'FAIL'} ${results.length - failed}/${results.length}\n${JSON.stringify(results, null, 1)}`;
+}
+
+async function scene(name: string): Promise<void> {
+  document.getElementById('result')!.hidden = true;
+  if (QUERY.has('light')) applyLookToRoot(document.documentElement, resolveLook({
+    settings: { ...SETTINGS_DEFAULTS, version: 1, theme: 'paper' }, herdr: null, systemDark: false, isFontAvailable: () => true,
+  }));
+  const chosen = SCENES[name]!;
+  draw(chosen.items, chosen.patch, chosen.hosts);
+  const width = QUERY.get('width');
+  if (width !== null) document.querySelector<HTMLElement>('nav')!.style.cssText = `flex-basis: ${width}px; width: ${width}px`;
+  for (const title of chosen.open ?? []) button(title).click();
+  if (chosen.fail !== undefined) {
+    actions.fail(chosen.fail);
+    document.querySelector<HTMLElement>('[data-act="start"]')!.click();
+  }
+  await settle();
+}
+
+const wanted = QUERY.get('scene');
+void (wanted === null ? checks() : scene(wanted));

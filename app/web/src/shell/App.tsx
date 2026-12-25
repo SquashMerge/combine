@@ -150,6 +150,7 @@ import {
 } from './recordsModalQueue';
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
+import { TrackerSection } from './TrackerSection';
 import {
   type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceNotice,
   DependentEndList, SpaceManagement, SpaceManagementNotice, useShellRecovery,
@@ -3044,6 +3045,17 @@ export function App({
         rails={rails}
         onMoveSpaces={moveSpaces}
         onToggleHost={toggleHost}
+        tracker={terminalActionPort === undefined || openUrlPort === undefined ? undefined : (
+          <TrackerSection
+            hosts={snapshot.hosts}
+            port={terminalActionPort}
+            openUrlPort={openUrlPort}
+            onShowTerminal={openAndView}
+            onShowSpace={selectSpaceFromRail}
+            idleSince={threads?.idleSince}
+            now={now}
+          />
+        )}
         notices={
           <>
             {(spaceManagementPort !== undefined || pluginManagementPort !== undefined) && (

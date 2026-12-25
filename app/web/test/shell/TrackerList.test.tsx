@@ -1,0 +1,383 @@
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import type { HostView, TrackerItem } from '../../src/model/hosts';
+import type { HoldReason } from '../../src/model/panelThreads';
+import { TrackerSection } from '../../src/shell/TrackerSection';
+import { scrollFor } from '../../src/shell/trackerHold';
+import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
+import { HOST_A, HOST_B, agent, space, terminal } from '../support/snapshots';
+import { AGENT, NOW, OWNER, WIDGETS, codex, item, startOf, trackerHost } from '../support/trackerItems';
+
+const DROPPED = { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } as const;
+
+function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
+  const actions = new MemoryTerminalActionPort();
+  const pages = new MemoryOpenUrlPort();
+  const showTerminal = vi.fn();
+  const showSpace = vi.fn();
+  let idleSince: (() => number | undefined) | undefined;
+  const section = (hosts: HostView[], before: ReactNode = null) => (
+    <>{before}<TrackerSection
+      hosts={hosts}
+      port={actions}
+      openUrlPort={pages}
+      onShowTerminal={showTerminal}
+      onShowSpace={showSpace}
+      idleSince={idleSince}
+      now={() => NOW}
+    /></>
+  );
+  const view = render(section([trackerHost(tracker, patch)]));
+  const hosts = (next: HostView[], before?: ReactNode) => view.rerender(section(next, before));
+  return {
+    actions, pages, showTerminal, showSpace, hosts,
+    push: (next: TrackerItem[], over: Partial<HostView> = {}) => hosts([trackerHost(next, over)]),
+    idle: (since: number) => { idleSince = () => since; },
+  };
+}
+
+const tracker = () => screen.queryByRole('region', { name: 'Tracker' });
+const header = () => within(tracker()!).getByRole('button', { name: /^Tracker/ });
+const group = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name} \\(`) });
+const row = (title: string) => screen.getByRole('button', { name: title }).closest('li') as HTMLElement;
+const button = (title: string, name: string | RegExp) => within(row(title)).getByRole('button', { name });
+const titles = () => [...document.querySelectorAll('.tracker-title')].map((title) => title.textContent);
+const off = (element: HTMLElement) => element.getAttribute('aria-disabled') === 'true';
+/** A press by Enter or Space: the button has the focus, and the click has no count. */
+const key = (element: HTMLElement) => {
+  act(() => element.focus());
+  fireEvent.click(element, { detail: 0 });
+};
+const click = (element: HTMLElement) => fireEvent.click(element, { detail: 1 });
+const settle = () => act(async () => {});
+const said = () => screen.getByRole('status').textContent;
+
+describe('it shows when there is something', () => {
+  it('is nothing to see with no items', () => {
+    mount([]);
+    expect(tracker()).toBeNull();
+    expect(document.querySelectorAll('button')).toHaveLength(0);
+  });
+
+  it('has the number of items that wait for the user, and the groups that hold any', () => {
+    mount([item(1), item(2), item(3, { status: 'todo' }), item(4, { status: 'in_progress' })]);
+    expect(header().textContent).toBe('▾Tracker2 waiting for you');
+    const names = [...document.querySelectorAll('h3')].map((heading) => heading.textContent);
+    expect(names).toEqual(['▾Waiting for you (2)', '▾To do (1)', '▸In progress (1)']);
+    expect(titles()).toEqual(['Item 1', 'Item 2', 'Item 3']);
+  });
+
+  it('has no number when none waits, and a closed group of what is done', () => {
+    mount([item(1, { status: 'done', doneBy: 'agent' })]);
+    expect(header().textContent).toBe('▾Tracker');
+    expect(titles()).toEqual([]);
+    click(group('Done'));
+    expect(row('Item 1').textContent).toContain('Done by an agent');
+  });
+
+  it('keeps what the user folded when the items go and others come', () => {
+    const { push } = mount([item(1), item(2, { status: 'blocked' })]);
+    click(group('Waiting for you'));
+    click(group('Blocked'));
+    push([]);
+    expect(tracker()).toBeNull();
+    push([item(3), item(4, { status: 'blocked' })]);
+    expect(titles()).toEqual(['Item 4']);
+    click(header());
+    push([item(3), item(5)]);
+    expect(header().getAttribute('aria-expanded')).toBe('false');
+    expect(document.querySelector<HTMLElement>('.tracker-body')?.hidden).toBe(true);
+  });
+});
+
+describe('detail is safe Markdown', () => {
+  const TITLE = 'Review <b>this</b> & [that](https://example.com)';
+  const DETAIL = 'Two **parts**.\n\n<script>alert(1)</script><img src=x onerror=alert(1)>\n\n[the page](https://example.com/plan) [other](javascript:alert(1))';
+
+  it('shows the title as text and the detail without HTML, its links through the browser', async () => {
+    const { pages } = mount([item(1, { title: TITLE, detail: DETAIL })]);
+    expect(titles()).toEqual([TITLE]);
+    expect(document.querySelector('.tracker-detail')).toBeNull();
+    click(screen.getByRole('button', { name: TITLE }));
+    expect((await screen.findByText('parts')).tagName).toBe('STRONG');
+    const detail = document.querySelector('.tracker-detail')!;
+    expect(detail.querySelector('script, img, b')).toBeNull();
+    for (const link of detail.querySelectorAll('a')) fireEvent.click(link);
+    expect(pages.urls).toEqual(['https://example.com/plan']);
+  });
+
+  it('draws a changed detail anew and stays open, with the old text until then', async () => {
+    const { push } = mount([item(1, { detail: 'first' })]);
+    click(screen.getByRole('button', { name: 'Item 1' }));
+    await screen.findByText('first');
+    push([item(1, { detail: 'second' })]);
+    expect(screen.queryByText('first')).not.toBeNull();
+    await screen.findByText('second');
+    expect(screen.queryByText('first')).toBeNull();
+    click(screen.getByRole('button', { name: 'Item 1' }));
+    expect(document.querySelector('.tracker-detail')).toBeNull();
+  });
+});
+
+describe('start says what happens', () => {
+  const TODO = item(1, { status: 'todo' });
+  const started = (patch: Parameters<typeof startOf>[0], hold: HoldReason | null = 'blocked') => item(1, { status: 'todo', start: startOf(patch, { hold }) });
+
+  it('names the agent terminal shown, once however often it is pressed, and shows no terminal', async () => {
+    const { actions, push, showTerminal, showSpace } = mount([TODO]);
+    actions.defer();
+    const start = button('Item 1', 'Start');
+    key(start);
+    key(start);
+    click(button('Item 1', 'Done'));
+    expect(actions.itemCalls).toEqual([{
+      hostId: HOST_A, item: '1', action: { type: 'start', terminal: AGENT }, expected: { connectionNumber: '1', instance: 'core-a' },
+    }]);
+    expect(off(start)).toBe(true);
+    expect(document.activeElement).toBe(start);
+    actions.resolve();
+    await settle();
+    push([started({})]);
+    expect(within(row('Item 1')).queryByRole('button', { name: 'Start' })).toBeNull();
+    // The button went; the focus is still on the row.
+    expect(document.activeElement).toBe(button('Item 1', 'Item 1'));
+    expect(showTerminal).not.toHaveBeenCalled();
+    expect(showSpace).not.toHaveBeenCalled();
+  });
+
+  it('can be dropped while it waits, and sent again when that is unsure', async () => {
+    const { actions, push } = mount([started({})]);
+    expect(row('Item 1').textContent).toContain('Waiting to send');
+    click(button('Item 1', 'Drop request'));
+    await settle();
+    push([started({
+      messages: [{ from: 'user', text: 'Start it', atMs: NOW, queuedMs: NOW, delivery: 'unsure' }],
+    }, null)]);
+    expect(row('Item 1').textContent).toContain('May not have arrived');
+    click(button('Item 1', 'Send again'));
+    await settle();
+    expect(actions.itemCalls.map((call) => call.action)).toEqual([{ type: 'drop_start' }, { type: 'start', terminal: AGENT }]);
+  });
+
+  it('says why it was refused, in the row, until the next press', async () => {
+    const { actions } = mount([TODO]);
+    actions.fail('codex is waiting for an answer in its terminal');
+    key(button('Item 1', 'Start'));
+    await settle();
+    expect(within(row('Item 1')).getByRole('alert').textContent).toBe('codex is waiting for an answer in its terminal');
+    expect(document.activeElement).toBe(button('Item 1', 'Start'));
+    expect(off(button('Item 1', 'Start'))).toBe(false);
+    actions.defer();
+    click(button('Item 1', 'Start'));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('is off with the host, and keeps saying how it stood', () => {
+    const { push } = mount([started({})]);
+    push([started({})], { connection: DROPPED });
+    expect(row('Item 1').textContent).toContain('Waiting to send');
+    expect(off(button('Item 1', /^Drop request/))).toBe(true);
+  });
+
+  it('says there is no answer yet when the agent has been idle since', () => {
+    const typed = started({
+      reached: true, messages: [{ from: 'user', text: 'Start it', atMs: NOW, queuedMs: NOW, delivery: 'sent' }],
+    }, null);
+    const { push, idle } = mount([typed]);
+    expect(row('Item 1').textContent).toContain('Sent to codex');
+    idle(NOW - 31_000);
+    push([typed]);
+    expect(row('Item 1').textContent).toContain('No answer yet');
+  });
+});
+
+describe('the owner is as it is now', () => {
+  const TODO = (presence: 'here' | 'moved' | 'other_program' | 'gone') => item(1, { status: 'todo', owner: { ...OWNER, presence } });
+
+  it.each([
+    ['moved', 'codex moved to another space'],
+    ['other_program', 'codex is gone; another program runs there'],
+    ['gone', 'codex is gone'],
+  ] as const)('an agent that is %s can not be started, and the row says so', (presence, text) => {
+    const { actions } = mount([TODO(presence)]);
+    expect(row('Item 1').textContent).toContain(`widgets · ${text} · 12 min`);
+    const start = button('Item 1', `Start: ${text}`);
+    expect(off(start)).toBe(true);
+    expect(start.title).toBe(text);
+    click(start);
+    expect(actions.itemCalls).toEqual([]);
+    expect(off(button('Item 1', 'Done'))).toBe(false);
+  });
+
+  it('is off with the reason the agent takes no text now', () => {
+    const refusing = { ...codex, promptRefusal: 'codex takes no text now' };
+    const { push } = mount([TODO('here')]);
+    expect(row('Item 1').textContent).toContain('codex, idle');
+    push([TODO('here')], { spaces: [space(HOST_A, WIDGETS, [{ ...refusing, agent: agent('working') }])] });
+    expect(row('Item 1').textContent).toContain('codex, working');
+    expect(off(button('Item 1', 'Start: codex takes no text now'))).toBe(true);
+  });
+
+  it('names the host when there are more', () => {
+    const { hosts } = mount([]);
+    const other = { ...trackerHost([item(1, { space: '/src/gadgets', owner: null })]), name: 'studio', hostId: HOST_B, spaces: [] };
+    hosts([trackerHost([]), other]);
+    expect(row('Item 1').textContent).toContain('gadgets · studio · agent unknown · 12 min');
+    expect(within(row('Item 1')).queryByRole('button', { name: /gadgets/ })).toBeNull();
+    const line = row('Item 1').querySelector<HTMLElement>('.tracker-line')!;
+    expect(line.title).toContain("This space isn't there any more");
+  });
+});
+
+describe('done moves on', () => {
+  const three = () => [item(1), item(2), item(3)];
+  const done = (id: number) => item(id, { status: 'done', doneBy: 'user', statusMs: NOW });
+
+  it.each([
+    ['first', 1, 'Item 2'],
+    ['middle', 2, 'Item 3'],
+    ['last', 3, 'Item 2'],
+  ])('by key in the %s row it goes to the next one, else the one before', async (_, id, next) => {
+    const { actions, push } = mount(three());
+    key(button(`Item ${id}`, 'Done'));
+    await settle();
+    expect(actions.itemCalls[0]?.action).toEqual({ type: 'done' });
+    push(three().map((each) => (each.id === String(id) ? done(id) : each)));
+    expect(document.activeElement).toBe(button(next, 'Done'));
+    // The key is still down: that is no press of the next row's button.
+    const down = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    document.activeElement!.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+  });
+
+  it('goes to the header from the only row', async () => {
+    const { push } = mount([item(1)]);
+    key(button('Item 1', 'Done'));
+    await settle();
+    push([done(1)]);
+    expect(document.activeElement).toBe(header());
+  });
+
+  it('takes no focus after a press with the pointer', async () => {
+    const { push } = mount(three());
+    click(button('Item 1', 'Done'));
+    await settle();
+    push([done(1), item(2), item(3)]);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('leaves the focus where the user has put it since', async () => {
+    const { push } = mount(three());
+    render(<input aria-label="elsewhere" />);
+    key(button('Item 1', 'Done'));
+    await settle();
+    act(() => screen.getByLabelText('elsewhere').focus());
+    push([done(1), item(2), item(3)]);
+    expect(document.activeElement).toBe(screen.getByLabelText('elsewhere'));
+  });
+
+  it('leaves the focus with a box that opens in the same moment', async () => {
+    const { hosts } = mount(three());
+    key(button('Item 1', 'Done'));
+    await settle();
+    hosts([trackerHost([done(1), item(2), item(3)])], <input aria-label="box" autoFocus />);
+    expect(document.activeElement).toBe(screen.getByLabelText('box'));
+  });
+
+  it('never puts the focus on another item\'s button when an agent closed this one', () => {
+    const { push } = mount(three());
+    act(() => button('Item 1', 'Done').focus());
+    push([item(2), item(3)]);
+    expect(document.activeElement).toBe(header());
+  });
+
+  it('keeps the row and says why when it is refused', async () => {
+    const { actions, push } = mount(three());
+    actions.fail('the item is gone');
+    key(button('Item 2', 'Done'));
+    await settle();
+    expect(within(row('Item 2')).getByRole('alert').textContent).toBe('the item is gone');
+    expect(document.activeElement).toBe(button('Item 2', 'Done'));
+    // It is no longer on its way out, so what an agent does later moves the focus to no other Done.
+    push([item(1), item(3)]);
+    expect(document.activeElement).toBe(header());
+  });
+});
+
+it('reopen puts it back, or says why not', async () => {
+  const { actions, push } = mount([item(1, { status: 'done', doneBy: 'user' })]);
+  click(group('Done'));
+  expect(row('Item 1').textContent).toContain('Done by you');
+  actions.fail('the item is gone');
+  key(button('Item 1', 'Reopen'));
+  await settle();
+  expect(screen.getByRole('alert').textContent).toBe('the item is gone');
+  actions.defer();
+  key(button('Item 1', 'Reopen'));
+  actions.resolve();
+  await settle();
+  expect(actions.itemCalls.map((call) => call.action)).toEqual([{ type: 'reopen' }, { type: 'reopen' }]);
+  push([item(1, { statusMs: NOW })]);
+  expect(titles()).toEqual(['Item 1']);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(document.activeElement).toBe(header());
+});
+
+it('an offline host has its rows dimmed and their buttons off', () => {
+  const { actions, pages } = mount(
+    [item(1, { status: 'todo', links: [{ url: 'https://example.com/a' }] }), item(2, { status: 'done', doneBy: 'agent' })],
+    { connection: DROPPED },
+  );
+  click(group('Done'));
+  expect(row('Item 1').dataset['dimmed']).toBe('true');
+  for (const [title, name] of [['Item 1', 'Start'], ['Item 1', 'Done'], ['Item 2', 'Reopen']] as const) {
+    const action = button(title, `${name}: mini is offline`);
+    expect(off(action)).toBe(true);
+    click(action);
+  }
+  expect(actions.itemCalls).toEqual([]);
+  click(button('Item 1', 'example.com'));
+  expect(pages.urls).toEqual(['https://example.com/a']);
+});
+
+it('shows the items of an offline host and counts only the others, as the Dock does', () => {
+  const { hosts } = mount([item(1)]);
+  const studio = (patch: Partial<HostView>) => ({ ...trackerHost([item(1, { title: 'Elsewhere' })], patch), name: 'studio', hostId: HOST_B });
+  hosts([trackerHost([item(1)]), studio({})]);
+  expect(header().textContent).toContain('2 waiting for you');
+  for (const away of [{ connection: DROPPED }, { spacesLive: false }]) {
+    hosts([trackerHost([item(1)]), studio(away)]);
+    expect(header().textContent).toContain('1 waiting for you');
+    expect(row('Elsewhere').dataset['dimmed']).toBe('true');
+    expect(row('Item 1').dataset['dimmed']).toBeUndefined();
+  }
+});
+
+it('the number is announced when it changes, and only then', () => {
+  const { push } = mount([item(1)]);
+  const live = screen.getByRole('status');
+  expect(said()).toBe('');
+  push([item(1), item(2, { status: 'todo' })]);
+  expect(said()).toBe('');
+  push([item(1), item(2)]);
+  expect(said()).toBe('Tracker: 2 waiting for you');
+  push([]);
+  expect(said()).toBe('Tracker: 0 waiting for you');
+  push([item(3)]);
+  expect(said()).toBe('Tracker: 1 waiting for you');
+  // One region throughout: a new one with text in it isn't read out.
+  expect(screen.getByRole('status')).toBe(live);
+});
+
+it('a place that can not be scrolled to is made up for with room', () => {
+  expect(scrollFor(40, 100)).toEqual({ scrollTop: 40, above: 0, below: 0 });
+  expect(scrollFor(-30, 100)).toEqual({ scrollTop: 0, above: 30, below: 0 });
+  expect(scrollFor(130, 100)).toEqual({ scrollTop: 130, above: 0, below: 30 });
+});
+
+it('shows no terminal ID', () => {
+  mount([item(1, { status: 'todo' })], { spaces: [space(HOST_A, WIDGETS, [terminal(AGENT, 'agent')])] });
+  expect(tracker()!.outerHTML).not.toContain(AGENT);
+});

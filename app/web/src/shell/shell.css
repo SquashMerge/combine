@@ -157,6 +157,28 @@ button[aria-disabled="true"] {
   margin: auto 8px 0;
 }
 
+/* With the Tracker the hosts scroll by themselves, so that it and Settings stay in sight (#381). */
+.shell > nav:has(> .rail-scroll) {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.rail-scroll {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 20px;
+  min-height: 0;
+  padding: 16px 12px;
+  overflow-y: auto;
+}
+
+.rail-scroll ~ .rail-settings {
+  flex: none;
+  margin: 8px 20px 16px;
+}
+
 .rail-header {
   display: flex;
   align-items: center;
@@ -265,18 +287,18 @@ button[aria-disabled="true"] {
   color: var(--text);
 }
 
-nav[aria-label="Spaces"] > section {
+nav[aria-label="Spaces"] section[data-connection] {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-nav[aria-label="Spaces"] > section > .host-header {
+nav[aria-label="Spaces"] section[data-connection] > .host-header {
   display: flex;
   align-items: center;
 }
 
-nav[aria-label="Spaces"] > section > .host-header > h2 {
+nav[aria-label="Spaces"] section[data-connection] > .host-header > h2 {
   margin: 0;
   padding: 0 8px;
   font-size: 12px;
@@ -315,7 +337,7 @@ nav[aria-label="Spaces"] > section > .host-header > h2 {
 }
 
 /* Moving a space row by dragging it: the row is raised and a line shows where it would land. */
-nav[aria-label="Spaces"] > section[data-dragging="true"] {
+nav[aria-label="Spaces"] section[data-connection][data-dragging="true"] {
   cursor: grabbing;
   -webkit-user-select: none;
   user-select: none;
@@ -349,19 +371,19 @@ li[data-drop="after"]::before {
   bottom: -3px;
 }
 
-nav[aria-label="Spaces"] > section > [role="status"] {
+nav[aria-label="Spaces"] section[data-connection] > [role="status"] {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
 /* Danger text on the rail uses --chrome-danger, which reaches 4.5:1 on --chrome (docs/design/contrast.md). */
-nav[aria-label="Spaces"] > section[data-connection="failed"] > [role="status"],
+nav[aria-label="Spaces"] section[data-connection="failed"] > [role="status"],
 .shell > nav [role="alert"] {
   color: var(--chrome-danger);
 }
 
-nav[aria-label="Spaces"] > section > button {
+nav[aria-label="Spaces"] section[data-connection] > button {
   align-self: flex-start;
   margin: 0 8px;
 }

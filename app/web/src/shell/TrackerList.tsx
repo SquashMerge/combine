@@ -1,0 +1,365 @@
+/**
+ * The Tracker's items in their groups (#381), for the rail. An item that arrives, changes or goes
+ * takes no focus, opens nothing and leaves what the user points at or reads where it is; only the
+ * user's own press moves anything. Titles are plain text; no ID is ever shown.
+ */
+import { type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useCallback, useId, useMemo, useRef, useState } from 'react';
+import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
+import type { ItemStatus } from '../model/hosts';
+import type { TermId } from '../model/ids';
+import type { SpaceKey } from '../model/space';
+import type { ItemAction } from '../model/terminalActions';
+import type { TrackerRow, TrackerView } from '../model/tracker';
+import { TrackerDetail } from '../panels/TrackerDetail';
+import { BeforeUpdate } from './BeforeUpdate';
+import { type Places, hold, placesOf, release, reveal } from './trackerHold';
+
+/** The groups the rail shows open until the user folds them. */
+const OPEN_AT_FIRST: ReadonlySet<ItemStatus> = new Set<ItemStatus>(['waiting_on_operator', 'todo']);
+
+type ActionName = ItemAction['type'];
+
+/** A press on a row and what came of it. It counts for the status the item had then only. */
+interface Press {
+  statusMs: number;
+  out: boolean;
+  error: string | null;
+}
+
+export interface TrackerListProps {
+  view: TrackerView;
+  port: Pick<TerminalActionPort, 'actOnItem'>;
+  openUrlPort: OpenUrlPort;
+  onShowTerminal: (space: SpaceKey, terminal: TermId) => void;
+  onShowSpace: (space: SpaceKey) => void;
+  /** The groups the user has opened or closed. */
+  folds: ReadonlyMap<ItemStatus, boolean>;
+  onFold: (status: ItemStatus, open: boolean) => void;
+  /** What scrolls the list; its height is the list's to set while the user is in it. */
+  scroller: RefObject<HTMLElement | null>;
+  /** Where the focus goes when the row it was in has gone and no other is next. */
+  header: RefObject<HTMLElement | null>;
+}
+
+/** What the page was like before an update. */
+interface Before {
+  /** The control that had the focus, by its row and what it does, and its group's rows then. */
+  focus: { element: Element; row: string | null; act: string | null; group: string | null; rows: string[] } | null;
+  places: Places | null;
+  growing: number | undefined;
+}
+
+const rowsOf = (group: Element | null): HTMLElement[] => [...(group?.querySelectorAll<HTMLElement>('li[data-place]') ?? [])];
+const groupOf = (list: HTMLElement, status: string | null): Element | null =>
+  [...list.children].find((group) => status !== null && (group as HTMLElement).dataset['place'] === status) ?? null;
+const placeAt = (target: EventTarget | null): string | null =>
+  (target instanceof Element ? target.closest<HTMLElement>('[data-place]')?.dataset['place'] : null) ?? null;
+
+const heightOf = (list: HTMLElement, place: string | null): number | undefined =>
+  [...list.querySelectorAll<HTMLElement>('[data-place]')].find((part) => part.dataset['place'] === place)?.offsetHeight;
+
+export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpace, folds, onFold, scroller, header }: TrackerListProps) {
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
+  const list = useRef<HTMLDivElement>(null);
+  const pointed = useRef<string | null>(null);
+  // Where the user's own press will change a height, once: the section grows with it and shows it.
+  const growing = useRef<string | null>(null);
+  // The item whose detail the user opened, until it is on the page.
+  const opening = useRef<string | null>(null);
+  /** The Done or Reopen that is out: its row goes, and with `keyed` the focus moves on to the next one. */
+  const leaving = useRef<{ row: string; act: ActionName; keyed: boolean } | null>(null);
+
+  const shownOpen = (status: ItemStatus): boolean => folds.get(status) ?? OPEN_AT_FIRST.has(status);
+
+  /** The place not to move: where the focus is, or the pointer, or else an open item in sight. */
+  const wantedPlace = (): string | null => {
+    const element = list.current;
+    const box = scroller.current;
+    if (element === null || box === null) return null;
+    if (element.contains(document.activeElement)) return placeAt(document.activeElement);
+    if (pointed.current !== null) return pointed.current;
+    const limits = box.getBoundingClientRect();
+    const reading = [...element.querySelectorAll<HTMLElement>('li[data-open]')].find((row) => {
+      const { top, bottom } = row.getBoundingClientRect();
+      return bottom >= limits.top && top <= limits.bottom;
+    });
+    return reading?.dataset['place'] ?? null;
+  };
+
+  const read = (): Before => {
+    const element = list.current;
+    const box = scroller.current;
+    if (element === null || box === null) return { focus: null, places: null, growing: undefined };
+    const active = document.activeElement;
+    const group = active?.closest('[data-group]') ?? null;
+    const wanted = wantedPlace();
+    return {
+      focus: active === null || !element.contains(active) ? null : {
+        element: active,
+        row: active.closest<HTMLElement>('li[data-place]')?.dataset['place'] ?? null,
+        act: active.closest<HTMLElement>('[data-act]')?.dataset['act'] ?? null,
+        group: group?.getAttribute('data-place') ?? null,
+        rows: rowsOf(group).map((row) => row.dataset['place'] ?? ''),
+      },
+      places: wanted === null ? null : placesOf(box, wanted, wanted === leaving.current?.row),
+      growing: heightOf(element, growing.current),
+    };
+  };
+
+  /** Puts the focus back if the control that had it went with its row, and nothing else took it. */
+  const refocus = (element: HTMLElement, { focus }: Before): void => {
+    if (focus === null || focus.element.isConnected) return;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    const key = leaving.current?.keyed === true ? leaving.current : null;
+    const rows = rowsOf(groupOf(element, focus.group));
+    const still = rows.find((row) => row.dataset['place'] === focus.row);
+    if (still !== undefined) {
+      still.querySelector<HTMLElement>('.tracker-title')?.focus();
+      return;
+    }
+    const at = focus.rows.indexOf(focus.row ?? '');
+    // Only the user's own press goes on to the next row's button: a key meant for an item that an
+    // agent has just closed must not act on another one.
+    const next = key === null || key.row !== focus.row || key.act !== focus.act ? undefined
+      : [...focus.rows.slice(at + 1), ...focus.rows.slice(0, at).reverse()]
+          .map((place) => rows.find((row) => row.dataset['place'] === place)?.querySelector<HTMLElement>(`[data-act="${key.act}"]`))
+          .find((button) => button);
+    (next ?? header.current)?.focus();
+  };
+
+  const after = (value: unknown): void => {
+    const element = list.current;
+    const box = scroller.current;
+    if (element === null || box === null) return;
+    const before = value as Before;
+    refocus(element, before);
+    const own = growing.current;
+    if (own !== null && heightOf(element, own) !== before.growing) {
+      growing.current = null;
+      release(box);
+      reveal(box, own);
+    } else if (before.places !== null) hold(box, before.places);
+    else release(box);
+  };
+
+  /** The user has left the list: it takes the height its rows need, unless an item is open. */
+  const left = (): void => {
+    if (scroller.current !== null && wantedPlace() === null) release(scroller.current);
+  };
+
+  const drawn = useCallback((place: string) => {
+    if (scroller.current === null || opening.current !== place) return;
+    opening.current = null;
+    release(scroller.current);
+    reveal(scroller.current, place);
+  }, [scroller]);
+
+  const settle = (row: TrackerRow, press: Omit<Press, 'statusMs'>): void => {
+    setPresses((current) => new Map(current).set(row.key, { ...press, statusMs: row.item.statusMs }));
+  };
+  const pressOf = (row: TrackerRow): Press | null => {
+    const press = presses.get(row.key);
+    return press?.statusMs === row.item.statusMs ? press : null;
+  };
+
+  const act = (row: TrackerRow, action: ItemAction, keyed: boolean): void => {
+    if (row.session === null) return;
+    growing.current = row.key;
+    leaving.current = action.type === 'done' || action.type === 'reopen' ? { row: row.key, act: action.type, keyed } : null;
+    settle(row, { out: true, error: null });
+    port.actOnItem(row.hostId, row.item.id, action, row.session).then(
+      () => settle(row, { out: false, error: null }),
+      (cause: unknown) => {
+        growing.current = row.key;
+        if (leaving.current?.row === row.key) leaving.current = null;
+        settle(row, { out: false, error: cause instanceof Error ? cause.message : String(cause) });
+      },
+    );
+  };
+
+  const openPage = async (row: TrackerRow, address: string): Promise<void> => {
+    const opened = await openUrlPort.openUrl(address);
+    const failed = opened === false ? "Couldn't open the page in the browser." : null;
+    if (failed !== null) growing.current = row.key;
+    setPresses((current) => {
+      const now = current.get(row.key);
+      if (now?.statusMs === row.item.statusMs && now.out) return current;
+      if (failed === null && (now?.error ?? null) === null) return current;
+      return new Map(current).set(row.key, { statusMs: row.item.statusMs, out: false, error: failed });
+    });
+  };
+
+  return (
+    <div
+      ref={list}
+      className="tracker-groups"
+      onPointerOver={(event) => { pointed.current = placeAt(event.target); }}
+      onPointerLeave={() => { pointed.current = null; left(); }}
+      onBlur={(event: FocusEvent) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) queueMicrotask(left);
+      }}
+    >
+      <BeforeUpdate read={read} after={after} />
+      {view.groups.map(({ status, label, rows }) => (
+        <Group
+          key={status}
+          status={status}
+          label={label}
+          count={rows.length}
+          open={shownOpen(status)}
+          onToggle={() => {
+            growing.current = status;
+            onFold(status, !shownOpen(status));
+          }}
+        >
+          {rows.map((row) => (
+            <Row
+              key={row.key}
+              row={row}
+              open={open.has(row.key)}
+              press={pressOf(row)}
+              onToggle={() => {
+                growing.current = row.key;
+                opening.current = open.has(row.key) ? null : row.key;
+                setOpen((current) => {
+                  const next = new Set(current);
+                  if (!next.delete(row.key)) next.add(row.key);
+                  return next;
+                });
+              }}
+              onShow={() => {
+                if (row.place.kind === 'terminal') onShowTerminal(row.place.space, row.place.terminal);
+                else if (row.place.kind === 'space') onShowSpace(row.place.space);
+              }}
+              onAct={(action, keyed) => act(row, action, keyed)}
+              onOpenPage={(address) => openPage(row, address)}
+              onDrawn={drawn}
+            />
+          ))}
+        </Group>
+      ))}
+    </div>
+  );
+}
+
+interface GroupProps {
+  status: ItemStatus;
+  label: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}
+
+function Group({ status, label, count, open, onToggle, children }: GroupProps) {
+  const id = useId();
+  return (
+    <section className="tracker-group" data-group={status} data-place={status}>
+      <h3>
+        <button type="button" aria-expanded={open} aria-controls={id} onClick={onToggle}>
+          <span aria-hidden="true">{open ? '▾' : '▸'}</span>
+          {label} ({count})
+        </button>
+      </h3>
+      <ul id={id} aria-label={label} hidden={!open}>{open && children}</ul>
+    </section>
+  );
+}
+
+interface RowProps {
+  row: TrackerRow;
+  open: boolean;
+  press: Press | null;
+  onToggle: () => void;
+  onShow: () => void;
+  onAct: (action: ItemAction, keyed: boolean) => void;
+  onOpenPage: (address: string) => Promise<void>;
+  onDrawn: (place: string) => void;
+}
+
+function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onDrawn }: RowProps) {
+  const { item, started, offline } = row;
+  const id = useId();
+  const busy = press?.out === true;
+  const terminal = item.owner?.terminal;
+  // The newest of what a link in the detail needs, behind a port that stays the same.
+  const page = useRef(onOpenPage);
+  page.current = onOpenPage;
+  const linkPort = useMemo<OpenUrlPort>(() => ({ openUrl: (url) => page.current(url) }), []);
+  const key = row.key;
+  const detailDrawn = useCallback(() => onDrawn(key), [key, onDrawn]);
+
+  const action = (name: ActionName, label: string, off: string | null) => (
+    <button
+      key={label}
+      type="button"
+      data-act={name}
+      // aria-disabled, not disabled: a button that goes off under the user's key keeps the focus.
+      aria-disabled={off !== null || busy ? 'true' : undefined}
+      aria-label={off === null ? undefined : `${label}: ${off}`}
+      title={off ?? undefined}
+      onKeyDown={noRepeat}
+      onClick={(event: MouseEvent) => {
+        if (off !== null || busy) return;
+        if (name !== 'start') onAct({ type: name }, event.detail === 0);
+        else if (terminal !== undefined) onAct({ type: 'start', terminal }, event.detail === 0);
+      }}
+    >
+      {label}
+    </button>
+  );
+
+  const line = <span>{row.line.slice(0, -1).join(' · ')} <span className="tracker-age">· {row.line.at(-1)}</span></span>;
+
+  return (
+    <li className="tracker-row" data-place={key} data-open={open ? '' : undefined} data-dimmed={offline === null ? undefined : 'true'} aria-busy={busy || undefined}>
+      <button
+        type="button"
+        className="tracker-title"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        title={item.title}
+        onClick={onToggle}
+      >
+        <span>{item.title}</span>
+      </button>
+      {row.place.kind === 'none' ? (
+        <p className="tracker-line" title={`${row.place.reason}. ${row.times}`}>{line}</p>
+      ) : (
+        <button type="button" className="tracker-line" title={row.times} onClick={onShow}>{line}</button>
+      )}
+      {row.doneBy !== null && <p className="tracker-note">{row.doneBy}</p>}
+      {started !== null && (
+        <p className="tracker-note" data-dimmed={started.disabled ? 'true' : undefined}>
+          {started.spinner && <span className="request-spinner" aria-hidden="true" />}
+          <span className="tracker-label">{started.label}</span>
+          {started.note !== null && <> {started.note}</>}
+        </p>
+      )}
+      <div className="tracker-buttons">
+        {row.links.map(({ text, address }, index) => (
+          <button key={`${index} ${address}`} type="button" className="tracker-link" title={address} onClick={() => void onOpenPage(address)}>
+            {text}
+          </button>
+        ))}
+        <span className="tracker-actions">
+          {row.start !== null && action('start', 'Start', row.start.off)}
+          {started?.buttons.map((button) => action(button.action, button.label, offline))}
+          {item.status === 'done' ? action('reopen', 'Reopen', offline) : action('done', 'Done', offline)}
+        </span>
+      </div>
+      {press?.error != null && <p className="tracker-error" role="alert">{press.error}</p>}
+      {open && (
+        <div id={id}>
+          {item.detail !== null && <TrackerDetail text={item.detail} openUrlPort={linkPort} onDrawn={detailDrawn} />}
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** A key held down presses once: the focus moves on to the next row's button under it. */
+function noRepeat(event: KeyboardEvent): void {
+  if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+}
