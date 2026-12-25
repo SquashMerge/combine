@@ -169,6 +169,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::SelectionSet(_)
             | DaemonMessage::DetailRowSelected(_)
             | DaemonMessage::DetailModalState(_)
+            | DaemonMessage::ChangesReviews(_)
             | DaemonMessage::SelectionCleared(_)
             | DaemonMessage::PageRequested(_)
             | DaemonMessage::PanelRefreshRequested(_)

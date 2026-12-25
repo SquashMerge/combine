@@ -13,6 +13,7 @@ use combine_protocol::{
 };
 use combined::core::{PanelTiming, SchedulerLimits, SchedulerSettings};
 use combined::model::{Scope, SpaceId, ACTIVE_TERMINAL_TAB};
+use combined::ports::LocalChanges;
 use combined::rpc::ServeOptions;
 use combined::testing::{FixedHostTrust, HeldLoaderEngine, WireClient, TEST_TIMING};
 use serde_json::{json, Value};
@@ -168,6 +169,16 @@ impl World {
 
     pub fn start() -> World {
         World::serving(wire_options())
+    }
+
+    /// A world whose local changes panels read `git`.
+    pub fn reading(git: Arc<dyn LocalChanges>) -> World {
+        World::build_with(wire_options(), None, |config| {
+            PanelRig::with_config(PanelServerConfig {
+                local_changes: Some(git),
+                ..config
+            })
+        })
     }
 
     /// A world whose server flushes at most every `flush_interval`.

@@ -58,11 +58,12 @@ use crate::ports::{
     HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
     StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
 };
-use combine_protocol::{KindDefinition, PanelKind, PanelState};
+use combine_protocol::{KindDefinition, PanelKind, PanelState, REVIEWS_HANDLE};
 
 mod detail_modal;
 pub(crate) use detail_modal::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 mod paging;
+mod reviews;
 
 pub type RefDigest = [u8; 32];
 
@@ -1135,6 +1136,30 @@ struct PanelSched {
     projection: ProjectionState,
 }
 
+impl PanelSched {
+    fn new(revision: u64, file: PluginPanelFile) -> PanelSched {
+        PanelSched {
+            revision,
+            file,
+            eval: None,
+            published_manifest: None,
+            shared: TargetState::default(),
+            dependent: false,
+            approved_manifest: None,
+            selection_priority: Priority::Initial,
+            explicit_incarnation: None,
+            clients: BTreeMap::new(),
+            explicit: None,
+            last_good: None,
+            last_good_manifest: None,
+            prev_runnable_input: None,
+            gate: EventGate::default(),
+            emit_bucket: None,
+            projection: ProjectionState::default(),
+        }
+    }
+}
+
 struct PublishedManifest {
     hash: String,
     identity: Arc<()>,
@@ -1550,6 +1575,8 @@ pub struct Scheduler {
     timing: SchedulerTiming,
     spaces: BTreeMap<SpaceId, SpaceSched>,
     details: detail_modal::DetailModalTargets,
+    reviews: BTreeMap<SpaceId, reviews::Reviews>,
+    reviews_made: u64,
     /// The queued runs of each priority, by stamp; at most `queue_max` in all.
     queue: [BTreeMap<u64, TargetKey>; 3],
     /// The runs the full queue gave up, by stamp; each still waits at its own priority.
@@ -2087,6 +2114,8 @@ impl Scheduler {
             timing: settings.timing,
             spaces: BTreeMap::new(),
             details: detail_modal::DetailModalTargets::default(),
+            reviews: BTreeMap::new(),
+            reviews_made: 0,
             queue: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
             deferred: BTreeMap::new(),
             next_stamp: 1,
@@ -3995,7 +4024,7 @@ impl Scheduler {
         let gone: Vec<Key> = self
             .keys_of(space)
             .into_iter()
-            .filter(|(_, id)| !ids.contains(id.as_str()))
+            .filter(|(_, id)| id != REVIEWS_HANDLE && !ids.contains(id.as_str()))
             .collect();
         for key in &gone {
             self.remove_panel(key);
@@ -4014,25 +4043,7 @@ impl Scheduler {
                     None => {
                         sp.panels.insert(
                             entry.id.clone(),
-                            PanelSched {
-                                revision: entry.revision,
-                                file: entry.file.clone(),
-                                eval: None,
-                                published_manifest: None,
-                                shared: TargetState::default(),
-                                dependent: false,
-                                approved_manifest: None,
-                                selection_priority: Priority::Initial,
-                                explicit_incarnation: None,
-                                clients: BTreeMap::new(),
-                                explicit: None,
-                                last_good: None,
-                                last_good_manifest: None,
-                                prev_runnable_input: None,
-                                gate: EventGate::default(),
-                                emit_bucket: None,
-                                projection: ProjectionState::default(),
-                            },
+                            PanelSched::new(entry.revision, entry.file.clone()),
                         );
                     }
                 }
@@ -4464,6 +4475,7 @@ impl Scheduler {
         };
         sp.panels
             .iter()
+            .filter(|(id, _)| *id != REVIEWS_HANDLE)
             .map(|(id, panel)| status_of(id, panel, now))
             .collect()
     }
@@ -4783,6 +4795,7 @@ impl Scheduler {
             .map(|sp| {
                 sp.panels
                     .iter()
+                    .filter(|(id, _)| *id != REVIEWS_HANDLE)
                     .map(|(id, panel)| {
                         (
                             id.clone(),
@@ -4896,6 +4909,9 @@ impl Scheduler {
             &self.overlay,
             &self.kinds,
         );
+        if id == REVIEWS_HANDLE {
+            eval = reviews::evaluate_reviews(eval, &self.kinds);
+        }
         let mark = sp.marks.get(id).cloned();
         let mut drop_mark = mark.as_ref().is_some_and(|m| m.revision < panel.revision);
         let mut earned = None;
@@ -5996,7 +6012,7 @@ impl Scheduler {
         }
         let key = &slot.key.panel;
         let event = refresh
-            .filter(|_| !self.details.entries.contains_key(key))
+            .filter(|_| !self.details.entries.contains_key(key) && key.1 != REVIEWS_HANDLE)
             .zip(result.records)
             .map(|(refresh, count)| RefreshedEvent {
                 topic: refresh.topic,

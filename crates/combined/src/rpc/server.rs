@@ -15,9 +15,9 @@ use std::sync::{mpsc as thread_channel, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use combine_protocol::{
-    detail_handle_parts, DetailModalState, DetailOutcome, DetailRowSelected,
+    detail_handle_parts, ChangesReviews, DetailModalState, DetailOutcome, DetailRowSelected,
     DetailRowSelectedOutcome, PanelPart, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
-    SetSelection, DETAIL_HANDLE_PREFIX,
+    SetSelection, DETAIL_HANDLE_PREFIX, REVIEWS_HANDLE,
 };
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EmitEvent,
@@ -102,6 +102,7 @@ use local_changes::{LocalDone, LocalLane};
 use mcp_events::{push_event_streams, DirectEventBudget};
 use picker::{ClientCreateAnswer, ClientCreateCall, FilesListed};
 use prompt::PromptCall;
+use reviews::{reviews_owed, reviews_target};
 use same_file::{FileLookedUp, TurnedCreate};
 use streams::{StreamHost, StreamWake};
 use threads::{ThreadKey, Threads};
@@ -113,6 +114,7 @@ mod local_changes;
 mod mcp_events;
 mod picker;
 mod prompt;
+mod reviews;
 mod same_file;
 mod streams;
 mod subscription;
@@ -227,6 +229,8 @@ struct ConnState {
     /// Manifest reads fenced by settings or lockfile I/O. These share the control reply cap.
     held_manifests: VecDeque<ManifestAsk>,
     selection_out: VecDeque<DaemonMessage>,
+    /// The last `changes_reviews`, and the watch it was sent under.
+    reviews_sent: Option<(u64, ChangesReviews)>,
     detail: DetailConnection,
     /// The ordinary `request_page` requests admitted and not answered. With the private ones in
     /// `detail.pages` they are at most [`PAGE_REQUESTS_MAX`].
@@ -3792,6 +3796,7 @@ impl Server {
                 tracker_sent: 0,
                 held_manifests: VecDeque::new(),
                 selection_out: VecDeque::new(),
+                reviews_sent: None,
                 detail: DetailConnection::default(),
                 page_asks: Vec::new(),
                 page_asks_due: false,
@@ -4807,8 +4812,7 @@ impl Server {
         } else {
             None
         };
-        if let Some(why) = private
-            .is_none()
+        if let Some(why) = (private.is_none() && get.panel != REVIEWS_HANDLE)
             .then(|| panel_folder_refusal(&get.panel))
             .flatten()
         {
@@ -5442,7 +5446,10 @@ impl Server {
                 }
             }
         } else {
-            if let Some(why) = panel_folder_refusal(&read.panel) {
+            if let Some(why) = (read.panel != REVIEWS_HANDLE)
+                .then(|| panel_folder_refusal(&read.panel))
+                .flatten()
+            {
                 return self.queue_panel_out(
                     conn,
                     PanelOut::Error(invalid_request(
@@ -5451,7 +5458,13 @@ impl Server {
                     )),
                 );
             }
-            match read.plugin_revision(&self.terminals, &self.panels, &self.layouts, conn) {
+            match read.plugin_revision(
+                &self.terminals,
+                &self.panels,
+                &self.layouts,
+                &self.scheduler,
+                conn,
+            ) {
                 Ok(revision) => self
                     .scheduler
                     .manifest_identity(&read.space, &read.panel, revision)
@@ -5511,6 +5524,7 @@ impl Server {
                             &self.terminals,
                             &self.panels,
                             &self.layouts,
+                            &self.scheduler,
                             *conn,
                         ) {
                             Ok(_) => read.reread_refusal(),
@@ -5620,21 +5634,30 @@ impl Server {
         if panel.starts_with(DETAIL_HANDLE_PREFIX) {
             return self.approve_detail_panel(conn, request, space, panel, manifest_hash);
         }
-        if let Some(why) = panel_folder_refusal(&panel) {
+        let is_reviews = panel == REVIEWS_HANDLE;
+        if let Some(why) = (!is_reviews)
+            .then(|| panel_folder_refusal(&panel))
+            .flatten()
+        {
             let message = format!("the panel ID isn't valid: {why}");
             return refuse(self, ErrorCode::InvalidRequest, message);
         }
         self.sync_scheduler_space(&space);
         let nothing_to_approve =
             || format!("the panel {panel} runs no code; there is nothing to approve");
-        if let Err((code, message)) = plugin_target(
-            &self.panels,
-            &self.layouts,
-            conn,
-            &space,
-            &panel,
-            nothing_to_approve,
-        ) {
+        let target = if is_reviews {
+            reviews_target(&self.scheduler, &self.layouts, conn, &space)
+        } else {
+            plugin_target(
+                &self.panels,
+                &self.layouts,
+                conn,
+                &space,
+                &panel,
+                nothing_to_approve,
+            )
+        };
+        if let Err((code, message)) = target {
             return refuse(self, code, message);
         }
         let wall = self.wall.now_unix_ms();
@@ -6450,6 +6473,14 @@ impl Server {
                         self.host_settings().as_deref(),
                     ).is_some_and(|views| views != active.sent.views)
                 })
+                || reviews_owed(
+                    &self.scheduler,
+                    &self.layouts,
+                    self.host_settings().as_deref(),
+                    *conn,
+                    state,
+                )
+                .is_some()
                 || state.page_asks_due
                 || state.detail.pages.iter().any(|ask| ask.answer(reader).is_some())
                 || state.detail.kinds.iter().any(|ask| {
@@ -8378,6 +8409,9 @@ impl Server {
                 self.pump_scheduler();
             }
             self.arm_local_changes();
+            if self.sync_reviews() {
+                self.pump_scheduler();
+            }
             // A held gesture's selection has to be released and its runs dispatched in this pass too.
             if self.settle_held_details(self.clock.now()) {
                 continue;
@@ -8596,6 +8630,16 @@ impl Server {
                         .filter(|key| watched == Some(&key.0))
                         .filter_map(|key| thread_messages.get(key).cloned()),
                 );
+            }
+            if let Some(message) = reviews_owed(
+                &self.scheduler,
+                &self.layouts,
+                settings.as_deref(),
+                conn,
+                state,
+            ) {
+                state.reviews_sent = Some((state.watch_generation, message.clone()));
+                batch.push(DaemonMessage::ChangesReviews(Box::new(message)));
             }
             if state.plugins_stale && state.watch_unanswered.is_none() && !plugins_answered {
                 if let Some(space) = watched {
@@ -9369,6 +9413,27 @@ fn result_answer(
             "the host lists no such space".to_owned(),
         );
     }
+    if panel == REVIEWS_HANDLE {
+        if let Err((code, message)) = reviews_target(scheduler, layouts, conn, space) {
+            return refused(code, message);
+        }
+        let Some(good) = scheduler
+            .reviews_result(space)
+            .filter(|good| good.result_id == result_id)
+        else {
+            return refused(
+                ErrorCode::ResultGone,
+                format!("the result {result_id} is no longer the panel's current result"),
+            );
+        };
+        return match panel_result(request, space, panel, good, None) {
+            Ok(result) => DaemonMessage::PanelResult(result),
+            Err(detail) => refused(
+                ErrorCode::Internal,
+                format!("the result of panel {panel} can't be sent: {detail}"),
+            ),
+        };
+    }
     if let Err((code, message)) = plugin_target(panels, layouts, conn, space, panel, no_result) {
         return refused(code, message);
     }
@@ -9466,10 +9531,14 @@ impl ManifestRequest {
         terminals: &TerminalList,
         panels: &PanelStore,
         layouts: &Layouts,
+        scheduler: &Scheduler,
         conn: ConnectionId,
     ) -> Result<u64, (ErrorCode, String)> {
         self.check_space(terminals)
             .map_err(|(code, message)| (code, message.to_owned()))?;
+        if self.panel == REVIEWS_HANDLE {
+            return reviews_target(scheduler, layouts, conn, &self.space);
+        }
         plugin_target(panels, layouts, conn, &self.space, &self.panel, || {
             format!(
                 "the panel {} runs no code; it has no execution manifest",
@@ -9517,9 +9586,13 @@ impl ManifestRequest {
                 .scheduler
                 .detail_manifest(&self.space, reader.conn, &self.panel)
         } else {
-            if let Err((code, message)) =
-                self.plugin_revision(reader.terminals, panels, reader.layouts, reader.conn)
-            {
+            if let Err((code, message)) = self.plugin_revision(
+                reader.terminals,
+                panels,
+                reader.layouts,
+                reader.scheduler,
+                reader.conn,
+            ) {
                 return self.error(code, message);
             }
             reader
@@ -9554,6 +9627,7 @@ impl ManifestAsk {
                     reader.terminals,
                     panels,
                     reader.layouts,
+                    reader.scheduler,
                     reader.conn,
                 ) {
                     Ok(live) => live,

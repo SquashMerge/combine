@@ -394,6 +394,9 @@ impl sealed::Sealed for DaemonMessage {
                     "detail_modal_state" => {
                         Self::DetailModalState(crate::DetailModalState::decode(text)?)
                     }
+                    "changes_reviews" => {
+                        Self::ChangesReviews(Box::new(parse::<crate::ChangesReviews>(text)?))
+                    }
                     "selection_cleared" => Self::SelectionCleared(SelectionCleared::decode(text)?),
                     "page_requested" => Self::PageRequested(PageRequested::decode(text)?),
                     "panel_refresh_requested" => {

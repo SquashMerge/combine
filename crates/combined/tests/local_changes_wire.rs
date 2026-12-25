@@ -6,6 +6,7 @@ mod daemon_support;
 mod mcp_era;
 mod mcp_support;
 mod panel_support;
+mod plugin_support;
 
 use std::fs;
 use std::path::PathBuf;
@@ -15,18 +16,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, GetPanelResult, PanelState, PanelSummary, RequestId, RequestPage,
-    ResultAnnouncement, ResultMark, UnwatchLayout,
+    ChangesReviews, ClientMessage, ClosePanel, DaemonMessage, ErrorCode, GetPanelResult,
+    PanelState, PanelSummary, RequestId, RequestPage, ResultAnnouncement, ResultMark,
+    SendPanelRequest, UnwatchLayout, REVIEWS_HANDLE,
 };
 use combined::adapters::git::{default_programs, GitConfig, GitLocalChanges};
-use combined::model::{ChangeStatus, ChangedFile, ChangesError};
-use combined::ports::LocalChanges;
+use combined::model::{parse_trust_file, ChangeStatus, ChangedFile, ChangesError, Scope};
+use combined::ports::{HostTrust, LocalChanges};
 use combined::testing::{
     changed_file, FakeLocalChanges, PanelServerConfig, ShortTempDir, WireClient,
 };
 use mcp_era::Era;
 use mcp_support::{cwd_caller, McpWire};
 use panel_support::{rewatch_panels, watch_panels, PanelRig, ANSWER_WAIT};
+use plugin_support::{panel_json, World, SETTINGS};
 use serde_json::{json, Value};
 
 const PANEL: &str = r#"{"version":1,"plugin":"combine@1/changes"}"#;
@@ -610,4 +613,473 @@ fn a_saved_file_reaches_the_client() {
         records[0]["patch"].as_str().unwrap().contains("+three"),
         "{records:?}"
     );
+}
+
+const VIEWS: &str = r#"{"version":1,"name":"reviewer","release":"1.0.0","panels":{
+ "mine":{"title":"Mine","kind":"combine@1/branch-review","loader":"l.js"},
+ "theirs":{"title":"Theirs","kind":"combine@1/branch-review","loader":"l.js"},
+ "log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#;
+
+fn review(path: &str) -> String {
+    json!({"type": "combine/diff@1", "records": file(path)}).to_string()
+}
+
+/// A space with a watched local changes panel, `local`, and the view types installed.
+fn reviewing(git: &Arc<FakeLocalChanges>) -> World {
+    let mut world = World::reading(git.clone());
+    world.trust.install(
+        Scope::Host,
+        &[("plugin.json", VIEWS), ("l.js", plugin_support::LOADER)],
+    );
+    world.watch();
+    place(&mut world, "local");
+    world
+}
+
+fn place(world: &mut World, id: &str) {
+    let made = world.mcp.tool(
+        "create_panel",
+        json!({"plugin": "combine@1/changes", "id": id, "placement": "main"}),
+    );
+    assert!(!made.is_error, "{made:?}");
+}
+
+fn close(world: &mut World, id: &str) {
+    let revision = plugin_support::entry(&world.rewatch().1, id).revision;
+    let request = world.request();
+    world.client.send(&ClientMessage::ClosePanel(ClosePanel {
+        request,
+        space: world.space.0.clone(),
+        panel: id.to_owned(),
+        revision,
+    }));
+}
+
+fn set_reviews(world: &World, value: &str) {
+    let settings = json!({"version": 1, "settings": {"git.reviews": value}});
+    world.write(SETTINGS, &settings.to_string());
+}
+
+fn told(world: &World, until: impl Fn(&ChangesReviews) -> bool) -> ChangesReviews {
+    told_on(&world.client, until)
+}
+
+fn told_on(client: &WireClient, until: impl Fn(&ChangesReviews) -> bool) -> ChangesReviews {
+    let deadline = Instant::now() + ANSWER_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match client.recv_within(left).expect("no changes_reviews") {
+            DaemonMessage::ChangesReviews(told) if until(&told) => return *told,
+            _ => {}
+        }
+    }
+}
+
+fn state_is(state: PanelState) -> impl Fn(&ChangesReviews) -> bool {
+    move |told| told.view.as_ref().is_some_and(|view| view.state == state)
+}
+
+fn result_of(told: &ChangesReviews) -> Option<u64> {
+    Some(told.view.as_ref()?.plugin.announcement.as_ref()?.result_id)
+}
+
+fn has_result(told: &ChangesReviews) -> bool {
+    result_of(told).is_some()
+}
+
+fn gone(told: &ChangesReviews) -> bool {
+    told.view.is_none() && told.error.is_none()
+}
+
+fn approve(world: &mut World) {
+    told(world, state_is(PanelState::Untrusted));
+    let manifest = world.wait_manifest(REVIEWS_HANDLE);
+    world
+        .approve_with(REVIEWS_HANDLE, &manifest.manifest_hash)
+        .unwrap();
+}
+
+/// Runs the `run`th load to a view of `path`, and returns what the client is then told.
+fn answer(world: &World, run: usize, path: &str) -> ChangesReviews {
+    assert!(world.engine.wait_for_runs(run + 1), "run {run}");
+    world.finish(run, &review(path));
+    told(world, has_result)
+}
+
+fn reviewed_paths(world: &mut World, told: &ChangesReviews) -> Vec<String> {
+    let result = world
+        .result(REVIEWS_HANDLE, result_of(told).unwrap())
+        .unwrap();
+    let value: Value = serde_json::from_str(result.result.as_str()).unwrap();
+    value["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A space whose view has run once, showing `a.rs`.
+fn running() -> (Arc<FakeLocalChanges>, World, ChangesReviews) {
+    let git = scripted("a.rs");
+    let mut world = reviewing(&git);
+    set_reviews(&world, "reviewer@1/mine");
+    approve(&mut world);
+    let shown = answer(&world, 0, "a.rs");
+    (git, world, shown)
+}
+
+fn no_more_runs(world: &World, runs: usize) {
+    thread::sleep(plugin_support::QUIET);
+    assert_eq!(world.engine.runs(), runs);
+}
+
+#[test]
+fn unset_runs_nothing() {
+    let git = scripted("a.rs");
+    let world = reviewing(&git);
+    wait_for("the changes were read", || !git.reads().is_empty());
+    let pushed = world.next(&world.client, plugin_support::QUIET, |message| {
+        matches!(message, DaemonMessage::ChangesReviews(_)).then_some(())
+    });
+    assert_eq!(pushed, None);
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
+fn a_repo_setting_approves_nothing() {
+    let git = scripted("a.rs");
+    let world = reviewing(&git);
+    set_reviews(&world, "reviewer@1/mine");
+    let asked = told(&world, state_is(PanelState::Untrusted));
+    assert_eq!(result_of(&asked), None);
+    assert_eq!(asked.view.unwrap().panel, REVIEWS_HANDLE);
+    no_more_runs(&world, 0);
+    assert!(world.trust.recorded().is_empty());
+}
+
+#[test]
+fn an_approved_view_runs_beside_the_changes() {
+    let (_git, mut world, shown) = running();
+    assert_eq!(reviewed_paths(&mut world, &shown), ["a.rs"]);
+    let view = shown.view.unwrap();
+    assert_eq!(view.title, "Reviews");
+    assert_eq!(view.state, PanelState::Validated);
+}
+
+#[test]
+fn clearing_git_reviews_removes_the_view() {
+    let (_git, mut world, shown) = running();
+    set_reviews(&world, "");
+    told(&world, gone);
+    let asked = world.result(REVIEWS_HANDLE, result_of(&shown).unwrap());
+    assert_eq!(asked.unwrap_err().code, ErrorCode::UnknownPanel);
+    no_more_runs(&world, 1);
+}
+
+#[test]
+fn closing_the_panel_stops_reviews() {
+    let (_git, mut world, _) = running();
+    close(&mut world, "local");
+    told(&world, gone);
+    no_more_runs(&world, 1);
+}
+
+#[test]
+fn two_panels_share_one_read() {
+    let (_git, mut world, _) = running();
+    place(&mut world, "second");
+    no_more_runs(&world, 1);
+    close(&mut world, "local");
+    no_more_runs(&world, 1);
+    world.rewatch();
+    told(&world, has_result);
+    close(&mut world, "second");
+    told(&world, gone);
+}
+
+#[test]
+fn no_watcher_no_review_reads() {
+    let (_git, mut world, _) = running();
+    world
+        .client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    no_more_runs(&world, 1);
+    world.watch();
+    // Back again, the view is read at once.
+    assert_eq!(result_of(&told(&world, |told| told.view.is_some())), None);
+    let shown = answer(&world, 1, "b.rs");
+    assert_eq!(reviewed_paths(&mut world, &shown), ["b.rs"]);
+}
+
+#[test]
+fn a_space_left_empty_drops_reviews() {
+    let (_git, mut world, _) = running();
+    world.rig.control.exit(&world.term, Some(0));
+    world
+        .client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    no_more_runs(&world, 1);
+    let manifest = world.manifest(REVIEWS_HANDLE);
+    assert!(manifest.is_err(), "{manifest:?}");
+}
+
+#[test]
+fn a_second_window_keeps_the_view_running() {
+    let (_git, mut world, shown) = running();
+    let mut other = world.rig.client();
+    watch_panels(&mut other, &world.space, 1);
+    // A window that comes, or comes back, is told what the others were.
+    assert_eq!(result_of(&told_on(&other, has_result)), result_of(&shown));
+    world
+        .client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    no_more_runs(&world, 1);
+    other.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    watch_panels(&mut world.client, &world.space, 2);
+    assert!(world.engine.wait_for_runs(2));
+}
+
+#[test]
+fn only_the_panels_watchers_are_told() {
+    let (_git, world, shown) = running();
+    let mut stranger = world.rig.client();
+    let pushed = world.next(&stranger, plugin_support::QUIET, |message| {
+        matches!(message, DaemonMessage::ChangesReviews(_)).then_some(())
+    });
+    assert_eq!(pushed, None);
+    stranger.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request: RequestId(9),
+        space: world.space.0.clone(),
+        panel: REVIEWS_HANDLE.to_owned(),
+        result_id: result_of(&shown).unwrap(),
+    }));
+    let answered = world.next(&stranger, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Error(error) if error.request == Some(RequestId(9)) => Some(error.code),
+        _ => None,
+    });
+    assert_eq!(answered, Some(ErrorCode::InvalidRequest));
+}
+
+#[test]
+fn an_open_request_about_the_panel_stays() {
+    let (_git, mut world, _) = running();
+    world
+        .client
+        .send(&ClientMessage::SendPanelRequest(SendPanelRequest {
+            request: RequestId(7),
+            space: world.space.0.clone(),
+            panel: "local".to_owned(),
+            text: "why this file?".to_owned(),
+            terminal: None,
+            reply_to: None,
+            key: Some("1".repeat(32)),
+        }));
+    let threads = |world: &World| {
+        world
+            .next(&world.client, ANSWER_WAIT, |message| match message {
+                DaemonMessage::PanelThread(push) if push.panel == "local" => Some(push.clone()),
+                DaemonMessage::Error(error) => panic!("{error:?}"),
+                _ => None,
+            })
+            .expect("the panel's thread")
+    };
+    let saved = threads(&world);
+    set_reviews(&world, "");
+    told(&world, gone);
+    world.rewatch();
+    assert_eq!(threads(&world), saved);
+}
+
+#[test]
+fn the_views_name_is_not_a_panels() {
+    let (_git, mut world, _) = running();
+    let listed = world.mcp.tool("list_panels", json!({}));
+    assert!(
+        !listed.body.to_string().contains("@reviews"),
+        "{:?}",
+        listed.body
+    );
+    for (tool, args) in [
+        ("refresh_panel", json!({"panel": REVIEWS_HANDLE})),
+        ("remove_panel", json!({"panel": REVIEWS_HANDLE})),
+        (
+            "update_panel",
+            json!({"panel": REVIEWS_HANDLE, "content": "mine"}),
+        ),
+        (
+            "create_panel",
+            json!({"id": REVIEWS_HANDLE, "renderer": "markdown", "content": "mine"}),
+        ),
+    ] {
+        let refused = world.mcp.tool(tool, args);
+        assert!(refused.is_error, "{tool}: {:?}", refused.body);
+    }
+    // The CLI and the app name a panel in these.
+    world.client.send(&ClientMessage::RequestPage(RequestPage {
+        request: RequestId(11),
+        space: world.space.0.clone(),
+        panel: REVIEWS_HANDLE.to_owned(),
+        cursor: "s1.0".to_owned(),
+    }));
+    let DaemonMessage::Error(refused) = world.answer(RequestId(11)) else {
+        panic!("a page of the view was taken");
+    };
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+
+    // A folder of the user's can't have the name, and one called `@reviews` is only itself.
+    world.write("panels/@reviews/branch/panel.json", PANEL);
+    world.write("panels/@reviews/panel.json", &panel_json("reviewer@1/log"));
+    world.watch_entry("@reviews", |entry| entry.state == PanelState::Untrusted);
+    let listed = world.rewatch().1;
+    assert!(listed.panels.iter().all(|panel| panel.id != REVIEWS_HANDLE));
+
+    wait_for("the layout was written", || {
+        world.rig.store.bytes(&world.space, "layout.json").is_some()
+    });
+    // A layout that names it shows no panel and changes nothing.
+    let mut layout: Value =
+        serde_json::from_slice(&world.rig.store.bytes(&world.space, "layout.json").unwrap())
+            .unwrap();
+    name_in_first_tile(&mut layout, REVIEWS_HANDLE);
+    world.write("layout.json", &layout.to_string());
+    let (placed, panels) = world.rewatch();
+    assert!(plugin_support::layout_names(&placed).contains(&REVIEWS_HANDLE.to_owned()));
+    assert!(panels.panels.iter().all(|panel| panel.id != REVIEWS_HANDLE));
+}
+
+fn name_in_first_tile(node: &mut Value, name: &str) -> bool {
+    if node["type"] == "tile" {
+        node["panels"].as_array_mut().unwrap().push(json!(name));
+        return true;
+    }
+    match node {
+        Value::Object(fields) => fields
+            .values_mut()
+            .any(|child| name_in_first_tile(child, name)),
+        Value::Array(items) => items
+            .iter_mut()
+            .any(|child| name_in_first_tile(child, name)),
+        _ => false,
+    }
+}
+
+#[test]
+fn a_missing_view_is_its_own_error() {
+    let git = scripted("a.rs");
+    let mut world = reviewing(&git);
+    set_reviews(&world, "nobody@1/mine");
+    let missing = told(&world, state_is(PanelState::Failed));
+    assert!(missing.view.unwrap().error.is_some());
+    set_reviews(&world, "reviewer@1/log");
+    told(&world, |told| {
+        told.view.as_ref().is_some_and(|view| {
+            view.error
+                .as_ref()
+                .is_some_and(|error| error.message.contains("can't fill Reviews"))
+        })
+    });
+    set_reviews(&world, "not a type");
+    let named = told(&world, |told| told.error.is_some());
+    assert!(named.view.is_none());
+    world.watch_entry("local", |entry| {
+        entry.state == PanelState::Validated && entry.error.is_none()
+    });
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
+fn a_failed_view_leaves_the_diff() {
+    let git = scripted("a.rs");
+    let mut world = reviewing(&git);
+    set_reviews(&world, "reviewer@1/mine");
+    approve(&mut world);
+    assert!(world.engine.wait_for_runs(1));
+    world.finish(0, "not json");
+    told(&world, state_is(PanelState::Failed));
+    let entry = world.watch_entry("local", |entry| announcement(entry).is_some());
+    assert_eq!(entry.error, None);
+    let diff = announcement(&entry).unwrap().result_id;
+    assert!(world.result("local", diff).is_ok());
+}
+
+#[test]
+fn a_branch_switch_drops_the_old_threads() {
+    let git = scripted("a.rs");
+    let mut world = reviewing(&git);
+    set_reviews(&world, "reviewer@1/mine");
+    approve(&mut world);
+    assert!(world.engine.wait_for_runs(1));
+    wait_for("the changes were read", || !git.reads().is_empty());
+    git.switch("other");
+    // The new branch's view loads while the old one's still runs.
+    assert!(world.engine.wait_for_runs(2));
+    world.finish(0, &review("old.rs"));
+    let shown = answer(&world, 1, "new.rs");
+    assert_eq!(reviewed_paths(&mut world, &shown), ["new.rs"]);
+}
+
+#[test]
+fn another_view_never_shows_the_last_ones_result() {
+    let git = scripted("a.rs");
+    let mut world = reviewing(&git);
+    set_reviews(&world, "reviewer@1/mine");
+    approve(&mut world);
+    assert!(world.engine.wait_for_runs(1));
+    set_reviews(&world, "reviewer@1/theirs");
+    approve(&mut world);
+    assert!(world.engine.wait_for_runs(2));
+    world.finish(0, &review("old.rs"));
+    let shown = answer(&world, 1, "new.rs");
+    assert_eq!(reviewed_paths(&mut world, &shown), ["new.rs"]);
+}
+
+#[test]
+fn withdrawn_approval_asks_again() {
+    let (_git, world, _) = running();
+    let snapshot = world.trust.current();
+    let mut file: Value = serde_json::from_str(&snapshot.file.encode()).unwrap();
+    file["manifests"] = json!([]);
+    let trust = parse_trust_file(file.to_string().as_bytes()).unwrap();
+    world.trust.set(trust, (*snapshot.plugins).clone());
+    let asked = told(&world, state_is(PanelState::Untrusted));
+    assert_eq!(result_of(&asked), None);
+}
+
+#[test]
+fn an_updated_plugin_needs_approval() {
+    let (_git, world, _) = running();
+    world.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", &VIEWS.replace("1.0.0", "1.1.0")),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    let asked = told(&world, state_is(PanelState::Untrusted));
+    assert_eq!(result_of(&asked), None);
+    no_more_runs(&world, 1);
+}
+
+#[test]
+fn a_changes_panel_that_cant_run_reads_no_reviews() {
+    let (_git, world, _) = running();
+    let settings = json!({"version": 1, "settings": {
+        "git.reviews": "reviewer@1/mine", "git.base": 1,
+    }});
+    world.write(SETTINGS, &settings.to_string());
+    told(&world, gone);
+    no_more_runs(&world, 1);
+}
+
+#[test]
+fn a_restart_brings_the_view_back_with_the_panel() {
+    let (_git, mut world, _) = running();
+    world.rig.restart();
+    world.client = world.rig.client();
+    watch_panels(&mut world.client, &world.space, 1);
+    assert!(world.engine.wait_for_runs(2), "the view runs again");
+    let shown = answer(&world, 1, "a.rs");
+    world.watch_entry("local", |entry| announcement(entry).is_some());
+    assert_eq!(reviewed_paths(&mut world, &shown), ["a.rs"]);
 }

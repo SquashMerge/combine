@@ -586,6 +586,9 @@ pub const CHANGES_REFERENCE: &str = "combine@1/changes";
 /// The space setting that names what a local changes panel compares with.
 pub const BASE_SETTING: &str = "git.base";
 
+/// The space setting that names the panel type that fills Reviews beside local changes.
+pub const REVIEWS_SETTING: &str = "git.reviews";
+
 /// Whether `reference` is the built-in local changes panel; see [`is_events_reference`].
 pub fn is_changes_reference(reference: &PluginRef) -> bool {
     reference.to_string() == CHANGES_REFERENCE

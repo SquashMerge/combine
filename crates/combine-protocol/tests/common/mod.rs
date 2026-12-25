@@ -1133,6 +1133,17 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             ),
         ),
         (
+            "changes_reviews",
+            DaemonMessage::ChangesReviews(Box::new(ChangesReviews {
+                space: s(SPACE),
+                view: None,
+                error: None,
+            })),
+            control_frame(
+                r#"{"type":"changes_reviews","space":"/Users/me/src/trellis","view":null,"error":null}"#,
+            ),
+        ),
+        (
             "panel_pinned",
             DaemonMessage::PanelPinned(PanelPinned {
                 request: RequestId(14),

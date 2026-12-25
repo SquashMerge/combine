@@ -203,7 +203,7 @@ fn log_failure(space: &SpaceId, error: &ChangesError, took_ms: u64) {
 impl Server {
     /// A panel is watched as a stream's is: it is in its space's layout, and a client watches
     /// that layout.
-    fn changes_watched(&self, key: &ChangesKey) -> bool {
+    pub(super) fn changes_watched(&self, key: &ChangesKey) -> bool {
         PanelId::new(key.panel.clone()).is_ok_and(|panel| {
             !self.layouts.subscribers(&key.space).is_empty()
                 && self.layouts.is_placed(&key.space, &panel)
