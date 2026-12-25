@@ -7,12 +7,11 @@ import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
 import type { HostView, ItemStatus } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
-import { type IdleSince, trackerView, waitingText } from '../model/tracker';
-import { useUnansweredTick } from '../panels/RequestThread';
-import { useNow } from '../panels/useNow';
+import { type IdleSince, waitingText } from '../model/tracker';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { type ListSection, TrackerList } from './TrackerList';
 import { type SectionBefore, freeHeight, keepHeight, rowRead, sectionBefore } from './trackerHold';
+import { useTrackerView } from './useTrackerView';
 import './tracker.css';
 
 interface TrackerSectionProps {
@@ -22,13 +21,11 @@ interface TrackerSectionProps {
   onShowTerminal: (space: SpaceKey, terminal: TermId) => void;
   onShowSpace: (space: SpaceKey) => void;
   idleSince?: IdleSince | undefined;
-  now?: () => number;
+  now?: (() => number) | undefined;
 }
 
-const NEVER_IDLE: IdleSince = () => undefined;
-
 export const TrackerSection = memo(function TrackerSection({
-  hosts, port, openUrlPort, onShowTerminal, onShowSpace, idleSince = NEVER_IDLE, now = Date.now,
+  hosts, port, openUrlPort, onShowTerminal, onShowSpace, idleSince, now,
 }: TrackerSectionProps) {
   const id = useId();
   const [folded, setFolded] = useState(false);
@@ -36,13 +33,7 @@ export const TrackerSection = memo(function TrackerSection({
   const [folds, setFolds] = useState<ReadonlyMap<ItemStatus, boolean>>(new Map());
   const scroller = useRef<HTMLDivElement>(null);
   const header = useRef<HTMLButtonElement>(null);
-  const minute = useNow(now, hosts.some((host) => (host.tracker ?? []).length > 0));
-  // A started item says "No answer yet" once its agent has been idle for long enough.
-  const tick = useUnansweredTick(hosts.flatMap((host) => (host.tracker ?? []).map((item) => ({
-    idleSinceMs: item.start === null || item.owner === null ? undefined : idleSince(host, item.owner.terminal, item),
-  }))));
-  // Kept while only something else in the window changes: a long list takes some milliseconds.
-  const view = useMemo(() => trackerView(hosts, now(), idleSince), [hosts, now, idleSince, minute, tick]);
+  const view = useTrackerView(hosts, now, idleSince);
 
   // Only a change of the number is said, so the first one the app sees isn't.
   const [said, setSaid] = useState({ waiting: view.waiting, text: '' });

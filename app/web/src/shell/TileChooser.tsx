@@ -5,6 +5,7 @@ import type { HostId, TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
 import {
   DESCRIBE_MAX_LENGTH,
+  type ChooserOption,
   type DescribeOption,
   type ExistingTerminalRow,
   NO_PROMPT_PORT,
@@ -53,6 +54,10 @@ interface TileChooserProps {
   onLeft: (failure: string | null) => void;
   /** Plugin was chosen: the caller closes the chooser and opens the picker. `byKey` says the keyboard chose it. */
   onPlugin: (byKey: boolean, opener: Element | null) => void;
+  /** The Tracker option; absent when the app has no Tracker. */
+  tracker?: ChooserOption;
+  /** Tracker was chosen, and the focus is out of the dialog: the caller places it and closes the chooser. */
+  onTracker?: () => void;
   onSpawned: (terminal: TermId, instance: string | null) => void;
   /** The space's terminals for the Herdr step's Existing terminals, from the newest snapshot and layout. */
   existing: readonly ExistingTerminalRow[];
@@ -68,7 +73,7 @@ interface TileChooserProps {
 }
 
 type Step = 'choices' | 'herdr' | 'describe';
-type OptionKey = 'herdr' | 'plugin' | 'describe';
+type OptionKey = 'herdr' | 'plugin' | 'tracker' | 'describe';
 
 const FOCUSABLE =
   'button, input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled])';
@@ -224,7 +229,7 @@ function HerdrStep({
 }
 
 /**
- * The "Add to this tile" dialog: Herdr terminal, Plugin or Describe for one tile. It takes the
+ * The "Add to this tile" dialog: Herdr terminal, Plugin, Tracker or Describe for one tile. It takes the
  * focus only when a gesture opens it, and gives it back on close.
  */
 export function TileChooser({
@@ -241,6 +246,8 @@ export function TileChooser({
   left,
   onLeft,
   onPlugin,
+  tracker,
+  onTracker,
   onSpawned,
   existing,
   onPickExisting,
@@ -597,6 +604,16 @@ export function TileChooser({
       reason: null,
       pick: (event) => onPlugin(event.detail === 0, opener.current),
     },
+    ...(tracker === undefined ? [] : [{
+      key: 'tracker' as const,
+      title: 'Tracker',
+      detail: 'What your agents need from you',
+      reason: tracker.enabled ? (waiting ? WAITING_NOTE : null) : tracker.reason,
+      pick: () => {
+        giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
+        onTracker?.();
+      },
+    }]),
     {
       key: 'describe',
       title: 'Describe…',

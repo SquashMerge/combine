@@ -1,7 +1,7 @@
 import type { ClientSpaceState } from './clientState';
 import { dictGet, dictWith, emptyDict } from './dict';
 import { type LayoutTab, firstTileId, layoutTiles, tabOfTile, tileHolding } from './layout';
-import { ACTIVE_TERMINAL_TAB, isTerminalTab } from './terminalTabs';
+import { ACTIVE_TERMINAL_TAB, TRACKER_TAB, isTerminalTab } from './terminalTabs';
 
 /** The layout tab a space showed last in this run of the app, and the order the tabs were in then. */
 export interface LastShownTab {
@@ -157,6 +157,6 @@ export function tabPanels(tab: LayoutTab): string[] {
  * pinned terminals. The follow-active terminal counts as neither.
  */
 export function closingLoses(panels: readonly string[]): { panels: number; terminals: number } {
-  const terminals = panels.filter((panel) => isTerminalTab(panel) && panel !== ACTIVE_TERMINAL_TAB).length;
+  const terminals = panels.filter((panel) => isTerminalTab(panel) && panel !== ACTIVE_TERMINAL_TAB && panel !== TRACKER_TAB).length;
   return { panels: panels.filter((panel) => !isTerminalTab(panel)).length, terminals };
 }

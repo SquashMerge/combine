@@ -48,7 +48,7 @@ pub use followed_path::{names_git, FollowedPath, FollowedPathRefusal, FOLLOWED_P
 pub use kind_id::{valid_kind_name, KindId, KindRef};
 pub use layout::{
     InvalidId, LayoutRevision, LayoutTab, LayoutTabId, PanelId, SpaceLayout, Split, SplitDir,
-    SplitNode, Tile, TileId, ACTIVE_TERMINAL_TAB,
+    SplitNode, Tile, TileId, ACTIVE_TERMINAL_TAB, TRACKER_TAB,
 };
 pub use local_changes::{
     BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, ChangesHead, Fingerprint, NotABase,

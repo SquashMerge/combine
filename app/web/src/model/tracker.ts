@@ -253,5 +253,37 @@ const unsentText = ({ name, tracker = [] }: HostView): string => (tracker.length
   ? `The list of ${name} couldn't be sent.`
   : `The newest list of ${name} couldn't be sent, so what shows may be old.`);
 
+/** What the Tracker in a tile lists: everything, or what belongs to the space or the agent selected. */
+export type TrackerFilter = 'all' | 'space' | 'agent';
+
+/** What is selected in the window; `agent` is the space's active terminal. */
+export interface TrackerSelection {
+  space: SpaceKey;
+  agent: TermId | null;
+}
+
+/** The view with only the filter's rows. `waiting` stays: the filter doesn't change what waits. */
+export function filterTracker(view: TrackerView, filter: TrackerFilter, { space, agent }: TrackerSelection): TrackerView {
+  if (filter === 'all') return view;
+  const shown = ({ hostId, item: { space: path, owner } }: TrackerRow): boolean => {
+    if (hostId !== space.hostId) return false;
+    if (filter === 'space') return path === space.path;
+    // A terminal ID of an agent that is gone may be another program's by now.
+    return owner !== null && owner.terminal === agent && (owner.presence === 'here' || owner.presence === 'moved');
+  };
+  const groups = view.groups.map((group) => ({ ...group, rows: group.rows.filter(shown) }));
+  return { ...view, groups: groups.filter((group) => group.rows.length > 0) };
+}
+
+/** What the Tracker in a tile says when it lists nothing. */
+export function emptyText(filter: TrackerFilter, agent: TerminalSummary | null): string {
+  if (filter === 'space') return 'Nothing from the agents of this space.';
+  if (filter === 'all') return 'Nothing yet. What your agents need from you shows here.';
+  if (agent === null || agent.agent === null || agent.state === 'exited') {
+    return 'No agent is selected. Click the terminal of one in the rail.';
+  }
+  return `Nothing from ${agent.name}.`;
+}
+
 /** What a screen reader is told when the number changes. */
 export const waitingText = (waiting: number): string => `Tracker: ${waiting} waiting for you`;

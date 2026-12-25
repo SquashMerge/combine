@@ -81,6 +81,22 @@ describe('TileTree', () => {
     expect(body.querySelector('code')?.textContent).toBe('a');
   });
 
+  it('draws the tracker before there is anything to know of the terminals', () => {
+    const root: LayoutNode = { type: 'tile', id: 't1', panels: ['.tracker', '.other'], active: '.tracker' };
+    const layout = fixtureLayout({ tabs: oneTab(root), error: null, dropped: null });
+    const tree = (tracker?: string) => (
+      <TileTree
+        layout={layout} tab={firstTab(layout)} strip={null} notice={null} error={null} focusedTile="t1" activeTabs={{}} tracker={tracker}
+        onFocus={vi.fn()} onSelectTab={vi.fn()} onSplit={vi.fn()} onClose={vi.fn()} terminalPort={new MemoryTerminalPort()}
+      />
+    );
+    const { rerender } = render(tree('The list'));
+    expect(tile('t1').getByRole('tabpanel').textContent).toBe('The list');
+    expect(tile('t1').getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Tracker', '.other']);
+    rerender(tree());
+    expect(tile('t1').getByRole('tabpanel').textContent).toBe('Panel .tracker is missing');
+  });
+
   it('shows invalid-file error banner', () => {
     mount(fixtureLayout({ dropped: null }));
     expect(screen.getByRole('alert').textContent).toBe('layout.json is invalid');

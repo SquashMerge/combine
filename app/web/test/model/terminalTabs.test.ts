@@ -3,6 +3,7 @@ import type { BackendView, TerminalSummary } from '../../src/model/hosts';
 import type { HostId, TermId } from '../../src/model/ids';
 import {
   ACTIVE_TERMINAL_TAB,
+  TRACKER_TAB,
   type TerminalTabsContext,
   parseTerminalTabId,
   terminalTabEntry,
@@ -162,4 +163,14 @@ describe('terminalTabLabel and terminalTabKind', () => {
     expect(label('.terminal/core-a/hc:t8', context({ backend: null }))).toEqual(['hc:t8', 'terminal-pending']);
     expect(label('.bogus')).toEqual(['.bogus', 'missing']);
   });
+});
+
+it('the tracker tab is no terminal', () => {
+  for (const ctx of [context(), context({ backend: null, activeTerminal: null })]) {
+    const entry = terminalTabEntry(TRACKER_TAB, ctx);
+    expect(entry).toEqual({ kind: 'tracker' });
+    expect([terminalTabLabel(TRACKER_TAB, entry!), terminalTabKind(entry!)]).toEqual(['Tracker', 'tracker']);
+  }
+  expect(terminalTabEntry('.tracker/x', context())).toEqual({ kind: 'unknown' });
+  expect(parseTerminalTabId(TRACKER_TAB)).toBeNull();
 });

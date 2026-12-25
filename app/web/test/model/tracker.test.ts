@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { type HostView, type ItemStatus, type TrackerItem, parseHostsSnapshot } from '../../src/model/hosts';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { HoldReason, PanelRequest, PanelThread, ThreadMessage } from '../../src/model/panelThreads';
-import { type TrackerRow, linkView, trackerView, waitingText } from '../../src/model/tracker';
+import { type TrackerRow, filterTracker, linkView, trackerView, waitingText } from '../../src/model/tracker';
 import { HOST_A, HOST_B, agent, host, loadFixtureSnapshot, space, terminal } from '../support/snapshots';
 
 const MINUTE = 60_000;
@@ -375,5 +375,33 @@ describe('a link says where it goes', () => {
     expect(linkView('https://')).toBeNull();
     const links = [{ url: 'file:///etc/passwd' }, { url: 'https://example.com/a' }];
     expect(rowIn(hostWith([item('1', { links })])).links).toEqual([{ text: 'example.com', address: 'https://example.com/a' }]);
+  });
+});
+
+describe('the filter of a tile', () => {
+  const shown = (view: ReturnType<typeof trackerView>) => view.groups.flatMap(({ rows }) => rows.map(({ key }) => key));
+  const items = [
+    item('1'), item('2', { space: '/src/other', owner: { ...HERE, presence: 'moved' } }), item('3', { owner: { ...HERE, presence: 'other_program' } }),
+    item('4', { status: 'waiting_on_operator', owner: { ...HERE, terminal: 'hc:t9' as TermId } }), item('5', { owner: null }),
+  ];
+  // The other host has the same path, and its core the same terminal ID.
+  const view = trackerView([hostWith(items), { ...hostWith([item('1'), item('6', { status: 'waiting_on_operator' })]), name: 'two', hostId: HOST_B }], NOW);
+  const here = { hostId: HOST_A, path: '/src/widgets' };
+
+  it('keeps the rows of the space, on its host', () => {
+    expect(shown(filterTracker(view, 'space', { space: here, agent: null }))).toEqual([`${HOST_A}:4`, `${HOST_A}:1`, `${HOST_A}:3`, `${HOST_A}:5`]);
+  });
+
+  it('keeps the rows of the agent, in whatever space, not those of one that had its terminal before', () => {
+    const own = filterTracker(view, 'agent', { space: here, agent: T8 });
+    expect(shown(own)).toEqual([`${HOST_A}:1`, `${HOST_A}:2`]);
+    expect(own.groups.map(({ status }) => status)).toEqual(['todo']);
+    expect(shown(filterTracker(view, 'agent', { space: here, agent: null }))).toEqual([]);
+  });
+
+  it('leaves the number of what waits', () => {
+    expect(view.waiting).toBe(2);
+    expect(filterTracker(view, 'agent', { space: here, agent: T8 }).waiting).toBe(2);
+    expect(filterTracker(view, 'all', { space: here, agent: null })).toBe(view);
   });
 });

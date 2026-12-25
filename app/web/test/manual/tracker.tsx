@@ -4,7 +4,8 @@
  * and the one being read where they are, that a list too long scrolls inside its 40% with Settings in
  * sight, and that the rows of the spaces don't move. `tracker.html?scene=many` and the other names in
  * `SCENES` draw one state to look at, with `&light` in the light theme and `&width=420` for the rail's
- * width. `?live=done` and the other names in `LIVE` answer a press as a daemon does, for a real mouse:
+ * width. `&tile` draws the scene in a tile instead, of that width, with `&filter=agent` and the like.
+ * `?live=done` and the other names in `LIVE` answer a press as a daemon does, for a real mouse:
  * `window.live` has what was sent and opened. All items are made up.
  */
 import { createRoot } from 'react-dom/client';
@@ -18,6 +19,7 @@ import { resolveLook } from '../../src/model/look';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { SpaceRail } from '../../src/shell/SpaceRail';
 import { TrackerSection } from '../../src/shell/TrackerSection';
+import { TRACKER_TILE_STATE, TrackerTile, type TrackerTileState } from '../../src/shell/TrackerTile';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
@@ -62,6 +64,8 @@ const SCENES: Record<string, { items: TrackerItem[]; patch?: Partial<HostView>; 
   refused: { items: [todo(1)], fail: 'Claude is waiting for an answer in its terminal' },
   offline: { items: [...ONE, todo(2), todo(3, { start: startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) })],
     patch: { connection: { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } } },
+  unsent: { items: MANY.slice(0, 2), patch: { trackerUnsent: true } },
+  never: { items: [], patch: { trackerUnsent: true } },
   done: { items: [item(1, { status: 'done', doneBy: 'user', owner: claude }), item(2, { status: 'done', doneBy: 'agent', owner: claude })], open: ['Done'] },
 };
 
@@ -91,8 +95,24 @@ function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false)
   ));
 }
 
+/** The same items in a tile of the size given. */
+function drawTile(items: TrackerItem[], width: number, height: number, state: TrackerTileState = TRACKER_TILE_STATE, patch: Partial<HostView> = {}): void {
+  const hosts = [trackerHost(items, { spaces: SPACES, ...patch })];
+  const again = (next: TrackerTileState) => drawTile(items, width, height, next, patch);
+  flushSync(() => root.render(
+    <div className="tile" style={{ width, height }}>
+      <div className="tile-body">
+        <TrackerTile
+          hosts={hosts} space={SPACES[0]!.key} selected={TERMINALS[0]!} port={port} openUrlPort={open}
+          onShowTerminal={none} onShowSpace={none} state={state} onState={(change) => again(change(state))} now={() => NOW}
+        />
+      </div>
+    </div>,
+  ));
+}
+
 const settle = () => new Promise<void>((done) => { setTimeout(done, 150); });
-const button = (name: string): HTMLElement => [...document.querySelectorAll<HTMLElement>('.tracker button')].find((one) => one.textContent!.startsWith(name) || one.textContent!.includes(` (`) && one.textContent!.includes(name))!;
+const button = (name: string): HTMLElement => [...document.querySelectorAll<HTMLElement>('.tracker-body button, .tracker button')].find((one) => one.textContent!.startsWith(name) || one.textContent!.includes(` (`) && one.textContent!.includes(name))!;
 const row = (title: string) => button(title).closest('li')!;
 const y = (element: Element) => Math.round(element.getBoundingClientRect().top * 10) / 10;
 const body = () => document.querySelector<HTMLElement>('.tracker-body')!;
@@ -233,6 +253,27 @@ async function checks(): Promise<void> {
   same('the row pointed at goes, then one above', seventh, y(row('Item 7')));
   leave();
 
+  const both = [...long, plain(40, { status: 'todo' })];
+  draw([]);
+  drawTile(both, 360, 300);
+  const top0 = y(document.querySelector('.tracker-filter')!);
+  add('in a tile the list scrolls', body().scrollHeight > body().clientHeight && document.querySelector('.tile-body')!.scrollHeight <= document.querySelector('.tile-body')!.clientHeight, [body().scrollHeight, body().clientHeight]);
+  body().scrollTop = 200;
+  same('and the filter over it stays', top0, y(document.querySelector('.tracker-filter')!));
+  over(row('Item 8').querySelector('.tracker-actions')!);
+  const eighth = y(row('Item 8'));
+  drawTile(both.slice(2), 360, 300);
+  same('in a tile, items that go above the row under the pointer', eighth, y(row('Item 8')));
+  drawTile(both, 360, 300);
+  same('and that come back', eighth, y(row('Item 8')));
+  body().dispatchEvent(new PointerEvent('pointerleave'));
+  drawTile(both, 360, 300, { ...TRACKER_TILE_STATE, filter: 'space' });
+  add('another filter starts at the top', body().scrollTop === 0 && body().style.paddingTop === '', [body().scrollTop, body().style.cssText]);
+  add('no sideways scroll in a tile', body().scrollWidth <= body().clientWidth, [body().scrollWidth, body().clientWidth]);
+  root.render(null);
+  await settle();
+  draw(long);
+
   add('no sideways scroll', body().scrollWidth <= body().clientWidth, [body().scrollWidth, body().clientWidth]);
   const failed = results.filter(({ pass }) => !pass).length;
   document.getElementById('result')!.textContent = `${failed === 0 ? 'PASS' : 'FAIL'} ${results.length - failed}/${results.length}\n${JSON.stringify(results, null, 1)}`;
@@ -244,9 +285,11 @@ async function scene(name: string): Promise<void> {
     settings: { ...SETTINGS_DEFAULTS, version: 1, theme: 'paper' }, herdr: null, systemDark: false, isFontAvailable: () => true,
   }));
   const chosen = SCENES[name]!;
-  draw(chosen.items, chosen.patch, chosen.hosts);
   const width = QUERY.get('width');
-  if (width !== null) document.querySelector<HTMLElement>('nav')!.style.cssText = `flex-basis: ${width}px; width: ${width}px`;
+  if (QUERY.has('tile')) {
+    drawTile(chosen.items, Number(width ?? 420), innerHeight, { ...TRACKER_TILE_STATE, filter: (QUERY.get('filter') ?? 'all') as 'all' }, chosen.patch);
+  } else draw(chosen.items, chosen.patch, chosen.hosts);
+  if (!QUERY.has('tile') && width !== null) document.querySelector<HTMLElement>('nav')!.style.cssText = `flex-basis: ${width}px; width: ${width}px`;
   for (const title of chosen.open ?? []) button(title).click();
   if (chosen.fail !== undefined) {
     actions.fail(chosen.fail);

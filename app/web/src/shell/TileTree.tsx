@@ -13,6 +13,7 @@ import type { JsonObject } from '../model/records';
 import { type SettingsListing, type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
 import type { TerminalFocusTarget } from '../model/terminalFocus';
 import {
+  TRACKER_TAB,
   type TerminalTabEntry,
   type TerminalTabsContext,
   isTerminalTab,
@@ -67,8 +68,9 @@ function TileActionIcon({ action }: { action: keyof typeof TILE_ACTION_PATHS }) 
   );
 }
 
-/** The title of a terminal tab's ×: it says the terminal keeps running only where the list shows that it is. */
+/** The title of the × of a terminal tab or the Tracker's: it says the terminal keeps running only where the list shows that it is. */
 function removeTabTitle(entry: TerminalTabEntry): string {
+  if (entry.kind === 'tracker') return 'Take the tracker out of this tile';
   const terminal = entry.kind === 'pinned' || entry.kind === 'follow-active' ? entry.terminal : null;
   const running = terminal !== null && terminal.state !== 'exited' && terminal.state !== 'unknown';
   return running ? 'Remove tab (the terminal keeps running)' : 'Remove tab';
@@ -116,6 +118,8 @@ interface TileTreeProps {
   /** Sends a split's new ratio; the dividers are drawn without it, but do nothing. */
   onSetRatio?: SetRatio;
   terminalPort: TerminalPort;
+  /** What the Tracker's tab shows; without it, that it is missing. */
+  tracker?: ReactNode;
   /** What the terminal tabs of this space resolve against; null when the host isn't known. */
   terminalTabs?: TerminalTabsContext | null;
   /** Picks the terminal the follow-active tab shows. */
@@ -177,7 +181,7 @@ export const READ_ONLY_TITLE = 'This layout is read-only';
 interface TerminalTabBodyProps {
   tabId: string;
   tile: string;
-  entry: TerminalTabEntry;
+  entry: Exclude<TerminalTabEntry, { kind: 'tracker' }>;
   ctx: TerminalTabsContext;
   focused: boolean;
   offline: OfflineReason | null;
@@ -370,6 +374,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onAddPanel,
     onClose,
     terminalPort,
+    tracker,
     terminalTabs = null,
     onSelectActiveTerminal,
     onRepinTerminal,
@@ -405,11 +410,11 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   const active = shownPanel(node, activeTabs);
   const focused = focusedTile === node.id;
   const list = panels?.list ?? null;
-  // A tab ID that starts with `.` is a terminal tab, whatever the panel list says.
+  // A tab ID that starts with `.` is a terminal tab or the Tracker's, whatever the panel list says.
   const terminalEntry = (id: string): TerminalTabEntry | null =>
     terminalTabs === null
       ? isTerminalTab(id)
-        ? { kind: 'unknown' }
+        ? { kind: id === TRACKER_TAB ? 'tracker' : 'unknown' }
         : null
       : terminalTabEntry(id, terminalTabs);
   const activeEntry = active === null ? null : terminalEntry(active);
@@ -597,7 +602,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
       <div className="tile-body" role="tabpanel">
         {active === null ? (
           'No panels'
-        ) : activeEntry !== null && terminalTabs !== null ? (
+        ) : activeEntry?.kind === 'tracker' && tracker !== undefined ? (
+          tracker
+        ) : activeEntry !== null && activeEntry.kind !== 'tracker' && terminalTabs !== null ? (
           <TerminalTabBody
             tabId={active}
             tile={node.id}

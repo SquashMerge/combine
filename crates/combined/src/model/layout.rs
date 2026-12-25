@@ -9,6 +9,9 @@ const MAX_ID_BYTES: usize = 256;
 /// The tab that shows each client's active terminal of the space.
 pub const ACTIVE_TERMINAL_TAB: &str = ".active-terminal";
 
+/// The tab that shows the user's Tracker, over all their hosts (#381).
+pub const TRACKER_TAB: &str = ".tracker";
+
 /// Why a tile or panel ID was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidId {
@@ -99,7 +102,7 @@ impl PanelId {
         PanelId(ACTIVE_TERMINAL_TAB.to_string())
     }
 
-    /// A terminal tab, which each layout tab may hold once. Any other ID names a data panel,
+    /// A terminal tab or the Tracker's, which each layout tab may hold once. Any other ID names a data panel,
     /// which the whole layout holds once.
     pub fn is_terminal_tab(&self) -> bool {
         self.0.starts_with('.')

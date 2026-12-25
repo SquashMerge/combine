@@ -53,6 +53,8 @@ describe('layout tab marks', () => {
     expect(marks(nextTabMarks(before, [tab('main', 'a'), tab('two', 'b')], 1, 'main', new Set(['b'])))).toEqual([]);
     const terminal = nextTabMarks(before, [tab('main', 'a'), tab('two', '.active-terminal')], 1, 'main', none);
     expect(terminal.arrived.size).toBe(0);
+    const tracker = nextTabMarks(before, [tab('main', 'a'), tab('two', '.tracker')], 1, 'main', none);
+    expect(tracker.arrived.size).toBe(0);
   });
 
   it('keeps a mark until the tab is shown or the panel leaves it', () => {

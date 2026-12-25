@@ -27,6 +27,7 @@ Agents can leave you a note of what they need: a decision, a review, or work the
 - **Go to the agent:** click the line under the title. It shows the agent's terminal, or the space if the terminal is gone. Nothing is sent.
 - **Start** (on a to-do) tells the agent to begin. The row then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
 - **Done** closes an item, and **Reopen** in the **Done** group brings it back.
+- **In a tile:** click a tile's `+` and pick **Tracker**, or run **Show the tracker here** in the command palette, to have the list beside your terminals. Above it, **Show** picks all items, those of this space, or those of the selected agent, the one whose terminal is active. The rail always lists all.
 
 A new item never takes the keyboard, opens anything or moves the row you are pointing at. While your pointer is in the rail the list keeps its size: scroll it to see what has come in, or move the pointer away.
 

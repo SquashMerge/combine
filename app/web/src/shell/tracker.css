@@ -1,4 +1,4 @@
-/* The Tracker in the rail (#381), over Settings: at most 40% of the rail, and it scrolls inside. */
+/* The Tracker (#381). In the rail it is over Settings: at most 40% of the rail, and it scrolls inside. */
 .tracker-place {
   display: flex;
   flex: none;
@@ -21,14 +21,14 @@
 }
 
 .tracker h2,
-.tracker h3 {
+.tracker-group h3 {
   flex: none;
   margin: 0;
   font-size: 12px;
   line-height: 18px;
 }
 
-:is(.tracker h2, .tracker h3) > button {
+:is(.tracker h2, .tracker-group h3) > button {
   gap: 4px;
   min-height: 24px;
   padding: 0 8px 0 4px;
@@ -45,7 +45,7 @@
   color: var(--text);
 }
 
-:is(.tracker h2, .tracker h3) > button > [aria-hidden] {
+:is(.tracker h2, .tracker-group h3) > button > [aria-hidden] {
   width: 12px;
   color: var(--text-muted);
 }
@@ -89,6 +89,44 @@
   align-items: flex-start;
   min-width: 0;
   padding-left: 12px;
+}
+
+/* In a tile (#381): the filter stays over the list, which scrolls under it. */
+.tracker-tile {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 8px 0 0 8px;
+}
+
+.tracker-filter {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 6px 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tracker-filter > select {
+  min-width: 0;
+  min-height: 28px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--text);
+}
+
+/* Not so wide that a row's buttons are far from its title. */
+.tracker-tile .tracker-groups {
+  max-width: 640px;
+}
+
+.tracker-tile .tracker-error {
+  color: var(--danger);
 }
 
 /* Text that is pressed: it has no frame until it is pointed at. */

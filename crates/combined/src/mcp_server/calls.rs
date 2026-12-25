@@ -36,7 +36,7 @@ use crate::core::{
 use crate::model::{
     valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink, ItemStatus, KindRef,
     LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef, RefreshPolicy,
-    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX,
+    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX, TRACKER_TAB,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
@@ -1335,6 +1335,9 @@ fn tile_entries(tab: &LayoutTab, panels: &[PanelView]) -> Vec<String> {
 fn shown_title(panel: &PanelId, panels: &[PanelView]) -> Option<String> {
     if *panel == PanelId::active_terminal() {
         return Some("the active terminal".to_owned());
+    }
+    if panel.as_str() == TRACKER_TAB {
+        return Some("the user's tracker".to_owned());
     }
     if panel.is_terminal_tab() {
         return Some("a pinned terminal".to_owned());

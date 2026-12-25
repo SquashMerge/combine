@@ -1,5 +1,5 @@
 /**
- * The Tracker's items in their groups (#381), for the rail. An item that arrives, changes or goes
+ * The Tracker's items in their groups (#381), for the rail and a tile. An item that arrives, changes or goes
  * takes no focus, opens nothing and leaves what the user points at or reads where it is; only the
  * user's own press moves anything. Titles are plain text; no ID is ever shown.
  */
@@ -15,7 +15,7 @@ import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { type Places, type SectionBefore, hold, placeIn, placesOf, release, reveal, rowRead } from './trackerHold';
 
 /** The groups the rail shows open until the user folds them. */
-const OPEN_AT_FIRST: ReadonlySet<ItemStatus> = new Set<ItemStatus>(['waiting_on_operator', 'todo']);
+const OPEN_IN_RAIL: ReadonlySet<ItemStatus> = new Set<ItemStatus>(['waiting_on_operator', 'todo']);
 
 type ActionName = ItemAction['type'];
 
@@ -30,10 +30,14 @@ interface Press {
 
 export interface TrackerListProps {
   view: TrackerView;
+  /** Every item there is, when `view` shows only some: what is open in the others stays so. */
+  all?: TrackerView;
   port: Pick<TerminalActionPort, 'actOnItem'>;
   openUrlPort: OpenUrlPort;
   onShowTerminal: (space: SpaceKey, terminal: TermId) => void;
   onShowSpace: (space: SpaceKey) => void;
+  /** The groups shown open until the user folds them; the rail's without it. */
+  openAtFirst?: ReadonlySet<ItemStatus>;
   /** The groups the user has opened or closed. */
   folds: ReadonlyMap<ItemStatus, boolean>;
   onFold: (status: ItemStatus, open: boolean) => void;
@@ -96,14 +100,14 @@ const onlySet = (all: ReadonlySet<string>, keys: ReadonlySet<string>): ReadonlyS
 const onlyMap = <T,>(all: ReadonlyMap<string, T>, keys: ReadonlySet<string>): ReadonlyMap<string, T> =>
   [...all.keys()].every((key) => keys.has(key)) ? all : new Map([...all].filter(([key]) => keys.has(key)));
 
-export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpace, folds, onFold, scroller, section, header }: TrackerListProps) {
+export function TrackerList({ view, all = view, port, openUrlPort, onShowTerminal, onShowSpace, openAtFirst = OPEN_IN_RAIL, folds, onFold, scroller, section, header }: TrackerListProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
   const list = useRef<HTMLDivElement>(null);
   const calls = useRef(0);
   const newestOf = useRef<ReadonlyMap<string, Newest>>(new Map());
   // What the user opened or pressed goes with its item: an ID may come again for another one.
-  const items = useMemo(() => new Map(view.groups.flatMap(({ rows }) => rows.map((row) => [row.key, row.item] as const))), [view]);
+  const items = useMemo(() => new Map(all.groups.flatMap(({ rows }) => rows.map((row) => [row.key, row.item] as const))), [all]);
   const keys = useMemo(() => new Set(items.keys()), [items]);
   const [known, setKnown] = useState(keys);
   if (known !== keys) {
@@ -131,7 +135,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   /** The Done or Reopen that is out: its row goes, and with `keyed` the focus moves on to the next one. */
   const leaving = useRef<{ row: string; act: ActionName; keyed: boolean } | null>(null);
 
-  const shownOpen = (status: ItemStatus): boolean => folds.get(status) ?? OPEN_AT_FIRST.has(status);
+  const shownOpen = (status: ItemStatus): boolean => folds.get(status) ?? openAtFirst.has(status);
 
   /** The place not to move: where the focus is, or the pointer or what is over it, or else an open item in sight. */
   const wantedPlace = (): string | null => {
