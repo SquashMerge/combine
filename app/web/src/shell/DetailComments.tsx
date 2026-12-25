@@ -4,9 +4,9 @@
  * here takes the focus but by the user's own key or click.
  */
 import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import { type DiffSubject, linesLabel } from '../model/panelThreads';
+import { aboutLabel, commentLabel, type DiffSubject, linesLabel } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
-import { AgentSelect, composing, picked, Place, RowButton, focusAtEnd } from '../panels/RequestThread';
+import { AgentSelect, composing, picked, Place, RowButton, focusText } from '../panels/RequestThread';
 import { focusPicked } from '../renderers/view/diffPick';
 import {
   countOf, type DetailBox, type DetailCommentsOffer, type DetailEntry, type DetailKey, unquotable, unsent, useDetailEntry,
@@ -140,7 +140,7 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
         <ul ref={list} className="request-list" aria-label="Comments">
           {rows.map(({ id, anchor, text }, index) => (
             <li key={id} className="request-row" data-request={id} data-testid="detail-draft">
-              <Place anchor={anchor} place={places[index]!} quoted onGo={() => store.goTo(at, anchor)} />
+              <Place anchor={anchor} place={places[index]!} quoted onGo={(to) => store.goTo(at, anchor, to)} />
               <p className="request-message">{text}</p>
               <div className="request-buttons">
                 <RowButton id={`${id}:edit`} label="Edit" blocked={out} justMoved={justMoved}
@@ -166,16 +166,17 @@ function Box({ offer: { store }, at, box, wantsFocus }: {
   // Only after a click or a key: a box drawn again takes no focus.
   useEffect(() => {
     if (!wantsFocus) return;
-    if (field.current !== null) focusAtEnd(field.current);
+    if (field.current !== null) focusText(field.current, box);
     store.focused(at);
-  }, [at, store, wantsFocus]);
+  }, [at, box, store, wantsFocus]);
   const refused = unquotable(box);
   const empty = refused || box.text.trim() === '';
-  const lines = linesLabel(box.anchor);
+  const about = aboutLabel(box.anchor);
   return (
     <div className="request-box">
-      <p className="request-place">{lines}</p>
-      <textarea ref={field} rows={2} data-testid="detail-comment-text" aria-label={`Comment on ${lines}`} placeholder="Your comment"
+      <p className="request-place">{linesLabel(box.anchor)}</p>
+      {about !== null && <p className="request-about">{about}</p>}
+      <textarea ref={field} rows={2} data-testid="detail-comment-text" aria-label={commentLabel(box.anchor)} placeholder="Your comment"
         value={box.text} readOnly={refused} onChange={(event) => store.write(at, event.target.value)}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
           if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || composing(event)) return;

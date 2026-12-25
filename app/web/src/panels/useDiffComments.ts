@@ -3,16 +3,16 @@ import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
   type DiffAnchor, type DiffSubject, type PanelRequest, type PanelThread, type PanelThreads, type RequestView,
-  type ThreadControls, type ThreadEntry, type ThreadSpace, appName, isUnfinished, requestView, waitingRequests,
+  type ThreadControls, type ThreadEntry, type ThreadSpace, ADDRESS_TEXT, appName, isUnfinished, linesFixed, requestView, waitingRequests,
 } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
-import type { CardAction, CardButton, DiffCard, DiffComments, DrawnDiff } from '../renderers/view/diffComments';
+import type { CardAction, CardButton, DiffCard, DiffComments, DrawnDiff, GoTo } from '../renderers/view/diffComments';
 import { alsoSends, dropFirst, listed, openBox, picked as stillThere, startingChoice, terminalsFor, useUnansweredTick } from './RequestThread';
 
 /** The threads, as a panel that draws a diff uses them. */
 export interface DiffThreads extends ThreadControls {
   report: (space: SpaceKey, panel: string, drawn: DrawnDiff | null) => void;
-  reach: (space: SpaceKey, panel: string, go: (anchor: DiffAnchor) => void) => () => void;
+  reach: (space: SpaceKey, panel: string, go: GoTo) => () => void;
 }
 
 const NO_CARDS: readonly DiffCard[] = [];
@@ -102,7 +102,7 @@ export function useDiffComments(
   const now = threads?.space(space);
   const online = connected && now?.session != null;
   const anchor = box?.anchor;
-  const fixed = box?.id != null;
+  const fixed = linesFixed(box);
   const picked = useMemo(() => (anchor === undefined ? null : { anchor, fixed }), [anchor, fixed]);
 
   const commented = thread !== null && (thread.drafts.length > 0 || thread.requests.some((request) => request.anchor !== null));
@@ -126,11 +126,15 @@ export function useDiffComments(
 
   const report = useCallback((diff: DrawnDiff | null) => store?.report(space, panel, diff), [panel, space, store]);
   const reach = useCallback(
-    (go: (lines: DiffAnchor) => void) => store?.reach(space, panel, go) ?? (() => {}), [panel, space, store],
+    (go: GoTo) => store?.reach(space, panel, go) ?? (() => {}), [panel, space, store],
   );
   const pick = useMemo((): DiffComments['pick'] => (!online || store === undefined ? undefined : (lines, how) => {
     const at = offered.current!.space(space);
     store.pick(space, panel, lines, how.by, how.extended, startingChoice(store.entry(space, panel).thread, at), at.session);
+  }), [online, panel, space, store]);
+  const address = useMemo((): DiffComments['address'] => (!online || store === undefined ? undefined : (lines, by) => {
+    const at = offered.current!.space(space);
+    store.pick(space, panel, lines, by, false, startingChoice(store.entry(space, panel).thread, at), at.session, ADDRESS_TEXT);
   }), [online, panel, space, store]);
   const act = useCallback((id: DecimalU64, action: CardAction) => {
     const current = offered.current;
@@ -156,7 +160,7 @@ export function useDiffComments(
     }
   }, [panel, space]);
   return useMemo(
-    () => (store === undefined ? undefined : { subject, picked, pick, report, reach, cards, cardsOff: !online || out, act }),
-    [act, cards, online, out, pick, picked, reach, report, store, subject],
+    () => (store === undefined ? undefined : { subject, picked, pick, address, report, reach, cards, cardsOff: !online || out, act }),
+    [act, address, cards, online, out, pick, picked, reach, report, store, subject],
   );
 }

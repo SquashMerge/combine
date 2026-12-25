@@ -1,8 +1,8 @@
 /** A comment under its lines in a diff. It only reads: the box writes, and the list holds the whole of it. */
 import { memo, useCallback, useContext, useId, useLayoutEffect, useRef, useState } from 'react';
-import type { QuotedLine } from '../../model/panelThreads';
+import { aboutLabel, type QuotedLine } from '../../model/panelThreads';
 import { OPEN_URL_ATTRIBUTE } from '../links';
-import { DiffCommentsContext, QUOTE_ON_CARD } from './diffComments';
+import { DiffCommentsContext, isAbout, QUOTE_ON_CARD } from './diffComments';
 import type { CardButton, PlacedCard } from './diffComments';
 import { DiffRowContext, useControl } from './diffList';
 import './diff.css';
@@ -94,6 +94,10 @@ export const DiffComment = memo(function DiffComment({ placed }: { placed: Place
   const one = start === end;
   const lines = `${side} ${one ? `line ${start}` : `lines ${start}–${end}`}`;
   const quoted = lost === undefined ? [] : card.anchor.lines.slice(0, QUOTE_ON_CARD);
+  const about = aboutLabel(card.anchor);
+  const listed = useContext(DiffRowContext);
+  const link = listed !== undefined && isAbout(card.anchor, listed.threads) ? card.anchor.about!.url : null;
+  const toThread = useControl(() => { if (link !== null) listed?.showThread(link); });
   const more: CardButton = { action: 'show', label: 'Show all' };
   const alsoId = useId();
   const sends = ({ action }: CardButton) => action === 'send' || action === 'send_again' || action === 'send_draft';
@@ -103,7 +107,7 @@ export const DiffComment = memo(function DiffComment({ placed }: { placed: Place
       className="combine-view__diff-comment"
       role="group"
       aria-label={[`Comment on ${side} ${one ? `line ${start}` : `lines ${start} to ${end}`}`, card.label,
-        lost && LOST[lost]].filter(Boolean).join(', ')}
+        about, lost && LOST[lost]].filter(Boolean).join(', ')}
       data-comment={card.id}
       data-on={side}
       data-finished={card.finished ? 'true' : undefined}
@@ -111,6 +115,11 @@ export const DiffComment = memo(function DiffComment({ placed }: { placed: Place
     >
       <p className="combine-view__diff-comment-head">
         <span>{`You · ${lines}`}</span>
+        {about !== null && (link === null ? <span>{about}</span> : (
+          <button ref={toThread} type="button" title="Show the review thread" tabIndex={listed?.active === false ? -1 : undefined}>
+            {about}
+          </button>
+        ))}
         {lost !== undefined && <span className="combine-view__diff-comment-lost">{LOST[lost]}</span>}
         <strong>{card.label}</strong>
       </p>

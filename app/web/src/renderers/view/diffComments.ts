@@ -1,6 +1,6 @@
 /** Where a comment on lines of a diff points, and where those lines are in the diff drawn now. */
 import { createContext } from 'react';
-import type { DiffAnchor, DiffSubject, QuotedLine, ThreadButton } from '../../model/panelThreads';
+import type { CommentPlace, DiffAnchor, DiffSubject, QuotedLine, ThreadButton } from '../../model/panelThreads';
 import type { DecimalU64 } from '../../model/ids';
 import type { BoundDiff } from './binder';
 import { parsedFile } from './diffList';
@@ -42,21 +42,29 @@ const bytesOf = (character: string): number => {
   return point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
 };
 
-function quote(lines: readonly SideLine[]): QuotedLine[] {
+/** As much of the text as `max` bytes hold, in whole characters. */
+export function startOf(text: string, max: number): string {
+  let left = max;
+  let end = 0;
+  for (const character of text) {
+    left -= bytesOf(character);
+    if (left < 0) break;
+    end += character.length;
+  }
+  return text.slice(0, end);
+}
+
+const utf8Length = (text: string): number => [...text].reduce((sum, character) => sum + bytesOf(character), 0);
+
+/** The lines as a comment keeps them, from the first. The limits may end it before the last. */
+export function quote(lines: readonly (Omit<QuotedLine, 'cut'> & { cut?: boolean })[]): QuotedLine[] {
   const quoted: QuotedLine[] = [];
   let left = QUOTE_BYTES;
-  for (const { line: { text }, changed } of lines.slice(0, QUOTE_LINES)) {
-    let bytes = 0;
-    let end = 0;
-    for (const character of text) {
-      const more = bytesOf(character);
-      if (bytes + more > QUOTE_LINE_BYTES) break;
-      bytes += more;
-      end += character.length;
-    }
-    if (bytes > left) break;
-    left -= bytes;
-    quoted.push({ text: text.slice(0, end), changed, cut: end < text.length });
+  for (const { text, changed, cut = false } of lines.slice(0, QUOTE_LINES)) {
+    const start = startOf(text, QUOTE_LINE_BYTES);
+    left -= utf8Length(start);
+    if (left < 0) break;
+    quoted.push({ text: start, changed, cut: cut || start.length < text.length });
   }
   return quoted;
 }
@@ -75,7 +83,7 @@ export function anchorOf(
   const { oldId, newId } = file.sections[around.section]!;
   return {
     type: 'diff', path: node.path, side, section: around.section, start, end,
-    blob: side === 'old' ? oldId : newId, lines: quote(lines), subject, lost: false,
+    blob: side === 'old' ? oldId : newId, lines: quote(lines.map(({ line, changed }) => ({ text: line.text, changed }))), subject, lost: false,
   };
 }
 
@@ -85,7 +93,12 @@ export interface DrawnDiff {
   subject: DiffSubject | null;
   /** No page of it is still to load. */
   complete: boolean;
+  /** The links of the reviewers' threads there, in files that are there only for theirs too. */
+  threads?: ReadonlySet<string>;
 }
+
+/** Goes to a comment's lines, or to the review thread it is about. */
+export type GoTo = (anchor: DiffAnchor, to?: 'thread') => void;
 
 /** Lines of one side of a section. */
 export interface DiffRange {
@@ -151,6 +164,16 @@ export function placeOf(anchor: DiffAnchor, { files, subject, complete }: DrawnD
   }
   return place;
 }
+
+/** The same for the list of comments, which also says whether the review thread one is about is drawn. */
+export function placeInList(anchor: DiffAnchor, drawn: DrawnDiff): CommentPlace {
+  const place = placeOf(anchor, drawn);
+  return isAbout(anchor, drawn.threads) ? { ...place, thread: true } : place;
+}
+
+/** Whether the comment is about one of the threads with these links. */
+export const isAbout = ({ about }: DiffAnchor, threads: ReadonlySet<string> | undefined): boolean =>
+  about?.url != null && threads?.has(about.url) === true;
 
 /** How lines were picked, which says where the focus goes back to (`focusPicked`). */
 export interface Picking {
@@ -287,10 +310,15 @@ export function commentsLabel(count: number, waiting = false): string | undefine
 export interface DiffComments {
   /** What the diff drawn now is of. */
   subject: DiffSubject | null;
-  /** The lines the box is on, which are marked. `fixed` for a saved draft's, which Shift-click doesn't change. */
+  /**
+   * The lines the box is on, which are marked. `fixed` for a saved draft's and for a review thread's,
+   * which Shift-click doesn't change.
+   */
   picked: { anchor: DiffAnchor; fixed: boolean } | null;
   /** Takes the lines picked. Undefined while there is no commenting, as offline. */
   pick: ((anchor: DiffAnchor, how: Picking) => void) | undefined;
+  /** Opens the box for a review thread, from its `threadAnchor`. Undefined while there is no commenting. */
+  address?: ((anchor: DiffAnchor, by: Picking['by']) => void) | undefined;
   /** A list of diffs says what it draws, and `null` once it draws it no more. */
   report?: (drawn: DrawnDiff | null) => void;
   /** The comments to draw, in the order they were made: none that is closed. */
@@ -299,8 +327,8 @@ export interface DiffComments {
   cardsOff?: boolean;
   /** A button of a card was pressed. */
   act?: (id: DecimalU64, action: CardAction) => void;
-  /** A list that fills its panel hands over how to go to a comment's lines, until the returned call. */
-  reach?: (go: (anchor: DiffAnchor) => void) => () => void;
+  /** A list that fills its panel hands over how to go to a comment, until the returned call. */
+  reach?: (go: GoTo) => () => void;
 }
 
 export const DiffCommentsContext = createContext<DiffComments | undefined>(undefined);

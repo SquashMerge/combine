@@ -12,7 +12,7 @@ import { cardKey, cardsHeight, commentsLabel, DiffCommentsContext } from './diff
 import type { DiffRange, PlacedCard } from './diffComments';
 import { DiffComment } from './DiffComment';
 import { ReviewThread } from './ReviewThread';
-import { leftOut, openThreads, placedHeight, placeThreads, reviewsLabel, threadKey, threadsLabel } from './reviewThreads';
+import { inOrder, leftOut, openThreads, placedHeight, placeThreads, reviewsLabel, threadKey, threadsLabel } from './reviewThreads';
 import type { PlacedThread } from './reviewThreads';
 import { OPEN_URL_ATTRIBUTE } from '../links';
 import { useDiffCopy } from './diffCopy';
@@ -312,6 +312,8 @@ interface ChunkProps {
   /** The picked range, cut to the chunk's own lines. */
   picked: DiffRange | null;
   cards: ChunkCards | undefined;
+  /** Not compared: the rows are of it, and others where it is another. */
+  node: BoundDiff;
 }
 
 /** The part of the range that is in these rows. */
@@ -332,7 +334,7 @@ function sameChunk(before: ChunkProps, after: ChunkProps): boolean {
       || after.rows.every((row) => row.type !== 'line' || (same(row.old) && same(row.new))));
 }
 
-const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colours, pickable, picked, cards }: ChunkProps) {
+const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colours, pickable, picked, cards, node }: ChunkProps) {
   const sideOf = (row: DisplayRow): Side | undefined => {
     const n = picked !== null && row.type === 'line' && row.section === picked.section ? row[picked.side]?.n : undefined;
     return n != null && n >= picked!.start && n <= picked!.end ? picked!.side : undefined;
@@ -351,8 +353,8 @@ const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colour
             {drawn}
             {/* No row: what counts a chunk's rows skips it. */}
             <div className="combine-view__diff-comments" data-cards="">
-              {under.threads.map(({ thread }) => <ReviewThread key={`review:${thread.id}`} thread={thread} />)}
-              {under.cards.map((placed) => <DiffComment key={placed.card.id} placed={placed} />)}
+              {inOrder(under.threads, under.cards).flat().map((each) => ('card' in each ? <DiffComment key={each.card.id} placed={each} />
+                : <ReviewThread key={`review:${each.thread.id}`} thread={each.thread} node={node} section={each.section} />))}
             </div>
           </Fragment>
         );
@@ -582,7 +584,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     if (gap > 0) content.push(<div key={`gap-${index}`} style={{ height: gap }} />);
     gap = 0;
     content.push(<ChunkRows key={index} index={index} rows={chunk.rows} columns={columns} colours={colours}
-      pickable={pickable} picked={pickedIn(chunk.rows, picked)} cards={under.get(index)} before={kindOf(shown?.[index * CHUNK_ROWS - 1])} />);
+      pickable={pickable} picked={pickedIn(chunk.rows, picked)} cards={under.get(index)} node={node} before={kindOf(shown?.[index * CHUNK_ROWS - 1])} />);
   });
   if (gap > 0) content.push(<div key="gap-end" style={{ height: gap }} />);
   const left = rows === null ? 0 : rows.length - count;
@@ -745,6 +747,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const [status, additions, deletions, partly] = counted;
   const section = file?.sections[0];
   const missing = leftOut(node);
+  const [ofThreads, others] = inOrder(threads?.listed ?? [], cards?.lost ?? NO_CARDS);
   const listings = threads === null ? 0 : threads.listed.length + missing;
 
   return (
@@ -796,15 +799,14 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
       )}
       {!folded && (listings > 0 || (cards !== undefined && cards.lost.length > 0)) && (
         <div className="combine-view__diff-comments">
-          {threads?.listed.map(({ thread, why }) => (
-            <ReviewThread key={`review:${thread.id}`} thread={thread} why={why} absent={absent} />
-          ))}
+          {ofThreads.map((each) => ('card' in each ? <DiffComment key={each.card.id} placed={each} />
+            : <ReviewThread key={`review:${each.thread.id}`} thread={each.thread} node={node} section={null} why={each.why} absent={absent} />))}
           {threads !== null && missing > 0 && (
             <p className="combine-view__diff-thread-note">
               {`${missing} more review ${missing === 1 ? 'thread isn’t' : 'threads aren’t'} loaded.`}
             </p>
           )}
-          {cards?.lost.map((each) => <DiffComment key={each.card.id} placed={each} />)}
+          {others.map((each) => <DiffComment key={each.card.id} placed={each} />)}
         </div>
       )}
       {!folded && absent && listed?.reviewsHidden === true && (

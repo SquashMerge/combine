@@ -11,7 +11,7 @@ import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/r
 import type { ViewEvent } from '../../src/renderers/view/viewEvents';
 import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { App } from '../../src/shell/App';
-import { DIFFS, files, layOut, settle } from '../support/diffPanel';
+import { file, files, layOut, settle } from '../support/diffPanel';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
@@ -20,6 +20,7 @@ import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPor
 import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { MemoryQuitPort } from '../support/memoryQuitPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { reviewed, REVIEWED, thread, unplaced } from '../support/reviewThreads';
 import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
 
 const trusted = vi.hoisted(() => new WeakSet<Event>());
@@ -42,9 +43,12 @@ const KINDS: Record<string, JsonObject> = {
     import.meta.dirname, '../../../../crates/combined/src/core/kinds/issue-detail.json',
   ), 'utf8')) as JsonObject,
   [HASHES[1]!]: { record: { type: 'object' }, view: { node: 'list', item: { node: 'text', value: '/title' } } },
-  [HASHES[2]!]: { record: { type: 'object' }, view: DIFFS },
+  [HASHES[2]!]: { record: { type: 'object' }, view: REVIEWED },
 };
 const AGENTS = [terminal('term-1', 'claude', 'claude', 'running', agent('working')), terminal('term-2', 'codex', 'codex', 'running', agent('working'))];
+
+/** What the popup's diff has. */
+const DRAWN = { files: files(2, 30) as object[] };
 
 let layout: ReturnType<typeof layOut>;
 const flush = async () => {
@@ -93,7 +97,7 @@ function answer(owner: HeldDetail): void {
           updated_at: '2026-01-01T00:00:00Z', url: 'https://github.com/acme/widgets/pull/12',
         },
         body_markdown: '', comments: [], links: [{ label: 'Next', rel: 'implements', type: 'pull_request', ref: LINKED }],
-      }], [{ title: 'All green' }], files(2, 30),
+      }], [{ title: 'All green' }], DRAWN.files,
     ][at]! as JsonObject[]));
   };
   owner.port.fetchKind = (_host, hash) => Promise.resolve(KINDS[hash]!);
@@ -222,6 +226,7 @@ const cards = () => [...document.querySelectorAll('[data-comment]')].map((card) 
 beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.spyOn(document, 'hasFocus').mockReturnValue(true); });
 afterEach(() => {
   cleanup();
+  DRAWN.files = files(2, 30);
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -553,5 +558,31 @@ describe('77: quitting', () => {
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     await flush();
     expect([asks(), screen.getByRole('dialog'), document.activeElement]).toEqual([null, settings, before]);
+  });
+});
+
+describe('a review thread in the popup', () => {
+  const card = (id: string) => within(document.querySelector<HTMLElement>(`[data-thread="${id}"]`)!);
+  const gone = { start: 40, end: 40, lines: [{ text: 'gone', changed: false, cut: false }] };
+
+  it('40, 41: is handed over as a draft, which is counted and asked about when the popup closes', async () => {
+    DRAWN.files = [reviewed(file(0, 30), [thread('t', 9), unplaced('u', { outdated: true, was: gone })]), file(1, 30)];
+    const app = await mount();
+    await app.open();
+    await click(card('t').getByRole('button', { name: 'Address this' }));
+    expect(document.activeElement).toBe(box());
+    expect([box()!.value, box()!.selectionEnd]).toEqual(['Address this comment.', 21]);
+    await click(button('Add comment'));
+    await click(card('u').getByRole('button', { name: 'Address this' }));
+    await click(button('Add comment'));
+    expect([...document.querySelectorAll<HTMLElement>('[data-thread], [data-comment]')].map(({ dataset }) => dataset.thread ?? 'own'))
+      .toEqual(['u', 'own', 't', 'own']);
+    expect(state()).toBe('2 comments not sent');
+    await click(button('Show comments'));
+    const rows = screen.getAllByTestId('detail-draft');
+    expect(rows.map((each) => within(each).queryByRole('button', { name: "About alice's comment" }) !== null)).toEqual([true, true]);
+    expect(rows.map((each) => each.textContent!.includes('Outdated'))).toContain(true);
+    await click(button('Close'));
+    expect(screen.getByTestId('detail-close-question').textContent).toContain('2 comments');
   });
 });

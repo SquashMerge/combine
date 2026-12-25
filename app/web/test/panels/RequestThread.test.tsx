@@ -1758,7 +1758,7 @@ describe('comments in the box', () => {
     expect(second!.querySelector('.combine-view__diff-quote')!.textContent).toBe('retry()');
     expect([placeButton(third!), third!.textContent!.includes('This file is no longer in the diff')]).toEqual([null, true]);
     fireEvent.click(placeButton(first!)!);
-    expect(gone).toHaveBeenCalledWith(lines(2));
+    expect(gone).toHaveBeenCalledWith(lines(2), undefined);
     expect(document.activeElement).toBe(placeButton(first!));
     drawing(app, [{ path: 'src/retry.ts', patch: PATCH.replace('1a2b3c4', '9a9b9c9').replace(' one', ' zero\n one') }], false);
     expect(placeButton(draftRows()[0]!)!.textContent).toBe('src/retry.ts, new line 3');

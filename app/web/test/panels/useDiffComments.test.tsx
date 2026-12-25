@@ -172,6 +172,45 @@ describe('41: the buttons', () => {
   });
 });
 
+describe('39: a review thread', () => {
+  const ABOUT = { url: 'https://git.example/r1', said: [{ author: 'alice', text: 'Why?', cut: false }], left: 0 };
+  const REVIEWED: DiffAnchor = { ...ANCHOR, about: ABOUT };
+  const entry = (app: ReturnType<typeof mount>) => app.store.entry(SPACE, 'p');
+
+  it('opens the box with its text, and the same press again keeps what was typed', async () => {
+    const app = mount(thread([]));
+    act(() => app.comments().address!(REVIEWED, 'pointer'));
+    expect(entry(app)).toMatchObject({ open: true, wantsFocus: true, comment: { id: null, by: 'pointer', anchor: REVIEWED }, drafts: { comment: 'Address this comment.' } });
+    expect(app.comments().picked).toEqual({ anchor: REVIEWED, fixed: true });
+    act(() => app.store.setDraft(SPACE, 'p', 'Do it'));
+    act(() => app.comments().address!(REVIEWED, 'pointer'));
+    expect(entry(app).drafts).toEqual({ comment: 'Do it' });
+    await act(async () => { void app.store.saveComment(SPACE, 'p', app.space.session!, { terminal: T8 }); });
+    expect(app.port.threadDrafts[0]!.draft).toMatchObject({ text: 'Do it', anchor: { about: ABOUT } });
+  });
+
+  it('42: saves the text on other lines first, those of the user’s own comment on the same lines too', async () => {
+    const app = mount(thread([]));
+    act(() => app.comments().pick!(ANCHOR, { by: 'pointer', extended: false }));
+    act(() => app.store.setDraft(SPACE, 'p', 'My own'));
+    act(() => app.comments().address!(REVIEWED, 'pointer'));
+    expect(app.port.threadDrafts.map(({ draft: { text, anchor } }) => [text, anchor?.about])).toEqual([['My own', undefined]]);
+    await act(async () => { app.port.threadDrafts[0]!.resolve('9' as DecimalU64); });
+    expect(entry(app)).toMatchObject({ comment: { anchor: REVIEWED }, drafts: { comment: 'Address this comment.' } });
+  });
+
+  it('keeps its lines whatever says they were made longer', () => {
+    const app = mount(thread([]));
+    act(() => app.comments().address!(REVIEWED, 'pointer'));
+    act(() => app.comments().pick!({ ...ANCHOR, end: 9 }, { by: 'pointer', extended: true }));
+    expect(app.port.threadDrafts[0]!.draft.anchor).toEqual(REVIEWED);
+  });
+
+  it('44: can’t be handed over offline', () => {
+    expect(mount(thread([]), 'working', false).comments().address).toBeUndefined();
+  });
+});
+
 describe('another program where the agent was', () => {
   const sent = request('open', [user('sent')], { id: '5' as DecimalU64 });
   const swapped = thread([sent], { drafts: [draft('7')], otherApp: 'claude-code' });

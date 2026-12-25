@@ -5,7 +5,7 @@ import { forgetPanelView } from '../../../src/panels/panelViewMemory';
 import { attachRenderedLinks } from '../../../src/panels/renderedLinks';
 import type { BoundThread } from '../../../src/renderers/view/binder';
 import { DiffCommentsContext } from '../../../src/renderers/view/diffComments';
-import type { DiffCard } from '../../../src/renderers/view/diffComments';
+import type { DiffAnchor, DiffCard, DiffComments } from '../../../src/renderers/view/diffComments';
 import { forgetUnstoredReviews, openedThreads } from '../../../src/renderers/view/diffList';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewInteraction } from '../../../src/renderers/view/viewInteraction';
@@ -30,12 +30,12 @@ async function texts() {
 }
 
 interface Options {
-  width?: number; view?: unknown; cards?: readonly DiffCard[]; sites?: ViewSites | undefined; interaction?: ViewInteraction;
+  comments?: Partial<DiffComments>; width?: number; view?: unknown; cards?: readonly DiffCard[]; sites?: ViewSites | undefined; interaction?: ViewInteraction;
 }
 async function mount(records: readonly object[], options: Options = {}) {
   layout ??= layOut({ width: options.width ?? 640 });
   const tree = (drawn: readonly object[]) => (
-    <DiffCommentsContext.Provider value={{ subject: null, picked: null, pick: () => {}, cards: options.cards ?? [] }}>
+    <DiffCommentsContext.Provider value={{ subject: null, picked: null, pick: () => {}, cards: options.cards ?? [], ...options.comments }}>
       <View view={options.view ?? REVIEWED} records={drawn} nowMs={0} zone={0} sites={options.sites} interaction={options.interaction} />
     </DiffCommentsContext.Provider>
   );
@@ -238,6 +238,133 @@ it('29: threads come first on a line, in the order given, then own comments', as
   const under = card('b')!.closest('[data-cards]')!;
   expect([...under.children].map((each) => (each as HTMLElement).dataset.thread ?? (each as HTMLElement).dataset.comment)).toEqual(['b', 'a', '1', '2']);
   expect(lineAt(0, 9)!.getAttribute('aria-label')).toMatch(/, 2 review threads, 2 comments$/);
+});
+
+describe('29: a comment made from a thread', () => {
+  const about = (id: string, over: Partial<DiffAnchor> = {}): Partial<DiffAnchor> => ({
+    about: { url: `https://example.com/pull/12#${id}`, said: [{ author: 'alice', text: 'Why?', cut: false }], left: 0 }, ...over,
+  });
+  const from = (id: number, over: Partial<DiffAnchor>, n = 9): DiffCard => {
+    const card = own(id, n);
+    return { ...card, anchor: { ...card.anchor, ...over } };
+  };
+  const inOrder = (within_: Element) => [...within_.children].map((each) => (each as HTMLElement).dataset.thread ?? (each as HTMLElement).dataset.comment);
+  const way = (id: string) => document.querySelector<HTMLButtonElement>(`[data-comment="${id}"] .combine-view__diff-comment-head button`);
+
+  it('is directly under it, before the others of the line', async () => {
+    await mount(one(thread('b', 9), thread('a', 9)), { cards: [own(1, 9), from(2, about('a')), from(3, about('b')), from(4, about('a')), from(5, about('gone'))] });
+    expect(inOrder(card('b')!.closest('[data-cards]')!)).toEqual(['b', '3', 'a', '2', '4', '1', '5']);
+  });
+
+  it('is under it at the top of the file too', async () => {
+    const lost = { blob: 'c9c9c9c', lines: [{ text: 'no such line', changed: false, cut: false }] };
+    await mount(one(unplaced('b', { outdated: true }), unplaced('a', { outdated: true })), { cards: [from(1, lost), from(2, about('b', lost))] });
+    expect(inOrder(card('b')!.parentElement!)).toEqual(['b', '2', 'a', '1']);
+  });
+
+  it('43: brings it into view for as long as it is there, and shows the threads for that', async () => {
+    const far = [reviewed(file(0, 200), [thread('t', 150)]), ...files(3, 30)];
+    const drawn = await mount(far, { cards: [from(1, about('t'), 5)] });
+    fireEvent.click(tool()!);
+    settle(layout!);
+    expect(card('t')).toBeNull();
+    fireEvent.click(way('1')!);
+    settle(layout!);
+    await texts();
+    expect(lineOf('t')).toBe(lineAt(0, 150));
+    const { top } = card('t')!.getBoundingClientRect();
+    expect(top).toBeGreaterThan(0);
+    expect(top).toBeLessThan(600);
+    viewport().scrollTop = 0;
+    fireEvent.scroll(viewport());
+    settle(layout!);
+    await drawn.draw([file(0, 200), ...files(3, 30)]);
+    expect(document.querySelector('[data-comment="1"]')!.textContent).toContain("About alice's comment");
+    expect(way('1')).toBeNull();
+  });
+
+  it('brings one at the top of its file under the header, past the threads over it, and opens a folded file', async () => {
+    const above = Array.from({ length: 12 }, (_, at) => unplaced(`t${at}`, { outdated: true }));
+    const records = [file(1, 30), reviewed(file(0, 30), above), ...files(3, 30).slice(2)];
+    const cards = [{ ...own(1, 5), anchor: { ...own(1, 5).anchor, path: 'src/file-1.ts', ...about('t11') } }];
+    const panel = remembered(records as unknown as FileRecord[], null);
+    const drawn = await mount(records, { cards, sites: panel.kept });
+    fireEvent.click(foldButton(1));
+    settle(layout!);
+    fireEvent.click(way('1')!);
+    settle(layout!);
+    await texts();
+    const edge = header(1).getBoundingClientRect().height;
+    expect(card('t11')!.getBoundingClientRect().top).toBe(edge);
+    // A new result has a list of its own, which goes on there.
+    drawn.unmount();
+    await mount(records, { cards, sites: panel.kept });
+    expect(card('t11')!.getBoundingClientRect().top).toBe(edge);
+  });
+});
+
+it('stores the threads as shown when the way to one shows them in a folded file', async () => {
+  const records = [file(1, 30), reviewed(file(0, 30), [unplaced('t', { outdated: true })])];
+  const panel = remembered(records as unknown as FileRecord[], null);
+  const card1 = own(1, 5);
+  await mount(records, { sites: panel.kept, cards: [{ ...card1, anchor: { ...card1.anchor, path: 'src/file-1.ts',
+    about: { url: 'https://example.com/pull/12#t', said: [{ author: 'alice', text: 'Why?', cut: false }], left: 0 } } }] });
+  fireEvent.click(tool()!);
+  fireEvent.click(foldButton(1));
+  settle(layout!);
+  expect(panel.site().read()!.diff).toMatchObject({ reviews: 'hidden' });
+  fireEvent.click(screen.getByRole('button', { name: "About alice's comment" }));
+  settle(layout!);
+  await texts();
+  expect([ids(), panel.site().read()!.diff?.reviews]).toEqual([['t'], undefined]);
+});
+
+describe('Address this', () => {
+  const button = (id: string) => within(card(id)!).queryByRole('button', { name: 'Address this' });
+
+  it('gives the thread’s lines and words, and says how it was pressed', async () => {
+    const address = vi.fn();
+    await mount(one(thread('t', 9, { start: 7 }), unplaced('u', { outdated: true })), { comments: { address } });
+    expect(button('t')!.title).toBe("The reviewer's words go to the agent as a quote");
+    fireEvent.click(button('t')!, { detail: 1 });
+    fireEvent.click(button('t')!, { detail: 2 });
+    expect(address).toHaveBeenCalledTimes(1);
+    expect(address).toHaveBeenLastCalledWith(expect.objectContaining({
+      path: 'src/file-0.ts', side: 'new', section: 0, start: 7, end: 9, blob: 'b1b1b1b',
+      about: { url: 'https://example.com/pull/12#t', said: [{ author: 'alice', text: 'Words of t.', cut: false }], left: 0 },
+    }), 'pointer');
+    fireEvent.click(button('u')!, { detail: 0 });
+    expect(address).toHaveBeenLastCalledWith(expect.objectContaining({ start: 7, end: 7, blob: null }), 'key');
+  });
+
+  it('is there on a resolved thread once it is opened, and not where all is hidden', async () => {
+    await mount(one(thread('t', 9, { resolved: true }), thread('u', 9, { comments: [said('alice', '', { hidden: true })] })), { comments: { address: vi.fn() } });
+    expect([button('t'), button('u')]).toEqual([null, null]);
+    await press('t');
+    expect(button('t')).not.toBeNull();
+  });
+
+  it('44: is not there offline, on a whole file, and in a View that gives no comments', async () => {
+    const { unmount } = await mount(one(thread('t', 9)));
+    expect([card('t') === null, button('t')]).toEqual([false, null]);
+    unmount();
+    const whole = unplaced('f');
+    delete whole.was;
+    const second = await mount(one(thread('t', 9), whole), { comments: { address: vi.fn() } });
+    expect([button('t') === null, button('f')]).toEqual([false, null]);
+    second.unmount();
+    // Not a list that fills its panel, so the diff takes no comments.
+    await mount(one(thread('t', 9)), { view: { node: 'stack', children: [REVIEWED] }, comments: { address: vi.fn() } });
+    expect([card('t') === null, button('t')]).toEqual([false, null]);
+  });
+
+  it('waits while a comment is being sent', async () => {
+    const address = vi.fn();
+    await mount(one(thread('t', 9)), { comments: { address, cardsOff: true } });
+    expect(button('t')!.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(button('t')!, { detail: 1 });
+    expect(address).not.toHaveBeenCalled();
+  });
 });
 
 describe('30: a resolved thread', () => {

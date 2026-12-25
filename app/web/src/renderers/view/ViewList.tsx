@@ -10,7 +10,7 @@ import { cardFocus, cardMoved, cardOnScreen, focusedAgain, moved, placeNow } fro
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { useCopiedList } from './diffCopy';
 import { cardsHeight, changedCards, commentsLabel, DiffCommentsContext, placeCards, placeOf } from './diffComments';
-import type { DiffAnchor, DiffCard, DiffPlace, FileCards } from './diffComments';
+import type { DiffAnchor, DiffCard, DiffPlace, FileCards, GoTo } from './diffComments';
 import {
   LINE_ROWS, columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, headerHeight, isAbsent, isViewed, lastLine, lineIndex, LINE_HEIGHT,
   linesAreNext, lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openedThreads, openSteps, parsedFile, readUnstoredMarks,
@@ -18,9 +18,10 @@ import {
   seenLine, stepsFor, tabTo, unstoredReviews, useSelectionEnds, withViewed, writeUnstoredMarks,
 } from './diffList';
 import type { DiffFolds, DiffRowValue, Near, Reading } from './diffList';
+import type { Side } from './diffModel';
 import { DiffTree, showsTree, TREE_WIDTH } from './DiffTree';
 import { isPiece, pieceKey } from './pieces';
-import { openThreads, reviewsLabel, reviewsOf, threadsHeight, threadStates } from './reviewThreads';
+import { openThreads, placeThreads, reviewsLabel, reviewsOf, threadLinks, threadsHeight, threadStates } from './reviewThreads';
 import { focusTooltip, useViewTooltipOn } from './tooltip';
 import {
   claimViewEvent, dispatchViewEvent, giveBackFocus, offersRowDetail, plainViewKey, registerViewRows, updateViewVisibility, useViewBoundary,
@@ -41,6 +42,7 @@ const CARD_OWN_MS = 5_000;
 /** The lines above one that was gone to. */
 const LINES_ABOVE = 2;
 const NO_COMMENTS: readonly DiffCard[] = [];
+const NO_LINKS: ReadonlySet<string> = new Set();
 const NO_FILE_CARDS: ReadonlyMap<BoundDiff, FileCards> = new Map();
 const NO_SCROLL = { preventScroll: true };
 
@@ -216,6 +218,8 @@ interface RowDiffs {
   reviewsHidden: boolean;
   opened: Set<string>;
   holdCard: DiffRowValue['holdCard'];
+  threads: DiffRowValue['threads'];
+  showThread: DiffRowValue['showThread'];
 }
 
 function ListRow({ item, record, index, count, active, selected, top, diffs, file, folded, viewed, children }: {
@@ -239,7 +243,7 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   useViewTooltipOn(row, () => item.item.tooltip ?? '');
   useLayoutEffect(() => { updateViewVisibility(visibility, row.current, item.on, interaction, record); });
   const { width, near, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways, cards, cardsMoved, cardPressed,
-    reviewsHidden, opened, holdCard } = diffs ?? {};
+    reviewsHidden, opened, holdCard, threads, showThread } = diffs ?? {};
   const from = near?.from;
   const to = near?.to;
   const fileRow = file !== undefined;
@@ -248,13 +252,13 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
     width === undefined || folds === undefined || setSteps === undefined || sideways === undefined
       || wrap === undefined || reading === undefined || movedSideways === undefined
       || cardsMoved === undefined || cardPressed === undefined || reviewsHidden === undefined || opened === undefined
-      || holdCard === undefined ? undefined : {
+      || holdCard === undefined || threads === undefined || showThread === undefined ? undefined : {
       active, fileRow, width, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
-      cards, cardsMoved, cardPressed, reviewsHidden, opened, holdCard,
+      cards, cardsMoved, cardPressed, reviewsHidden, opened, holdCard, threads, showThread,
       near: from === undefined || to === undefined ? null : { from, to },
     }
   ), [active, fileRow, width, from, to, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
-    cards, cardsMoved, cardPressed, reviewsHidden, opened, holdCard]);
+    cards, cardsMoved, cardPressed, reviewsHidden, opened, holdCard, threads, showThread]);
   return (
     <li
       ref={row}
@@ -323,11 +327,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   /** The files of the diff itself: a comment on one that is there only for its threads has no place. */
   const inDiff = useMemo(() => files.filter((file) => file !== null && !isAbsent(file)) as BoundDiff[], [files]);
   const reviews = useMemo(() => (fill ? reviewsOf(files, complete) : undefined), [complete, files, fill]);
+  const linksBefore = useRef(NO_LINKS);
+  const threads = useMemo(() => threadLinks(files, linksBefore.current), [files]);
+  useLayoutEffect(() => { linksBefore.current = threads; }, [threads]);
   // Apart from the reports, so that the next one replaces the last.
   useLayoutEffect(() => (fill && report !== undefined ? () => report(null) : undefined), [fill, report]);
   useLayoutEffect(() => {
-    if (fill) report?.({ files: inDiff, subject, complete });
-  }, [complete, fill, inDiff, report, subject]);
+    if (fill) report?.({ files: inDiff, subject, complete, threads });
+  }, [complete, fill, inDiff, report, subject, threads]);
   // The files with comments alone are parsed for them, and each comment is looked for once in a diff.
   const places = useMemo(() => new WeakMap<DiffAnchor, DiffPlace>(), [complete, files, subject]);
   const placedBefore = useRef(NO_FILE_CARDS);
@@ -866,14 +873,15 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (above === null && hidden > 0) pinned.current = { at: items[index]!.at, delta: offsetWithin(card, row) - edge };
   }
 
-  /** Opens a folded file; it is the last one opened, and a mark on it stays. */
-  function unfold(file: BoundDiff, key: string): void {
-    if (openSteps(folds, key, file) > 0) return;
+  /** Opens a folded file; it is the last one opened, and a mark on it stays. Returns the folds from then on. */
+  function unfold(file: BoundDiff, key: string): DiffFolds {
+    if (openSteps(folds, key, file) > 0) return folds;
     const changed = new Map(folds.files);
     changed.delete(key);
     const next = { ...folds, files: changed.set(key, 1) };
     setFolds(next);
     keepDiffs(next, wrap);
+    return next;
   }
 
   /** The file chosen in the tree, at the top of the list. Its row is held there while heights settle. */
@@ -901,26 +909,56 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
    * or the file's top when the lines are lost. It is held there as a file chosen in the tree is.
    */
   function showLine(anchor: DiffAnchor): void {
-    const host = viewport.current;
     const index = files.findIndex((file) => file?.path === anchor.path);
-    const item = items[index];
-    const file = files[index];
-    if (host === null || item === undefined || file == null) return;
     const place = placeOf(anchor, { files: inDiff, subject, complete });
-    if (place.at !== 'here' && place.at !== 'moved') {
-      if (place.at === 'outdated' || place.at === 'hidden') showFile(index);
-      return;
+    if (place.at === 'here' || place.at === 'moved') showAt(index, place.side, place.section, place.start);
+    else if (place.at === 'outdated' || place.at === 'hidden') showFile(index);
+  }
+
+  /** Goes to a reviewer's thread: to its line, or to its card where it is at the top of its file. */
+  function showThread(link: string): void {
+    const index = files.findIndex((file) => file?.threads?.items.some(({ url }) => url === link));
+    const file = files[index];
+    if (!file?.path) return;
+    const { placed: under, listed } = placeThreads(file);
+    const at = under.find(({ thread }) => thread.url === link);
+    if (at !== undefined) showAt(index, at.side, at.section, at.end);
+    else {
+      // Held by the card, as one that is read is: those over it take their height as their texts are drawn.
+      const { id } = listed.find(({ thread }) => thread.url === link)!.thread;
+      showPlace(index, {
+        id: parsedFile(file).id, side: 'new', n: 0, section: 0, offset: 0,
+        card: { id: `thread:${id}`, offset: headerHeight(file, geometry.frame) },
+      }, 0);
     }
-    const key = diffKey(diffs[index]![0]!);
-    const at = { id: parsedFile(file).id, side: place.side, n: place.start, section: place.section, offset: 0 };
+    if (!reviewsHidden) return;
+    if (popup) unstoredReviews.hidden = false;
+    setReviewsHidden(false);
+    // Last, since unfolding the file stores them as hidden.
+    keepDiffs(unfold(file, file.path), wrap, tree, false);
+  }
+
+  function showAt(index: number, side: Side, section: number, n: number): void {
+    const file = files[index];
+    if (file == null) return;
+    const at = { id: parsedFile(file).id, side, n, section, offset: 0 };
     const columns = columnsAt(geometry.frame);
     const above = lineIndex(rowsOf(parsedFile(file), file.binary === true, columns), at);
     const line: LinePlace = { ...at,
       offset: headerHeight(file, geometry.frame) + LINE_HEIGHT * Math.min(above, LINES_ABOVE) };
+    // By the lines alone. Once the line is mounted it is put where it belongs.
+    showPlace(index, line, line.offset - headerHeight(file, geometry.frame) - LINE_HEIGHT * above);
+  }
+
+  /** Scrolls the row there and holds the line, or the card, at its place in the viewport. */
+  function showPlace(index: number, line: LinePlace, rowOffset: number): void {
+    const host = viewport.current;
+    const item = items[index];
+    const file = files[index];
+    if (host === null || item === undefined || file == null) return;
+    const key = diffKey(diffs[index]![0]!);
     // As many steps as the line needs come with its hold.
     unfold(file, key);
-    // By the lines alone. Once the line is mounted it is put where it belongs.
-    const rowOffset = line.offset - headerHeight(file, geometry.frame) - LINE_HEIGHT * above;
     setActive({ at: item.at, index });
     keyboardReveal.current = null;
     scrollTo(host, offsets[index]! - rowOffset);
@@ -1474,10 +1512,17 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     }
   }, []);
 
-  const reach = useRef(showLine);
-  useLayoutEffect(() => { reach.current = showLine; });
+  const goTo: GoTo = (anchor, to) => {
+    if (to !== 'thread') showLine(anchor);
+    else if (anchor.about?.url != null) showThread(anchor.about.url);
+  };
+  const reach = useRef(goTo);
+  useLayoutEffect(() => { reach.current = goTo; });
+  const toThread = useRef(showThread);
+  useLayoutEffect(() => { toThread.current = showThread; });
+  const bringThread = useCallback((link: string) => toThread.current(link), []);
   const offerReach = fill ? comments?.reach : undefined;
-  useLayoutEffect(() => offerReach?.((anchor) => reach.current(anchor)), [offerReach]);
+  useLayoutEffect(() => offerReach?.((anchor, to) => reach.current(anchor, to)), [offerReach]);
 
   // One set of functions, so a draw that changes nothing the tree shows doesn't draw it.
   const treeActs = useRef({ show: showFile, view: markFromTree });
@@ -1542,7 +1587,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
                 folds, setSteps, toggleViewed: fill ? toggleViewed : undefined, sideways, wrap, reading, movedSideways,
                 refocus: index === refocusIndex ? refocus! : undefined,
                 cards: file == null ? undefined : placed.get(file), cardsMoved, cardPressed,
-                reviewsHidden, opened, holdCard,
+                reviewsHidden, opened, holdCard, threads, showThread: bringThread,
               }}
               file={named}
               folded={named !== undefined && openSteps(folds, named.path!, named) === 0}

@@ -104,6 +104,10 @@ export interface DiffRowValue {
   opened: Set<string>;
   /** Before the user makes a card taller or shorter: its top stays where it is. */
   holdCard(card: HTMLElement): void;
+  /** The links of the reviewers' threads in the list. */
+  threads: ReadonlySet<string>;
+  /** Brings the thread with this link into view. */
+  showThread(link: string): void;
   /** Where the focus is about to go in this row, whose chunk is mounted for it. */
   refocus: FocusPlace | undefined;
   /** A strip was scrolled, which changes what is kept of the place. */

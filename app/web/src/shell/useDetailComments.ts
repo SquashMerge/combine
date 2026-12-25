@@ -10,14 +10,14 @@ import type { PromptPort } from '../ipc/port';
 import { commentPrompt, PROMPT_MAX_BYTES, utf8Bytes } from '../model/commentPrompt';
 import type { DecimalU64 } from '../model/ids';
 import {
-  type CommentPlace, type DiffAnchor, type DiffSubject, linesLabel, pathTooLong, type PickedBy, REQUEST_MAX_BYTES,
+  ADDRESS_TEXT, type CommentPlace, type DiffAnchor, type DiffSubject, linesFixed, linesLabel, pathTooLong, type PickedBy, REQUEST_MAX_BYTES,
   sameLines, type ThreadChoice, type ThreadSpace,
 } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
 import { TerminalActionError } from '../model/terminalActions';
 import { picked, startingChoice } from '../panels/RequestThread';
 import {
-  type CardAction, type DiffCard, type DiffComments, type DiffPlace, type DrawnDiff, type Picking, placeOf,
+  type CardAction, type DiffCard, type DiffComments, type DrawnDiff, type GoTo, type Picking, placeInList,
 } from '../renderers/view/diffComments';
 import { draftPlace, sameDiff, type ShellThreads } from './usePanelThreads';
 
@@ -105,8 +105,8 @@ export class DetailCommentStore {
   private readonly diffs = new Map<string, DrawnDiff>();
   /** The files of the diff drawn last, whose order the comments keep once it is gone. */
   private readonly files = new Map<string, readonly string[]>();
-  private readonly places = new WeakMap<DiffAnchor, { diff: DrawnDiff; place: DiffPlace }>();
-  private readonly reaches = new Map<string, (anchor: DiffAnchor) => void>();
+  private readonly places = new WeakMap<DiffAnchor, { diff: DrawnDiff; place: CommentPlace }>();
+  private readonly reaches = new Map<string, GoTo>();
   private made = 0;
 
   constructor(private readonly port: PromptPort) {}
@@ -177,12 +177,12 @@ export class DetailCommentStore {
     if (diff === undefined) return null;
     const known = this.places.get(anchor);
     if (known?.diff === diff) return known.place;
-    const place = placeOf(anchor, diff);
+    const place = placeInList(anchor, diff);
     this.places.set(anchor, { diff, place });
     return place;
   }
 
-  reach(key: DetailKey, go: (anchor: DiffAnchor) => void): () => void {
+  reach(key: DetailKey, go: GoTo): () => void {
     const id = keyOf(key);
     this.reaches.set(id, go);
     return () => {
@@ -190,8 +190,8 @@ export class DetailCommentStore {
     };
   }
 
-  goTo(key: DetailKey, anchor: DiffAnchor): void {
-    this.reaches.get(keyOf(key))?.(anchor);
+  goTo(key: DetailKey, anchor: DiffAnchor, to?: 'thread'): void {
+    this.reaches.get(keyOf(key))?.(anchor, to);
   }
 
   /** In the order of the diff. */
@@ -204,17 +204,17 @@ export class DetailCommentStore {
     return [...drafts].sort((a, b) => file(a) - file(b) || a.anchor.start - b.anchor.start || Number(a.id) - Number(b.id));
   }
 
-  /** The box goes to lines just picked. Its text on other lines becomes a draft first. */
-  pick(key: DetailKey, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice): void {
+  /** The box goes to lines just picked, a new one with `text`. Its text on other lines becomes a draft first. */
+  pick(key: DetailKey, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice, text = ''): void {
     const { box, out } = this.entry(key);
     if (out) return;
     // Lines made longer or shorter are the same comment, and so is the same pick again.
-    if (box !== null && ((extended && box.id === null) || sameLines(box.anchor, anchor))) {
+    if (box !== null && ((extended && !linesFixed(box)) || sameLines(box.anchor, anchor))) {
       this.change(key, () => ({ box: box.id === null ? { ...box, anchor, by } : { ...box, by }, wantsFocus: true }));
       return;
     }
     this.leave(key);
-    this.open(key, { anchor, id: null, by, text: '' }, choice);
+    this.open(key, { anchor, id: null, by, text }, choice);
   }
 
   edit(key: DetailKey, id: DecimalU64, choice: ThreadChoice): void {
@@ -370,7 +370,7 @@ function cardOf(draft: DetailDraft, unsure: boolean): DiffCard {
 export function useDetailDiff(offer: DetailCommentsOffer | undefined, key: DetailKey | null, onTouch: () => void): DiffComments | undefined {
   const drafts = useDetailEntry(offer, key, (entry) => entry.drafts);
   const anchor = useDetailEntry(offer, key, ({ box }) => box?.anchor);
-  const fixed = useDetailEntry(offer, key, ({ box }) => box?.id != null);
+  const fixed = useDetailEntry(offer, key, ({ box }) => linesFixed(box));
   const out = useDetailEntry(offer, key, (entry) => entry.out);
   const unsure = useDetailEntry(offer, key, (entry) => entry.unsure !== null);
   // Read as lines are picked, so that a new agent or session redraws no diff.
@@ -387,8 +387,12 @@ export function useDetailDiff(offer: DetailCommentsOffer | undefined, key: Detai
         touch.current();
         store.pick(key, lines, how.by, how.extended, start());
       },
+      address: (lines: DiffAnchor, by: Picking['by']) => {
+        touch.current();
+        store.pick(key, lines, by, false, start(), ADDRESS_TEXT);
+      },
       report: (drawn: DrawnDiff | null) => store.report(key, drawn),
-      reach: (go: (lines: DiffAnchor) => void) => store.reach(key, go),
+      reach: (go: GoTo) => store.reach(key, go),
       act: (id: DecimalU64, action: CardAction) => {
         touch.current();
         if (action === 'edit') store.edit(key, id, start());
@@ -402,6 +406,7 @@ export function useDetailDiff(offer: DetailCommentsOffer | undefined, key: Detai
     subject: key.subject,
     picked: anchor === undefined ? null : { anchor, fixed },
     pick: out ? undefined : does.pick,
+    address: does.address,
     cards: drafts.map((draft) => cardOf(draft, unsure)),
     cardsOff: out,
   }), [anchor, does, drafts, fixed, key, out, unsure]);

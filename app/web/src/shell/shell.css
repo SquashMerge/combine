@@ -1534,11 +1534,17 @@ li[data-dimmed="true"] > .terminal-entry .name {
   overflow-wrap: anywhere;
 }
 
+.request-about {
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
 .request-place > .request-note {
   margin-left: 8px;
 }
 
-.request-place > button {
+:is(.request-place, .request-about) > button {
   min-height: 0;
   padding: 0;
   border: 0;

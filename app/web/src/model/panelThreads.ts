@@ -653,6 +653,8 @@ export interface CommentPlace {
   at: 'here' | 'moved' | 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated';
   start?: number;
   end?: number;
+  /** The review thread the comment is about is there. */
+  thread?: boolean;
 }
 
 /** What a drawn thread reads and does; the store that holds the entries is the shell's. */
@@ -673,10 +675,10 @@ export interface ThreadControls {
   act: (space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession) => Promise<boolean>;
   /** A thread is drawn until the returned call; a box on a comment is then saved as a draft. */
   mounted: (space: SpaceKey, panel: string, session: () => ActionSession | null) => () => void;
-  /** The box goes to lines just picked in the panel's diff. */
+  /** The box goes to lines just picked in the panel's diff. A new one starts with `text`. */
   pick: (
     space: SpaceKey, panel: string, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
-    expected: ActionSession | null,
+    expected: ActionSession | null, text?: string,
   ) => void;
   /** Opens the box on a draft's text. */
   edit: (space: SpaceKey, panel: string, draft: PanelDraft, choice: ThreadChoice, expected: ActionSession | null) => void;
@@ -694,7 +696,7 @@ export interface ThreadControls {
   /** Where the lines are in the diff drawn now; `null` while none is drawn. */
   place: (space: SpaceKey, panel: string, anchor: DiffAnchor) => CommentPlace | null;
   /** Has the diff drawn now go to the lines. */
-  goTo: (space: SpaceKey, panel: string, anchor: DiffAnchor) => void;
+  goTo: (space: SpaceKey, panel: string, anchor: DiffAnchor, to?: 'thread') => void;
   /** Opens the list, if it is closed with its plain requests in `order`, at one of its rows. */
   showRow: (space: SpaceKey, panel: string, id: DecimalU64, order: readonly DecimalU64[]) => void;
 }
@@ -717,6 +719,21 @@ export const panelOfName = (name: string): string => name.split('\u0000')[0]!;
 export function linesLabel({ path, side, start, end }: DiffAnchor): string {
   return `${path}, ${side} ${start === end ? `line ${start}` : `lines ${start}–${end}`}`;
 }
+
+/** What the box opens with for a review thread. */
+export const ADDRESS_TEXT = 'Address this comment.';
+
+/** Whose review thread a comment is about, or `null` for one on lines alone. */
+export const aboutLabel = ({ about }: DiffAnchor): string | null =>
+  (about === undefined ? null : `About ${about.said[0]?.author ?? 'a reviewer'}'s comment`);
+
+/** A box on lines, as screen readers name it. */
+export const commentLabel = (anchor: DiffAnchor): string =>
+  [`Comment on ${linesLabel(anchor)}`, aboutLabel(anchor)?.replace('About', 'about')].filter(Boolean).join(', ');
+
+/** Whether Shift-click leaves the box's lines as they are: a saved draft's, and those of a review thread. */
+export const linesFixed = (box: Pick<CommentBox, 'id' | 'anchor'> | null | undefined): boolean =>
+  box != null && (box.id !== null || box.anchor.about !== undefined);
 
 /** Two review threads on the same lines are told apart, and the user's own comment from both. */
 export const sameLines = (a: DiffAnchor, b: DiffAnchor): boolean =>

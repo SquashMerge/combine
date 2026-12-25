@@ -12,7 +12,8 @@
  * `diff.html?cards=900` draws one with a card in each state, `diff.html?scroll` times scrolling 5,000
  * lines and `diff.html?scroll&cards` the same with 50 drafts. `diff.html?tree` and `diff.html?tree=light`
  * draw one panel with the tree across the window, to look at. `diff.html?popup=draft` draws the pull request
- * popup with comments, by what is in it: `draft`, `list`, `box`, `ask` or `unsure`. `diff.html?reviews=900` draws one
+ * popup with comments, by what is in it: `draft`, `list`, `box`, `ask`,
+ * `unsure`, or `address` for a review thread handed over, with `&light` too. `diff.html?reviews=900` draws one
  * panel that wide with a reviewer's thread in each state, with `&light` in the light theme, and
  * `diff.html?threads` runs the checks of those alone (`diff.html?place` the last three). The patches, people and comments are made up.
  */
@@ -38,7 +39,7 @@ import { DetailModal } from '../../src/shell/DetailModal';
 import { DetailCommentStore } from '../../src/shell/useDetailComments';
 import type { ViewSites } from '../../src/renderers/view/viewSites';
 import { PanelSites } from '../../src/panels/panelViewMemory';
-import type { DiffAnchor, DiffCard, DiffComments } from '../../src/renderers/view/diffComments';
+import type { DiffAnchor, DiffCard, DiffComments, GoTo } from '../../src/renderers/view/diffComments';
 import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
 interface Check {
@@ -89,7 +90,7 @@ Object.assign(window, { picks });
 /** The comments drawn, and how to draw others and go to one. */
 let cards: readonly DiffCard[] = [];
 let setCards: (next: readonly DiffCard[]) => void = () => {};
-let goTo: (anchor: DiffAnchor) => void = () => {};
+let goTo: GoTo = () => {};
 const reach: DiffComments['reach'] = (go) => {
   goTo = go;
   return () => {};
@@ -105,6 +106,10 @@ function Comments({ children }: { children: ReactNode }) {
     pick: (anchor) => {
       picks.push(anchor);
       setPicked({ anchor, fixed: false });
+    },
+    address: (anchor) => {
+      picks.push(anchor);
+      setPicked({ anchor, fixed: true });
     },
   }), [picked, shown]);
   return <DiffCommentsContext.Provider value={offered ? comments : undefined}>{children}</DiffCommentsContext.Provider>;
@@ -1858,10 +1863,30 @@ async function threadsSqueezed(): Promise<Check> {
 }
 
 /** The far step still leaves lines on screen that were there: past a whole view nothing is held. */
+/** Going to a thread shows its card under the header, past the cards over it whose texts come later, or its line. */
+async function threadsReached(width: number): Promise<Check> {
+  offered = true;
+  const over = Array.from({ length: 9 }, (_, at) => lost(threadAt(`over${at}`, SECOND, 'new', 1, 1, [said('alice', `${RICH}\n\nText ${width} ${at}.`)]), ['gone();']));
+  const stage = await show(REVIEWED, [with_(FIRST, []), with_(SECOND, [...over, threadAt('under', SECOND, 'new', 40, 40, [said('bob', 'Here.')])]), with_(THIRD, [])], false, width);
+  const about = (id: string): DiffAnchor => ({
+    ...anchorAt(FIRST, 'new', 1), about: { url: `https://example.com/pull/12#${id}`, said: [{ author: 'alice', text: '', cut: false }], left: 0 },
+  });
+  const under = (id: string) => round(threadCard(stage, id)!.getBoundingClientRect().top - one(fileRow(stage, 1), 'h3').getBoundingClientRect().bottom);
+  goTo(about('over7'), 'thread');
+  await settleLayout();
+  const listed = under('over7');
+  goTo(about('under'), 'thread');
+  await settleLayout();
+  const placed = under('under');
+  offered = QUERY.has('comments');
+  return { name: `going to a thread shows it, at ${width}px`, pass: Math.abs(listed) < 1.5 && placed > 0 && placed < 120, measured: { listed, placed } };
+}
+
 const THREAD_CHECKS = [
   () => threadLayout(300, false), () => threadLayout(NARROW, false), () => threadLayout(NARROW, true), () => threadLayout(WIDE, false),
   () => threadsKeepLine(NARROW), () => threadsKeepLine(WIDE), () => threadsWhereFolded(NARROW), () => threadsWhereFolded(WIDE),
-  () => threadsScrolled(NARROW), () => threadsScrolled(WIDE), () => threadsHoldPlace(NARROW), () => threadsHoldPlace(WIDE), threadsSqueezed,
+  () => threadsScrolled(NARROW), () => threadsScrolled(WIDE), () => threadsReached(NARROW), () => threadsReached(WIDE),
+  () => threadsHoldPlace(NARROW), () => threadsHoldPlace(WIDE), threadsSqueezed,
 ];
 
 /** 5,000 lines, scrolled through; with `?cards` 50 of them have a draft. */
@@ -1922,9 +1947,9 @@ async function popup(what: string): Promise<Check[]> {
   const port = {
     fetchResult: (_host: HostId, space: string, panel: string, resultId: DecimalU64) => Promise.resolve({
       space, panel, resultId, descriptorHash: 'd', kindHash: hash, descriptor: { recordType: 'plugin/items@1' },
-      result: { records: PAIRS, errors: [] }, appended: '0', linesDropped: '0',
+      result: { records: what === 'address' ? REVIEWS : PAIRS, errors: [] }, appended: '0', linesDropped: '0',
     }),
-    fetchKind: () => Promise.resolve({ record: { type: 'object' }, view: BARE }),
+    fetchKind: () => Promise.resolve({ record: { type: 'object' }, view: what === 'address' ? REVIEWED : BARE }),
   } as unknown as DetailPanelPort;
   const store = new DetailCommentStore({ sendPrompt: () => Promise.reject(new TerminalActionError('internal', 'lost')) });
   const agents = [{ id: 't1' as TermId, name: 'claude in the reviews folder' }];
@@ -1940,13 +1965,29 @@ async function popup(what: string): Promise<Check[]> {
     views={views} port={port} claim={() => true} onClose={() => { closed += 1; }} comments={offer} />));
   all(document, '[role="tab"]')[2]!.click();
   await settleLayout();
-  for (const [n, text] of [[7, 'Why not the shared helper here?'], [13, LONG_TEXT], [24, 'Rename this.']] as const) {
+  for (const [n, text] of what === 'address' ? [] : [[7, 'Why not the shared helper here?'], [13, LONG_TEXT], [24, 'Rename this.']] as const) {
     store.pick(key, { ...anchorAt(PAIRS[0]!, 'new', n), subject }, 'pointer', false, choice);
     store.write(key, text);
     store.leave(key);
   }
   await settle();
   const button = (name: string) => all(document, 'button').find((each) => each.offsetParent !== null && each.textContent!.startsWith(name))!;
+  if (what === 'address') {
+    const press = (id: string) => [...threadCard(document, id)!.querySelectorAll('button')].find((each) => each.textContent === 'Address this')!.click();
+    const list = one(document, '.combine-view__list-scroll');
+    const reached = async (id: string) => {
+      await scrollTo(list, list.scrollTop + threadCard(document, id)!.getBoundingClientRect().top - list.getBoundingClientRect().top - 90);
+      await settleLayout();
+    };
+    await reached('t5');
+    press('t5');
+    await settle();
+    store.leave(key);
+    // Past the time in which a click is taken for one on what was there before the card came.
+    await new Promise((done) => { setTimeout(done, 600); });
+    await reached('t4');
+    press('t4');
+  }
   if (what === 'list') one(document, '.detail-comments button[aria-expanded]').click();
   if (what === 'box' || what === 'ask') {
     store.pick(key, { ...anchorAt(PAIRS[0]!, 'new', 30), subject }, 'pointer', false, choice);
@@ -2009,12 +2050,12 @@ async function run() {
     if (QUERY.has('wrap')) await toggleWrap(stage);
     return;
   }
+  if (QUERY.has('light')) {
+    applyLookToRoot(document.documentElement, resolveLook({
+      settings: { ...SETTINGS_DEFAULTS, version: 1, theme: 'paper' }, herdr: null, systemDark: false, isFontAvailable: () => true,
+    }));
+  }
   if (QUERY.has('reviews')) {
-    if (QUERY.has('light')) {
-      applyLookToRoot(document.documentElement, resolveLook({
-        settings: { ...SETTINGS_DEFAULTS, version: 1, theme: 'paper' }, herdr: null, systemDark: false, isFontAvailable: () => true,
-      }));
-    }
     offered = true;
     cards = [STATES[1]!];
     const stage = await show(REVIEWED, REVIEWS, false, Number(QUERY.get('reviews')));

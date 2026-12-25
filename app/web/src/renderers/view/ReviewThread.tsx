@@ -1,10 +1,11 @@
 /** A thread of a reviewer's under its line in a diff. The words are other people's: untrusted, and only read here. */
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { agoText } from '../../model/records';
 import { renderSource } from '../lazy';
 import { OPEN_URL_ATTRIBUTE } from '../links';
-import type { BoundThread } from './binder';
-import { QUOTE_ON_CARD } from './diffComments';
+import { threadAnchor } from './addressThread';
+import type { BoundDiff, BoundThread } from './binder';
+import { DiffCommentsContext, QUOTE_ON_CARD } from './diffComments';
 import { DiffQuote, keepEvents } from './DiffComment';
 import { DiffRowContext, useControl } from './diffList';
 import type { ListedThread } from './reviewThreads';
@@ -135,8 +136,33 @@ const WHY = { hidden: 'Not in the diff shown', file: 'On the file' } as const;
 const excerpt = ({ hidden, body_markdown }: Comment): string =>
   (hidden ? 'Hidden by the project' : body_markdown.split('\n').find((line) => line.trim() !== '')?.trim().slice(0, 300) ?? '');
 
-export const ReviewThread = memo(function ReviewThread({ thread, why, absent = false }: {
+/** Opens the box on the thread's lines. Only where the lines of a diff can be commented on, and none for a comment on a whole file. */
+function Address({ thread, node, section }: { thread: BoundThread; node: BoundDiff; section: number | null }) {
+  const comments = useContext(DiffCommentsContext);
+  const listed = useContext(DiffRowContext);
+  const stop = useStop();
+  const subject = comments?.subject ?? null;
+  const anchor = useMemo(() => threadAnchor(node, thread, section, subject), [node, section, subject, thread]);
+  const address = listed?.toggleViewed === undefined ? undefined : comments?.address;
+  const blocked = comments?.cardsOff === true;
+  const press = useControl((event) => {
+    if (blocked || anchor === null || event.detail > 1 || (event.detail === 1 && listed?.cardsMoved() === true)) return;
+    address?.(anchor, event.detail === 0 ? 'key' : 'pointer');
+  });
+  return address === undefined || anchor === null ? null : (
+    <button ref={press} type="button" data-address="" tabIndex={stop} aria-disabled={blocked ? 'true' : undefined}
+      title="The reviewer's words go to the agent as a quote">
+      Address this
+    </button>
+  );
+}
+
+export const ReviewThread = memo(function ReviewThread({ thread, node, section, why, absent = false }: {
   thread: BoundThread;
+  /** The file it is on. */
+  node: BoundDiff;
+  /** The section of the line it is under; null at the top of its file. */
+  section: number | null;
   /** Why it is at the top of its file; undefined under its line. */
   why?: ListedThread['why'] | undefined;
   /** Its file isn't in the diff, which the file's header says. */
@@ -249,6 +275,7 @@ export const ReviewThread = memo(function ReviewThread({ thread, why, absent = f
             <Reply key={between.length - at} comment={comment} whole={open} now={now} onCut={cutLast} />
           ))}
           <div className="combine-view__diff-comment-buttons">
+            <Address thread={thread} node={node} section={section} />
             {(open || cut.first || cut.last || total > 2 || comments.some((comment) => comment.cut)) && (
               <button ref={press} type="button" aria-expanded={open} tabIndex={stop}>{open ? 'Show less' : 'Show all'}</button>
             )}

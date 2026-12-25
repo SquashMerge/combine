@@ -2,6 +2,7 @@
 import type { BoundDiff, BoundThread } from './binder';
 import { parsedFile } from './diffList';
 import { QUOTE_ON_CARD, sideLines } from './diffComments';
+import type { PlacedCard } from './diffComments';
 import type { DiffFile, Side } from './diffModel';
 
 /** A thread under the last line it is on. */
@@ -93,6 +94,22 @@ export const reviewsLabel = (open: number): string | undefined =>
 /** A line, or a file that isn't folded, says how many threads it has. */
 export const threadsLabel = (count: number): string | undefined =>
   (count === 0 ? undefined : `${count} review ${count === 1 ? 'thread' : 'threads'}`);
+
+/** The links of the threads of these files: the same set for as long as they are the same. */
+export function threadLinks(files: readonly (BoundDiff | null)[], before: ReadonlySet<string>): ReadonlySet<string> {
+  const links = new Set(files.flatMap((file) => file?.threads?.items.map(({ url }) => url) ?? []));
+  return links.size === before.size && [...links].every((link) => before.has(link)) ? before : links;
+}
+
+/** What is under one line, or at the top of a file: each thread with the user's comments made from it, then the others. */
+export function inOrder<T extends { thread: BoundThread }>(
+  threads: readonly T[], cards: readonly PlacedCard[],
+): [ofThreads: (T | PlacedCard)[], others: PlacedCard[]] {
+  const from = (link: string) => cards.filter(({ card }) => card.anchor.about?.url === link);
+  const links = new Set(threads.map(({ thread }) => thread.url));
+  return [threads.flatMap((each) => [each, ...from(each.thread.url)]),
+    cards.filter(({ card }) => !links.has(card.anchor.about?.url ?? ''))];
+}
 
 const versions = new WeakMap<BoundThread, number>();
 let version = 0;

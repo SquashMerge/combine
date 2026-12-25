@@ -486,6 +486,21 @@
   color: var(--amber);
 }
 
+/* The way to the review thread it is about. */
+.combine-view__diff-comment-head > button {
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lavender);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-overflow: ellipsis;
+}
+
 /* At most eight lines: the comment gives way to the answer. */
 .combine-view__diff-comment-text > p {
   display: -webkit-box;
