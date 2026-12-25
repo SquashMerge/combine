@@ -2050,10 +2050,10 @@ impl SpaceState {
     }
 
     /// The folder no longer offers a panel: a record of it leaves the space, remembered as
-    /// removed. Whether there was one.
+    /// removed. Whether there was one. A change that still waits to settle is kept: it can be
+    /// newer than the read that found no panel (#487).
     fn drop_persistent(&mut self, out: &mut Out, id: &str) -> bool {
         self.reading.remove(id);
-        self.debounce.remove(id);
         self.reread_at.remove(id);
         self.deferred.remove(id);
         let Some(rec) = self.records.remove(id) else {

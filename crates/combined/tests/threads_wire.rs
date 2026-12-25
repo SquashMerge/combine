@@ -1142,16 +1142,6 @@ fn shadowing(rig: &Rig) -> Window {
     let mut window = rig.window();
     window.ask("temp", "why?", Some(&rig.term));
     window.held("temp", ThreadHold::Blocked);
-    // Closed before the workspace's files have settled, the panel can be left empty.
-    assert!(wait_until(ANSWER_WAIT, || rig
-        .server
-        .panels
-        .list(&rig.home)
-        .is_ok_and(|list| list
-            .skipped
-            .iter()
-            .any(|skip| skip.panel == "temp"))));
-    std::thread::sleep(QUIET);
     window
 }
 

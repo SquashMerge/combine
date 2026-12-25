@@ -2978,6 +2978,126 @@ fn a_workspace_folder_with_a_live_scratch_id_is_skipped_until_the_scratch_panel_
     }
 }
 
+/// A scratch panel `x` is open, and the store knows its workspace folder as one without a
+/// `panel.json` (`known`) or not at all.
+fn scratch_over_a_folder(known: bool) -> Rig {
+    let mut rig = Rig::new();
+    if known {
+        rig.store.apply_listing(&space(), listing(&["x"]), rig.t());
+        rig.store.apply_read(
+            &at("x"),
+            "panel.json",
+            PanelRead::Missing,
+            rig.t(),
+            &mut rig.ids,
+        );
+    }
+    rig.ssaved("x", "s1", T);
+    rig
+}
+
+fn end_scratch_panel(rig: &mut Rig, how: &str) -> Vec<PanelEffect> {
+    match how {
+        "close" => {
+            rig.store.close(&space(), "x", rig.t()).unwrap();
+            rig.fx()
+        }
+        "remove" => {
+            rig.store.remove(&space(), "x", rig.t()).unwrap();
+            rig.fx()
+        }
+        _ => rig.sweep(rig.now + 1, T + SCRATCH_TTL_MS + 1),
+    }
+}
+
+fn workspace_panel_is_shown(rig: &mut Rig) {
+    rig.pair("x", found(md_json()), found(b"w1"));
+    let (view, source) = rig.get("x");
+    assert_eq!(
+        (view.lifetime, source.as_str()),
+        (Lifetime::Persistent, "w1")
+    );
+}
+
+#[test]
+fn a_change_that_waits_as_a_scratch_panel_ends_is_read() {
+    for how in ["close", "remove", "sweep"] {
+        for known in [false, true] {
+            let mut rig = scratch_over_a_folder(known);
+            for file in ["panel.json", "content.md"] {
+                rig.store
+                    .apply_change(&space(), &format!("panels/x/{file}"), rig.t());
+            }
+            let fx = end_scratch_panel(&mut rig, how);
+            assert_eq!(scratch_deletes(&fx).len(), 1, "{how}, known: {known}");
+            no_workspace_read_of(&fx, "x");
+            rig.tick(rig.timing.debounce_ms);
+            assert_eq!(
+                reads(&rig.fx()),
+                [("x".to_owned(), "panel.json")],
+                "{how}, known: {known}"
+            );
+            workspace_panel_is_shown(&mut rig);
+        }
+    }
+}
+
+#[test]
+fn a_change_during_the_read_after_a_scratch_panel_ends_is_read() {
+    let (mut rig, _) = Rig::shadowed();
+    let fx = end_scratch_panel(&mut rig, "close");
+    assert_eq!(reads(&fx), [("x".to_owned(), "panel.json")]);
+    // The folder was made before its files: the read found none, and they came before its answer.
+    rig.store
+        .apply_change(&space(), "panels/x/panel.json", rig.t());
+    rig.store.apply_read(
+        &at("x"),
+        "panel.json",
+        PanelRead::Missing,
+        rig.t(),
+        &mut rig.ids,
+    );
+    rig.tick(rig.timing.debounce_ms);
+    assert_eq!(reads(&rig.fx()), [("x".to_owned(), "panel.json")]);
+    workspace_panel_is_shown(&mut rig);
+}
+
+/// A space whose watch was released reads everything again on its return, and a `.workspace/`
+/// that came or went is reported as a change of `panels`. Neither names the panel.
+#[test]
+fn a_scratch_panel_that_ends_as_its_space_is_read_again_gives_way() {
+    for known in [false, true] {
+        for report in ["return", "panels"] {
+            for listed_first in [false, true] {
+                let mut rig = scratch_over_a_folder(known);
+                let mut fx = Vec::new();
+                match report {
+                    "return" => rig.store.reread(&space(), rig.t()),
+                    _ => rig.store.apply_change(&space(), "panels", rig.t()),
+                }
+                fx.extend(rig.fx());
+                if !listed_first {
+                    fx.extend(end_scratch_panel(&mut rig, "close"));
+                }
+                rig.tick(rig.timing.debounce_ms);
+                fx.extend(rig.fx());
+                assert_eq!(lists(&fx), 1);
+                rig.store.apply_listing(&space(), listing(&["x"]), rig.t());
+                if listed_first {
+                    fx.extend(end_scratch_panel(&mut rig, "close"));
+                }
+                fx.extend(rig.fx());
+                assert_eq!(
+                    reads(&fx),
+                    [("x".to_owned(), "panel.json")],
+                    "{report}, known: {known}, listed first: {listed_first}"
+                );
+                workspace_panel_is_shown(&mut rig);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_pin_into_a_skipped_folder_compares_both_files_and_rolls_back_without_a_second_record() {
     let (mut rig, _) = Rig::shadowed();

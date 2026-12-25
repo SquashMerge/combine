@@ -120,6 +120,8 @@ impl SpaceState {
     // ---- close, remove, sweep
 
     /// A scratch panel ends: its record is dropped and remembered as removed.
+    /// A change of the workspace folder with its ID that still waits to settle is kept: until a
+    /// listing or a read finds that folder shadowed, nothing else has it read (#487).
     fn drop_scratch(&mut self, out: &mut Out, id: &str) -> Option<Record> {
         let rec = self.records.remove(id)?;
         out.events.push(PanelEvent::Changed {
@@ -129,7 +131,6 @@ impl SpaceState {
             state: PanelState::Removed,
         });
         self.remember(id, Lifetime::Scratch, rec.file.clone(), rec.revision);
-        self.debounce.remove(id);
         self.reread_at.remove(id);
         self.deferred.remove(id);
         Some(rec)
