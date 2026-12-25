@@ -1876,8 +1876,6 @@ fn shared_kind_fallback_approved(
         && approval_of(view, &prior.manifest, &prior.hash, Some(id), params).is_some()
 }
 
-/// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
-/// manifest and no approval. Its hash slot holds the params digest.
 const BASE_SHOWN_CHARS: usize = 80;
 
 /// What a `git.base` that names nothing to compare with reads as, its value cut short.
@@ -1963,6 +1961,8 @@ fn evaluate_changes(
     }
 }
 
+/// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
+/// manifest and no approval. Its hash slot holds the params digest.
 fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
     let facts = events_facts();
     let resolution =

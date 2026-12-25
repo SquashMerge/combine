@@ -8640,10 +8640,33 @@ fn a_read_that_keeps_failing_is_asked_for_less_often() {
     // A change to the folder is read at once, and so is a panel someone comes back to.
     read(&mut jobs, "a", Err(ChangesError::TookTooLong), at);
     assert!(stale(&mut jobs, print_of("2"), &mut at));
+    // The old wait is over with it, also when that read couldn't be ordered.
+    assert!(stale(&mut jobs, print_of("2"), &mut at));
     read(&mut jobs, "a", Err(ChangesError::TookTooLong), at);
     watch(&mut jobs, &[("a", false)], at);
     watch(&mut jobs, &[("a", true)], at + 1);
     assert!(stale(&mut jobs, print_of("2"), &mut at));
+}
+
+#[test]
+fn a_read_cancelled_by_leaving_is_not_published_to_who_came_back() {
+    let mut jobs = ChangeJobs::default();
+    watch(&mut jobs, &[("a", true)], 0);
+    jobs.order_read(RunTicket(1), changes_key("a"), None, false);
+    let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(0)) else {
+        panic!("a read");
+    };
+    watch(&mut jobs, &[("a", false)], 10);
+    assert_eq!(jobs.cancelled(), Some(ticket));
+    watch(&mut jobs, &[("a", true)], 20);
+    assert_eq!(
+        jobs.finished(ticket, Err(ChangesError::Cancelled), Millis(30)),
+        Ended::Read {
+            run: RunTicket(1),
+            fate: ReadFate::Skip,
+            news: false,
+        }
+    );
 }
 
 #[test]

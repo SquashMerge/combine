@@ -204,6 +204,7 @@ impl Panel {
             Some(seen) if seen != print => {
                 retry.seen = Some(print.clone());
                 retry.wait = 0;
+                retry.until = now;
                 true
             }
             _ => {
