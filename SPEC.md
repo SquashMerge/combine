@@ -1,4 +1,4 @@
-# Combine — Spec (rev 180)
+# Combine — Spec (rev 181)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev 179 (#479: the Local changes panel):**
+**Changes from rev 180 (#479: the Local changes panel):**
 
 - **A built-in panel, `combine@1/changes`,** shows what differs between a space's folder and a base commit of its repository, as a `combine/diff@1` result, and reads it again when the folder changes (Panels and loaders, "Local changes"). It needs no approval.
 - **Add a panel offers Local changes** in the Built-in group, with a line saying what it shows. It has no parameters, so it is placed at once (Navigation).
