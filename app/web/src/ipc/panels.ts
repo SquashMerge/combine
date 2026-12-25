@@ -384,7 +384,7 @@ export function createTauriPanelPort(): PanelPort {
       const done = await replies.waitThreadDone(hostId, id);
       const stored = done.id ?? replyTo;
       if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
-      return { id: stored, sent: done.sent };
+      return { id: stored, differs: done.differs };
     },
     async savePanelDraft(hostId, { space, panel, id, anchor, text, key }, expected) {
       const request = await send(SAVE_PANEL_DRAFT_COMMAND, hostId, {
@@ -393,7 +393,7 @@ export function createTauriPanelPort(): PanelPort {
       const done = await replies.waitThreadDone(hostId, request);
       const stored = done.id ?? id;
       if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
-      return { id: stored, sent: done.sent };
+      return { id: stored, differs: done.differs };
     },
     async actOnPanelThread(hostId, space, panel, action, expected) {
       const id = await send(ACT_ON_PANEL_THREAD_COMMAND, hostId, { hostId, space, panel, action, expected });

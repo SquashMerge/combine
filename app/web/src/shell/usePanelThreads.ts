@@ -86,7 +86,7 @@ export function sendHint(): string {
   return `${isMacPlatform() ? shortcutLabel('↩') : 'Ctrl+Enter'} sends`;
 }
 
-const ALREADY_SENT = "That comment was already sent. This text isn't saved.";
+const ALREADY_SENT = 'That comment was already sent. Save again to keep these words as a new one.';
 const ASKED_ALREADY = 'Your earlier words were already sent. Send again to send these.';
 const EMPTY_EDIT = 'Not sent: the comment open for editing is empty.';
 
@@ -101,7 +101,12 @@ function unsavedComment(entry: ThreadEntry): string {
 /** How many comments of the thread aren't sent, the box's own among them before it is stored. */
 export function unsentComments(entry: ThreadEntry): number {
   const drafts = entry.thread?.drafts ?? [];
-  return drafts.length + (unsavedComment(entry) !== '' && !drafts.some((draft) => draft.id === entry.comment?.id) ? 1 : 0);
+  const box = entry.comment;
+  const text = unsavedComment(entry);
+  // A draft with these words on these lines is counted once: it is what a save with a lost reply stored.
+  const counted = box === null || text === ''
+    || drafts.some((draft) => draft.id === box.id || (draft.text === text && sameLines(draft.anchor, box.anchor)));
+  return drafts.length + (counted ? 0 : 1);
 }
 
 const keyOf = (space: SpaceKey, panel: string): string => JSON.stringify([space.hostId, space.path, panel]);
@@ -506,6 +511,8 @@ export class ThreadStore implements ThreadControls {
     const known = drafts.some((draft) => draft.id === box.id)
       || (entry.thread?.requests.some((request) => request.id === box.id) ?? false);
     const id = box.id !== null && known ? box.id : null;
+    // Sent already with other words: the box stays, so nothing that leaves it goes on.
+    let kept = false;
     return this.run(
       space,
       panel,
@@ -516,7 +523,7 @@ export class ThreadStore implements ThreadControls {
           expected,
         );
         // A panel removed meanwhile takes the send with it, and a new one's box is another.
-        if (stored.sent || send === undefined || !current()) return stored;
+        if (stored.differs || send === undefined || !current()) return stored;
         // Stored: from here the box edits that draft, whatever becomes of the send.
         this.change(space, panel, (now) => (now.comment === null ? {} : { comment: { ...now.comment, id: stored.id } }));
         const diff = this.diffs.get(key);
@@ -531,12 +538,12 @@ export class ThreadStore implements ThreadControls {
         return stored;
       },
       (now, result) => {
-        const { id: stored, sent } = result as StoredThreadEntry;
-        // Sent already, with other words: these are said not to be saved, never dropped in silence.
-        const said = now.thread?.requests.find((request) => request.id === stored)?.messages[0]?.text;
-        return { ...commentDone(now), ...(sent && said !== text ? { error: ALREADY_SENT } : {}) };
+        kept = (result as StoredThreadEntry).differs;
+        if (!kept || now.comment === null) return commentDone(now);
+        // The words stay, as a new comment of their own.
+        return { comment: { ...now.comment, id: null, key: newKey(), opened: undefined }, error: ALREADY_SENT };
       },
-    );
+    ).then((took) => took && !kept);
   }
 
   sendDrafts(
@@ -594,7 +601,13 @@ export class ThreadStore implements ThreadControls {
 
   setDraft(space: SpaceKey, panel: string, draft: string): void {
     this.dismissed.delete(keyOf(space, panel));
-    this.change(space, panel, (entry) => ({ drafts: { ...entry.drafts, [draftTarget(entry)]: draft }, error: null }));
+    this.change(space, panel, (entry) => {
+      const target = draftTarget(entry);
+      // A request emptied is over: the same words later are a new one.
+      return {
+        drafts: { ...entry.drafts, [target]: draft }, error: null, ...(target === '' && draft === '' ? { askKey: null } : {}),
+      };
+    });
   }
 
   choose(space: SpaceKey, panel: string, choice: ThreadChoice): void {
@@ -632,16 +645,16 @@ export class ThreadStore implements ThreadControls {
       ),
       // A sent answer closes the box; a box since turned to something else stays open.
       (now, result) => {
-        const { id, sent } = result as StoredThreadEntry;
+        const { id, differs } = result as StoredThreadEntry;
         // Asked already with other words: these stay in the box, as a request of their own.
-        if (sent && now.thread?.requests.find((request) => request.id === id)?.messages[0]?.text !== text) {
-          return { askKey: null, error: ASKED_ALREADY };
-        }
+        if (differs) return { askKey: null, error: ASKED_ALREADY };
+        // An answer has no key, and leaves the one Ask may be holding.
+        const asked = replyTo === null ? { askKey: null } : {};
         const { [target]: _sent, ...drafts } = now.drafts;
         const scrollTo = now.expanded ? id : null;
         return replyTo !== null && now.replyTo === replyTo
-          ? { drafts, scrollTo, askKey: null, open: false, replyTo: null }
-          : { drafts, scrollTo, askKey: null };
+          ? { drafts, scrollTo, ...asked, open: false, replyTo: null }
+          : { drafts, scrollTo, ...asked };
       },
     );
   }

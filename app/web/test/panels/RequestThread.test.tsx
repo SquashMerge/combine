@@ -6,7 +6,7 @@ import type { DiffAnchor, HoldReason, PanelDraft, PanelRequest, PanelThread, Thr
 import { EMPTY_THREAD_ENTRY } from '../../src/model/panelThreads';
 import type { SpaceKey } from '../../src/model/space';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
-import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads, sendHint, usePanelThreads } from '../../src/shell/usePanelThreads';
+import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads, sendHint, usePanelThreads, unsentComments } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { agent as agentIn, host, snapshot, space, terminal as summaryOfTerminal } from '../support/snapshots';
 
@@ -1787,8 +1787,8 @@ describe('comments, after review', () => {
   const sentOn = (id: string, text: string, anchor = lines(12)) => request('open', [user('queued', text)], { id: id as DecimalU64, anchor });
   const actions = (app: App_) => app.port.threadActions.map((call) => call.action);
   const saves = (app: App_) => app.port.threadDrafts.map((call) => call.draft);
-  const resolveSave = (app: App_, at: number, id = '1', sent = false) =>
-    settleCall(() => app.port.threadDrafts[at]!.resolve(id as DecimalU64, sent));
+  const resolveSave = (app: App_, at: number, id = '1', differs = false) =>
+    settleCall(() => app.port.threadDrafts[at]!.resolve(id as DecimalU64, differs));
   const lose = (call: { reject: (cause: Error) => void } | undefined) => settleCall(() => call!.reject(new Error('connection lost')));
   const reconnect = (app: App_) => {
     app.offered.session = { connectionNumber: '2' as DecimalU64, instance: 'core-a' };
@@ -1843,23 +1843,150 @@ describe('comments, after review', () => {
     expect(saves(app)[1]).toMatchObject({ id: '1' });
   });
 
-  it.each([
-    ['Keep me', 'Keep me', null],
-    ['Keep me', 'One more thing', 'already sent'],
-  ])('a box whose comment (%s) was sent closes on the next save of "%s"', async (sent, typed, says) => {
+  it('Send now again, on a comment sent with these words, is plain success', async () => {
     const app = mount();
     write(app);
     await press('Send now');
     await resolveSave(app, 0);
     await lose(app.port.threadActions[0]);
-    type(typed);
-    app.push(holding([], [sentOn('1', sent)]));
     await press('Send now');
-    await resolveSave(app, 1, '1', true);
+    // No push has come: the host alone knows.
+    await resolveSave(app, 1);
+    await settleCall(() => app.port.threadActions[1]!.resolve());
     expect(box()).toBeNull();
-    expect(actions(app)).toHaveLength(1);
-    if (says === null) expect(screen.queryByRole('alert')).toBeNull();
-    else expect(screen.getByRole('alert').textContent).toContain(says);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  /** A box whose words the host refuses, since the comment was sent with others. */
+  const refused = async (app: App_) => {
+    write(app);
+    await press('Send now');
+    await resolveSave(app, 0);
+    await lose(app.port.threadActions[0]);
+    type('One more thing');
+  };
+  const kept = () => {
+    expect(field().value).toBe('One more thing');
+    expect(screen.getByRole('alert').textContent).toContain('already sent');
+  };
+
+  it('words for a comment already sent stay when other lines are picked, and are then a new comment', async () => {
+    const app = mount();
+    await refused(app);
+    pick(app, lines(40));
+    await resolveSave(app, 1, '1', true);
+    kept();
+    expect(screen.getByText('src/retry.ts, new line 12')).toBeTruthy();
+    pick(app, lines(40));
+    expect(saves(app)[2]).toMatchObject({ text: 'One more thing', anchor: lines(12) });
+    expect(saves(app)[2]!.key).not.toBe(saves(app)[0]!.key);
+    await resolveSave(app, 2, '2');
+    expect(screen.getByText('src/retry.ts, new line 40')).toBeTruthy();
+  });
+
+  it('words for a comment already sent stay when another draft’s Edit is pressed', async () => {
+    const app = mount();
+    await refused(app);
+    app.push(holding([draftOn('9', 'other', lines(3))]));
+    show();
+    await press('Edit');
+    await resolveSave(app, 1, '1', true);
+    kept();
+  });
+
+  it('words for a comment already sent are kept when its panel is closed', async () => {
+    const app = mount();
+    app.push(holding([]));
+    await refused(app);
+    await act(async () => {
+      app.store.dismiss(SPACE, 'p');
+      void app.store.saveForClose(SPACE, 'p');
+    });
+    await resolveSave(app, 1, '1', true);
+    act(() => app.store.receive({
+      kind: 'list', hostId: 'host-1', nativeSession: '1' as DecimalU64, request: null,
+      list: { space: '/work', panels: [], closedPanels: [{ id: 'p' } as never], skipped: [], error: null },
+    }));
+    const gone = app.store.goneHomeless(SPACE, new Set());
+    expect(Object.values(app.store.entry(SPACE, gone!).drafts)).toEqual(['One more thing']);
+  });
+
+  const asked = (app: App_) => app.port.threadRequests.map((call) => call.request);
+  const settleAsk = (app: App_, at: number, differs = false) =>
+    settleCall(() => app.port.threadRequests[at]!.resolve('1' as DecimalU64, differs));
+
+  it('Ask keeps its key until the host has the request, then takes another', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    cmdEnter();
+    await lose(app.port.threadRequests[0]);
+    cmdEnter();
+    expect(asked(app)[1]!.key).toBe(asked(app)[0]!.key);
+    await settleAsk(app, 1);
+    type('And?');
+    cmdEnter();
+    expect(asked(app)[2]!.key).not.toBe(asked(app)[0]!.key);
+  });
+
+  it('Ask keeps other words than the host already has, and sends them as a new request', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    cmdEnter();
+    await lose(app.port.threadRequests[0]);
+    type('Why so?');
+    cmdEnter();
+    await settleAsk(app, 1, true);
+    expect(field().value).toBe('Why so?');
+    expect(screen.getByRole('alert').textContent).toContain('already sent');
+    cmdEnter();
+    expect(asked(app)[2]!.key).not.toBe(asked(app)[0]!.key);
+  });
+
+  it('an emptied Ask is over, so the same words later are a new request', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    cmdEnter();
+    await lose(app.port.threadRequests[0]);
+    type('');
+    type('Why?');
+    cmdEnter();
+    expect(asked(app)[1]!.key).not.toBe(asked(app)[0]!.key);
+  });
+
+  it('answering a question leaves Ask’s key', async () => {
+    const app = mount();
+    ask();
+    type('Why?');
+    cmdEnter();
+    await lose(app.port.threadRequests[0]);
+    act(() => app.store.open(SPACE, 'p', { terminal: T8, seen: null, instance: 'core-a' }, '5' as DecimalU64));
+    act(() => app.store.setDraft(SPACE, 'p', 'This one'));
+    act(() => { void app.store.send(SPACE, 'p', T8, app.offered.session!); });
+    await settleAsk(app, 1);
+    expect(app.store.entry(SPACE, 'p').askKey).toBe(asked(app)[0]!.key);
+  });
+
+  it('a draft sent elsewhere while open for editing is saved by its number, not as a new comment', async () => {
+    const app = mount();
+    app.push(holding([draftOn('1', 'old words', lines(12))]));
+    show();
+    await press('Edit');
+    type('new words');
+    app.push(holding([], [sentOn('1', 'old words')]));
+    await press('Save');
+    expect(saves(app)).toEqual([{ space: '/work', panel: 'p', text: 'new words', id: '1' }]);
+  });
+
+  it('counts a comment stored under a lost reply once', async () => {
+    const app = mount();
+    write(app);
+    await press('Add comment');
+    await lose(app.port.threadDrafts[0]);
+    app.push(holding([draftOn('1', 'Keep me', lines(12))]));
+    expect(unsentComments(entry(app))).toBe(1);
   });
 
   const editing = async (app: App_) => {

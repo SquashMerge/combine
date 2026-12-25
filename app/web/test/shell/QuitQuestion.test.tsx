@@ -25,9 +25,15 @@ function mount() {
     const [asked, setAsked] = useState<Asked | null>(null);
     // As a browser does once the page under the question is inert.
     useLayoutEffect(() => { if (asked !== null) screen.getByLabelText('before').blur(); }, [asked]);
-    return <QuitQuestion port={port} store={store} asked={asked} onAsked={setAsked} />;
+    return (
+      <>
+        {/* Nor does it take the focus meanwhile. */}
+        <input aria-label="before" onFocus={(event) => { if (asked !== null) event.currentTarget.blur(); }} />
+        <QuitQuestion port={port} store={store} asked={asked} onAsked={setAsked} />
+      </>
+    );
   }
-  render(<><input aria-label="before" /><Host /></>);
+  render(<Host />);
   return { port, prompts, store };
 }
 type App = ReturnType<typeof mount>;
@@ -122,10 +128,12 @@ it('77: goes away by itself once nothing is unsent, and doesn’t come back with
   expect(dialogs()).toHaveLength(0);
   app.prompts.defer();
   await run(() => void app.store.send(ALPHA, SPACE));
+  screen.getByLabelText('before').focus();
   await run(() => app.port.request('quit'));
   expect(dialogs()).toHaveLength(1);
   await run(() => app.prompts.resolve('sent'));
   expect(dialogs()).toHaveLength(0);
+  expect(document.activeElement).toBe(screen.getByLabelText('before'));
   await comment(app, ALPHA, 5);
   expect(dialogs()).toHaveLength(0);
   expect(app.port.answers).toEqual(['shown']);

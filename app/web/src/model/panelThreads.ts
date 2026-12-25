@@ -93,10 +93,10 @@ export type NewPanelDraft = { space: string; panel: string; text: string } & (
   | { id: DecimalU64; anchor?: never; key?: never }
 );
 
-/** What a save or send stored. `sent`: nothing, since it had been sent already. */
+/** What a save or send stored. `differs`: nothing, since it had been sent already with other words or lines. */
 export interface StoredThreadEntry {
   id: DecimalU64;
-  sent: boolean;
+  differs: boolean;
 }
 
 export interface PanelRequest {

@@ -392,7 +392,6 @@ impl HostsService {
     /// Sends a new request on a panel, or with `reply_to` an answer, through the session
     /// `expected` names.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn send_panel_request(
         &self,
         host_id: &HostId,

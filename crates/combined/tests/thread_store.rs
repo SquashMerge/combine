@@ -17,7 +17,7 @@ use daemon_support::ShortTempDir;
 
 fn thread(panel: &str) -> Thread {
     let mut thread = Thread::new(SpaceId("/p".to_owned()), panel.to_owned());
-    add_request(&mut thread, 1, "why?", None, 10).unwrap();
+    add_request(&mut thread, 1, "why?", None, None, 10).unwrap();
     thread
 }
 
@@ -210,7 +210,7 @@ fn a_thread_file_keeps_drafts_and_anchors() {
         lost: false,
     });
     let mut commented = thread("commented");
-    add_draft(&mut commented, 2, "a draft", anchor.clone(), 20).unwrap();
+    add_draft(&mut commented, 2, "a draft", anchor.clone(), None, 20).unwrap();
     commented.requests[0].anchor = Some(anchor);
 
     let scratch = ShortTempDir::new();

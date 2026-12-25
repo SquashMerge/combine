@@ -190,7 +190,7 @@ pub(super) fn thread_done_event(host_id: String, done: PanelThreadDone) -> IpcPa
         space: done.space,
         panel: done.panel,
         id: done.id.map(DecimalU64),
-        sent: done.sent,
+        differs: done.differs,
     }
 }
 
@@ -504,7 +504,7 @@ mod tests {
             space: "/work".into(),
             panel: "issues".into(),
             id: Some(9_007_199_254_740_993),
-            sent: false,
+            differs: false,
         };
         assert_eq!(
             sent(thread_done_event("host-1".into(), done)),

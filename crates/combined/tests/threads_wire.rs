@@ -254,8 +254,8 @@ struct Window {
     space: String,
     threads: BTreeMap<String, Option<PanelThread>>,
     requests: u64,
-    /// The last accepted call found its comment or request sent already.
-    was_sent: bool,
+    /// The last accepted call found its comment or request sent already with other words.
+    differed: bool,
 }
 
 impl Window {
@@ -267,7 +267,7 @@ impl Window {
             space: space.0.clone(),
             threads: BTreeMap::new(),
             requests: 1,
-            was_sent: false,
+            differed: false,
         }
     }
 
@@ -323,7 +323,7 @@ impl Window {
         loop {
             match self.client.recv() {
                 DaemonMessage::PanelThreadDone(done) if done.request == RequestId(request) => {
-                    self.was_sent = done.sent;
+                    self.differed = done.differs;
                     return Ok(done.id);
                 }
                 DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
@@ -425,13 +425,13 @@ impl Window {
         self.requests
     }
 
-    /// The same, answered: the number, and whether it was sent already.
+    /// The same, answered: the number, and whether it had been sent with other words.
     fn keyed(&mut self, panel: &str, key: &str, text: &str, comment: bool) -> (u64, bool) {
         let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let request = self.post(panel, key, text, comment);
             match self.reply(request) {
-                Ok(id) => return (id.unwrap(), self.was_sent),
+                Ok(id) => return (id.unwrap(), self.differed),
                 // A restarted daemon refuses until it has read the panel again.
                 Err((ErrorCode::UnknownPanel, _)) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
@@ -1103,7 +1103,7 @@ fn a_closed_request_isnt_typed() {
 fn the_first_answer_wins() {
     let mut rig = rig();
     let mut thread = Thread::new(rig.home.clone(), PANEL.to_owned());
-    add_request(&mut thread, 7, "why?", None, 10).unwrap();
+    add_request(&mut thread, 7, "why?", None, None, 10).unwrap();
     take_prompt(&mut thread, "Checks", 16_384).unwrap();
     finish_send(&mut thread, 7, 0, SendOutcome::Sent);
     let question = Response {
@@ -1553,7 +1553,7 @@ fn a_request_needs_a_watched_panel() {
         space: rig.home.0.clone(),
         threads: BTreeMap::new(),
         requests: 1,
-        was_sent: false,
+        differed: false,
     };
     assert_eq!(idle.send(PANEL, "why?", None, None), Err(unwatched("")));
     assert_eq!(
@@ -1812,7 +1812,7 @@ fn drafts_need_a_watched_space_and_a_panel_in_sight() {
         space: rig.home.0.clone(),
         threads: BTreeMap::new(),
         requests: 1,
-        was_sent: false,
+        differed: false,
     };
     let unwatched = idle.save(PANEL, None, Some(anchor()), "why?");
     assert_eq!(unwatched.unwrap_err().0, ErrorCode::InvalidRequest);
@@ -1841,8 +1841,8 @@ fn a_comment_saved_again_after_a_drop_is_stored_once() {
     rig.window().post(PANEL, &key, "first words", true);
     let mut window = rig.window();
     window.post(PANEL, &key, "first words", true);
-    let (id, sent) = window.keyed(PANEL, &key, "second words", true);
-    assert!(!sent);
+    let (id, differs) = window.keyed(PANEL, &key, "second words", true);
+    assert!(!differs);
     let thread = window.wait(PANEL, |thread| {
         drafts(thread).first().map(|draft| draft.1) == Some("second words")
     });
@@ -1862,12 +1862,19 @@ fn a_comment_saved_again_after_a_drop_is_stored_once() {
     window.send_drafts(PANEL, &[id], Some(&agent));
     window.send_drafts(PANEL, &[id], Some(&agent));
     window.delivered(PANEL, &[Sent]);
+    // The words that were sent are plain success; others are said to differ.
+    assert_eq!(window.keyed(PANEL, &key, "third words", true), (id, false));
     assert_eq!(window.keyed(PANEL, &key, "late words", true), (id, true));
+    assert_eq!(
+        window.save(PANEL, Some(id), None, "third words"),
+        Ok(Some(id))
+    );
+    assert!(!window.differed);
     assert_eq!(
         window.save(PANEL, Some(id), None, "late words"),
         Ok(Some(id))
     );
-    assert!(window.was_sent);
+    assert!(window.differed);
     rig.stays_at(1);
 
     // And it is on the request made from it.
@@ -1892,8 +1899,12 @@ fn a_request_asked_again_after_a_drop_is_typed_once() {
     window.post(PANEL, &key, "Rename this step", false);
     drop(window);
     let mut window = rig.window();
-    let (id, sent) = window.keyed(PANEL, &key, "Rename this step", false);
-    assert!(sent);
+    let (id, differs) = window.keyed(PANEL, &key, "Rename this step", false);
+    assert!(!differs);
+    assert_eq!(
+        window.keyed(PANEL, &key, "Rename that step", false),
+        (id, true)
+    );
     rig.set(&agent, AgentState::Working);
     rig.set(&agent, AgentState::Idle);
     window.delivered(PANEL, &[Sent, Sent]);
@@ -1902,7 +1913,7 @@ fn a_request_asked_again_after_a_drop_is_typed_once() {
     let mut window = rig.window();
     assert_eq!(
         window.keyed(PANEL, &key, "Rename this step", false),
-        (id, true)
+        (id, false)
     );
     let thread = window.wait(PANEL, |thread| !thread.requests.is_empty());
     assert_eq!(thread.requests.len(), 2);

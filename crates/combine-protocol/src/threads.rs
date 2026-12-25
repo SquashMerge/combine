@@ -279,8 +279,9 @@ pub struct PanelThreadDone {
     pub panel: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub id: Option<u64>,
-    /// Nothing was stored: the comment, or the request of that key, had been sent already.
-    pub sent: bool,
+    /// The comment, or the request of that key, had been sent already, with other words or
+    /// lines than these: nothing was stored. The same ones are plain success.
+    pub differs: bool,
 }
 
 /// A panel's thread as it is now, pushed to every connection watching its space when it

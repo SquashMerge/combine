@@ -114,7 +114,7 @@ it('sends a request and an answer and resolves with the request they belong to',
     expect(settled).not.toHaveBeenCalled();
     done(sample, id);
     await sending;
-    expect(settled).toHaveBeenCalledExactlyOnceWith({ id: stored, sent: false });
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ id: stored, differs: false });
   }
 });
 
@@ -197,7 +197,7 @@ it('saves a new draft and an edit and resolves with the draft', async () => {
     expect(settled).not.toHaveBeenCalled();
     done(sample, answered);
     await saving;
-    expect(settled).toHaveBeenCalledExactlyOnceWith({ id: answered, sent: false });
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ id: answered, differs: false });
   }
 
   const sample = contract.editPanelDraftInvoke;
@@ -207,4 +207,15 @@ it('saves a new draft and an edit and resolves with the draft', async () => {
   await flush();
   refused(sample);
   await saving;
+});
+
+it('says when what was sent already has other words', async () => {
+  const port = createTauriPanelPort();
+  const sample = contract.savePanelDraftInvoke;
+  invoke.mockResolvedValue(sample.ack);
+  const { hostId, space, panel, anchor, text, key, expected } = sample.args;
+  const saving = port.savePanelDraft(hostId, { space, panel, text, anchor: anchor!, key: key! }, expected);
+  await flush();
+  event({ ...contract.panelThreadDone, hostId, request: sample.ack, id: '7', differs: true });
+  await expect(saving).resolves.toEqual({ id: '7', differs: true });
 });

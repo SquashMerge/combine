@@ -6,7 +6,7 @@ use combined::core::{
     encode_thread, finish_send, hold, oldest_queued, release, remove, respond, restore_thread,
     send_drafts, take_prompt, Hold, HoldFacts, Response, ResponsePhase, SendOutcome, ThreadRefusal,
     DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES,
-    THREAD_MAX_BYTES,
+    THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
 use combined::model::{
     AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, DraftPlace, PanelPresence,
@@ -41,7 +41,7 @@ fn empty() -> Thread {
 /// A bound thread with request 1, queued at 100.
 fn asked() -> Thread {
     let mut thread = empty();
-    add_request(&mut thread, 1, "why?", Some(agent("a")), 100).unwrap();
+    add_request(&mut thread, 1, "why?", Some(agent("a")), None, 100).unwrap();
     thread
 }
 
@@ -264,7 +264,7 @@ fn a_settled_message_ignores_its_send() {
 #[test]
 fn an_unsent_request_cant_be_answered() {
     let mut thread = asked();
-    add_request(&mut thread, 2, "and?", None, 110).unwrap();
+    add_request(&mut thread, 2, "and?", None, None, 110).unwrap();
     send(&mut thread);
     finish_send(&mut thread, 1, 0, SendOutcome::Sent);
     finish_send(&mut thread, 2, 0, SendOutcome::NotTyped);
@@ -293,23 +293,23 @@ fn an_unsent_request_cant_be_answered() {
 fn the_open_request_cap_refuses() {
     let mut thread = empty();
     for id in 0..OPEN_REQUESTS_MAX as u64 {
-        add_request(&mut thread, id, "q", None, id).unwrap();
+        add_request(&mut thread, id, "q", None, None, id).unwrap();
     }
     let before = thread.clone();
     assert_eq!(
-        add_request(&mut thread, 99, "q", Some(agent("a")), 99),
+        add_request(&mut thread, 99, "q", Some(agent("a")), None, 99),
         Err(ThreadRefusal::TooManyOpen)
     );
     assert_eq!(thread, before);
     close_request(&mut thread, 0, 100).unwrap();
-    assert_eq!(add_request(&mut thread, 99, "q", None, 101), Ok(()));
+    assert_eq!(add_request(&mut thread, 99, "q", None, None, 101), Ok(()));
 }
 
 #[test]
 fn finished_requests_make_room() {
     let mut thread = empty();
     for id in 0..=FINISHED_REQUESTS_MAX as u64 {
-        add_request(&mut thread, id, "q", None, id).unwrap();
+        add_request(&mut thread, id, "q", None, None, id).unwrap();
         // The first request finishes last, so the second is the one finished longest ago.
         if id > 0 {
             close_request(&mut thread, id, 100 + id).unwrap();
@@ -326,7 +326,7 @@ fn finished_requests_make_room() {
     let mut id = 0;
     let refused = loop {
         id += 1;
-        match add_request(&mut thread, id, &large, None, id) {
+        match add_request(&mut thread, id, &large, None, None, id) {
             Ok(()) => {}
             Err(why) => break why,
         }
@@ -336,7 +336,7 @@ fn finished_requests_make_room() {
     let held = thread.requests.len();
 
     close_request(&mut thread, 1, 100).unwrap();
-    add_request(&mut thread, 100, &large, None, 101).unwrap();
+    add_request(&mut thread, 100, &large, None, None, 101).unwrap();
     assert!(thread.requests.iter().all(|request| request.id != 1));
     assert_eq!(thread.requests.len(), held);
 
@@ -345,12 +345,20 @@ fn finished_requests_make_room() {
     finish_send(&mut thread, 2, 0, SendOutcome::Sent);
     let mut answer = answer_of(ResponsePhase::Reply, &[2]);
     answer.text = Some(large);
-    let before = thread.clone();
+    // The user is refused at this size, the agent's answer isn't.
     assert_eq!(
-        respond(&mut thread, &answer, 200),
+        add_request(
+            &mut thread,
+            101,
+            &"x".repeat(REQUEST_TEXT_MAX_BYTES),
+            None,
+            None,
+            199
+        ),
         Err(ThreadRefusal::ThreadFull)
     );
-    assert_eq!(thread, before);
+    respond(&mut thread, &answer, 200).unwrap();
+    assert!(encode_thread(&thread).len() > THREAD_MAX_BYTES);
     answer.phase = ResponsePhase::Done;
     answer.text = None;
     respond(&mut thread, &answer, 201).unwrap();
@@ -362,13 +370,13 @@ fn the_largest_request_fits_one_prompt() {
     let longest = "\u{1}".repeat(REQUEST_TEXT_MAX_BYTES);
     let user = "\"".repeat(REQUEST_TEXT_MAX_BYTES);
     let mut thread = Thread::new(SpaceId("/\"".repeat(2_000)), "\"".repeat(255));
-    add_request(&mut thread, u64::MAX, &user, Some(agent("a")), 0).unwrap();
+    add_request(&mut thread, u64::MAX, &user, Some(agent("a")), None, 0).unwrap();
     send(&mut thread);
     let mut question = answer_of(ResponsePhase::NeedsReply, &[u64::MAX]);
     question.text = Some(longest.replace('\u{1}', "\""));
     respond(&mut thread, &question, 1).unwrap();
     answer_question(&mut thread, u64::MAX, &user, None, 2).unwrap();
-    add_request(&mut thread, 7, "next", None, 3).unwrap();
+    add_request(&mut thread, 7, "next", None, None, 3).unwrap();
 
     let batch = take_prompt(&mut thread, &"\"".repeat(1_000), PROMPT_MAX).unwrap();
     assert!(batch.prompt.len() <= PROMPT_MAX, "{}", batch.prompt.len());
@@ -376,8 +384,8 @@ fn the_largest_request_fits_one_prompt() {
     assert_eq!(oldest_queued(&thread), None);
 
     let mut thread = empty();
-    add_request(&mut thread, 1, &user, Some(agent("a")), 0).unwrap();
-    add_request(&mut thread, 2, &user, None, 1).unwrap();
+    add_request(&mut thread, 1, &user, Some(agent("a")), None, 0).unwrap();
+    add_request(&mut thread, 2, &user, None, None, 1).unwrap();
     let batch = take_prompt(&mut thread, "Flow", PROMPT_MAX).unwrap();
     assert_eq!(batch.sends, vec![(1, 0)]);
     assert!(batch.prompt.len() <= PROMPT_MAX);
@@ -387,7 +395,7 @@ fn the_largest_request_fits_one_prompt() {
 #[test]
 fn the_prompt_frames_user_text_and_the_question() {
     let mut thread = asked();
-    add_request(&mut thread, 2, "/clear", None, 110).unwrap();
+    add_request(&mut thread, 2, "/clear", None, None, 110).unwrap();
     let batch = take_prompt(&mut thread, "Flow", PROMPT_MAX).unwrap();
     assert_eq!(
         batch.prompt,
@@ -505,11 +513,11 @@ fn an_in_flight_message_loads_as_unsure() {
 fn a_send_that_names_a_terminal_counts_the_queue_as_new() {
     let later = 100 + HELD_MAX_AGE_MS;
     let mut thread = asked();
-    add_request(&mut thread, 2, "again", Some(agent("a")), later).unwrap();
+    add_request(&mut thread, 2, "again", Some(agent("a")), None, later).unwrap();
     assert_eq!(oldest_queued(&thread), Some(later));
 
     let mut unnamed = asked();
-    add_request(&mut unnamed, 2, "again", None, later).unwrap();
+    add_request(&mut unnamed, 2, "again", None, None, later).unwrap();
     assert_eq!(oldest_queued(&unnamed), Some(100));
     release(&mut unnamed, &[], agent("a"), later).unwrap();
     assert_eq!(oldest_queued(&unnamed), Some(later));
@@ -524,7 +532,7 @@ fn an_answer_that_names_a_terminal_counts_the_queue_as_new() {
         (None, 100),
     ] {
         let mut thread = in_phase(RequestPhase::Waiting);
-        add_request(&mut thread, 2, "waiting", None, 100).unwrap();
+        add_request(&mut thread, 2, "waiting", None, None, 100).unwrap();
         answer_question(&mut thread, 1, "yes", named.clone(), later).unwrap();
         assert_eq!(oldest_queued(&thread), Some(oldest), "{named:?}");
     }
@@ -539,7 +547,7 @@ fn taken(thread: &Thread, max: usize) -> Vec<u64> {
 #[test]
 fn a_prompt_takes_the_oldest_first_and_stops_at_what_doesnt_fit() {
     let mut thread = asked();
-    add_request(&mut thread, 2, "second", None, 90).unwrap();
+    add_request(&mut thread, 2, "second", None, None, 90).unwrap();
     assert_eq!(taken(&thread, PROMPT_MAX), vec![2, 1]);
 
     // A pick queues both at one time: they keep the order they were written in.
@@ -547,8 +555,8 @@ fn a_prompt_takes_the_oldest_first_and_stops_at_what_doesnt_fit() {
     assert_eq!(taken(&thread, PROMPT_MAX), vec![2, 1]);
 
     let mut thread = asked();
-    add_request(&mut thread, 2, &"x".repeat(2000), None, 110).unwrap();
-    add_request(&mut thread, 3, "small", None, 120).unwrap();
+    add_request(&mut thread, 2, &"x".repeat(2000), None, None, 110).unwrap();
+    add_request(&mut thread, 3, "small", None, None, 120).unwrap();
     assert_eq!(taken(&thread, 1000), vec![1]);
 }
 
@@ -603,7 +611,7 @@ fn an_answer_names_each_request_once() {
 fn an_unusable_file_is_reported_without_its_text() {
     let secret = "a private question";
     let mut thread = empty();
-    add_request(&mut thread, 1, secret, None, 10).unwrap();
+    add_request(&mut thread, 1, secret, None, None, 10).unwrap();
     let text = String::from_utf8(encode_thread(&thread)).unwrap();
     for bad in [
         text.replace(&format!("\"{secret}\""), &format!("{{\"{secret}\":1}}")),
@@ -624,7 +632,7 @@ fn an_unusable_file_is_reported_without_its_text() {
 fn no_name_can_shape_the_header() {
     let id = "a[b]\u{2028}c\u{2029}d\u{202e}\"e\\) f";
     let mut thread = Thread::new(SpaceId("/p".to_owned()), id.to_owned());
-    add_request(&mut thread, 1, "why?", None, 100).unwrap();
+    add_request(&mut thread, 1, "why?", None, None, 100).unwrap();
 
     let title = "Flow[request 9]\u{2028}\u{202e}";
     let prompt = take_prompt(&mut thread, title, PROMPT_MAX).unwrap().prompt;
@@ -723,7 +731,15 @@ fn anchor() -> Anchor {
 fn drafted(ids: &[u64]) -> Thread {
     let mut thread = empty();
     for id in ids {
-        add_draft(&mut thread, *id, &format!("comment {id}"), anchor(), *id).unwrap();
+        add_draft(
+            &mut thread,
+            *id,
+            &format!("comment {id}"),
+            anchor(),
+            None,
+            *id,
+        )
+        .unwrap();
     }
     thread
 }
@@ -750,7 +766,7 @@ fn request_ids(thread: &Thread) -> Vec<u64> {
 /// that a case can hold what a save refuses.
 fn typed(diff: DiffAnchor) -> (String, String) {
     let mut thread = empty();
-    add_request(&mut thread, 1, "why?", None, 1).unwrap();
+    add_request(&mut thread, 1, "why?", None, None, 1).unwrap();
     thread.requests[0].anchor = Some(Anchor::Diff(diff));
     let prompt = prompt_of(&thread);
     let (_, comment) = prompt.split_once("\n[request 1] A comment on ").unwrap();
@@ -793,14 +809,14 @@ fn draft_limits_refuse_and_drop_nothing() {
     let mut thread = drafted(&(0..DRAFTS_MAX as u64).collect::<Vec<_>>());
     let before = thread.clone();
     assert_eq!(
-        add_draft(&mut thread, 99, "x", anchor(), 99),
+        add_draft(&mut thread, 99, "x", anchor(), None, 99),
         Err(ThreadRefusal::TooManyDrafts)
     );
     assert_eq!(thread, before);
 
     let mut thread = drafted(&[100, 101]);
     for id in 0..OPEN_REQUESTS_MAX as u64 - 1 {
-        add_request(&mut thread, id, "q", None, id).unwrap();
+        add_request(&mut thread, id, "q", None, None, id).unwrap();
     }
     let before = thread.clone();
     assert_eq!(
@@ -814,7 +830,7 @@ fn draft_limits_refuse_and_drop_nothing() {
     let long = "x".repeat(REQUEST_TEXT_MAX_BYTES);
     let mut id = 0;
     let refused = loop {
-        match add_draft(&mut thread, id, &long, anchor(), id) {
+        match add_draft(&mut thread, id, &long, anchor(), None, id) {
             Ok(()) => id += 1,
             Err(refused) => break refused,
         }
@@ -948,7 +964,7 @@ fn the_prompt_places_and_quotes_a_comment() {
             vec![quoted("const max = 30_000;", true), quoted("}", false)],
         )
     });
-    add_draft(&mut thread, 42, "Why did this go?", old, 42).unwrap();
+    add_draft(&mut thread, 42, "Why did this go?", old, None, 42).unwrap();
     send_drafts(&mut thread, &unchecked(&[41, 42]), Some(agent("a")), 50).unwrap();
     assert_eq!(
         prompt_of(&thread),
@@ -1012,7 +1028,7 @@ fn no_name_in_the_frame_reads_as_a_file_mention() {
     let escaped = "\\u0040~/x \\u0040/y\\t\\u0040./z \\u0040\\\"q \\u0040scope/n a@~b";
     let json = "\\u0040~/x \\u0040/y\\u0009\\u0040./z \\u0040\\\"q \\u0040scope/n a@~b";
     let mut thread = Thread::new(SpaceId(name.to_owned()), name.to_owned());
-    add_request(&mut thread, 1, "why?", None, 1).unwrap();
+    add_request(&mut thread, 1, "why?", None, None, 1).unwrap();
     let mut lines = diff(DiffSide::New, 1, 1, Vec::new());
     lines.path = name.to_owned();
     lines.subject = Some(Subject {
@@ -1055,7 +1071,7 @@ fn the_largest_comment_fits_one_prompt() {
     });
     let mut thread = Thread::new(SpaceId("[".repeat(2_000)), "p".repeat(255));
     let text = "x".repeat(REQUEST_TEXT_MAX_BYTES);
-    add_draft(&mut thread, u64::MAX, &text, Anchor::Diff(largest), 1).unwrap();
+    add_draft(&mut thread, u64::MAX, &text, Anchor::Diff(largest), None, 1).unwrap();
     send_drafts(&mut thread, &[(u64::MAX, DraftPlace::Lost)], None, 2).unwrap();
     let title = "[".repeat(2_000);
     let batch = take_prompt(&mut thread.clone(), &title, PROMPT_MAX).unwrap();
@@ -1079,7 +1095,7 @@ fn the_longest_panel_id_of_brackets_fits_one_prompt() {
     let panel = "[".repeat(255);
     let mut thread = Thread::new(SpaceId("[".repeat(2_000)), panel);
     let text = "x".repeat(REQUEST_TEXT_MAX_BYTES);
-    add_draft(&mut thread, u64::MAX, &text, Anchor::Diff(largest), 1).unwrap();
+    add_draft(&mut thread, u64::MAX, &text, Anchor::Diff(largest), None, 1).unwrap();
     send_drafts(&mut thread, &[(u64::MAX, DraftPlace::Lost)], None, 2).unwrap();
     let title = "[".repeat(2_000);
     let batch = take_prompt(&mut thread, &title, PROMPT_MAX).unwrap();
@@ -1134,7 +1150,7 @@ fn unsent_drafts_never_fail_an_answer_or_a_send() {
     finish_send(&mut thread, 1000, 0, SendOutcome::Sent);
     let mut ids = Vec::new();
     let mut id = 0;
-    while add_draft(&mut thread, id, &long, anchor(), id).is_ok() {
+    while add_draft(&mut thread, id, &long, anchor(), None, id).is_ok() {
         ids.push(id);
         id += 1;
     }
@@ -1159,7 +1175,7 @@ fn a_line_number_at_the_end_of_the_range_is_refused() {
         vec![quoted("x", true)],
     ));
     assert!(matches!(
-        add_draft(&mut thread, 1, "why?", at, 1),
+        add_draft(&mut thread, 1, "why?", at, None, 1),
         Err(ThreadRefusal::Anchor(_))
     ));
 }
@@ -1221,4 +1237,82 @@ fn quotes_match_the_shared_cases() {
             assert!(message.contains(&part), "{part:?} isn't in {message:?}");
         }
     }
+}
+
+/// Saves comments of `text` bytes until one is refused or the draft limit is reached, and
+/// sends them all.
+fn fill_and_send(text: usize) -> Thread {
+    let mut thread = empty();
+    for id in 1..=DRAFTS_MAX as u64 {
+        let words = "w".repeat(text);
+        if add_draft(&mut thread, id, &words, anchor(), None, id).is_err() {
+            break;
+        }
+    }
+    let ids: Vec<(u64, DraftPlace)> = thread
+        .drafts
+        .iter()
+        .map(|draft| (draft.id, DraftPlace::Unchecked))
+        .collect();
+    send_drafts(&mut thread, &ids, Some(agent("a")), 500).unwrap();
+    while take_prompt(&mut thread, "Flow", PROMPT_MAX).is_some() {
+        let sending: Vec<u64> = thread.requests.iter().map(|request| request.id).collect();
+        for id in sending {
+            finish_send(&mut thread, id, 0, SendOutcome::Sent);
+        }
+    }
+    thread
+}
+
+#[test]
+fn every_request_of_a_full_thread_can_still_be_answered() {
+    for text in [REQUEST_TEXT_MAX_BYTES, 2_000, 10] {
+        let mut thread = fill_and_send(text);
+        let ids: Vec<u64> = thread.requests.iter().map(|request| request.id).collect();
+        let answer = |id, phase| Response {
+            requests: vec![id],
+            phase,
+            text: Some("a".repeat(REQUEST_TEXT_MAX_BYTES)),
+            by: Some(agent("a")),
+        };
+        // Progress and a reply on each first, which stay unfinished and take room.
+        for &id in &ids {
+            respond(&mut thread, &answer(id, ResponsePhase::Progress), 600).unwrap();
+            respond(&mut thread, &answer(id, ResponsePhase::Reply), 700).unwrap();
+            let size = encode_thread(&thread).len();
+            assert!(size <= THREAD_AGENT_MAX_BYTES, "{text}: {size}");
+        }
+        for &id in &ids {
+            respond(&mut thread, &answer(id, ResponsePhase::Done), 800).unwrap();
+            let size = encode_thread(&thread).len();
+            assert!(size <= THREAD_AGENT_MAX_BYTES, "{text}: {size}");
+        }
+    }
+}
+
+#[test]
+fn replies_past_the_agents_room_cut_older_ones_and_keep_the_newest() {
+    let mut thread = empty();
+    add_request(&mut thread, 1, "why?", Some(agent("a")), None, 0).unwrap();
+    send(&mut thread);
+    finish_send(&mut thread, 1, 0, SendOutcome::Sent);
+    let replies = 2 * THREAD_AGENT_MAX_BYTES / REQUEST_TEXT_MAX_BYTES;
+    for at in 0..replies {
+        let mut answer = answer_of(ResponsePhase::Reply, &[1]);
+        answer.text = Some(format!("{at:04}{}", "a".repeat(REQUEST_TEXT_MAX_BYTES - 4)));
+        respond(&mut thread, &answer, at as u64).unwrap();
+        let size = encode_thread(&thread).len();
+        assert!(size <= THREAD_AGENT_MAX_BYTES, "{size}");
+    }
+    let texts: Vec<&str> = request(&thread, 1)
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ThreadMessage::Agent { text, .. } => Some(text.as_str()),
+            ThreadMessage::User { .. } => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), replies);
+    assert_eq!(texts[0], "[cut]");
+    assert!(texts[replies - 1].starts_with(&format!("{:04}", replies - 1)));
 }

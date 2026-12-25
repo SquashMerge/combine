@@ -29,6 +29,12 @@ const LABEL_SHOWN_MAX_BYTES: usize = 128;
 const LABEL_MAX_BYTES: usize = 1_024;
 pub const FINISHED_REQUESTS_MAX: usize = 50;
 pub const THREAD_MAX_BYTES: usize = 131_072;
+/// The most an agent's answers and progress can take a thread's requests to, above the cap on
+/// the user's new text. With [`THREAD_MAX_BYTES`] of drafts beside them it still fits one frame
+/// and the thread's file.
+pub const THREAD_AGENT_MAX_BYTES: usize = 6 * THREAD_MAX_BYTES;
+/// What is left of an agent's earlier reply that made way.
+const REPLY_CUT: &str = "[cut]";
 /// A message queued this long ago is no longer sent without asking.
 pub const HELD_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const REMINDER_MAX_BYTES: usize = 1_000;
@@ -233,6 +239,7 @@ pub fn add_request(
     id: u64,
     text: &str,
     agent: Option<ThreadAgent>,
+    key: Option<String>,
     now_ms: u64,
 ) -> Result<(), ThreadRefusal> {
     check_user_text(text)?;
@@ -251,7 +258,7 @@ pub fn add_request(
         created_ms: now_ms,
         updated_ms: now_ms,
         anchor: None,
-        key: None,
+        key,
     });
     commit(thread, next, &[id], true)
 }
@@ -262,6 +269,7 @@ pub fn add_draft(
     id: u64,
     text: &str,
     mut anchor: Anchor,
+    key: Option<String>,
     now_ms: u64,
 ) -> Result<(), ThreadRefusal> {
     check_user_text(text)?;
@@ -278,7 +286,7 @@ pub fn add_draft(
         anchor,
         created_ms: now_ms,
         updated_ms: now_ms,
-        key: None,
+        key,
     });
     commit_draft(thread, next, true)
 }
@@ -347,13 +355,27 @@ pub fn comment_sent(thread: &Thread, id: u64) -> bool {
         .any(|request| request.id == id && request.anchor.is_some())
 }
 
-/// Gives the draft or request `id` the client's key.
-pub fn set_key(thread: &mut Thread, id: u64, key: String) {
-    if let Some(draft) = thread.drafts.iter_mut().find(|draft| draft.id == id) {
-        draft.key = Some(key);
-    } else if let Some(request) = thread.requests.iter_mut().find(|request| request.id == id) {
-        request.key = Some(key);
-    }
+/// Whether what was sent as `id` has other words than `text`, or was about other lines than
+/// `anchor`. A send may have moved the lines' numbers, so their text and count are compared.
+pub fn sent_differs(thread: &Thread, id: u64, text: &str, anchor: Option<&Anchor>) -> bool {
+    let Some(request) = thread.requests.iter().find(|request| request.id == id) else {
+        return true;
+    };
+    let words = match request.messages.first() {
+        Some(ThreadMessage::User { text, .. }) => Some(text.as_str()),
+        _ => None,
+    };
+    let lines = |anchor: &Anchor| {
+        let Anchor::Diff(diff) = anchor;
+        (
+            diff.path.clone(),
+            diff.side,
+            diff.end.saturating_sub(diff.start),
+            diff.lines.clone(),
+        )
+    };
+    words != Some(text)
+        || anchor.is_some_and(|anchor| request.anchor.as_ref().map(lines) != Some(lines(anchor)))
 }
 
 /// Turns drafts into queued requests, in the order given: all of them, or none. `agent` is the
@@ -660,7 +682,7 @@ pub fn respond(
         request.updated_ms = now_ms;
         requests.push((request.id, request.phase));
     }
-    commit(thread, next, &response.requests, text.is_some())?;
+    commit_answer(thread, next, &response.requests, text.is_some())?;
     Ok(Responded { requests, settled })
 }
 
@@ -890,25 +912,87 @@ fn commit(
     keep: &[u64],
     adds_text: bool,
 ) -> Result<(), ThreadRefusal> {
-    if !make_room(&mut next, keep, false) && adds_text {
+    if make_room(&mut next, keep, false) > THREAD_MAX_BYTES && adds_text {
         return Err(ThreadRefusal::ThreadFull);
     }
     *thread = next;
     Ok(())
 }
 
+/// [`commit`] for an agent's answer, which has [`THREAD_AGENT_MAX_BYTES`], so that requests the
+/// user was let send can be answered. Past that, older progress and replies make way.
+fn commit_answer(
+    thread: &mut Thread,
+    mut next: Thread,
+    keep: &[u64],
+    adds_text: bool,
+) -> Result<(), ThreadRefusal> {
+    let mut size = make_room(&mut next, keep, false);
+    while size > THREAD_AGENT_MAX_BYTES && adds_text {
+        if !cut_oldest(&mut next, keep) {
+            return Err(ThreadRefusal::ThreadFull);
+        }
+        size = make_room(&mut next, keep, false);
+    }
+    *thread = next;
+    Ok(())
+}
+
+/// Takes away the oldest progress line, else cuts the oldest reply, of a request not in `keep`
+/// or one before its newest. False when there is neither.
+fn cut_oldest(thread: &mut Thread, keep: &[u64]) -> bool {
+    let progressed = thread
+        .requests
+        .iter_mut()
+        .filter(|request| request.progress.is_some() && !keep.contains(&request.id))
+        .min_by_key(|request| (request.updated_ms, request.id));
+    if let Some(request) = progressed {
+        request.progress = None;
+        return true;
+    }
+    let reply = thread
+        .requests
+        .iter_mut()
+        .flat_map(|request| {
+            // The answer just given stays whole.
+            let newest = if keep.contains(&request.id) {
+                request.messages.len().saturating_sub(1)
+            } else {
+                request.messages.len()
+            };
+            request.messages[..newest].iter_mut()
+        })
+        .filter_map(|message| match message {
+            ThreadMessage::Agent {
+                text,
+                at_ms,
+                kind: ReplyKind::Reply,
+                ..
+            } if text.len() > REPLY_CUT.len() => Some((*at_ms, text)),
+            _ => None,
+        })
+        .min_by_key(|(at_ms, _)| *at_ms);
+    match reply {
+        Some((_, text)) => {
+            REPLY_CUT.clone_into(text);
+            true
+        }
+        None => false,
+    }
+}
+
 /// [`commit`] for a saved draft, which has to fit beside the requests and the other drafts.
 fn commit_draft(thread: &mut Thread, mut next: Thread, grows: bool) -> Result<(), ThreadRefusal> {
-    if !make_room(&mut next, &[], true) && grows {
+    if make_room(&mut next, &[], true) > THREAD_MAX_BYTES && grows {
         return Err(ThreadRefusal::NoRoomForDraft);
     }
     *thread = next;
     Ok(())
 }
 
-/// Drops the longest finished requests past the caps, never one of `keep`. False when the
-/// thread is still over its size, counting its drafts only with `drafts`.
-fn make_room(thread: &mut Thread, keep: &[u64], drafts: bool) -> bool {
+/// Drops the longest finished requests past the caps, never one of `keep`. Returns the size the
+/// thread is left with, counting its drafts only with `drafts`.
+fn make_room(thread: &mut Thread, keep: &[u64], drafts: bool) -> usize {
     loop {
         let finished = thread
             .requests
@@ -916,12 +1000,12 @@ fn make_room(thread: &mut Thread, keep: &[u64], drafts: bool) -> bool {
             .filter(|request| request.phase.finished())
             .count();
         let kept = (!drafts).then(|| std::mem::take(&mut thread.drafts));
-        let over = encode_thread(thread).len() > THREAD_MAX_BYTES;
+        let size = encode_thread(thread).len();
         if let Some(kept) = kept {
             thread.drafts = kept;
         }
-        if finished <= FINISHED_REQUESTS_MAX && !over {
-            return true;
+        if finished <= FINISHED_REQUESTS_MAX && size <= THREAD_MAX_BYTES {
+            return size;
         }
         let oldest = thread
             .requests
@@ -931,7 +1015,7 @@ fn make_room(thread: &mut Thread, keep: &[u64], drafts: bool) -> bool {
             .min_by_key(|(_, request)| (request.updated_ms, request.id))
             .map(|(at, _)| at);
         let Some(at) = oldest else {
-            return !over;
+            return size;
         };
         thread.requests.remove(at);
     }

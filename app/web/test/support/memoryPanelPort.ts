@@ -136,7 +136,7 @@ export interface ThreadRequestSend {
   hostId: HostId;
   request: NewPanelRequest;
   expected: ActionSession;
-  resolve: (id: DecimalU64, sent?: boolean) => void;
+  resolve: (id: DecimalU64, differs?: boolean) => void;
   reject: (error: Error) => void;
 }
 
@@ -144,8 +144,8 @@ export interface ThreadDraftSend {
   hostId: HostId;
   draft: NewPanelDraft;
   expected: ActionSession;
-  /** `sent` answers that it had been sent already. */
-  resolve: (id: DecimalU64, sent?: boolean) => void;
+  /** `differs` answers that it had been sent already with other words. */
+  resolve: (id: DecimalU64, differs?: boolean) => void;
   reject: (error: Error) => void;
 }
 
@@ -174,14 +174,14 @@ export class MemoryPanelPort implements PanelPort {
 
   savePanelDraft(hostId: HostId, draft: NewPanelDraft, expected: ActionSession): Promise<StoredThreadEntry> {
     return new Promise((done, reject) => {
-      const resolve = (id: DecimalU64, sent = false) => done({ id, sent });
+      const resolve = (id: DecimalU64, differs = false) => done({ id, differs });
       this.threadDrafts.push({ hostId, draft, expected, resolve, reject });
     });
   }
 
   sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<StoredThreadEntry> {
     return new Promise((done, reject) => {
-      const resolve = (id: DecimalU64, sent = false) => done({ id, sent });
+      const resolve = (id: DecimalU64, differs = false) => done({ id, differs });
       this.threadRequests.push({ hostId, request, expected, resolve, reject });
     });
   }

@@ -17,8 +17,9 @@ use super::{ConnectionId, Server};
 use crate::core::{
     add_draft, add_request, answer_question, close_request, comment_sent, edit_draft, finish_send,
     hold, keyed, oldest_queued, other_program, release, remove, respond, restore_thread,
-    rewrite_draft, send_drafts, set_key, take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts,
-    Keyed, PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket, ThreadRefusal,
+    rewrite_draft, send_drafts, sent_differs, take_prompt, DeliveryFacts, DeliveryView, Hold,
+    HoldFacts, Keyed, PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket,
+    ThreadRefusal,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
@@ -593,7 +594,8 @@ impl Server {
             .as_deref()
             .and_then(|named| keyed(&self.thread_or_new(key), named));
         if let Some(Keyed::Sent(id)) = known {
-            return Ok(Taken::sent(id));
+            let differs = sent_differs(&self.thread_or_new(key), id, text, None);
+            return Ok(Taken::sent(id, differs));
         }
         let agent = terminal
             .clone()
@@ -608,10 +610,7 @@ impl Server {
             }
             None => {
                 let id = self.driver.core_mut().take_id();
-                add_request(&mut thread, id, text, agent, now).map_err(refused)?;
-                if let Some(named) = named {
-                    set_key(&mut thread, id, named);
-                }
+                add_request(&mut thread, id, text, agent, named, now).map_err(refused)?;
                 Some(id)
             }
         };
@@ -620,7 +619,7 @@ impl Server {
             self.threads.held.remove(&terminal);
         }
         self.keep_thread(thread);
-        Ok(Taken { id, sent: false })
+        Ok(Taken { id, differs: false })
     }
 
     fn take_draft(
@@ -639,7 +638,7 @@ impl Server {
         let id = match (id, anchor) {
             (Some(id), None) => {
                 if comment_sent(&thread, id) {
-                    return Ok(Taken::sent(id));
+                    return Ok(Taken::sent(id, sent_differs(&thread, id, text, None)));
                 }
                 edit_draft(&mut thread, id, text, now).map_err(refused)?;
                 id
@@ -648,15 +647,18 @@ impl Server {
                 let anchor = model_anchor(*anchor);
                 let named = client_key(named)?;
                 match keyed(&thread, &named) {
-                    Some(Keyed::Sent(id)) => return Ok(Taken::sent(id)),
+                    Some(Keyed::Sent(id)) => {
+                        let differs = sent_differs(&thread, id, text, Some(&anchor));
+                        return Ok(Taken::sent(id, differs));
+                    }
                     Some(Keyed::Draft(id)) => {
                         rewrite_draft(&mut thread, id, text, Some(anchor), now).map_err(refused)?;
                         id
                     }
                     None => {
                         let id = self.driver.core_mut().take_id();
-                        add_draft(&mut thread, id, text, anchor, now).map_err(refused)?;
-                        set_key(&mut thread, id, named);
+                        add_draft(&mut thread, id, text, anchor, Some(named), now)
+                            .map_err(refused)?;
                         id
                     }
                 }
@@ -671,7 +673,7 @@ impl Server {
         self.keep_thread(thread);
         Ok(Taken {
             id: Some(id),
-            sent: false,
+            differs: false,
         })
     }
 
@@ -799,12 +801,12 @@ impl Server {
         taken: Result<Taken, Refusal>,
     ) {
         let message = match taken {
-            Ok(Taken { id, sent }) => DaemonMessage::PanelThreadDone(PanelThreadDone {
+            Ok(Taken { id, differs }) => DaemonMessage::PanelThreadDone(PanelThreadDone {
                 request,
                 space: space.0,
                 panel,
                 id,
-                sent,
+                differs,
             }),
             Err((code, message)) => DaemonMessage::Error(ErrorMessage {
                 code,
@@ -821,14 +823,15 @@ impl Server {
 #[derive(Default)]
 struct Taken {
     id: Option<u64>,
-    sent: bool,
+    differs: bool,
 }
 
 impl Taken {
-    fn sent(id: u64) -> Taken {
+    /// What was sent already, and whether with other words or lines than the call's.
+    fn sent(id: u64, differs: bool) -> Taken {
         Taken {
             id: Some(id),
-            sent: true,
+            differs,
         }
     }
 }
@@ -1061,7 +1064,7 @@ mod tests {
             (unread, "waiting".to_owned()),
         );
         let mut queued = Thread::new(waiting.0.clone(), waiting.1.clone());
-        add_request(&mut queued, 1, "why?", None, 0).unwrap();
+        add_request(&mut queued, 1, "why?", None, None, 0).unwrap();
         let threads = &mut rig.server.threads.threads;
         threads.insert(quiet.clone(), Thread::new(quiet.0, quiet.1));
         threads.insert(waiting.clone(), queued);
