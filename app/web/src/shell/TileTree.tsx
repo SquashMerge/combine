@@ -94,6 +94,8 @@ interface TileTreeProps {
   tabPanel?: { id: string; labelledBy: string } | null;
   notice: string | null;
   relatedNotice?: string | null;
+  /** The space's comments that no popup shows any more. */
+  leftComments?: ReactNode;
   error: string | null;
   focusedTile: string | null;
   activeTabs: Readonly<Dict<string>>;
@@ -157,7 +159,7 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabNotice' | 'tabPanel' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove' | 'tabTile' | 'onHoldTab'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabNotice' | 'tabPanel' | 'notice' | 'relatedNotice' | 'leftComments' | 'error' | 'actionError' | 'onMove' | 'tabTile' | 'onHoldTab'> & {
   node: LayoutNode;
   drag: TileDrag;
   closable: boolean;
@@ -673,7 +675,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   );
 }
 
-export function TileTree({ layout, tab, strip, notice, relatedNotice, error, actionError = null, tabPanel = null, tabNotice = null, onMove, tabTile, onHoldTab, ...rest }: TileTreeProps) {
+export function TileTree({ layout, tab, strip, notice, relatedNotice, leftComments, error, actionError = null, tabPanel = null, tabNotice = null, onMove, tabTile, onHoldTab, ...rest }: TileTreeProps) {
   const main = useRef<HTMLElement>(null);
   const { root } = tab;
   const drag = useTileDrag({
@@ -747,6 +749,7 @@ export function TileTree({ layout, tab, strip, notice, relatedNotice, error, act
       {relatedNotice != null && (
         <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
       )}
+      {leftComments}
       {/* Keyed by the tab, so a switch mounts its tiles anew: a terminal attaches again. */}
       <div
         className="layout-tab-panel"

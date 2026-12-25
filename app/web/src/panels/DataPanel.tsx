@@ -17,6 +17,7 @@ import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
 import { fillsPanel } from '../renderers/view/diffList';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
+import type { DiffComments } from '../renderers/view/diffComments';
 import { STATE_KEY } from '../renderers/view/schema';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
@@ -141,6 +142,8 @@ export interface DataPanelProps {
   onPanelView?: (value: JsonObject | null) => void;
   /** Where comments on the panel's diff go; without it there is no commenting. */
   threads?: PanelThreads<DiffThreads>;
+  /** The same for a private View, whose comments aren't a panel's. */
+  comments?: DiffComments | undefined;
   viewSelection?: {
     scope: Pick<ViewDrawIdentity, 'hostId' | 'space' | 'session'>;
     held?: ReadonlyMap<string, SelectionValue>;
@@ -245,6 +248,7 @@ function DataPanelInstance({
   storedView,
   onPanelView,
   threads,
+  comments: privateComments,
   viewSelection,
   relatedDetail,
   onViewStateChange,
@@ -818,9 +822,10 @@ function DataPanelInstance({
   }, [onShownRevision, shownRevision]);
 
   const drawn = state.plugin.drawn;
-  const comments = useDiffComments(
+  const panelComments = useDiffComments(
     privateView ? undefined : threads, hostId, space, panelId, drawn?.announcement.subject ?? null, connected,
   );
+  const comments = privateView ? privateComments : panelComments;
   const listed = state.plugin.listed?.summary.plugin?.announcement ?? null;
   const statePages = state.plugin.pages;
   const pages = useMemo(

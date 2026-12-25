@@ -1,12 +1,16 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { DetailPanelPort, OpenUrlPort } from '../ipc/port';
 import { parseDecimalU64 } from '../model/ids';
+import type { DiffSubject } from '../model/panelThreads';
 import type { DetailScope, DetailView, PanelEntry } from '../model/panels';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import { createPageAttempts } from '../panels/laterPages';
+import { composing } from '../panels/RequestThread';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { ApproveSheet, trapDialogTab } from './ApproveSheet';
+import { CloseQuestion, CommentStrip } from './DetailComments';
 import { giveFocusTo } from './dialogFocus';
+import { type DetailCommentsOffer, type DetailKey, unsent, useDetailDiff, useDetailEntry } from './useDetailComments';
 
 interface DetailModalProps {
   scope: DetailScope;
@@ -16,6 +20,8 @@ interface DetailModalProps {
   relatedDetail?: DataPanelProps['relatedDetail'];
   onReviewSources?: DataPanelProps['onReviewSources'];
   relatedNotice?: string | null;
+  /** The comments on what popups show. Without it there is no commenting. */
+  comments?: DetailCommentsOffer | undefined;
   /** Claim immediately before moving focus. The activating gesture may have lost the race. */
   claim(): boolean;
   ownerIsLive?(): boolean;
@@ -34,9 +40,13 @@ function viewEntry(view: DetailView): PanelEntry {
   };
 }
 
-function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, onReviewSources, onReviewPrivateApprove }: {
+function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, comments, commentKey, onTouch, onReviewSources, onReviewPrivateApprove }: {
   scope: DetailScope; view: DetailView; port: DetailPanelPort; openUrlPort?: OpenUrlPort;
   relatedDetail?: DataPanelProps['relatedDetail'];
+  comments: DetailCommentsOffer | undefined;
+  commentKey: DetailKey | null;
+  /** The user picked lines or pressed a comment's button. */
+  onTouch(): void;
   onReviewSources?: DataPanelProps['onReviewSources'];
   onReviewPrivateApprove(invoker: HTMLButtonElement): void;
 }) {
@@ -53,15 +63,18 @@ function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, onRevie
     },
     () => latest.current?.plugin.announcement ?? null,
   ), []);
+  const diff = useDetailDiff(
+    comments, view.plugin.announcement?.subject?.id === commentKey?.subject.id ? commentKey : null, onTouch,
+  );
   return <DataPanel
     hostId={scope.hostId} space={scope.space} panelId={view.panel} nativeSession={scope.nativeSession}
     session={0} entry={viewEntry(view)} port={port} focused connected privateView pageAttempts={attempts}
-    relatedDetail={relatedDetail} {...(onReviewSources === undefined ? {} : { onReviewSources })}
+    comments={diff} relatedDetail={relatedDetail} {...(onReviewSources === undefined ? {} : { onReviewSources })}
     onReviewPrivateApprove={onReviewPrivateApprove} {...(openUrlPort === undefined ? {} : { openUrlPort })}
   />;
 }
 
-export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, claim, ownerIsLive, onClose }: DetailModalProps) {
+export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, comments, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
   const [title] = useState(() => views[0]?.title || 'Detail');
   const [tabs] = useState(() => views.map((view) => view.title || 'Detail'));
@@ -78,6 +91,44 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   const backdrop = useRef<{ pointer: number; released: boolean } | null>(null);
   const claimRef = useRef(claim);
+  // What the popup is of, from the first of its views that says so, and still once they have ended.
+  const [subject, setSubject] = useState<DiffSubject | null>(null);
+  const announced = views.find(({ plugin }) => plugin.announcement?.subject !== undefined)?.plugin.announcement?.subject;
+  if (subject === null && announced !== undefined) setSubject(announced);
+  const { hostId, space } = scope;
+  const commentKey = useMemo(() => (subject === null ? null : { space: { hostId, path: space }, subject }), [hostId, space, subject]);
+  const store = comments?.store;
+  useLayoutEffect(() => (commentKey === null ? undefined : store?.show(commentKey)), [commentKey, store]);
+  const count = useDetailEntry(comments, commentKey, unsent);
+  const unsure = useDetailEntry(comments, commentKey, (entry) => entry.unsure !== null);
+  const [closing, setClosing] = useState(false);
+  const asking = closing && count > 0;
+  if (closing && !asking) setClosing(false);
+  const lastFocus = useRef<Element | null>(null);
+  const wasAsking = useRef(false);
+  useLayoutEffect(() => {
+    if (wasAsking.current && !asking) {
+      // Back to the text being written, else to where the user was.
+      const back = dialog.current?.querySelector('.detail-comments textarea') ?? lastFocus.current;
+      giveFocusTo(dialog.current, back !== null && viewElementIsLive(back) ? back : heading.current);
+    }
+    wasAsking.current = asking;
+  }, [asking]);
+  const keepOpen = useCallback(() => setClosing(false), []);
+  function requestClose(): void {
+    const entry = commentKey === null ? undefined : store?.entry(commentKey);
+    if (asking) dialog.current?.querySelector<HTMLElement>('[data-testid="detail-close-question"] button')?.focus();
+    else if (entry !== undefined && !entry.out && unsent(entry) > 0) setClosing(true);
+    else onClose();
+  }
+  /** Escape goes back one step: from the question, from the box, which becomes a draft, then out. */
+  function escape(): void {
+    if (asking) setClosing(false);
+    else if (commentKey !== null && store !== undefined && store.entry(commentKey).box !== null) store.leave(commentKey);
+    else requestClose();
+  }
+  const latestEscape = useRef(escape);
+  latestEscape.current = escape;
   useLayoutEffect(() => {
     if (claimRef.current()) {
       heading.current?.focus();
@@ -101,12 +152,12 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
       if (event.defaultPrevented || (event.target instanceof Node && dialog.current?.contains(event.target))) return;
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        if (!event.repeat) latestEscape.current();
       } else trapDialogTab(event, dialog.current, heading.current);
     }
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose, ownsFocus, reviewing]);
+  }, [ownsFocus, reviewing]);
 
   function moveTab(event: KeyboardEvent<HTMLButtonElement>, at: number) {
     if (event.key === 'Enter' || event.key === ' ') {
@@ -144,23 +195,28 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
           backdrop.current = null;
           event.preventDefault();
           event.stopPropagation();
-          if (close && reviewing === null) onClose();
+          if (close && reviewing === null) requestClose();
         }}
       >
         <div className="detail-modal" ref={dialog} role="dialog" aria-modal={reviewing === null}
           aria-labelledby={`${id}-title`} data-testid="detail-modal"
+          onFocus={(event) => {
+            if (!asking) lastFocus.current = event.target;
+          }}
           onKeyDown={(event) => {
             if (reviewing !== null || event.defaultPrevented) return;
             if (event.key === 'Escape') {
-              event.preventDefault();
               event.stopPropagation();
-              onClose();
+              // This one ends a composition, not the box.
+              if (composing(event)) return;
+              event.preventDefault();
+              if (!event.repeat) escape();
             } else trapDialogTab(event, dialog.current, heading.current);
           }}
         >
           <header className="detail-modal-header">
             <h2 ref={heading} id={`${id}-title`} tabIndex={-1}>{title}</h2>
-            <button type="button" data-testid="detail-close" onClick={onClose}>Close</button>
+            <button type="button" data-testid="detail-close" onClick={requestClose}>Close</button>
           </header>
           {relatedNotice != null && (
             <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
@@ -187,11 +243,19 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
               aria-labelledby={multi ? `${id}-tab-${at}` : undefined} tabIndex={multi && index === at ? 0 : undefined}>
               {index === at && <DetailViewBody key={view.panel} scope={scope} view={view} port={port}
                 relatedDetail={reviewing === null ? relatedDetail : undefined}
+                comments={comments} commentKey={commentKey} onTouch={keepOpen}
                 {...(onReviewSources === undefined ? {} : { onReviewSources })}
                 onReviewPrivateApprove={(invoker) => setReview({ panel: view.panel, invoker })}
                 {...(openUrlPort === undefined ? {} : { openUrlPort })} />}
             </div>
           ))}
+          {comments !== undefined && commentKey !== null && (
+            <CommentStrip offer={comments} at={commentKey} hidden={asking} next={() => heading.current} />
+          )}
+          {asking && <CloseQuestion count={count} unsure={unsure} onKeep={keepOpen} onDiscard={() => {
+            store?.discard(commentKey!);
+            onClose();
+          }} />}
         </div>
       </div>
       {reviewing !== null && (

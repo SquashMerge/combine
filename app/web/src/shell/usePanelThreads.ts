@@ -57,7 +57,7 @@ function commentDone(entry: ThreadEntry): Partial<ThreadEntry> {
 }
 
 /** Where a draft's lines are, as it is sent. Only lines looked for and not found are lost. */
-function draftPlace(anchor: DiffAnchor, diff: DrawnDiff | undefined): DraftPlace {
+export function draftPlace(anchor: DiffAnchor, diff: DrawnDiff | undefined): DraftPlace {
   const place = diff === undefined ? null : placeOf(anchor, diff);
   switch (place?.at) {
     case 'here':
@@ -72,7 +72,7 @@ function draftPlace(anchor: DiffAnchor, diff: DrawnDiff | undefined): DraftPlace
   }
 }
 
-const sameDiff = (a: DrawnDiff, b: DrawnDiff): boolean => {
+export const sameDiff = (a: DrawnDiff, b: DrawnDiff): boolean => {
   const [was, is] = [[...a.files], [...b.files]];
   return a.subject?.id === b.subject?.id && a.complete === b.complete && was.length === is.length
     && was.every((file, at) => file.path === is[at]!.path && file.patch === is[at]!.patch);

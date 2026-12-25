@@ -277,6 +277,9 @@ Panels in a space coordinate through **selection keys** such as `selected_issue`
 - **Without a detail panel placed (detail popup):** if no placed tab in the layout tab you are looking at follows that selection (inactive panel tabs there count as placed; detail panels in other layout tabs don't), clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View:
   - GitHub, Jira and Linear issue lists open that plugin's issue detail.
   - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**.
+  - **Comments on a pull request:** on the **Diff** tab, comment on lines as in a panel. The comments stay as drafts in the popup until you press **Send**, which types all of them into the agent you chose, as one message. The answer comes in that agent's terminal. Nothing is posted to GitHub.
+  - **Closing with comments not sent** asks first: **Keep open**, or **Discard and close**. If the popup goes for another reason, such as a related link or another space, the comments stay: open the pull request again, or press **Show** on the line in the space.
+  - If Combine can't tell whether a message arrived, it says so. Look in the agent's terminal before you press **Send again**.
   - Dismiss with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
   - If the popup's execution manifest isn't approved yet, click **Review and approve** right inside the popup.
 - Press `Escape` on a focused list row to clear the selection, where the list's View supports clearing it.

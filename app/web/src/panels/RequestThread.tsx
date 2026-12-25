@@ -92,7 +92,7 @@ export function picked(
 }
 
 /** Whether the key is part of an IME composition; WebKit says so only with 229 once it has ended. */
-const composing = (event: KeyboardEvent): boolean => event.nativeEvent.isComposing || event.keyCode === 229;
+export const composing = (event: KeyboardEvent): boolean => event.nativeEvent.isComposing || event.keyCode === 229;
 
 /**
  * Where the focus goes when what had it, in the thread inside `root`, leaves: the button that opens
@@ -173,7 +173,7 @@ interface AgentSelectProps {
   onChoose: (choice: ThreadChoice) => void;
 }
 
-function AgentSelect({ space, value, none, disabled, seen, onChoose }: AgentSelectProps) {
+export function AgentSelect({ space, value, none, disabled, seen, onChoose }: AgentSelectProps) {
   const shown = value === undefined || (value === null && none === null) ? CHOOSE : (value ?? NONE);
   return (
     <select
@@ -242,7 +242,7 @@ function Status({ view }: { view: RequestView }) {
 }
 
 /** A button of a row, or one that sends drafts: held back where a redraw just moved it. */
-function RowButton({ id, label, blocked, title, close, describedBy, justMoved, onPress }: {
+export function RowButton({ id, label, blocked, title, close, describedBy, justMoved, onPress }: {
   /** `<row>:<action>`, by which its place is known. */
   id: string;
   label: string;
@@ -292,7 +292,13 @@ const ELSEWHERE: Partial<Record<CommentPlace['at'], string>> = {
 };
 
 /** Which lines a comment is on, as a button that goes there, and its code where the diff has it no more. */
-function Place({ anchor, place, onGo }: { anchor: DiffAnchor; place: CommentPlace | null; onGo: () => void }) {
+export function Place({ anchor, place, quoted = false, onGo }: {
+  anchor: DiffAnchor;
+  place: CommentPlace | null;
+  /** Shows the code in any case. */
+  quoted?: boolean;
+  onGo: () => void;
+}) {
   const { at, start = anchor.start, end = anchor.end } = place ?? {};
   const label = linesLabel({ ...anchor, start, end });
   const lost = at === 'gone' || at === 'hidden' || at === 'outdated';
@@ -310,7 +316,7 @@ function Place({ anchor, place, onGo }: { anchor: DiffAnchor; place: CommentPlac
         ) : label}
         {at !== undefined && ELSEWHERE[at] !== undefined && <span className="request-note">{ELSEWHERE[at]}</span>}
       </p>
-      {lost && <DiffQuote lines={anchor.lines} left={anchor.end - anchor.start + 1 - anchor.lines.length} />}
+      {(lost || quoted) && <DiffQuote lines={anchor.lines} left={anchor.end - anchor.start + 1 - anchor.lines.length} />}
     </>
   );
 }

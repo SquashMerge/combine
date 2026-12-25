@@ -116,6 +116,8 @@ import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { draftOf } from '../model/panelThreads';
 import { useThreadEntry } from '../panels/RequestThread';
+import { LeftComments } from './DetailComments';
+import { useDetailComments } from './useDetailComments';
 import { usePanelThreads } from './usePanelThreads';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
 import { DetailModal } from './DetailModal';
@@ -588,6 +590,7 @@ export function App({
   // Per space, the terminal of the last tile that gained the focus while showing an agent. In memory only.
   const [lastAgents, setLastAgents] = useState<LastAgents>(new Map());
   const threads = usePanelThreads(panelPort, snapshot, lastAgents);
+  const detailComments = useDetailComments(promptPort, threads);
   // A tile gained the focus by a click or the keyboard; `n` makes a repeat on the same tile a new gesture.
   const [focusGesture, setFocusGesture] = useState<{ tile: string; n: number } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
@@ -3067,6 +3070,7 @@ export function App({
           tabNotice={tabNotice?.space === selectedId ? tabNotice.text : null}
           notice={selections.notice ?? layout.notice}
           relatedNotice={detail?.claimed === true ? null : relatedMessage}
+          leftComments={detailComments !== undefined && selected !== null && <LeftComments offer={detailComments} space={selected} />}
           error={layout.error}
           focusedTile={restoredTiles.focusedTile}
           activeTabs={restoredTiles.activeTabs}
@@ -3402,7 +3406,7 @@ export function App({
       <DetailModal key={shownDetail.route} scope={shownDetail.scope} views={shownDetail.views} port={shownDetail.owner.port}
         claim={() => claimDetail(shownDetail)} onClose={() => closeDetail(shownDetail)}
         ownerIsLive={() => shownDetail.owner.isLive() && shownDetail.origin.watch()}
-        relatedNotice={shownDetail.claimed ? relatedMessage : null}
+        relatedNotice={shownDetail.claimed ? relatedMessage : null} comments={detailComments}
         {...(pluginManagementPort === undefined ? {} : {
           onReviewSources: (target: PluginTarget) => {
             // Once the screen closes, the focus returns to what opened the detail.

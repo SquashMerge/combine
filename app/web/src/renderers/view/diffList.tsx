@@ -1,6 +1,7 @@
 /** What a list that draws diffs keeps for them, and what every diff on the page shares. */
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FocusEvent, KeyboardEvent, RefObject } from 'react';
+import type { DecimalU64 } from '../../model/ids';
 import { VIEWED_MAX_ENTRIES } from '../../model/panelView';
 import type { LinePlace } from '../../model/panelView';
 import type { BoundDiff, BoundNode } from './binder';
@@ -83,6 +84,8 @@ export interface DiffRowValue {
   cards: FileCards | undefined;
   /** Whether cards changed a moment ago, so that a click may have been meant for what was there before. */
   cardsMoved(): boolean;
+  /** A button that changes the card, or opens the box on it, was pressed: what comes of that is the user's doing. */
+  cardPressed(id: DecimalU64): void;
   /** Where the focus is about to go in this row, whose chunk is mounted for it. */
   refocus: FocusPlace | undefined;
   /** A strip was scrolled, which changes what is kept of the place. */

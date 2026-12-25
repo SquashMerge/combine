@@ -1289,6 +1289,52 @@ li[data-dimmed="true"] > .terminal-entry .name {
   overflow: visible;
 }
 
+/* The comments made in a popup (#382): at most 40% of it with the box and the list open. */
+.detail-comments {
+  box-sizing: border-box;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc((100vh - 24px) * 0.4);
+  overflow-y: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--raised);
+  overflow-wrap: anywhere;
+}
+
+.detail-comments p {
+  margin: 0;
+}
+
+.detail-comments.request-line {
+  flex-direction: row;
+}
+
+.detail-comments.request-line,
+.detail-comments > .request-line {
+  align-items: center;
+}
+
+.detail-comments[hidden],
+.detail-comments-left[hidden] {
+  display: none;
+}
+
+.detail-comments-left {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  max-height: 40%;
+  overflow-y: auto;
+}
+
+.detail-comments-left > .detail-comments {
+  max-height: none;
+  padding: 8px 14px;
+  border-top: 0;
+}
+
 /* A list of files is the one scroller; the panel scrolls only when a long alert leaves no room. */
 .detail-modal-body > .data-panel[data-fill] {
   flex: 0 1 auto;

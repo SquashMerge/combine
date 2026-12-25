@@ -267,6 +267,16 @@ export function placeCards(
   return next.size === before.size && [...next].every(([node, file]) => before.get(node) === file) ? before : next;
 }
 
+const keysOf = (files: ReadonlyMap<BoundDiff, FileCards>): Map<DecimalU64, string> => new Map(
+  [...files.values()].flatMap(({ lost, placed }) => [...lost, ...placed]).map((placed) => [placed.card.id, cardKey(placed)]),
+);
+
+/** The comments whose card came, went or is another now. */
+export function changedCards(before: ReadonlyMap<BoundDiff, FileCards>, now: ReadonlyMap<BoundDiff, FileCards>): DecimalU64[] {
+  const [was, is] = [keysOf(before), keysOf(now)];
+  return [...new Set([...was.keys(), ...is.keys()])].filter((id) => was.get(id) !== is.get(id));
+}
+
 /** A line, or what a file says of its comments. */
 export function commentsLabel(count: number, waiting = false): string | undefined {
   return count === 0 ? undefined

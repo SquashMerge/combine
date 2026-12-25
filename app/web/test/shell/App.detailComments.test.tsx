@@ -1,0 +1,452 @@
+import { act, cleanup, createEvent, fireEvent, render, screen, within } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
+import type { ConnectionState, HostsSnapshot, TerminalSummary } from '../../src/model/hosts';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { LayoutNode } from '../../src/model/layout';
+import type { DetailView, PanelResultContent, PanelSummary } from '../../src/model/panels';
+import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
+import type { ViewEvent } from '../../src/renderers/view/viewEvents';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
+import { App } from '../../src/shell/App';
+import { DIFFS, files, layOut, settle } from '../support/diffPanel';
+import { MemoryClientStatePort } from '../support/memoryClientStatePort';
+import { MemoryHostsPort } from '../support/memoryHostsPort';
+import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { type HeldDetail, holdDetailActivations, MemoryPanelPort } from '../support/memoryPanelPort';
+import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
+import { MemoryPromptPort } from '../support/memoryPromptPort';
+import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
+
+const trusted = vi.hoisted(() => new WeakSet<Event>());
+vi.mock(import('../../src/renderers/view/viewEvents'), async (original) => {
+  const events = await original();
+  // jsdom cannot create trusted input.
+  return { ...events, isTrustedViewInput: (event: ViewEvent) => trusted.has(event) || events.isTrustedViewInput(event) };
+});
+
+const PATH = '/src/alpha';
+const BETA = '/src/beta';
+const HASHES = ['ab', 'cd', 'ef'].map((pair) => pair.repeat(32));
+const LINKED = { backend: 'github', site: 'github.com', scope: 'acme/widgets', id: '99' };
+const KINDS: Record<string, JsonObject> = {
+  list: {
+    record: { type: 'object' }, selection: { sets: 'selected_pr', value: '/ref' },
+    view: { node: 'list', item: { node: 'text', value: '/title' }, on: { click: [{ type: 'select', value: '/ref' }] } },
+  },
+  [HASHES[0]!]: JSON.parse(readFileSync(resolve(
+    import.meta.dirname, '../../../../crates/combined/src/core/kinds/issue-detail.json',
+  ), 'utf8')) as JsonObject,
+  [HASHES[1]!]: { record: { type: 'object' }, view: { node: 'list', item: { node: 'text', value: '/title' } } },
+  [HASHES[2]!]: { record: { type: 'object' }, view: DIFFS },
+};
+const AGENTS = [terminal('term-1', 'claude', 'claude', 'running', agent('working')), terminal('term-2', 'codex', 'codex', 'running', agent('working'))];
+
+let layout: ReturnType<typeof layOut>;
+const flush = async () => {
+  for (let i = 0; i < 8; i += 1) await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  settle(layout);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+};
+
+const content = (panel: string, resultId: DecimalU64, kindHash: string, records: JsonObject[]): PanelResultContent => ({
+  space: PATH, panel, resultId, descriptorHash: 'descriptor', kindHash,
+  descriptor: parseDescriptor({ record_type: 'plugin/items@1' })!, result: parseResult({ records })!,
+  appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
+});
+const plugin = (kind: string, hash: string, resultId: string, id?: string): NonNullable<PanelSummary['plugin']> => ({
+  reference: `github@2/${kind}`, kind: { id: `combine/${kind}`, hash }, manifestHash: 'manifest',
+  refresh: { policy: 'manual', intervalSecs: null },
+  announcement: {
+    resultId: resultId as DecimalU64, generation: '1' as DecimalU64, targetGeneration: '1' as DecimalU64,
+    descriptorHash: 'descriptor', recordType: 'plugin/items@1', bytes: 10, records: 2, errors: 0, recordsCapped: false,
+    asOfMs: 1, finishedMs: 1, mark: 'current', freshPublication: true,
+    ...(id === undefined ? {} : { subject: { id: `pr/${id}`, label: `acme/widgets#${id}` } }),
+  },
+});
+const listed = (panel: string): PanelSummary => ({
+  id: panel, title: panel, renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null,
+  lifetime: 'persistent', plugin: plugin('pr-list', 'list', '10'),
+});
+const viewsOf = (id: string): DetailView[] => ['pr-detail', 'checks', 'diff'].map((kind, at) => ({
+  panel: `@detail/${id}/${at}`, title: `Pull request ${id}`, error: null, state: 'validated',
+  plugin: plugin(kind, HASHES[at]!, `${id}${at}`, id),
+}));
+
+class Daemon extends MemoryPanelPort {
+  override fetchResult(_host: HostId, _space: string, panel: string, resultId: DecimalU64): Promise<PanelResultContent> {
+    return Promise.resolve(content(panel, resultId, 'list', ['12', '13'].map((id) => ({ title: `Pull request ${id} in ${panel}`, ref: { ...LINKED, id } }))));
+  }
+  override fetchKind(): Promise<JsonObject> { return Promise.resolve(KINDS.list!); }
+}
+function answer(owner: HeldDetail): void {
+  owner.port.fetchResult = (_host, _space, panel, resultId) => {
+    const at = Number(panel.at(-1));
+    return Promise.resolve(content(panel, resultId, HASHES[at]!, [
+      [{
+        issue: {
+          ref: { ...LINKED, id: '12' }, title: 'Linked from', state: 'Open', assignees: [], labels: [],
+          updated_at: '2026-01-01T00:00:00Z', url: 'https://github.com/acme/widgets/pull/12',
+        },
+        body_markdown: '', comments: [], links: [{ label: 'Next', rel: 'implements', type: 'pull_request', ref: LINKED }],
+      }], [{ title: 'All green' }], files(2, 30),
+    ][at]! as JsonObject[]));
+  };
+  owner.port.fetchKind = (_host, hash) => Promise.resolve(KINDS[hash]!);
+}
+
+const tile = (id: string, panels: string[]): LayoutNode => ({ type: 'tile', id, panels, active: panels[0]! });
+const MAIN = { id: 'main', name: 'Main', root: tile('t1', ['prs']) };
+const REVIEW = { id: 'lt-1', name: 'Review', root: tile('t2', ['spare']) };
+
+async function mount() {
+  layout = layOut();
+  const daemon = new Daemon();
+  const owners = holdDetailActivations(daemon);
+  const layouts = new MemoryLayoutPort();
+  layouts.onWatch = (_host, _space, request) => { daemon.watchRequest = request; };
+  let hostState: { connection: ConnectionState; terminals: TerminalSummary[]; spaces: string[]; instance: string; number: string } = {
+    connection: { kind: 'connected' }, terminals: AGENTS, spaces: [PATH, BETA], instance: 'core-a', number: '1',
+  };
+  let revision = 1;
+  const view = (): HostsSnapshot => snapshot([{
+    ...host('mac', HOST_A, hostState.connection, hostState.spaces.map((path) => space(HOST_A, path, path === PATH ? hostState.terminals : [])),
+      { id: 'herdr-core', instance: hostState.instance }),
+    connectionNumber: hostState.number as DecimalU64,
+  }], String(revision += 1));
+  const hosts = new MemoryHostsPort(view());
+  const prompts = new MemoryPromptPort();
+  const plugins = new MemoryPluginManagementPort();
+  const state: ClientState = {
+    ...defaultClientState(), lastSpace: { spaceId: PATH, selectedAtMs: '5' as DecimalU64 }, spaces: { [PATH]: emptySpaceState(PATH) },
+  };
+  render(<App terminalPort={new MemoryTerminalPort()} port={hosts} promptPort={prompts} pluginManagementPort={plugins}
+    clientStatePort={new MemoryClientStatePort(new Map([[HOST_A, state]]))} layoutPort={layouts} panelPort={daemon} />);
+  await flush();
+  let layoutRevision = 0;
+  const app = {
+    daemon, owners, prompts, hosts,
+    async layout(tabs = [MAIN, REVIEW], path = PATH) {
+      act(() => layouts.push(HOST_A, {
+        space: path, layoutRevision: String(layoutRevision += 1) as DecimalU64, tabs, readOnly: false, error: null, dropped: null,
+      }));
+      await flush();
+    },
+    async list(path = PATH) {
+      act(() => daemon.emit({
+        kind: 'list', nativeSession: daemon.nativeSession, hostId: HOST_A, request: daemon.watchRequest,
+        list: { space: path, panels: path === PATH ? [listed('prs'), listed('spare')] : [], closedPanels: [], skipped: [], error: null },
+      }));
+      await flush();
+    },
+    async host(change: Partial<typeof hostState>) {
+      hostState = { ...hostState, ...change };
+      act(() => hosts.push(view()));
+      await flush();
+    },
+    /** Opens the popup of this pull request from the list. */
+    async open(id = '12', views = viewsOf(id), tab: string | null = 'Diff') {
+      fireEvent.click(screen.getByText(`Pull request ${id} in prs`).closest('[role="listitem"]')!);
+      await flush();
+      const owner = owners.at(-1)!;
+      answer(owner);
+      owner.update(views);
+      act(() => daemon.emit({ ...owner.mutation!, kind: 'selection_reply', outcome: 'applied' }));
+      await act(async () => owner.adoption?.());
+      await flush();
+      if (tab !== null) await click(screen.getByRole('tab', { name: tab }));
+      return owner;
+    },
+    async go(name: string) {
+      await click(screen.getByRole('button', { name }));
+      await app.layout(undefined, name === 'alpha' ? PATH : BETA);
+      await app.list(name === 'alpha' ? PATH : BETA);
+    },
+    /** Follows the link in the Detail tab. */
+    async follow() {
+      await click(screen.getByRole('tab', { name: 'Detail' }));
+      // Its Markdown is loaded when first drawn.
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await flush();
+      const link = screen.getByRole('link', { name: 'Open Next detail' });
+      const event = createEvent.click(link);
+      trusted.add(event);
+      fireEvent(link, event);
+      await flush();
+      const owner = owners.at(-1)!;
+      expect(owner.relatedMutation).toBeDefined();
+      answer(owner);
+      act(() => daemon.emit({
+        ...owner.relatedMutation!, kind: 'selection_reply', key: 'selected_pr', outcome: 'applied', valueJson: JSON.stringify(LINKED),
+      }));
+      return owner;
+    },
+  };
+  await app.layout();
+  await app.list();
+  return app;
+}
+
+const row = (at: number) => modal()!.querySelector<HTMLElement>(`[data-view-index="${at}"]`)!;
+const lineAt = (at: number, n: number) => row(at).querySelector<HTMLElement>(`.combine-view__diff-row[data-new-line="${n}"]`);
+async function click(element: HTMLElement) { fireEvent.click(element, { detail: 1 }); await flush(); }
+const button = (name: string | RegExp, where: HTMLElement = document.body) => within(where).getByRole('button', { name });
+const modal = () => screen.queryByTestId('detail-modal');
+const box = () => screen.queryByTestId<HTMLTextAreaElement>('detail-comment-text');
+const write = (text: string) => fireEvent.change(box()!, { target: { value: text } });
+async function pick(line: number) {
+  const cell = [...lineAt(0, line)!.querySelectorAll<HTMLElement>('.combine-view__diff-num')].at(-1)!;
+  const clientY = cell.closest('.combine-view__diff-row')!.getBoundingClientRect().top + 9;
+  fireEvent.mouseDown(cell, { button: 0, buttons: 1, clientY });
+  fireEvent.mouseUp(cell, { button: 0 });
+  await click(cell);
+}
+async function comment(line: number, text: string) {
+  await pick(line);
+  write(text);
+  await click(button('Add comment'));
+}
+const strip = () => within(modal()!).getByTestId('detail-comments');
+const state = () => within(modal()!).queryByTestId('detail-comments-state')?.textContent;
+/** The lines in the space that say what is left. */
+const left = () => [...document.querySelectorAll<HTMLElement>('.layout > .detail-comments-left > section')];
+const says = () => left().map((line) => line.querySelector('[data-testid="detail-comments-state"]')!.textContent);
+const choose = async (id = 'term-1') => { fireEvent.change(screen.getByRole('combobox', { name: 'Agent' }), { target: { value: id } }); await flush(); };
+const cards = () => [...document.querySelectorAll('[data-comment]')].map((card) => card.querySelector('p + div p, .combine-view__diff-comment-text')!.textContent);
+
+beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.spyOn(document, 'hasFocus').mockReturnValue(true); });
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  for (const id of ['prs', 'spare']) forgetPanelView(HOST_A, PATH, id);
+});
+
+describe('57: a popup that goes without being closed', () => {
+  it('leaves its drafts and the box’s text to the space, through a related link and back again', async () => {
+    const app = await mount();
+    await app.open();
+    await comment(3, 'Drafted');
+    await pick(8);
+    write('é'.repeat(5_000));
+    const next = await app.follow();
+    next.update(viewsOf('99'));
+    await act(async () => { next.admit('opened'); });
+    await flush();
+    expect(within(modal()!).getByRole('heading', { name: 'Pull request 99' })).toBeTruthy();
+    expect(state()).toBeUndefined();
+    await click(button('Close'));
+    expect(modal()).toBeNull();
+    expect(says()).toEqual(["2 comments on acme/widgets#12 aren't sent."]);
+    await app.open();
+    expect(left()).toHaveLength(0);
+    expect(state()).toBe('2 comments not sent');
+    expect(cards()).toEqual(['Drafted', 'é'.repeat(5_000)]);
+    expect(strip().textContent).toContain('new line 8 is too long');
+  });
+
+  it('leaves them where the link ends in no popup', async () => {
+    const app = await mount();
+    const owner = await app.open();
+    await pick(3);
+    write('Being written');
+    const next = await app.follow();
+    act(() => owner.retire());
+    act(() => next.admit('unavailable'));
+    await flush();
+    expect(modal()).toBeNull();
+    expect(says()).toEqual(["1 comment on acme/widgets#12 isn't sent."]);
+  });
+
+  it('leaves them through Review sources', async () => {
+    const app = await mount();
+    const views = viewsOf('12');
+    views[1] = {
+      ...views[1]!, state: 'failed', error: { code: 'not_approved', message: 'gh is not approved', line: null, column: null, snippet: null },
+      plugin: { ...views[1]!.plugin, announcement: null, sourceApproval: { name: 'github', scope: { type: 'host' } } },
+    };
+    await app.open('12', views);
+    await comment(3, 'Drafted');
+    await pick(8);
+    write('Being written');
+    await click(screen.getByRole('tab', { name: 'Checks' }));
+    await click(button('Review sources'));
+    expect([modal(), screen.queryByTestId('detail-close-question')]).toEqual([null, null]);
+    expect(says()).toEqual(["2 comments on acme/widgets#12 aren't sent."]);
+  });
+
+  it('leaves them through another space, whose own line says nothing of them', async () => {
+    const app = await mount();
+    await app.open();
+    await comment(3, 'Drafted');
+    await pick(8);
+    write('Being written');
+    // The rail is out of reach behind the popup, but a space can be chosen by what arrives.
+    fireEvent.click(screen.getByRole('button', { name: 'beta', hidden: true }));
+    await app.layout(undefined, BETA);
+    expect(modal()).toBeNull();
+    expect(left()).toHaveLength(0);
+    await app.go('alpha');
+    expect(says()).toEqual(["2 comments on acme/widgets#12 aren't sent."]);
+    await app.open('13');
+    expect(state()).toBeUndefined();
+    await click(button('Close'));
+    await app.open('12');
+    expect(cards()).toEqual(['Drafted', 'Being written']);
+  });
+});
+
+describe('58–60: what ends under an open popup', () => {
+  it.each(['selection', 'space', 'tab'] as const)('58, 60: keeps the strip as the %s goes', async (what) => {
+    const app = await mount();
+    const owner = await app.open();
+    await comment(3, 'Drafted');
+    await choose();
+    if (what === 'selection') act(() => owner.retire());
+    else if (what === 'space') await app.host({ spaces: [BETA] });
+    else await app.layout([REVIEW]);
+    await flush();
+    // The daemon ends the views of a list it no longer has.
+    if (what !== 'selection') act(() => owner.retire());
+    await flush();
+    expect(modal()!.textContent).toContain('This detail is no longer available.');
+    expect(state()).toBe('1 comment not sent');
+    await click(button(/^Send 1/));
+    if (what === 'space') {
+      expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Agent' }).selectedOptions[0]!.textContent).toBe('Choose an agent');
+      expect(app.prompts.calls).toHaveLength(0);
+    } else expect(app.prompts.calls[0]!.text).toContain('new line 3 (file version b1b1b1b):');
+  });
+
+  it('60: another layout tab closed elsewhere changes nothing', async () => {
+    const app = await mount();
+    await app.open();
+    await comment(3, 'Drafted');
+    await app.layout([MAIN]);
+    expect(cards()).toEqual(['Drafted']);
+    expect(state()).toBe('1 comment not sent');
+  });
+
+  it('59: sends nothing while the host is offline, then on the new connection, but to no agent of another backend', async () => {
+    const app = await mount();
+    await app.open();
+    await comment(3, 'Drafted');
+    await choose();
+    await app.host({ connection: { kind: 'reconnecting', attempt: 1 } });
+    await click(button(/^Send 1/));
+    expect(app.prompts.calls).toHaveLength(0);
+    await app.host({ connection: { kind: 'connected' }, number: '2' });
+    app.prompts.setOutcome('held');
+    await click(button('Send 1 to claude'));
+    expect(app.prompts.calls.map(({ expected }) => expected)).toEqual([{ connectionNumber: '2', instance: 'core-a' }]);
+    await app.host({ number: '3', instance: 'core-b' });
+    expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Agent' }).selectedOptions[0]!.textContent).toBe('Choose an agent');
+  });
+});
+
+/** Two drafts whose popup is gone. */
+async function leave(app: Awaited<ReturnType<typeof mount>>) {
+  const owner = await app.open();
+  await comment(3, 'First');
+  await comment(8, 'Second');
+  return owner;
+}
+
+describe('65b: the space’s line', () => {
+  it('shows, edits, deletes and sends what is left, with places unchecked', async () => {
+    const app = await mount();
+    await leave(app);
+    await app.go('beta');
+    await app.go('alpha');
+    const line = () => left()[0]!;
+    expect(within(line()).queryByRole('combobox')).toBeNull();
+    await click(button('Show comments', line()));
+    await click(within(line()).getAllByRole('button', { name: 'Edit' })[0]!);
+    write('First, better');
+    fireEvent.keyDown(box()!, { key: 'Escape' });
+    await flush();
+    expect(box()).toBeNull();
+    expect(line().textContent).toContain('First, better');
+    expect(document.activeElement).toBe(button('Hide comments', line()));
+    await choose();
+    await click(button('Send 2 to claude', line()));
+    expect(app.prompts.calls[0]!.text).toContain('new line 3 (file version b1b1b1b):\n|   3   line 3\nThe comment: First, better');
+    expect(left()).toHaveLength(0);
+  });
+
+  it('discards them, one by one or all', async () => {
+    const app = await mount();
+    await leave(app);
+    await app.go('beta');
+    await app.go('alpha');
+    await click(button('Show comments', left()[0]));
+    await click(within(left()[0]!).getAllByRole('button', { name: 'Delete' })[0]!);
+    expect(says()).toEqual(["1 comment on acme/widgets#12 isn't sent."]);
+    const discard = button('Discard', left()[0]);
+    act(() => discard.focus());
+    fireEvent.click(discard, { detail: 0 });
+    await flush();
+    expect(left()).toHaveLength(0);
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'prs' }));
+  });
+
+  it('69: comes without taking the focus', async () => {
+    const app = await mount();
+    await leave(app);
+    fireEvent.click(screen.getByRole('button', { name: 'beta', hidden: true }));
+    await flush();
+    const before = screen.getByRole('button', { name: 'alpha' });
+    before.focus();
+    await app.go('alpha');
+    expect(left()).toHaveLength(1);
+    expect(left()[0]!.contains(document.activeElement)).toBe(false);
+  });
+});
+
+describe('66: a popup closed while its comments are being sent', () => {
+  it.each([['sent', []], ['held', ["2 comments on acme/widgets#12 aren't sent."]], ['unsure', ['2 comments on acme/widgets#12 may have been sent already.']]] as const)(
+    'asks nothing and leaves what %s leaves', async (outcome, lines) => {
+      const app = await mount();
+      await leave(app);
+      await choose();
+      app.prompts.defer();
+      await click(button('Send 2 to claude'));
+      await click(button('Close'));
+      expect(modal()).toBeNull();
+      expect(says()).toEqual(["2 comments on acme/widgets#12 aren't sent."]);
+      await click(button('Show comments', left()[0]));
+      for (const name of ['Send 2 to claude', 'Discard']) await click(button(name, left()[0]));
+      for (const name of ['Edit', 'Delete']) await click(within(left()[0]!).getAllByRole('button', { name })[0]!);
+      expect(box()).toBeNull();
+      await app.open();
+      expect(state()).toBe('2 comments not sent');
+      await click(button('Send 2 to claude'));
+      expect(app.prompts.calls).toHaveLength(1);
+      await click(button('Close'));
+      await act(async () => { if (outcome === 'unsure') app.prompts.reject('lost'); else app.prompts.resolve(outcome); });
+      await flush();
+      expect(says()).toEqual(lines);
+      if (lines.length > 0) expect(left()[0]!.textContent).toContain(outcome === 'held' ? 'claude is waiting for an answer' : 'They may have arrived.');
+      await app.open();
+      expect(state()).toBe(outcome === 'sent' ? undefined : outcome === 'held' ? '2 comments not sent' : '2 comments, may have been sent already');
+    },
+  );
+});
+
+it('69: the popup’s strip and its outcome leave the focus where the user is', async () => {
+  const app = await mount();
+  await app.open();
+  await comment(3, 'Drafted');
+  act(() => row(1).focus());
+  await choose();
+  app.prompts.defer();
+  await click(button('Send 1 to claude'));
+  await act(async () => { app.prompts.resolve('sent'); });
+  await flush();
+  expect(strip().textContent).toBe('Sent 1 comment to claude. The answer comes in its terminal.');
+  expect(document.activeElement).toBe(row(1));
+});

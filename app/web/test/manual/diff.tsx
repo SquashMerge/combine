@@ -11,7 +11,8 @@
  * that can be commented on, and `diff.html?pick=900` draws one such panel that wide, to press on.
  * `diff.html?cards=900` draws one with a card in each state, `diff.html?scroll` times scrolling 5,000
  * lines and `diff.html?scroll&cards` the same with 50 drafts. `diff.html?tree` and `diff.html?tree=light`
- * draw one panel with the tree across the window, to look at. The patches are made up.
+ * draw one panel with the tree across the window, to look at. `diff.html?popup=draft` draws the pull request
+ * popup with comments, by what is in it: `draft`, `list`, `box`, `ask` or `unsure`. The patches are made up.
  */
 import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -27,7 +28,11 @@ import { resolveLook } from '../../src/model/look';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { View } from '../../src/renderers/view/View';
 import { DiffCommentsContext } from '../../src/renderers/view/diffComments';
-import type { DecimalU64 } from '../../src/model/ids';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
+import type { DetailPanelPort } from '../../src/ipc/port';
+import { TerminalActionError } from '../../src/model/terminalActions';
+import { DetailModal } from '../../src/shell/DetailModal';
+import { DetailCommentStore } from '../../src/shell/useDetailComments';
 import type { DiffAnchor, DiffCard, DiffComments } from '../../src/renderers/view/diffComments';
 import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
@@ -1501,6 +1506,93 @@ async function pickedCopy(): Promise<Check> {
   return { ...result, name: 'copied text is only code where numbers are controls', pass: result.pass && controls > 10 };
 }
 
+/** The pull request popup over its real store, with comments on its diff. */
+async function popup(what: string): Promise<Check[]> {
+  const subject = { id: 'pr/12', label: 'acme/widgets#12' };
+  const hash = 'ab'.repeat(32);
+  const views = ['pr-detail', 'checks', 'diff'].map((kind, at) => ({
+    panel: `@detail/1/${at}`, title: 'Make the totals add up in every currency', error: null, state: 'validated' as const,
+    plugin: {
+      reference: `github@2/${kind}`, kind: { id: `combine/${kind}`, hash }, manifestHash: null, refresh: null,
+      announcement: {
+        resultId: String(10 + at) as DecimalU64, generation: '1' as DecimalU64, targetGeneration: '1' as DecimalU64,
+        descriptorHash: 'd', recordType: 'plugin/items@1', bytes: 1, records: 3, errors: 0, recordsCapped: false,
+        asOfMs: Date.now(), finishedMs: Date.now(), mark: 'current' as const, subject,
+      },
+    },
+  }));
+  const port = {
+    fetchResult: (_host: HostId, space: string, panel: string, resultId: DecimalU64) => Promise.resolve({
+      space, panel, resultId, descriptorHash: 'd', kindHash: hash, descriptor: { recordType: 'plugin/items@1' },
+      result: { records: PAIRS, errors: [] }, appended: '0', linesDropped: '0',
+    }),
+    fetchKind: () => Promise.resolve({ record: { type: 'object' }, view: BARE }),
+  } as unknown as DetailPanelPort;
+  const store = new DetailCommentStore({ sendPrompt: () => Promise.reject(new TerminalActionError('internal', 'lost')) });
+  const agents = [{ id: 't1' as TermId, name: 'claude in the reviews folder' }];
+  const offer = {
+    store, space: () => ({
+      terminals: [], agents, session: { connectionNumber: '1' as DecimalU64, instance: 'a' }, instance: 'a', lastAgent: agents[0]!.id,
+    }),
+  };
+  const key = { space: { hostId: 'h' as HostId, path: '/w' }, subject };
+  const choice = { terminal: agents[0]!.id, seen: null, instance: 'a' };
+  let closed = 0;
+  flushSync(() => root.render(<DetailModal scope={{ hostId: key.space.hostId, space: '/w', nativeSession: '1' as DecimalU64 }}
+    views={views} port={port} claim={() => true} onClose={() => { closed += 1; }} comments={offer} />));
+  all(document, '[role="tab"]')[2]!.click();
+  await settleLayout();
+  for (const [n, text] of [[7, 'Why not the shared helper here?'], [13, LONG_TEXT], [24, 'Rename this.']] as const) {
+    store.pick(key, { ...anchorAt(PAIRS[0]!, 'new', n), subject }, 'pointer', false, choice);
+    store.write(key, text);
+    store.leave(key);
+  }
+  await settle();
+  const button = (name: string) => all(document, 'button').find((each) => each.offsetParent !== null && each.textContent!.startsWith(name))!;
+  if (what === 'list') one(document, '.detail-comments button[aria-expanded]').click();
+  if (what === 'box' || what === 'ask') {
+    store.pick(key, { ...anchorAt(PAIRS[0]!, 'new', 30), subject }, 'pointer', false, choice);
+    await settle();
+    store.write(key, 'Half a thought about this line, still being written');
+  }
+  if (what === 'unsure') button('Send').click();
+  await settle();
+  const dialog = one(document, '.detail-modal');
+  const field = document.querySelector<HTMLTextAreaElement>('.detail-comments textarea');
+  const checks: Check[] = [];
+  if (what === 'ask') {
+    field!.setSelectionRange(4, 9);
+    button('Close').click();
+    await settle();
+    const asked = document.activeElement?.textContent;
+    button('Keep open').click();
+    await settle();
+    checks.push({
+      name: 'Keep open goes back to the text, with its selection', pass: asked === 'Keep open' && closed === 0
+        && document.activeElement === field && field!.selectionStart === 4 && field!.selectionEnd === 9,
+      measured: { asked, closed, at: [field!.selectionStart, field!.selectionEnd], active: document.activeElement?.tagName },
+    });
+    button('Close').click();
+    await settle();
+  }
+  const strip = all(document, '.detail-comments').find((each) => each.offsetParent !== null)!;
+  const [outer, inner, body] = [dialog, strip, one(document, '[data-testid="detail-body"]')].map((each) => each.getBoundingClientRect());
+  const over = [strip, ...all(strip, '*')].filter((each) => each.closest('.combine-view__diff-quote') === null
+    && each.scrollWidth > each.clientWidth + 1 && getComputedStyle(each).overflowX !== 'visible');
+  return [...checks, {
+    name: 'the strip takes at most 40% of the popup, inside it, and leaves the tab room',
+    pass: inner!.height <= outer!.height * 0.4 + 1 && inner!.bottom <= outer!.bottom && body!.height > 60 && over.length === 0
+      && dialog.scrollHeight <= dialog.clientHeight + 1,
+    measured: { popup: round(outer!.height), strip: round(inner!.height), body: round(body!.height), over: over.map((each) => each.className) },
+  }, {
+    name: 'the diff has a card for each comment in sight', pass: all(dialog, '[data-comment]').length >= 1,
+    measured: all(dialog, '[data-comment]').length,
+  }, {
+    name: 'the box is in sight', pass: field === null || what === 'ask' || field.getBoundingClientRect().bottom <= inner!.bottom,
+    measured: field?.getBoundingClientRect().bottom ?? null,
+  }];
+}
+
 async function run() {
   await document.fonts.load('12px "JetBrains Mono"');
   if (QUERY.has('timing')) {
@@ -1530,6 +1622,10 @@ async function run() {
     for (const at of [0, 3]) all(stage, '[role="treeitem"] button')[at]?.click();
     await settleLayout();
     all(stage, '[role="treeitem"]').find((row) => row.getAttribute('aria-label')!.startsWith('totals.ts'))?.click();
+    return;
+  }
+  if (QUERY.has('popup')) {
+    report(await popup(QUERY.get('popup')!).catch((error: unknown) => [{ name: 'the popup threw', pass: false, measured: String(error) }]));
     return;
   }
   if (QUERY.has('pick')) {

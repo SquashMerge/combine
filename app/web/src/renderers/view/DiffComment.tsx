@@ -29,6 +29,7 @@ function Button({ button, card, describedBy }: {
   const press = useControl((event) => {
     // A double-click's second click presses nothing, nor does one on a button that was just moved there.
     if (blocked || event.detail > 1 || (event.detail === 1 && listed?.cardsMoved() === true)) return;
+    if (button.action !== 'show') listed?.cardPressed(card.id);
     comments?.act?.(card.id, button.action);
   });
   return (

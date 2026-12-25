@@ -348,6 +348,83 @@ describe('40a: what a card keeps to itself', () => {
   });
 });
 
+describe('40a: a click just after cards changed', () => {
+  const cards = [2, 4, 6, 8].map((n) => card(n, on(n)));
+  const [one, two, three, four] = cards as [DiffCard, DiffCard, DiffCard, DiffCard];
+  const picked = { anchor: on(12), fixed: false };
+  const start = () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const shown = mount(files(1), cards);
+    act(() => vi.advanceTimersByTime(500));
+    return shown;
+  };
+
+  it('counts where the user’s own delete is what changed them, several in a row', () => {
+    const shown = start();
+    press(2, 'Delete');
+    shown.draw([two, three, four]);
+    press(4, 'Delete');
+    shown.draw([three, four]);
+    press(6, 'Delete');
+    expect(acts).toEqual([['2', 'remove'], ['4', 'remove'], ['6', 'remove']]);
+  });
+
+  it('is dropped where another card changed as well, or by itself after that', () => {
+    const shown = start();
+    press(2, 'Delete');
+    shown.draw([two, three, { ...four, label: 'Sent to Claude' }]);
+    press(4, 'Delete');
+    act(() => vi.advanceTimersByTime(500));
+    press(4, 'Delete');
+    shown.draw([three, four]);
+    act(() => vi.advanceTimersByTime(500));
+    // The press on 4 was answered, so what happens to it now is news.
+    shown.draw([two, three, four]);
+    press(6, 'Delete');
+    expect(acts).toEqual([['2', 'remove'], ['4', 'remove']]);
+  });
+
+  it('is dropped where the change comes long after the press', () => {
+    const shown = start();
+    press(2, 'Delete');
+    act(() => vi.advanceTimersByTime(5_000));
+    shown.draw([two, three, four]);
+    press(4, 'Delete');
+    expect(acts).toHaveLength(1);
+  });
+
+  it('counts where the box made the card, or changed the one it was opened on', () => {
+    const shown = start();
+    press(2, 'Edit');
+    shown.draw(cards, undefined, { picked: { anchor: one.anchor, fixed: true } });
+    act(() => vi.advanceTimersByTime(60_000));
+    shown.draw([{ ...one, text: 'better' }, two, three, four]);
+    press(4, 'Edit');
+    shown.draw(cards, undefined, { picked });
+    act(() => vi.advanceTimersByTime(60_000));
+    shown.draw([...cards, card(12, on(12))]);
+    press(6, 'Delete');
+    expect(acts).toEqual([['2', 'edit'], ['4', 'edit'], ['6', 'remove']]);
+  });
+
+  it('is dropped where an answer comes to another card while the box is open', () => {
+    const shown = start();
+    shown.draw(cards, undefined, { picked });
+    shown.draw([{ ...one, said: { by: 'Claude', text: 'Done.' } }, two, three, four], undefined, { picked });
+    press(4, 'Delete');
+    expect(acts).toEqual([]);
+  });
+});
+
+it('44: going to a comment counts as moving the list, so a list handed newer state stays there', () => {
+  const records = files(4, 100);
+  const { kept, site } = remembered(records);
+  mount(records, [], { sites: kept });
+  expect(site().read()?.moved ?? false).toBe(false);
+  act(() => go!(on(50, 50, { path: 'src/file-2.ts' })));
+  expect(site().read()).toMatchObject({ moved: true, place: { key: 'src/file-2.ts', line: { side: 'new', n: 50 } } });
+});
+
 describe('41 and 49: what a card says', () => {
   it('shows the comment, the answer and the note, each as plain text', () => {
     const typed = '<b>bold</b> **stars** [a](https://example.com)\nnext';

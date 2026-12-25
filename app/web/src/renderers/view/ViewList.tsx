@@ -1,12 +1,13 @@
 import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
+import type { DecimalU64 } from '../../model/ids';
 import { emptySite, resolvePlace, scrollCause, selectionReveal, withKeptTop } from '../../model/panelView';
 import type { DiffView, LinePlace, RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
 import type { BoundDiff, BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { useCopiedList } from './diffCopy';
-import { cardsHeight, commentsLabel, DiffCommentsContext, placeCards, placeOf } from './diffComments';
+import { cardsHeight, changedCards, commentsLabel, DiffCommentsContext, placeCards, placeOf } from './diffComments';
 import type { DiffAnchor, DiffCard, DiffPlace, FileCards } from './diffComments';
 import {
   columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, headerHeight, isViewed, lastLine, lineIndex, LINE_HEIGHT,
@@ -32,6 +33,8 @@ const OVERSCAN = 10;
 const UNMEASURED_ROWS = 40;
 /** A click this soon after cards changed was meant for what was there before. */
 const CARDS_SETTLE_MS = 500;
+/** How long after a press on a card, or after the box closed, what changes there is still the user's doing. */
+const CARD_OWN_MS = 5_000;
 /** The lines above one that was gone to. */
 const LINES_ABOVE = 2;
 const NO_COMMENTS: readonly DiffCard[] = [];
@@ -204,6 +207,7 @@ interface RowDiffs {
   movedSideways: DiffRowValue['movedSideways'];
   cards: FileCards | undefined;
   cardsMoved: DiffRowValue['cardsMoved'];
+  cardPressed: DiffRowValue['cardPressed'];
 }
 
 function ListRow({ item, record, index, count, active, selected, top, diffs, file, folded, viewed, children }: {
@@ -226,7 +230,7 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   const visibility = useVisibilitySite();
   useViewTooltipOn(row, () => item.item.tooltip ?? '');
   useLayoutEffect(() => { updateViewVisibility(visibility, row.current, item.on, interaction, record); });
-  const { width, near, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways, cards, cardsMoved } = diffs ?? {};
+  const { width, near, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways, cards, cardsMoved, cardPressed } = diffs ?? {};
   const from = near?.from;
   const to = near?.to;
   const fileRow = file !== undefined;
@@ -234,13 +238,13 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   const context = useMemo((): DiffRowValue | undefined => (
     width === undefined || folds === undefined || setSteps === undefined || sideways === undefined
       || wrap === undefined || reading === undefined || movedSideways === undefined
-      || cardsMoved === undefined ? undefined : {
+      || cardsMoved === undefined || cardPressed === undefined ? undefined : {
       active, fileRow, width, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
-      cards, cardsMoved,
+      cards, cardsMoved, cardPressed,
       near: from === undefined || to === undefined ? null : { from, to },
     }
   ), [active, fileRow, width, from, to, folds, setSteps, toggleViewed, sideways, wrap, reading, refocus, movedSideways,
-    cards, cardsMoved]);
+    cards, cardsMoved, cardPressed]);
   return (
     <li
       ref={row}
@@ -317,11 +321,27 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     drawnCards, { files: files.filter((file) => file !== null), subject, complete }, places, placedBefore.current,
   ), [complete, drawnCards, files, places, subject]);
   const cardsChanged = useRef(-Infinity);
+  /** The cards the user pressed a button of and whose change hasn't come. */
+  const pressed = useRef(new Map<DecimalU64, number>());
+  const known = useRef<ReadonlySet<DecimalU64>>(new Set());
+  const boxOpen = comments?.picked != null;
+  const boxAt = useRef(-Infinity);
+  useLayoutEffect(() => (boxOpen ? () => { boxAt.current = Date.now(); } : undefined), [boxOpen]);
   useLayoutEffect(() => {
-    if (placedBefore.current === placed) return;
+    const before = placedBefore.current;
+    if (before === placed) return;
     placedBefore.current = placed;
-    cardsChanged.current = Date.now();
-  }, [placed]);
+    const changed = changedCards(before, placed);
+    const now = Date.now();
+    // The box makes new comments, and changes the one it was opened on.
+    const written = boxOpen ? now : boxAt.current;
+    const own = changed.length > 0 && changed.every((id) => (pressed.current.has(id) || !known.current.has(id))
+      && now - Math.max(pressed.current.get(id) ?? -Infinity, written) < CARD_OWN_MS);
+    for (const id of changed) pressed.current.delete(id);
+    known.current = new Set(drawnCards.map(({ id }) => id));
+    if (!own) cardsChanged.current = now;
+  }, [boxOpen, drawnCards, placed]);
+  const cardPressed = useCallback((id: DecimalU64) => void pressed.current.set(id, Date.now()), []);
   const cardsMoved = useCallback(() => Date.now() - cardsChanged.current < CARDS_SETTLE_MS, []);
   // Folds and wrap are stored for a list that fills its panel; elsewhere they last while it is mounted.
   const [ownFolds, setFolds] = useState((): DiffFolds => (path === '' && memory === undefined
@@ -1445,7 +1465,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
                 near: nearWindow(top, geometry.height, offsets[index]!, offsets[index + 1]! - offsets[index]!),
                 folds, setSteps, toggleViewed: fill ? toggleViewed : undefined, sideways, wrap, reading, movedSideways,
                 refocus: index === refocusIndex ? refocus! : undefined,
-                cards: file == null ? undefined : placed.get(file), cardsMoved,
+                cards: file == null ? undefined : placed.get(file), cardsMoved, cardPressed,
               }}
               file={named}
               folded={named !== undefined && openSteps(folds, named.path!, named) === 0}
