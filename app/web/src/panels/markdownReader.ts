@@ -1,5 +1,6 @@
 import type { HostId } from '../model/ids';
 import { matchBlocks, successor } from '../model/blockDiff';
+import { wordsOf } from './figure';
 
 /** How long a changed block stays marked. */
 export const CHANGED_MS = 2_000;
@@ -71,13 +72,13 @@ function keyOf(block: Element): string {
   return `<li>${own.join('\n')}`;
 }
 
-/** What a block says, without its nested items and its task box: what tells an edit from another block. */
+/** What a block says, without its nested items, its task box and its figure: what tells an edit from another block. */
 function textOf(block: Element): string {
-  if (block.nodeName !== 'LI') return block.textContent ?? '';
+  if (block.nodeName !== 'LI') return wordsOf(block);
   const parts = [...block.childNodes].filter((node) => !isList(node)).flatMap((node) =>
     node.nodeName === 'P' ? [...node.childNodes] : [node]);
   return parts.filter((node) => !(node instanceof Element && node.classList.contains('combine-task')))
-    .map((node) => node.textContent ?? '').join('').trim();
+    .map(wordsOf).join('').trim();
 }
 
 /** Puts `next` into `wrapper`, leaving each top-level block that is the same in place, node and all. */

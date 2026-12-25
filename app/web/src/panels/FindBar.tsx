@@ -1,5 +1,6 @@
 import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { MarkdownDrawing } from './drawing';
+import { boxOf, coverOf, FIGURE_CLASS, FIGURE_EVENT } from './figure';
 import {
   type DrawnText,
   type Matches,
@@ -24,6 +25,8 @@ export type ListenForShortcut = (key: string, run: () => boolean) => () => void;
 /** The names `viewPanel.css` styles. One bar is open in the window, so it owns both. */
 const MATCH = 'combine-find';
 const CURRENT = 'combine-find-current';
+/** On a Mermaid block with a match: `match`, or `current`. Its drawing is outlined for it. */
+const FOUND = 'data-find';
 
 const count = (n: number): string => n.toLocaleString('en-US');
 
@@ -106,6 +109,7 @@ class Finder {
   dispose(): void {
     highlights()?.delete(MATCH);
     highlights()?.delete(CURRENT);
+    for (const figure of this.figures()) figure.parentElement?.removeAttribute(FOUND);
   }
 
   private find(from: number): void {
@@ -125,15 +129,33 @@ class Finder {
     return start === undefined ? null : { start, range: this.rangeAt(start) };
   }
 
+  private figures(): Element[] {
+    return [...this.drawing.root.getElementsByClassName(FIGURE_CLASS)];
+  }
+
+  /** Marks the blocks whose drawing can hide a match. */
+  markFigures(): void {
+    const { starts } = this.matches;
+    const at = starts[this.at] ?? -1;
+    for (const figure of this.figures()) {
+      const pre = figure.parentElement as Element;
+      const [from, to] = this.drawn?.blocks.get(pre) ?? [0, 0];
+      const inside = (start: number) => start >= from && start < to;
+      const found = inside(at) ? 'current' : starts.some(inside) ? 'match' : null;
+      if (found === null) pre.removeAttribute(FOUND);
+      else pre.setAttribute(FOUND, found);
+    }
+  }
+
   private mark(): void {
     const marks = highlights();
-    if (marks === null) return;
-    if (this.matches.starts.length === 0) marks.delete(MATCH);
-    else marks.set(MATCH, new Highlight(...this.matches.starts.map((start) => this.rangeAt(start))));
+    if (this.matches.starts.length === 0) marks?.delete(MATCH);
+    else marks?.set(MATCH, new Highlight(...this.matches.starts.map((start) => this.rangeAt(start))));
     this.markCurrent();
   }
 
   private markCurrent(): void {
+    this.markFigures();
     const marks = highlights();
     const current = this.current();
     if (current === null) marks?.delete(CURRENT);
@@ -163,7 +185,7 @@ class Finder {
       for (const cell of inner) {
         const at = this.belowEdge(cell);
         if (at === null) continue;
-        const { top } = this.rangeAt(at).getBoundingClientRect();
+        const { top } = boxOf(this.rangeAt(at));
         if (highest === null || top < highest.top) highest = { at, top };
       }
       return highest?.at ?? null;
@@ -194,15 +216,17 @@ class Finder {
     let high = boxes.length;
     while (low < high) {
       const middle = (low + high) >> 1;
-      if ((boxes.at(middle) as Element | Range).getBoundingClientRect().bottom <= edge) low = middle + 1;
+      if (boxOf(boxes.at(middle) as Element | Range).bottom <= edge) low = middle + 1;
       else high = middle;
     }
     return low;
   }
 
   private inView(range: Range): boolean {
-    const match = range.getBoundingClientRect();
+    const match = boxOf(range);
     const view = this.scroller.getBoundingClientRect();
+    // A diagram higher than the view is never all in it.
+    if (coverOf(range.startContainer) !== null && match.top <= view.top && match.bottom >= view.top + this.scroller.clientHeight) return true;
     const bar = this.bar.getBoundingClientRect();
     const covered = match.top < bar.bottom && match.bottom > bar.top && match.left < bar.right && match.right > bar.left;
     return match.top >= view.top && match.bottom <= view.top + this.scroller.clientHeight && !covered;
@@ -302,6 +326,13 @@ function Bar({ bar, input, drawing, scroller, onComment, onClose, onLeave }: Bar
     finder.current?.redrawn(drawing);
     setSummary(finder.current?.summary ?? '');
   }, [drawing]);
+
+  // A figure that comes later has no mark yet.
+  useEffect(() => {
+    const mark = () => finder.current?.markFigures();
+    root.addEventListener(FIGURE_EVENT, mark);
+    return () => root.removeEventListener(FIGURE_EVENT, mark);
+  }, [root]);
 
   useLayoutEffect(() => input.current?.focus({ preventScroll: true }), [input]);
 

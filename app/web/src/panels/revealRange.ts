@@ -1,6 +1,8 @@
+import { boxOf, coverOf } from './figure';
+
 /** Scrolls a part of a drawn document to the middle of the view, unless `inView` says it is there. */
 export function revealRange(range: Range, scroller: Element, inView?: () => boolean): void {
-  revealBox(range.startContainer.parentElement, () => range.getBoundingClientRect(), scroller, inView);
+  revealBox((coverOf(range.startContainer) ?? range.startContainer).parentElement, () => boxOf(range), scroller, inView);
 }
 
 /** The same for what has its box at `box`, inside `parent`. Of one higher than the view, its top is shown. */

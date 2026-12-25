@@ -112,3 +112,25 @@
   background-color: var(--purple);
   color: var(--ink);
 }
+
+/*
+ * A Mermaid block that is drawn. Its source stays in the page, hidden, as it is what the document says.
+ * On the figure alone, WebKit would paint the ends of a selection in the block's own padding.
+ */
+.combine-markdown pre[data-drawn] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.combine-markdown pre[data-drawn] > code {
+  display: none;
+}
+
+.combine-markdown pre[data-drawn][data-find] {
+  outline: 2px solid var(--selection);
+  outline-offset: 2px;
+}
+
+.combine-markdown pre[data-drawn][data-find='current'] {
+  outline-color: var(--purple);
+}

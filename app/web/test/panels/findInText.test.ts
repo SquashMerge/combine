@@ -7,9 +7,11 @@ import {
   fold,
   foldQuery,
   matchFrom,
+  noteOf,
   rangeOf,
 } from '../../src/panels/findInText';
 import { renderSource } from '../../src/renderers/lazy';
+import { FIGURE_STATES, putFigure } from '../support/figure';
 
 async function draw(source: string): Promise<Element> {
   const outcome = await renderSource('markdown', source);
@@ -34,6 +36,23 @@ describe('the drawn text', () => {
 
   it('keeps a space between two marked words', async () => {
     expect(drawnText(await draw('*a* **b**')).text).toBe('a b\n');
+  });
+});
+
+describe('501, 1: a Mermaid block', () => {
+  it('is its source in the text, whatever is shown of it, with the same blocks and lines', async () => {
+    const block = '```mermaid\nflowchart TD\n  A[Load] --> B\n```';
+    const source = `Before.\n\n${block}\n\n- item\n\n  ${block.replaceAll('\n', '\n  ')}\n\n> ${block.replaceAll('\n', '\n> ')}\n\nAfter.`;
+    const outcome = await renderSource('markdown', source);
+    if (!outcome.ok) throw new Error(outcome.error.message);
+    const root = outcome.fragment.firstElementChild as Element;
+    const note = () => noteOf(drawnText(root), root, outcome.lines!, null);
+    const plain = note();
+    expect(plain!.text).toBe('Before.\nflowchart TD\n  A[Load] --> B\n\nitem\nflowchart TD\n  A[Load] --> B\n\nflowchart TD\n  A[Load] --> B\n\nAfter.');
+    for (const state of FIGURE_STATES) {
+      for (const pre of root.querySelectorAll('pre')) putFigure(pre, state);
+      expect([state, note()]).toEqual([state, plain]);
+    }
   });
 });
 

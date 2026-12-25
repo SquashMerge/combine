@@ -6,6 +6,7 @@ import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import type { ViewPanelProps } from '../../src/panels/ViewPanel';
 import { renderSource } from '../../src/renderers/lazy';
 import { ThreadStore } from '../../src/shell/usePanelThreads';
+import { putFigure } from '../support/figure';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { LINUX_PLATFORM, setPlatform } from '../support/platform';
 import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
@@ -30,7 +31,10 @@ const COLUMN = 10;
 /** The rows of the drawing down the page, and how many 20 px lines each has. */
 const rowsDrawn = () => [...document.querySelectorAll('.combine-markdown :is(p, li, pre, tr)')];
 const wrapped = (cell: Element) => Math.ceil((cell.textContent ?? '').length / COLUMN);
+/** How many lines a drawing is high. */
+let drawnLines = 3;
 function linesOf(row: Element): number {
+  if (row.matches('[data-drawn]')) return drawnLines;
   if (row.nodeName === 'PRE') return (row.textContent ?? '').trimEnd().split('\n').length;
   return row.nodeName === 'TR' ? Math.max(...[...row.children].map(wrapped)) : 1;
 }
@@ -51,6 +55,7 @@ function above(row: Element | null): number {
  */
 beforeEach(() => {
   scrollTop = 0;
+  drawnLines = 3;
   marks = new Map();
   vi.stubGlobal('CSS', { ...globalThis.CSS, highlights: marks });
   vi.stubGlobal('Highlight', FakeHighlight);
@@ -74,7 +79,7 @@ beforeEach(() => {
   });
   // jsdom has no layout of ranges.
   Range.prototype.getBoundingClientRect = function (this: Range) {
-    if (this.toString().trim() === '') return rect(0, 0, 0, 0);
+    if (this.toString().trim() === '' || this.startContainer.parentElement!.closest('pre[data-drawn]') !== null) return rect(0, 0, 0, 0);
     const parent = this.startContainer.parentElement as Element;
     const row = parent.closest('p, li, pre, tr') as Element;
     const cell = parent.closest('td, th');
@@ -544,5 +549,74 @@ describe('a new revision while it is open', () => {
     expect([said(), marks.size, scrollTop]).toEqual(['No matches', 0, 6 * LINE]);
     await panel.show('3');
     expect([said(), current(), scrollTop]).toEqual(['1 of 1', 'word', 6 * LINE]);
+  });
+});
+
+describe('501, 6: a document with Mermaid blocks', () => {
+  const chart = (label: string) => `\`\`\`mermaid\nflowchart TD\n  A[${label}] --> B\n\`\`\``;
+  const put = () => act(() => { for (const pre of document.querySelectorAll('pre')) putFigure(pre); });
+  const found = () => [...document.querySelectorAll('pre')].map((pre) => pre.getAttribute('data-find'));
+
+  it('finds a word of a label in the hidden source, outlines its drawing, and counts in order', async () => {
+    const panel = await mount({ 1: doc('a word', chart('word'), ...lines(1, 9), chart('other'), chart('the word'), 'word'), 2: doc('a word', chart('word'), 'x') });
+    put();
+    press();
+    type('word');
+    expect([said(), found()]).toEqual(['1 of 4', ['match', null, 'match']]);
+    key('Enter');
+    expect([said(), found(), scrollTop]).toEqual(['2 of 4', ['current', null, 'match'], 0]);
+    key('Enter');
+    // It is brought to the middle of the view, by its drawing's box.
+    expect([said(), found(), scrollTop]).toEqual(['3 of 4', ['match', null, 'current'], 16 * LINE - 20]);
+    await panel.show('2');
+    // The match went with its block, and the search is at the first in view again.
+    expect([said(), found()]).toEqual(['1 of 2', ['match']]);
+    key('Enter');
+    expect([said(), found()]).toEqual(['2 of 2', ['current']]);
+    key('Escape');
+    expect(found()).toEqual([null]);
+  });
+
+  it('starts with a drawing at the top edge of the view', async () => {
+    await mount({ 1: doc('word', chart('word'), 'word', ...lines(1, 20)) });
+    put();
+    scroll(2 * LINE);
+    press();
+    type('word');
+    expect([said(), found(), scrollTop]).toEqual(['2 of 3', ['current'], 0]);
+    key('Escape');
+    // Past it.
+    scroll(4 * LINE);
+    press();
+    type('word');
+    expect(said()).toBe('3 of 3');
+  });
+
+  it('stays in a drawing that is higher than the view, and shows the top of one that is out of it', async () => {
+    drawnLines = 12;
+    await mount({ 1: doc('first', chart('word word'), ...lines(1, 20)) });
+    put();
+    press();
+    type('word');
+    expect([said(), scrollTop]).toEqual(['1 of 2', LINE]);
+    scroll(5 * LINE);
+    key('Enter');
+    expect([said(), scrollTop]).toEqual(['2 of 2', 5 * LINE]);
+    scroll(15 * LINE);
+    key('Enter');
+    expect([said(), scrollTop]).toEqual(['1 of 2', LINE]);
+  });
+
+  it('comments on the word, and marks a drawing that comes later', async () => {
+    const store = new ThreadStore(new MemoryPanelPort());
+    const space: ThreadSpace = { terminals: [], agents: [], session: { connectionNumber: '1' as DecimalU64, instance: 'c' }, instance: 'c', lastAgent: null };
+    await mount({ 1: doc('first', chart('Load it')) }, { threads: { store, space: () => space } });
+    press();
+    type('load');
+    expect(found()).toEqual([null]);
+    put();
+    expect(found()).toEqual(['current']);
+    fireEvent.click(button('Comment'));
+    expect(store.entry({ hostId: HOST, path: '/work' }, 'p').comment!.anchor).toMatchObject({ text: 'Load', start: 5, end: 5 });
   });
 });

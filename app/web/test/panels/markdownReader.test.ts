@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { CHANGED_CLASS, CHANGED_MS, keepMarkdownPlaces, MarkdownReader } from '../../src/panels/markdownReader';
 import { renderMarkdown } from '../../src/renderers/markdown/render';
+import { putFigure } from '../support/figure';
 
 const HOST = 'host-1' as HostId;
 const LINE = 20;
@@ -154,6 +155,24 @@ describe('a newer revision', () => {
     scroll(3 * LINE + 400);
     await draw(reader, [...lines(1, 3), 'a long one', ...lines(5, 20)]);
     expect(at('line 5')).toBe(0);
+  });
+
+  it.each([['on its own', ''], ['in an item', '- ']])('501: stays with an edited Mermaid block %s, whose labels aren’t its words', async (_name, item) => {
+    const chart = (label: string) => `${item}\`\`\`mermaid\nA[${label}] --> B[Stay]\n\`\`\``.replaceAll('\n', `\n${' '.repeat(item.length)}`);
+    const reader = mount();
+    await draw(reader, [chart('Load'), ...lines(1, 20)]);
+    const pre = host.querySelector('pre') as Element;
+    putFigure(pre);
+    pre.querySelector('svg')!.textContent = 'Labels in another order, and many more of them than there are words in the source.';
+    vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function (this: Element) {
+      if (this === scroller) return new DOMRect(0, 0, 100, height);
+      return new DOMRect(0, (this.matches('.combine-markdown') ? above : topOf(this)) - scroller.scrollTop, 100, LINE);
+    });
+    scroll(7);
+    // The first block is gone from its place, so only its words tell which one it is now.
+    await draw(reader, ['Something else that is new here', 'And another one', chart('Load it'), ...lines(1, 20)]);
+    const now = host.querySelector(item === '' ? 'pre' : 'li') as Element;
+    expect(topOf(now) - scroller.scrollTop).toBe(-7);
   });
 
   it('starts at the top when nothing of the old one is left', async () => {

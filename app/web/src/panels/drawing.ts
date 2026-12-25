@@ -1,6 +1,7 @@
-import { type DrawnDiagram, type DrawnNote, passageAt, placePassage } from '../model/passage';
+import { type DrawnDiagram, type DrawnNote, passageAt, placePassage, trimmed } from '../model/passage';
 import type { BlockLines } from '../model/render';
 import type { CommentAnchor, PassageAnchor } from '../model/panelThreads';
+import { boxOf, coverOf, FIGURE_CLASS } from './figure';
 import { type DrawnText, drawnText, noteOf, rangeOf } from './findInText';
 import { revealRange } from './revealRange';
 
@@ -18,7 +19,7 @@ export interface Spot {
   bottom(): number | null;
   /** Its text, to be tinted. */
   ranges(): Range[];
-  /** Its boxes, to be outlined. */
+  /** Its boxes, to be outlined: parts of a diagram, or diagrams that hide text of it. */
   boxes(): DOMRect[];
   reveal(scroller: Element): void;
 }
@@ -54,6 +55,7 @@ export class MarkdownDrawing implements Drawing {
   readonly what = 'document';
   private read: DrawnText | undefined;
   private asNote: DrawnNote | null | undefined;
+  private readonly figures: HTMLCollectionOf<Element>;
 
   constructor(
     /** The drawn document. It stays the same element through its revisions. */
@@ -62,7 +64,9 @@ export class MarkdownDrawing implements Drawing {
     /** The project file it shows; `null` for the panel's own text. */
     readonly file: string | null,
     readonly revision: string,
-  ) {}
+  ) {
+    this.figures = root.getElementsByClassName(FIGURE_CLASS);
+  }
 
   get key(): string {
     return `${this.file ?? ''}\n${this.revision}`;
@@ -88,21 +92,51 @@ export class MarkdownDrawing implements Drawing {
     return found === null ? null : rangeOf(this.text, ...found);
   }
 
+  /** Where the character at `at` is on the page, or the drawing that hides it. */
+  boxAt(at: number): DOMRect | null {
+    const found = this.character(at);
+    return found === null ? null : boxOf(found);
+  }
+
+  /** The drawings that hide source now, and where that is in the text. */
+  private covers(): { pre: Element; from: number; to: number }[] {
+    return [...this.figures].flatMap((figure) => {
+      const pre = coverOf(figure);
+      const place = pre === null ? undefined : this.text.blocks.get(pre);
+      return pre === null || place === undefined ? [] : [{ pre, from: place[0], to: place[1] }];
+    });
+  }
+
+  /**
+   * What is selected of the text from `start` up to `end`, without the white space and the hidden source
+   * at both ends. A triple click above a diagram ends the selection below it.
+   */
+  selected(start: number, end: number): [start: number, end: number] {
+    const covers = this.covers();
+    let [from, to] = trimmed(this.text.plain, start, end);
+    for (;;) {
+      const last = covers.find((cover) => to > cover.from && to <= cover.to);
+      const first = covers.find((cover) => from >= cover.from && from < cover.to);
+      if (from >= to || (last === undefined && first === undefined)) return [from, Math.max(from, to)];
+      [from, to] = trimmed(this.text.plain, first?.to ?? from, Math.max(first?.to ?? from, last?.from ?? to));
+    }
+  }
+
   find(anchor: CommentAnchor): Spot | null {
     if (anchor.type !== 'passage' || this.drawn === null) return null;
     const place = placePassage(anchor, this.drawn);
     if (!('first' in place)) return null;
     const { start, end, first, last } = place;
-    const top = () => this.character(start)?.getBoundingClientRect() ?? null;
+    const top = () => this.boxAt(start);
     return {
       name: first === last ? `line ${first}` : `lines ${first}–${last}`,
       changed: place.at === 'changed',
       now: null,
       top,
       // The end of one kept only by its start may be pages away.
-      bottom: () => (anchor.cut ? null : this.character(Math.max(start, end - 1))?.getBoundingClientRect())?.bottom ?? top()?.bottom ?? null,
+      bottom: () => (anchor.cut ? null : this.boxAt(Math.max(start, end - 1)))?.bottom ?? top()?.bottom ?? null,
       ranges: () => (start < end ? [rangeOf(this.text, start, end)] : []),
-      boxes: () => [],
+      boxes: () => this.covers().filter(({ from, to }) => start < to && end > from).map(({ pre }) => pre.getBoundingClientRect()),
       reveal: (scroller) => {
         const range = this.character(start);
         if (range !== null) revealRange(range, scroller);
