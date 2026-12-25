@@ -8,6 +8,7 @@ import type { PanelContent, PanelResultContent, PanelSummary } from '../../src/m
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import '../../src/renderers/records/render';
+import { locate } from '../../src/renderers/view/diffComments';
 import { App } from '../../src/shell/App';
 import { file, type FileRecord, files, layOut, lineAt, row, settle } from '../support/diffPanel';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -17,6 +18,12 @@ import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { reviewed, REVIEWED, thread, unplaced } from '../support/reviewThreads';
 import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
+
+// Counted: the list of comments looks for one where its path is there twice.
+vi.mock('../../src/renderers/view/diffComments', async (original) => {
+  const actual = await original<typeof import('../../src/renderers/view/diffComments')>();
+  return { ...actual, locate: vi.fn(actual.locate) };
+});
 
 const PATH = '/src/alpha';
 const HASH = 'ab'.repeat(32);
@@ -51,6 +58,7 @@ class Daemon extends MemoryPanelPort {
   /** What the diff is of. */
   subject = SUBJECT;
   lifetime: PanelSummary['lifetime'] = 'persistent';
+  kind: JsonObject = KIND;
 
   override fetchResult(_host: HostId, spacePath: string, panel: string, resultId: DecimalU64): Promise<PanelResultContent> {
     return Promise.resolve({
@@ -64,7 +72,7 @@ class Daemon extends MemoryPanelPort {
   }
 
   override fetchKind(): Promise<JsonObject> {
-    return Promise.resolve(KIND);
+    return Promise.resolve(this.kind);
   }
 }
 
@@ -75,12 +83,13 @@ const flush = async () => {
   for (let i = 0; i < 6; i += 1) await act(async () => { await vi.advanceTimersByTimeAsync(0); });
 };
 
-async function mount({ records = files(3, 30), more = false, lifetime = 'persistent' as PanelSummary['lifetime'] } = {}) {
+async function mount({ records = files(3, 30), more = false, lifetime = 'persistent' as PanelSummary['lifetime'], kind = KIND as JsonObject } = {}) {
   layout = layOut();
   const daemon = new Daemon();
   daemon.records = records;
   daemon.more = more;
   daemon.lifetime = lifetime;
+  daemon.kind = kind;
   daemon.autoAnswer((panel): PanelContent => ({
     space: PATH, id: panel, revision: '1' as DecimalU64, renderer: 'records', source: '', state: 'validated',
     error: null, descriptor: parseDescriptor({ record_type: 'combine/row@1', columns: [] })!, result: parseResult({ records: [] })!,
@@ -203,6 +212,19 @@ describe('comments on a diff in the window', () => {
     expect(app.daemon.threadDrafts[0]!.draft).toMatchObject({
       panel: 'rec', text: 'Why?', anchor: { path: 'src/file-0.ts', start: 3, end: 6, subject: SUBJECT },
     });
+  });
+
+  it('looks for a comment among files of one path once, not at each letter typed', async () => {
+    // Unpaged: a key of the path would take the two for one.
+    const app = await mount({ records: [file(0, 30), file(1, 30), file(0, 30, 'c1c1c1c..d1d1d1d')], kind: { record: KIND.record, view: KIND.view } });
+    vi.mocked(locate).mockClear();
+    await app.push(drafts(anchor('src/file-0.ts', { blob: 'd1d1d1d' }), anchor('src/file-1.ts')));
+    await click(screen.getByRole('button', { name: 'Show requests' }));
+    await pick(3);
+    type('W');
+    const looked = vi.mocked(locate).mock.calls.length;
+    for (const text of ['Wh', 'Why', 'Why?']) type(text);
+    expect([looked, vi.mocked(locate).mock.calls.length]).toEqual([1, 1]);
   });
 
   it('25: a panel tab switched with text in the box saves it as a draft', async () => {
