@@ -1,4 +1,4 @@
-# Combine — Spec (rev 174)
+# Combine — Spec (rev 175)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev 173 (#382: comments on lines of a diff):**
+**Changes from rev 174 (#382: comments on lines of a diff):**
 
 - **Comments.** A request can be a comment on lines of one side of a diff, and a panel's thread keeps comments not sent yet as drafts (Request threads).
 - **Quoting.** A comment's prompt quotes the lines the user picked, at most 20, as data that can't leave its quote. This changes the rule that a request types no panel content.
