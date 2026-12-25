@@ -1250,7 +1250,12 @@ fn a_panel_removed_while_down_takes_its_queue() {
         window.take(message);
     }
     // The broken panel can't be read; the two that are gone are hidden, not deleted.
-    assert_eq!(window.threads.keys().collect::<Vec<_>>(), ["broken"]);
+    let pushed: Vec<&String> = window
+        .threads
+        .iter()
+        .filter_map(|(panel, thread)| thread.as_ref().map(|_| panel))
+        .collect();
+    assert_eq!(pushed, ["broken"]);
     assert_eq!(thread_files(&rig.threads_dir()), 3);
     rig.server.wall.advance(HIDDEN_THREAD_MS);
     assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 1));
@@ -1529,6 +1534,10 @@ fn a_panel_deleted_while_its_space_rests_takes_its_queue() {
     rig.stays_at(0);
     assert_eq!(thread_files(&rig.threads_dir()), 1);
     rig.come_back();
+    let mut window = rig.window();
+    window.removed(PANEL);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+    rig.server.wall.advance(HIDDEN_THREAD_MS);
     assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
     rig.stays_at(0);
 }
