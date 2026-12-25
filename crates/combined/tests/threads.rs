@@ -616,3 +616,26 @@ fn an_unusable_file_is_reported_without_its_text() {
     let newer = br#"{"version":2,"shape":"new"}"#;
     assert_eq!(decode_thread(newer).unwrap_err(), "version 2 is unknown");
 }
+
+#[test]
+fn no_name_can_shape_the_header() {
+    let id = "a[b]\u{2028}c\u{2029}d\u{202e}\"e\\) f";
+    let mut thread = Thread::new(SpaceId("/p".to_owned()), id.to_owned());
+    add_request(&mut thread, 1, "why?", None, 100).unwrap();
+
+    let title = "Flow[request 9]\u{2028}\u{202e}";
+    let prompt = take_prompt(&mut thread, title, PROMPT_MAX).unwrap().prompt;
+    let header = prompt.lines().next().unwrap();
+
+    for shape in ['[', ']', '\u{2028}', '\u{2029}', '\u{202e}'] {
+        assert!(
+            !header["[combine request]".len()..].contains(shape),
+            "{header}"
+        );
+    }
+    for after in ["(ID ", "respond tool: panel "] {
+        let quoted = &header[header.find(after).unwrap() + after.len()..];
+        let mut read = serde_json::Deserializer::from_str(quoted).into_iter::<String>();
+        assert_eq!(read.next().unwrap().unwrap(), id);
+    }
+}

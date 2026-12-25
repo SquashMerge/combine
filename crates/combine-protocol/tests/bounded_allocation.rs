@@ -765,6 +765,13 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         let wire = full_control_frame(prefix, |_| "x".to_owned(), r#"""#);
         bounded::<ClientMessage>(case, &wire, 2 * frame_cap, 2 * frame_cap);
     }
+    let thread = one_long_value(
+        r#"{"type":"panel_thread","space":"s","panel":"p","thread":{"agent":null,"hold":null,"requests":[],"other_app":""#,
+        b"x",
+        r#""}"#,
+    );
+    bounded::<DaemonMessage>("panel_thread other_app", &thread, frame_cap, 2 * frame_cap);
+
     for (case, prefix) in [
         (
             "panel_closed",

@@ -415,6 +415,12 @@ pub fn oldest_queued(thread: &Thread) -> Option<u64> {
     waiting(thread).map(|(queued_ms, ..)| queued_ms).min()
 }
 
+/// The program `status` reports when it isn't the bound agent's, empty when it names none.
+pub fn other_program<'a>(agent: &ThreadAgent, status: &'a AgentStatus) -> Option<&'a str> {
+    let app = status.app.as_deref();
+    (app != Some(agent.app.as_str())).then(|| app.unwrap_or_default())
+}
+
 /// Why the thread's queued messages wait, the first reason that holds; `None` when none is
 /// queued or they can go.
 pub fn hold(thread: &Thread, facts: HoldFacts<'_>, now_ms: u64) -> Option<Hold> {
@@ -428,7 +434,7 @@ pub fn hold(thread: &Thread, facts: HoldFacts<'_>, now_ms: u64) -> Option<Hold> 
     let Some(status) = facts.terminal.filter(|_| agent.instance == facts.instance) else {
         return Some(Hold::Gone);
     };
-    if status.app.as_deref() != Some(agent.app.as_str()) || !facts.typable {
+    if other_program(agent, status).is_some() || !facts.typable {
         return Some(Hold::OtherProgram);
     }
     if now_ms.saturating_sub(oldest) >= HELD_MAX_AGE_MS {
@@ -663,7 +669,8 @@ fn header(thread: &Thread, title: &str, count: usize) -> String {
         )
     };
     let title = escape_text(title, TITLE_SHOWN_MAX_BYTES);
-    let panel = serde_json::Value::from(thread.panel.as_str()).to_string();
+    // A JSON string that reads back as the ID, so `respond` takes what it says.
+    let panel = format!("\"{}\"", escape_text(&thread.panel, usize::MAX));
     let space = escape_text(&thread.space.0, SPACE_SHOWN_MAX_BYTES);
     format!(
         "[combine request] The user wrote {requests} on the panel \"{title}\" (ID {panel}) in \

@@ -266,6 +266,16 @@ impl Window {
         }
     }
 
+    /// Reads for a while and finds no push of the panel's thread.
+    fn stays(&mut self, panel: &str) {
+        while let Some(message) = self.client.recv_within(QUIET) {
+            assert!(
+                !matches!(&message, DaemonMessage::PanelThread(push) if push.panel == panel),
+                "{message:?}"
+            );
+        }
+    }
+
     /// Reads pushes until the panel's thread satisfies `until`.
     fn wait(&mut self, panel: &str, until: impl Fn(&PanelThread) -> bool) -> PanelThread {
         loop {
@@ -460,6 +470,55 @@ fn a_held_send_waits_for_a_status_change() {
 }
 
 #[test]
+fn a_held_send_goes_after_the_status_leaves_and_comes_back() {
+    let rig = rig();
+    rig.server.control.answer_next_send(FakeSendAnswer::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.set(&rig.term, AgentState::Blocked);
+    rig.set(&rig.term, AgentState::Idle);
+    window.delivered(PANEL, &[Sent]);
+    assert_eq!(rig.prompts().len(), 2);
+}
+
+#[test]
+fn a_status_change_during_a_held_send_leaves_no_hold() {
+    let rig = rig();
+    rig.server.control.answer_next_send(FakeSendAnswer::Blocked);
+    let hold = rig.server.control.hold_sends();
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sending]);
+    assert!(wait_until(ANSWER_WAIT, || rig.prompts().len() == 1));
+    rig.set(&rig.term, AgentState::Blocked);
+    rig.set(&rig.term, AgentState::Idle);
+    hold.release();
+    window.delivered(PANEL, &[Sent]);
+    assert_eq!(rig.prompts().len(), 2);
+}
+
+#[test]
+fn the_users_next_send_ends_a_held_send() {
+    for again in [true, false] {
+        let rig = rig();
+        rig.server.control.answer_next_send(FakeSendAnswer::Blocked);
+        let mut window = rig.window();
+        let id = window.ask(PANEL, "why?", Some(&rig.term));
+        window.held(PANEL, ThreadHold::Blocked);
+        rig.stays_at(1);
+        if again {
+            window.release(PANEL, &[id], &rig.term);
+            window.delivered(PANEL, &[Sent]);
+        } else {
+            window.ask(PANEL, "and?", Some(&rig.term));
+            window.delivered(PANEL, &[Sent, Sent]);
+        }
+        assert_eq!(rig.prompts().len(), 2);
+    }
+}
+
+#[test]
 fn a_busy_slot_delays_a_request() {
     let rig = rig();
     let hold = rig.server.control.hold_sends();
@@ -599,6 +658,93 @@ fn an_agent_in_another_space_gets_nothing() {
     window.held(PANEL, ThreadHold::Gone);
     rig.report(&rig.term, AgentState::Idle);
     rig.stays_at(0);
+}
+
+#[test]
+fn a_send_cant_name_a_terminal_of_another_space() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    let away = rig.folder("away");
+    let other = rig.server.spawn_terminal_in(Path::new(&away));
+    rig.server.wait_terminal_in_space(&other, &SpaceId(away));
+
+    let request = window.send(PANEL, "and?", Some(&other), None);
+    assert_eq!(request.unwrap_err().0, ErrorCode::UnknownTerminal);
+    let again = ThreadAction::Send {
+        requests: vec![id],
+        terminal: other,
+    };
+    assert_eq!(
+        window.act(PANEL, again).unwrap_err().0,
+        ErrorCode::UnknownTerminal
+    );
+    rig.stays_at(0);
+}
+
+#[test]
+fn send_again_while_a_send_is_out_types_once() {
+    let rig = rig();
+    let hold = rig.server.control.hold_sends();
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sending]);
+    window.release(PANEL, &[id], &rig.term);
+    hold.release();
+    window.delivered(PANEL, &[Sent]);
+    rig.stays_at(1);
+}
+
+#[test]
+fn another_program_in_the_bound_terminal_is_pushed() {
+    let rig = rig();
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    let thread = window.delivered(PANEL, &[Sent]);
+    assert_eq!(thread.other_app, None);
+
+    rig.set(&rig.term, AgentState::Working);
+    window.stays(PANEL);
+
+    rig.set_app(&rig.term, "claude-code", AgentState::Idle);
+    window.wait(PANEL, |thread| {
+        thread.other_app.as_deref() == Some("claude-code")
+    });
+    let unnamed = AgentStatus::new(AgentState::Idle);
+    rig.server.control.set_agent(&rig.term, Some(unnamed));
+    window.wait(PANEL, |thread| thread.other_app.as_deref() == Some(""));
+    rig.set(&rig.term, AgentState::Idle);
+    window.wait(PANEL, |thread| thread.other_app.is_none());
+
+    rig.set_app(&rig.term, "claude-code", AgentState::Idle);
+    window.wait(PANEL, |thread| thread.other_app.is_some());
+    rig.set(&rig.term, AgentState::Idle);
+    window.wait(PANEL, |thread| thread.other_app.is_none());
+    rig.server.control.set_agent(&rig.term, None);
+    window.wait(PANEL, |thread| thread.other_app.as_deref() == Some(""));
+    rig.server.control.exit(&rig.term, Some(0));
+    window.wait(PANEL, |thread| thread.other_app.is_none());
+}
+
+#[test]
+fn send_again_picks_the_program_now_in_the_terminal() {
+    let rig = rig();
+    let mut window = rig.window();
+    let first = window.ask(PANEL, "first", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    rig.set(&rig.term, AgentState::Blocked);
+    window.ask(PANEL, "second", None);
+    rig.set_app(&rig.term, "claude-code", AgentState::Idle);
+    window.held(PANEL, ThreadHold::OtherProgram);
+    rig.stays_at(1);
+
+    window.release(PANEL, &[first], &rig.term);
+
+    let thread = window.delivered(PANEL, &[Sent, Sent]);
+    assert_eq!(thread.agent.unwrap().app, "claude-code");
+    assert_eq!(thread.other_app, None);
+    assert_eq!(rig.prompts().len(), 2);
 }
 
 #[test]
@@ -996,6 +1142,16 @@ fn shadowing(rig: &Rig) -> Window {
     let mut window = rig.window();
     window.ask("temp", "why?", Some(&rig.term));
     window.held("temp", ThreadHold::Blocked);
+    // Closed before the workspace's files have settled, the panel can be left empty.
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .server
+        .panels
+        .list(&rig.home)
+        .is_ok_and(|list| list
+            .skipped
+            .iter()
+            .any(|skip| skip.panel == "temp"))));
+    std::thread::sleep(QUIET);
     window
 }
 

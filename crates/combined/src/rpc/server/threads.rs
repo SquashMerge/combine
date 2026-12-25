@@ -15,8 +15,8 @@ use futures::stream::FuturesUnordered;
 
 use super::{ConnectionId, Server};
 use crate::core::{
-    add_request, answer_question, close_request, finish_send, hold, oldest_queued, release,
-    respond, restore_thread, take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts,
+    add_request, answer_question, close_request, finish_send, hold, oldest_queued, other_program,
+    release, respond, restore_thread, take_prompt, DeliveryFacts, DeliveryView, Hold, HoldFacts,
     PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket, ThreadRefusal,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
@@ -38,6 +38,8 @@ struct ThreadSend {
     terminal: TermId,
     /// What the agent reported when the send started.
     started: AgentStatus,
+    /// The terminal reported another status while the send was out.
+    changed: bool,
     messages: Vec<(u64, usize)>,
     /// Resolves once the messages are on disk as being sent; `None` once the send took it.
     stored: Option<BoxFuture<'static, bool>>,
@@ -60,6 +62,8 @@ pub(super) struct Threads {
     held: HashMap<TermId, AgentStatus>,
     /// Why each thread's queued messages waited at the last pass, for those that did.
     holds: BTreeMap<ThreadKey, Hold>,
+    /// The other program in each bound terminal that runs one, as watchers were last owed it.
+    other_apps: BTreeMap<ThreadKey, String>,
     /// The threads whose messages couldn't be stored as being sent, until the store recovers.
     unsaved: BTreeSet<ThreadKey>,
     pub(super) recoveries: FuturesUnordered<BoxFuture<'static, ThreadKey>>,
@@ -81,6 +85,7 @@ impl Threads {
             sends: BTreeMap::new(),
             held: HashMap::new(),
             holds: BTreeMap::new(),
+            other_apps: BTreeMap::new(),
             unsaved: BTreeSet::new(),
             recoveries: FuturesUnordered::new(),
         }
@@ -105,6 +110,7 @@ impl Server {
     /// Drops the threads of panels that are gone, then types what may go. Runs once in each
     /// settle pass, before the sends start.
     pub(super) fn pump_threads(&mut self) {
+        self.watch_thread_terminals();
         // First: a workspace panel may already hold the ID of an ended scratch panel.
         self.drop_ended_scratch();
         let idle = self.panel_lane_idle();
@@ -123,6 +129,7 @@ impl Server {
         if self.threads.threads.is_empty() {
             return;
         }
+        self.watch_other_apps();
         let mut order: Vec<(u64, ThreadKey)> = self
             .threads
             .threads
@@ -162,6 +169,22 @@ impl Server {
         }
     }
 
+    /// Ends the hold of each terminal whose status isn't the one its send started with, and
+    /// notes that of each send still out. The daemon pumps after every status it takes in, so
+    /// one that came and went is seen here.
+    fn watch_thread_terminals(&mut self) {
+        let terminals = &self.terminals;
+        self.threads.held.retain(|terminal, status| {
+            terminals.terminal_state(terminal) == Some(TermState::Running)
+                && terminals.terminal_agent(terminal) == Some(status)
+        });
+        for send in self.threads.sends.values_mut() {
+            send.changed |= terminals
+                .terminal_agent(&send.terminal)
+                .is_some_and(|status| *status != send.started);
+        }
+    }
+
     /// A space nothing has used for a while isn't watched: what is held of it may be old.
     fn at_rest(&self, space: &SpaceId) -> bool {
         !self.ever_watched.contains(space) && !self.unwatched.contains_key(space)
@@ -175,11 +198,8 @@ impl Server {
             presence => presence,
         };
         let terminal = thread.agent.as_ref().map(|agent| &agent.terminal);
-        let status = terminal
-            .filter(|terminal| {
-                self.terminals.space_of_terminal(terminal).as_ref() == Some(space)
-                    && self.terminals.terminal_state(terminal) == Some(TermState::Running)
-            })
+        let status = self
+            .bound_terminal(thread)
             .and_then(|terminal| self.terminals.terminal_agent(terminal));
         let capabilities = self.driver.backend().capabilities();
         let instance = self.backend_instance();
@@ -204,6 +224,51 @@ impl Server {
             unsaved: self.threads.unsaved.contains(key),
         };
         hold(thread, facts, self.wall.now_unix_ms())
+    }
+
+    /// The bound agent's terminal, while the space lists it running.
+    fn bound_terminal<'a>(&self, thread: &'a Thread) -> Option<&'a TermId> {
+        let terminal = &thread.agent.as_ref()?.terminal;
+        let listed = self.terminals.space_of_terminal(terminal).as_ref() == Some(&thread.space)
+            && self.terminals.terminal_state(terminal) == Some(TermState::Running);
+        listed.then_some(terminal)
+    }
+
+    /// The program in the bound terminal when it is another than the thread's agent.
+    fn other_app(&self, thread: &Thread) -> Option<String> {
+        let agent = thread
+            .agent
+            .as_ref()
+            .filter(|agent| agent.instance == self.backend_instance())?;
+        match self.terminals.terminal_agent(self.bound_terminal(thread)?) {
+            Some(status) => other_program(agent, status).map(str::to_owned),
+            // The terminal is still there and no program reports in it.
+            None => Some(String::new()),
+        }
+    }
+
+    /// Has each thread pushed whose terminal now runs another program, or no longer does.
+    fn watch_other_apps(&mut self) {
+        let moved: Vec<(ThreadKey, Option<String>)> = self
+            .threads
+            .threads
+            .iter()
+            .filter_map(|(key, thread)| {
+                let now = self.other_app(thread);
+                (self.threads.other_apps.get(key) != now.as_ref()).then(|| (key.clone(), now))
+            })
+            .collect();
+        for (key, now) in moved {
+            self.thread_changed(&key);
+            self.note_other_app(key, now);
+        }
+    }
+
+    fn note_other_app(&mut self, key: ThreadKey, app: Option<String>) {
+        match app {
+            Some(app) => self.threads.other_apps.insert(key, app),
+            None => self.threads.other_apps.remove(&key),
+        };
     }
 
     fn backend_instance(&self) -> String {
@@ -251,6 +316,7 @@ impl Server {
                 key: key.clone(),
                 terminal,
                 started: status,
+                changed: false,
                 messages: batch.sends,
                 stored: Some(self.threads.store.stored(&key.0, &key.1)),
                 typing: Arc::default(),
@@ -282,7 +348,8 @@ impl Server {
         };
         match outcome {
             _ if !typing => {}
-            SendOutcome::NotTyped => {
+            // A status seen while the send was out is the change the hold would wait for.
+            SendOutcome::NotTyped if !send.changed => {
                 self.threads.held.insert(send.terminal, send.started);
             }
             _ => {
@@ -317,6 +384,8 @@ impl Server {
     fn keep_thread(&mut self, thread: Thread) {
         let key = (thread.space.clone(), thread.panel.clone());
         self.threads.store.put(&thread);
+        let other_app = self.other_app(&thread);
+        self.note_other_app(key.clone(), other_app);
         self.threads.threads.insert(key.clone(), thread);
         self.thread_changed(&key);
     }
@@ -402,6 +471,7 @@ impl Server {
         }
         self.threads.holds.remove(key);
         self.threads.unsaved.remove(key);
+        self.threads.other_apps.remove(key);
         self.threads.store.remove(&key.0, &key.1);
         self.thread_changed(key);
     }
@@ -443,11 +513,10 @@ impl Server {
         let instance = self.backend_instance();
         owed.into_iter()
             .map(|key| {
-                let thread = self
-                    .threads
-                    .threads
-                    .get(key)
-                    .map(|thread| wire_thread(thread, self.thread_hold(key, &view), &instance));
+                let thread = self.threads.threads.get(key).map(|thread| {
+                    let hold = self.thread_hold(key, &view);
+                    wire_thread(thread, hold, self.other_app(thread), &instance)
+                });
                 let push = PanelThreadPush {
                     space: key.0 .0.clone(),
                     panel: key.1.clone(),
@@ -495,6 +564,7 @@ impl Server {
         self.check_watched(conn, &key.0)?;
         self.check_shown(key)?;
         let agent = terminal
+            .clone()
             .map(|terminal| self.thread_agent(&key.0, terminal))
             .transpose()?;
         let mut thread = self.thread_or_new(key);
@@ -510,6 +580,10 @@ impl Server {
                 Some(id)
             }
         };
+        // The user's own send tries a held terminal again.
+        if let Some(terminal) = terminal {
+            self.threads.held.remove(&terminal);
+        }
         self.keep_thread(thread);
         Ok(id)
     }
@@ -525,9 +599,10 @@ impl Server {
         let thread = match action {
             ThreadAction::Send { requests, terminal } => {
                 self.check_shown(key)?;
-                let agent = self.thread_agent(&key.0, terminal)?;
+                let agent = self.thread_agent(&key.0, terminal.clone())?;
                 let mut thread = self.thread_or_new(key);
                 release(&mut thread, &requests, agent, now).map_err(refused)?;
+                self.threads.held.remove(&terminal);
                 thread
             }
             ThreadAction::Close { id } => {
@@ -637,7 +712,12 @@ fn refused(refusal: ThreadRefusal) -> Refusal {
 }
 
 /// The thread as clients see it: an agent of another backend instance isn't named.
-fn wire_thread(thread: &Thread, hold: Option<Hold>, instance: &str) -> wire::PanelThread {
+fn wire_thread(
+    thread: &Thread,
+    hold: Option<Hold>,
+    other_app: Option<String>,
+    instance: &str,
+) -> wire::PanelThread {
     wire::PanelThread {
         agent: wire_agent(thread.agent.as_ref(), instance),
         hold: hold.map(wire_hold),
@@ -646,6 +726,7 @@ fn wire_thread(thread: &Thread, hold: Option<Hold>, instance: &str) -> wire::Pan
             .iter()
             .map(|request| wire_request(request, instance))
             .collect(),
+        other_app,
     }
 }
 
@@ -773,6 +854,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hold_of_a_gone_terminal_is_forgotten() {
+        let mut rig = Rig::new().await;
+        rig.server.threads.held.insert(
+            TermId("fake:gone".to_owned()),
+            AgentStatus::new(AgentState::Idle),
+        );
+
+        rig.server.pump_threads();
+
+        assert!(rig.server.threads.held.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_send_of_a_dropped_thread_leaves_nothing_to_its_id() {
         let mut rig = Rig::new().await;
         let ticket = SendTicket(1);
@@ -780,6 +874,7 @@ mod tests {
             key: key(&rig, "dropped"),
             terminal: TermId("fake:t1".to_owned()),
             started: AgentStatus::new(AgentState::Idle),
+            changed: false,
             messages: vec![(1, 0)],
             stored: None,
             typing: Arc::default(),

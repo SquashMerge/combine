@@ -50,6 +50,8 @@ export interface PanelThread {
   agent: ThreadAgent | null;
   /** Why queued messages wait. */
   hold: HoldReason | null;
+  /** The program now in the bound terminal where it is another one (`""` if unnamed), else `null`. */
+  otherApp: string | null;
   requests: PanelRequest[];
 }
 
@@ -146,6 +148,7 @@ export function parsePanelThread(value: unknown): PanelThread {
   return {
     agent: parseAgent(r['agent'], 'panel thread.agent'),
     hold: r['hold'] === null ? null : word(HOLDS, r['hold'], 'panel thread.hold'),
+    otherApp: r['otherApp'] === null ? null : str(r['otherApp'], 'panel thread.otherApp'),
     requests: array(r['requests'], 'panel thread.requests').map(parseRequest),
   };
 }
@@ -210,9 +213,14 @@ function finishedNote(request: PanelRequest): string | null {
 /** A terminal that reports no program leaves the app's name empty. */
 export const appName = (agent: ThreadAgent | null, unnamed = 'The agent'): string => agent?.app || unnamed;
 
+/** What a row says where another program runs in the bound terminal, or `null`. */
+const runsThere = ({ otherApp }: PanelThread): string | null =>
+  otherApp === null ? null : `${otherApp || 'Another program'} runs there now`;
+
 function queuedView(thread: PanelThread): RequestView {
   const agent = appName(thread.agent);
-  switch (thread.hold) {
+  const changed = thread.hold === 'no_agent' || thread.hold === 'gone' ? null : runsThere(thread);
+  switch (changed === null ? thread.hold : 'other_program') {
     case 'no_agent':
       return view('Choose an agent', null, [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
     case 'panel_unavailable':
@@ -230,7 +238,10 @@ function queuedView(thread: PanelThread): RequestView {
         ...PROBLEM,
       });
     case 'other_program':
-      return view('Not sent', 'Another program runs in that terminal now', [SEND, CLOSE], { agentSelect: true, ...PROBLEM });
+      return view('Not sent', changed ?? 'Another program runs in that terminal now', [SEND, CLOSE], {
+        agentSelect: true,
+        ...PROBLEM,
+      });
     case 'old':
       return view('Not sent', 'Written over a day ago', [
         { action: 'send', label: thread.agent === null ? 'Send' : `Send to ${appName(thread.agent, 'the agent')}` },
@@ -246,14 +257,18 @@ function agentGone(agent: ThreadAgent | null, terminals: readonly ThreadTerminal
 
 function sentView(
   request: PanelRequest,
-  agent: ThreadAgent | null,
+  thread: PanelThread,
   terminals: readonly ThreadTerminal[],
   nowMs: number,
 ): RequestView {
+  const { agent } = thread;
   const terminal = terminals.find((entry) => entry.id === agent?.terminal);
   if (agent === null || terminal === undefined || agentGone(agent, terminals)) {
     return view('The agent is gone', null, [SEND_AGAIN, CLOSE], { agentSelect: true, ...PROBLEM });
   }
+  // The label names no program: the one sent to has left.
+  const changed = runsThere(thread);
+  if (changed !== null) return view('Sent', changed, [SEND_AGAIN, CLOSE], { agentSelect: true, ...PROBLEM });
   const working = request.phase === 'working';
   const label = working ? 'Working' : `Sent to ${appName(agent, 'the agent')}`;
   const spinner = { spinner: working, urgency: working ? URGENCY.working : URGENCY.quiet };
@@ -307,7 +322,8 @@ function onlineView(
       .reverse()
       .find((message) => message.from === 'agent' && message.kind === 'question');
     const by = question?.from === 'agent' ? question.by : null;
-    return view(`${appName(by)} asks`, question?.text ?? null, [ANSWER, CLOSE], { urgency: URGENCY.question });
+    const label = thread.otherApp === null ? `${appName(by)} asks` : 'Question';
+    return view(label, question?.text ?? null, [ANSWER, CLOSE], { urgency: URGENCY.question });
   }
   const asked = lastAsked(request);
   switch (asked?.delivery) {
@@ -315,15 +331,19 @@ function onlineView(
       return queuedView(thread);
     case 'sending':
       return view('Sending…', null, []);
-    case 'unsure':
+    case 'unsure': {
+      const changed = runsThere(thread);
       return view(
         'May not have arrived',
-        "Check the agent's terminal first: it may have been typed",
+        changed === null
+          ? "Check the agent's terminal first: it may have been typed"
+          : `${changed}. It may have been typed before.`,
         [SEND_AGAIN, CLOSE],
-        { agentSelect: thread.hold === 'gone' || agentGone(thread.agent, terminals), ...PROBLEM },
+        { agentSelect: changed !== null || thread.hold === 'gone' || agentGone(thread.agent, terminals), ...PROBLEM },
       );
+    }
     default:
-      return sentView(request, thread.agent, terminals, nowMs);
+      return sentView(request, thread, terminals, nowMs);
   }
 }
 
@@ -351,6 +371,8 @@ export interface RowChoice extends ThreadChoice {
 /** The agent picked for a panel; a `null` terminal is the entry that names none. */
 export interface ThreadChoice {
   terminal: TermId | null;
+  /** The thread's `otherApp` as the pick was made: a pick of the bound terminal stands only for it. */
+  seen: string | null;
   /** The backend instance the terminal ID was picked from: another one may reuse it. */
   instance: string | null;
 }
@@ -446,3 +468,12 @@ export interface PanelThreads<Store extends ThreadControls = ThreadControls> {
   store: Store;
   space: (space: SpaceKey) => ThreadSpace;
 }
+
+/**
+ * The name a removed panel's kept text goes by: apart from the panel's ID, which a new panel may
+ * take. A panel ID has no control character, so no panel is ever named this.
+ */
+export const removedName = (panel: string, removal: number): string => `${panel}\u0000${removal}`;
+
+/** The panel ID in a name from `removedName`, or the ID given. */
+export const panelOfName = (name: string): string => name.split('\u0000')[0]!;

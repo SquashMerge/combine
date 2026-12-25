@@ -555,6 +555,30 @@ fn a_settled_send_that_fails_late_leaves_the_resend_alone() {
 }
 
 #[test]
+fn respond_finds_the_panel_by_the_id_the_prompt_gives() {
+    let rig = rig();
+    let id = "a[b]\u{2028}c\u{202e}\"d";
+    let mut wire = rig.channel(&rig.term);
+    assert!(!create(&mut wire, note(id)).is_error);
+    let mut window = rig.window();
+    let request = window.ask(id, "why?", Some(&rig.term));
+    window.wait(id, |thread| thread.requests[0].reached);
+
+    let prompt = rig.server.control.prompts().remove(0).text;
+    let quoted = &prompt[prompt.find("(ID ").unwrap() + "(ID ".len()..];
+    let mut read = serde_json::Deserializer::from_str(quoted).into_iter::<String>();
+    respond(
+        &mut wire,
+        &read.next().unwrap().unwrap(),
+        &[request],
+        "done",
+        "ok",
+    );
+
+    window.wait(id, |thread| thread.requests[0].phase == ThreadPhase::Done);
+}
+
+#[test]
 fn respond_is_all_or_nothing() {
     let rig = rig();
     let (_window, ids) = rig.sent(1);
