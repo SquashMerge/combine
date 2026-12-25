@@ -1825,6 +1825,24 @@ describe('comments, after review', () => {
     expect(saves(app)[1]).not.toHaveProperty('id');
   });
 
+  it('with no thread, saves once the space’s threads have all been read again', async () => {
+    vi.useFakeTimers();
+    const app = mount();
+    write(app);
+    await press('Add comment');
+    await lose(app.port.threadDrafts[0]);
+    reconnect(app);
+    await press('Add comment');
+    expect(saves(app)).toHaveLength(1);
+    act(() => app.store.receive({
+      kind: 'list', hostId: 'host-1', nativeSession: '1' as DecimalU64, request: '2' as DecimalU64,
+      list: { space: '/work', panels: [], closedPanels: [], skipped: [], error: 'not read yet' },
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(THREAD_SWEEP_MS); });
+    await press('Add comment');
+    expect(saves(app)).toHaveLength(2);
+  });
+
   it('words typed after a lost save go to the draft it stored', async () => {
     const app = mount();
     write(app);

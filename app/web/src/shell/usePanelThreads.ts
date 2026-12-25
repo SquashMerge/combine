@@ -88,9 +88,10 @@ export function sendHint(): string {
 
 /**
  * A comment's call that failed: the reply may be all that was lost, and what the host did shows only
- * in the thread. `connection` is the one it was made on, `text` what it carried.
+ * in the thread. `connection` is the one it was made on, `text` what it carried, `reads` how often the
+ * space's threads had all been read by then.
  */
-type Doubt = { connection: DecimalU64; text: string; send: boolean };
+type Doubt = { connection: DecimalU64; text: string; send: boolean; reads: number };
 
 const NOT_READ = "Not saved: this panel's comments are still being read. Try again.";
 const ALREADY_SENT = "That comment was already sent. This text isn't saved.";
@@ -154,6 +155,8 @@ export class ThreadStore implements ThreadControls {
   private readonly calling = new Map<string, number>();
   /** By panel, a comment's lost call that no push has answered yet. */
   private readonly doubts = new Map<string, Doubt>();
+  /** By space, how often a watch's threads have all come. */
+  private readonly reads = new Map<string, number>();
   /** The session of each panel's thread, as last drawn. */
   private readonly sessions = new Map<string, () => ActionSession | null>();
   /** By space, the panels its newest full list named. */
@@ -377,6 +380,7 @@ export class ThreadStore implements ThreadControls {
     clearTimeout(this.sweeps.get(prefix)?.timer);
     const timer = setTimeout(() => {
       this.sweeps.delete(prefix);
+      this.reads.set(prefix, (this.reads.get(prefix) ?? 0) + 1);
       for (const [key, entry] of this.entries) {
         if (!key.startsWith(prefix) || entry.thread === null || entry.arrival > mark) continue;
         this.write(key, { ...entry, thread: null });
@@ -536,8 +540,10 @@ export class ThreadStore implements ThreadControls {
     const text = entry.drafts[COMMENT_TARGET] ?? '';
     const key = keyOf(space, panel);
     const doubt = this.doubts.get(key);
-    // On a new connection the thread is read again: until then a lost save may be stored unseen.
-    if (doubt !== undefined && doubt.connection !== expected.connectionNumber && entry.thread !== null) {
+    // On a new connection the thread is read again: until then a lost save may be stored unseen. A
+    // panel with no thread gets no push, so the space's threads having all come says it was read.
+    const reads = this.reads.get(spacePrefix(space)) ?? 0;
+    if (doubt !== undefined && doubt.connection !== expected.connectionNumber && doubt.reads === reads) {
       this.change(space, panel, () => ({ error: NOT_READ }));
       return Promise.resolve(false);
     }
@@ -581,7 +587,7 @@ export class ThreadStore implements ThreadControls {
     ).then((taken) => {
       if (taken) this.doubts.delete(key);
       else if (this.entry(space, panel).comment !== null) {
-        const lost = { connection: expected.connectionNumber, text, send: send !== undefined };
+        const lost = { connection: expected.connectionNumber, text, send: send !== undefined, reads };
         this.doubts.set(key, lost);
         this.change(space, panel, (now) => reconciled(now, now.thread, lost));
       }
