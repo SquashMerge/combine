@@ -12,7 +12,7 @@ import type { ItemAction } from '../model/terminalActions';
 import type { TrackerRow, TrackerView } from '../model/tracker';
 import { TrackerDetail } from '../panels/TrackerDetail';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
-import { type Places, hold, placeIn, placesOf, release, reveal, rowRead } from './trackerHold';
+import { type Places, type SectionBefore, hold, placeIn, placesOf, release, reveal, rowRead } from './trackerHold';
 
 /** The groups the rail shows open until the user folds them. */
 const OPEN_AT_FIRST: ReadonlySet<ItemStatus> = new Set<ItemStatus>(['waiting_on_operator', 'todo']);
@@ -39,17 +39,33 @@ export interface TrackerListProps {
   onFold: (status: ItemStatus, open: boolean) => void;
   /** What scrolls the list. */
   scroller: RefObject<HTMLElement | null>;
-  /** The user's own press made the list taller. */
-  onGrow?: () => void;
+  /** What holds the list, when it takes its height from it. */
+  section?: ListSection;
   /** Where the focus goes when the row it was in has gone and no other is next. */
   header: RefObject<HTMLElement | null>;
 }
 
+/** The section around the list: its height is kept too when the list alone changes. */
+export interface ListSection {
+  before: () => SectionBefore | null;
+  keep: (before: SectionBefore | null) => void;
+  /** The user's own press made the list taller. */
+  grow: () => void;
+  /** Where the pointer is, also after the list was away. */
+  pointer: () => { x: number; y: number } | null;
+}
+
+/** How long a press by pointer does nothing after an agent took away the row that was there: a hand that was on its way. */
+const TAKEN_MS = 400;
+
 /** What the page was like before an update. */
 interface Before {
+  section: SectionBefore | null;
   /** The control that had the focus, by its row and what it does, and its group's rows then. */
   focus: { element: Element; row: string | null; act: string | null; group: string | null; rows: string[] } | null;
   places: Places | null;
+  /** The part the pointer was on. */
+  under: string | null;
   growing: number | undefined;
 }
 
@@ -62,13 +78,15 @@ const placeAt = (target: EventTarget | null): string | null =>
 const heightOf = (list: HTMLElement, place: string | null): number | undefined =>
   [...list.querySelectorAll<HTMLElement>('[data-place]')].find((part) => part.dataset['place'] === place)?.offsetHeight;
 
-export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpace, folds, onFold, scroller, onGrow, header }: TrackerListProps) {
+export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpace, folds, onFold, scroller, section, header }: TrackerListProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
   const list = useRef<HTMLDivElement>(null);
   // The part the pointer is on, and whether the pointer is in the list at all, with its empty room.
   const pointed = useRef<string | null>(null);
   const pointing = useRef(false);
+  // When an agent last took away the row the pointer was on.
+  const taken = useRef(-Infinity);
   // Where the user's own press may change a height with the next update: the section grows with it and shows it.
   const growing = useRef<string | null>(null);
   // The item whose detail the user opened, until it is on the page.
@@ -99,11 +117,12 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   const pageNow = (): Before => {
     const element = list.current;
     const box = scroller.current;
-    if (element === null || box === null) return { focus: null, places: null, growing: undefined };
+    if (element === null || box === null) return { section: null, focus: null, places: null, under: null, growing: undefined };
     const active = document.activeElement;
     const group = active?.closest('[data-group]') ?? null;
     const wanted = wantedPlace();
     return {
+      section: section?.before() ?? null,
       focus: active === null || !element.contains(active) ? null : {
         element: active,
         row: active.closest<HTMLElement>('li[data-place]')?.dataset['place'] ?? null,
@@ -112,6 +131,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
         rows: rowsOf(group).map((row) => row.dataset['place'] ?? ''),
       },
       places: wanted === null ? null : placesOf(box, wanted, wanted === leaving.current?.row),
+      under: pointing.current && heightOf(element, pointed.current) !== undefined ? pointed.current : null,
       growing: heightOf(element, growing.current),
     };
   };
@@ -145,12 +165,15 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     refocus(element, before);
     // Once its row has gone where it was sent, the press is over.
     const sent = leaving.current;
+    if (before.under !== null && before.under !== sent?.row && heightOf(element, before.under) === undefined) taken.current = performance.now();
     const item = sent === null ? undefined : view.groups.flatMap(({ rows }) => rows).find(({ key }) => key === sent.row)?.item;
     if (sent !== null && (item === undefined || (item.status === 'done') === (sent.act === 'done'))) leaving.current = null;
     const own = growing.current;
     growing.current = null;
-    if (own !== null && heightOf(element, own) !== before.growing) {
-      onGrow?.();
+    const grows = own !== null && heightOf(element, own) !== before.growing;
+    if (grows) section?.grow();
+    else section?.keep(before.section);
+    if (grows) {
       release(box);
       reveal(box, own);
     } else if (before.places !== null) hold(box, before.places);
@@ -165,9 +188,17 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   // On what scrolls, not on the rows: when they go, the pointer rests on the room they leave.
   const leave = useRef(left);
   leave.current = left;
+  const pointer = section?.pointer;
   useEffect(() => {
     const box = scroller.current;
     if (box === null) return;
+    // The list may have come under a pointer that rests: no event says so.
+    const at = pointer?.() ?? null;
+    const found = at === null ? null : document.elementFromPoint(at.x, at.y);
+    if (found !== null && box.contains(found)) {
+      pointing.current = true;
+      pointed.current = placeAt(found);
+    }
     const over = (event: PointerEvent) => {
       pointing.current = true;
       pointed.current = placeAt(event.target);
@@ -183,23 +214,32 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
       box.removeEventListener('pointerover', over);
       box.removeEventListener('pointerleave', out);
     };
-  }, [scroller]);
+  }, [scroller, pointer]);
 
+  const grow = useRef(section);
+  grow.current = section;
   const newest = useRef(read);
   newest.current = read;
   const beforeDetail = useCallback(() => { newest.current(); }, []);
   const drawn = useCallback((place: string) => {
     if (scroller.current === null) return;
     if (opening.current !== place) {
-      const places = previous.current?.places ?? null;
-      if (places !== null) hold(scroller.current, places);
+      const before = previous.current;
+      grow.current?.keep(before?.section ?? null);
+      if (before !== null && before.places !== null) hold(scroller.current, before.places);
       return;
     }
     opening.current = null;
-    onGrow?.();
+    grow.current?.grow();
     release(scroller.current);
     reveal(scroller.current, place);
-  }, [onGrow, scroller]);
+  }, [scroller]);
+
+  /** An answer may come late: its row is shown only while the user isn't at another one. */
+  const showAnswer = (row: TrackerRow): void => {
+    const wanted = wantedPlace();
+    if (wanted === null || wanted === row.key) growing.current = row.key;
+  };
 
   const settle = (row: TrackerRow, press: Omit<Press, 'statusMs'>): void => {
     setPresses((current) => new Map(current).set(row.key, { ...press, statusMs: row.item.statusMs }));
@@ -219,7 +259,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     port.actOnItem(row.hostId, row.item.id, action, row.session).then(
       () => settle(row, { out: false, error: null }),
       (cause: unknown) => {
-        growing.current = row.key;
+        showAnswer(row);
         if (leaving.current?.row === row.key) leaving.current = null;
         settle(row, {
           out: false,
@@ -237,7 +277,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
       const now = current.get(row.key);
       if (now?.statusMs === row.item.statusMs && now.out) return current;
       if (failed === null && (now?.error ?? null) === null) return current;
-      growing.current = row.key;
+      showAnswer(row);
       return new Map(current).set(row.key, { statusMs: row.item.statusMs, out: false, error: failed });
     });
   };
@@ -247,8 +287,9 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
       ref={list}
       className="tracker-groups"
       // The second half of a double click would act on what the first one put under the pointer.
+      // Nor does a press count that was meant for a row an agent has just taken away.
       onClickCapture={(event) => {
-        if (event.detail <= 1) return;
+        if (event.detail === 0 || (event.detail === 1 && performance.now() - taken.current > TAKEN_MS)) return;
         event.preventDefault();
         event.stopPropagation();
       }}

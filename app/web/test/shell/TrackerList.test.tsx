@@ -1,14 +1,19 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostView, TrackerItem } from '../../src/model/hosts';
 import type { HoldReason } from '../../src/model/panelThreads';
 import { TrackerSection } from '../../src/shell/TrackerSection';
-import { scrollFor } from '../../src/shell/trackerHold';
+import { reveal, scrollFor } from '../../src/shell/trackerHold';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { HOST_A, HOST_B, agent, space, terminal } from '../support/snapshots';
 import { AGENT, NOW, OWNER, WIDGETS, codex, item, startOf, trackerHost } from '../support/trackerItems';
+
+vi.mock('../../src/shell/trackerHold', async (load) => {
+  const real = await load<typeof import('../../src/shell/trackerHold')>();
+  return { ...real, reveal: vi.fn(real.reveal) };
+});
 
 const DROPPED = { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } as const;
 
@@ -494,9 +499,88 @@ it('shows no terminal ID', () => {
   expect(tracker()!.outerHTML).not.toContain(AGENT);
 });
 
+describe('what the user points at stays', () => {
+  const done = (title: string) => button(title, 'Done');
+  const shown = vi.mocked(reveal);
+
+  beforeEach(() => {
+    // jsdom has no layout: a part is as high as its text is long.
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.textContent!.length;
+    });
+    shown.mockClear();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('when a detail comes to an item opened long before', async () => {
+    const { push } = mount([item(1), item(2)]);
+    click(screen.getByRole('button', { name: 'Item 1' }));
+    fireEvent.pointerOver(done('Item 2'));
+    push([item(1, { detail: 'More' }), item(2)]);
+    await screen.findByText('More');
+    expect(shown).not.toHaveBeenCalled();
+    // What the user opens now is shown.
+    push([item(1), item(2, { detail: 'Much' })]);
+    click(screen.getByRole('button', { name: 'Item 2' }));
+    await screen.findByText('Much');
+    expect(shown.mock.calls.map(([, place]) => place)).toContain(`${HOST_A}:2`);
+  });
+
+  it('when a refusal or a failed link comes late, but shows it to who is still there', async () => {
+    const { actions, pages } = mount([item(1, { links: [{ url: 'https://a.example/' }] }), item(2)]);
+    actions.defer();
+    click(done('Item 1'));
+    fireEvent.pointerOver(done('Item 2'));
+    await act(async () => actions.reject('No reply'));
+    expect(within(row('Item 1')).getByRole('alert').textContent).toBe('No reply');
+    let opened: (done: false) => void = () => {};
+    pages.openUrl = () => new Promise((answer) => { opened = answer; });
+    fireEvent.pointerOver(button('Item 1', 'a.example'));
+    click(button('Item 1', 'a.example'));
+    act(() => done('Item 2').focus());
+    await act(async () => opened(false));
+    expect(within(row('Item 1')).getByRole('alert').textContent).toContain("Couldn't open");
+    expect(shown).not.toHaveBeenCalled();
+    act(() => done('Item 2').blur());
+    click(done('Item 1'));
+    shown.mockClear();
+    await act(async () => actions.reject('No'));
+    expect(shown.mock.calls.map(([, place]) => place)).toEqual([`${HOST_A}:1`]);
+  });
+
+  it('or a press on what an agent put there in its place does nothing for a moment', async () => {
+    let at = 5_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => at);
+    const { actions, push } = mount([item(1), item(2), item(3), item(4)]);
+    fireEvent.pointerOver(done('Item 2'));
+    push([item(1), item(3), item(4)]);
+    at += 100;
+    click(done('Item 3'));
+    expect(actions.itemCalls).toEqual([]);
+    key(done('Item 4'));
+    fireEvent.pointerOver(done('Item 3'));
+    at += 301;
+    click(done('Item 3'));
+    await settle();
+    expect(actions.itemCalls.map(({ item: id }) => id)).toEqual(['4', '3']);
+    // The user's own Done is no such thing: closing several in a row works.
+    push([item(1)]);
+    push([item(1), item(5)]);
+    fireEvent.pointerOver(done('Item 1'));
+    at += 1_000;
+    click(done('Item 1'));
+    await settle();
+    push([item(5)]);
+    click(done('Item 5'));
+    expect(actions.itemCalls.at(-1)?.item).toBe('5');
+  });
+});
+
 describe('the section keeps its height while the user is in the rail', () => {
   /** Every row makes the section 50 px taller; jsdom has no layout of its own. */
-  function inRail(tracker: TrackerItem[]) {
+  function inRail(tracker: TrackerItem[], port = new MemoryTerminalActionPort()) {
     vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
       return this.style.height === '' ? this.querySelectorAll('li').length * 50 : Number.parseInt(this.style.height, 10);
     });
@@ -504,7 +588,7 @@ describe('the section keeps its height while the user is in the rail', () => {
       <nav>
         <button type="button">space</button>
         <TrackerSection
-          hosts={[trackerHost(items)]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
+          hosts={[trackerHost(items)]} port={port} openUrlPort={new MemoryOpenUrlPort()}
           onShowTerminal={vi.fn()} onShowSpace={vi.fn()} now={() => NOW}
         />
       </nav>
@@ -546,6 +630,32 @@ describe('the section keeps its height while the user is in the rail', () => {
     act(() => header().blur());
     await settle();
     expect(height()).toBe('');
+  });
+
+  it('also when a refusal makes a row of the list longer', async () => {
+    const port = new MemoryTerminalActionPort();
+    inRail([item(1), item(2)], port);
+    port.defer();
+    click(button('Item 1', 'Done'));
+    expect(height()).toBe('');
+    fireEvent.pointerOver(button('Item 2', 'Done'));
+    await act(async () => port.reject('No reply'));
+    expect(within(row('Item 1')).getByRole('alert')).toBeTruthy();
+    expect(height()).toBe('100px');
+  });
+
+  it('knows the pointer again after the list was empty', async () => {
+    const push = inRail([item(1), item(2)]);
+    const rest = new MouseEvent('pointermove', { bubbles: true, clientX: 5, clientY: 9 });
+    fireEvent.pointerOver(button('Item 2', 'Done'));
+    fireEvent(button('Item 2', 'Done'), rest);
+    push([]);
+    const under = vi.fn(() => document.querySelector('.tracker-title'));
+    document.elementFromPoint = under;
+    push([item(1), item(2)]);
+    await settle();
+    expect(under).toHaveBeenCalledWith(5, 9);
+    Reflect.deleteProperty(document, 'elementFromPoint');
   });
 
   it('but grows at once for what the user opens in it', () => {

@@ -260,6 +260,8 @@ const LIVE: Record<string, TrackerItem[]> = {
   done: few(12),
   three: few(3),
   start: [todo(1), todo(2)],
+  late: few(12),
+  lateThree: few(3),
   sent: [todo(1, { start: startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) }), todo(2)],
   detail: few(12, { detail: Array.from({ length: 8 }, (_, n) => `[Page ${n}](https://a.example/${n})`).join('\n\n') }),
 };
@@ -275,6 +277,8 @@ function live(name: string): void {
   port = {
     actOnItem: (_host, id, action) => {
       log.push(`${action.type}:${id}`);
+      // An answer over a slow line, and a refusal.
+      if (name.startsWith('late')) return new Promise((_, refuse) => { setTimeout(() => refuse(new Error('No reply from the host within 30 s, so nothing says whether it was done')), 700); });
       return new Promise((answer) => setTimeout(() => {
         set(items.map((each) => {
           if (each.id !== id) return each;

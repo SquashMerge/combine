@@ -11,7 +11,7 @@ import { type IdleSince, trackerView, waitingText } from '../model/tracker';
 import { useUnansweredTick } from '../panels/RequestThread';
 import { useNow } from '../panels/useNow';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
-import { TrackerList } from './TrackerList';
+import { type ListSection, TrackerList } from './TrackerList';
 import { type SectionBefore, freeHeight, keepHeight, rowRead, sectionBefore } from './trackerHold';
 import './tracker.css';
 
@@ -64,7 +64,8 @@ export const TrackerSection = memo(function TrackerSection({
     // The focus that moves within the rail is at its new place once the event is over.
     const left = () => queueMicrotask(() => { if (!held()) grow(); });
     const over = () => { pointerIn.current = true; };
-    const out = () => { pointerIn.current = false; left(); };
+    const moved = ({ clientX, clientY }: PointerEvent) => { pointer.current = { x: clientX, y: clientY }; };
+    const out = () => { pointerIn.current = false; pointer.current = null; left(); };
     // A double click that began in the section ends there: its first half may have put a space row under the pointer.
     let began = false;
     const clicked = (event: MouseEvent) => {
@@ -76,16 +77,31 @@ export const TrackerSection = memo(function TrackerSection({
     };
     rail.addEventListener('click', clicked, true);
     rail.addEventListener('pointerover', over);
+    rail.addEventListener('pointermove', moved);
     rail.addEventListener('pointerleave', out);
     rail.addEventListener('focusout', left);
     return () => {
       rail.removeEventListener('click', clicked, true);
       rail.removeEventListener('pointerover', over);
+      rail.removeEventListener('pointermove', moved);
       rail.removeEventListener('pointerleave', out);
       rail.removeEventListener('focusout', left);
     };
   }, [grow, held]);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  // The list's own updates, a refusal in a row say, change the height without one of this section.
+  const drawnNow = useRef(false);
+  const section = useMemo<ListSection>(() => ({
+    before: () => (place.current !== null && held() ? sectionBefore(place.current) : null),
+    keep: (before) => {
+      if (!drawnNow.current && place.current !== null && before !== null) keepHeight(place.current, before);
+    },
+    grow,
+    pointer: () => pointer.current,
+  }), [grow, held]);
   const after = (before: unknown): void => {
+    drawnNow.current = true;
+    queueMicrotask(() => { drawnNow.current = false; });
     const own = ownPress.current;
     ownPress.current = false;
     if (place.current === null) return;
@@ -95,7 +111,7 @@ export const TrackerSection = memo(function TrackerSection({
 
   return (
     <>
-      <BeforeUpdate read={() => (place.current !== null && held() ? sectionBefore(place.current) : null)} after={after} />
+      <BeforeUpdate read={section.before} after={after} />
       <div ref={place} className="tracker-place">{view.groups.length > 0 && <section className="tracker" aria-label="Tracker">
         <h2>
           <button ref={header} type="button" aria-expanded={!folded} aria-controls={id} onClick={() => { ownPress.current = true; setFolded(!folded); }}>
@@ -118,7 +134,7 @@ export const TrackerSection = memo(function TrackerSection({
             folds={folds}
             onFold={(status, open) => setFolds((current) => new Map(current).set(status, open))}
             scroller={scroller}
-            onGrow={grow}
+            section={section}
             header={header}
           />
         </div>
