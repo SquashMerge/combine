@@ -26,6 +26,8 @@ const CARD_MIN = 120;
 const SETTLE_MS = 500;
 /** How long after a press the card's next change is taken for its answer. */
 const OWN_MS = 2_000;
+/** How long after that change the card may still move from it. */
+const DRAWN_MS = 50;
 
 /** Where the card is: its room is as it was found when the card was opened, so that scrolling moves only the page. */
 interface CardPlace {
@@ -57,6 +59,33 @@ function boxAt({ text, note }: MarkdownDrawing, at: number): DOMRect | null {
 
 const linesOf = ({ first, last }: PassageRange): string => (first === last ? `line ${first}` : `lines ${first}–${last}`);
 
+/**
+ * Makes a double click one press: its second half would undo the first, or land on what is there now,
+ * select a word of it and take the focus from the box that has just opened. It lasts until the next press.
+ */
+function ignoreDoubleClick(): void {
+  const rest = (event: MouseEvent) => {
+    if (event.detail > 1) {
+      event.preventDefault();
+      event.stopPropagation();
+    } else if (event.type === 'mousedown') {
+      window.removeEventListener('mousedown', rest, true);
+      window.removeEventListener('click', rest, true);
+    }
+  };
+  window.addEventListener('mousedown', rest, true);
+  window.addEventListener('click', rest, true);
+}
+
+/** The mark an open card belongs to: that of its first comment that still has one. */
+function markOfCard<M extends { ids: readonly DecimalU64[] }>(marks: readonly M[], open: readonly DecimalU64[]): M | undefined {
+  for (const id of open) {
+    const found = marks.find(({ ids }) => ids.includes(id));
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
 export function PanelComments({ drawing, scroller, comments }: {
   drawing: MarkdownDrawing;
   scroller: RefObject<HTMLElement | null>;
@@ -65,37 +94,43 @@ export function PanelComments({ drawing, scroller, comments }: {
   const { placed, picked, editing, pick, act, off, reach } = comments;
   const layer = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
-  /** The comments whose card is open. */
+  /** The comments whose card is open: those of one mark. */
   const [open, setOpen] = useState<readonly DecimalU64[]>([]);
+  /** How often the user has opened a card. */
+  const opened = useRef(0);
   const [layout, setLayout] = useState<Layout>(EMPTY);
   const view = useRef<{ width: number; height: number } | null>(null);
   const byId = new Map(placed.map((each) => [each.card.id, each]));
-  const groups = layout.marks.map(({ top, ids }) => ({ top, on: ids.flatMap((id) => byId.get(id) ?? []) }))
+  const groups = layout.marks.map(({ top, ids }) => ({ top, ids, on: ids.flatMap((id) => byId.get(id) ?? []) }))
     .filter(({ on }) => on.length > 0);
-  const isOpen = (on: readonly PlacedPassage[]) => on.some((each) => open.includes(each.card.id));
-  const shown = groups.find(({ on }) => isOpen(on))?.on;
+  const openGroup = markOfCard(groups, open);
+  const shown = openGroup?.on;
 
-  /** Reads where everything is. It writes nothing to the page. */
-  const measure = useCallback((): Layout => {
+  /** Reads where everything is, unless the panel is hidden. It writes nothing to the page. */
+  const measure = useCallback((): Layout | null => {
     const page = layer.current?.getBoundingClientRect();
     const around = scroller.current;
-    if (page === undefined || around === null || around.clientHeight === 0) return EMPTY;
+    if (page === undefined || around === null || around.clientHeight === 0) return null;
     const found = placed.flatMap((each) => {
       const box = boxAt(drawing, each.place.start);
       return box === null ? [] : [{ each, box, top: box.top - page.top }];
     }).sort((a, b) => a.top - b.top || Number(a.each.card.id) - Number(b.each.card.id));
-    const marks: { top: number; on: typeof found }[] = [];
+    const marks: { top: number; ids: DecimalU64[]; on: typeof found }[] = [];
     for (const one of found) {
       const last = marks.at(-1);
-      if (last !== undefined && one.top - last.top < MARK) last.on.push(one);
-      else marks.push({ top: one.top, on: [one] });
+      const { id } = one.each.card;
+      if (last === undefined || one.top - last.top >= MARK) marks.push({ top: one.top, ids: [id], on: [one] });
+      else {
+        last.ids.push(id);
+        last.on.push(one);
+      }
     }
     const size = { width: around.clientWidth, height: around.clientHeight };
     const resized = view.current?.width !== size.width || view.current.height !== size.height;
     view.current = size;
-    const of = marks.find(({ on }) => on.some(({ each }) => open.includes(each.card.id)));
+    const of = markOfCard(marks, open);
     return {
-      marks: marks.map(({ top, on }) => ({ top: Math.round(top), ids: on.map(({ each }) => each.card.id) })),
+      marks: marks.map(({ top, ids }) => ({ top: Math.round(top), ids })),
       card: of === undefined || card.current === null ? null : placeCard(of.on),
     };
 
@@ -123,8 +158,13 @@ export function PanelComments({ drawing, scroller, comments }: {
 
   const settle = useRef(() => {});
   settle.current = () => {
-    const next = measure();
+    const found = measure();
+    const next = found ?? EMPTY;
     if (JSON.stringify(next) !== JSON.stringify(layout)) setLayout(next);
+    if (found === null || open.length === 0) return;
+    // What came to share the mark is in its card, and what left it isn't. A card whose mark is gone stays closed.
+    const ids = markOfCard(found.marks, open)?.ids ?? [];
+    if (ids.join() !== open.join()) setOpen(ids);
   };
   // Before the page is painted, after each thing that can move a line or a card.
   useLayoutEffect(() => settle.current());
@@ -177,16 +217,21 @@ export function PanelComments({ drawing, scroller, comments }: {
 
   /** What the open card says. A change the user didn't make can move its buttons under the pointer. */
   const said = JSON.stringify(shown?.map(({ card: each, changed }) => [each, changed]) ?? null);
-  const drawnCard = useRef({ said, open, top: layout.card?.top });
+  const drawnCard = useRef({ said, opened: 0, top: layout.card?.top });
   const movedAt = useRef(-SETTLE_MS);
   /** Until when a change is the user's own, from a button of the card. */
   const own = useRef(0);
   useLayoutEffect(() => {
     const before = drawnCard.current;
     const top = layout.card?.top;
-    if (before.open === open && shown !== undefined && Date.now() > own.current
-      && (before.said !== said || (before.top !== undefined && before.top !== top))) movedAt.current = Date.now();
-    drawnCard.current = { said, open, top };
+    if (before.opened === opened.current && shown !== undefined
+      && (before.said !== said || (before.top !== undefined && before.top !== top))) {
+      const now = Date.now();
+      if (now > own.current) movedAt.current = now;
+      // The answer to one press is one change. The next one is somebody else's.
+      else own.current = Math.min(own.current, now + DRAWN_MS);
+    }
+    drawnCard.current = { said, opened: opened.current, top };
   });
 
   // A push can take the button that has the focus, or the whole card. The browser sends no event then.
@@ -245,6 +290,7 @@ export function PanelComments({ drawing, scroller, comments }: {
   };
 
   const press = (id: DecimalU64, action: CardAction): void => {
+    ignoreDoubleClick();
     // The box or the list takes over from the card.
     if (action === 'edit' || action === 'answer' || action === 'show') setOpen([]);
     // WebKit focuses no clicked button, so the focus is nowhere.
@@ -265,8 +311,9 @@ export function PanelComments({ drawing, scroller, comments }: {
       onFocus={() => { focused.current = true; }}
       onBlur={() => { focused.current = false; }}
     >
-      {groups.map(({ top, on }) => {
-        const opened = isOpen(on);
+      {groups.map((group) => {
+        const { top, on } = group;
+        const isOpen = group === openGroup;
         const cards = on.map((each) => each.card);
         const state = cards.some(({ waiting }) => waiting) ? 'asks' : cards.some(({ finished }) => !finished) ? 'open' : 'done';
         const urgent = cards.find((each) => (state === 'asks' ? each.waiting : state === 'open' ? !each.finished : true))!;
@@ -279,18 +326,21 @@ export function PanelComments({ drawing, scroller, comments }: {
               data-comment-mark={cards.map(({ id }) => id).join(' ')}
               data-state={state}
               data-editing={cards.some(({ id }) => id === editing) ? '' : undefined}
-              aria-expanded={opened}
+              aria-expanded={isOpen}
               aria-label={`${cards.length === 1 ? 'Comment' : `${cards.length} comments`} on ${linesOf(on[0]!.place)}, ${urgent.label}`}
               onClick={(event) => {
                 event.currentTarget.focus({ preventScroll: true });
+                // A second press would take the focus from the mark again.
+                ignoreDoubleClick();
+                opened.current += 1;
                 setLayout((now) => ({ ...now, card: null }));
-                setOpen(opened ? [] : cards.map(({ id }) => id));
+                setOpen(isOpen ? [] : cards.map(({ id }) => id));
               }}
             >
               <MarkIcon state={state} />
               {cards.length > 1 && <span aria-hidden="true">{cards.length}</span>}
             </button>
-            {opened && (
+            {isOpen && (
               <div
                 ref={card}
                 className="panel-comments-card"
@@ -351,6 +401,19 @@ interface Selected {
   left: number;
 }
 
+/**
+ * Whether nothing after the page is selected. A triple click on the last block ends the selection at
+ * the start of what comes next, which is the comments' layer or, past what can't be selected, the thread.
+ */
+function endsWith(page: Element | null | undefined, { endContainer, endOffset }: Range): boolean {
+  if (page == null || page.contains(endContainer)) return page != null;
+  const after = document.createRange();
+  after.setStartAfter(page);
+  if (after.comparePoint(endContainer, endOffset) < 0) return false;
+  after.setEnd(endContainer, endOffset);
+  return after.toString() === '';
+}
+
 /** The button under the end of a selection in the document. */
 function SelectionButton({ drawing, layer, scroller, pick }: {
   drawing: MarkdownDrawing;
@@ -367,9 +430,11 @@ function SelectionButton({ drawing, layer, scroller, pick }: {
     if (pressing.current || selection === null || selection.rangeCount === 0 || selection.isCollapsed) return null;
     const range = selection.getRangeAt(0);
     const { root, text, note } = drawing;
-    if (!root.contains(range.startContainer) || !root.contains(range.endContainer) || note === null) return null;
+    if (!root.contains(range.startContainer) || note === null) return null;
+    const past = !root.contains(range.endContainer);
+    if (past && !endsWith(layer.current?.parentElement, range)) return null;
     const [start, end] = trimmed(note.text, offsetOf(text, range.startContainer, range.startOffset),
-      offsetOf(text, range.endContainer, range.endOffset));
+      past ? note.text.length : offsetOf(text, range.endContainer, range.endOffset));
     const page = layer.current?.getBoundingClientRect();
     if (start >= end || page === undefined) return null;
     const at = boxAt(drawing, end - 1);
@@ -415,6 +480,21 @@ function SelectionButton({ drawing, layer, scroller, pick }: {
     return () => resized.disconnect();
   }, [drawing.root, scroller, update]);
 
+  // With Shift the user extends the selection, to text that can lie under the button.
+  const [extending, setExtending] = useState(false);
+  useEffect(() => {
+    const shift = (event: globalThis.KeyboardEvent) => setExtending(event.shiftKey);
+    const none = () => setExtending(false);
+    window.addEventListener('keydown', shift, true);
+    window.addEventListener('keyup', shift, true);
+    window.addEventListener('blur', none);
+    return () => {
+      window.removeEventListener('keydown', shift, true);
+      window.removeEventListener('keyup', shift, true);
+      window.removeEventListener('blur', none);
+    };
+  }, []);
+
   // Kept inside the view, which the last line's end can be at the edge of.
   const [size, setSize] = useState({ width: 0, height: 0, pageWidth: 0, pageHeight: 0 });
   useLayoutEffect(() => {
@@ -431,14 +511,15 @@ function SelectionButton({ drawing, layer, scroller, pick }: {
       ref={button}
       type="button"
       className="panel-comments-add"
+      data-away={extending ? '' : undefined}
       style={{
         top: Math.max(0, Math.min(selected.top, size.pageHeight - size.height)),
         left: Math.max(0, Math.min(selected.left - size.width, size.pageWidth - size.width)),
       }}
       // The selection stays, and the focus where it is.
       onMouseDown={(event) => event.preventDefault()}
-      onClick={(event) => {
-        if (event.detail > 1) return;
+      onClick={() => {
+        ignoreDoubleClick();
         pick(selected.start, selected.end, 'pointer');
         document.getSelection()?.removeAllRanges();
         setSelected(null);

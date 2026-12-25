@@ -12,13 +12,16 @@
   pointer-events: auto;
 }
 
-/* The marks have a margin of their own. It is there without marks too, so that one moves no text. */
+/*
+ * The marks have a margin of their own. It is there without marks too, so that one moves no text. Its
+ * outer 16 px are the overlay scrollbar's, which lies there while the user scrolls and takes the click.
+ */
 .view-panel-page[data-comments] {
-  padding-right: 32px;
+  padding-right: 48px;
 }
 
 .panel-comments-mark {
-  right: 0;
+  right: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -50,10 +53,10 @@
 }
 
 .panel-comments-card {
-  right: 32px;
+  right: 48px;
   z-index: 1;
   box-sizing: border-box;
-  width: min(460px, 100% - 32px);
+  width: min(460px, 100% - 48px);
   overflow: auto;
   overscroll-behavior: contain;
   background: var(--raised);
@@ -83,6 +86,12 @@
   z-index: 2;
   background: var(--raised);
   border-color: var(--lavender);
+}
+
+.panel-comments-add[data-away]:not(:focus) {
+  /* The Tab key still finds it. */
+  clip-path: inset(50%);
+  pointer-events: none;
 }
 
 /* A comment's passage, under what find marks. Muted text and code would be too faint in their own colours. */

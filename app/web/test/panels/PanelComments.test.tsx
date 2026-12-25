@@ -73,6 +73,8 @@ beforeEach(() => {
   };
 });
 afterEach(() => {
+  // The next press, which ends what is left of the last one.
+  fireEvent.mouseDown(document.body, { detail: 1 });
   act(() => { document.getSelection()?.removeAllRanges(); });
   cleanup();
   keepMarkdownPlaces(HOST, '/work', new Set());
@@ -170,6 +172,51 @@ describe('18, 20: the button on a selection', () => {
     select(text('One'), 4, text('One'), 7);
     act(() => { document.getSelection()!.removeAllRanges(); document.dispatchEvent(new Event('selectionchange')); });
     expect(add()).toBeNull();
+  });
+
+  it('is there for a selection that a triple click ends after the document, in the comments’ layer', async () => {
+    const app = await mount();
+    for (const end of ['.panel-comments', '.view-panel-page']) {
+      select(text('Filler 15.'), 0, document.querySelector(end)!, end === '.panel-comments' ? 0 : 1);
+      click(add()!);
+      expect(app.entry().comment!.anchor).toMatchObject({ text: 'Filler 15.', after: '' });
+      act(() => { document.getSelection()!.removeAllRanges(); });
+    }
+    // Past marks, which can't be selected, it ends at the first character of the thread.
+    const thread = document.createElement('p');
+    thread.textContent = 'Working';
+    document.body.append(thread);
+    select(text('Filler 15.'), 0, thread.firstChild!, 0);
+    expect(add()).not.toBeNull();
+    select(text('Filler 15.'), 0, thread.firstChild!, 1);
+    expect(add()).toBeNull();
+    thread.remove();
+  });
+
+  it('is away while Shift is held, unless it has the focus, as the selection may go on under it', async () => {
+    await mount();
+    select(text('One'), 4, text('One'), 7);
+    fireEvent.keyDown(document.body, { key: 'Shift', shiftKey: true });
+    expect(add()!.hasAttribute('data-away')).toBe(true);
+    fireEvent.keyUp(document.body, { key: 'Shift', shiftKey: false });
+    expect(add()!.hasAttribute('data-away')).toBe(false);
+  });
+
+  it('acts once for a double click, whose second half reaches nothing', async () => {
+    const app = await mount();
+    select(text('One'), 4, text('One'), 7);
+    click(add()!);
+    expect(app.entry().open).toBe(true);
+    const reached = vi.fn();
+    document.body.addEventListener('mousedown', reached);
+    // It is on the text that was under the button.
+    expect(fireEvent.mouseDown(block('Four'), { detail: 2 })).toBe(false);
+    expect(fireEvent.click(block('Four'), { detail: 2 })).toBe(false);
+    expect(reached).not.toHaveBeenCalled();
+    // A new press is one again, and so is a double click after it.
+    expect(fireEvent.mouseDown(block('Four'), { detail: 1 })).toBe(true);
+    expect(fireEvent.mouseDown(block('Four'), { detail: 2 })).toBe(true);
+    document.body.removeEventListener('mousedown', reached);
   });
 
   it('waits until the pointer is up', async () => {
@@ -340,6 +387,86 @@ describe('23: the card', () => {
     click(marks()[1]!);
     expect(card()!.textContent).toContain('Comment 2');
     click(marks()[1]!);
+    expect(card()).toBeNull();
+  });
+
+  it('stays open for a double click on its mark, and one on Answer leaves the box its focus', async () => {
+    const app = await one();
+    fireEvent.mouseDown(marks()[0]!, { detail: 1 });
+    click(marks()[0]!);
+    expect(fireEvent.mouseDown(marks()[0]!, { detail: 2 })).toBe(false);
+    click(marks()[0]!, 2);
+    expect([card() !== null, document.activeElement]).toEqual([true, marks()[0]]);
+    fireEvent.mouseDown(card()!, { detail: 1 });
+    click(within(card()!).getByRole('button', { name: 'Answer' }));
+    expect([app.entry().open, card()]).toEqual([true, null]);
+    expect(fireEvent.mouseDown(block('Seven'), { detail: 2 })).toBe(false);
+  });
+
+  it('is one card when its comments get marks of their own, and doesn’t come back once its mark has gone', async () => {
+    const app = await mount();
+    await app.push([sent('1', 'working', await on(TEXT, 'One')), sent('2', 'working', await on(TEXT, 'three.'))]);
+    click(marks()[0]!);
+    expect(card()!.querySelectorAll('[data-comment]')).toHaveLength(2);
+    await app.revise(TEXT.replace('One two three.', 'One two\n\nthree.'));
+    expect(marks().map((mark) => mark.getAttribute('aria-expanded'))).toEqual(['true', 'false']);
+    expect([...document.querySelectorAll('.panel-comments-card [data-comment]')].map((each) => (each as HTMLElement).dataset.comment)).toEqual(['1']);
+    // Together again, both are in it.
+    await app.revise(TEXT);
+    expect(card()!.querySelectorAll('[data-comment]')).toHaveLength(2);
+    await app.revise('# Other\n\nNothing of it.');
+    expect(card()).toBeNull();
+    await app.revise(TEXT);
+    expect([marks().length, card()]).toEqual([1, null]);
+  });
+
+  it('takes no click after a comment came to share its mark', async () => {
+    const app = await one();
+    click(marks()[0]!);
+    await app.push([sent('1', 'waiting', await on(TEXT, 'Four'), agent('question', 'Which?')), sent('3', 'working', await on(TEXT, 'five'))]);
+    expect(card()!.querySelectorAll('[data-comment]')).toHaveLength(2);
+    click(within(card()!).getAllByRole('button', { name: 'Drop request' })[0]!);
+    expect(app.port.threadActions).toHaveLength(0);
+  });
+
+  it('takes a click at once after the change its own press made, and not after the next one', async () => {
+    const app = await one();
+    const clock = vi.spyOn(Date, 'now');
+    clock.mockReturnValue(1_000_000);
+    const at = await Promise.all(['Four', 'five', 'six.'].map((words) => on(TEXT, words)));
+    const push = (ids: number[], first = 'Which?') => app.push(ids.map((id) => sent(String(id), 'waiting', at[id - 1]!, agent('question', id === 1 ? first : 'So?'))));
+    const drop = () => click(within(card()!).getAllByRole('button', { name: 'Drop request' }).at(-1)!);
+    const dropped = () => app.port.threadActions.map(({ action }) => ('id' in action ? action.id : null));
+    const answered = async () => { await act(async () => { app.port.threadActions.at(-1)!.resolve(); }); };
+    await push([1, 2, 3]);
+    click(marks()[0]!);
+    drop();
+    await push([1, 2]);
+    await answered();
+    drop();
+    expect(dropped()).toEqual(['3', '2']);
+    // The press's own change, and within its two seconds an answer to the other comment.
+    await push([1]);
+    await answered();
+    clock.mockReturnValue(1_000_300);
+    await push([1], 'Which one of these?');
+    drop();
+    expect(dropped()).toEqual(['3', '2']);
+    clock.mockReturnValue(1_001_000);
+    drop();
+    expect(dropped()).toEqual(['3', '2', '1']);
+  });
+
+  it('leaves Escape to an open dialog', async () => {
+    await one();
+    click(marks()[0]!);
+    marks()[0]!.blur();
+    const dialog = document.body.appendChild(document.createElement('div'));
+    dialog.setAttribute('role', 'dialog');
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(card()).not.toBeNull();
+    dialog.remove();
+    fireEvent.keyDown(document.body, { key: 'Escape' });
     expect(card()).toBeNull();
   });
 

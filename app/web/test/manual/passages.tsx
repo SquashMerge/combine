@@ -10,6 +10,7 @@ import { resolveLook } from '../../src/model/look';
 import type { CommentAnchor, PanelDraft, PanelRequest, PanelThread, PassageAnchor, ThreadMessage, ThreadSpace } from '../../src/model/panelThreads';
 import { passageAt } from '../../src/model/passage';
 import { MarkdownDrawing } from '../../src/panels/drawing';
+import { rangeOf } from '../../src/panels/findInText';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
 import { ViewPanel } from '../../src/panels/ViewPanel';
 import { renderSource } from '../../src/renderers/lazy';
@@ -149,7 +150,6 @@ async function select(first: string, last = first): Promise<void> {
   const drawing = new MarkdownDrawing(panel().querySelector('.combine-markdown')!, [], null, '');
   const { plain } = drawing.text;
   const from = plain.indexOf(first);
-  const { rangeOf } = await import('../../src/panels/findInText');
   const range = rangeOf(drawing.text, from, plain.indexOf(last, from) + last.length);
   document.getSelection()!.setBaseAndExtent(range.startContainer, range.startOffset, range.endContainer, range.endOffset);
   await wait(50);
@@ -298,15 +298,20 @@ async function run(): Promise<void> {
   key('Escape');
 
   // A wide table scrolls the document sideways, and the marks stay in view.
-  const wide = `| a | b |\n| - | - |\n| ${'x'.repeat(10)} | \`${'y'.repeat(300)}\` |\n\nEnd.`;
+  const row = (cell: string) => `|${`${cell}|`.repeat(60)}\n`;
+  const wide = `${row('head')}${row('-')}${row('cell')}\nEnd.`;
   await show(wide);
-  await push([sent('1', 'working', await on(wide, 'xxxxxxxxxx'), 'Why?')]);
+  await push([sent('1', 'working', await on(wide, 'End.'), 'Why?')]);
   const sideways = panel().scrollWidth;
   panel().scrollLeft = 300;
   await wait(50);
   await frame();
-  check('marks stay at the edge of a document scrolled sideways', Math.abs(box(marks()[0]!).right - box(panel()).left - 8 - panel().clientWidth + 8) < 12
-    && panel().scrollWidth === sideways, [box(marks()[0]!).right, box(panel()).right, panel().scrollLeft, panel().scrollWidth - sideways]);
+  const inset = box(panel()).right - box(marks()[0]!).right;
+  check('marks stay at the edge of a document scrolled sideways', panel().scrollLeft === 300 && Math.abs(inset - 16) <= 1 && panel().scrollWidth === sideways,
+    [inset, panel().scrollLeft, panel().scrollWidth - sideways]);
+  await press(marks()[0]!);
+  check('and so does a card', box(card()!).right <= box(marks()[0]!).left && box(card()!).left >= box(panel()).left, box(card()!).toJSON());
+  key('Escape');
 
   // As large as a file may be, with 50 comments.
   const big = Array.from({ length: 6_000 }, (_, i) => `Paragraph ${i}. ${'Lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(3)}`).join('\n\n');
@@ -328,7 +333,22 @@ if (QUERY.has('light')) {
     settings: { ...SETTINGS_DEFAULTS, version: 1, theme: 'paper' }, herdr: null, systemDark: false, isFontAvailable: () => true,
   }));
 }
-if (scene === null) {
+if (QUERY.has('live')) {
+  // For real mouse and wheel events, which only a program outside the page can send.
+  document.getElementById('result')!.style.display = 'none';
+  Object.assign(window, { live: {
+    PLAN, LONG, on, push, sent, draft, agent, comments, find, show, marks, card, panel,
+    async set(next: number) { height = next; draw(); await frame(); },
+    /** The middle of the first or the last character of some drawn text. */
+    at(words: string, end = false): string {
+      const drawing = new MarkdownDrawing(panel().querySelector('.combine-markdown')!, [], null, '');
+      const from = drawing.text.plain.indexOf(words) + (end ? words.length - 1 : 0);
+      const { left, width, top, height: high } = box(rangeOf(drawing.text, from, from + 1));
+      return `${left + width / 2},${top + high / 2}`;
+    },
+  } });
+  void show(PLAN).then(() => { document.body.dataset.ready = 'true'; });
+} else if (scene === null) {
   run().catch((cause: unknown) => errors.push(String(cause instanceof Error ? cause.stack : cause)))
     .finally(() => { document.getElementById('result')!.textContent = JSON.stringify({ checks, errors }, null, 1); });
 } else void picture(scene).then(() => { document.body.dataset.ready = 'true'; });
