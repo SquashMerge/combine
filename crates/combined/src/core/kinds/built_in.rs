@@ -10,7 +10,8 @@ use crate::model::KindId;
 pub const BUILT_IN_KIND_MAJOR: u32 = 1;
 
 /// Each built-in kind's file name, without `.json`, and its text.
-pub const BUILT_IN_KINDS: [(&str, &str); 6] = [
+pub const BUILT_IN_KINDS: [(&str, &str); 7] = [
+    ("branch-review", include_str!("branch-review.json")),
     ("checks", include_str!("checks.json")),
     ("diff", include_str!("diff.json")),
     ("issue-detail", include_str!("issue-detail.json")),

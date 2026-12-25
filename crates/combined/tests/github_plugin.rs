@@ -75,6 +75,7 @@ const DIFF: PrFill = PrFill {
     output: OutputFormat::Text,
 };
 const REVIEW_SOURCE: &str = "github-pr-review";
+const BRANCH_SOURCE: &str = "github-branch-pr";
 const PR_FILLS: [PrFill; 3] = [PR_DETAIL, CHECKS, DIFF];
 const G1_README: &str = include_str!("fixtures/github-g1/README.md");
 const ISSUES: List = List {
@@ -267,7 +268,7 @@ fn github_allowlist_preserves_g1_and_resolves_the_detail_entry() {
     }
     assert_eq!(old.entries().len(), 14);
     assert_eq!(found.len(), 14);
-    assert_eq!(settings.entries().len(), 19);
+    assert_eq!(settings.entries().len(), 20);
     found.insert(DETAIL_SOURCE.to_owned());
     found.insert(REVIEW_SOURCE.to_owned());
     let detail = settings.entry(DETAIL_SOURCE).unwrap();
@@ -318,6 +319,12 @@ fn github_allowlist_preserves_g1_and_resolves_the_detail_entry() {
             assert!(entry.resolve(Some(&args.to_string())).is_err(), "{args}");
         }
     }
+    let branch = settings.entry(BRANCH_SOURCE).unwrap();
+    assert_eq!(
+        branch.resolve(Some("{}")).unwrap(),
+        ["pr", "status", "--json", "number,url,state"]
+    );
+    found.insert(BRANCH_SOURCE.to_owned());
     assert_eq!(
         found,
         manifest(&plugin_files())
@@ -523,6 +530,7 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
             .collect::<Vec<_>>(),
         [
             "action-runs",
+            "branch-review",
             "checks",
             "diff",
             DETAIL_PANEL,
@@ -2433,6 +2441,7 @@ async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_mani
         expected.capabilities.retain(|label| {
             label != DETAIL_SOURCE
                 && label != REVIEW_SOURCE
+                && label != BRANCH_SOURCE
                 && !PR_FILLS.iter().any(|fill| label == fill.source)
         });
         assert_eq!(previous, expected, "{panel}");
@@ -6257,4 +6266,100 @@ async fn no_review_costs_the_diff_or_the_details() {
     }
     println!("{clean} clean, {kept} odd ones kept, {lost} left out");
     assert!(clean > 0 && kept > 0 && lost > 0);
+}
+
+/// `gh pr status` for a branch whose pull request is in `state`.
+fn branch_pull(state: &str) -> CliAnswer {
+    let current = json!({"number": 42, "url": PR_URL, "state": state});
+    gh_json(
+        "github-branch-pr",
+        &json!({"currentBranch": current, "createdBy": []}),
+    )
+}
+
+impl Fixture {
+    async fn branch_review(
+        &self,
+        answer: CliAnswer,
+        reviews: impl IntoIterator<Item = CliAnswer>,
+    ) -> Executed {
+        self.sources.reviews.lock().unwrap().extend(reviews);
+        self.sources.review_calls.lock().unwrap().clear();
+        let result = self
+            .run_resolved_panel("branch-review", json!({}), None, None, answer)
+            .await
+            .unwrap();
+        self.sources.reviews.lock().unwrap().clear();
+        result
+    }
+}
+
+#[tokio::test]
+async fn branch_reviews_are_the_threads_of_the_branchs_open_pull_request() {
+    let fixture = Fixture::new();
+    let result = fixture
+        .branch_review(
+            branch_pull("OPEN"),
+            [threads_answer(
+                2,
+                vec![thread(1, "src/a.rs", 1, "Why?"), thread(2, "b", 2, "No.")],
+            )],
+        )
+        .await;
+    assert_eq!(result.calls, [(BRANCH_SOURCE.to_owned(), Some(json!({})))]);
+    assert_eq!(
+        fixture.review_calls(),
+        [
+            json!({"owner": "owner=acme", "name": "name=space-repo", "number": "number=42",
+            "threads": "threads=100", "reviews": "reviews=0"})
+        ]
+    );
+    let valid = result.valid();
+    assert_eq!(valid.outcome(), ResultOutcome::Complete);
+    let files: Vec<_> = valid
+        .records
+        .iter()
+        .map(|record| (&record["path"], &record["patch"], thread_ids(record)))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            (&json!("src/a.rs"), &json!(""), vec!["T_1"]),
+            (&json!("b"), &json!(""), vec!["T_2"]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_branch_without_an_open_pull_request_asks_for_no_threads() {
+    let fixture = Fixture::new();
+    let none = gh_json(
+        "github-branch-pr",
+        &json!({"currentBranch": null, "createdBy": []}),
+    );
+    for answer in [none, branch_pull("MERGED"), branch_pull("CLOSED")] {
+        let result = fixture.branch_review(answer, []).await;
+        assert!(result.valid().records.is_empty());
+        assert!(result.valid().errors.is_empty());
+        assert!(fixture.review_calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn branch_reviews_say_what_they_could_not_read() {
+    let fixture = Fixture::new();
+    let result = fixture.branch_review(CliAnswer::denied(), []).await;
+    assert!(
+        matches!(result.report, RunReport::Failed(_)),
+        "{:?}",
+        result.report
+    );
+    assert!(fixture.review_calls().is_empty());
+
+    let result = fixture
+        .branch_review(branch_pull("OPEN"), [CliAnswer::denied()])
+        .await;
+    let envelope = result.envelope();
+    assert_eq!(envelope["errors"][0]["source"], REVIEW_SOURCE);
+    assert_eq!(envelope["errors"][0]["message"], NEEDS_REVIEW_SOURCE);
 }

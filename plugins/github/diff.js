@@ -4,12 +4,14 @@ const TYPE = "combine/diff@1";
 const SOURCE = "github-pr-diff";
 const SITE = "github.com";
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$/;
+const PULL_URL = /^https:\/\/([A-Za-z.]+)\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)$/;
 const HEADER = "diff --git ";
 const PATCH_BYTES = 196608;
 const RECORD_BYTES = 262144;
 const RESULT_BYTES = 983040;
 const MAX_FILES = 1000;
 const THREADS_SOURCE = "github-pr-review";
+const BRANCH_SOURCE = "github-branch-pr";
 // A file's threads take at most this, and never more than its record leaves beside the patch.
 const THREADS_BYTES = 60000;
 const THREADS_KEY_BYTES = ',"threads":'.length;
@@ -37,6 +39,8 @@ const MORE_BYTES = compactBytes(pageOf([], ANY_CURSOR));
 
 export default async function load(ctx) {
   const started = Date.now();
+  // This loader also fills `branch-review`, whose kind has no paging, so its ctx has no page.
+  if (!("page" in ctx)) return branchReview(ctx, started);
   const selected = selectionOf(ctx);
   if (selected === null) return pageOf([], null);
   const { scope, id } = selected;
@@ -76,6 +80,32 @@ export default async function load(ctx) {
   } catch (error) {
     for (const record of page.records) delete record.threads;
     return fitted(page, [], [threadsFailure(error)]);
+  }
+}
+
+// The review threads of the open pull request of the branch checked out in the space's folder:
+// records for the files with threads, without their patches. `gh` finds the pull request. The
+// kind has no paging, so the result has no page.
+async function branchReview(ctx, started) {
+  let pull;
+  try {
+    pull = object(await ctx.cli.run(BRANCH_SOURCE, {})).currentBranch ?? null;
+  } catch (error) {
+    if (error?.name !== "SourceError" || error.code === "not_approved") throw error;
+    const { code, message } = problemOf(error, "gh couldn't find the branch's pull request");
+    return ok(TYPE, [], { errors: [{ source: BRANCH_SOURCE, code, message }] });
+  }
+  try {
+    if (pull === null || object(pull).state !== "OPEN") return ok(TYPE, []);
+    const match = PULL_URL.exec(string(pull.url));
+    requireDiff(match !== null && asciiEquals(match[1], SITE) && SCOPE.test(match[2]));
+    const connection = await reviewOf(ctx, match[2].toLowerCase(), match[3], started);
+    const files = { records: [], sizes: [], paths: new Set(), moved: new Map(), first: 0, next: null };
+    const result = ok(TYPE, withThreads(files, threadsOf(connection, () => {}), () => {}).records);
+    requireDiff(ctx.check(result) === null);
+    return result;
+  } catch (error) {
+    return ok(TYPE, [], { errors: [threadsFailure(error)] });
   }
 }
 
@@ -539,7 +569,7 @@ function isTooLarge(error) {
 }
 
 function isSelected(url, scope, id) {
-  const match = /^https:\/\/([A-Za-z.]+)\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)$/.exec(string(url));
+  const match = PULL_URL.exec(string(url));
   return match !== null && asciiEquals(match[1], SITE) && match[2].toLowerCase() === scope && match[3] === id;
 }
 

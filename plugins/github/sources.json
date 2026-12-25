@@ -542,6 +542,20 @@
       "output": "json",
       "timeout_ms": 4000,
       "ttl_ms": 0
+    },
+    {
+      "label": "github-branch-pr",
+      "program": "gh",
+      "args": [
+        "pr",
+        "status",
+        "--json",
+        "number,url,state"
+      ],
+      "slots": {},
+      "output": "json",
+      "timeout_ms": 4000,
+      "ttl_ms": 0
     }
   ],
   "mcp": []
