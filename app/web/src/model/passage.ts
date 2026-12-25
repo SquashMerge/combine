@@ -172,7 +172,9 @@ function wordsAt(anchor: PassageAnchor, { text: all }: DrawnNote): number | unde
   const right = cut ? text : text + after;
   const both = single(between(anchor, all));
   if (both !== undefined) {
-    return only.both && (only.before || !once(all, left)) && (only.after || !once(all, right)) ? both : undefined;
+    // No neighbour is an end of the document, which no other place shares.
+    return only.both && (before === '' || only.before || !once(all, left))
+      && (cut || after === '' || only.after || !once(all, right)) ? both : undefined;
   }
   if (only.text || !once(all, text)) {
     const byBefore = only.before && tells(before) ? single(places(all, left)) : undefined;
@@ -185,12 +187,16 @@ function wordsAt(anchor: PassageAnchor, { text: all }: DrawnNote): number | unde
 }
 
 /** Where a passage kept only by its start ends: at what stood after it, else as many lines on as it had. */
-function cutRange({ start, end, text, after }: PassageAnchor, note: DrawnNote, at: number): PassageRange {
+function cutRange({ start, end, text, after, only }: PassageAnchor, note: DrawnNote, at: number): PassageRange {
   const from = at + text.length;
   // A short one was all there was up to the document's end.
   const next = tells(after) ? note.text.indexOf(after, from)
     : note.text.endsWith(after) ? note.text.length - after.length : -1;
-  if (next >= from && next - from <= CUT_MAX_CHARACTERS) return rangeAt(note, at, next);
+  if (next >= from && next - from <= CUT_MAX_CHARACTERS) {
+    const to = rangeAt(note, at, next);
+    // One that stood elsewhere too can be another passage's now, and text can be new at the document's end.
+    if ((only.gap && once(note.text, after)) || to.last - to.first === end - start) return to;
+  }
   const range = rangeAt(note, at, from);
   const bottom = note.blocks.at(-1)?.last ?? range.last;
   return { ...range, last: Math.max(range.last, Math.min(range.first + end - start, bottom)) };
@@ -218,7 +224,8 @@ function gapOf({ before, after }: Pick<PassageAnchor, 'before' | 'after'>, text:
 /** What stands between the neighbours of a passage that isn't there any more. */
 function rewritten(anchor: PassageAnchor, note: DrawnNote): PassageRange | undefined {
   const { text } = note;
-  const gap = gapOf(anchor, text);
+  // Rows with the same text around each look alike: with this one removed, the next would be its place.
+  const gap = anchor.only.gap ? gapOf(anchor, text) : undefined;
   // The old words between them are another passage's: this one's place would have been found.
   if (gap === undefined || text.slice(...gap).includes(anchor.text)) return undefined;
   const [start, end] = trimmed(text, ...gap);

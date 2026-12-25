@@ -230,8 +230,53 @@ describe('12a: steps that end alike', () => {
   });
 });
 
+describe('14a: rows and sections with the same text around each', () => {
+  const doc = (...blocks: string[]) => note(blocks.join('\n\n'));
+  const [top, bottom] = ['The owner checks each of these before the release goes out to all.', 'Tell the team in the channel once it is done and nothing is open.'];
+  const section = (words: string) => [top, words, bottom];
+
+  it('one that was removed is not the next one, rewritten', async () => {
+    const drawn = await doc('Top.', ...section('Alpha runs.'), ...section('Beta runs.'));
+    const anchor = on(drawn, 'Alpha runs.');
+    expect(anchor.only).toEqual({ text: true, before: true, after: true, both: true, gap: false });
+    expect(where(anchor, drawn)).toBe('found 5-5 "Alpha runs."');
+    expect(where(anchor, await doc('Top.', ...section('Beta runs.')))).toBe('lost');
+    expect(where(anchor, await doc('Top.', ...section('Alpha stops.'), ...section('Beta runs.')))).toBe('lost');
+    // The words themselves are still proof.
+    expect(where(anchor, await doc('Top.', ...section('Beta runs.'), ...section('Alpha runs.')))).toBe('found 11-11 "Alpha runs."');
+  });
+
+  it('nor one with the same words', async () => {
+    const anchor = on(await doc(...section('It runs.'), ...section('It runs.')), 'It runs.', 'It runs.', 0);
+    expect(where(anchor, await doc(...section('It stops.')))).toBe('lost');
+  });
+
+  it('a row of a table, whose other cells every row has', async () => {
+    const same = 'checked by the owner in the week before the release goes out';
+    const table = (...names: string[]) => note(`| Who | What | When |\n| - | - | - |\n${names.map((name) => `| ${same} | ${name} | ${same} |`).join('\n')}`);
+    const anchor = on(await table('alpha', 'beta', 'gamma'), 'beta');
+    expect(where(anchor, await table('alpha', 'beta'))).toBe('found 4-4 "beta"');
+    expect(where(anchor, await table('gamma'))).toBe('lost');
+    expect(where(anchor, await table('alpha', 'gamma'))).toBe('lost');
+  });
+});
+
 describe('12b: at the start or the end of the document', () => {
   const doc = (...blocks: string[]) => note(blocks.join('\n\n'));
+
+  it('one there stays when the same words elsewhere are removed', async () => {
+    const LONG = 'The very same words stand between the two of them, and they are more than sixty characters.';
+    const twice = await doc('Retry', LONG, 'Retry');
+    const [first, last] = [on(twice, 'Retry'), on(twice, 'Retry', 'Retry', 1)];
+    expect(where(first, await doc('Retry', LONG))).toBe('found 1-1 "Retry"');
+    expect(where(last, await doc(LONG, 'Retry'))).toBe('found 3-3 "Retry"');
+    // It is the one that was removed.
+    expect(where(first, await doc(LONG, 'Retry'))).toBe('lost');
+    expect(where(last, await doc('Retry', LONG))).toBe('lost');
+    // A neighbour they share is still no proof.
+    const alike = await doc('Retry', LONG, 'Retry', LONG);
+    expect(where(on(alike, 'Retry'), await doc('Retry', LONG))).toBe('lost');
+  });
 
   it('the end counts as a neighbour only where the document ends', async () => {
     const drawn = await doc('We wait.', 'Hm.', 'We wait.');
@@ -315,7 +360,23 @@ describe('15: every match is exact', () => {
     // It is never looked for between its neighbours.
     expect(lines(placePassage(anchor, await doc(['rewritten'], NEXT)))).toBe('lost');
     const last = on(await doc(items()), 'item 0', 'item 59');
-    expect([last.after, lines(placePassage(last, await doc(inside)))]).toEqual(['', ['found', 3, 125]]);
+    expect([last.after, lines(placePassage(last, await doc(items())))]).toEqual(['', ['found', 3, 121]]);
+    // At the document's end it isn't known whether the new lines are inside it.
+    expect(lines(placePassage(last, await doc(inside)))).toEqual(['found', 3, 121]);
+    expect(lines(placePassage(last, await doc(items(), NEXT, 'More.')))).toEqual(['found', 3, 121]);
+  });
+
+  it('nor does one kept only by its start end at a text that stood elsewhere too', async () => {
+    const LONG = 'The very same words follow the list and stand further down, more than sixty characters.';
+    const items = Array.from({ length: 60 }, (_, i) => `item ${i}`);
+    const doc = (...after: string[]) => note([NEAR, ...items, ...after].join('\n\n'));
+    const lines = (place: ReturnType<typeof placePassage>) => ('first' in place ? [place.at, place.first, place.last] : place.at);
+    const drawn = await doc(LONG, 'Between.', 'More.', LONG);
+    const anchor = on(drawn, 'item 0', 'item 59');
+    expect([anchor.only.gap, lines(placePassage(anchor, drawn))]).toEqual([false, ['found', 3, 121]]);
+    // Untouched, it is known up to its end.
+    expect(placePassage(anchor, drawn)).toMatchObject({ end: drawn.text.indexOf('item 59') + 7 });
+    expect(lines(placePassage(anchor, await doc('Another.', 'Between.', 'More.', LONG)))).toEqual(['found', 3, 121]);
   });
 });
 
