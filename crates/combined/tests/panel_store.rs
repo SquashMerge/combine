@@ -3098,6 +3098,38 @@ fn a_scratch_panel_that_ends_as_its_space_is_read_again_gives_way() {
     }
 }
 
+/// Files written again after the removal deleted them, before its report is applied. The change
+/// still waits to settle then, or it has settled and its read waits for the removal.
+#[test]
+fn files_written_again_during_a_removal_are_read() {
+    for settled in [false, true] {
+        let mut rig = Rig::new();
+        rig.saved("x", "one");
+        rig.store.remove(&space(), "x", rig.t()).unwrap();
+        let (ticket, ..) = deletes(&rig.fx()).remove(0);
+        for file in ["panel.json", "content.md"] {
+            rig.store
+                .apply_change(&space(), &format!("panels/x/{file}"), rig.t());
+        }
+        if settled {
+            rig.tick(rig.timing.debounce_ms);
+            no_workspace_read_of(&rig.fx(), "x");
+        }
+        rig.store.apply_deleted(ticket, done(&[]), rig.t());
+        let mut fx = rig.fx();
+        assert_eq!(lists(&fx), 1);
+        rig.store.apply_listing(&space(), listing(&["x"]), rig.t());
+        rig.tick(rig.timing.debounce_ms);
+        fx.extend(rig.fx());
+        assert_eq!(
+            reads(&fx),
+            [("x".to_owned(), "panel.json")],
+            "settled: {settled}"
+        );
+        workspace_panel_is_shown(&mut rig);
+    }
+}
+
 #[test]
 fn a_pin_into_a_skipped_folder_compares_both_files_and_rolls_back_without_a_second_record() {
     let (mut rig, _) = Rig::shadowed();

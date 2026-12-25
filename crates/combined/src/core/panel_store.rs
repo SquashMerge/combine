@@ -1912,14 +1912,15 @@ impl SpaceState {
             SaveEnd::Done => {
                 self.records.remove(id);
                 self.selection_symlinks.remove(id);
-                self.debounce.remove(id);
                 self.reread_at.remove(id);
-                self.deferred.remove(id);
                 self.folders.insert(id.to_owned(), FolderState::Empty);
                 self.skipped.remove(id);
                 out.effects.push(PanelEffect::ListWorkspace {
                     space: self.id.clone(),
                 });
+                // Files written again since they were deleted: the listing doesn't read a folder
+                // known as empty, so a change that waits is kept, and a read put off runs (#487).
+                self.release_deferred(out, id);
             }
             SaveEnd::Conflict { .. } => {
                 if take(&mut rec.selection_delete_symlink) {
