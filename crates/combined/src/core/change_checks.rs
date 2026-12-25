@@ -19,7 +19,7 @@ const QUICK_MS: u64 = 200;
 const COST_TIMES: u64 = 30;
 const PAUSE_MAX_MS: u64 = 5 * 60 * 1_000;
 /// After this many reads have gone ahead of a folder's due check, the check is not to be
-/// cancelled, and goes ahead of the next waiting read.
+/// cancelled, and goes ahead of any other check and of the next waiting read.
 const PUT_OFF_MAX: u32 = 3;
 
 /// A local changes panel.
@@ -380,18 +380,25 @@ impl ChangeJobs {
             .map(|running| running.ticket)
     }
 
-    /// The folder to check: of the due ones that are `wanted`, the space waiting longest.
+    /// The folder to check: of the due ones that are `wanted`, one put off too often, and else
+    /// the space waiting longest.
     fn due_folder(&self, now: Millis, wanted: impl Fn(&Folder, &Watch) -> bool) -> Option<Folder> {
         self.folders
             .iter()
             .filter(|(folder, watch)| watch.due <= now && wanted(folder, watch))
-            .min_by_key(|(folder, watch)| (self.turns.get(&folder.space), watch.due))
+            .min_by_key(|(folder, watch)| {
+                (
+                    watch.put_off < PUT_OFF_MAX,
+                    self.turns.get(&folder.space),
+                    watch.due,
+                )
+            })
             .map(|(folder, _)| folder.clone())
     }
 
     /// The next thing to do, if anything: an abandoned read, or, while no job runs, an ordered
-    /// read or else a due check. Between two reads a check put off too often goes first, and
-    /// before a read nobody asked for, so does another space's.
+    /// read or else a due check. A check put off too often goes before the next read, and
+    /// between two reads another space's goes before one nobody asked for.
     pub fn next(&mut self, now: Millis) -> Option<ChangeJob> {
         let panels = &self.panels;
         let unwanted = self.reads.iter().enumerate().find_map(|(at, read)| {
@@ -405,11 +412,14 @@ impl ChangeJobs {
         if self.running.is_some() {
             return None;
         }
-        let owed = self.read_last.take().filter(|_| !self.reads.is_empty());
-        let turn = owed.and_then(|space| {
-            let asked = self.asked_behind || self.reads.front().is_some_and(|read| read.asked);
+        let owed = self.read_last.take();
+        let turn = self.reads.front().and_then(|read| {
+            let asked = self.asked_behind || read.asked;
             self.due_folder(now, |_, watch| watch.put_off >= PUT_OFF_MAX)
-                .or_else(|| self.due_folder(now, |folder, _| !asked && folder.space != space))
+                .or_else(|| {
+                    let space = owed.filter(|_| !asked)?;
+                    self.due_folder(now, |folder, _| folder.space != space)
+                })
         });
         let in_turn = turn.is_some();
         let folder = match turn {

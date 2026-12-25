@@ -8760,6 +8760,58 @@ fn a_check_does_not_hold_up_a_read_queued_behind_the_ordered_one() {
     ));
 }
 
+#[test]
+fn a_check_put_off_three_times_is_not_passed_again() {
+    let key = |space: &str, panel: &str| ChangesKey {
+        space: SpaceId(space.to_owned()),
+        panel: panel.to_owned(),
+    };
+    let mut jobs = ChangeJobs::default();
+    let panels = |jobs: &mut ChangeJobs, list: &[(&str, &str)], at| {
+        let list = list
+            .iter()
+            .map(|(space, panel)| (key(space, panel), None, true));
+        jobs.panels(list, Millis(at));
+    };
+    let check = |jobs: &mut ChangeJobs, at| {
+        let Some(ChangeJob::Check { ticket, space, .. }) = jobs.next(Millis(at)) else {
+            panic!("a check at {at}");
+        };
+        jobs.finished(ticket, print_of("1"), Millis(at));
+        space.0
+    };
+    let mut run = 0;
+    let mut read = |jobs: &mut ChangeJobs, at| {
+        run += 1;
+        jobs.order_read(RunTicket(run), key("/s", "a"), None, true);
+        let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(at)) else {
+            panic!("a read at {at}");
+        };
+        jobs.finished(ticket, print_of("1"), Millis(at));
+    };
+    panels(&mut jobs, &[("/s", "a"), ("/t", "b"), ("/u", "c")], 0);
+    for _ in 0..3 {
+        check(&mut jobs, 0);
+    }
+    for _ in 0..3 {
+        read(&mut jobs, 10_000);
+    }
+    // A folder newly watched doesn't go ahead of those put off, idle as the lane is.
+    let all = [("/s", "a"), ("/t", "b"), ("/u", "c"), ("/v", "d")];
+    panels(&mut jobs, &all, 10_000);
+    assert_eq!(check(&mut jobs, 10_000), "/t");
+    // Both of two put off go before the next read, also with no read just ended.
+    jobs.order_read(RunTicket(9), key("/s", "a"), None, true);
+    assert_eq!(check(&mut jobs, 10_000), "/u");
+    assert!(matches!(
+        jobs.next(Millis(10_000)),
+        Some(ChangeJob::Read {
+            run: RunTicket(9),
+            ..
+        })
+    ));
+}
+
 /// A xorshift generator: the same seed gives the same order of events.
 struct Dice(u64);
 
@@ -8867,7 +8919,18 @@ impl Model {
         key.panel.parse().unwrap()
     }
 
+    /// As the server does it: the scheduler dispatches, the jobs are synced, and again while a
+    /// read was given back.
     fn settle(&mut self) {
+        loop {
+            self.dispatch();
+            if !self.sync() {
+                break;
+            }
+        }
+    }
+
+    fn sync(&mut self) -> bool {
         let now = Millis(self.now);
         let list: Vec<_> = (0..self.panels.len())
             .filter(|at| !self.rereading[self.panels[*at].space])
@@ -8886,11 +8949,8 @@ impl Model {
                 self.jobs.withdraw(ordered.run);
             }
         }
-        loop {
-            self.dispatch();
-            let Some(job) = self.jobs.next(now) else {
-                break;
-            };
+        let mut gave_back = false;
+        while let Some(job) = self.jobs.next(now) {
             match job {
                 ChangeJob::Check {
                     ticket,
@@ -8901,7 +8961,18 @@ impl Model {
                     let space: usize = space.0[1..].parse().unwrap();
                     let base = usize::from(base.is_some());
                     assert!(self.folder_watched(space, base), "an unwatched check");
-                    assert!(!self.read_next, "a check ahead of an asked read");
+                    assert!(
+                        !self.read_next || self.put_off[space][base] >= 3,
+                        "a check ahead of an asked read"
+                    );
+                    assert!(
+                        self.ordered.is_some()
+                            || self
+                                .panels
+                                .iter()
+                                .all(|panel| !panel.queued || self.rereading[panel.space]),
+                        "a check ahead of a read the scheduler can dispatch"
+                    );
                     self.start(ticket, false, space, base);
                 }
                 ChangeJob::Read { ticket, run } => {
@@ -8918,10 +8989,15 @@ impl Model {
                     let space = self.panels[ordered.panel].space;
                     self.start(ticket, true, space, ordered.base);
                 }
-                ChangeJob::Abandon { run, fate } => self.give_back(run, fate),
+                ChangeJob::Abandon { run, fate } => {
+                    self.give_back(run, fate);
+                    gave_back = true;
+                    break;
+                }
             }
         }
         self.check_cancellation();
+        gave_back
     }
 
     fn start(&mut self, ticket: JobTicket, read: bool, space: usize, base: usize) {

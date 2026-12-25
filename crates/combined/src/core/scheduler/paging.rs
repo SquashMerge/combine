@@ -7,11 +7,11 @@
 use std::sync::Arc;
 
 use super::{
-    checked_id, effective_input, failed_completion, last_good, Audience, Cause, DependentCache,
-    LastGood, LastRun, Millis, PagingMode, Priority, PublicationContext, RefreshRefusal, Refreshed,
-    ResultPage, RetainedOutcome, RetainedResult, RunOutcome, RunSlot, ScheduledResult, Scheduler,
-    SelectionReadRefusal, SpaceId, TargetKey, TargetState, TriggerEvent,
-    ValidatedScheduledCompletion,
+    attach_changes, checked_id, effective_input, failed_completion, last_good, Audience, Cause,
+    DependentCache, LastGood, LastRun, Millis, PagingMode, Priority, PublicationContext,
+    RefreshRefusal, Refreshed, ResultPage, RetainedOutcome, RetainedResult, RunOutcome, RunSlot,
+    ScheduledResult, Scheduler, SelectionReadRefusal, SpaceId, TargetKey, TargetState,
+    TriggerEvent, ValidatedScheduledCompletion,
 };
 use crate::core::records::paging_of;
 
@@ -58,7 +58,7 @@ impl StagedRun {
     fn new(slot: RunSlot, completion: ValidatedScheduledCompletion) -> StagedRun {
         let mut good = last_good(&slot.ran(), &completion.result, Millis(0));
         good.row_refs.clone_from(&completion.row_refs);
-        good.changes.clone_from(&completion.changes);
+        attach_changes(&mut good, completion.changes.clone());
         let (space, panel) = &slot.key.panel;
         let input = slot.effective_input.as_deref().unwrap_or_default();
         let bytes = DependentCache::<LastGood>::charge(space, panel, input, good.retained_bytes())
@@ -660,7 +660,7 @@ impl Scheduler {
     ) -> bool {
         let mut good = last_good(&slot.ran(), &completion.result, now);
         good.row_refs = completion.row_refs.clone();
-        good.changes.clone_from(&completion.changes);
+        attach_changes(&mut good, completion.changes.clone());
         self.publish_validated(
             slot,
             good,

@@ -284,6 +284,8 @@ impl Server {
                     self.local.orders.remove(&run);
                     self.give_back(run, fate, now);
                     gave_back = true;
+                    // The scheduler's place is free: what it orders next goes before any check.
+                    break;
                 }
             }
         }

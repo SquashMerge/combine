@@ -5887,10 +5887,7 @@ impl Scheduler {
         if result.outcome != RunOutcome::Failed {
             let mut good = last_good(&slot.ran(), &result, replied_at);
             good.row_refs = completion.row_refs;
-            if let Some(changes) = &completion.changes {
-                good.subject = Some(changes_subject(&changes.head));
-            }
-            good.changes = completion.changes;
+            attach_changes(&mut good, completion.changes);
             if !self.publish_validated(
                 &slot,
                 good,
@@ -6502,6 +6499,15 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         event: ran.event,
         recent_through: ran.recent_through,
     }
+}
+
+/// What a local changes result carries beside its records, and what its comments are filed under.
+fn attach_changes(good: &mut LastGood, changes: Option<Box<ChangesSummary>>) {
+    good.subject = changes
+        .as_ref()
+        .map(|changes| changes_subject(&changes.head))
+        .or(good.subject.take());
+    good.changes = changes;
 }
 
 fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {

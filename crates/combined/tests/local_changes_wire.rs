@@ -368,6 +368,8 @@ fn later_pages_come_from_one_read() {
         rig.paths("local", new.later_pages[1]).first().unwrap(),
         "b02000"
     );
+    // Comments are still filed under it.
+    assert!(new.subject.is_some());
     assert_eq!(git.reads().len(), 2);
 }
 
