@@ -513,6 +513,8 @@ pub struct IpcPanelTypeListing {
     pub panel_type: String,
     pub title: String,
     pub produces: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fills: Option<String>,
     pub params: Vec<IpcParamListing>,
 }
 
@@ -523,6 +525,7 @@ impl From<PanelTypeListing> for IpcPanelTypeListing {
             panel_type: listing.panel_type,
             title: listing.title,
             produces: listing.produces,
+            fills: listing.fills.map(|kind| display_text(&kind)),
             params: listing.params.into_iter().map(Into::into).collect(),
         }
     }

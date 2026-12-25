@@ -249,6 +249,8 @@ export interface PanelTypeListing {
   panelType: string;
   title: string;
   produces: string;
+  /** The kind the type fills; absent for one that draws its records itself. */
+  fills?: string;
   params: ParamListing[];
 }
 
@@ -1098,6 +1100,7 @@ function parsePanelType(value: unknown, what: string): PanelTypeListing {
     panelType: str(r['panelType'], `${what}.panelType`),
     title: str(r['title'], `${what}.title`),
     produces: str(r['produces'], `${what}.produces`),
+    ...(r['fills'] === undefined ? {} : { fills: str(r['fills'], `${what}.fills`) }),
     params: array(r['params'], `${what}.params`).map((p, i) =>
       parseParamListing(p, `${what}.params[${i}]`),
     ),

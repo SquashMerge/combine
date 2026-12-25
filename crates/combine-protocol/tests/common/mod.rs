@@ -32,6 +32,7 @@ pub fn space_plugins() -> SpacePlugins {
                     panel_type: s("issue-list"),
                     title: s("Issues"),
                     produces: s("combine/issue@1"),
+                    fills: None,
                     params: vec![
                         ParamListing {
                             name: s("limit"),
