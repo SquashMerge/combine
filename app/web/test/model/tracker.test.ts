@@ -236,6 +236,19 @@ describe('once it was started', () => {
     expect(shown(start('sent'), gone)).toEqual(['The agent is gone', null, ['drop_start'], false]);
   });
 
+  it.each(['gone', 'moved'] as const)('says the agent is gone when it is %s, though a terminal of its ID runs', (presence) => {
+    const items = [item('1', { start: start('sent'), owner: { ...HERE, presence } })];
+    const elsewhere = [space(HOST_A, '/src/widgets'), space(HOST_A, '/src/other', [idle])];
+    for (const view of [hostWith(items), hostWith(items, [], { spaces: elsewhere })]) {
+      expect(rowIn(view).started).toMatchObject({ label: 'The agent is gone', buttons: [{ action: 'drop_start' }] });
+    }
+  });
+
+  it('looks for the agent in the space of the item only', () => {
+    const elsewhere = [space(HOST_A, '/src/widgets'), space(HOST_A, '/src/other', [idle])];
+    expect(shown(start('sent'), (items) => hostWith(items, [], { spaces: elsewhere }))[0]).toBe('The agent is gone');
+  });
+
   it('turns off while the host is offline', () => {
     const offline = (items: TrackerItem[]) => hostWith(items, [idle], { connection: DROPPED, spacesLive: false });
     expect(shown(start('unsure'), offline)).toEqual(['May not have arrived', 'mini is offline', ['drop_start'], true]);

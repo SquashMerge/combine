@@ -152,7 +152,10 @@ function startedView(
   const thread = item.start;
   const request = thread?.requests.filter(isUnfinished).at(-1);
   if (item.status !== 'todo' || thread === null || request === undefined) return null;
-  const terminals = host.spaces.flatMap((space) => space.terminals).map((terminal) => {
+  // An agent that left the space, or whose terminal ID a new backend may have given away, is no longer there.
+  const left = item.owner?.presence === 'gone' || item.owner?.presence === 'moved';
+  const there = left ? [] : (host.spaces.find((space) => space.key.path === item.space)?.terminals ?? []);
+  const terminals = there.map((terminal) => {
     const since = idleSince(host, terminal.id, item);
     return since === undefined ? terminal : { ...terminal, idleSinceMs: since };
   });
