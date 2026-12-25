@@ -149,6 +149,19 @@ describe('the find bar', () => {
   });
 });
 
+describe('comments on a Markdown document', () => {
+  it('lie over the document and are cut to it, so that they never make it longer', () => {
+    expect(declarations('.panel-comments')).toMatchObject({ position: 'absolute', inset: '0', overflow: 'clip' });
+    expect(declarations('.panel-comments > *').position).toBe('absolute');
+    expect(declarations('.view-panel-page')).toMatchObject({ position: 'relative', flex: '1 0 auto' });
+  });
+
+  it('tint a passage in a colour text is read on', () => {
+    expect(declarations('::highlight(combine-comment)')).toEqual({ 'background-color': 'var(--diff-changed)', color: 'var(--text)' });
+    expect(declarations('::highlight(combine-comment-picked)')).toEqual({ 'background-color': 'var(--diff-mark)', color: 'var(--text)' });
+  });
+});
+
 describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {

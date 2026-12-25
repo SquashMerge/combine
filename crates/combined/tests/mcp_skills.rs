@@ -778,6 +778,7 @@ fn skills_cover_their_workflows() {
                 "remove_panel",
                 "remove_conflict",
                 "show_file",
+                ".workspace/panels/<id>/",
                 "idempotency_key",
                 "placement",
             ],

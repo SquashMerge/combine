@@ -18,8 +18,8 @@ import {
 import type { DecimalU64, TermId } from '../model/ids';
 import {
   type CommentBox,
+  type CommentAnchor,
   type CommentPlace,
-  type DiffAnchor,
   EMPTY_THREAD_ENTRY,
   type PanelDraft,
   IDLE_UNANSWERED_MS,
@@ -41,8 +41,10 @@ import {
   ADDRESS_TEXT,
   commentLabel,
   linesLabel,
-  pathTooLong,
   requestView,
+  subjectLabel,
+  subjectOf,
+  unquotable,
   waitingRequests,
 } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
@@ -102,14 +104,14 @@ export const composing = (event: KeyboardEvent): boolean => event.nativeEvent.is
  * Where the focus goes when what had it, in the thread inside `root`, leaves: the button that opens
  * the box, else the thread's Show button, else the tile's shown tab.
  */
-function focusFallback(root: Element | null): void {
+export function focusFallback(root: Element | null): void {
   const target = root?.querySelector<HTMLElement>('[data-ask]:not(:disabled)')
     ?? root?.querySelector<HTMLElement>('.request-line button[aria-expanded]')
     ?? root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
   target?.focus();
 }
 
-const ownerOf = (element: Element): Element | null => element.closest('.tile, .records-modal');
+export const ownerOf = (element: Element): Element | null => element.closest('.tile, .records-modal');
 
 /** Redraws when an idle agent next reaches the age that leaves a request unanswered. */
 export function useUnansweredTick(terminals: readonly ThreadTerminal[]): void {
@@ -302,19 +304,57 @@ const ELSEWHERE: Partial<Record<CommentPlace['at'], string>> = {
   gone: 'This file is no longer in the diff',
   hidden: 'These lines are no longer part of the diff',
   outdated: 'Outdated',
+  changed: 'Changed since',
 };
 
-/** Which lines a comment is on, as a button that goes there, and its code where the diff has it no more. */
+/** What it is on as the comment keeps it: the lines of a diff, or a text as it was drawn. */
+export function Quote({ anchor }: { anchor: CommentAnchor }) {
+  if (anchor.type === 'diff') {
+    return <DiffQuote lines={anchor.lines} left={anchor.end - anchor.start + 1 - anchor.lines.length} />;
+  }
+  if (anchor.text === '') return null;
+  const lines = anchor.text.split('\n');
+  return <DiffQuote lines={lines.map((text, at) => ({ text, changed: false, cut: anchor.cut && at === lines.length - 1 }))} left={0} />;
+}
+
+/** The words of a new comment and the text around them, all of which go to the agent. */
+function Words({ anchor }: { anchor: CommentAnchor }) {
+  if (anchor.type !== 'passage') return null;
+  return (
+    // A long one scrolls, with the keyboard too.
+    <blockquote className="request-words" tabIndex={0} aria-label="The words the comment is on, with the text around them">
+      <span>{anchor.before}</span>
+      {anchor.text}{anchor.cut && '…'}
+      <span>{anchor.after}</span>
+    </blockquote>
+  );
+}
+
+/** Gives the focus back to where the comment was opened from: false where that is gone. */
+function focusCommented(owner: Element, { anchor, by, id }: CommentBox): boolean {
+  if (anchor.type === 'diff') return focusPicked(owner, anchor, by);
+  const from = by === 'key' ? owner.querySelector<HTMLElement>('.view-panel-find-bar input')
+    : id === null ? null : owner.querySelector<HTMLElement>(`[data-comment-mark~="${id}"]`);
+  from?.focus({ preventScroll: true });
+  return from != null;
+}
+
+const GO_THERE = { diff: 'Show in the diff', passage: 'Show in the text', part: 'Show in the diagram' } as const;
+
+/** What a comment is on, as a button that goes there, and its words where the panel has them no more. */
 export function Place({ anchor, place, quoted = false, onGo }: {
-  anchor: DiffAnchor;
+  anchor: CommentAnchor;
   place: CommentPlace | null;
-  /** Shows the code in any case. */
+  /** Shows the words in any case. */
   quoted?: boolean;
   onGo: (to?: 'thread') => void;
 }) {
-  const { at, thread, start = anchor.start, end = anchor.end } = place ?? {};
-  const label = linesLabel({ ...anchor, start, end });
-  const lost = at === 'gone' || at === 'hidden' || at === 'outdated';
+  const { at, thread } = place ?? {};
+  const label = linesLabel(anchor.type === 'part' ? anchor
+    : { ...anchor, start: place?.start ?? anchor.start, end: place?.end ?? anchor.end });
+  const lost = at === 'gone' || at === 'hidden' || at === 'outdated' || at === 'changed' || at === 'lost';
+  const note = at === 'lost' ? `No longer in the ${anchor.type === 'part' ? 'diagram' : 'text'}`
+    : place?.label !== undefined ? `Now "${place.label}"` : at === undefined ? undefined : ELSEWHERE[at];
   const about = aboutLabel(anchor);
   const go = (label: string, title: string, to?: 'thread') => (
     <button type="button" title={title} onClick={(event) => {
@@ -328,11 +368,12 @@ export function Place({ anchor, place, quoted = false, onGo }: {
   return (
     <>
       <p className="request-place">
-        {at === 'here' || at === 'moved' || at === 'hidden' || at === 'outdated' ? go(label, 'Show in the diff') : label}
-        {at !== undefined && ELSEWHERE[at] !== undefined && <span className="request-note">{ELSEWHERE[at]}</span>}
+        {at === 'here' || at === 'moved' || at === 'hidden' || at === 'outdated' || at === 'changed'
+          ? go(label, GO_THERE[anchor.type]) : label}
+        {note !== undefined && <span className="request-note">{note}</span>}
       </p>
       {about !== null && <p className="request-about">{thread === true ? go(about, 'Show the review thread', 'thread') : about}</p>}
-      {(lost || quoted) && <DiffQuote lines={anchor.lines} left={anchor.end - anchor.start + 1 - anchor.lines.length} />}
+      {(lost || quoted) && <Quote anchor={anchor} />}
     </>
   );
 }
@@ -505,7 +546,7 @@ function DraftRow({ draft, place, onGo, off, sendOff, also, justMoved, onEdit, o
 }
 
 /** One comment of the list: a draft, or one that was sent. */
-type Comment = { id: DecimalU64; anchor: DiffAnchor } & ({ draft: PanelDraft } | { draft: undefined; sent: Shown });
+type Comment = { id: DecimalU64; anchor: CommentAnchor } & ({ draft: PanelDraft } | { draft: undefined; sent: Shown });
 
 const commentsOf = (drafts: readonly PanelDraft[], shown: readonly Shown[]): Comment[] => [
   ...drafts.map((draft): Comment => ({ id: draft.id, anchor: draft.anchor, draft })),
@@ -537,7 +578,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   const draft = draftOf(entry);
   const { comment } = entry;
   const about = comment === null ? null : aboutLabel(comment.anchor);
-  const unquotable = comment !== null && pathTooLong(comment.anchor.path);
+  const unnamable = comment !== null && unquotable(comment.anchor);
 
   // A layout effect's cleanup runs while the box is still in the document.
   const left = useRef(onLeftFocused);
@@ -568,14 +609,14 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
     out || offline !== null || offered.session === null || !chosen || answered || tooLong || draft.trim() === '';
 
   // A draft needs no agent; to send it does.
-  const unsaved = out || offline !== null || offered.session === null || tooLong || unquotable || draft.trim() === '';
+  const unsaved = out || offline !== null || offered.session === null || tooLong || unnamable || draft.trim() === '';
   const save = (): void => {
     if (!unsaved && offered.session !== null) void store.saveComment(space, panel, offered.session);
   };
   const send = (): void => {
     if (blocked || offered.session === null || terminal === undefined) return;
     if (comment !== null) {
-      if (!unquotable) void store.saveComment(space, panel, offered.session, { terminal });
+      if (!unnamable) void store.saveComment(space, panel, offered.session, { terminal });
       return;
     }
     const call = store.send(space, panel, terminal, offered.session);
@@ -599,6 +640,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
           ` to: ${[...question.messages].reverse().find((m) => m.from === 'agent')?.text ?? ''}`}
       </p>
       {about !== null && <p className="request-about">{about}</p>}
+      {comment !== null && <Words anchor={comment.anchor} />}
       <textarea
         ref={field}
         rows={2}
@@ -607,7 +649,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
           : replyTo === null ? `Request about ${title}` : `Answer about ${title}`}
         placeholder={comment !== null ? 'Your comment' : replyTo === null ? 'Ask about this panel' : 'Your answer'}
         value={draft}
-        readOnly={out || gone || unquotable}
+        readOnly={out || gone || unnamable}
         onChange={(event) => store.setDraft(space, panel, event.target.value)}
         onKeyDown={onKeyDown}
       />
@@ -649,7 +691,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
             <button
               type="button"
               data-testid="thread-send"
-              aria-disabled={blocked || unquotable ? 'true' : undefined}
+              aria-disabled={blocked || unnamable ? 'true' : undefined}
               title={offline ?? undefined}
               onClick={(event) => {
                 if (event.detail > 1) return;
@@ -676,7 +718,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
             )}
             {comment === null && <span className="request-hint">{sendHint}</span>}
           </div>
-          {unquotable && <p className="request-error">This file's path is too long to quote, so it can't be commented on.</p>}
+          {unnamable && <p className="request-error">{`This ${comment.anchor.type === 'part' ? "part's ID" : "file's path"} is too long to quote, so it can't be commented on.`}</p>}
           {terminal === null && none !== null && <p className="request-note">The request waits until an agent is chosen.</p>}
           {typeof terminal === 'string' && waiting > 0 && (
             <p className="request-note">{alsoSends(waiting)}</p>
@@ -701,7 +743,7 @@ export function focusAtEnd(field: HTMLTextAreaElement): void {
  */
 export function focusText(field: HTMLTextAreaElement, on: Pick<CommentBox, 'id' | 'anchor'> | null): void {
   focusAtEnd(field);
-  if (on !== null && on.id === null && on.anchor.about !== undefined && field.value === ADDRESS_TEXT) field.select();
+  if (on !== null && on.id === null && aboutLabel(on.anchor) !== null && field.value === ADDRESS_TEXT) field.select();
 }
 
 /** Copies `text`, and says that it did or why it didn't, until the text changes. */
@@ -807,20 +849,20 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     store.scrolled(space, panel);
   });
 
-  // Comments on the diff drawn now, or all of them while none is, then those on others.
+  // Comments on what the panel draws now, or all of them while that is nothing, then those on something else.
   const drafts = thread?.drafts ?? [];
-  const here = (anchor: DiffAnchor): boolean => entry.diff === null || (anchor.subject?.id ?? null) === entry.diff.subject;
-  const rank = (anchor: DiffAnchor): number => store.rank(space, panel, anchor);
+  const here = (anchor: CommentAnchor): boolean => entry.shown === null || subjectOf(anchor) === entry.shown.subject;
+  const rank = (anchor: CommentAnchor): number => store.rank(space, panel, anchor);
   // Looked for only while the list is there to say it.
-  const place = (anchor: DiffAnchor | null) => (expanded && anchor !== null ? store.place(space, panel, anchor) : null);
-  const goTo = (anchor: DiffAnchor | null, to?: 'thread') => { if (anchor !== null) store.goTo(space, panel, anchor, to); };
+  const place = (anchor: CommentAnchor | null) => (expanded && anchor !== null ? store.place(space, panel, anchor) : null);
+  const goTo = (anchor: CommentAnchor | null, to?: 'thread') => { if (anchor !== null) store.goTo(space, panel, anchor, to); };
   const comments = commentsOf(drafts, shown).sort((a, b) => rank(a.anchor) - rank(b.anchor) || Number(a.id) - Number(b.id));
   const mine = comments.flatMap((comment) => (comment.draft !== undefined && here(comment.anchor) ? [comment.draft] : []));
   const others = new Map<string, { label: string; group: Comment[] }>();
   for (const comment of comments) {
     if (here(comment.anchor)) continue;
-    const subject = comment.anchor.subject?.id ?? '';
-    const held = others.get(subject) ?? { label: comment.anchor.subject?.label || 'Another diff', group: [] };
+    const subject = subjectOf(comment.anchor);
+    const held = others.get(subject) ?? { label: subjectLabel(comment.anchor), group: [] };
     held.group.push(comment);
     others.set(subject, held);
   }
@@ -936,7 +978,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     leftFocused.current = null;
     if (owner !== null && (document.activeElement === null || document.activeElement === document.body)) {
       const lines = commented.current;
-      if (lines === null || !focusPicked(owner, lines.anchor, lines.by)) focusFallback(owner);
+      if (lines === null || !focusCommented(owner, lines)) focusFallback(owner);
     }
   });
 
@@ -1033,7 +1075,8 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
                 <strong>
                   {mine.length > 0 ? `${mine.length} ${mine.length === 1 ? 'comment' : 'comments'} not sent`
                     : first?.view.label ?? (drafts.length === 0 ? undefined
-                      : `${drafts.length} ${drafts.length === 1 ? 'comment' : 'comments'} on another diff`)}
+                      : `${drafts.length} ${drafts.length === 1 ? 'comment' : 'comments'} on ${
+                        drafts.every(({ anchor }) => anchor.type === 'diff') ? 'another diff' : 'something else'}`)}
                 </strong>
               </span>
               {/* The open list says the rest right below. */}

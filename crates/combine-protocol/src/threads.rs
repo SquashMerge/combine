@@ -24,8 +24,8 @@ pub struct SendPanelRequest {
     pub key: Option<String>,
 }
 
-/// A new comment on lines of a diff, kept unsent, or with `id` new text for one. A new one
-/// names its `anchor`; an edit keeps the lines it has. Answered `panel_thread_done` with the
+/// A new comment on a part of what a panel shows, kept unsent, or with `id` new text for one. A
+/// new one names its `anchor`; an edit keeps the one it has. Answered `panel_thread_done` with the
 /// draft's number, or `error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavePanelDraft {
@@ -45,9 +45,11 @@ pub struct SavePanelDraft {
 
 /// What a comment is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", from = "FlatAnchor")]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatAnchor")]
 pub enum Anchor {
     Diff(DiffAnchor),
+    Passage(PassageAnchor),
+    Part(PartAnchor),
 }
 
 // The tagged types a client sends are read through flat records: serde's own decoder for a tagged
@@ -58,43 +60,74 @@ pub enum Anchor {
 #[serde(rename_all = "snake_case")]
 enum AnchorTag {
     Diff,
+    Passage,
+    Part,
 }
 
 #[derive(Deserialize)]
 struct FlatAnchor {
     #[serde(rename = "type")]
     tag: AnchorTag,
-    path: String,
-    side: DiffSide,
-    section: u32,
-    start: u64,
-    end: u64,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    blob: Option<String>,
-    lines: Vec<QuotedLine>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    subject: Option<Subject>,
-    lost: bool,
-    #[serde(default)]
+    path: Option<String>,
+    side: Option<DiffSide>,
+    section: Option<u32>,
+    start: Option<u64>,
+    end: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    blob: Option<Option<String>>,
+    lines: Option<Vec<QuotedLine>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    subject: Option<Option<Subject>>,
+    lost: Option<bool>,
     about: Option<AboutThread>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    file: Option<Option<String>>,
+    text: Option<String>,
+    cut: Option<bool>,
+    before: Option<String>,
+    after: Option<String>,
+    only: Option<Only>,
+    kind: Option<PartKind>,
+    id: Option<String>,
 }
 
-impl From<FlatAnchor> for Anchor {
-    fn from(flat: FlatAnchor) -> Anchor {
-        match flat.tag {
+impl TryFrom<FlatAnchor> for Anchor {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatAnchor) -> Result<Anchor, Self::Error> {
+        let lost = flat.lost.ok_or("missing field `lost`")?;
+        Ok(match flat.tag {
             AnchorTag::Diff => Anchor::Diff(DiffAnchor {
-                path: flat.path,
-                side: flat.side,
-                section: flat.section,
-                start: flat.start,
-                end: flat.end,
-                blob: flat.blob,
-                lines: flat.lines,
-                subject: flat.subject,
-                lost: flat.lost,
+                path: flat.path.ok_or("missing field `path`")?,
+                side: flat.side.ok_or("missing field `side`")?,
+                section: flat.section.ok_or("missing field `section`")?,
+                start: flat.start.ok_or("missing field `start`")?,
+                end: flat.end.ok_or("missing field `end`")?,
+                blob: flat.blob.ok_or("missing field `blob`")?,
+                lines: flat.lines.ok_or("missing field `lines`")?,
+                subject: flat.subject.ok_or("missing field `subject`")?,
+                lost,
                 about: flat.about,
             }),
-        }
+            AnchorTag::Passage => Anchor::Passage(PassageAnchor {
+                file: flat.file.ok_or("missing field `file`")?,
+                start: flat.start.ok_or("missing field `start`")?,
+                end: flat.end.ok_or("missing field `end`")?,
+                text: flat.text.ok_or("missing field `text`")?,
+                cut: flat.cut.ok_or("missing field `cut`")?,
+                before: flat.before.ok_or("missing field `before`")?,
+                after: flat.after.ok_or("missing field `after`")?,
+                only: flat.only.ok_or("missing field `only`")?,
+                lost,
+            }),
+            AnchorTag::Part => Anchor::Part(PartAnchor {
+                kind: flat.kind.ok_or("missing field `kind`")?,
+                id: flat.id.ok_or("missing field `id`")?,
+                text: flat.text.ok_or("missing field `text`")?,
+                cut: flat.cut.ok_or("missing field `cut`")?,
+                lost,
+            }),
+        })
     }
 }
 
@@ -117,6 +150,59 @@ pub struct DiffAnchor {
     /// Set when the comment hands over a review thread, and left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<AboutThread>,
+}
+
+/// A passage of a panel's Markdown as it is drawn, with the source lines it comes from, `start` to
+/// `end` inclusive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassageAnchor {
+    /// The project file the panel shows, as its `panels` entry has it. `null` for Markdown of the
+    /// panel's own.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub file: Option<String>,
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
+    /// The text is only the start of what was picked.
+    pub cut: bool,
+    /// The drawn text around it, by which one of several alike is known.
+    pub before: String,
+    pub after: String,
+    pub only: Only,
+    /// It wasn't found when the comment was sent. A client sends `false`.
+    pub lost: bool,
+}
+
+/// What stood in one place only when a passage was picked: its text, that text after `before`, that
+/// text before `after`, that text between the two, and the `gap` between the two whatever is in it.
+/// Of a passage kept only by its start, `gap` says that `after` stood once, right after its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Only {
+    pub text: bool,
+    pub before: bool,
+    pub after: bool,
+    pub both: bool,
+    pub gap: bool,
+}
+
+/// A part of a Mermaid diagram.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartAnchor {
+    pub kind: PartKind,
+    /// Its ID in the diagram's source.
+    pub id: String,
+    /// Its label, which may be empty.
+    pub text: String,
+    pub cut: bool,
+    /// It wasn't found when the comment was sent. A client sends `false`.
+    pub lost: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartKind {
+    Node,
+    Group,
 }
 
 /// A review thread a comment is about: what other people wrote, never the user.
@@ -161,7 +247,8 @@ pub struct Subject {
     pub label: String,
 }
 
-/// Where a draft's lines are when it is sent.
+/// Where what a draft is on is when it is sent. `at` gives a passage its lines, and nothing else of
+/// it applies there; a part of a diagram has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", try_from = "FlatPlace")]
 pub enum DraftPlace {

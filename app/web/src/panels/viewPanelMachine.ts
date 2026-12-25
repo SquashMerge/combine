@@ -1,7 +1,7 @@
 import { type DecimalU64, compareDecimalU64 } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
 import type { PanelContent, PanelEntry, PanelError, PanelState, RenderStatus } from '../model/panels';
-import type { RenderOutcome, RendererName } from '../model/render';
+import type { BlockLines, RenderOutcome, RendererName } from '../model/render';
 
 export interface Shown {
   revision: DecimalU64;
@@ -48,7 +48,8 @@ export type Effect =
   | { kind: 'render'; token: number; renderer: RendererName; source: string }
   | { kind: 'report'; shown: Shown }
   | { kind: 'clear' }
-  | { kind: 'show'; fragment: DocumentFragment | null };
+  /** `lines` are of the fragment and change with it, never apart. */
+  | { kind: 'show'; fragment: DocumentFragment | null; lines?: readonly BlockLines[] };
 
 export interface Decision {
   state: MachineState;
@@ -195,8 +196,10 @@ export function decide(state: MachineState, input: Input): Decision {
       if (rendering?.token !== input.token) return { state, effects }; // F6
       // F5: a failure is reported and said, but blanks only a panel with nothing drawn to keep.
       const shown = shownFrom(rendering.revision, input.outcome);
-      if (input.outcome.ok) effects.push({ kind: 'show', fragment: input.outcome.fragment });
-      else if (state.drawn === null) effects.push({ kind: 'show', fragment: null });
+      if (input.outcome.ok) {
+        const { fragment, lines } = input.outcome;
+        effects.push({ kind: 'show', fragment, ...(lines === undefined ? {} : { lines }) });
+      } else if (state.drawn === null) effects.push({ kind: 'show', fragment: null });
       const next: MachineState = {
         ...state,
         rendering: null,

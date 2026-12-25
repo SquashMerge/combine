@@ -11,7 +11,7 @@ import { cleanDescription } from './tileChooser';
 /** The most bytes one prompt takes. */
 export const PROMPT_MAX_BYTES = 16_384;
 /** The most a quote takes once written. */
-const QUOTE_MAX_BYTES = 4_096;
+export const QUOTE_MAX_BYTES = 4_096;
 /** The most of a label that is written, without its quotes. */
 const LABEL_MAX_BYTES = 128;
 /** The most the link of a review thread takes. */
@@ -23,6 +23,23 @@ const URL_MAX_BYTES = 300;
 const ABOUT_MAX_BYTES = [2_048, 1_024, 512, 256, 0] as const;
 
 export const utf8Bytes = (text: string): number => new TextEncoder().encode(text).length;
+
+const bytesOf = (character: string): number => {
+  const point = character.codePointAt(0)!;
+  return point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+};
+
+/** As much of the text as `max` bytes hold, in whole characters. */
+export function startOf(text: string, max: number): string {
+  let left = max;
+  let end = 0;
+  for (const character of text) {
+    left -= bytesOf(character);
+    if (left < 0) break;
+    end += character.length;
+  }
+  return text.slice(0, end);
+}
 
 /** What can't be seen, but for the tab, and what could read as a mention. */
 const ESCAPED = new RegExp(String.raw`(?!\t)[\p{Cc}\p{Cf}\u2028\u2029]|${MENTION}`, 'gu');
@@ -68,14 +85,21 @@ const leftOut = (count: number, more: boolean): string =>
 const CHARACTER = new RegExp(`(${ESCAPED.source})|[^]`, 'gu');
 
 /**
- * What one reviewer wrote, cut after a whole character or escape to take at most `max` bytes with
- * its line feed. Its later lines start with `>`, as no name, count or line of a diff does, so that none
- * of them reads as another person's, as Combine's or as code. `null` when not even its first character fits.
+ * What one reviewer wrote, in at most `max` bytes with its line feed. Its later lines start with `>`, as
+ * no name, count or line of a diff does, so that none of them reads as another person's, as Combine's or as code.
  */
-function saidText({ author, text, cut }: Said, max: number, skills: boolean): string | null {
-  const start = `| ${quotedLabel(author, skills)}: `;
+const saidText = ({ author, text, cut }: Said, max: number, skills: boolean): string | null =>
+  quotedLines(`| ${quotedLabel(author, skills)}: `, '\n| > ', { text, cut }, max, skills);
+
+/**
+ * A text after `start`, with `next` for each of its line breaks, cut after a whole character or escape to
+ * take at most `max` bytes with its line feed. `null` when not even its first character fits.
+ */
+export function quotedLines(
+  start: string, next: string, { text, cut }: { text: string; cut: boolean }, max: number, skills: boolean,
+): string | null {
   const typed = [...text.replaceAll('\r\n', '\n').matchAll(CHARACTER)].map(([character, escaped]) =>
-    (character === '\n' ? '\n| > ' : escaped === undefined ? character : escapedFor(escaped, skills)));
+    (character === '\n' ? next : escaped === undefined ? character : escapedFor(escaped, skills)));
   const whole = `${start}${typed.join('')}${cut ? '…' : ''}`;
   if (utf8Bytes(whole) < max) return whole;
   let left = max - 1 - utf8Bytes(`${start}…`);

@@ -55,6 +55,8 @@ pub struct Draft {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Anchor {
     Diff(DiffAnchor),
+    Passage(PassageAnchor),
+    Part(PartAnchor),
 }
 
 /// Lines of one side of one hunk of a diff, with their text as the user picked it.
@@ -76,6 +78,56 @@ pub struct DiffAnchor {
     /// The review thread the comment is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<AboutThread>,
+}
+
+/// A passage of a panel's Markdown as it is drawn, with the source lines it comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassageAnchor {
+    /// The project file the panel shows, as `panel.json` has it. `None` for Markdown of the panel's
+    /// own.
+    pub file: Option<String>,
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
+    /// The text is only the start of what was picked.
+    pub cut: bool,
+    /// The drawn text around it.
+    pub before: String,
+    pub after: String,
+    pub only: Only,
+    /// It was looked for at the send and not found.
+    pub lost: bool,
+}
+
+/// What stood in one place only when a passage was picked: its text, that text after `before`, that
+/// text before `after`, that text between the two, and the `gap` between the two whatever is in it.
+/// Of a passage kept only by its start, `gap` says that `after` stood once, right after its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Only {
+    pub text: bool,
+    pub before: bool,
+    pub after: bool,
+    pub both: bool,
+    pub gap: bool,
+}
+
+/// A part of a Mermaid diagram.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartAnchor {
+    pub kind: PartKind,
+    /// Its ID in the diagram's source.
+    pub id: String,
+    /// Its label, which may be empty.
+    pub text: String,
+    pub cut: bool,
+    pub lost: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartKind {
+    Node,
+    Group,
 }
 
 /// A review thread, by what other people wrote in it.
@@ -121,7 +173,7 @@ pub struct Subject {
     pub label: String,
 }
 
-/// Where a draft's lines are when it is sent, as the app that sends it sees them.
+/// Where what a draft is on is when it is sent, as the app that sends it sees them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DraftPlace {
     At {

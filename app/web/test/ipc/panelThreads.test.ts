@@ -21,6 +21,7 @@ type DraftArgs = { hostId: HostId; space: string; panel: string; id: DecimalU64 
 const contract = JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures/ipc-contract.json'), 'utf8')) as {
   commands: { sendPanelRequest: string; actOnPanelThread: string; savePanelDraft: string };
   panelThreadComments: { thread: { requests: Record<string, unknown>[]; drafts: Record<string, unknown>[] } & Record<string, unknown> };
+  panelThreadDrawnAnchors: Record<string, unknown>[];
   savePanelDraftInvoke: Sample<DraftArgs>;
   editPanelDraftInvoke: Sample<DraftArgs>;
   sendDraftsInvoke: Sample<ActArgs>;
@@ -161,8 +162,9 @@ it('rejects a send and an action the host refuses, or never enqueued', async () 
 it('reads the drafts of a thread and the lines a comment is about', () => {
   const { thread } = contract.panelThreadComments;
   const parsed = parsePanelThread(thread);
+  const drawnOn = parsed.drafts[0]?.anchor as DiffAnchor;
   expect(parsed).toEqual(thread);
-  expect(parsed.drafts[0]?.anchor.subject?.label).toBe('acme/widgets#12');
+  expect(drawnOn.subject?.label).toBe('acme/widgets#12');
   expect(parsed.requests[0]?.anchor).toMatchObject({ side: 'old', blob: null, subject: null, lost: true });
 
   const [draft] = thread.drafts;
@@ -171,16 +173,39 @@ it('reads the drafts of a thread and the lines a comment is about', () => {
   const parse = (patch: Record<string, unknown>) =>
     parsePanelThread({ ...thread, drafts: [{ ...draft, anchor: { ...anchor, ...patch } }] });
   for (const [patch, name] of [
-    [{ type: 'passage' }, 'type'], [{ side: 'both' }, 'side'], [{ start: '12' }, 'start'], [{ end: 1.5 }, 'end'],
+    [{ type: 'sentence' }, 'type'], [{ side: 'both' }, 'side'], [{ start: '12' }, 'start'], [{ end: 1.5 }, 'end'],
     [{ section: -1 }, 'section'], [{ blob: 7 }, 'blob'], [{ lines: null }, 'lines'], [{ subject: {} }, 'subject'],
     [{ lost: undefined }, 'lost'], [{ lines: [{ text: 'x', changed: true }] }, 'quoted line.cut'],
     [{ about: null }, 'about'], [{ about: { url: 7, said: [], left: 0 } }, 'about.url'], [{ about: { url: null, said: {}, left: 0 } }, 'about.said'],
     [{ about: { url: null, said: [], left: -1 } }, 'about.left'], [{ about: { url: null, said: [{ author: 'ann', text: 'x' }], left: 0 } }, 'review comment.cut'],
   ] as const) expect(() => parse(patch)).toThrow(name);
-  expect(parsed.drafts[0]?.anchor.about?.said[0]?.author).toBe('ann');
+  expect(drawnOn.about?.said[0]?.author).toBe('ann');
   expect(parsed.requests[0]?.anchor).not.toHaveProperty('about');
   expect(() => parsePanelThread({ ...thread, drafts: undefined })).toThrow('panel thread.drafts');
   expect(() => parsePanelThread({ ...thread, requests: [{ ...request, anchor: undefined }] })).toThrow('thread request.anchor');
+});
+
+it('reads comments on a passage and on a part of a diagram', () => {
+  const { thread } = contract.panelThreadComments;
+  const parse = (anchor: Record<string, unknown>) =>
+    parsePanelThread({ ...thread, drafts: [{ ...thread.drafts[0], anchor }] }).drafts[0]!.anchor;
+  const [passage, part] = contract.panelThreadDrawnAnchors as [Record<string, unknown>, Record<string, unknown>];
+  expect(parse(passage)).toEqual(passage);
+  expect(parse({ ...passage, file: 'docs/plan.md' })).toEqual({ ...passage, file: 'docs/plan.md' });
+  for (const flag of ['text', 'before', 'after', 'both', 'gap']) {
+    const only = { text: true, before: true, after: true, both: true, gap: true, [flag]: false };
+    expect(parse({ ...passage, only })).toEqual({ ...passage, only });
+  }
+  expect(parse(part)).toEqual(part);
+  expect(parse({ ...part, kind: 'group' })).toEqual({ ...part, kind: 'group' });
+  for (const [anchor, patch, name] of [
+    [passage, { file: undefined }, 'file'], [passage, { start: '41' }, 'start'], [passage, { end: -1 }, 'end'],
+    [passage, { text: null }, 'text'], [passage, { cut: 0 }, 'cut'], [passage, { before: undefined }, 'before'],
+    [passage, { after: undefined }, 'after'], [passage, { only: undefined }, 'only'], [passage, { only: { text: true, before: true } }, 'only.after'],
+    [passage, { only: { text: true, before: true, after: true } }, 'only.both'],
+    [passage, { only: { text: true, before: true, after: true, both: true } }, 'only.gap'], [passage, { lost: undefined }, 'lost'],
+    [part, { kind: 'edge' }, 'kind'], [part, { id: 7 }, 'id'], [part, { text: undefined }, 'text'], [part, { cut: undefined }, 'cut'],
+  ] as const) expect(() => parse({ ...anchor, ...patch })).toThrow(`thread draft.anchor.${name}`);
 });
 
 it('saves a new draft and an edit and resolves with the draft', async () => {

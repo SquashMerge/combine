@@ -18,8 +18,8 @@ fn anchored(json: &str) -> String {
     json.replace("ANCHOR", ANCHOR)
 }
 
-fn anchor() -> Anchor {
-    Anchor::Diff(DiffAnchor {
+fn on_lines() -> DiffAnchor {
+    DiffAnchor {
         path: "src/retry.ts".into(),
         side: DiffSide::New,
         section: 0,
@@ -37,7 +37,11 @@ fn anchor() -> Anchor {
         }),
         lost: false,
         about: None,
-    })
+    }
+}
+
+fn anchor() -> Anchor {
+    Anchor::Diff(on_lines())
 }
 
 fn save(request: u64, id: Option<u64>, anchor: Option<Anchor>, text: &str) -> ClientMessage {
@@ -173,7 +177,6 @@ fn a_result_announces_its_subject_only_when_it_has_one() {
 fn a_comment_can_carry_the_review_thread_it_is_about() {
     const ABOUT: &str =
         r#","about":{"url":null,"said":[{"author":"ann","text":"Why?","cut":false}],"left":3}"#;
-    let Anchor::Diff(plain) = anchor();
     let about = Anchor::Diff(DiffAnchor {
         about: Some(AboutThread {
             url: None,
@@ -184,7 +187,7 @@ fn a_comment_can_carry_the_review_thread_it_is_about() {
             }],
             left: 3,
         }),
-        ..plain
+        ..on_lines()
     });
     let json = ANCHOR.replace(r#""lost":false"#, &format!(r#""lost":false{ABOUT}"#));
     assert_eq!(serde_json::to_string(&about).expect("encode"), json);
@@ -217,8 +220,8 @@ fn a_draft_names_every_field_and_a_known_anchor() {
         let json = anchored(&NEW.replace(field, ""));
         assert!(client_detail(&json).contains("missing field"), "{field}");
     }
-    let passage = anchored(NEW).replace(r#"{"type":"diff""#, r#"{"type":"passage""#);
-    assert!(client_detail(&passage).contains("unknown variant"));
+    let figure = anchored(NEW).replace(r#"{"type":"diff""#, r#"{"type":"figure""#);
+    assert!(client_detail(&figure).contains("unknown variant"));
     let pushed = anchored(THREAD).replace(r#","drafts":["#, r#","other":["#);
     assert!(daemon_detail(&pushed).contains("missing field `drafts`"));
 }

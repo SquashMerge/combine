@@ -70,7 +70,8 @@ function elementViolations(element: Element): string[] {
           (name === 'image' && (attr === 'href' || attr === 'xlink:href')));
       if (!allowedImage) found.push(`URL attribute ${label}`);
     }
-    if (attr.startsWith('data-') && attr !== MARKER) found.push(`data attribute ${label}`);
+    // The ID of a diagram's node or group is only text.
+    if (attr.startsWith('data-') && attr !== MARKER && !(attr === 'data-id' && name === 'g')) found.push(`data attribute ${label}`);
     if (attr === MARKER && (name !== 'a' || !isOpenableUrl(value))) {
       found.push(`link marker ${label}`);
     }

@@ -13,7 +13,7 @@ let scrollTop = 0;
 beforeEach(() => {
   scrollTop = 0;
   const all = () => [...document.querySelectorAll('.combine-markdown > *')];
-  const above = () => document.querySelectorAll('.view-panel > :not(.view-panel-content)').length * 28;
+  const above = () => document.querySelectorAll('.view-panel > :not(.view-panel-page)').length * 28;
   const clamp = (value: number) => Math.max(0, Math.min(value, above() + all().length * LINE - VIEW));
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(function (this: Element) {
     return this.isConnected ? VIEW : 0;

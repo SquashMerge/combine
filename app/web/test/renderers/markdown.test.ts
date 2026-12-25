@@ -27,6 +27,50 @@ function markers(fragment: DocumentFragment): string[] {
   );
 }
 
+/** Each block element drawn from `source`, with its source lines. */
+async function blocks(source: string): Promise<string[]> {
+  const outcome = await renderMarkdown(source);
+  if (!outcome.ok) throw new Error(outcome.error.message);
+  const root = outcome.fragment.firstElementChild as Element;
+  const elements = [...root.querySelectorAll('blockquote,div,h1,h2,h3,h4,h5,h6,hr,li,ol,p,pre,table,tbody,td,th,thead,tr,ul')];
+  expect(outcome.lines).toHaveLength(elements.length);
+  return elements.map((element, at) => `${element.localName} ${outcome.lines![at]!.join('-')} ${element.textContent!.trim().split('\n')[0]}`.trim());
+}
+
+describe('10: the source lines of each block', () => {
+  it.each<[string, string, string[]]>([
+    ['headings, paragraphs and a rule', '# One\n\ntwo\nthree\n\nFour\n====\n\n---\n\nend', [
+      'h1 1-1 One', 'p 3-4 two', 'h1 6-7 Four', 'hr 9-9', 'p 11-11 end',
+    ]],
+    ['a tight list with nested items', '- a\n  more\n  - b\n    1. c\n- d\n\nend', [
+      'ul 1-6 a', 'li 1-2 a', 'ul 3-4 b', 'li 3-3 b', 'ol 4-4 c', 'li 4-4 c', 'li 5-5 d', 'p 7-7 end',
+    ]],
+    ['a loose list', '1. a\n\n   b\n2. c', ['ol 1-4 a', 'li 1-3 a', 'p 1-1 a', 'p 3-3 b', 'li 4-4 c', 'p 4-4 c']],
+    ['tasks', '- [ ] a\n- [x] b', ['ul 1-2 ☐︎ a', 'li 1-1 ☐︎ a', 'li 2-2 ☑︎ b']],
+    ['a table', 'x\n\n| a | b |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |', [
+      'p 1-1 x', 'table 3-6 a', 'thead 3-3 a', 'tr 3-3 a', 'th 3-3 a', 'th 3-3 b',
+      'tbody 5-6 1', 'tr 5-5 1', 'td 5-5 1', 'td 5-5 2', 'tr 6-6 3', 'td 6-6 3', 'td 6-6 4',
+    ]],
+    ['a fence, one never closed and an empty one', '```ts\nlet a;\n\nlet b;\n```\n\n~~~\n~~~\n\n```\nlast', [
+      'pre 2-4 let a;', 'pre 8-8', 'pre 11-11 last',
+    ]],
+    ['a fence never closed, with and without a last line break', '- ```\n  a1\n  a2\n\n```\nb1\nb2\nb3', [
+      'ul 1-4 a1', 'li 1-4 a1', 'pre 2-4 a1', 'pre 6-8 b1',
+    ]],
+    ['indented code', 'a\n\n    one\n\n    two\n\nb', ['p 1-1 a', 'pre 3-5 one', 'p 7-7 b']],
+    ['quotes, with a list and code in them', '> a\n> b\n>\n> - c\n>\n>   ```\n>   d\n>   ```\n\n> > e', [
+      'blockquote 1-8 a', 'p 1-2 a', 'ul 4-8 c', 'li 4-8 c', 'p 4-4 c', 'pre 7-7 d',
+      'blockquote 10-10 e', 'blockquote 10-10 e', 'p 10-10 e',
+    ]],
+  ])('%s', async (_name, source, expected) => expect(await blocks(source)).toEqual(expected));
+
+  it('an item that starts with a list or with code has its own lines', async () => {
+    expect(await blocks('- - a\n  - b\n- ```\n  c\n  ```')).toEqual([
+      'ul 1-5 a', 'li 1-2 a', 'ul 1-2 a', 'li 1-1 a', 'li 2-2 b', 'li 3-5 c', 'pre 4-4 c',
+    ]);
+  });
+});
+
 describe('renderMarkdown', () => {
   it('wraps the output in div.combine-markdown', async () => {
     const fragment = await rendered('# x');

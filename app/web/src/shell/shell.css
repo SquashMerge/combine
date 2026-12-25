@@ -1540,6 +1540,23 @@ li[data-dimmed="true"] > .terminal-entry .name {
   overflow-wrap: anywhere;
 }
 
+/* The words of a passage, at most four lines, with what stands around them fainter. */
+.request-words {
+  max-height: 72px;
+  margin: 0;
+  padding-left: 8px;
+  overflow: auto;
+  border-left: 2px solid var(--control-border);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.request-words > span {
+  color: var(--text-muted);
+}
+
 .request-place > .request-note {
   margin-left: 8px;
 }

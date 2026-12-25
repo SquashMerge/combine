@@ -1,4 +1,6 @@
 import { matchBlocks, successor } from '../model/blockDiff';
+import type { DrawnNote } from '../model/passage';
+import type { BlockLines } from '../model/render';
 
 /** The most matches found at once. */
 export const MATCH_LIMIT = 1_000;
@@ -21,10 +23,12 @@ interface Segment {
  */
 export interface DrawnText {
   text: string;
+  /** The same text, offset for offset, with its letter case. */
+  plain: string;
   /** In order, and where each starts. */
   segments: readonly Segment[];
   starts: readonly number[];
-  /** Where each block's text starts and ends, the blocks inside it included. */
+  /** Where each block's text starts and ends, the blocks inside it included. In document order, and then the root. */
   blocks: ReadonlyMap<Node, readonly [start: number, end: number]>;
 }
 
@@ -123,6 +127,8 @@ export function drawnText(root: Element): DrawnText {
         // Markdown puts no block inside a code block.
         pre = node.nodeName === 'PRE';
         const start = length;
+        // Its place in the order is before the blocks inside it.
+        blocks.set(node, [start, start]);
         visit(node);
         blocks.set(node, [start, length]);
         pre = false;
@@ -132,7 +138,29 @@ export function drawnText(root: Element): DrawnText {
   };
   visit(root);
   blocks.set(root, [0, length]);
-  return { text: fold(parts.join('')), segments, starts, blocks };
+  const plain = parts.join('');
+  return { text: fold(plain), plain, segments, starts, blocks };
+}
+
+/**
+ * A Markdown drawing as passages are looked for in it. `root` is the element `drawn` was read of, and
+ * `lines` are its renderer's. `null` where the two don't fit, so that no wrong line is ever named.
+ */
+export function noteOf(
+  drawn: DrawnText, root: Element, lines: readonly BlockLines[], file: string | null,
+): DrawnNote | null {
+  const blocks = [...drawn.blocks].filter(([node]) => node !== root);
+  if (blocks.length !== lines.length) return null;
+  return {
+    type: 'passage',
+    file,
+    // The breaks after the last block aren't drawn.
+    text: drawn.plain.replace(/\n+$/, ''),
+    blocks: blocks.map(([node, [start, end]], at) => {
+      const [first, last] = lines[at]!;
+      return { start, end, first, last, code: node.nodeName === 'PRE' };
+    }),
+  };
 }
 
 /** How many of `sorted` are at or below `value`. */
@@ -156,6 +184,25 @@ export function rangeOf(drawn: DrawnText, start: number, end: number): Range {
   const into = end - last.start;
   range.setEnd(last.node, into >= last.length ? last.to : Math.min(last.from + into, last.to));
   return range;
+}
+
+/** Where a point of the document is in the drawing's text: between two pieces of it, at the next one. */
+export function offsetOf(drawn: DrawnText, node: Node, offset: number): number {
+  const point = document.createRange();
+  point.setStart(node, offset);
+  let low = 0;
+  let high = drawn.segments.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    const { node: text, to } = drawn.segments[middle] as Segment;
+    // Whether the piece ends at or before the point.
+    if (point.comparePoint(text, to) <= 0) low = middle + 1;
+    else high = middle;
+  }
+  const segment = drawn.segments[low];
+  if (segment === undefined) return drawn.plain.length;
+  if (segment.node !== node || offset <= segment.from) return segment.start;
+  return Math.min(segment.start + offset - segment.from, segment.start + segment.length);
 }
 
 export interface Matches {

@@ -88,27 +88,74 @@ export interface DiffAnchor {
   about?: AboutThread;
 }
 
+/** A passage as it is drawn, with the source lines it comes from. */
+export interface PassageAnchor {
+  type: 'passage';
+  /** The project file the panel shows; `null` for Markdown of the panel's own. */
+  file: string | null;
+  start: number;
+  end: number;
+  text: string;
+  /** The text is only the start of what was picked. */
+  cut: boolean;
+  /** The drawn text around it. */
+  before: string;
+  after: string;
+  /** What stood in one place only when it was picked. */
+  only: Only;
+  /** It wasn't found when the comment was sent. */
+  lost: boolean;
+}
+
+/**
+ * The text, that text after `before`, that text before `after`, that text between the two, and the
+ * `gap` between the two, whatever is in it. Of a text kept only by its start, `gap` says that `after`
+ * stood once, right after its end.
+ */
+export interface Only {
+  text: boolean;
+  before: boolean;
+  after: boolean;
+  both: boolean;
+  gap: boolean;
+}
+
+/** A part of a Mermaid diagram. */
+export interface PartAnchor {
+  type: 'part';
+  kind: 'node' | 'group';
+  /** Its ID in the diagram's source. */
+  id: string;
+  /** Its label, which may be empty. */
+  text: string;
+  cut: boolean;
+  lost: boolean;
+}
+
+/** What a comment is on. */
+export type CommentAnchor = DiffAnchor | PassageAnchor | PartAnchor;
+
 /** A comment kept unsent. */
 export interface PanelDraft {
   id: DecimalU64;
   text: string;
-  anchor: DiffAnchor;
+  anchor: CommentAnchor;
   createdMs: number;
   updatedMs: number;
 }
 
 /**
  * Where a draft's lines are as it is sent: found at these numbers, looked for and not found, or
- * not looked for.
+ * not looked for. A passage has no section or blob there, and a part no numbers at all.
  */
 export type DraftPlace =
   | { type: 'at'; start: number; end: number; section: number; blob: string | null }
   | { type: 'lost' }
   | { type: 'unchecked' };
 
-/** A new comment on `anchor`, or with `id` new text for that draft, which keeps its lines. */
+/** A new comment on `anchor`, or with `id` new text for that draft, which keeps its anchor. */
 export type NewPanelDraft = { space: string; panel: string; text: string } & (
-  | { anchor: DiffAnchor; id?: never; key: string }
+  | { anchor: CommentAnchor; id?: never; key: string }
   | { id: DecimalU64; anchor?: never; key?: never }
 );
 
@@ -129,7 +176,7 @@ export interface PanelRequest {
   createdMs: number;
   updatedMs: number;
   /** Set for a comment. */
-  anchor: DiffAnchor | null;
+  anchor: CommentAnchor | null;
 }
 
 export interface PanelThread {
@@ -234,10 +281,44 @@ function parseAbout(value: unknown, what: string): AboutThread {
   };
 }
 
-function parseAnchor(value: unknown, what: string): DiffAnchor {
+function parseOnly(value: unknown, what: string): Only {
   const r = asRecord(value, what);
   return {
-    type: word(['diff'], r['type'], `${what}.type`),
+    text: flag(r['text'], `${what}.text`),
+    before: flag(r['before'], `${what}.before`),
+    after: flag(r['after'], `${what}.after`),
+    both: flag(r['both'], `${what}.both`),
+    gap: flag(r['gap'], `${what}.gap`),
+  };
+}
+
+function parseAnchor(value: unknown, what: string): CommentAnchor {
+  const r = asRecord(value, what);
+  const type = word(['diff', 'passage', 'part'] as const, r['type'], `${what}.type`);
+  if (type === 'diff') return parseDiffAnchor(r, what);
+  const text = str(r['text'], `${what}.text`);
+  const cut = flag(r['cut'], `${what}.cut`);
+  const lost = flag(r['lost'], `${what}.lost`);
+  if (type === 'part') {
+    return { type, kind: word(['node', 'group'] as const, r['kind'], `${what}.kind`), id: str(r['id'], `${what}.id`), text, cut, lost };
+  }
+  return {
+    type,
+    file: r['file'] === null ? null : str(r['file'], `${what}.file`),
+    start: whole(r['start'], `${what}.start`),
+    end: whole(r['end'], `${what}.end`),
+    text,
+    cut,
+    before: str(r['before'], `${what}.before`),
+    after: str(r['after'], `${what}.after`),
+    only: parseOnly(r['only'], `${what}.only`),
+    lost,
+  };
+}
+
+function parseDiffAnchor(r: Record<string, unknown>, what: string): DiffAnchor {
+  return {
+    type: 'diff',
     path: str(r['path'], `${what}.path`),
     side: word(DIFF_SIDES, r['side'], `${what}.side`),
     section: whole(r['section'], `${what}.section`),
@@ -565,8 +646,8 @@ export interface ThreadEntry {
   replyTo: DecimalU64 | null;
   /** Set while the box is on a comment and not on a request. */
   comment: CommentBox | null;
-  /** What the panel's diff, drawn now, is of; `null` while none is drawn. `change` counts its redraws. */
-  diff: { subject: string | null; change: number } | null;
+  /** What the panel draws now that comments can be on, as `subjectOf` names it; `null` while it draws none. `change` counts its redraws. */
+  shown: { subject: string; change: number } | null;
   /** The box's agent. */
   choice: ThreadChoice | null;
   /** By request ID, the agent of that row. */
@@ -589,7 +670,7 @@ export type PickedBy = 'pointer' | 'key';
 
 /** The box's comment: on lines just picked, or with `id` new text for a saved draft. */
 export interface CommentBox {
-  anchor: DiffAnchor;
+  anchor: CommentAnchor;
   id: DecimalU64 | null;
   by: PickedBy;
   /** Sent with every save of it as a new comment, so that the host stores it once. */
@@ -609,7 +690,7 @@ export const EMPTY_THREAD_ENTRY: ThreadEntry = {
   drafts: {},
   replyTo: null,
   comment: null,
-  diff: null,
+  shown: null,
   choice: null,
   rows: {},
   gone: false,
@@ -646,13 +727,16 @@ export interface ThreadSpace {
 }
 
 /**
- * Where a comment's lines are in the diff drawn now. `start` and `end` are there where the lines
- * are, which may be elsewhere than they were.
+ * Where what a comment is on is in the panel as it is drawn now. `start` and `end` are there where
+ * its lines are, which may be elsewhere than they were. A passage is `changed` when other words
+ * stand between its neighbours, and a passage or a part `lost` when it isn't found.
  */
 export interface CommentPlace {
-  at: 'here' | 'moved' | 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated';
+  at: 'here' | 'moved' | 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated' | 'changed' | 'lost';
   start?: number;
   end?: number;
+  /** A part's label now, when it is another. */
+  label?: string;
   /** The review thread the comment is about is there. */
   thread?: boolean;
 }
@@ -675,9 +759,9 @@ export interface ThreadControls {
   act: (space: SpaceKey, panel: string, action: ThreadAction, expected: ActionSession) => Promise<boolean>;
   /** A thread is drawn until the returned call; a box on a comment is then saved as a draft. */
   mounted: (space: SpaceKey, panel: string, session: () => ActionSession | null) => () => void;
-  /** The box goes to lines just picked in the panel's diff. A new one starts with `text`. */
+  /** The box goes to what was just picked in the panel. A new one starts with `text`. */
   pick: (
-    space: SpaceKey, panel: string, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
+    space: SpaceKey, panel: string, anchor: CommentAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
     expected: ActionSession | null, text?: string,
   ) => void;
   /** Opens the box on a draft's text. */
@@ -691,12 +775,12 @@ export interface ThreadControls {
   sendDrafts: (
     space: SpaceKey, panel: string, ids: readonly DecimalU64[], terminal: TermId | null, expected: ActionSession,
   ) => Promise<boolean>;
-  /** Where lines come in the diff drawn now, for listing comments in its order. */
-  rank: (space: SpaceKey, panel: string, anchor: DiffAnchor) => number;
-  /** Where the lines are in the diff drawn now; `null` while none is drawn. */
-  place: (space: SpaceKey, panel: string, anchor: DiffAnchor) => CommentPlace | null;
-  /** Has the diff drawn now go to the lines. */
-  goTo: (space: SpaceKey, panel: string, anchor: DiffAnchor, to?: 'thread') => void;
+  /** Where it comes in what the panel draws now, for listing comments in that order. */
+  rank: (space: SpaceKey, panel: string, anchor: CommentAnchor) => number;
+  /** Where it is in what the panel draws now; `null` while that is nothing to comment on. */
+  place: (space: SpaceKey, panel: string, anchor: CommentAnchor) => CommentPlace | null;
+  /** Has the panel go to it. */
+  goTo: (space: SpaceKey, panel: string, anchor: CommentAnchor, to?: 'thread') => void;
   /** Opens the list, if it is closed with its plain requests in `order`, at one of its rows. */
   showRow: (space: SpaceKey, panel: string, id: DecimalU64, order: readonly DecimalU64[]) => void;
 }
@@ -715,25 +799,70 @@ export const removedName = (panel: string, removal: number): string => `${panel}
 /** The panel ID in a name from `removedName`, or the ID given. */
 export const panelOfName = (name: string): string => name.split('\u0000')[0]!;
 
-/** The lines a comment is on, as the box and the list name them. */
-export function linesLabel({ path, side, start, end }: DiffAnchor): string {
-  return `${path}, ${side} ${start === end ? `line ${start}` : `lines ${start}–${end}`}`;
+/** What a comment is on, as the box and the list name it. */
+export function linesLabel(anchor: CommentAnchor): string {
+  if (anchor.type === 'part') {
+    const { kind, id, text } = anchor;
+    return `${kind === 'node' ? 'Node' : 'Group'} ${id}${text === '' ? '' : `, "${text.replaceAll('\n', ' ')}"`}`;
+  }
+  const { start, end } = anchor;
+  const lines = start === end ? `line ${start}` : `lines ${start}–${end}`;
+  if (anchor.type === 'diff') return `${anchor.path}, ${anchor.side} ${lines}`;
+  return anchor.file === null ? `L${lines.slice(1)} of this note` : `${anchor.file}, ${lines}`;
+}
+
+/** Goes to what a comment is on, or to the review thread it is about. */
+export type CommentReach = (anchor: CommentAnchor, to?: 'thread') => void;
+
+/** Names what a comment's anchor is in, so that comments on something else are told apart. */
+export function subjectOf(anchor: DiffAnchor | Pick<PassageAnchor, 'type' | 'file'> | Pick<PartAnchor, 'type'>): string {
+  switch (anchor.type) {
+    case 'diff': return `diff:${anchor.subject?.id ?? ''}`;
+    case 'passage': return anchor.file === null ? 'note' : `file:${anchor.file}`;
+    case 'part': return 'diagram';
+  }
+}
+
+/** What the list calls comments on something that isn't drawn now. */
+export function subjectLabel(anchor: CommentAnchor): string {
+  switch (anchor.type) {
+    case 'diff': return anchor.subject?.label || 'Another diff';
+    case 'passage': return anchor.file === null ? "In this panel's earlier text" : `In ${anchor.file}`;
+    case 'part': return 'In an earlier diagram';
+  }
 }
 
 /** What the box opens with for a review thread. */
 export const ADDRESS_TEXT = 'Address this comment.';
 
 /** Whose review thread a comment is about, or `null` for one on lines alone. */
-export const aboutLabel = ({ about }: DiffAnchor): string | null =>
-  (about === undefined ? null : `About ${about.said[0]?.author ?? 'a reviewer'}'s comment`);
+export function aboutLabel(anchor: CommentAnchor): string | null {
+  if (anchor.type !== 'diff' || anchor.about === undefined) return null;
+  return `About ${anchor.about.said[0]?.author ?? 'a reviewer'}'s comment`;
+}
+
+export const lowerFirst = (text: string): string => text.replace(/^./, (first) => first.toLowerCase());
 
 /** A box on lines, as screen readers name it. */
-export const commentLabel = (anchor: DiffAnchor): string =>
-  [`Comment on ${linesLabel(anchor)}`, aboutLabel(anchor)?.replace('About', 'about')].filter(Boolean).join(', ');
+export const commentLabel = (anchor: CommentAnchor): string =>
+  [`Comment on ${namesPath(anchor) ? linesLabel(anchor) : lowerFirst(linesLabel(anchor))}`, aboutLabel(anchor)?.replace('About', 'about')].filter(Boolean).join(', ');
+
+const namesPath = (anchor: CommentAnchor): boolean =>
+  anchor.type === 'diff' || (anchor.type === 'passage' && anchor.file !== null);
 
 /** Whether Shift-click leaves the box's lines as they are: a saved draft's, and those of a review thread. */
 export const linesFixed = (box: Pick<CommentBox, 'id' | 'anchor'> | null | undefined): boolean =>
-  box != null && (box.id !== null || box.anchor.about !== undefined);
+  box != null && (box.id !== null || box.anchor.type !== 'diff' || box.anchor.about !== undefined);
+
+/**
+ * Whether two comments are on the same lines, passage or part. Two passages are told apart by their
+ * words and what stands around them, as the daemon does, since a send may change their lines.
+ */
+export function sameAnchor(a: CommentAnchor, b: CommentAnchor): boolean {
+  if (a.type === 'diff') return b.type === 'diff' && sameLines(a, b);
+  if (a.type === 'part') return b.type === 'part' && a.kind === b.kind && a.id === b.id && a.text === b.text;
+  return b.type === 'passage' && a.file === b.file && a.text === b.text && a.before === b.before && a.after === b.after;
+}
 
 /** Two review threads on the same lines are told apart, and the user's own comment from both. */
 export const sameLines = (a: DiffAnchor, b: DiffAnchor): boolean =>
@@ -743,6 +872,9 @@ export const sameLines = (a: DiffAnchor, b: DiffAnchor): boolean =>
 
 /** The most bytes a path takes once quoted; a comment on a longer one is refused. */
 export const PATH_QUOTED_MAX_BYTES = 1_024;
+
+/** The most bytes a part's ID takes once quoted. */
+export const PART_ID_QUOTED_MAX_BYTES = 512;
 
 /** Every UTF-16 unit of the text as a `\u` escape. */
 export const codeUnits = (text: string): string => Array.from({ length: text.length }, (_, at) =>
@@ -774,5 +906,15 @@ export const typedCharacters = (name: string, skills: boolean): string[] =>
 export const quotedPath = (path: string, skills: boolean): string => `"${typedCharacters(path, skills).join('')}"`;
 
 /** As the daemon counts at a save, where the agent isn't known: as written for one that calls skills by `$`. */
-export const pathTooLong = (path: string): boolean =>
-  new TextEncoder().encode(quotedPath(path, true)).length > PATH_QUOTED_MAX_BYTES;
+export const pathTooLong = (path: string): boolean => quotedBytes(path) > PATH_QUOTED_MAX_BYTES;
+
+const quotedBytes = (name: string): number => new TextEncoder().encode(quotedPath(name, true)).length;
+
+/** Whether the host would refuse a comment there for the length of a path or an ID. */
+export function unquotable(anchor: CommentAnchor): boolean {
+  switch (anchor.type) {
+    case 'diff': return pathTooLong(anchor.path);
+    case 'passage': return anchor.file !== null && pathTooLong(anchor.file);
+    case 'part': return quotedBytes(anchor.id) > PART_ID_QUOTED_MAX_BYTES;
+  }
+}

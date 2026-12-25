@@ -658,7 +658,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                   : { onPanelView: (value: JsonObject | null) => onPanelView(space, active, value) })}
               />
             ) : (
-              <ViewPanel key={key} {...common} listenForShortcut={listenForShortcut} />
+              <ViewPanel key={key} {...common} listenForShortcut={listenForShortcut}
+                {...(threads === undefined ? {} : { threads })} />
             );
           })()
         )}
