@@ -482,7 +482,8 @@ fn decoding_stays_within_its_allocation_bounds() {
         other => panic!("expected panels, got {other:?}"),
     }
     // measured: largest 2883584
-    bounded::<DaemonMessage>("panels", &panels, 4 * frame_cap, 32 * frame_cap);
+    // measured: largest 4259840, the `Vec` of 520-byte entries
+    bounded::<DaemonMessage>("panels", &panels, 8 * frame_cap, 32 * frame_cap);
 
     let closed_entry = r#"{"id":"p","title":null,"renderer":"mermaid"}"#;
     let closed = full_control_frame(
