@@ -36,6 +36,9 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(10);
 const READ_LIMIT: Duration = Duration::from_secs(30);
 /// The most a command that answers in lines may write.
 const ANSWER_MAX: usize = 1024 * 1024;
+/// The most bytes of new files one read takes: git hashes each one whole, also one it shows as
+/// binary, and must do so within its limit.
+const NEW_BYTES_MAX: u64 = 512 * 1024 * 1024;
 /// The automatic base is the first of these there is.
 const AUTOMATIC: [&str; 5] = [
     "refs/remotes/origin/HEAD",
@@ -256,7 +259,7 @@ impl GitLocalChanges {
             (Some(0 | 1), output) => {
                 parse::settings(&output).map_err(|_| failed("config", None))?
             }
-            (Some(128), _) => return Err(self.why_no_repository(&folder)),
+            (Some(128), _) => return Err(self.why_no_repository(&folder, "config")),
             (status, _) => return Err(failed("config", status)),
         };
         if settings.partial && program.version < program::OLDEST_FOR_PARTIAL {
@@ -286,7 +289,7 @@ impl GitLocalChanges {
         }
         let output = match self.capture("rev-parse", command, None, limit)? {
             (Some(0), output) => output,
-            (Some(128), _) => return Err(self.why_no_repository(&folder)),
+            (Some(128), _) => return Err(self.why_no_repository(&folder, "rev-parse")),
             (status, _) => return Err(failed("rev-parse", status)),
         };
         let lines: Vec<&[u8]> = output
@@ -324,8 +327,9 @@ impl GitLocalChanges {
         Ok((repository, settings.partial))
     }
 
-    /// Git says the same of no repository and of another user's one.
-    fn why_no_repository(&self, folder: &Path) -> ChangesError {
+    /// Why `command` exited with 128, which git also does for no repository and for another
+    /// user's one.
+    fn why_no_repository(&self, folder: &Path, command: &'static str) -> ChangesError {
         let owns = |path: &Path| match self.config.owns {
             Some(owns) => owns(path),
             None => match (fs::metadata(path), fs::metadata(&self.config.data)) {
@@ -339,6 +343,11 @@ impl GitLocalChanges {
         match holder {
             Some(holder) if !owns(holder) || !owns(&holder.join(".git")) => {
                 ChangesError::OtherOwner
+            }
+            // A repository is there and git can't read it: a broken setting, or an extension
+            // it doesn't know.
+            Some(holder) if holds_repository(folder, &holder.join(".git")) => {
+                failed(command, Some(128))
             }
             _ => ChangesError::NoRepository,
         }
@@ -489,8 +498,8 @@ impl GitLocalChanges {
         }
     }
 
-    /// Command 6: enters the new files in the private index, and answers how many couldn't be
-    /// opened. A changed file that can't be ends the read, as it would end `git diff`.
+    /// Command 6: enters the new files in the private index, and answers how many were left out
+    /// as too big or not to be opened. A changed file that can't be ends the read, as it would end `git diff`.
     fn enter_new(
         &self,
         look: &Look,
@@ -506,18 +515,21 @@ impl GitLocalChanges {
             }
         }
         let mut entries = Vec::new();
-        let mut unreadable = 0;
+        let mut left_out = 0;
+        let mut bytes = 0;
         for path in &look.status.new {
             limit.check().map_err(|halt| halted("update-index", halt))?;
             match index::look(&repository.top, path) {
-                Found::Readable(mode) => {
+                Found::Readable(_, size) if size > NEW_BYTES_MAX - bytes => left_out += 1,
+                Found::Readable(mode, size) => {
+                    bytes += size;
                     entries.extend_from_slice(
                         format!("{mode} {}\t", repository.empty_blob).as_bytes(),
                     );
                     entries.extend_from_slice(path);
                     entries.push(0);
                 }
-                Found::Unreadable => unreadable += 1,
+                Found::Unreadable => left_out += 1,
                 Found::Folder | Found::Gone => {}
             }
         }
@@ -529,7 +541,7 @@ impl GitLocalChanges {
                 return Err(failed("update-index", status));
             }
         }
-        Ok(unreadable)
+        Ok(left_out)
     }
 
     fn read_within(
@@ -548,7 +560,7 @@ impl GitLocalChanges {
             index: Some(&index),
             objects: Some((&objects, &look.repository.objects)),
         };
-        let unreadable = self.enter_new(&look, private, limit)?;
+        let skipped = self.enter_new(&look, private, limit)?;
 
         let against = look.head.base_commit.as_deref();
         let mut command = self.command(&look.repository, private);
@@ -596,12 +608,12 @@ impl GitLocalChanges {
             End::Enough => return Err(failed("diff", None)),
         }
         let (files, truncated) = diff.finish().map_err(|_| failed("diff", None))?;
-        let left_out = look.status.new_found - look.status.new.len() as u64;
+        let past_the_count = look.status.new_found - look.status.new.len() as u64;
         Ok(Changes {
             head: look.head,
             files,
             truncated,
-            omitted_new: left_out + unreadable,
+            omitted_new: past_the_count + skipped,
             fingerprint: look.fingerprint,
         })
     }
@@ -655,6 +667,12 @@ fn old_git(needs: &'static str, (major, minor): (u32, u32)) -> ChangesError {
         needs,
         found: format!("{major}.{minor}"),
     }
+}
+
+/// Whether `dot_git` is a repository's and `folder` is in its working tree rather than in it.
+fn holds_repository(folder: &Path, dot_git: &Path) -> bool {
+    !folder.starts_with(dot_git)
+        && (dot_git.is_file() || dot_git.join("HEAD").symlink_metadata().is_ok())
 }
 
 /// Whether `top` is `folder` or a folder that holds it, whatever path leads to either.

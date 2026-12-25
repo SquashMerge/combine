@@ -162,8 +162,9 @@ pub(super) fn metadata(top: &Path, path: &[u8]) -> io::Result<Metadata> {
 /// What the daemon finds at a path git listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Found {
-    /// A file git can read, with its index mode, or a link, which needs no opening.
-    Readable(&'static str),
+    /// A file git can read or a link, which needs no opening, with its index mode and its
+    /// length.
+    Readable(&'static str, u64),
     Folder,
     /// It isn't there any more.
     Gone,
@@ -185,7 +186,7 @@ pub(super) fn look(top: &Path, path: &[u8]) -> Found {
         Err(_) => return Found::Unreadable,
     };
     if about.is_symlink() {
-        return Found::Readable("120000");
+        return Found::Readable("120000", about.len());
     }
     if about.is_dir() {
         return Found::Folder;
@@ -197,7 +198,7 @@ pub(super) fn look(top: &Path, path: &[u8]) -> Found {
     match opened {
         Ok(about) if about.is_file() => {
             let runs = std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o111 != 0;
-            Found::Readable(if runs { "100755" } else { "100644" })
+            Found::Readable(if runs { "100755" } else { "100644" }, about.len())
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Found::Gone,
         _ => Found::Unreadable,

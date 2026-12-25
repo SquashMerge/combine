@@ -1257,7 +1257,7 @@ fn a_stopped_read_leaves_nothing() {
     });
     let error = slow.read(&folder, None, &Cancel::default()).unwrap_err();
     assert_eq!(error, ChangesError::TookTooLong);
-    assert_eq!(error.to_string(), "Git took longer than 30 seconds.");
+    assert_eq!(error.to_string(), "Git took too long.");
     assert_eq!(scratch.private_folders(), 0);
 
     // What an earlier daemon left goes at start.
@@ -1346,4 +1346,63 @@ fn a_linked_index_is_not_read() {
         .check(folder, None, &Cancel::default())
         .is_err());
     assert_eq!(scratch.private_folders(), 0);
+}
+
+#[test]
+fn big_new_files_are_left_out_and_counted() {
+    let scratch = Scratch::new();
+    let sized = |name: &str, mebibytes: u64| {
+        let file = fs::File::create(scratch.repo.join(name)).unwrap();
+        file.set_len(mebibytes * 1024 * 1024).unwrap();
+    };
+    // Sparse, so they take no disk. Together the first two pass the limit on the sum.
+    sized("a", 300);
+    sized("b", 300);
+    sized("huge", 2048);
+    scratch.write("small", "s\n");
+
+    let changes = scratch.read();
+    assert_eq!(paths(&changes), ["a", "small"]);
+    assert_eq!(changes.omitted_new, 2);
+}
+
+#[test]
+fn names_that_differ_only_in_bytes_stay_apart() {
+    let scratch = Scratch::new();
+    let blob = scratch.git(&["rev-parse", "HEAD:f"]);
+    // Committed and not on disk, which no file system has to agree to.
+    for name in [&b"n\xfe"[..], b"n\xff"] {
+        let mut entry = format!("100644,{blob},").into_bytes();
+        entry.extend_from_slice(name);
+        let added = scratch
+            .plain_git(&scratch.repo, &["update-index", "--add", "--cacheinfo"])
+            .arg(OsStr::from_bytes(&entry))
+            .status()
+            .unwrap();
+        assert!(added.success());
+    }
+    scratch.git(&["commit", "-q", "-m", "bytes"]);
+
+    let changes = scratch.read_base("HEAD").unwrap();
+    assert_eq!(paths(&changes), ["n\u{fffd}", "n\u{fffd} (2)"]);
+}
+
+#[test]
+fn a_repository_git_cannot_read_isnt_called_none() {
+    let unread = |command| {
+        Err(ChangesError::Failed {
+            command,
+            status: Some(128),
+        })
+    };
+    let scratch = Scratch::new();
+    scratch.append("repo/.git/config", b"[broken\n");
+    assert_eq!(scratch.read_base(""), unread("config"));
+
+    let scratch = Scratch::new();
+    scratch.append(
+        "repo/.git/config",
+        b"[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunheardof = true\n",
+    );
+    assert_eq!(scratch.read_base(""), unread("rev-parse"));
 }

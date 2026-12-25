@@ -96,7 +96,7 @@ pub struct Changes {
     pub files: Vec<ChangedFile>,
     /// There are more changed files than `files` holds.
     pub truncated: bool,
-    /// New files left out: past the limit, or not to be opened.
+    /// New files left out: past a limit on their number or size, or not to be opened.
     pub omitted_new: u64,
     /// Of the look at the folder this read began with.
     pub fingerprint: Fingerprint,
@@ -153,7 +153,7 @@ impl fmt::Display for ChangesError {
                  fetch them."
             ),
             ChangesError::CantOpen(path) => write!(f, "Git can't open \"{path}\"."),
-            ChangesError::TookTooLong => f.write_str("Git took longer than 30 seconds."),
+            ChangesError::TookTooLong => f.write_str("Git took too long."),
             ChangesError::Cancelled | ChangesError::Failed { .. } => {
                 f.write_str("Git couldn't read the changes.")
             }

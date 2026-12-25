@@ -1,6 +1,7 @@
 //! What git writes: the names in its settings, its status and its diff. Read as bytes, and as a
 //! stream where a repository decides the length.
 
+use std::collections::HashSet;
 use std::mem;
 
 use crate::model::{ChangeStatus, ChangedFile};
@@ -246,6 +247,7 @@ pub(super) struct Diff {
     found: usize,
     current: Sections,
     records: Vec<ChangedFile>,
+    paths: HashSet<String>,
     bytes: usize,
     full: bool,
 }
@@ -374,7 +376,7 @@ impl Diff {
         }
         let mut patch = current.patch;
         let mut record = ChangedFile {
-            path: entry.path.clone(),
+            path: unused(&entry.path, &self.paths),
             old_path: entry.old_path.clone(),
             status: entry.status,
             binary: current.binary,
@@ -392,10 +394,23 @@ impl Diff {
             return Ok(());
         }
         self.bytes += bytes;
+        self.paths.insert(record.path.clone());
         self.records.push(record);
         self.full = self.records.len() == FILES_MAX && self.found > FILES_MAX;
         Ok(())
     }
+}
+
+/// `path`, numbered if a record has it already: names that differ only in bytes that aren't
+/// UTF-8 read the same, and a record's path is its key.
+fn unused(path: &str, taken: &HashSet<String>) -> String {
+    let mut name = path.to_owned();
+    let mut number = 1;
+    while taken.contains(&name) {
+        number += 1;
+        name = format!("{path} ({number})");
+    }
+    name
 }
 
 /// The part of a mode that says what kind of file it is.
