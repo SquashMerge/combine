@@ -4,7 +4,7 @@ import type { FocusEvent, KeyboardEvent, RefObject } from 'react';
 import type { DecimalU64 } from '../../model/ids';
 import { VIEWED_MAX_ENTRIES } from '../../model/panelView';
 import type { LinePlace } from '../../model/panelView';
-import type { BoundDiff, BoundNode } from './binder';
+import type { BoundDiff, BoundItem, BoundNode } from './binder';
 import { OPEN_URL_ATTRIBUTE } from '../links';
 import type { FileCards } from './diffComments';
 import { CHUNK_ROWS, displayRows, isLarge, lineCount, parseDiff, STEP_ROWS, viewedMark } from './diffModel';
@@ -53,8 +53,8 @@ export function isViewed(viewed: ReadonlySet<string>, node: BoundDiff): boolean 
   return viewed.size > 0 && !!node.path && viewed.has(viewedMark(node));
 }
 
-/** The folds with the file marked, or not. Its own fold goes, so it starts again: folded if viewed. */
-export function withViewed(folds: DiffFolds, node: BoundDiff, on: boolean): DiffFolds {
+/** The folds with the file marked, or not, whose own fold is under `key`. Its own fold goes, so it starts again: folded if viewed. */
+export function withViewed(folds: DiffFolds, node: BoundDiff, key: string, on: boolean): DiffFolds {
   const mark = viewedMark(node);
   const viewed = new Set(folds.viewed);
   viewed.delete(mark);
@@ -64,7 +64,7 @@ export function withViewed(folds: DiffFolds, node: BoundDiff, on: boolean): Diff
     viewed.delete(oldest);
   }
   const files = new Map(folds.files);
-  files.delete(node.path!);
+  files.delete(key);
   return { ...folds, files, viewed };
 }
 
@@ -84,6 +84,8 @@ export interface DiffRowValue {
   /** The part of this row near the viewport, or null while the list has no height. */
   near: Near | null;
   folds: DiffFolds;
+  /** The list's files whose path isn't theirs alone. */
+  repeats: Repeats;
   setSteps(key: string, steps: number, file: HTMLElement): void;
   /** Marks the file viewed, or not. Only in a list that fills its panel. */
   toggleViewed: ((file: HTMLElement) => void) | undefined;
@@ -116,7 +118,7 @@ export interface DiffRowValue {
 
 /** The line a list of diffs holds in place while heights change around it. */
 export interface Reading extends LinePlace {
-  /** The file's path, or its node's where it has none, and the row it was in. */
+  /** The file's key in its list (`diffRows`), and the row it was in. */
   key: string;
   index: number;
   /** Where that row sat in the viewport. */
@@ -291,6 +293,52 @@ export function diffsIn(node: BoundNode, path: string): { node: BoundDiff; path:
   if (node.node === 'diff') return [{ node, path }];
   if (node.node !== 'stack' && node.node !== 'row' && node.node !== 'section') return [];
   return node.children.flatMap((child, index) => diffsIn(child, `${path}/children/${index}`));
+}
+
+/** A diff in a list's row, by the path of its node, and the key its fold, place and strip are kept by. */
+export interface RowDiff {
+  node: BoundDiff;
+  path: string;
+  key: string;
+}
+
+/**
+ * The diffs of each row. A file's key is its path; a custom record can repeat one, and a later file
+ * with it has its position among them behind a NUL, which no path can hold. One without a path has
+ * its node's.
+ */
+export function diffRows(items: readonly BoundItem[], path: string): RowDiff[][] {
+  const seen = new Map<string, number>();
+  return items.map(({ item }, index) => diffsIn(item, `${path}/items/${index}/item`).map((diff) => {
+    const own = diff.node.path;
+    if (!own) return { ...diff, key: diff.path };
+    const nth = (seen.get(own) ?? 0) + 1;
+    seen.set(own, nth);
+    return { ...diff, key: nth === 1 ? own : `${own}\0${nth}` };
+  }));
+}
+
+/** What a diff can't tell from its own path: the key of a later file with that path, and all that have it. */
+export interface Repeats {
+  /** By the path of the node. */
+  keys: ReadonlyMap<string, string>;
+  files: ReadonlyMap<BoundDiff, readonly BoundDiff[]>;
+}
+const NO_REPEATS: Repeats = { keys: new Map(), files: new Map() };
+
+export function repeatsIn(rows: readonly (readonly RowDiff[])[]): Repeats {
+  const all = rows.flat();
+  const later = all.filter(({ node, key }) => node.path && key !== node.path);
+  if (later.length === 0) return NO_REPEATS;
+  const paths = new Set(later.map(({ node }) => node.path!));
+  const equal = new Map<string, BoundDiff[]>();
+  for (const { node } of all) {
+    if (node.path && paths.has(node.path) && !isAbsent(node)) equal.set(node.path, [...equal.get(node.path) ?? [], node]);
+  }
+  return {
+    keys: new Map(later.map(({ path, key }) => [path, key])),
+    files: new Map([...equal.values()].flatMap((nodes) => nodes.map((node) => [node, nodes]))),
+  };
 }
 
 const isNode = (value: unknown): value is { node?: unknown; item?: unknown; children?: unknown } =>

@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { BoundDiff } from './binder';
-import { anchorOf, linesAround, placeOf } from './diffComments';
+import { anchorOf, linesAround, locate, placeOf } from './diffComments';
 import type { DiffAnchor, DiffComments, DiffRange, Picking } from './diffComments';
 import { drawnNode } from './diffCopy';
 import { findLine, LINE_ROWS, rowsIn, shownIndex } from './diffList';
@@ -69,8 +69,10 @@ function swallowClick(): void {
 const sideOf = (row: DisplayRow & { type: 'line' }, cell: HTMLElement): Side =>
   cell.dataset.side === 'old' || cell.dataset.side === 'new' ? cell.dataset.side : row.new === null ? 'old' : 'new';
 
-export function usePicking({ node, file, rows, comments }: {
+export function usePicking({ node, equals, file, rows, comments }: {
   node: BoundDiff;
+  /** The files of the list with this path, where it isn't the only one. */
+  equals: readonly BoundDiff[] | undefined;
   file: DiffFile | null;
   /** All the file's rows, those of steps not opened too. */
   rows: readonly DisplayRow[] | null;
@@ -83,8 +85,12 @@ export function usePicking({ node, file, rows, comments }: {
   const placed = useMemo((): DiffRange | null => {
     if (anchor === undefined || file === null || anchor.path !== node.path) return null;
     const place = placeOf(anchor, { files: [node], subject, complete: true });
-    return place.at === 'here' || place.at === 'moved' ? place : null;
-  }, [anchor, file, node, subject]);
+    // The same lines of the same version are marked wherever they are. Others only in the one file that has them.
+    if (place.at === 'here') return place;
+    if (place.at !== 'moved' || equals === undefined) return place.at === 'moved' ? place : null;
+    const only = locate(anchor, { files: equals, subject, complete: true });
+    return only.place.at === 'moved' && only.node === node ? place : null;
+  }, [anchor, equals, file, node, subject]);
 
   const latest = useRef({ node, file, rows, comments, placed });
   useLayoutEffect(() => { latest.current = { node, file, rows, comments, placed }; });
@@ -218,18 +224,25 @@ export function usePicking({ node, file, rows, comments }: {
  * is still on the page, else to its file's row. False where the file isn't mounted.
  */
 export function focusPicked(panel: ParentNode, anchor: DiffAnchor, by: Picking['by']): boolean {
-  const root = [...panel.querySelectorAll<HTMLElement>('.combine-view__diff[data-path]')]
-    .find(({ dataset }) => dataset.path === anchor.path);
-  const item = root?.closest<HTMLElement>('li.combine-view__list-item');
-  const node = root === undefined ? undefined : drawnNode(root);
-  if (item == null || node === undefined) return false;
-  const place = by === 'key' ? placeOf(anchor, { files: [node], subject: anchor.subject, complete: true }) : null;
-  const line = place?.at === 'here' || place?.at === 'moved'
-    ? findLine(item, anchor.path, { side: place.side, n: place.start, section: place.section }) : null;
+  const roots = [...panel.querySelectorAll<HTMLElement>('.combine-view__diff[data-path]')]
+    .filter(({ dataset }) => dataset.path === anchor.path)
+    .flatMap((root) => {
+      const item = root.closest<HTMLElement>('li.combine-view__list-item');
+      const node = drawnNode(root);
+      return item === null || node === undefined ? [] : [{ root, item, node }];
+    })
+    // A path can be there twice. The lines were picked in the active row, if that has them.
+    .sort((a, b) => b.item.tabIndex - a.item.tabIndex);
+  if (roots.length === 0) return false;
+  const { place, node } = locate(anchor, { files: roots.map((each) => each.node), subject: anchor.subject, complete: true });
+  const { root, item } = roots.find((each) => each.node === node) ?? roots[0]!;
+  const line = by === 'key' && (place.at === 'here' || place.at === 'moved')
+    ? findLine(item, root.dataset.key!, { side: place.side, n: place.start, section: place.section }) : null;
   // A review thread's button opened the box, and gets the focus back.
-  const thread = by !== 'key' || anchor.about?.url == null ? undefined
-    : node.threads?.items.find(({ url }) => url === anchor.about!.url)?.id;
-  const card = [...root!.querySelectorAll<HTMLElement>('[data-thread]')].find(({ dataset }) => dataset.thread === thread);
+  const url = by === 'key' ? anchor.about?.url : undefined;
+  const reviewed = url == null ? undefined : roots.find((each) => each.node.threads?.items.some((thread) => thread.url === url));
+  const id = reviewed?.node.threads!.items.find((thread) => thread.url === url)!.id;
+  const card = [...reviewed?.root.querySelectorAll<HTMLElement>('[data-thread]') ?? []].find(({ dataset }) => dataset.thread === id);
   giveBackFocus(card?.querySelector<HTMLElement>('[data-address]') ?? line ?? item);
   return true;
 }
