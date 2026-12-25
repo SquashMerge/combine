@@ -587,7 +587,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
     out || offline !== null || offered.session === null || !chosen || answered || tooLong || draft.trim() === '';
 
   // A draft needs no agent; to send it does.
-  const unsaved = out || offline !== null || offered.session === null || unnamable || draft.trim() === '';
+  const unsaved = out || offline !== null || offered.session === null || tooLong || unnamable || draft.trim() === '';
   const save = (): void => {
     if (!unsaved && offered.session !== null) void store.saveComment(space, panel, offered.session);
   };

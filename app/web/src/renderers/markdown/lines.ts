@@ -23,7 +23,8 @@ export function blockLines(tokens: readonly Token[]): BlockLines[] {
     let own: BlockLines = token.map === null && inside !== undefined ? lines[inside.at]! : [from + 1, Math.max(after, from + 1)];
     if (token.type === 'fence' || token.type === 'code_block') {
       const first = token.type === 'fence' ? from + 2 : from + 1;
-      own = [first, Math.max(first, first + token.content.split('\n').length - 2)];
+      // Without a closing fence the text can end with no line break.
+      own = [first, Math.max(first, first + token.content.replace(/\n$/, '').split('\n').length - 1)];
     }
     if (token.hidden) {
       // A tight list draws no paragraph: its text is the item's.

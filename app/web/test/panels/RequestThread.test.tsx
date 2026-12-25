@@ -2170,6 +2170,19 @@ describe('comments, after review', () => {
     });
 });
 
+it('a comment over 8,192 bytes is not saved, whatever asks for it', async () => {
+  const app = mount();
+  pick(app, lines(1));
+  type('x'.repeat(8_193));
+  expect(off(screen.getByRole('button', { name: 'Add comment' }))).toBe(true);
+  await press('Add comment');
+  cmdEnter();
+  expect(app.port.threadDrafts).toHaveLength(0);
+  type('x'.repeat(8_192));
+  await press('Add comment');
+  expect(app.port.threadDrafts).toHaveLength(1);
+});
+
 describe('16: comments on a text or a diagram', () => {
   const placeButton = (at: Element) => at.querySelector<HTMLButtonElement>('.request-place button');
   const passage = (text: string, over: Partial<PassageAnchor> = {}): PassageAnchor => ({

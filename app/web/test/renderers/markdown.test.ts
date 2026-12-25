@@ -54,6 +54,9 @@ describe('10: the source lines of each block', () => {
     ['a fence, one never closed and an empty one', '```ts\nlet a;\n\nlet b;\n```\n\n~~~\n~~~\n\n```\nlast', [
       'pre 2-4 let a;', 'pre 8-8', 'pre 11-11 last',
     ]],
+    ['a fence never closed, with and without a last line break', '- ```\n  a1\n  a2\n\n```\nb1\nb2\nb3', [
+      'ul 1-4 a1', 'li 1-4 a1', 'pre 2-4 a1', 'pre 6-8 b1',
+    ]],
     ['indented code', 'a\n\n    one\n\n    two\n\nb', ['p 1-1 a', 'pre 3-5 one', 'p 7-7 b']],
     ['quotes, with a list and code in them', '> a\n> b\n>\n> - c\n>\n>   ```\n>   d\n>   ```\n\n> > e', [
       'blockquote 1-8 a', 'p 1-2 a', 'ul 4-8 c', 'li 4-8 c', 'p 4-4 c', 'pre 7-7 d',
