@@ -260,7 +260,7 @@ pub fn add_request(
         anchor: None,
         key,
     });
-    commit(thread, next, &[id], true)
+    commit_user(thread, next, &[id])
 }
 
 /// A new comment, kept unsent under `id`.
@@ -431,7 +431,8 @@ pub fn send_drafts(
         return Err(ThreadRefusal::TooManyOpen);
     }
     // The drafts had their room when they were saved.
-    commit(thread, next, &sent, false)
+    commit(thread, next, &sent);
+    Ok(())
 }
 
 /// The user removes a draft, or a finished request.
@@ -550,7 +551,7 @@ pub fn answer_question(
     request.messages.push(queued(text, now_ms));
     request.phase = RequestPhase::Open;
     request.updated_ms = now_ms;
-    commit(thread, next, &[id], true)
+    commit_user(thread, next, &[id])
 }
 
 /// The user's pick of an agent, which releases every queued message, and queues again the last
@@ -904,15 +905,16 @@ fn answerable(thread: &Thread, id: u64) -> Result<usize, ThreadRefusal> {
     Ok(at)
 }
 
-/// Keeps `next`, unless it adds text and doesn't fit even without the other finished requests.
-/// Unsent drafts don't count, so they never make a request or an answer fail.
-fn commit(
-    thread: &mut Thread,
-    mut next: Thread,
-    keep: &[u64],
-    adds_text: bool,
-) -> Result<(), ThreadRefusal> {
-    if make_room(&mut next, keep, false) > THREAD_MAX_BYTES && adds_text {
+/// Keeps `next`, which adds no text, without the finished requests it has no room for.
+fn commit(thread: &mut Thread, mut next: Thread, keep: &[u64]) {
+    make_room(&mut next, keep, false);
+    *thread = next;
+}
+
+/// Keeps `next`, which adds a request or an answer of the user's, while the user's own text is
+/// within [`THREAD_MAX_BYTES`] and everything within [`THREAD_AGENT_MAX_BYTES`].
+fn commit_user(thread: &mut Thread, mut next: Thread, keep: &[u64]) -> Result<(), ThreadRefusal> {
+    if !fit_agents_room(&mut next, keep) || user_size(&next, false) > THREAD_MAX_BYTES {
         return Err(ThreadRefusal::ThreadFull);
     }
     *thread = next;
@@ -920,37 +922,66 @@ fn commit(
 }
 
 /// [`commit`] for an agent's answer, which has [`THREAD_AGENT_MAX_BYTES`], so that requests the
-/// user was let send can be answered. Past that, older progress and replies make way.
+/// user was let send can be answered.
 fn commit_answer(
     thread: &mut Thread,
     mut next: Thread,
     keep: &[u64],
     adds_text: bool,
 ) -> Result<(), ThreadRefusal> {
-    let mut size = make_room(&mut next, keep, false);
-    while size > THREAD_AGENT_MAX_BYTES && adds_text {
-        if !cut_oldest(&mut next, keep) {
-            return Err(ThreadRefusal::ThreadFull);
-        }
-        size = make_room(&mut next, keep, false);
+    if !fit_agents_room(&mut next, keep) && adds_text {
+        return Err(ThreadRefusal::ThreadFull);
     }
     *thread = next;
     Ok(())
 }
 
-/// Takes away the oldest progress line, else cuts the oldest reply, of a request not in `keep`
-/// or one before its newest. False when there is neither.
-fn cut_oldest(thread: &mut Thread, keep: &[u64]) -> bool {
-    let progressed = thread
+/// Makes room, and past [`THREAD_AGENT_MAX_BYTES`] has the agent's older progress and replies
+/// give way. False when the thread is still over it.
+fn fit_agents_room(thread: &mut Thread, keep: &[u64]) -> bool {
+    let size = make_room(thread, keep, false);
+    if size <= THREAD_AGENT_MAX_BYTES {
+        return true;
+    }
+    cut_oldest(thread, keep, size - THREAD_AGENT_MAX_BYTES);
+    make_room(thread, keep, false) <= THREAD_AGENT_MAX_BYTES
+}
+
+/// The size of the thread without what the agent wrote, counting its drafts only with `drafts`.
+fn user_size(thread: &Thread, drafts: bool) -> usize {
+    let mut own = thread.clone();
+    if !drafts {
+        own.drafts.clear();
+    }
+    for request in &mut own.requests {
+        request.progress = None;
+        request
+            .messages
+            .retain(|message| matches!(message, ThreadMessage::User { .. }));
+    }
+    encode_thread(&own).len()
+}
+
+/// Takes away progress lines, then cuts replies, the oldest first, until `excess` bytes are
+/// freed. The progress of a request in `keep` and its newest message stay.
+fn cut_oldest(thread: &mut Thread, keep: &[u64], excess: usize) {
+    let written = |text: &str| serde_json::to_string(text).map_or(0, |json| json.len());
+    let mut freed = 0;
+    let mut progressed: Vec<_> = thread
         .requests
         .iter_mut()
         .filter(|request| request.progress.is_some() && !keep.contains(&request.id))
-        .min_by_key(|request| (request.updated_ms, request.id));
-    if let Some(request) = progressed {
-        request.progress = None;
-        return true;
+        .collect();
+    progressed.sort_by_key(|request| (request.updated_ms, request.id));
+    for request in progressed {
+        if freed >= excess {
+            return;
+        }
+        if let Some(progress) = request.progress.take() {
+            freed += written(&progress).saturating_sub("null".len());
+        }
     }
-    let reply = thread
+    let mut replies: Vec<_> = thread
         .requests
         .iter_mut()
         .flat_map(|request| {
@@ -971,19 +1002,22 @@ fn cut_oldest(thread: &mut Thread, keep: &[u64]) -> bool {
             } if text.len() > REPLY_CUT.len() => Some((*at_ms, text)),
             _ => None,
         })
-        .min_by_key(|(at_ms, _)| *at_ms);
-    match reply {
-        Some((_, text)) => {
-            REPLY_CUT.clone_into(text);
-            true
+        .collect();
+    replies.sort_by_key(|(at_ms, _)| *at_ms);
+    for (_, text) in replies {
+        if freed >= excess {
+            return;
         }
-        None => false,
+        freed += written(text).saturating_sub(written(REPLY_CUT));
+        REPLY_CUT.clone_into(text);
     }
 }
 
-/// [`commit`] for a saved draft, which has to fit beside the requests and the other drafts.
+/// [`commit`] for a saved draft, which has to fit beside the user's own requests and the other
+/// drafts.
 fn commit_draft(thread: &mut Thread, mut next: Thread, grows: bool) -> Result<(), ThreadRefusal> {
-    if make_room(&mut next, &[], true) > THREAD_MAX_BYTES && grows {
+    make_room(&mut next, &[], true);
+    if grows && user_size(&next, true) > THREAD_MAX_BYTES {
         return Err(ThreadRefusal::NoRoomForDraft);
     }
     *thread = next;

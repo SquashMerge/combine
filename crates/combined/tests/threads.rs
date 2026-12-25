@@ -1316,3 +1316,40 @@ fn replies_past_the_agents_room_cut_older_ones_and_keep_the_newest() {
     assert_eq!(texts[0], "[cut]");
     assert!(texts[replies - 1].starts_with(&format!("{:04}", replies - 1)));
 }
+
+#[test]
+fn a_chatty_agent_leaves_the_user_able_to_answer_and_ask() {
+    for (text, rounds) in [(8_000, 20), (1_200, 110), (8_000, 120)] {
+        let mut thread = empty();
+        add_request(&mut thread, 1, "why?", Some(agent("a")), None, 0).unwrap();
+        send(&mut thread);
+        finish_send(&mut thread, 1, 0, SendOutcome::Sent);
+        for at in 0..rounds {
+            let mut reply = answer_of(ResponsePhase::Reply, &[1]);
+            reply.text = Some("a".repeat(text));
+            respond(&mut thread, &reply, at).unwrap();
+        }
+        let mut question = answer_of(ResponsePhase::NeedsReply, &[1]);
+        question.text = Some("Which?".to_owned());
+        respond(&mut thread, &question, rounds).unwrap();
+
+        answer_question(&mut thread, 1, "yes", None, rounds + 1).unwrap();
+        add_request(&mut thread, 2, "and this?", None, None, rounds + 2).unwrap();
+        add_draft(&mut thread, 3, "this too", anchor(), None, rounds + 3).unwrap();
+        assert!(encode_thread(&thread).len() > THREAD_MAX_BYTES);
+        assert!(encode_thread(&thread).len() <= THREAD_AGENT_MAX_BYTES);
+    }
+}
+
+#[test]
+fn a_send_of_comments_already_sent_changes_nothing() {
+    let mut thread = fill_and_send(10);
+    let ids: Vec<(u64, DraftPlace)> = thread
+        .requests
+        .iter()
+        .map(|request| (request.id, DraftPlace::Unchecked))
+        .collect();
+    let before = thread.clone();
+    send_drafts(&mut thread, &ids, Some(agent("b")), 9_000).unwrap();
+    assert_eq!(thread, before);
+}

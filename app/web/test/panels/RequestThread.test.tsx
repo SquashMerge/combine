@@ -1911,6 +1911,15 @@ describe('comments, after review', () => {
     expect(Object.values(app.store.entry(SPACE, gone!).drafts)).toEqual(['One more thing']);
   });
 
+  it('Send now with words for a comment already sent sends nothing', async () => {
+    const app = mount();
+    await refused(app);
+    await press('Send now');
+    await resolveSave(app, 1, '1', true);
+    kept();
+    expect(actions(app)).toHaveLength(1);
+  });
+
   const asked = (app: App_) => app.port.threadRequests.map((call) => call.request);
   const settleAsk = (app: App_, at: number, differs = false) =>
     settleCall(() => app.port.threadRequests[at]!.resolve('1' as DecimalU64, differs));
