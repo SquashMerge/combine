@@ -13,7 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use combined::adapters::git::{default_programs, GitConfig, GitLocalChanges};
-use combined::model::{BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, Operation};
+use combined::model::{
+    BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, NotABase, Operation, BASE_MAX_BYTES,
+};
 use combined::ports::{Cancel, LocalChanges};
 use combined::testing::{wait_until, write_executable, ShortTempDir};
 
@@ -315,6 +317,42 @@ fn a_typed_base_is_resolved_or_named() {
         error.to_string(),
         "\"v1\" and this branch have no commit in common."
     );
+}
+
+#[test]
+fn a_base_is_only_a_name() {
+    let longest = "a".repeat(BASE_MAX_BYTES);
+    let too_long = "a".repeat(BASE_MAX_BYTES + 1);
+    for name in [
+        "HEAD",
+        "HEAD~2",
+        "fix/#479",
+        "feat/\u{f1}",
+        "v1.0",
+        "1a2b3c4",
+        &longest,
+    ] {
+        let parsed = BaseName::parse(name).unwrap().unwrap();
+        assert_eq!(parsed.as_str(), name);
+    }
+    assert_eq!(BaseName::parse(""), Ok(None));
+    for name in [
+        "--output=x",
+        "-x",
+        "HEAD:file",
+        ":/x",
+        "a..b",
+        "x@{1}",
+        "v1^{tree}",
+        "a b",
+        "a\tb",
+        "a\nb",
+        "a\u{7f}",
+        "a\\b",
+        &too_long,
+    ] {
+        assert_eq!(BaseName::parse(name), Err(NotABase), "{name:?}");
+    }
 }
 
 #[test]
@@ -661,7 +699,7 @@ fn worktrees_and_subfolders_read_their_own() {
     }
     fs::set_permissions(
         scratch.repo.join("a:b/inside"),
-        fs::Permissions::from_mode(0),
+        fs::Permissions::from_mode(0o000),
     )
     .unwrap();
     assert_eq!(
@@ -807,7 +845,11 @@ fn one_bad_file_doesnt_hide_the_rest() {
     scratch.write("vanishes", "v\n");
     scratch.write("closed", "c\n");
     scratch.write("kept", "k\n");
-    fs::set_permissions(scratch.repo.join("closed"), fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(
+        scratch.repo.join("closed"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
     let vanishes = scratch.repo.join("vanishes");
     let script = format!(
         "\"$git\" \"$@\"\ncode=$?\ncase \" $* \" in *' status '*) rm -f '{}';; esac\nexit $code",
@@ -823,7 +865,7 @@ fn one_bad_file_doesnt_hide_the_rest() {
     fs::remove_file(scratch.repo.join("closed")).unwrap();
 
     scratch.write("f", "changed\n");
-    fs::set_permissions(scratch.repo.join("f"), fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(scratch.repo.join("f"), fs::Permissions::from_mode(0o000)).unwrap();
     let error = scratch.read_base("").unwrap_err();
     assert_eq!(error, ChangesError::CantOpen("f".to_string()));
     assert_eq!(error.to_string(), "Git can't open \"f\".");
