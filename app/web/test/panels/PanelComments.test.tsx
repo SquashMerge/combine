@@ -460,6 +460,16 @@ describe('501: a document with Mermaid blocks', () => {
     expect(outlined()).toEqual([[1, 'picked']]);
   });
 
+  it('4: the button goes when a drawing comes over what is selected', async () => {
+    await mount(NOTE);
+    put('source');
+    const code = pres()[0]!.querySelector('code')!.firstChild!;
+    select(code, 0, code, 9);
+    expect(add()).not.toBeNull();
+    put();
+    expect(add()).toBeNull();
+  });
+
   it('4: a figure that comes right after a revision is shown finds the button at the new drawing', async () => {
     const order: string[] = [];
     vi.stubGlobal('ResizeObserver', class {

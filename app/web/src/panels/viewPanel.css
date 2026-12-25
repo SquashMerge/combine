@@ -113,6 +113,12 @@
   color: var(--ink);
 }
 
+/* Wide code scrolls sideways on its own below a figure, whose button and words stay. */
+.combine-figure ~ code {
+  display: block;
+  overflow-x: auto;
+}
+
 /*
  * A Mermaid block that is drawn. Its source stays in the page, hidden, as it is what the document says.
  * On the figure alone, WebKit would paint the ends of a selection in the block's own padding.

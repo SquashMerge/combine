@@ -20,13 +20,15 @@ let scroller: HTMLElement;
 let host: HTMLElement;
 /** The height of a status line above the document. */
 let above = 0;
+/** The margin below the document. */
+let below = 0;
 let height = VIEW;
 let scrollTop = 0;
 /** How far a trackpad's bounce holds the view past its end, or below 0 its start. */
 let bounce = 0;
 
 const leaves = () => [...host.querySelectorAll(LEAVES)].filter((el) => el.parentElement?.closest('li') === null || el.nodeName === 'LI');
-const total = () => above + leaves().reduce((sum, el) => sum + ownHeight(el), 0);
+const total = () => above + leaves().reduce((sum, el) => sum + ownHeight(el), 0) + below;
 const clamp = (value: number) => Math.max(0, Math.min(value, total() - height));
 function topOf(el: Element): number {
   let y = above;
@@ -77,6 +79,7 @@ const marked = () => [...host.querySelectorAll(`.${CHANGED_CLASS}`)].map((el) =>
 const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}`);
 
 beforeEach(() => {
+  below = 0;
   above = 0;
   bounce = 0;
   height = VIEW;
@@ -234,6 +237,35 @@ describe('a newer revision', () => {
       reader.change(() => figure(host.querySelector('pre')!, 3));
       expect(at('line 1')).toBe(0);
       expect(place()).toBe(-3 * LINE);
+    });
+
+    it.each([['without a Mermaid block', []], ['with one', [code('One')]]])('18: a place at the end is kept until the margin below the document is there, %s', async (_name, block) => {
+      const source = [...block, ...lines(1, 20)];
+      below = 24;
+      const reader = mount();
+      await drawWith(reader, source, laid(4));
+      scroll(1e6);
+      const end = scroller.scrollTop;
+      below = 0;
+      const again = mount();
+      await drawWith(again, source, laid(4));
+      again.change(() => {});
+      expect(scroller.scrollTop).toBe(end - 24);
+      below = 24;
+      again.commit();
+      expect(scroller.scrollTop).toBe(end);
+    });
+
+    it('11: a late one that makes the document too short for the place leaves the view where it is', async () => {
+      const reader = mount();
+      await draw(reader, [...lines(1, 6), code('x ×9')]);
+      scroll(1e6);
+      reader.change(() => figure(host.querySelector('pre')!, 1));
+      const top = scroller.scrollTop;
+      expect(top).toBe(2 * LINE);
+      // It gets longer again, and the view doesn't jump back.
+      reader.change(() => figure(host.querySelector('pre')!, 9));
+      expect(scroller.scrollTop).toBe(top);
     });
 
     it('18: a scroll whose event hasn’t come is taken before the change', async () => {

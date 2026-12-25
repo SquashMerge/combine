@@ -282,15 +282,15 @@ describe('501, 17 and 18: the drawing and its button', () => {
     const told: EventTarget[] = [];
     root.addEventListener(FIGURE_EVENT, ({ target }) => told.push(target!));
     const button = pres(root)[1]!.querySelector('button')!;
-    const state = () => [said(root)[1], button.textContent, button.getAttribute('aria-pressed'), button.getAttribute('aria-label')];
-    expect(state()).toEqual(['drawn', 'Source', 'false', 'Show source, diagram 2']);
+    const state = () => [said(root)[1], button.textContent, button.getAttribute('aria-label')];
+    expect(state()).toEqual(['drawn', 'Source', 'Show source, diagram 2']);
     // It stays where it is when the drawing goes.
     expect(button.previousSibling).toBeNull();
     const calls = inPlace.mock.calls.length;
     button.click();
-    expect(state()).toEqual([null, 'Diagram', 'true', 'Show source, diagram 2']);
+    expect(state()).toEqual([null, 'Diagram', 'Show diagram 2']);
     button.click();
-    expect(state()).toEqual(['drawn', 'Source', 'false', 'Show source, diagram 2']);
+    expect(state()).toEqual(['drawn', 'Source', 'Show source, diagram 2']);
     expect(told).toEqual([pres(root)[1], pres(root)[1]]);
     expect(inPlace.mock.calls.length - calls).toBe(2);
   });

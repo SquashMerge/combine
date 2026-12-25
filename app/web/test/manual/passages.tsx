@@ -97,6 +97,7 @@ let source = '';
 let renderer: 'markdown' | 'mermaid' = 'markdown';
 let revision = 0;
 let height: number | string = '100vh';
+let away = false;
 const root = createRoot(document.getElementById('root')!);
 const panel = () => document.querySelector('.view-panel') as HTMLElement;
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
@@ -110,11 +111,11 @@ function draw(): void {
       <div className="tile-bar"><div role="tablist"><button type="button" role="tab" aria-selected>Plan</button></div>
         <AskButton threads={threads} space={SPACE} panel="p" /></div>
       <div className="tile-body">
-        <ViewPanel hostId={HOST} space="/s" panelId="p" focused session={1} connected port={port} threads={threads}
+        {!away && <ViewPanel hostId={HOST} space="/s" panelId="p" focused session={1} connected port={port} threads={threads}
           listenForShortcut={listenForShortcut} entry={{ kind: 'listed', summary: {
             id: 'p', title: null, renderer, revision: String(revision) as DecimalU64, state: 'validated',
             error: null, createdBy: null, lifetime: 'persistent', file: { path: FILE },
-          } }} />
+          } }} />}
       </div>
       <RequestThread threads={threads} space={SPACE} panel="p" title="Plan" offline={null} sendHint="⌘↵ to send" />
     </div>,
@@ -416,6 +417,16 @@ if (QUERY.has('live')) {
   document.getElementById('result')!.style.display = 'none';
   Object.assign(window, { live: {
     PLAN, LONG, FLOW, NOTE, ORDER, WIDE, BROKEN, HIGH, MANY, onParts, select, frame, wait, all, revision: () => revision, on, push, sent, draft, agent, comments, find, show, marks, card, panel,
+    /** Another tab, and back. */
+    async tabs() {
+      away = true;
+      draw();
+      await wait(60);
+      away = false;
+      draw();
+      while (panel()?.dataset.shownRevision !== String(revision)) await wait(5);
+      await wait(400);
+    },
     async set(next: number) { height = next; draw(); await frame(); },
     /** The middle of the first or the last character of some drawn text. */
     at(words: string, end = false): string {

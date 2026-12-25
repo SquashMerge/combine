@@ -26,6 +26,9 @@ interface Figure {
   /** What it says in place of a drawing; `null` for a drawing. */
   said: string | null;
   button: HTMLButtonElement;
+  /** The source is shown in place of the drawing. */
+  open: boolean;
+  nth: number;
 }
 
 const count = (n: number): string => n.toLocaleString('en-US');
@@ -230,13 +233,13 @@ export class NoteDiagrams {
     if (figure === undefined) {
       const element = document.createElement('div');
       element.className = FIGURE_CLASS;
-      figure = { element, said, button: this.button(pre) };
+      figure = { element, said, button: this.button(pre), open: false, nth };
       this.figures.set(pre, figure);
       pre.prepend(element);
     }
     figure.said = said;
-    const name = `Show source, diagram ${nth}`;
-    if (figure.button.getAttribute('aria-label') !== name) figure.button.setAttribute('aria-label', name);
+    figure.nth = nth;
+    label(figure);
     if (was === said) return false;
     if (said !== null || drawing === null) {
       const note = document.createElement('div');
@@ -247,7 +250,7 @@ export class NoteDiagrams {
     } else {
       // Above the drawing, so that it stays under the pointer when the block's height changes.
       figure.element.replaceChildren(figure.button, drawing);
-      pre.toggleAttribute(COVERED, figure.button.getAttribute('aria-pressed') !== 'true');
+      pre.toggleAttribute(COVERED, !figure.open);
     }
     return true;
   }
@@ -256,19 +259,25 @@ export class NoteDiagrams {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'combine-figure-source';
-    button.textContent = 'Source';
-    button.setAttribute('aria-pressed', 'false');
     button.addEventListener('click', () => {
-      const source = button.getAttribute('aria-pressed') !== 'true';
+      const figure = this.figures.get(pre);
+      if (figure === undefined) return;
       this.inPlace(() => {
-        button.setAttribute('aria-pressed', String(source));
-        button.textContent = source ? 'Diagram' : 'Source';
-        pre.toggleAttribute(COVERED, !source);
+        figure.open = !figure.open;
+        label(figure);
+        pre.toggleAttribute(COVERED, !figure.open);
       });
       tell(pre);
     });
     return button;
   }
+}
+
+/** Says on the button what it shows. Its name has the word on it, for who presses it by voice. */
+function label({ button, open, nth }: Figure): void {
+  const [word, name] = open ? ['Diagram', `Show diagram ${nth}`] : ['Source', `Show source, diagram ${nth}`];
+  if (button.textContent !== word) button.textContent = word;
+  if (button.getAttribute('aria-label') !== name) button.setAttribute('aria-label', name);
 }
 
 /** Tells comments and find, which may have no other sign of it. */

@@ -2,7 +2,10 @@ import { act, cleanup } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import { renderSource } from '../../src/renderers/lazy';
+import type { DecimalU64 } from '../../src/model/ids';
+import type { ThreadSpace } from '../../src/model/panelThreads';
 import type { DiagramOutcome } from '../../src/model/render';
+import { ThreadStore } from '../../src/shell/usePanelThreads';
 import { stubCanvas } from '../support/canvas';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
@@ -32,11 +35,13 @@ beforeEach(() => {
   mermaid.calls = [];
   const all = () => [...document.querySelectorAll('.combine-markdown > *')];
   const above = () => document.querySelectorAll('.view-panel > :not(.view-panel-page)').length * 28;
-  const clamp = (value: number) => Math.max(0, Math.min(value, above() + all().length * LINE - VIEW));
+  // The margin below the document, for the comments' marks.
+  const below = () => document.querySelectorAll('.view-panel-page[data-comments]').length * 24;
+  const clamp = (value: number) => Math.max(0, Math.min(value, above() + all().length * LINE + below() - VIEW));
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(function (this: Element) {
     return this.isConnected ? VIEW : 0;
   });
-  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(() => above() + all().length * LINE);
+  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(() => above() + all().length * LINE + below());
   vi.spyOn(Element.prototype, 'scrollTop', 'get').mockImplementation(() => (scrollTop = clamp(scrollTop)));
   vi.spyOn(Element.prototype, 'scrollTop', 'set').mockImplementation((value) => void (scrollTop = clamp(value)));
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
@@ -56,11 +61,13 @@ const doc = (...added: string[]) => [...added, ...Array.from({ length: 20 }, (_,
 const at = (text: string) =>
   [...document.querySelectorAll('.combine-markdown > *')].find((p) => p.textContent === text)?.getBoundingClientRect().top;
 
+const SPACE: ThreadSpace = { terminals: [], agents: [], session: { connectionNumber: '1' as DecimalU64, instance: 'c' }, instance: 'c', lastAgent: null };
+
 function mount(source: Record<string, string>) {
   const port = new MemoryPanelPort();
   let revision = '1';
   port.autoAnswer(() => content(revision, source[revision]));
-  const panel = mountPanel({ port, entry: listed('1'), render: renderSource });
+  const panel = mountPanel({ port, entry: listed('1'), render: renderSource, threads: { store: new ThreadStore(port), space: () => SPACE } });
   return {
     ...panel,
     /** Lists a revision, and doesn't wait for it. */
@@ -367,4 +374,25 @@ it('501, 18: a tab that comes back has its place, and its code hidden again', as
   const again = mount({ 1: source });
   await again.show('1');
   expect([drawn(), at('line 6')]).toEqual([[expect.stringContaining('One')], 0]);
+});
+
+it.each([
+  ['without a Mermaid block', doc()],
+  ['with one', [chart('One'), doc()].join('\n\n')],
+  ['with one at the end', [doc(), chart('One')].join('\n\n')],
+])('501, 18: a panel left at its end, or just above it, comes back there, %s', async (_name, source) => {
+  for (const above of [0, 7, 15, 40]) {
+    const panel = mount({ 1: source });
+    await panel.show('1');
+    await vi.waitFor(() => expect(pres().every((pre) => pre.hasAttribute('data-drawn'))).toBe(true), 10_000);
+    const end = document.querySelectorAll('.combine-markdown > *').length * LINE + 24 - VIEW - above;
+    scrollTop = end;
+    panel.section().dispatchEvent(new Event('scroll'));
+    act(() => panel.view.unmount());
+    const again = mount({ 1: source });
+    await again.show('1');
+    await pause();
+    expect([above, document.querySelector('.view-panel')!.scrollTop]).toEqual([above, end]);
+    act(() => again.view.unmount());
+  }
 });

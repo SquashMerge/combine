@@ -200,11 +200,14 @@ export class MarkdownReader {
     this.follow();
     const block = this.place === null ? undefined : this.blocks[this.place.block];
     const before = block?.getBoundingClientRect().height ?? 0;
+    const whole = this.wrapper?.getBoundingClientRect().height ?? 0;
     make();
     const after = block?.getBoundingClientRect().height ?? 0;
     // As for an edited block: one that got shorter than what is scrolled past ends at the edge.
     if (this.place !== null && after < before) this.place = { ...this.place, offset: Math.max(this.place.offset, -after) };
-    if (!this.settle()) this.read();
+    // A place out of reach for another reason is kept, as `draw` does: when the document comes back, the
+    // margin below it for the comments' marks comes only with the next commit.
+    if (!this.settle() && (this.wrapper?.getBoundingClientRect().height ?? 0) < whole) this.read();
     this.save();
   }
 
