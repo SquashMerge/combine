@@ -864,6 +864,7 @@ mod v2_startup {
     async fn shipped_kinds_are_checked_before_serving_with_or_without_host_trust() {
         let registry = KindRegistry::with_built_ins().unwrap();
         let shipped = [
+            "branch-review",
             "checks",
             "diff",
             "issue-detail",
@@ -1001,7 +1002,7 @@ mod v2_startup {
             assert!(matches!(error, StartError::Runtime(_)));
             assert_eq!(
                 error.to_string(),
-                format!("the kind combine/checks: {reason}")
+                format!("the kind combine/branch-review: {reason}")
             );
             assert_no_listener(&dir);
         }
@@ -1060,8 +1061,8 @@ mod v2_startup {
     fn shipped_kinds_share_the_remainder_and_reject_a_late_pass() {
         struct Advance {
             ms: Arc<AtomicU64>,
-            checks: Value,
-            diff: Value,
+            first: Value,
+            second: Value,
         }
         impl ViewCheck for Advance {
             fn check(
@@ -1073,11 +1074,11 @@ mod v2_startup {
                 let view: Value = serde_json::from_str(view).unwrap();
                 assert!(!expired());
                 if self.ms.load(Ordering::Relaxed) == 0 {
-                    assert_eq!(view, self.checks);
+                    assert_eq!(view, self.first);
                     self.ms.store(700, Ordering::Relaxed);
                     assert!(!expired());
                 } else {
-                    assert_eq!(view, self.diff);
+                    assert_eq!(view, self.second);
                     self.ms.store(999, Ordering::Relaxed);
                     assert!(!expired());
                     self.ms.store(1000, Ordering::Relaxed);
@@ -1092,15 +1093,15 @@ mod v2_startup {
         let registry = KindRegistry::with_built_ins().unwrap();
         let checker = Advance {
             ms: ms.clone(),
-            checks: shipped_view(&registry, "checks"),
-            diff: shipped_view(&registry, "diff"),
+            first: shipped_view(&registry, "branch-review"),
+            second: shipped_view(&registry, "checks"),
         };
         let result = panels::check_shipped(&checker, &Arc::default(), move || {
             base + Duration::from_millis(ms.load(Ordering::Relaxed))
         });
         assert_eq!(
             result.unwrap_err().to_string(),
-            "the kind combine/diff: the view check could not finish (time limit)"
+            "the kind combine/checks: the view check could not finish (time limit)"
         );
     }
 
