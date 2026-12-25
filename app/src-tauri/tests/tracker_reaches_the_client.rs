@@ -254,7 +254,7 @@ fn add(daemon: &PanelDaemon, title: &str, status: daemon::ItemStatus) -> u64 {
     };
     let by = Some(daemon.term.clone());
     let added = daemon.panels().tracker(&daemon.space(), by, call);
-    added.expect("the daemon answers").expect("an item").id
+    added.expect("the daemon answers").expect("an item").item.id
 }
 
 fn titles(items: &[TrackerItemView]) -> Vec<&str> {
