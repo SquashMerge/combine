@@ -7280,6 +7280,9 @@ impl Server {
             }
             PanelCall::Remove { space, id, reply } => {
                 let result = self.panels.remove(&space, &id, now);
+                if matches!(result, Ok(_) | Err(PanelApiError::UnknownPanel { .. })) {
+                    self.drop_hidden_thread(&(space.clone(), id.clone()));
+                }
                 if result.is_ok() {
                     self.removals.push((space.clone(), id));
                 }

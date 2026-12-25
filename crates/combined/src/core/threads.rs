@@ -15,6 +15,10 @@ use crate::model::{
     Said, Thread, ThreadAgent, ThreadMessage,
 };
 
+/// How long the thread of a panel that disappeared is kept, hidden.
+pub const HIDDEN_THREAD_MS: u64 = 24 * 60 * 60 * 1_000;
+/// The most threads kept hidden.
+pub const HIDDEN_THREADS_MAX: usize = 64;
 pub const REQUEST_TEXT_MAX_BYTES: usize = 8_192;
 pub const OPEN_REQUESTS_MAX: usize = 50;
 pub const DRAFTS_MAX: usize = 50;

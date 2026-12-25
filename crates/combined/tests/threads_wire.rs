@@ -23,7 +23,7 @@ use combine_protocol::{
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
     add_request, finish_send, respond, take_prompt, DeliveryLimits, PanelCreate, Response,
-    ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, SCRATCH_TTL_MS, WATCH_GRACE,
+    ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, HIDDEN_THREAD_MS, SCRATCH_TTL_MS, WATCH_GRACE,
 };
 use combined::model::{AgentState, AgentStatus, PanelBody, SpaceId, TermGroup, Thread};
 use combined::ports::{StoreError, ThreadStore};
@@ -1244,8 +1244,76 @@ fn a_panel_removed_while_down_takes_its_queue() {
     }
     rig.report(&rig.term, AgentState::Idle);
     rig.server.restart();
-    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
+    let mut window = rig.window();
+    std::thread::sleep(QUIET);
+    while let Some(message) = window.client.recv_within(QUIET) {
+        window.take(message);
+    }
+    // The broken panel can't be read; the two that are gone are hidden, not deleted.
+    assert_eq!(window.threads.keys().collect::<Vec<_>>(), ["broken"]);
+    assert_eq!(thread_files(&rig.threads_dir()), 3);
+    rig.server.wall.advance(HIDDEN_THREAD_MS);
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 1));
     rig.stays_at(0);
+}
+
+/// Deletes the panel's files and has the daemon read that.
+fn lose_folder(rig: &mut Rig) {
+    rig.stop();
+    for file in ["panel.json", "content.md"] {
+        rig.store
+            .remove_quiet(&rig.home, &format!("panels/{PANEL}/{file}"));
+    }
+    rig.server.restart();
+}
+
+#[test]
+fn a_thread_hides_with_its_panel_and_comes_back_with_it() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    let draft = window.draft(PANEL, "note");
+    lose_folder(&mut rig);
+    rig.report(&rig.term, AgentState::Idle);
+    std::thread::sleep(QUIET);
+    rig.stays_at(0);
+
+    // Part of a day on, and across another restart, it is still there.
+    rig.server.wall.advance(HIDDEN_THREAD_MS - 60_000);
+    rig.stop();
+    rig.server.restart();
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+    rig.stays_at(0);
+
+    rig.stop();
+    rig.write_panel(PANEL, "one");
+    rig.server.restart();
+    let mut window = rig.window();
+    let thread = window.delivered(PANEL, &[Sent]);
+    assert_eq!(drafts(&thread), [(draft, "note")]);
+    rig.stays_at(1);
+    line(&rig.prompts()[0], id, "why?");
+    // Shown again, the day no longer counts.
+    rig.server.wall.advance(HIDDEN_THREAD_MS);
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+}
+
+#[test]
+fn removing_a_hidden_panel_deletes_its_thread() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    lose_folder(&mut rig);
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+    let _ = rig.server.panels.remove(&rig.home, PANEL);
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
 }
 
 /// The thread files written whole. The writer's temp file ends in no `.json`.
