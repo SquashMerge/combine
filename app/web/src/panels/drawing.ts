@@ -38,10 +38,15 @@ export interface Drawing {
 
 /** The first character drawn at or after `at`, else the last one before it. White space has no place on the page. */
 function characterAt(text: string, at: number): readonly [start: number, end: number] | null {
-  const next = text.slice(at).search(/\S/);
-  if (next >= 0) return [at + next, at + next + (text.codePointAt(at + next)! > 0xffff ? 2 : 1)];
-  const end = text.slice(0, at).trimEnd().length;
-  return end === 0 ? null : [end - 1, end];
+  // By its index: this runs for each comment at each layout, and the text can have megabytes.
+  const blank = (i: number) => /\s/.test(text[i]!);
+  let from = at;
+  while (from < text.length && blank(from)) from += 1;
+  if (from >= text.length) for (from = Math.min(at, text.length) - 1; from >= 0 && blank(from);) from -= 1;
+  if (from < 0) return null;
+  // `at` can be inside a character of two units.
+  if (from > 0 && text.codePointAt(from - 1)! > 0xffff) from -= 1;
+  return [from, from + (text.codePointAt(from)! > 0xffff ? 2 : 1)];
 }
 
 /** One drawn revision of a Markdown document. Its text is read when first needed: a big document's takes a moment. */

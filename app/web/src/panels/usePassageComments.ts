@@ -1,5 +1,5 @@
 /** Comments on the Markdown or the diagram a panel draws: where they are in it, and what picking a place does. */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import type { DecimalU64, HostId } from '../model/ids';
 import type { CommentAnchor, CommentReach, PanelThreads, PartAnchor, PassageAnchor, PickedBy, ThreadControls } from '../model/panelThreads';
 import type { DrawnDiagram, DrawnNote } from '../model/passage';
@@ -61,7 +61,8 @@ export function usePassageComments(
     if (!commented || drawing === null) store.reportText(space, panel, '', null);
     else store.reportText(space, panel, drawing.key, drawing.drawn);
   }, [commented, drawing, panel, space, store]);
-  useEffect(() => () => store?.reportText(space, panel, '', null), [panel, space, store]);
+  // In a layout effect too, so that it can't take away what a new instance reports in the same commit.
+  useLayoutEffect(() => () => store?.reportText(space, panel, '', null), [panel, space, store]);
 
   const placed = useMemo(() => (drawing === null ? [] : cards.flatMap((card): PlacedComment[] => {
     const spot = drawing.find(card.anchor);

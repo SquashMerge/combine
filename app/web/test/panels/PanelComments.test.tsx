@@ -811,6 +811,19 @@ describe('26: places', () => {
 });
 
 describe('tinted passages', () => {
+  it('are tinted once for a drawing, not again for each layout', async () => {
+    const app = await mount();
+    await app.push([sent('1', 'working', await on(TEXT, 'Four'))]);
+    const before = marked.get('combine-comment');
+    act(() => resize.forEach((run) => run()));
+    click(marks()[0]!);
+    expect(card()).not.toBeNull();
+    expect(marked.get('combine-comment')).toBe(before);
+    expect(tinted('combine-comment-picked')).toEqual(['Four']);
+    fireEvent.keyDown(marks()[0]!, { key: 'Escape' });
+    expect(tinted('combine-comment-picked')).toEqual([]);
+  });
+
   it('of several panels are marked together, and go with their panel', async () => {
     const app = await mount();
     const elsewhere = {};

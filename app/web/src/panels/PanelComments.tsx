@@ -202,11 +202,15 @@ export function PanelComments({ drawing, scroller, comments }: {
 
   // Tinted before the box takes the focus, which clears the selection.
   const owner = useRef({});
+  const shownIds = (shown ?? []).map(({ card: each }) => each.id).join(' ');
   useLayoutEffect(() => {
-    const near = [...(picked === null ? [] : [picked]), ...(shown ?? []).map(({ spot }) => spot)];
     tint('comment', owner.current, placed.filter((each) => !each.card.finished).flatMap(({ spot }) => spot.ranges()));
+  }, [placed]);
+  useLayoutEffect(() => {
+    const ids = shownIds.split(' ');
+    const near = [...(picked === null ? [] : [picked]), ...placed.filter(({ card: each }) => ids.includes(each.id)).map(({ spot }) => spot)];
     tint('picked', owner.current, near.flatMap((spot) => spot.ranges()));
-  });
+  }, [picked, placed, shownIds]);
   useEffect(() => {
     const own = owner.current;
     return () => {
