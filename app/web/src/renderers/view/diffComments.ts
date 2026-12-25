@@ -138,6 +138,8 @@ export function locate(anchor: DiffAnchor, { files, subject, complete }: DrawnDi
   }
   if (same !== undefined) return { node: same, place: { at: 'hidden' } };
   const lost: Located = { node: nodes[0]!, place: { at: 'outdated' } };
+  // A review thread that was found nowhere has no version, and its quote alone may be a twin's.
+  if (anchor.about != null && anchor.blob === null) return lost;
   const quoted = anchor.lines;
   if (quoted.length !== end - start + 1 || quoted.some(({ cut }) => cut)) return lost;
   let moved: Located | undefined;

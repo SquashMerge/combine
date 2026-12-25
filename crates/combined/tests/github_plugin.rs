@@ -4923,6 +4923,9 @@ async fn review_threads_are_on_their_file() {
             "start": 40, "end": 40,
             "was": {"start": 40, "end": 40, "lines": [
                 {"text": "    let wait = base.saturating_mul(2);", "changed": true, "cut": false}
+            ], "before": [
+                {"text": "fn next(base: u32) -> u32 {", "changed": false, "cut": false},
+                {"text": "    let cap = 60;", "changed": true, "cut": false}
             ]},
             "resolved": false, "outdated": false, "comments_total": 2,
             "comments": [
@@ -4938,6 +4941,8 @@ async fn review_threads_are_on_their_file() {
         old["was"],
         json!({"start": 39, "end": 39, "lines": [
             {"text": "    let wait = base * 2;", "changed": true, "cut": false}
+        ], "before": [
+            {"text": "fn next(base: u32) -> u32 {", "changed": false, "cut": false}
         ]})
     );
 }
@@ -4950,7 +4955,10 @@ async fn a_range_keeps_its_end() {
         {"text": "    let wait = base.saturating_mul(2);", "changed": true, "cut": false},
         {"text": "    // jitter", "changed": false, "cut": false},
     ]);
-    let was = json!({"start": 39, "end": 41, "lines": lines});
+    // The lines above on that side, as far as the hunk goes: at most three.
+    let was = json!({"start": 39, "end": 41, "lines": lines, "before": [
+        {"text": "fn next(base: u32) -> u32 {", "changed": false, "cut": false}
+    ]});
     let range = item(&records[0], "T_range");
     assert_eq!((&range["start"], &range["end"]), (&json!(39), &json!(41)));
     assert_eq!(range["was"], was);
@@ -4988,6 +4996,13 @@ async fn a_range_keeps_its_end() {
     assert_eq!(was["lines"].as_array().unwrap().len(), 20);
     assert_eq!(was["lines"][0]["text"], "line 11");
     assert_eq!(was["lines"][19]["text"], "line 30");
+    let above: Vec<&str> = was["before"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(above, ["line 8", "line 9", "line 10"]);
     let was = &item(record, "T_2")["was"];
     assert_eq!((&was["start"], &was["end"]), (&json!(26), &json!(30)));
     assert_eq!(
@@ -5007,6 +5022,9 @@ async fn an_outdated_thread_keeps_its_quote() {
         json!({"start": 10, "end": 11, "lines": [
             {"text": "use b;", "changed": true, "cut": false},
             {"text": "use c;", "changed": true, "cut": false},
+        ], "before": [
+            {"text": "use std;", "changed": false, "cut": false},
+            {"text": "use a;", "changed": true, "cut": false},
         ]})
     );
 }

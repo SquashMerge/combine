@@ -4650,6 +4650,7 @@ impl Rig {
             )
             .with_changes(ChangesSummary {
                 head: ChangesHead {
+                    prefix: String::new(),
                     branch: None,
                     commit: None,
                     base_name: "HEAD".to_owned(),

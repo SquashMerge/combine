@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { threadAnchor } from '../../../src/renderers/view/addressThread';
 import { bindView, type BoundDiff, type BoundNode, type BoundThread } from '../../../src/renderers/view/binder';
 import { isAbsent } from '../../../src/renderers/view/diffList';
-import { joinReviews, placeThreads, reviewsOf } from '../../../src/renderers/view/reviewThreads';
+import { inFolder, joinReviews, placeThreads, reviewsOf } from '../../../src/renderers/view/reviewThreads';
 import { View } from '../../../src/renderers/view/View';
 import { DIFFS, file, patch, settle, layOut } from '../../support/diffPanel';
 import { reviewed, REVIEWED, thread, unplaced } from '../../support/reviewThreads';
@@ -27,13 +27,27 @@ const bound = (view: unknown, records: readonly unknown[]): BoundNode | null => 
 /** A record of the branch's reviews: no patch, only threads. */
 const theirs = (path: string, ...items: BoundThread[]) =>
   reviewed({ path, status: 'Modified', additions: 0, deletions: 0, patch: '' }, items);
-/** What the pull request says of its line 41, which may be anywhere here, or nowhere. */
-const on = (id: string, lines: readonly string[], over: Partial<BoundThread> = {}) => thread(id, 41, {
-  was: { start: 42 - lines.length, end: 41, lines: lines.map((text) => ({ text, changed: false, cut: false })) }, ...over,
-});
+const quoted = (text: string) => ({ text, changed: false, cut: false });
+/**
+ * A thread on these lines of the pull request, with the three above them in its hunk. A quote of
+ * `line N` is on the pull request's line N.
+ */
+const on = (id: string, lines: readonly string[], over: Partial<BoundThread> = {}, above?: readonly string[]) => {
+  const end = Number(/\d+$/.exec(lines.at(-1)!)?.[0] ?? 9);
+  const first = end - lines.length + 1;
+  return thread(id, over.end ?? end, {
+    was: {
+      start: first, end, lines: lines.map(quoted),
+      before: (above ?? [3, 2, 1].map((back) => `line ${first - back}`)).map(quoted),
+    },
+    ...over,
+  });
+};
 
+/** As the built-in kind draws local changes: with what a renamed file was. */
+const NAMED = { ...LOCAL, item: { ...LOCAL.item, old_path: '/old_path', status: '/status' } };
 const joined = (local: readonly unknown[], reviews: readonly unknown[], complete = true): BoundDiff[] => {
-  const tree = joinReviews(bound(LOCAL, local), bound(BRANCH, reviews), complete);
+  const tree = joinReviews(bound(NAMED, local), bound(BRANCH, reviews), complete);
   return tree?.node === 'list' ? tree.items.map(({ item }) => item as BoundDiff) : [];
 };
 const of = (items: BoundThread[], text = patch(20)) =>
@@ -41,9 +55,9 @@ const of = (items: BoundThread[], text = patch(20)) =>
 
 describe('a thread is where its whole quote is, once, on its side', () => {
   it('under the local line, numbered as here', () => {
-    const { placed, listed } = of([on('a', ['line 8', 'line 9'])]);
+    const { placed, listed } = of([on('a', ['line 9', 'line 10'])]);
     expect(listed).toEqual([]);
-    expect(placed.map(({ side, section, end, thread: { start } }) => [side, section, start, end])).toEqual([['new', 0, 8, 9]]);
+    expect(placed.map(({ side, section, end, thread: { start } }) => [side, section, start, end])).toEqual([['new', 0, 9, 10]]);
     expect(of([on('a', ['old 5'], { side: 'old' })]).placed[0]?.end).toBe(5);
   });
 
@@ -54,11 +68,45 @@ describe('a thread is where its whole quote is, once, on its side', () => {
 
   const listedAs = (items: BoundThread[], text?: string) => of(items, text).listed.map(({ why }) => why);
   it('at the top when it is found twice, not found, on the other side or only in part', () => {
-    const twice = '@@ -1,4 +1,4 @@\n same\n two\n same\n four\n';
-    expect(listedAs([on('a', ['same'])], twice)).toEqual(['local']);
+    const twice = '@@ -1,4 +1,4 @@\n top\n same\n top\n same\n';
+    expect(listedAs([on('a', ['same'], {}, ['top'])], twice)).toEqual(['local']);
     expect(listedAs([on('a', ['not there'])])).toEqual(['local']);
     expect(listedAs([on('a', ['new 5'], { side: 'old' })])).toEqual(['local']);
     expect(listedAs([on('a', ['line 8', 'elsewhere'])])).toEqual(['local']);
+  });
+
+  it('at the top when the commented line was fixed and its twin is still there', () => {
+    // Line 4 was `return null;` when alice wrote on it; the one in the other function still is.
+    const fixed = '@@ -1,11 +1,11 @@\n function a() {\n   const x = one();\n   if (x) {\n-    return null;\n+    return x;\n'
+      + '   }\n }\n \n function b() {\n   const y = two();\n   if (y) {\n     return null;\n   }\n';
+    const hers = on('a', ['    return null;'], { end: 4 }, ['function a() {', '  const x = one();', '  if (x) {']);
+    expect(listedAs([hers], fixed)).toEqual(['local']);
+  });
+
+  it('since the last commit, only a block of unchanged lines is the one they saw', () => {
+    const added = '@@ -1,2 +1,4 @@\n one\n+two\n+three\n four\n';
+    const hers = on('a', ['three'], { end: 3 }, ['one', 'two']);
+    const since = (committed: boolean) => {
+      const tree = joinReviews(bound(LOCAL, [{ path: 'src/a.ts', patch: added }]),
+        bound(BRANCH, [theirs('src/a.ts', hers)]), true, committed);
+      return placeThreads(tree?.node === 'list' ? tree.items[0]!.item as BoundDiff : null!);
+    };
+    expect(since(false).placed.map(({ end }) => end)).toEqual([3]);
+    expect(since(true).listed.map(({ why }) => why)).toEqual(['local']);
+    const context = '@@ -1,4 +1,4 @@\n one\n two\n three\n-four\n+five\n';
+    const tree = joinReviews(bound(LOCAL, [{ path: 'src/a.ts', patch: context }]),
+      bound(BRANCH, [theirs('src/a.ts', hers, { ...hers, id: 'b', side: 'old',
+        was: { ...hers.was!, lines: [{ text: 'three', changed: true, cut: false }] } })]), true, true);
+    const found = placeThreads(tree?.node === 'list' ? tree.items[0]!.item as BoundDiff : null!);
+    expect(found.placed.map(({ thread: { id } }) => id)).toEqual(['a']);
+  });
+
+  it('at the top when nothing above it proves which line it is, or it is far from the pull request\'s', () => {
+    expect(listedAs([on('a', ['line 9'], {}, [])])).toEqual(['local']);
+    expect(listedAs([on('a', ['end'], {}, ['}', '', '  });'])], '@@ -1,4 +1,4 @@\n }\n \n   });\n end\n')).toEqual(['local']);
+    const far = on('a', ['line 9'], { end: 30 });
+    expect(of([far]).placed.map(({ end }) => end)).toEqual([]);
+    expect(of([on('a', ['line 9'], { end: 29 })]).placed.map(({ end }) => end)).toEqual([9]);
   });
 
   it('at the top when the quote is cut, blank, on the whole file or the file is cut off', () => {
@@ -94,6 +142,27 @@ describe('the files of the two results', () => {
     expect(joined([], reviews).map(isAbsent)).toEqual([true, true]);
   });
 
+  it('in a folder of the repository, takes the threads of its files and counts the others', () => {
+    const of = (path: string, ...ids: string[]) => theirs(path, ...ids.map((id) => on(id, ['line 9'])));
+    const raw = bound(BRANCH, [of('README.md', 'root', 'other'), of('app/README.md', 'mine'), of('app/src/a.ts', 'code')]);
+    const { tree, outside } = inFolder(raw, 'app/');
+    expect(outside).toBe(2);
+    const merged = joinReviews(bound(LOCAL, [file(0, 20)].map((each) => ({ ...each, path: 'README.md' }))), tree, true);
+    const files = merged?.node === 'list' ? merged.items.map(({ item }) => item as BoundDiff) : [];
+    expect(files.map(({ path, threads }) => [path, threads?.items.map(({ id }) => id), threads?.local?.absent]))
+      .toEqual([['README.md', ['mine'], undefined], ['src/a.ts', ['code'], 'unchanged']]);
+    expect(inFolder(raw, '').tree).toBe(raw);
+  });
+
+  it('follows a file renamed here, not one copied', () => {
+    const moved = (status: string) => joined(
+      [{ ...file(1, 20), path: 'src/new.ts', old_path: 'src/file-1.ts', status }],
+      [theirs('src/file-1.ts', on('a', ['line 9']))],
+    ).map(({ path, threads }) => [path, threads?.items.length]);
+    expect(moved('Renamed')).toEqual([['src/new.ts', 1]]);
+    expect(moved('Copied')).toEqual([['src/new.ts', undefined], ['src/file-1.ts', 1]]);
+  });
+
   it('with no threads the local tree is the same one', () => {
     const tree = bound(LOCAL, local);
     expect(joinReviews(tree, bound(BRANCH, []), true)).toBe(tree);
@@ -106,15 +175,15 @@ describe('the files of the two results', () => {
     const anchor = threadAnchor(node!, placed!.thread, placed!.section, null);
     expect(anchor).toMatchObject({ side: 'new', start: 9, end: 9, blob: 'b1b1b1b' });
     expect(anchor?.lines.map(({ text }) => text)).toEqual(['line 9']);
-    expect(threadAnchor(node!, on('c', ['nowhere']), null, null)).toMatchObject({ start: 41, end: 41, blob: null });
+    expect(threadAnchor(node!, on('c', ['nowhere 41']), null, null)).toMatchObject({ start: 41, end: 41, blob: null });
   });
 });
 
 describe('drawn', () => {
   const local = [file(0, 20), file(1, 20)];
   const reviews = bound(BRANCH, [
-    theirs('src/file-1.ts', on('here', ['line 9']), on('lost', ['not there'])),
-    theirs('src/gone.ts', on('gone', ['line 9'])),
+    theirs('src/file-1.ts', on('here', ['line 9']), on('lost', ['not there'], { end: 30 })),
+    theirs('src/gone.ts', on('gone', ['line 9'], { end: 41 })),
   ]);
   const join = (tree: BoundNode | null) => joinReviews(tree, reviews, true);
 

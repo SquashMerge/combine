@@ -47,10 +47,14 @@ const view = (resultId: string | null, over: Partial<NonNullable<ChangesReviews[
   },
 });
 
-/** A thread of the pull request on its line 41, written on `text`. */
-const on = (id: string, text: string, resolved = false) => thread(id, 41, {
-  resolved, was: { start: 41, end: 41, lines: [{ text, changed: false, cut: false }] },
-});
+const quoted = (text: string) => ({ text, changed: false, cut: false });
+/** A thread of the pull request on its line `line N`, with the three above it. */
+const on = (id: string, text: string, resolved = false) => {
+  const end = Number(/\d+$/.exec(text)![0]);
+  return thread(id, end, {
+    resolved, was: { start: end, end, lines: [quoted(text)], before: [3, 2, 1].map((back) => quoted(`line ${end - back}`)) },
+  });
+};
 const theirs = (path: string, ...items: ReturnType<typeof on>[]) =>
   reviewed({ path, status: 'Modified', additions: 0, deletions: 0, patch: '' }, items) as unknown as JsonObject;
 
@@ -72,6 +76,9 @@ interface Shown {
   announced: ChangesReviews | null;
   plugins: SpacePlugins | null;
   connected: boolean;
+  branch: string;
+  prefix: string;
+  localId: string;
 }
 
 function mount(over: Partial<Shown> = {}, truncated = false) {
@@ -79,18 +86,24 @@ function mount(over: Partial<Shown> = {}, truncated = false) {
   const port = new MemoryPanelPort();
   const opened = new MemoryOpenUrlPort();
   const approve = vi.fn();
-  let shown: Shown = { chosen: TYPE, announced: null, plugins: listed(entry('github', 'Branch reviews')), connected: true, ...over };
-  const summary = changesSummary(changesAnnouncement('10'));
+  let shown: Shown = {
+    chosen: TYPE, announced: null, plugins: listed(entry('github', 'Branch reviews')), connected: true,
+    branch: 'topic', prefix: '', localId: '10', ...over,
+  };
+  let summary = changesSummary(changesAnnouncement('10'));
   const pageAttempts = {
     canAuto: () => false, startAuto: () => false, startButton: () => true, isLive: () => true,
     currentFirstPage: () => summary.plugin?.announcement ?? null,
   } as unknown as PageAttempts;
   const element = () => {
+    summary = changesSummary(changesAnnouncement(shown.localId, {
+      branch: shown.branch, ...(shown.prefix === '' ? {} : { prefix: shown.prefix }),
+    }));
     const props: DataPanelProps = {
       hostId: HOST, space: SPACE, panelId: CHANGES_PANEL, focused: false, session: 1, nativeSession: '7' as DecimalU64,
-      port, pageAttempts, connected: shown.connected, settings: settings(shown.chosen), storedView: null,
+      port, pageAttempts, connected: shown.connected, settings: shown.connected ? settings(shown.chosen) : null, storedView: null,
       now: () => 2_000, openUrlPort: opened, onReviewApprove: approve,
-      reviews: { announced: shown.announced, plugins: shown.plugins },
+      reviews: { announced: shown.announced, plugins: shown.connected ? shown.plugins : null },
       entry: { kind: 'listed', summary },
     };
     return <DataPanel {...props} />;
@@ -191,6 +204,47 @@ describe('turning Reviews on and off', () => {
   });
 });
 
+describe('the bar\'s menus and focus', () => {
+  it('gives the focus back to Reviews, and Compared with opens from its menu', async () => {
+    const panel = await drawn();
+    fireEvent.click(button(/^Reviews:/));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(document.activeElement).toBe(button(/^Reviews:/));
+    fireEvent.click(button(/^Reviews:/));
+    fireEvent.click(button(/^Compared with/));
+    expect(screen.getAllByRole('menu').map((menu) => menu.getAttribute('aria-label'))).toEqual(['Compare with']);
+    expect(panel.port.saves).toEqual([]);
+  });
+
+  it('keeps what was typed for the base', async () => {
+    await drawn();
+    fireEvent.click(button(/^Compared with/));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Another branch or commit…' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'release/7' } });
+    fireEvent.click(button(/^Reviews:/));
+    expect(screen.getByRole<HTMLInputElement>('textbox').value).toBe('release/7');
+  });
+
+  it('gives the focus to Reviews when Review and approve goes', async () => {
+    const panel = mount({ announced: view(null, { state: 'untrusted' }) });
+    await panel.local();
+    button('Review and approve').focus();
+    panel.show({ announced: view(null) });
+    expect(document.activeElement).toBe(button('Reviews: reading…'));
+  });
+
+  it('drops the refusal once the setting changes again', async () => {
+    const panel = mount({ chosen: undefined });
+    fireEvent.click(button('Reviews'));
+    await act(async () => panel.port.saves[0]!.reject(Object.assign(new Error('taken'), { code: 'setting_conflict' }) as never));
+    expect(screen.getByRole('alert')).toBeTruthy();
+    panel.show({ chosen: 'other@2/branch-review' });
+    expect(screen.getByRole('alert')).toBeTruthy();
+    panel.show({ chosen: TYPE });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
 describe('the bar says how the view is, and none of it touches the diff', () => {
   const rows = () => screen.getByTestId('view-list').querySelectorAll('li.combine-view__list-item').length;
 
@@ -217,16 +271,18 @@ describe('the bar says how the view is, and none of it touches the diff', () => 
   it('a result with an error in it, or one that can\'t be read', async () => {
     const panel = mount({ announced: view('20', {}, 1) });
     await panel.local();
-    await panel.theirs([]);
     expect(button('Couldn\'t load reviews')).toBeTruthy();
+    // Nothing of a result with an error is read.
+    expect(panel.sends()).toEqual([]);
     panel.show({ announced: view('21') });
-    await act(async () => panel.sends().at(-1)!.reject(Object.assign(new Error('the result is gone'), { code: 'x' }) as never));
+    await waitFor(() => expect(panel.sends()).toHaveLength(1));
+    await act(async () => panel.sends()[0]!.reject(Object.assign(new Error('the result is gone'), { code: 'x' }) as never));
     expect(button('Couldn\'t load reviews').title).toBe('the result is gone');
     expect(rows()).toBe(1);
   });
 
   it('open threads, with the pull request as a link', async () => {
-    const panel = await drawn([theirs('src/file-1.ts', on('a', 'line 9'), on('b', 'line 3', true))]);
+    const panel = await drawn([theirs('src/file-1.ts', on('a', 'line 9'), on('b', 'line 8', true))]);
     expect(button('Reviews: 1 open')).toBeTruthy();
     fireEvent.click(button('Pull request #12, in the browser'));
     expect(panel.opened.urls).toEqual(['https://example.com/pull/12']);
@@ -268,14 +324,81 @@ describe('the threads follow the view', () => {
     await panel.theirs(records);
     expect(card()).toBe(before);
     panel.show({ announced: view('22') });
-    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'), on('b', 'line 3'))]);
+    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'), on('b', 'line 8'))]);
     expect(button('Reviews: 2 open')).toBeTruthy();
   });
 
-  it('a lost connection keeps what is drawn', async () => {
+  it('a lost connection keeps what is drawn, though the settings and the view are gone', async () => {
     const panel = await drawn();
     panel.show({ connected: false, announced: null });
     expect(card()).toBeTruthy();
+    expect(button('Reviews: 1 open')).toBeTruthy();
+  });
+
+  it('a read that fails takes the earlier threads with it', async () => {
+    const panel = await drawn();
+    panel.show({ announced: view('21') });
+    expect(card()).toBeTruthy();
+    await act(async () => panel.sends().at(-1)!.reject(Object.assign(new Error('gone'), { code: 'x' }) as never));
+    expect(card()).toBeNull();
+    expect(button('Couldn\'t load reviews')).toBeTruthy();
+  });
+
+  it.each([
+    ['a result with an error', view('21', {}, 1)],
+    ['a view that failed', view('20', { state: 'failed', error: { code: 'x', message: 'no', line: null, column: null, snippet: null } })],
+    ['a setting that names nothing', { space: SPACE, view: null, error: { code: 'x', message: 'no', line: null, column: null, snippet: null } }],
+  ] as [string, ChangesReviews][])('%s takes them too', async (_, announced) => {
+    const panel = await drawn();
+    panel.show({ announced });
+    expect(card()).toBeNull();
+    expect(button('Couldn\'t load reviews')).toBeTruthy();
+  });
+
+  it('another view chosen draws none of the old one\'s, before the daemon says so or after', async () => {
+    const panel = await drawn();
+    panel.show({ chosen: 'other@2/branch-review' });
+    expect(card()).toBeNull();
+    const other = view('30');
+    other.view!.plugin.reference = 'other@2/branch-review';
+    panel.show({ announced: other });
+    expect(card()).toBeNull();
+    expect(button('Reviews: reading…')).toBeTruthy();
+  });
+
+  it('another branch checked out draws none of the old branch\'s', async () => {
+    const panel = await drawn();
+    panel.show({ branch: 'next', localId: '11' });
+    const send = await waitFor(() => {
+      const found = panel.port.resultSends.find(({ resultId }) => resultId === '11');
+      expect(found).toBeDefined();
+      return found!;
+    });
+    await act(async () => send.resolve(changesPage(SPACE, send.resultId, [file(1, 20)])));
+    expect(card()).toBeNull();
+    expect(button('Reviews: reading…')).toBeTruthy();
+    // The new branch's view reads the same: it is drawn all the same.
+    panel.show({ announced: view(null) });
+    panel.show({ announced: view('40') });
+    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
+    expect(card()).toBeTruthy();
+  });
+
+  it('counts the threads outside the folder, and says when those loaded aren\'t all', async () => {
+    const root = theirs('README.md', on('r', 'line 9'), on('s', 'line 8'));
+    const mine = theirs('app/src/file-1.ts', on('a', 'line 9', true));
+    (mine['threads'] as JsonObject)['all'] = { total: 140, loaded: 3 };
+    await drawn([mine, root], { prefix: 'app/' });
+    expect(button('Reviews: none open in those loaded')).toBeTruthy();
+    expect(screen.getByTestId('changes-bar').textContent).toContain('2 more outside this folder');
+    expect(screen.queryByText('README.md')).toBeNull();
+  });
+
+  it('links only to a pull request\'s page', async () => {
+    const bad = on('a', 'line 9');
+    bad.url = 'https://[bad/pull/1#x';
+    await drawn([theirs('src/file-1.ts', bad)]);
+    expect(bar().queryByRole('button', { name: /Pull request/ })).toBeNull();
   });
 
   it('a diff cut for its size doesn\'t say a file has no change', async () => {

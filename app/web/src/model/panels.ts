@@ -85,6 +85,8 @@ export interface ResultChanges {
   doing: GitOperation | null;
   conflicts: number;
   newFilesLeftOut: number;
+  /** The space's folder inside the repository, ending in `/`; absent at its top. */
+  prefix?: string;
 }
 
 /** The most later pages the daemon announces for a result. */
@@ -819,6 +821,7 @@ function parseChanges(value: unknown, what: string): ResultChanges {
     doing: doing as GitOperation | null,
     conflicts: count(r['conflicts'], `${what}.conflicts`),
     newFilesLeftOut: count(r['newFilesLeftOut'], `${what}.newFilesLeftOut`),
+    ...(r['prefix'] === undefined ? {} : { prefix: str(r['prefix'], `${what}.prefix`) }),
   };
 }
 

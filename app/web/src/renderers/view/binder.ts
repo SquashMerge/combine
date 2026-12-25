@@ -397,7 +397,8 @@ export interface BoundThread {
   /** Its last line now. Absent for an outdated thread, and for one on the whole file. */
   end?: number;
   /** What it was written on: the last lines, on its side. */
-  was?: { start: number; end: number; lines: ThreadLine[] };
+  /** `before` are the lines the hunk had just above them on that side, which tell them from their twins. */
+  was?: { start: number; end: number; lines: ThreadLine[]; before?: ThreadLine[] };
   resolved: boolean;
   outdated: boolean;
   /** The first, then the latest. */
@@ -415,7 +416,8 @@ export interface BoundThreads {
    * Set by the app, never bound: the threads are another diff's than this one, and `absent` says why
    * a file that is there only for them has no patch.
    */
-  local?: { absent?: 'unchanged' | 'unseen' };
+  /** `committed`: the local changes are those since the last commit, or since one before it. */
+  local?: { absent?: 'unchanged' | 'unseen'; committed?: boolean };
 }
 
 export interface BoundDiff {
@@ -1056,15 +1058,20 @@ function bindThread(held: Held): BoundThread {
   }
   if (start !== undefined) thread.start = start;
   if (end !== undefined) thread.end = end;
-  const was = maybe(inside(held, 'was'), (quote) => ({
-    start: need(quote, 'start', LINE),
-    end: need(quote, 'end', LINE),
-    lines: listOf(quote, 'lines', 1, 20, (line) => ({
-      text: need(line, 'text', TEXT),
-      changed: need(line, 'changed', FLAG),
-      cut: need(line, 'cut', FLAG),
-    })),
-  }));
+  const lineOf = (line: Held): ThreadLine => ({
+    text: need(line, 'text', TEXT),
+    changed: need(line, 'changed', FLAG),
+    cut: need(line, 'cut', FLAG),
+  });
+  const was = maybe(inside(held, 'was'), (quote) => {
+    const before = maybe(inside(quote, 'before'), () => listOf(quote, 'before', 0, 3, lineOf));
+    return {
+      start: need(quote, 'start', LINE),
+      end: need(quote, 'end', LINE),
+      lines: listOf(quote, 'lines', 1, 20, lineOf),
+      ...(before === undefined ? {} : { before }),
+    };
+  });
   if (was !== undefined && was.start > was.end) throw stop([...held.at, 'was', 'start'], 'must be a line up to end');
   if (was !== undefined) thread.was = was;
   return thread;

@@ -931,9 +931,13 @@ function DataPanelInstance({
   const saveSetting = port.saveSetting?.bind(port);
   const changesBar = !privateView && entry.kind === 'listed' && entry.summary.plugin?.reference === CHANGES_REFERENCE
     && view.state !== 'missing-plugin' && saveSetting !== undefined;
-  const chosenReviews = settings?.values.get(REVIEWS_SETTING) ?? '';
+  // Unknown while the host is away or the settings are being read, and what is drawn then stays.
+  const chosenReviews = !changesBar ? ''
+    : settings === null || settings.state === 'loading' ? null : String(settings.values.get(REVIEWS_SETTING) ?? '');
+  const compared = view.content ? drawn?.announcement.changes : undefined;
   const branch = useBranchReviews(
-    port, hostId, space, reviews?.announced ?? null, connected, changesBar && chosenReviews !== '',
+    port, hostId, space, reviews?.announced ?? null, connected, chosenReviews,
+    { branch: compared?.branch, prefix: compared?.prefix ?? '', base: compared?.base },
   );
   // Whether a file that isn't among those drawn is known not to have changed.
   const everyFile = pages?.more !== true && pages?.missing !== true && pages?.truncated !== true
@@ -1257,7 +1261,7 @@ function DataPanelInstance({
           refresh={shownActions === undefined || view.retryable ? null
             : async () => await shownActions.readSession()?.refresh?.({ kind: 'click' }) === 'admitted'}
           reviews={reviews === undefined ? undefined : {
-            chosen: chosenReviews,
+            chosen: chosenReviews ?? branch.reference ?? '',
             types: reviewTypes(reviews.plugins),
             state: branch.state,
             save: (value, expected) => saveSetting(hostId, space, REVIEWS_SETTING, value, expected),

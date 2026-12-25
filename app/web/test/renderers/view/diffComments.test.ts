@@ -135,6 +135,14 @@ describe('placeOf, by the first rule that holds', () => {
     expect(place(lines, [removed])).toEqual({ at: 'outdated' });
   });
 
+  it('a draft about a thread that was found nowhere isn\'t searched for by its quote alone', () => {
+    const again = later('1a2b3c4..7777777');
+    const about = { url: 'https://example.com/pull/12#a', author: 'alice' } as unknown as NonNullable<DiffAnchor['about']>;
+    expect(place({ ...lines, about, blob: null }, [again])).toEqual({ at: 'outdated' });
+    expect(place({ ...lines, blob: null }, [again])).toMatchObject({ at: 'moved' });
+    expect(place({ ...lines, about }, [again])).toMatchObject({ at: 'moved' });
+  });
+
   it('7: lines found twice, a cut quote, and a range past the quote are outdated', () => {
     const twice = later('1a2b3c4..7777777', (each) => [...each, '@@ -60,0 +61,2 @@', '+const min = 0;', '+use(max);']);
     expect(place(lines, [twice])).toEqual({ at: 'outdated' });

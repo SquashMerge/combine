@@ -131,6 +131,7 @@ impl LocalChanges for FakeLocalChanges {
             Some(error) => Err(error.clone()),
             None => Ok(Changes {
                 head: ChangesHead {
+                    prefix: String::new(),
                     branch: Some(state.branch.clone().unwrap_or_else(|| "work".to_owned())),
                     commit: Some("1".repeat(40)),
                     base_name: base.unwrap_or_else(|| "origin/main".to_owned()),

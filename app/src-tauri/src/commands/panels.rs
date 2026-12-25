@@ -150,6 +150,8 @@ pub struct IpcResultChanges {
     pub doing: Option<GitOperation>,
     pub conflicts: u64,
     pub new_files_left_out: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
 }
 
 impl From<ResultChanges> for IpcResultChanges {
@@ -161,6 +163,7 @@ impl From<ResultChanges> for IpcResultChanges {
             doing: changes.doing,
             conflicts: changes.conflicts,
             new_files_left_out: changes.new_files_left_out,
+            prefix: changes.prefix,
         }
     }
 }
@@ -2316,6 +2319,7 @@ mod tests {
             doing: Some(GitOperation::CherryPick),
             conflicts: 2,
             new_files_left_out: 204,
+            prefix: "app/".to_string(),
         }));
 
         let mut empty = retained.clone();

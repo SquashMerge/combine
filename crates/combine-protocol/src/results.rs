@@ -89,6 +89,10 @@ pub struct ResultChanges {
     pub doing: Option<GitOperation>,
     pub conflicts: u64,
     pub new_files_left_out: u64,
+    /// The space's folder inside the repository, ending in `/`, which the files' paths start
+    /// below; omitted at the top.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
 }
 
 /// What a plugin panel's `panels` entry says about its current result: enough to ask for it with

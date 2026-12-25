@@ -96,7 +96,9 @@ function reviewsLabelOf(state: ReviewsState | null): string {
     case 'reading': return 'Reviews: reading…';
     case 'approval': return 'Reviews need your approval';
     case 'failed': return 'Couldn\'t load reviews';
-    case 'shown': return state.open === 0 ? 'Reviews: none open' : `Reviews: ${state.open.toLocaleString('en-US')} open`;
+    case 'shown':
+      if (state.open > 0) return `Reviews: ${state.open.toLocaleString('en-US')} open`;
+      return state.partial ? 'Reviews: none open in those loaded' : 'Reviews: none open';
   }
 }
 
@@ -127,10 +129,13 @@ export function ChangesBar({
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
+  const reviewsButton = useRef<HTMLButtonElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
   const [restored] = useState(() => typedBase(hostId, space, panelId));
-  const [open, setOpen] = useState<'menu' | 'dialog' | 'reviews' | 'no-reviews' | null>(restored === undefined ? null : 'dialog');
+  const [open, setOpen] = useState<'menu' | 'dialog' | null>(restored === undefined ? null : 'dialog');
+  // Reviews' own menu, or its line that nothing can show them. The dialog stays beside either.
+  const [asking, setAsking] = useState<'types' | 'none' | null>(null);
   const [text, setText] = useState(restored?.text ?? '');
   // What the dialog's save expects: the value it opened over, until a conflict has named another.
   const expected = useRef<{ value: ScalarValue | null } | null>(
@@ -174,7 +179,11 @@ export function ChangesBar({
   const shown = matches ? changes : null;
   const name = known ? nameOf(value, shown?.base ?? null)
     : changes === null ? null : nameOf(changes.base, null);
-  const details = detailsOf(shown, firstFiles);
+  const outside = reviews?.state?.kind === 'shown' ? reviews.state.outside : 0;
+  const details = [
+    ...(outside > 0 ? [`${outside.toLocaleString('en-US')} more outside this folder`] : []),
+    ...detailsOf(shown, firstFiles),
+  ];
   const said = blocked === null ? details : [blocked, ...details];
   const custom = known && value !== AUTOMATIC && value !== LAST_COMMIT;
 
@@ -185,21 +194,28 @@ export function ChangesBar({
       field.current?.focus();
       field.current?.select();
     }
-    if (open !== 'menu' && open !== 'reviews') return;
-    const items = [...(root.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? [])];
-    (items.find((item) => item.getAttribute('aria-checked') === 'true') ?? items[0])?.focus();
+    if (open === 'menu') focusChoice('.changes-base-menu');
   }, [open]);
+  useEffect(() => {
+    if (asking === 'types') focusChoice('.changes-reviews-menu');
+  }, [asking]);
+
+  function focusChoice(menu: string) {
+    const items = [...(root.current?.querySelectorAll<HTMLElement>(`${menu} [role="menuitemradio"]`) ?? [])];
+    (items.find((item) => item.getAttribute('aria-checked') === 'true') ?? items[0])?.focus();
+  }
 
   // A press anywhere else closes the menu. The dialog stays, so what was typed isn't lost.
   useEffect(() => {
-    if (open === null || open === 'dialog') return;
+    if (open !== 'menu' && asking === null) return;
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && root.current?.contains(event.target) === true) return;
-      setOpen(null);
+      setOpen((now) => (now === 'menu' ? null : now));
+      setAsking(null);
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
-  }, [open]);
+  }, [open, asking]);
 
   useEffect(() => {
     keepTypedBase(hostId, space, panelId,
@@ -230,10 +246,25 @@ export function ChangesBar({
 
   // A menu of choices that can't be made closes; the dialog stays, for what was typed.
   useEffect(() => {
-    if (blocked !== null && open !== null && open !== 'dialog') close();
-  }, [blocked, open]);
+    if (blocked === null) return;
+    if (open === 'menu') close();
+    if (asking !== null) closeAsking();
+  }, [blocked, open, asking]);
 
   // Refresh gives way to Retry when a read fails: the focus goes there, not to the page.
+  // Review and approve goes once the view is approved: the focus goes to Reviews.
+  const lostApprove = useRef(false);
+  const approveButton = useCallback((node: HTMLButtonElement | null) => {
+    if (node === null) return;
+    return () => {
+      if (document.activeElement === node) lostApprove.current = true;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (!lostApprove.current) return;
+    lostApprove.current = false;
+    reviewsButton.current?.focus();
+  });
   const refreshButton = useCallback((node: HTMLButtonElement | null) => {
     if (node === null) return;
     return () => {
@@ -249,9 +280,16 @@ export function ChangesBar({
 
   /** Closes the menu or dialog. The focus goes back to the button only if it was in there. */
   function close() {
-    const inside = root.current?.querySelector('.changes-popover')?.contains(document.activeElement) === true;
+    const inside = root.current?.querySelector('.changes-popover:not(.changes-reviews-menu)')
+      ?.contains(document.activeElement) === true;
     setOpen(null);
     if (inside) button.current?.focus();
+  }
+
+  function closeAsking() {
+    const inside = root.current?.querySelector('.changes-reviews-menu')?.contains(document.activeElement) === true;
+    setAsking(null);
+    if (inside) reviewsButton.current?.focus();
   }
 
   async function choose(next: string, over: ScalarValue | null = held) {
@@ -284,20 +322,32 @@ export function ChangesBar({
     }
   }
 
-  const [reviewsProblem, setReviewsProblem] = useState<string | null>(null);
+  // What a save of Reviews was refused with. It goes once the setting changes again, as the base's.
+  const [reviewsProblem, setReviewsProblem] = useState<{ text: string; over: ScalarValue; now?: ScalarValue } | null>(null);
+  const chosen = reviews?.chosen ?? '';
+  useEffect(() => {
+    if (reviewsProblem === null) return;
+    if (reviewsProblem.now === undefined) {
+      if (chosen !== reviewsProblem.over) setReviewsProblem({ ...reviewsProblem, now: chosen });
+    } else if (chosen !== reviewsProblem.now) {
+      setReviewsProblem(null);
+    }
+  }, [reviewsProblem, chosen]);
+
   async function chooseReviews(next: string) {
     if (reviews === undefined || blocked !== null || saving) return;
     setReviewsProblem(null);
-    close();
+    closeAsking();
     if (next === reviews.chosen) return;
+    const over = reviews.chosen;
     setSaving(true);
     try {
       await reviews.save(next, settings?.values.get(REVIEWS_SETTING) ?? null);
     } catch (error) {
       if (!mounted.current) return;
-      setReviewsProblem(error instanceof PanelRequestError && error.code === 'setting_conflict'
+      setReviewsProblem({ over, text: error instanceof PanelRequestError && error.code === 'setting_conflict'
         ? 'Reviews was changed elsewhere, so your choice wasn\'t saved.'
-        : `Couldn't change Reviews: ${shownError(error instanceof Error ? error.message : String(error))}`);
+        : `Couldn't change Reviews: ${shownError(error instanceof Error ? error.message : String(error))}` });
     } finally {
       if (mounted.current) setSaving(false);
     }
@@ -305,7 +355,8 @@ export function ChangesBar({
 
   function onMenuKey(event: KeyboardEvent<HTMLElement>) {
     if (event.key === 'Tab') {
-      setOpen(null);
+      setAsking(null);
+      setOpen((now) => (now === 'menu' ? null : now));
       return;
     }
     const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
@@ -334,13 +385,16 @@ export function ChangesBar({
     </button>
   );
 
+  const opensMenu = reviews !== undefined && (reviews.chosen !== '' || (reviews.types?.length ?? 0) > 1);
+
   return (
     <div className="changes-bar" ref={root} data-testid="changes-bar"
       onKeyDown={(event) => {
-        if (event.key !== 'Escape' || open === null) return;
+        if (event.key !== 'Escape' || (open === null && asking === null)) return;
         event.preventDefault();
         event.stopPropagation();
-        close();
+        if (asking === null) close();
+        else closeAsking();
       }}>
       <div className="changes-bar-line">
         <button ref={button} type="button" className="changes-base" aria-haspopup="menu" aria-expanded={open === 'menu'}
@@ -350,6 +404,7 @@ export function ChangesBar({
           onClick={() => {
             if (blocked !== null) return;
             setFailure(null);
+            setAsking(null);
             setOpen(open === null ? 'menu' : null);
           }}>
           <span className="changes-base-name">{name === null ? 'Compared with…' : `Compared with ${name}`}</span>
@@ -377,9 +432,9 @@ export function ChangesBar({
         )}
         {reviews !== undefined && (
           <>
-            <button type="button" className="changes-reviews"
-              aria-haspopup={reviews.chosen !== '' || (reviews.types?.length ?? 0) > 1 ? 'menu' : undefined}
-              aria-expanded={open === 'reviews'}
+            <button ref={reviewsButton} type="button" className="changes-reviews"
+              aria-haspopup={opensMenu ? 'menu' : undefined}
+              aria-expanded={opensMenu ? asking === 'types' : undefined}
               aria-disabled={blocked !== null || (reviews.chosen === '' && reviews.types === null) ? 'true' : undefined}
               title={reviews.state?.kind === 'failed' && reviews.state.reason !== null ? shownError(reviews.state.reason)
                 : reviews.chosen === '' ? 'Show the review threads of this branch\'s pull request on the files' : undefined}
@@ -387,12 +442,13 @@ export function ChangesBar({
                 if (blocked !== null || saving) return;
                 setFailure(null);
                 setReviewsProblem(null);
-                if (open === 'reviews' || open === 'no-reviews') return setOpen(null);
-                if (reviews.chosen !== '') return setOpen('reviews');
+                setOpen((now) => (now === 'menu' ? null : now));
+                if (asking !== null) return setAsking(null);
+                if (reviews.chosen !== '') return setAsking('types');
                 const types = reviews.types;
                 if (types === null) return;
                 if (types.length === 1) return void chooseReviews(types[0]!.reference);
-                setOpen(types.length === 0 ? 'no-reviews' : 'reviews');
+                setAsking(types.length === 0 ? 'none' : 'types');
               }}>
               {reviewsLabelOf(reviews.state)}
             </button>
@@ -404,7 +460,7 @@ export function ChangesBar({
               </button>
             )}
             {reviews.state?.kind === 'approval' && reviews.approve !== undefined && (
-              <button type="button" className="changes-approve" aria-disabled={connected ? undefined : 'true'}
+              <button ref={approveButton} type="button" className="changes-approve" aria-disabled={connected ? undefined : 'true'}
                 onClick={() => { if (connected) reviews.approve?.(); }}>
                 Review and approve
               </button>
@@ -421,7 +477,7 @@ export function ChangesBar({
         )}
       </div>
       {open === 'menu' && (
-        <div className="changes-popover changes-menu" role="menu" aria-label="Compare with" onKeyDown={onMenuKey}>
+        <div className="changes-popover changes-menu changes-base-menu" role="menu" aria-label="Compare with" onKeyDown={onMenuKey}>
           {item('Where the branch began (automatic)', value === AUTOMATIC, () => void choose(AUTOMATIC))}
           {item('Last commit (uncommitted changes only)', value === LAST_COMMIT, () => void choose(LAST_COMMIT))}
           {item('Another branch or commit…', custom, () => {
@@ -434,8 +490,8 @@ export function ChangesBar({
           })}
         </div>
       )}
-      {open === 'reviews' && reviews !== undefined && (
-        <div className="changes-popover changes-menu" role="menu" aria-label="Reviews" onKeyDown={onMenuKey}>
+      {asking === 'types' && reviews !== undefined && (
+        <div className="changes-popover changes-menu changes-reviews-menu" role="menu" aria-label="Reviews" onKeyDown={onMenuKey}>
           {reviews.types?.map(({ reference, title }) => (
             <Fragment key={reference}>
               {item(`${title} (${reference.split('@')[0]})`, reference === reviews.chosen, () => void chooseReviews(reference))}
@@ -444,8 +500,8 @@ export function ChangesBar({
           {item('Off', reviews.chosen === '', () => void chooseReviews(''))}
         </div>
       )}
-      {open === 'no-reviews' && <p className="data-panel-status" role="status">{NO_REVIEW_TYPE}</p>}
-      {reviewsProblem !== null && <p className="data-panel-error" role="alert">{reviewsProblem}</p>}
+      {asking === 'none' && <p className="data-panel-status" role="status">{NO_REVIEW_TYPE}</p>}
+      {reviewsProblem !== null && <p className="data-panel-error" role="alert">{reviewsProblem.text}</p>}
       {open === 'dialog' && (
         <form className="changes-popover changes-dialog" role="dialog" aria-labelledby={`${id}-label`}
           onSubmit={(event) => {

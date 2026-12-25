@@ -202,6 +202,7 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
                 }),
                 conflicts: changes.head.conflicts,
                 new_files_left_out: changes.new_files_left_out,
+                prefix: changes.head.prefix.clone(),
             })
         }),
         later_pages: result.later_pages.clone(),

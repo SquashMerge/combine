@@ -24,6 +24,7 @@ const COMMENTS_MAX = 10;
 const COMMENT_BYTES = 4000;
 const AUTHOR_BYTES = 256;
 const QUOTE_LINES = 20;
+const CONTEXT_LINES = 3;
 const QUOTE_LINE_BYTES = 400;
 const QUOTE_BYTES = 2000;
 // Git's SHA-1 and SHA-256 object IDs for the empty blob.
@@ -657,18 +658,33 @@ function quoteOf(hunk, side, crossed, { originalLine, originalStartLine }) {
     count = crossed ? QUOTE_LINES : Math.max(originalLine - originalStartLine + 1, 1);
   }
   const quoted = [];
+  const before = [];
   let left = QUOTE_BYTES;
-  for (let at = last; at >= from && quoted.length < Math.min(count, QUOTE_LINES); at -= 1) {
+  let at = last;
+  for (; at >= from && quoted.length < Math.min(count, QUOTE_LINES); at -= 1) {
     if (!/^[ +-]/.test(lines[at])) break;
     if (lines[at][0] === other) continue;
-    const whole = lines[at].slice(1).replace(/\r$/, "");
-    const text = cutText(whole, QUOTE_LINE_BYTES);
-    left -= escapedLength(text);
+    const line = quotedLine(lines[at]);
+    left -= escapedLength(line.text);
     if (left < 0) break;
-    quoted.push({ text, changed: /^[+-]/.test(lines[at]), cut: text.length < whole.length });
+    quoted.push(line);
+  }
+  // The lines just above, on the same side: a reader tells the quote from its twins by them.
+  for (; at >= 1 && before.length < CONTEXT_LINES && left >= 0; at -= 1) {
+    if (!/^[ +-]/.test(lines[at])) break;
+    if (lines[at][0] === other) continue;
+    const line = quotedLine(lines[at]);
+    left -= escapedLength(line.text);
+    if (left >= 0) before.push(line);
   }
   const start = originalLine - quoted.length + 1;
-  return start < 1 ? null : { start, end: originalLine, lines: quoted.reverse() };
+  return start < 1 ? null : { start, end: originalLine, lines: quoted.reverse(), before: before.reverse() };
+}
+
+function quotedLine(line) {
+  const whole = line.slice(1).replace(/\r$/, "");
+  const text = cutText(whole, QUOTE_LINE_BYTES);
+  return { text, changed: /^[+-]/.test(line), cut: text.length < whole.length };
 }
 
 // Where a range that starts on the other side starts in the hunk, by that side's own numbers.

@@ -254,7 +254,8 @@
                 "branch": null,
                 "doing": "cherry_pick",
                 "conflicts": 2,
-                "newFilesLeftOut": 204
+                "newFilesLeftOut": 204,
+                "prefix": "app/"
               }
             }
           }
