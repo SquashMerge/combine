@@ -152,8 +152,14 @@ Each file has a header with its path, status and line counts. It stays at the to
   - **Counts:** a file's header and its row in the tree show how many comments aren't finished. A `?` means the agent is waiting for your answer. A folded file stays folded.
   - **Going to one:** in the list, click a comment's file and lines to see them in the diff.
   - **When the code changes:** a comment moves with its lines. If they are gone, it sits under the file's header with the code it was about, marked **Outdated**. Once it is finished too, it is only in the list.
+- **Reviewers' comments:** the diff of a GitHub pull request shows what its reviewers wrote on lines, as **Review** with the reviewer's name. Combine only reads them.
+  - **Under its line:** you see the first comment and the latest reply. **Show all** opens the whole thread, and **Open in browser** goes to it. A resolved thread is one line; click it to open it.
+  - **Address this:** hands the thread to an agent. It opens the comment box on the thread's lines with `Address this comment.` in it, which you can replace; **Add comment** keeps it, and leaving it as it is keeps nothing. The agent gets the reviewers' words as a quote. Your comment sits under the thread and says whose comment it is about; click that to go to the thread. The agent answers in Combine, and replies on GitHub only if you ask it to.
+  - **At the top of a file:** threads whose line isn't in the diff any more, marked **Outdated** or **Not in the diff shown**, and comments on the whole file. A file that left the diff has an entry at the end of the list with its threads.
+  - **Counts:** a person with a number, in a file's header and in the tree, says how many threads are open.
+  - **Hiding them:** press **Reviews** in the toolbar, which also says how many are open. Press it again to bring them back.
 - **Colour:** code is coloured by the file's type. It is added as you reach each part; extremely long lines stay plain, and code that begins partway through a comment or a string can be coloured wrongly.
-- **Coming back:** a panel showing a list of files remembers your place, what you folded or marked viewed, the wrap setting and whether the tree is open.
+- **Coming back:** a panel showing a list of files remembers your place, what you folded or marked viewed, the wrap setting, whether the tree is open and whether reviewers' comments are hidden.
 
 ### The Plugins screen
 

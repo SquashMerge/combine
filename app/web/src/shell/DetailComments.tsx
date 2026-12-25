@@ -4,9 +4,9 @@
  * here takes the focus but by the user's own key or click.
  */
 import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import { type DiffSubject, linesLabel } from '../model/panelThreads';
+import { aboutLabel, commentLabel, type DiffSubject, linesLabel } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
-import { AgentSelect, composing, picked, Place, RowButton, focusAtEnd } from '../panels/RequestThread';
+import { AgentSelect, composing, picked, Place, RowButton, focusText } from '../panels/RequestThread';
 import { focusPicked } from '../renderers/view/diffPick';
 import {
   countOf, type DetailBox, type DetailCommentsOffer, type DetailEntry, type DetailKey, unquotable, unsent, useDetailEntry,
@@ -50,9 +50,11 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
   const popup = next !== undefined;
   const space = offer.space(at.space);
   const terminal = picked(entry.choice, space, null) ?? undefined;
-  const count = unsent(entry);
   // Worked out here for the limits, and again at the press.
   const plan = useMemo(() => store.plan(at, space), [at, entry, space, store]);
+  const { count } = plan;
+  // A box still as it opened isn't one of them, though Send takes it.
+  const written = unsent(entry);
   const rows = store.sorted(at, drafts);
 
   // A newer diff may move the rows under the pointer. The user's own changes and tabs don't count.
@@ -108,8 +110,8 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
       {count > 0 && (
         <div className="request-line request-line-wraps">
           <span className="request-summary" role="status" data-testid="detail-comments-state">
-            {!popup ? standing(count, unsure !== null, at.subject.label === '' ? '' : ` on ${at.subject.label}`)
-              : `${countOf(count)}${unsure === null ? ' not sent' : ', may have been sent already'}`}
+            {written === 0 ? '' : !popup ? standing(written, unsure !== null, at.subject.label === '' ? '' : ` on ${at.subject.label}`)
+              : `${countOf(written)}${unsure === null ? ' not sent' : ', may have been sent already'}`}
           </span>
           {drafts.length > 0 && (
             <button type="button" aria-label={expanded ? 'Hide comments' : 'Show comments'} aria-expanded={expanded}
@@ -140,7 +142,7 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
         <ul ref={list} className="request-list" aria-label="Comments">
           {rows.map(({ id, anchor, text }, index) => (
             <li key={id} className="request-row" data-request={id} data-testid="detail-draft">
-              <Place anchor={anchor} place={places[index]!} quoted onGo={() => store.goTo(at, anchor)} />
+              <Place anchor={anchor} place={places[index]!} quoted onGo={(to) => store.goTo(at, anchor, to)} />
               <p className="request-message">{text}</p>
               <div className="request-buttons">
                 <RowButton id={`${id}:edit`} label="Edit" blocked={out} justMoved={justMoved}
@@ -166,28 +168,29 @@ function Box({ offer: { store }, at, box, wantsFocus }: {
   // Only after a click or a key: a box drawn again takes no focus.
   useEffect(() => {
     if (!wantsFocus) return;
-    if (field.current !== null) focusAtEnd(field.current);
+    if (field.current !== null) focusText(field.current, box);
     store.focused(at);
-  }, [at, store, wantsFocus]);
+  }, [at, box, store, wantsFocus]);
   const refused = unquotable(box);
   const empty = refused || box.text.trim() === '';
-  const lines = linesLabel(box.anchor);
+  const about = aboutLabel(box.anchor);
   return (
     <div className="request-box">
-      <p className="request-place">{lines}</p>
-      <textarea ref={field} rows={2} data-testid="detail-comment-text" aria-label={`Comment on ${lines}`} placeholder="Your comment"
+      <p className="request-place">{linesLabel(box.anchor)}</p>
+      {about !== null && <p className="request-about">{about}</p>}
+      <textarea ref={field} rows={2} data-testid="detail-comment-text" aria-label={commentLabel(box.anchor)} placeholder="Your comment"
         value={box.text} readOnly={refused} onChange={(event) => store.write(at, event.target.value)}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
           if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || composing(event)) return;
           event.preventDefault();
-          if (!event.repeat && !empty) store.leave(at);
+          if (!event.repeat && !empty) store.add(at);
         }} />
       <div className="request-buttons">
         <button type="button" data-testid="detail-comment-save" aria-disabled={empty ? 'true' : undefined} onClick={(event) => {
           if (empty || event.detail > 1) return;
           // WebKit focuses no clicked button. From the field the focus goes on to the lines.
           field.current?.focus();
-          store.leave(at);
+          store.add(at);
         }}>
           {box.id === null ? 'Add comment' : 'Save'}
         </button>

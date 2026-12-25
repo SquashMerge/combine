@@ -68,6 +68,27 @@ pub struct DiffAnchor {
     pub subject: Option<Subject>,
     /// The lines were looked for at the send and not found.
     pub lost: bool,
+    /// The review thread the comment is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<AboutThread>,
+}
+
+/// A review thread, by what other people wrote in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AboutThread {
+    pub url: Option<String>,
+    /// The first comment, and the latest when there is another.
+    pub said: Vec<Said>,
+    /// How many comments of the thread aren't in `said`.
+    pub left: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    pub author: String,
+    pub text: String,
+    /// The text is only the start of the comment.
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

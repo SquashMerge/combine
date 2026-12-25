@@ -35,7 +35,7 @@ export function terminal(
 }
 
 export function agent(state: AgentView['state'], over: Partial<AgentView> = {}): AgentView {
-  return { state, word: null, kind: null, progress: null, msg: null, turn: '1' as DecimalU64, ...over };
+  return { state, word: null, kind: null, progress: null, msg: null, app: null, turn: '1' as DecimalU64, ...over };
 }
 
 /** A space; its name is the folder's last part unless `name` is given, as the daemon names one without herdr's `where`. */

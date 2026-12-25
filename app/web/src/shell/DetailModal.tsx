@@ -6,6 +6,7 @@ import type { DetailScope, DetailView, PanelEntry } from '../model/panels';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import { createPageAttempts } from '../panels/laterPages';
 import { composing } from '../panels/RequestThread';
+import { forgetUnstoredReviews } from '../renderers/view/diffList';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { ApproveSheet, trapDialogTab } from './ApproveSheet';
 import { CloseQuestion, CommentStrip } from './DetailComments';
@@ -77,6 +78,8 @@ function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, comment
 export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, comments, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
   const [title] = useState(() => views[0]?.title || 'Detail');
+  // The next popup starts with the reviewers' threads shown and closed.
+  useEffect(() => forgetUnstoredReviews, []);
   const [tabs] = useState(() => views.map((view) => view.title || 'Detail'));
   const pr = useRef(views.map(({ plugin }) => plugin.kind?.id).join() === 'combine/pr-detail,combine/checks,combine/diff');
   const multi = tabs.length > 1;
@@ -122,7 +125,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
     else if (entry !== undefined && !entry.out && unsent(entry) > 0) setClosing(true);
     else onClose();
   }
-  /** Escape goes back one step: from the question, from the box, which becomes a draft, then out. */
+  /** Escape goes back one step: from the question, from the box, whose words become a draft, then out. */
   function escape(): void {
     if (asking) setClosing(false);
     else if (commentKey !== null && store !== undefined && store.entry(commentKey).box !== null) store.leave(commentKey);

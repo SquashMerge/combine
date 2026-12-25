@@ -174,7 +174,11 @@ it('reads the drafts of a thread and the lines a comment is about', () => {
     [{ type: 'passage' }, 'type'], [{ side: 'both' }, 'side'], [{ start: '12' }, 'start'], [{ end: 1.5 }, 'end'],
     [{ section: -1 }, 'section'], [{ blob: 7 }, 'blob'], [{ lines: null }, 'lines'], [{ subject: {} }, 'subject'],
     [{ lost: undefined }, 'lost'], [{ lines: [{ text: 'x', changed: true }] }, 'quoted line.cut'],
+    [{ about: null }, 'about'], [{ about: { url: 7, said: [], left: 0 } }, 'about.url'], [{ about: { url: null, said: {}, left: 0 } }, 'about.said'],
+    [{ about: { url: null, said: [], left: -1 } }, 'about.left'], [{ about: { url: null, said: [{ author: 'ann', text: 'x' }], left: 0 } }, 'review comment.cut'],
   ] as const) expect(() => parse(patch)).toThrow(name);
+  expect(parsed.drafts[0]?.anchor.about?.said[0]?.author).toBe('ann');
+  expect(parsed.requests[0]?.anchor).not.toHaveProperty('about');
   expect(() => parsePanelThread({ ...thread, drafts: undefined })).toThrow('panel thread.drafts');
   expect(() => parsePanelThread({ ...thread, requests: [{ ...request, anchor: undefined }] })).toThrow('thread request.anchor');
 });

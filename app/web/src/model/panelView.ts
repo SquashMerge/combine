@@ -46,6 +46,21 @@ export interface LinePlace {
   n: number;
   section: number;
   offset: number;
+  /** The card being read instead, where no line was in sight. The line is the one it is under, or 0. */
+  card?: CardPlace;
+}
+
+/** A card in a diff, and where it sat in the viewport. */
+export interface CardPlace {
+  id: string;
+  offset: number;
+  /** The first part of it in sight, by its position in the reply it is in, else in the card, and where that sat. */
+  part?: number;
+  /** The link of the reviewer's comment that part is in: a thread's replies come and go. */
+  reply?: string;
+  at?: number;
+  /** The card after it in the file, which stands in for one that is gone. */
+  next?: string;
 }
 
 /** What a list of diffs keeps besides its place. */
@@ -59,6 +74,8 @@ export interface DiffView {
   viewed?: readonly string[];
   /** Whether the tree of files was last shown or hidden by hand. */
   tree?: 'shown' | 'hidden';
+  /** The reviewers' threads were hidden by hand. */
+  reviews?: 'hidden';
 }
 
 /** What one table or list of a panel keeps. */
@@ -112,9 +129,19 @@ const whole = (value: unknown): value is number => typeof value === 'number' && 
 function parseLine(value: unknown): LinePlace | undefined {
   if (!isObject(value)) return undefined;
   const { id, side, n, section, offset } = value;
-  if (typeof id !== 'string' || id === '' || id.length > FILE_ID_MAX_CHARS || (side !== 'old' && side !== 'new')
+  const card = parseCard(value.card);
+  // A file without lines has no ID, and may have cards.
+  if (typeof id !== 'string' || (id === '' && card === undefined) || id.length > FILE_ID_MAX_CHARS || (side !== 'old' && side !== 'new')
     || !whole(n) || (section !== undefined && !whole(section))) return undefined;
-  return { id, side, n, section: section ?? 0, offset: finite(offset) };
+  return { id, side, n, section: section ?? 0, offset: finite(offset), ...(card === undefined ? {} : { card }) };
+}
+
+const cardId = (value: unknown): value is string => typeof value === 'string' && value !== '' && value.length <= FILE_ID_MAX_CHARS;
+
+function parseCard(value: unknown): CardPlace | undefined {
+  if (!isObject(value) || !cardId(value.id)) return undefined;
+  const { id, offset, part, reply, at, next } = value;
+  return { id, offset: finite(offset), ...(whole(part) ? { part, at: finite(at), ...(cardId(reply) ? { reply } : {}) } : {}), ...(cardId(next) ? { next } : {}) };
 }
 
 /** The newest folds that fit. */
@@ -127,7 +154,7 @@ function boundedFolds(folds: DiffView['folds'] & {}): [string, number][] {
 
 function parseDiffView(value: unknown): DiffView | undefined {
   if (!isObject(value)) return undefined;
-  const { wrap, all, folds, viewed, tree } = value;
+  const { wrap, all, folds, viewed, tree, reviews } = value;
   const entries = Array.isArray(folds) ? folds.filter((entry): entry is [string, number] => Array.isArray(entry)
     && entry.length === 2 && typeof entry[0] === 'string' && entry[0] !== '' && whole(entry[1])) : [];
   const marks = Array.isArray(viewed)
@@ -138,6 +165,7 @@ function parseDiffView(value: unknown): DiffView | undefined {
     ...(entries.length > 0 ? { folds: boundedFolds(entries) } : {}),
     ...(marks.length > 0 ? { viewed: marks.slice(-VIEWED_MAX_ENTRIES) } : {}),
     ...(tree === 'shown' || tree === 'hidden' ? { tree } : {}),
+    ...(reviews === 'hidden' ? { reviews } : {}),
   };
   return Object.keys(diff).length === 0 ? undefined : diff;
 }
@@ -185,7 +213,11 @@ export function parsePanelView(stored: unknown): { kind: string | null; sites: M
 function storedPlace({ key, index, offset, left, top, line }: RowPlace): JsonObject {
   const place: JsonObject = { index, offset: Math.round(offset), left: Math.round(left), ...(top ? { top } : {}) };
   if (line !== undefined && line.id.length <= FILE_ID_MAX_CHARS) {
-    place.line = { ...line, offset: Math.round(line.offset) };
+    const { card, ...rest } = line;
+    const kept = card === undefined || !cardId(card.id) ? undefined : parseCard(card);
+    if (kept !== undefined || line.id !== '') {
+      place.line = { ...rest, offset: Math.round(line.offset), ...(kept === undefined ? {} : { card: { ...kept } }) };
+    }
   }
   return key === null || key.length > ROW_KEY_MAX_CHARS ? place : { key, ...place };
 }

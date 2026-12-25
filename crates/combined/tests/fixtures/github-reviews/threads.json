@@ -1,0 +1,389 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "url": "https://github.com/Acme/space-repo/pull/42",
+        "reviews": {
+          "totalCount": 3,
+          "nodes": []
+        },
+        "reviewThreads": {
+          "totalCount": 8,
+          "nodes": [
+            {
+              "id": "T_range",
+              "isResolved": false,
+              "isOutdated": false,
+              "subjectType": "LINE",
+              "path": "src/retry.rs",
+              "line": 41,
+              "startLine": 39,
+              "originalLine": 41,
+              "originalStartLine": 39,
+              "diffSide": "RIGHT",
+              "startDiffSide": "RIGHT",
+              "first": {
+                "totalCount": 1,
+                "nodes": [
+                  {
+                    "id": "C_1",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r1",
+                    "body": "Why these three?",
+                    "createdAt": "2026-12-02T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    },
+                    "diffHunk": "@@ -38,5 +38,6 @@ fn wait\n fn next(base: u32) -> u32 {\n-    let wait = base * 2;\n+    let cap = 60;\n+    let wait = base.saturating_mul(2);\n     // jitter"
+                  }
+                ]
+              },
+              "latest": {
+                "nodes": [
+                  {
+                    "id": "C_1",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r1",
+                    "body": "Why these three?",
+                    "createdAt": "2026-12-02T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "T_line",
+              "isResolved": false,
+              "isOutdated": false,
+              "subjectType": "LINE",
+              "path": "src/retry.rs",
+              "line": 40,
+              "startLine": null,
+              "originalLine": 40,
+              "originalStartLine": null,
+              "diffSide": "RIGHT",
+              "startDiffSide": null,
+              "first": {
+                "totalCount": 2,
+                "nodes": [
+                  {
+                    "id": "C_2",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r2",
+                    "body": "This still overflows. Clamp it to the `cap`?",
+                    "createdAt": "2026-12-01T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "ada"
+                    },
+                    "diffHunk": "@@ -38,5 +38,6 @@ fn wait\n fn next(base: u32) -> u32 {\n-    let wait = base * 2;\n+    let cap = 60;\n+    let wait = base.saturating_mul(2);"
+                  }
+                ]
+              },
+              "latest": {
+                "nodes": [
+                  {
+                    "id": "C_2",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r2",
+                    "body": "This still overflows. Clamp it to the `cap`?",
+                    "createdAt": "2026-12-01T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "ada"
+                    }
+                  },
+                  {
+                    "id": "C_3",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r3",
+                    "body": "Agreed, and a test please.",
+                    "createdAt": "2026-12-03T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "T_crossed",
+              "isResolved": false,
+              "isOutdated": false,
+              "subjectType": "LINE",
+              "path": "src/retry.rs",
+              "line": 41,
+              "startLine": 39,
+              "originalLine": 41,
+              "originalStartLine": 39,
+              "diffSide": "RIGHT",
+              "startDiffSide": "LEFT",
+              "first": {
+                "totalCount": 1,
+                "nodes": [
+                  {
+                    "id": "C_4",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r4",
+                    "body": "From the old line on.",
+                    "createdAt": "2026-12-04T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "ada"
+                    },
+                    "diffHunk": "@@ -38,5 +38,6 @@ fn wait\n fn next(base: u32) -> u32 {\n-    let wait = base * 2;\n+    let cap = 60;\n+    let wait = base.saturating_mul(2);\n     // jitter"
+                  }
+                ]
+              },
+              "latest": {
+                "nodes": [
+                  {
+                    "id": "C_4",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r4",
+                    "body": "From the old line on.",
+                    "createdAt": "2026-12-04T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "ada"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "T_old",
+              "isResolved": true,
+              "isOutdated": false,
+              "subjectType": "LINE",
+              "path": "src/retry.rs",
+              "line": 39,
+              "startLine": null,
+              "originalLine": 39,
+              "originalStartLine": null,
+              "diffSide": "LEFT",
+              "startDiffSide": null,
+              "first": {
+                "totalCount": 1,
+                "nodes": [
+                  {
+                    "id": "C_5",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r5",
+                    "body": "This was fine.",
+                    "createdAt": "2026-12-05T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "ada"
+                    },
+                    "diffHunk": "@@ -38,5 +38,6 @@ fn wait\n fn next(base: u32) -> u32 {\n-    let wait = base * 2;"
+                  }
+                ]
+              },
+              "latest": {
+                "nodes": [
+                  {
+                    "id": "C_5",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r5",
+                    "body": "This was fine.",
+                    "createdAt": "2026-12-05T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "ada"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "T_outdated",
+              "isResolved": false,
+              "isOutdated": true,
+              "subjectType": "LINE",
+              "path": "src/retry.rs",
+              "line": null,
+              "startLine": null,
+              "originalLine": 11,
+              "originalStartLine": 10,
+              "diffSide": "RIGHT",
+              "startDiffSide": "RIGHT",
+              "first": {
+                "totalCount": 1,
+                "nodes": [
+                  {
+                    "id": "C_6",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r6",
+                    "body": "Name it.",
+                    "createdAt": "2026-12-06T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    },
+                    "diffHunk": "@@ -8,3 +8,5 @@\n use std;\n+use a;\n+use b;\r\n+use c;\n\\ No newline at end of file"
+                  }
+                ]
+              },
+              "latest": {
+                "nodes": [
+                  {
+                    "id": "C_6",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r6",
+                    "body": "Name it.",
+                    "createdAt": "2026-12-06T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "T_file",
+              "isResolved": false,
+              "isOutdated": false,
+              "subjectType": "FILE",
+              "path": "src/retry.rs",
+              "line": null,
+              "startLine": null,
+              "originalLine": null,
+              "originalStartLine": null,
+              "diffSide": "RIGHT",
+              "startDiffSide": null,
+              "first": {
+                "totalCount": 1,
+                "nodes": [
+                  {
+                    "id": "C_7",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r7",
+                    "body": "Split this file?",
+                    "createdAt": "2026-12-07T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "ada"
+                    },
+                    "diffHunk": ""
+                  }
+                ]
+              },
+              "latest": {
+                "nodes": [
+                  {
+                    "id": "C_7",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r7",
+                    "body": "Split this file?",
+                    "createdAt": "2026-12-07T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "ada"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "T_gone",
+              "isResolved": false,
+              "isOutdated": true,
+              "subjectType": "LINE",
+              "path": "docs/gone.md",
+              "line": null,
+              "startLine": null,
+              "originalLine": 1,
+              "originalStartLine": null,
+              "diffSide": "RIGHT",
+              "startDiffSide": null,
+              "first": {
+                "totalCount": 1,
+                "nodes": [
+                  {
+                    "id": "C_8",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r8",
+                    "body": "Is this still true?",
+                    "createdAt": "2026-12-08T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    },
+                    "diffHunk": "@@ -0,0 +1 @@\n+text"
+                  }
+                ]
+              },
+              "latest": {
+                "nodes": [
+                  {
+                    "id": "C_8",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r8",
+                    "body": "Is this still true?",
+                    "createdAt": "2026-12-08T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "T_moved",
+              "isResolved": false,
+              "isOutdated": false,
+              "subjectType": "LINE",
+              "path": "src/was.rs",
+              "line": 1,
+              "startLine": null,
+              "originalLine": 1,
+              "originalStartLine": null,
+              "diffSide": "RIGHT",
+              "startDiffSide": null,
+              "first": {
+                "totalCount": 1,
+                "nodes": [
+                  {
+                    "id": "C_9",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r9",
+                    "body": "Good name.",
+                    "createdAt": "2026-12-09T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    },
+                    "diffHunk": "@@ -1 +1 @@\n one"
+                  }
+                ]
+              },
+              "latest": {
+                "nodes": [
+                  {
+                    "id": "C_9",
+                    "url": "https://github.com/acme/space-repo/pull/42#discussion_r9",
+                    "body": "Good name.",
+                    "createdAt": "2026-12-09T10:00:00Z",
+                    "state": "SUBMITTED",
+                    "isMinimized": false,
+                    "author": {
+                      "login": "bo"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

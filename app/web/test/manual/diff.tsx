@@ -12,7 +12,10 @@
  * `diff.html?cards=900` draws one with a card in each state, `diff.html?scroll` times scrolling 5,000
  * lines and `diff.html?scroll&cards` the same with 50 drafts. `diff.html?tree` and `diff.html?tree=light`
  * draw one panel with the tree across the window, to look at. `diff.html?popup=draft` draws the pull request
- * popup with comments, by what is in it: `draft`, `list`, `box`, `ask` or `unsure`. The patches are made up.
+ * popup with comments, by what is in it: `draft`, `list`, `box`, `ask`,
+ * `unsure`, or `address` for a review thread handed over, with `&light` too. `diff.html?reviews=900` draws one
+ * panel that wide with a reviewer's thread in each state, with `&light` in the light theme, and
+ * `diff.html?threads` runs the checks of those alone (`diff.html?place` the last three). The patches, people and comments are made up.
  */
 import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -27,13 +30,16 @@ import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
 import { resolveLook } from '../../src/model/look';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { View } from '../../src/renderers/view/View';
+import type { BoundThread } from '../../src/renderers/view/binder';
 import { DiffCommentsContext } from '../../src/renderers/view/diffComments';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { DetailPanelPort } from '../../src/ipc/port';
 import { TerminalActionError } from '../../src/model/terminalActions';
 import { DetailModal } from '../../src/shell/DetailModal';
 import { DetailCommentStore } from '../../src/shell/useDetailComments';
-import type { DiffAnchor, DiffCard, DiffComments } from '../../src/renderers/view/diffComments';
+import type { ViewSites } from '../../src/renderers/view/viewSites';
+import { PanelSites } from '../../src/panels/panelViewMemory';
+import type { DiffAnchor, DiffCard, DiffComments, GoTo } from '../../src/renderers/view/diffComments';
 import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
 interface Check {
@@ -84,7 +90,7 @@ Object.assign(window, { picks });
 /** The comments drawn, and how to draw others and go to one. */
 let cards: readonly DiffCard[] = [];
 let setCards: (next: readonly DiffCard[]) => void = () => {};
-let goTo: (anchor: DiffAnchor) => void = () => {};
+let goTo: GoTo = () => {};
 const reach: DiffComments['reach'] = (go) => {
   goTo = go;
   return () => {};
@@ -101,23 +107,27 @@ function Comments({ children }: { children: ReactNode }) {
       picks.push(anchor);
       setPicked({ anchor, fixed: false });
     },
+    address: (anchor) => {
+      picks.push(anchor);
+      setPicked({ anchor, fixed: true });
+    },
   }), [picked, shown]);
   return <DiffCommentsContext.Provider value={offered ? comments : undefined}>{children}</DiffCommentsContext.Provider>;
 }
 
 /** A panel of a fixed height, as a tile or the detail modal lays it out. */
 async function show(
-  view: unknown, records: readonly unknown[], modal = false, width: number | string = 760,
+  view: unknown, records: readonly unknown[], modal = false, width: number | string = 760, again = false, sites?: ViewSites,
 ): Promise<HTMLElement> {
   const panel = (
     <section className="data-panel" data-fill="true">
       {modal && <p className="data-panel-error">A made-up alert above the files.</p>}
       <div className="data-panel-content" data-fill="true">
-        <Comments><View view={view} records={records} nowMs={0} zone={0} /></Comments>
+        <Comments><View view={view} records={records} nowMs={0} zone={0} sites={sites} /></Comments>
       </div>
     </section>
   );
-  drawn += 1;
+  if (!again) drawn += 1;
   flushSync(() => root.render(
     <div key={drawn} style={{ width, height: 520, display: 'flex', flexDirection: 'column' }}>
       {modal ? (
@@ -1466,6 +1476,420 @@ async function cardsKeepLine(width: number): Promise<Check> {
   };
 }
 
+const REVIEWED = { node: 'list', item: { ...FILE, threads: '/threads' } };
+const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+let comments = 0;
+const said = (author: string, body_markdown: string, hours = 50, over: Partial<BoundThread['comments'][number]> = {}) => ({
+  author, created_at: ago(hours), url: `https://example.com/pull/12#c${comments += 1}`, body_markdown, cut: false, hidden: false, ...over,
+});
+
+/** A thread on the line of the file, or on what it was if `over` says so. */
+function threadAt(id: string, file: { path: string; patch: string }, side: 'old' | 'new', start: number, end: number,
+  comments: BoundThread['comments'], over: Partial<BoundThread> = {}): BoundThread {
+  const { lines } = anchorAt(file, side, start, end);
+  return {
+    id, url: `https://example.com/pull/12#${id}`, side, start, end, was: { start, end, lines: lines.slice(-20) },
+    resolved: false, outdated: false, comments, comments_total: comments.length, ...over,
+  };
+}
+function lost(thread: BoundThread, lines: string[]): BoundThread {
+  const { start: _start, end: _end, ...rest } = thread;
+  return { ...rest, outdated: true, was: { start: 40, end: 39 + lines.length, lines: lines.map((text) => ({ text, changed: true, cut: false })) } };
+}
+const RICH = ['This still overflows for a **large base**. Clamp it to the cap, as [the notes on retries](https://example.com/notes) say:', '',
+  '```ts', 'const wait = Math.min(cap, base * 2 ** attempt);', 'return jitter(wait, { least: 50, most: cap, seed: request.id, unit: "milliseconds" });', '```', '',
+  '- the tests cover only small bases', '- `cap` has no default', '', 'After that it reads well to me.'].join('\n');
+const [FIRST, SECOND, THIRD] = PAIRS as [typeof PAIRS[number], typeof PAIRS[number], typeof PAIRS[number]];
+const with_ = (file: typeof PAIRS[number], items: BoundThread[], all?: { total: number; loaded: number }) => ({
+  ...file, status: 'Modified', additions: 24, deletions: 18, threads: { items, total: items.length, ...(all === undefined ? {} : { all }) },
+});
+const OPEN_THREADS = [
+  lost(threadAt('t1', FIRST, 'new', 1, 1, [said('alice', 'Name the unit: `wait_ms`.', 120)]), ['let wait = base * 2;', 'sleep(wait);']),
+  lost(threadAt('t2', FIRST, 'new', 1, 1, [said('bob', 'Typo in the comment.', 130), said('alice', 'Fixed.', 100)], { resolved: true }), ['// reties']),
+  (({ start: _s, end: _e, was: _w, ...rest }) => rest)(threadAt('t3', FIRST, 'new', 1, 1, [said('carol', 'Does this file need a test of its own?', 30)])),
+  threadAt('t4', FIRST, 'new', 2, 3, [said('alice', RICH, 50), said('dave', 'Agreed.', 40), said('bob', 'And a test, please.', 3)], { comments_total: 5 }),
+  threadAt('t5', FIRST, 'old', 3, 3, [said('bob', 'Why did this go?', 26)]),
+  threadAt('t6', FIRST, 'new', 5, 5, [said('alice', 'This one was a question about naming, long since settled between us.', 90), said('bob', 'Done.', 80)], { resolved: true }),
+  threadAt('t7', FIRST, 'new', 7, 7, [said('ghost', '', 200, { hidden: true }), said('erin', 'Please keep to the code.', 190)]),
+];
+const REVIEWS = [
+  with_(FIRST, OPEN_THREADS, { total: 9, loaded: 9 }),
+  with_(SECOND, [threadAt('t8', SECOND, 'new', 12, 12, [said('bob', 'Same here.', 1)])]),
+  { path: 'src/example/pairs/moved-away.ts', status: 'Modified', additions: 0, deletions: 0, patch: '', threads: { total: 1, items: [
+    lost(threadAt('t9', FIRST, 'new', 1, 1, [said('carol', 'Was this file dropped on purpose?', 20)]), ['export const gone = true;']),
+  ] } },
+];
+
+const threadCard = (stage: ParentNode, id: string) => stage.querySelector<HTMLElement>(`[data-thread="${id}"]`);
+
+/** Threads keep to the panel, their side and the room they are laid out with, closed and open. */
+async function threadLayout(width: number, wrapped: boolean): Promise<Check> {
+  offered = true;
+  cards = [STATES[1]!];
+  const stage = await show(REVIEWED, REVIEWS, false, width);
+  if (wrapped) await toggleWrap(stage);
+  const found: unknown[] = [];
+  for (const open of [false, true]) {
+    if (open) {
+      for (const id of ['t2', 't4', 't6']) threadCard(stage, id)?.querySelector<HTMLElement>('button[aria-expanded]')!.click();
+      await settleLayout();
+    }
+    const file = fileRow(stage, 0);
+    const box = one(file, '.combine-view__diff').getBoundingClientRect();
+    const two = one(file, '.combine-view__diff').dataset.layout === 'two';
+    for (const card of all(file, '[data-thread]')) {
+      const { left, right } = card.getBoundingClientRect();
+      const middle = (box.left + box.right) / 2;
+      if (left < box.left || right > box.right + 0.6) found.push(['out of the panel', card.dataset.thread, open]);
+      if (two && card.closest('[data-cards]') !== null && (card.dataset.on === 'old' ? right > middle : left < middle)) found.push(['on the wrong side', card.dataset.thread]);
+      for (const part of all(card, '*')) {
+        if (part.getBoundingClientRect().right > right + 0.6 && part.closest('pre, table, .combine-view__diff-quote, .combine-view__diff-thread-line') === null) {
+          found.push(['spills', card.dataset.thread, part.className, open]);
+        }
+      }
+    }
+    const chunks = all(file, '.combine-view__diff-chunk').map((each) => each.getBoundingClientRect());
+    chunks.forEach((each, at) => { if (at > 0 && !near(each.top, chunks[at - 1]!.bottom)) found.push(['a chunk hangs over', at, open]); });
+    if (!near(file.getBoundingClientRect().bottom, fileRow(stage, 1).getBoundingClientRect().top)) found.push(['the files overlap or gap', open]);
+  }
+  const under = threadCard(stage, 't4')!.closest('[data-cards]')!;
+  const order = all(under, '[data-thread], [data-comment]').map((each) => each.dataset.thread ?? 'own');
+  cards = [];
+  offered = QUERY.has('comments');
+  return {
+    name: `threads stay in view, on their side and in their room, at ${width}px${wrapped ? ', wrapped' : ''}`,
+    pass: found.length === 0 && order.indexOf('own') === order.length - 1, measured: { found, order, height: round(threadCard(stage, 't4')!.offsetHeight) },
+  };
+}
+
+/** The line at the top of the view, and where it is, now and later. */
+function lineAtTop(stage: ParentNode) {
+  const box = scroller(stage).getBoundingClientRect();
+  for (const file of all(stage, '.combine-view__diff')) {
+    if (file.getBoundingClientRect().bottom <= box.top) continue;
+    const edge = Math.max(box.top, one(file, 'h3').getBoundingClientRect().bottom);
+    const line = all(file, '.combine-view__diff-row[data-new-line]').find((each) => each.getBoundingClientRect().top >= edge - 0.6);
+    if (line === undefined || line.getBoundingClientRect().top > box.bottom) continue;
+    const { key } = file.dataset;
+    const n = line.dataset.newLine!;
+    return {
+      n: Number(n), key,
+      top: () => all(stage, `.combine-view__diff[data-key="${key}"] .combine-view__diff-row[data-new-line="${n}"]`)[0]?.getBoundingClientRect().top ?? NaN,
+    };
+  }
+  return null;
+}
+
+/**
+ * Runs once in the next frame, after every other observer has had its say and just before the paint.
+ * A frame's callbacks run too early: what changed since the last paint isn't put back yet.
+ */
+const beforePaint = (then: () => void) => requestAnimationFrame(() => {
+  const last = new ResizeObserver(() => {
+    last.disconnect();
+    then();
+  });
+  last.observe(document.body);
+});
+
+/** The furthest the line gets from where it is, on any frame painted while `act` and what follows it settle. */
+async function furthest(line: { top: () => number }, act: () => void): Promise<number> {
+  const from = line.top();
+  let most = 0;
+  let watching = true;
+  const watch = () => {
+    const by = Math.abs(line.top() - from);
+    most = Math.max(most, Number.isNaN(by) ? Infinity : by);
+    if (watching) beforePaint(watch);
+  };
+  act();
+  beforePaint(watch);
+  await settleLayout();
+  watching = false;
+  return round(most);
+}
+
+/** Threads that come, get replies, are resolved, opened, closed, hidden and go move no line that is read. */
+async function threadsKeepLine(width: number): Promise<Check> {
+  offered = false;
+  const quiet = [with_(FIRST, []), with_(SECOND, []), with_(THIRD, [])];
+  const stage = await show(REVIEWED, quiet, false, width);
+  await midFile(stage);
+  const line = lineAtTop(stage)!;
+  const { n } = line;
+  const above = (comments: BoundThread['comments'], over: Partial<BoundThread> = {}) => threadAt('above', SECOND, 'new', n - 6, n - 5, comments, over);
+  const on = threadAt('on', SECOND, 'new', n, n, [said('bob', RICH)]);
+  const top = (id: string, body: string) => lost(threadAt(id, SECOND, 'new', 1, 1, [said('alice', body)]), ['gone();', 'gone();']);
+  const steps: Record<string, BoundThread[][]> = {
+    'a thread above': [[], [above([said('alice', RICH)])], []],
+    'a reply to it': [[], [above([said('alice', RICH), said('bob', `${RICH}\n\nAnother reply.`)])], []],
+    'edited': [[], [above([said('alice', 'Short now.'), said('bob', `${RICH}\n\n${RICH}`)])], []],
+    'resolved': [[], [above([said('alice', 'Short now.')], { resolved: true })], []],
+    'on the line, and one at the top of the file': [[], [top('t', RICH), on], []],
+    'a hundred in the file above': [Array.from({ length: 100 }, (_, at) => threadAt(`f${at}`, FIRST, 'new', at + 1, at + 1, [said('alice', at % 2 ? RICH : 'Short.')])), [on], []],
+    'gone': [[], [], []],
+  };
+  const moved: Record<string, number> = {};
+  for (const [name, [a, b, c]] of Object.entries(steps)) {
+    moved[name] = await furthest(line, () => void show(REVIEWED, [with_(FIRST, a!), with_(SECOND, b!), with_(THIRD, c!)], false, width, true));
+  }
+  // That this check sees a jump at all: one of 40px, for a few frames.
+  const nudged = one(stage, '.combine-view__list-scroll > ul');
+  const seen = await furthest(line, () => {
+    nudged.style.transform = 'translateY(40px)';
+    setTimeout(() => { nudged.style.transform = ''; }, 60);
+  });
+  // A picture or a font that comes late: nothing of the app's draws again for it.
+  await show(REVIEWED, [with_(FIRST, []), with_(SECOND, [above([said('alice', RICH)])]), with_(THIRD, [])], false, width, true);
+  await settleLayout();
+  moved['a card that grows by itself'] = await furthest(line, () => {
+    setTimeout(() => { one(threadCard(stage, 'above')!, '.combine-markdown').style.paddingTop = '37px'; threadCard(stage, 'above')!.style.paddingBottom = '40px'; }, 60);
+  });
+  // By hand: the line above the card stays as it opens and closes.
+  await show(REVIEWED, [with_(FIRST, []), with_(SECOND, [threadAt('hand', SECOND, 'new', n + 3, n + 3, [said('alice', RICH), said('bob', RICH), said('carol', RICH)])]), with_(THIRD, [])], false, width, true);
+  await settleLayout();
+  const button = () => threadCard(stage, 'hand')!.querySelector<HTMLElement>('button[aria-expanded]')!;
+  const list = scroller(stage);
+  // The card's head is just under the header, so the first line in sight is below the card.
+  await scrollTo(list, list.scrollTop + threadCard(stage, 'hand')!.getBoundingClientRect().top - one(fileRow(stage, 1), 'h3').getBoundingClientRect().bottom - 2);
+  await settleLayout();
+  const card = { top: () => threadCard(stage, 'hand')!.getBoundingClientRect().top };
+  moved['opened by hand'] = await furthest(card, () => button().click());
+  moved['closed by hand'] = await furthest(card, () => button().click());
+  button().click();
+  await settleLayout();
+  // Closed from its lower end: the card comes back under the header.
+  await scrollTo(list, list.scrollTop + button().getBoundingClientRect().top - list.getBoundingClientRect().top - 200);
+  await settleLayout();
+  button().click();
+  await settleLayout();
+  moved['closed from its end, off the header'] = round(Math.abs(card.top() - one(fileRow(stage, 1), 'h3').getBoundingClientRect().bottom));
+  const now = lineAtTop(stage)!;
+  one(stage, '.combine-view__diff-reviews').click();
+  await settleLayout();
+  const hiddenAll = all(stage, '[data-thread]').length === 0;
+  one(stage, '.combine-view__diff-reviews').click();
+  await settleLayout();
+  offered = QUERY.has('comments');
+  return {
+    name: `threads move no line that is being read, on any frame, at ${width}px`,
+    pass: hiddenAll && seen === 40 && Object.values(moved).every((by) => by < 1.5) && Number.isFinite(now.top()), measured: { n, seen, moved, hiddenAll },
+  };
+}
+
+/** A folded file above, and one folded while its threads change. */
+async function threadsWhereFolded(width: number): Promise<Check> {
+  const quiet = [with_(FIRST, []), with_(SECOND, []), with_(THIRD, [])];
+  const stage = await show(REVIEWED, quiet, false, width);
+  one(fileRow(stage, 0), 'h3 > button').click();
+  await settleLayout();
+  await midFile(stage);
+  const list = scroller(stage);
+  await scrollTo(list, parseFloat(fileRow(stage, 1).style.top) + 900);
+  const line = lineAtTop(stage)!;
+  const many = (file: typeof FIRST, id: string) => Array.from({ length: 30 }, (_, at) => threadAt(`${id}${at}`, file, 'new', at + 1, at + 1, [said('alice', RICH)]));
+  const moved = [
+    await furthest(line, () => void show(REVIEWED, [with_(FIRST, many(FIRST, 'a')), with_(SECOND, []), with_(THIRD, many(THIRD, 'c'))], false, width, true)),
+  ];
+  const folded = one(fileRow(stage, 0), '.combine-view__diff').querySelectorAll('[data-thread]').length;
+  const count = one(fileRow(stage, 0), '.combine-view__diff-reviewed').textContent;
+  return {
+    name: `threads of a folded file are counted and move nothing, at ${width}px`,
+    pass: moved.every((by) => by < 1.5) && folded === 0 && count === '30', measured: { line: line.key, moved, folded, count },
+  };
+}
+
+/** 5,000 lines with 100 threads of many heights, read upwards and downwards: a frame moves by what was scrolled. */
+async function threadsScrolled(width: number): Promise<Check> {
+  offered = false;
+  const file = {
+    path: 'src/example/five-thousand.ts',
+    patch: ['@@ -1,5000 +1,5000 @@', ...Array.from({ length: 5_000 }, (_, at) => ` const value_${at} = ${at};`), ''].join('\n'),
+  };
+  const items = Array.from({ length: 100 }, (_, at) => threadAt(`s${at}`, file, 'new', at * 50 + 20, at * 50 + 20,
+    [said('alice', [RICH, 'Short.', `${'A longer paragraph that goes on. '.repeat(8)}\n\n> quoted\n\n1. one\n2. two`][at % 3]!), ...(at % 2 ? [said('bob', `Reply ${at}. ${RICH}`)] : [])],
+    { resolved: at % 7 === 0 }));
+  const stage = await show(REVIEWED, [with_(file, items), with_(SECOND, [])], false, width);
+  one(stage, 'h3 > button').click();
+  await settleLayout();
+  for (let step = 0; step < 9; step += 1) {
+    host.querySelector<HTMLElement>('.combine-view__diff-more')!.click();
+    await settle();
+  }
+  const list = scroller(stage);
+  await scrollTo(list, 60_000);
+  await settleLayout();
+  const frame = () => new Promise<void>((done) => { beforePaint(done); });
+  let worst = 0;
+  let jumps = 0;
+  let frames = 0;
+  const seen = new Set<string>();
+  for (const by of [-90, 90, -300]) {
+    for (let step = 0; step < (by === -300 ? 140 : 220); step += 1) {
+      const line = lineAtTop(stage);
+      const from = line?.top() ?? NaN;
+      list.scrollTop += by;
+      await frame();
+      for (const card of all(stage, '[data-thread]')) seen.add(card.dataset.thread!);
+      const off = Math.abs((line?.top() ?? NaN) - from + by);
+      if (Number.isNaN(off)) continue;
+      frames += 1;
+      worst = Math.max(worst, off);
+      if (off > 1.5) jumps += 1;
+    }
+  }
+  await settleLayout();
+  const line = lineAtTop(stage)!;
+  // Everything the reviewers said is new: every card and every height, the ones above too.
+  const changed = await furthest(line, () => void show(REVIEWED, [with_(file, items.map((item) => ({
+    ...item, comments: [said('alice', `${item.id} ${RICH}`), said('bob', 'Again.')], comments_total: 2, resolved: false,
+  }))), with_(SECOND, [])], false, width, true));
+  return {
+    name: `5,000 lines with 100 threads scroll by what was scrolled, and a refresh moves nothing, at ${width}px`,
+    pass: worst < 1.5 && frames > 300 && seen.size > 30 && changed < 1.5, measured: { frames, worst: round(worst), jumps, cards: seen.size, changed },
+  };
+}
+
+/** A panel's memory for the lists drawn one after the other, as each result has a list of its own. */
+function memoryOf(records: readonly { path: string }[], name: string): ViewSites {
+  const memory = new PanelSites('host' as HostId, '/work', name, () => undefined, null);
+  return {
+    site: () => memory.site('kind', ''), pending: () => memory.pending,
+    keyAt: (at) => records[Number(at.slice(1))]?.path ?? null, focused: new Map(),
+  };
+}
+
+/** New results, and another width, while only threads are in sight: the words being read stay where they are. */
+async function threadsHoldPlace(width: number): Promise<Check> {
+  offered = false;
+  const tall = threadAt('tall', SECOND, 'new', 30, 30, Array.from({ length: 10 }, (_, at) => said('alice', `${at}. ${RICH}\n\n${LONG_TEXT}`)));
+  const stack = Array.from({ length: 14 }, (_, at) => lost(threadAt(`k${at}`, SECOND, 'new', 1, 1, [said('bob', `Outdated ${at}. ${RICH}`)]), ['gone();', 'gone();']));
+  const measured: Record<string, unknown> = {};
+  let pass = true;
+  const read = async (name: string, records: { path: string }[], id: string, open: boolean, downs: number[]) => {
+    const sites = memoryOf(records, `${name}-${width}`);
+    let stage = await show(REVIEWED, records, false, width, false, sites);
+    await midFile(stage);
+    const reach = async (down: number) => {
+      for (let step = 0; step < 40; step += 1) {
+        const card = threadCard(stage, id);
+        const list = scroller(stage);
+        const by = card === null ? -200 : card.getBoundingClientRect().top - list.getBoundingClientRect().top + down;
+        if (card !== null && Math.abs(by) < 1) return;
+        await scrollTo(list, list.scrollTop + by);
+        await settleLayout();
+      }
+    };
+    await reach(-60);
+    if (open) {
+      threadCard(stage, id)!.querySelector<HTMLElement>('button[aria-expanded="false"]')?.click();
+      await settleLayout();
+    }
+    for (const down of downs) {
+      await reach(down);
+      const top = scroller(stage).getBoundingClientRect().top;
+      const place = () => threadCard(stage, id)?.getBoundingClientRect().top ?? NaN;
+      const words = all(threadCard(stage, id)!, 'p').findIndex((each) => each.getBoundingClientRect().bottom > top + 40);
+      const wordsAt = () => (threadCard(stage, id) === null ? NaN : all(threadCard(stage, id)!, 'p')[words]!.getBoundingClientRect().top);
+      const lines = lineAtTop(stage) !== null;
+      const from = place();
+      stage = await show(REVIEWED, records, false, width, false, sites);
+      await settleLayout();
+      const refreshed = Math.abs(place() - from);
+      const again = await furthest({ top: place }, () => void show(REVIEWED, records, false, width, true, sites));
+      const before = wordsAt();
+      await show(REVIEWED, records, false, width - 90, true, sites);
+      await settleLayout();
+      const narrower = Math.abs(wordsAt() - before);
+      await show(REVIEWED, records, false, width, true, sites);
+      await settleLayout();
+      const back = Math.abs(wordsAt() - before);
+      measured[`${name}, ${down}px in`] = { lines, refreshed, again, narrower, back };
+      pass &&= !lines && refreshed < 1.5 && again < 1.5 && narrower < 1.5 && back < 1.5;
+    }
+    // The focus stays on the card's link in the next result.
+    const link = () => threadCard(stage, id)?.querySelector<HTMLElement>('.combine-view__diff-comment-buttons a');
+    link()?.focus({ preventScroll: true });
+    stage = await show(REVIEWED, records, false, width, false, sites);
+    await settleLayout();
+    const focused = link() != null && document.activeElement === link();
+    measured[`${name}: the focus stays`] = focused;
+    pass &&= focused;
+  };
+  await read('a tall thread', [with_(FIRST, []), with_(SECOND, [tall]), with_(THIRD, [])], 'tall', true, [500, 1_200, 2_600]);
+  await read('at the top of a file', [with_(FIRST, []), with_(SECOND, stack), with_(THIRD, [])], 'k5', false, [10, 70]);
+  offered = QUERY.has('comments');
+  return { name: `a new result keeps the place in a thread, with no line in sight, at ${width}px`, pass, measured };
+}
+
+/**
+ * What the page has complained of so far, by the check it was in. One message is expected at times: a
+ * list draws within its observer's callback, so that nothing moves on a painted frame, and a row it has
+ * just been told of may get another height by it. The list reads that in the same draw.
+ */
+const EXPECTED = 'ResizeObserver loop completed with undelivered notifications.';
+const errors: string[] = [];
+let checking = 0;
+window.addEventListener('error', (event) => { errors.push(`${checking}: ${event.message}`); });
+
+/** A name of any length wraps in its card, and a panel made very low says nothing in the console. */
+async function threadsSqueezed(): Promise<Check> {
+  const name = 'averylongnamewithoutanyspace'.repeat(10);
+  const items = [false, true].map((resolved, at) => threadAt(`n${at}`, FIRST, 'new', 2 + at, 2 + at, [said(name, RICH), said(name, `Reply. ${RICH}`)], { resolved }));
+  items.push(...items.map((each) => lost({ ...each, id: `${each.id}-top` }, ['gone();'])), { ...items[1]!, id: 'n2' });
+  const found: unknown[] = [];
+  const seen: number[] = [];
+  for (const width of [300, NARROW, WIDE]) {
+    const stage = await show(REVIEWED, [with_(FIRST, items), with_(SECOND, OPEN_THREADS)], false, width);
+    for (const id of ['n0', 'n2']) threadCard(stage, id)?.querySelector<HTMLElement>('button[aria-expanded]')?.click();
+    await settleLayout();
+    const box = scroller(stage).getBoundingClientRect();
+    seen.push(all(stage, '[data-thread^="n"]').length);
+    for (const card of all(stage, '[data-thread^="n"]')) {
+      if (card.getBoundingClientRect().right > box.right) found.push([width, card.dataset.thread, 'out of the panel']);
+      const { right } = card.getBoundingClientRect();
+      if (card.scrollWidth > card.clientWidth) found.push([width, card.dataset.thread, card.scrollWidth, card.clientWidth]);
+      for (const part of all(card, 'p, span, strong, time')) {
+        if (part.getBoundingClientRect().right > right + 0.6 && part.closest('pre, table, .combine-view__diff-quote') === null) found.push([width, card.dataset.thread, part.className || part.tagName]);
+      }
+    }
+    for (const height of ['112px', '520px', '112px', '30px', '520px']) {
+      stage.style.height = height;
+      await settleLayout();
+      const list = scroller(stage);
+      await scrollTo(list, list.scrollTop + 150);
+    }
+  }
+  return { name: 'a long name stays in its card, and neither a very low panel nor any check before was an error', pass: found.length === 0 && errors.every((each) => each.endsWith(EXPECTED)) && seen.join() === '5,5,5', measured: { found, errors, seen } };
+}
+
+/** The far step still leaves lines on screen that were there: past a whole view nothing is held. */
+/** Going to a thread shows its card under the header, past the cards over it whose texts come later, or its line. */
+async function threadsReached(width: number): Promise<Check> {
+  offered = true;
+  const over = Array.from({ length: 9 }, (_, at) => lost(threadAt(`over${at}`, SECOND, 'new', 1, 1, [said('alice', `${RICH}\n\nText ${width} ${at}.`)]), ['gone();']));
+  const stage = await show(REVIEWED, [with_(FIRST, []), with_(SECOND, [...over, threadAt('under', SECOND, 'new', 40, 40, [said('bob', 'Here.')])]), with_(THIRD, [])], false, width);
+  const about = (id: string): DiffAnchor => ({
+    ...anchorAt(FIRST, 'new', 1), about: { url: `https://example.com/pull/12#${id}`, said: [{ author: 'alice', text: '', cut: false }], left: 0 },
+  });
+  const under = (id: string) => round(threadCard(stage, id)!.getBoundingClientRect().top - one(fileRow(stage, 1), 'h3').getBoundingClientRect().bottom);
+  goTo(about('over7'), 'thread');
+  await settleLayout();
+  const listed = under('over7');
+  goTo(about('under'), 'thread');
+  await settleLayout();
+  const placed = under('under');
+  offered = QUERY.has('comments');
+  return { name: `going to a thread shows it, at ${width}px`, pass: Math.abs(listed) < 1.5 && placed > 0 && placed < 120, measured: { listed, placed } };
+}
+
+const THREAD_CHECKS = [
+  () => threadLayout(300, false), () => threadLayout(NARROW, false), () => threadLayout(NARROW, true), () => threadLayout(WIDE, false),
+  () => threadsKeepLine(NARROW), () => threadsKeepLine(WIDE), () => threadsWhereFolded(NARROW), () => threadsWhereFolded(WIDE),
+  () => threadsScrolled(NARROW), () => threadsScrolled(WIDE), () => threadsReached(NARROW), () => threadsReached(WIDE),
+  () => threadsHoldPlace(NARROW), () => threadsHoldPlace(WIDE), threadsSqueezed,
+];
+
 /** 5,000 lines, scrolled through; with `?cards` 50 of them have a draft. */
 async function scrolling(): Promise<Check[]> {
   const file = {
@@ -1524,9 +1948,9 @@ async function popup(what: string): Promise<Check[]> {
   const port = {
     fetchResult: (_host: HostId, space: string, panel: string, resultId: DecimalU64) => Promise.resolve({
       space, panel, resultId, descriptorHash: 'd', kindHash: hash, descriptor: { recordType: 'plugin/items@1' },
-      result: { records: PAIRS, errors: [] }, appended: '0', linesDropped: '0',
+      result: { records: what === 'address' ? REVIEWS : PAIRS, errors: [] }, appended: '0', linesDropped: '0',
     }),
-    fetchKind: () => Promise.resolve({ record: { type: 'object' }, view: BARE }),
+    fetchKind: () => Promise.resolve({ record: { type: 'object' }, view: what === 'address' ? REVIEWED : BARE }),
   } as unknown as DetailPanelPort;
   const store = new DetailCommentStore({ sendPrompt: () => Promise.reject(new TerminalActionError('internal', 'lost')) });
   const agents = [{ id: 't1' as TermId, name: 'claude in the reviews folder' }];
@@ -1542,13 +1966,29 @@ async function popup(what: string): Promise<Check[]> {
     views={views} port={port} claim={() => true} onClose={() => { closed += 1; }} comments={offer} />));
   all(document, '[role="tab"]')[2]!.click();
   await settleLayout();
-  for (const [n, text] of [[7, 'Why not the shared helper here?'], [13, LONG_TEXT], [24, 'Rename this.']] as const) {
+  for (const [n, text] of what === 'address' ? [] : [[7, 'Why not the shared helper here?'], [13, LONG_TEXT], [24, 'Rename this.']] as const) {
     store.pick(key, { ...anchorAt(PAIRS[0]!, 'new', n), subject }, 'pointer', false, choice);
     store.write(key, text);
     store.leave(key);
   }
   await settle();
   const button = (name: string) => all(document, 'button').find((each) => each.offsetParent !== null && each.textContent!.startsWith(name))!;
+  if (what === 'address') {
+    const press = (id: string) => [...threadCard(document, id)!.querySelectorAll('button')].find((each) => each.textContent === 'Address this')!.click();
+    const list = one(document, '.combine-view__list-scroll');
+    const reached = async (id: string) => {
+      await scrollTo(list, list.scrollTop + threadCard(document, id)!.getBoundingClientRect().top - list.getBoundingClientRect().top - 90);
+      await settleLayout();
+    };
+    await reached('t5');
+    press('t5');
+    await settle();
+    store.add(key);
+    // Past the time in which a click is taken for one on what was there before the card came.
+    await new Promise((done) => { setTimeout(done, 600); });
+    await reached('t4');
+    press('t4');
+  }
   if (what === 'list') one(document, '.detail-comments button[aria-expanded]').click();
   if (what === 'box' || what === 'ask') {
     store.pick(key, { ...anchorAt(PAIRS[0]!, 'new', 30), subject }, 'pointer', false, choice);
@@ -1611,6 +2051,22 @@ async function run() {
     if (QUERY.has('wrap')) await toggleWrap(stage);
     return;
   }
+  if (QUERY.has('light')) {
+    applyLookToRoot(document.documentElement, resolveLook({
+      settings: { ...SETTINGS_DEFAULTS, version: 1, theme: 'paper' }, herdr: null, systemDark: false, isFontAvailable: () => true,
+    }));
+  }
+  if (QUERY.has('reviews')) {
+    offered = true;
+    cards = [STATES[1]!];
+    const stage = await show(REVIEWED, REVIEWS, false, Number(QUERY.get('reviews')));
+    (stage.firstElementChild as HTMLElement).style.height = stage.style.height = '1500px';
+    await settleLayout();
+    if (QUERY.has('open')) for (const id of ['t4', 't6']) threadCard(stage, id)!.querySelector<HTMLElement>('button[aria-expanded]')!.click();
+    // The file that is there only for its thread.
+    for (let pass = 0; QUERY.has('end') && pass < 4; pass += 1) await scrollTo(scroller(stage), 1e6);
+    return;
+  }
   if (location.search.startsWith('?tree')) {
     const theme = location.search === '?tree=light' ? 'paper' : 'graphite';
     applyLookToRoot(document.documentElement, resolveLook({
@@ -1633,7 +2089,7 @@ async function run() {
     return;
   }
   const checks: Check[] = [];
-  for (const check of [
+  for (const check of QUERY.has('place') ? THREAD_CHECKS.slice(-3) : QUERY.has('threads') ? THREAD_CHECKS : [
     () => sticky('the header is at the top of the scroller mid-file', BARE),
     () => sticky('the header is at the top of the scroller mid-file, with a section', SECTIONS),
     ancestors, columns, heights, copy, sideways, fold, modal,
@@ -1653,8 +2109,9 @@ async function run() {
     () => treeInModal([record(1, 3), record(2, 3)], 'with two short ones'),
     () => picking(NARROW), () => picking(WIDE), pickedCopy,
     () => cardLayout(240, false), () => cardLayout(420, true), () => cardLayout(NARROW, false), () => cardLayout(WIDE, false),
-    () => cardLayout(WIDE, true), () => cardsKeepLine(NARROW), () => cardsKeepLine(WIDE),
+    () => cardLayout(WIDE, true), () => cardsKeepLine(NARROW), () => cardsKeepLine(WIDE), ...THREAD_CHECKS,
   ]) {
+    checking += 1;
     try {
       checks.push(await check());
     } catch (error) {

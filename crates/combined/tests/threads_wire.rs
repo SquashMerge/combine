@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend, ErrorCode,
-    PanelThread, PanelThreadAction, QuotedLine, Renderer, ReopenPanel, RequestId, SavePanelDraft,
-    SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
+    AboutThread, Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend,
+    ErrorCode, PanelThread, PanelThreadAction, QuotedLine, Renderer, ReopenPanel, RequestId, Said,
+    SavePanelDraft, SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold,
+    ThreadMessage, ThreadPhase,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -491,6 +492,7 @@ fn diff_anchor() -> DiffAnchor {
         }],
         subject: None,
         lost: false,
+        about: None,
     }
 }
 
@@ -1723,6 +1725,44 @@ fn comments_wait_for_an_agent() {
 }
 
 #[test]
+fn a_held_comment_keeps_its_thread() {
+    let rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    let reviewed = Anchor::Diff(DiffAnchor {
+        about: Some(AboutThread {
+            url: Some("https://git.example/r1".to_owned()),
+            said: vec![Said {
+                author: "ann".to_owned(),
+                text: "Clamp it to the cap?".to_owned(),
+                cut: false,
+            }],
+            left: 2,
+        }),
+        ..diff_anchor()
+    });
+    window
+        .save(PANEL, None, Some(reviewed.clone()), "Address this.")
+        .unwrap();
+    let thread = window.wait(PANEL, |thread| !thread.drafts.is_empty());
+    assert_eq!(thread.drafts[0].anchor, reviewed);
+    window.send_drafts(PANEL, &[thread.drafts[0].id], Some(&rig.term));
+    let thread = window.held(PANEL, ThreadHold::Blocked);
+    assert_eq!(thread.requests[0].anchor, Some(reviewed.clone()));
+    rig.stays_at(0);
+    rig.set(&rig.term, AgentState::Idle);
+    let thread = window.delivered(PANEL, &[Sent]);
+    assert_eq!(thread.requests[0].anchor, Some(reviewed));
+    rig.stays_at(1);
+    let typed = "\nIt is about a review thread. Its link, and what the reviewers wrote:\n\
+                 | https://git.example/r1\n\
+                 | \"ann\": Clamp it to the cap?\n\
+                 | … 2 more comments not shown\n\
+                 The comment: Address this.";
+    assert_eq!(rig.prompts()[0].text.matches(typed).count(), 1);
+}
+
+#[test]
 fn a_bad_anchor_is_refused() {
     let rig = rig();
     let mut window = rig.window();
@@ -1754,6 +1794,14 @@ fn a_bad_anchor_is_refused() {
                 text: "x".repeat(401),
                 ..line
             }],
+            ..diff_anchor()
+        },
+        DiffAnchor {
+            about: Some(AboutThread {
+                url: None,
+                said: Vec::new(),
+                left: 1,
+            }),
             ..diff_anchor()
         },
     ];

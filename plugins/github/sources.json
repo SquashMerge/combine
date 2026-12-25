@@ -488,6 +488,60 @@
       "output": "text",
       "timeout_ms": 8000,
       "ttl_ms": 0
+    },
+    {
+      "label": "github-pr-review",
+      "program": "gh",
+      "args": [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.com",
+        "-f",
+        "query=query($owner: String!, $name: String!, $number: Int!, $threads: Int!, $reviews: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { url reviews(last: $reviews) { totalCount nodes { state body submittedAt url author { login } comments { totalCount } } } reviewThreads(last: $threads) { totalCount nodes { id isResolved isOutdated subjectType path line startLine originalLine originalStartLine diffSide startDiffSide first: comments(first: 1) { totalCount nodes { id url diffHunk body createdAt state isMinimized author { login } } } latest: comments(last: 9) { nodes { id url body createdAt state isMinimized author { login } } } } } } } }",
+        "-f",
+        "{owner}",
+        "-f",
+        "{name}",
+        "-F",
+        "{number}",
+        "-F",
+        "{threads}",
+        "-F",
+        "{reviews}"
+      ],
+      "slots": {
+        "owner": {
+          "type": "string",
+          "pattern": "owner=[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "name=([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        },
+        "number": {
+          "type": "string",
+          "pattern": "number=[1-9][0-9]{0,9}"
+        },
+        "threads": {
+          "type": "one_of",
+          "values": [
+            "threads=0",
+            "threads=30",
+            "threads=100"
+          ]
+        },
+        "reviews": {
+          "type": "one_of",
+          "values": [
+            "reviews=0",
+            "reviews=50"
+          ]
+        }
+      },
+      "output": "json",
+      "timeout_ms": 4000,
+      "ttl_ms": 0
     }
   ],
   "mcp": []

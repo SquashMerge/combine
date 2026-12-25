@@ -186,6 +186,22 @@ describe('a diff list\'s stored state (row 28)', () => {
     expect(read.place!.line).toEqual(line);
   });
 
+  it('488: round trips a card being read, also in a file without lines, and drops a bad one alone', () => {
+    const card = { id: 'thread:t', offset: -700, part: 4, reply: 'https://example.com/r1', at: 31, next: 'thread:u' };
+    const back = (kept: unknown) => parsePanelView({
+      version: 1, kind: 'k', sites: { '': { place: { key: 'c', index: 2, offset: 0, left: 0, line: kept } } },
+    })!.sites.get('')!.site.place!.line;
+    for (const each of [{ ...line, card }, { ...line, id: '', n: 0, card: { id: 'comment:9', offset: 3 } }]) {
+      expect(back(each)).toEqual(each);
+      const entry = serializePanelView('k', new Map([['', site(moved({ ...place, line: each }))]]));
+      expect(parsePanelView(entry)!.sites.get('')!.site.place!.line).toEqual(each);
+    }
+    for (const bad of ['t', { offset: 1 }, { id: '' }]) expect(back({ ...line, card: bad })).toEqual(line);
+    const { reply: _reply, ...rest } = card;
+    expect(back({ ...line, card: { ...card, reply: 7 } })).toEqual({ ...line, card: rest });
+    expect(back({ ...line, card: { ...card, part: -1, next: 7 } })).toEqual({ ...line, card: { id: 'thread:t', offset: -700 } });
+  });
+
   it.each([
     { name: 'a line without its diff', line: { ...line, id: '' } },
     { name: 'a line on no side', line: { ...line, side: 'both' } },
@@ -267,6 +283,14 @@ describe('viewed marks', () => {
       expect(part.diff).toEqual({ wrap: true });
       expect(part.place).toBeDefined();
     }
+  });
+
+  it('30a: keeps that reviews are hidden beside the marks and folds, and nothing else as that', () => {
+    const diff = { folds: [['src/a.ts', 0]] as [string, number][], viewed: marks(2), reviews: 'hidden' as const };
+    const entry = serializePanelView('k', new Map([['', site({ diff })]]));
+    expect(parsePanelView(entry)!.sites.get('')!.site.diff).toEqual(diff);
+    const junk = { version: 1, kind: 'k', sites: { '': { query: 'q', diff: { reviews: 'shown', viewed: marks(1) } } } };
+    expect(parsePanelView(junk)!.sites.get('')!.site.diff).toEqual({ viewed: marks(1) });
   });
 
   it('29: stores whether the tree was shown or hidden, which goes with no fold or mark', () => {

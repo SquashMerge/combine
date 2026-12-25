@@ -367,6 +367,7 @@ mod tests {
             kind: None,
             progress: None,
             msg: Some("m".repeat(400)),
+            app: None,
             turn: DecimalU64(1),
         });
         let mut blank = terminal("t2", "b", "b");
@@ -376,6 +377,7 @@ mod tests {
             kind: None,
             progress: None,
             msg: Some("\u{1b}".to_string()),
+            app: None,
             turn: DecimalU64(2),
         });
         registry.replace_spaces(

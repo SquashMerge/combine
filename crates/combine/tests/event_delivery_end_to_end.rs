@@ -167,7 +167,7 @@ fn subscribe_events_then_an_event_is_delivered_as_one_framed_prompt() {
     assert_eq!(
         lines,
         [
-            prompt_header(&space, epoch, 1).as_str(),
+            prompt_header(&space, epoch, 1, combined::core::Dollar::Plain).as_str(),
             format!(
                 "[combine event] #{} agent/handoff from agent (no terminal), provenance agent: {{\"task\":\"review\"}}",
                 seq + 1

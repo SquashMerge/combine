@@ -5,9 +5,11 @@ import type { DecimalU64 } from '../../model/ids';
 import { VIEWED_MAX_ENTRIES } from '../../model/panelView';
 import type { LinePlace } from '../../model/panelView';
 import type { BoundDiff, BoundNode } from './binder';
+import { OPEN_URL_ATTRIBUTE } from '../links';
 import type { FileCards } from './diffComments';
 import { CHUNK_ROWS, displayRows, isLarge, lineCount, parseDiff, STEP_ROWS, viewedMark } from './diffModel';
 import type { Columns, DiffFile, DiffLine, DisplayRow } from './diffModel';
+import type { Reviews } from './reviewThreads';
 import { ViewSitesContext } from './viewSites';
 import type { FocusPlace } from './viewSites';
 
@@ -34,6 +36,16 @@ let unstoredMarks: ReadonlySet<string> = new Set();
 export const readUnstoredMarks = (): ReadonlySet<string> => unstoredMarks;
 export function writeUnstoredMarks(marks: ReadonlySet<string>): void {
   unstoredMarks = marks;
+}
+
+/** Which review threads are shown whole, in every panel. Never stored: until the app quits. */
+export const openedThreads = new Set<string>();
+
+/** The same for lists with no stored state, and whether they hide the threads. As long as the popup. */
+export const unstoredReviews = { opened: new Set<string>(), hidden: false };
+export function forgetUnstoredReviews(): void {
+  unstoredReviews.opened = new Set();
+  unstoredReviews.hidden = false;
 }
 
 /** Whether this diff of the file has been marked viewed. No mark is worked out while there are none. */
@@ -86,6 +98,16 @@ export interface DiffRowValue {
   cardsMoved(): boolean;
   /** A button that changes the card, or opens the box on it, was pressed: what comes of that is the user's doing. */
   cardPressed(id: DecimalU64): void;
+  /** The reviewers' threads aren't drawn, only counted. */
+  reviewsHidden: boolean;
+  /** The threads shown whole, by ID, which outlasts what draws them. */
+  opened: Set<string>;
+  /** Before the user makes a card taller or shorter: its top stays where it is. */
+  holdCard(card: HTMLElement): void;
+  /** The links of the reviewers' threads in the list. */
+  threads: ReadonlySet<string>;
+  /** Brings the thread with this link into view. */
+  showThread(link: string): void;
   /** Where the focus is about to go in this row, whose chunk is mounted for it. */
   refocus: FocusPlace | undefined;
   /** A strip was scrolled, which changes what is kept of the place. */
@@ -105,6 +127,10 @@ export interface Reading extends LinePlace {
 
 /** A line row as read off the screen. */
 export type SeenLine = Omit<Reading, 'index' | 'rowOffset' | 'at'>;
+
+/** Whether the record is a file that isn't in the diff, and is there only for its review threads. */
+export const isAbsent = (node: BoundDiff): boolean =>
+  Boolean(node.path) && node.patch === '' && (node.threads?.total ?? 0) > 0 && node.truncated !== true && node.binary !== true;
 
 const parsed = new WeakMap<BoundDiff, DiffFile>();
 
@@ -224,7 +250,7 @@ export function headerHeight(node: BoundDiff, width: number): number {
 /** The height of a file that isn't mounted: exact when folded, else from its line count. */
 export function estimateHeight(node: BoundDiff, steps: number, width: number): number {
   const header = headerHeight(node, width);
-  if (steps === 0) return header;
+  if (steps === 0 || isAbsent(node)) return header;
   return header + LINE_HEIGHT * Math.max(1, Math.min(sizeOf(node).lines, steps * STEP_ROWS));
 }
 
@@ -240,7 +266,7 @@ export function patchLabel(node: BoundDiff): string {
 
 export function fileLabel(node: BoundDiff, folded: boolean, viewed = false, name = node.path, comments?: string): string {
   const { additions, deletions } = countsOf(node);
-  const parts = [
+  const parts = isAbsent(node) ? [name, 'not in the diff any more', comments, folded ? 'folded' : undefined] : [
     name,
     [node.status?.toLowerCase(), isRename(node) ? `from ${node.old_path}` : undefined].filter(Boolean).join(' '),
     additions === undefined ? undefined : `${additions} added`,
@@ -560,8 +586,38 @@ export const CommentCount = ({ count, waiting }: { count: number; waiting: boole
   </span>
 );
 
+const REVIEWER = 'M7 6.5a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5ZM2.5 12.25c0-2.4 1.9-3.5 4.5-3.5s4.5 1.1 4.5 3.5';
+
+/** How many of its reviewers' threads a file has open. */
+export const ReviewCount = ({ open }: { open: number }) => (
+  <span className="combine-view__diff-reviewed" title={`${open} open review ${open === 1 ? 'thread' : 'threads'}`}>
+    <DiffIcon d={REVIEWER} />
+    {open}
+  </span>
+);
+
+/** The numbers of a diff's review threads, on the button that hides them. */
+function ReviewsTool({ reviews, hidden, onToggle }: { reviews: Reviews; hidden: boolean; onToggle: () => void }) {
+  const { open, loaded, total, partial, url } = reviews;
+  const some = loaded < total;
+  const text = some ? `${loaded} of ${total} loaded`
+    : partial ? `${open} open in the files loaded` : `${open} open of ${total}`;
+  return (
+    <>
+      <button type="button" className="combine-view__diff-reviews" aria-pressed={!hidden}
+        title={hidden ? 'Show the reviewers’ comments' : 'Hide the reviewers’ comments'} onClick={onToggle}>
+        <DiffIcon d={REVIEWER} />
+        <span><span className="combine-view__diff-reviews-word">Reviews </span>{text}</span>
+      </button>
+      {some && url !== undefined && (
+        <a role="link" tabIndex={0} title="See all of them in the browser" {...{ [OPEN_URL_ATTRIBUTE]: url }}>See all</a>
+      )}
+    </>
+  );
+}
+
 /** The line above a list that fills its panel. The panel's status, if it has one, sits on it. */
-export function DiffToolbar({ path, count, open, wrap, tree, onTree, onWrap, onFoldAll }: {
+export function DiffToolbar({ path, count, open, wrap, tree, reviews, reviewsHidden, onReviews, onTree, onWrap, onFoldAll }: {
   path: string;
   count: number;
   /** A file is open, so the button folds. */
@@ -569,6 +625,10 @@ export function DiffToolbar({ path, count, open, wrap, tree, onTree, onWrap, onF
   wrap: boolean;
   /** Whether the tree of files is shown; undefined where there is none to show. */
   tree: boolean | undefined;
+  /** Undefined where there are no review threads. */
+  reviews: Reviews | undefined;
+  reviewsHidden: boolean;
+  onReviews(): void;
   onTree(): void;
   onWrap(): void;
   /** Undefined where no file can be folded. */
@@ -597,6 +657,7 @@ export function DiffToolbar({ path, count, open, wrap, tree, onTree, onWrap, onF
         <span className="combine-view__diff-count">{count === 1 ? '1 file' : `${count} files`}</span>
         <span className="combine-view__diff-status" ref={slot} data-loaded-copy="More files can be loaded." />
       </span>
+      {reviews !== undefined && <ReviewsTool reviews={reviews} hidden={reviewsHidden} onToggle={onReviews} />}
       <button type="button" className="combine-view__diff-tool" aria-label="Wrap long lines" aria-pressed={wrap}
         title={wrap ? 'Scroll long lines sideways' : 'Wrap long lines'} onClick={onWrap}>
         <DiffIcon d={WRAP} />

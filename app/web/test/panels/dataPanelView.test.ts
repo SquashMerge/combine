@@ -319,7 +319,7 @@ describe('dataView', () => {
       { source: 'jira', code: 'timeout', message: 'slow' },
     ];
     expect(view(drawn(['5'], 2, errors), pluginEntry('5')).notices).toEqual([
-      'Some sources failed: jira (timeout).',
+      'Some sources failed: jira (timeout). slow',
     ]);
     const capped = pluginEntry('5', { announce: { recordType: 'combine/row@1', records: 1_000, recordsCapped: true } });
     const table = drawn(['5'], 1_000, [], 'combine/row@1');

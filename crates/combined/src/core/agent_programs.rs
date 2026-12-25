@@ -2,6 +2,20 @@
 //! paste typed into it is submitted exactly once, and whether it has an inbox Combine delivers to.
 //! The refusals here never quote the program's own `app` text.
 
+/// How an agent program reads `$name` in the text of a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dollar {
+    /// As a call of the skill of that name, or it isn't known that it doesn't.
+    CallsSkill,
+    /// As any other text.
+    Plain,
+}
+
+/// How the program whose status reports `app` reads `$name`.
+pub fn dollar(app: Option<&str>) -> Dollar {
+    agent_program(app).map_or(Dollar::CallsSkill, |program| program.dollar)
+}
+
 /// One agent program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentProgram {
@@ -15,6 +29,8 @@ pub struct AgentProgram {
     pub typed_events: bool,
     /// Events may go to its inbox.
     pub inbox: bool,
+    /// `Plain` only where that is known.
+    pub dollar: Dollar,
 }
 
 pub const AGENT_PROGRAMS: [AgentProgram; 4] = [
@@ -24,6 +40,7 @@ pub const AGENT_PROGRAMS: [AgentProgram; 4] = [
         describe: true,
         typed_events: true,
         inbox: true,
+        dollar: Dollar::Plain,
     },
     AgentProgram {
         app: "codex",
@@ -31,6 +48,7 @@ pub const AGENT_PROGRAMS: [AgentProgram; 4] = [
         describe: false,
         typed_events: false,
         inbox: false,
+        dollar: Dollar::CallsSkill,
     },
     AgentProgram {
         app: "opencode",
@@ -38,6 +56,7 @@ pub const AGENT_PROGRAMS: [AgentProgram; 4] = [
         describe: true,
         typed_events: false,
         inbox: true,
+        dollar: Dollar::Plain,
     },
     AgentProgram {
         app: "antigravity",
@@ -45,6 +64,7 @@ pub const AGENT_PROGRAMS: [AgentProgram; 4] = [
         describe: true,
         typed_events: false,
         inbox: false,
+        dollar: Dollar::CallsSkill,
     },
 ];
 

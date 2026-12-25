@@ -9,19 +9,20 @@ import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/r
 import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import '../../src/renderers/records/render';
 import { App } from '../../src/shell/App';
-import { DIFFS, type FileRecord, files, layOut, lineAt, row, settle } from '../support/diffPanel';
+import { file, type FileRecord, files, layOut, lineAt, row, settle } from '../support/diffPanel';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { reviewed, REVIEWED, thread, unplaced } from '../support/reviewThreads';
 import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
 
 const PATH = '/src/alpha';
 const HASH = 'ab'.repeat(32);
 const KIND = {
   record: { type: 'object', properties: { path: { type: 'string' } } }, paging: { mode: 'append', key: '/path' },
-  view: DIFFS,
+  view: REVIEWED,
 } satisfies JsonObject;
 const SUBJECT = { id: 'pr/1', label: 'acme/widgets#1' };
 
@@ -317,6 +318,131 @@ describe('comments on a diff in the window', () => {
   });
   const cards = () => [...document.querySelectorAll<HTMLElement>('[data-comment]')].map((each) => each.dataset.comment);
   const listRow = (id: string) => document.querySelector<HTMLElement>(`.request-list [data-request="${id}"]`)!;
+
+  it('39: a sent comment on a review thread says whose it is, on its card and in the list', async () => {
+    const about = { url: 'https://git.example/r1', said: [{ author: 'alice', text: 'Why?', cut: false }], left: 0 };
+    const app = await mount();
+    await app.push({ ...drafts(anchor('src/file-0.ts')), requests: [sent('7', anchor('src/file-0.ts', { about }))] });
+    const card = (id: string) => document.querySelector(`[data-comment="${id}"]`)!;
+    expect(card('7').textContent).toContain("About alice's comment");
+    expect(card('1').textContent).not.toContain('About');
+    await click(screen.getByRole('button', { name: 'Show requests' }));
+    expect(listRow('7').textContent).toContain("About alice's comment");
+    await click(within(listRow('1')).getByRole('button', { name: 'Edit' }));
+    expect(screen.queryAllByText("About alice's comment")).toHaveLength(2);
+  });
+
+  describe('a review thread', () => {
+    const under = (id: string) => [...document.querySelector(`[data-thread="${id}"]`)!.parentElement!.children]
+      .map((each) => (each as HTMLElement).dataset.thread ?? (each as HTMLElement).dataset.comment);
+    const address = (id: string) =>
+      within(document.querySelector<HTMLElement>(`[data-thread="${id}"]`)!).getByRole('button', { name: 'Address this' });
+    const on = (...threads: Parameters<typeof reviewed>[1]) => [reviewed(file(0, 30), threads), ...files(3, 30).slice(1)];
+
+    it('39: is handed over from its card, and the comment is under it once it is sent', async () => {
+      const app = await mount({ records: on(thread('t', 9, { start: 7 }), thread('u', 9)) });
+      await app.push(drafts(anchor('src/file-0.ts', { start: 9, end: 9, lines: [{ text: 'line 9', changed: false, cut: false }] })));
+      // A click just after a card came is meant for what was there before.
+      await click(address('t'));
+      expect(box()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      await click(address('t'));
+      expect(document.activeElement).toBe(field());
+      expect([field().value, field().selectionStart, field().selectionEnd]).toEqual(['Address this comment.', 0, 21]);
+      expect(screen.getByText('src/file-0.ts, new lines 7–9')).toBeTruthy();
+      expect(screen.getByText("About alice's comment")).toBeTruthy();
+      await click(screen.getByRole('button', { name: 'Send now' }));
+      const { draft } = app.daemon.threadDrafts[0]!;
+      expect(draft).toMatchObject({ text: 'Address this comment.', anchor: {
+        path: 'src/file-0.ts', start: 7, end: 9, blob: 'b1b1b1b', subject: SUBJECT,
+        about: { url: 'https://example.com/pull/12#t', said: [{ author: 'alice', text: 'Words of t.', cut: false }], left: 0 },
+      } });
+      await resolve(() => app.daemon.threadDrafts[0]!.resolve('7' as DecimalU64));
+      expect(app.daemon.threadActions.at(-1)!.action).toMatchObject({ type: 'send_drafts', drafts: [{ id: '7' }] });
+      await resolve(() => app.daemon.threadActions.at(-1)!.resolve());
+      await app.push({ ...drafts(anchor('src/file-0.ts', { start: 9, end: 9, lines: [{ text: 'line 9', changed: false, cut: false }] })),
+        requests: [sent('7', draft.anchor!)] });
+      expect(under('t')).toEqual(['t', '7', 'u', '1']);
+      expect(document.querySelector('[data-comment="7"]')!.textContent).toContain("About alice's comment");
+      // Again, which is another comment.
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      await click(address('t'));
+      expect(field().value).toBe('Address this comment.');
+      // Left as it is, it was never written.
+      const saves = app.daemon.threadDrafts.length;
+      await escape();
+      expect([box(), app.daemon.threadDrafts.length]).toEqual([null, saves]);
+    });
+
+    it('41: one whose line is gone is handed over with the lines it was written on', async () => {
+      const app = await mount({ records: on(unplaced('t', { outdated: true,
+        was: { start: 40, end: 41, lines: [{ text: 'gone', changed: false, cut: false }, { text: 'too', changed: true, cut: false }] } })) });
+      await app.push(drafts());
+      await click(address('t'));
+      type('Do it');
+      await escape();
+      const { anchor: at } = app.daemon.threadDrafts[0]!.draft;
+      expect(at).toMatchObject({ start: 40, end: 41, blob: null, lines: [{ text: 'gone' }, { text: 'too' }] });
+      await resolve(() => app.daemon.threadDrafts[0]!.resolve('7' as DecimalU64));
+      const [draft] = drafts(at!).drafts;
+      await app.push({ ...drafts(), drafts: [{ ...draft!, id: '7' as DecimalU64 }] });
+      expect(under('t')).toEqual(['t', '7']);
+      expect(document.querySelector('[data-comment="7"]')!.textContent).toContain('Outdated');
+      expect(await sentPlaces(app)).toEqual(['lost']);
+    });
+
+    it('41a: a range is cut to what is in the diff, and its last line is always in the quote', async () => {
+      const app = await mount({ records: on(thread('u', 24, { start: 2, was: { ...thread('u', 24, { start: 5 }).was!, start: 2 } })) });
+      await click(address('u'));
+      type('Do it');
+      await escape();
+      const { anchor: at } = app.daemon.threadDrafts[0]!.draft;
+      expect([at!.start, at!.end, at!.lines.length, at!.lines.at(-1)!.text]).toEqual([5, 24, 20, 'line 24']);
+    });
+
+    it('42: text on other lines is kept as a draft first', async () => {
+      const app = await mount({ records: on(thread('t', 9)) });
+      await pick(3);
+      type('Not done');
+      await click(address('t'));
+      expect(app.daemon.threadDrafts.map(({ draft }) => [draft.text, draft.anchor!.start])).toEqual([['Not done', 3]]);
+      await resolve(() => app.daemon.threadDrafts[0]!.resolve('1' as DecimalU64));
+      expect([field().value, screen.queryByText('src/file-0.ts, new line 9') !== null]).toEqual(['Address this comment.', true]);
+    });
+
+    it('43: the comment stays when the thread is gone, and there is no way to it then', async () => {
+      const app = await mount({ records: on(thread('t', 20)) });
+      const about = { url: 'https://example.com/pull/12#t', said: [{ author: 'alice', text: 'Why?', cut: false }], left: 0 };
+      await app.push({ ...drafts(), requests: [sent('7', anchor('src/file-0.ts', { about }))] });
+      await click(screen.getByRole('button', { name: 'Show requests' }));
+      const ways = () => screen.queryAllByRole('button', { name: "About alice's comment" });
+      expect(ways()).toHaveLength(2);
+      const way = within(listRow('7')).getByRole('button', { name: "About alice's comment" });
+      await click(way);
+      expect(document.activeElement).toBe(way);
+      await app.refresh(on(thread('t', 20, { resolved: true })));
+      expect(ways()).toHaveLength(2);
+      await app.refresh(files(3, 30));
+      expect(ways()).toHaveLength(0);
+      expect(cards()).toEqual(['7']);
+      expect(screen.getAllByText("About alice's comment")).toHaveLength(2);
+    });
+
+    it('gives the focus back to its button when a key pressed it, and is not offered offline', async () => {
+      const app = await mount({ records: on(thread('t', 9)) });
+      act(() => address('t').focus());
+      fireEvent.click(address('t'), { detail: 0 });
+      await flush();
+      expect(document.activeElement).toBe(field());
+      type('');
+      await escape();
+      await flush();
+      expect(document.activeElement).toBe(address('t'));
+      act(() => app.hosts.push(snapshot([host('mac', HOST_A, { kind: 'reconnecting', attempt: 1 }, [space(HOST_A, PATH, [])])], '9')));
+      await flush();
+      expect(screen.queryByRole('button', { name: 'Address this' })).toBeNull();
+    });
+  });
 
   it('43: the list goes to a comment’s lines and keeps the focus, and says why it can’t', async () => {
     const app = await mount({ records: files(6, 100) });

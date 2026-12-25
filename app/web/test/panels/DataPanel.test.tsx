@@ -238,10 +238,10 @@ describe('DataPanel', () => {
   it('shows the partial notice and the first 1,000 as status lines', async () => {
     const { port, section } = mount(pluginEntry('5'));
     await waitFor(() => expect(port.resultSends).toHaveLength(1));
-    const content = resultContent('5', 2, [{ source: 'jira', code: 'timeout', message: 'slow' }]);
+    const content = resultContent('5', 2, [{ source: 'jira', code: 'timeout', message: '<b>slow</b>\nagain' }]);
     act(() => port.resultSends[0]?.resolve(content));
     await waitFor(() => expect(state(section())).toBe('current'));
-    const status = screen.getByText('Some sources failed: jira (timeout).');
+    const status = screen.getByText('Some sources failed: jira (timeout). <b>slow</b> again');
     expect(status.getAttribute('role')).toBe('status');
   });
 

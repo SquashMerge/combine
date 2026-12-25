@@ -1,0 +1,266 @@
+{
+  "name": "diff-threads",
+  "description": "A file's review threads are carried as they are; null members and unknown ones are left out.",
+  "view": {
+    "node": "list",
+    "item": {
+      "node": "diff",
+      "patch": "/patch",
+      "threads": "/threads"
+    }
+  },
+  "records": [
+    {
+      "patch": "",
+      "threads": {
+        "items": [
+          {
+            "id": "T_one",
+            "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+            "side": "new",
+            "start": 1,
+            "end": 1,
+            "was": {
+              "start": 1,
+              "end": 1,
+              "lines": [
+                {
+                  "text": "new",
+                  "changed": true,
+                  "cut": false
+                }
+              ]
+            },
+            "resolved": false,
+            "outdated": false,
+            "comments": [
+              {
+                "author": "lin",
+                "created_at": "2026-01-02T02:03:00Z",
+                "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                "body_markdown": "Is **new** right?",
+                "cut": false,
+                "hidden": false
+              }
+            ],
+            "comments_total": 1
+          }
+        ],
+        "total": 1,
+        "all": {
+          "total": 1,
+          "loaded": 1
+        }
+      }
+    },
+    {
+      "patch": "",
+      "threads": {
+        "items": [
+          {
+            "id": "T_two",
+            "url": "https://example.com/r/2",
+            "side": "old",
+            "resolved": true,
+            "outdated": true,
+            "was": {
+              "start": 7,
+              "end": 8,
+              "lines": [
+                {
+                  "text": "a",
+                  "changed": false,
+                  "cut": false
+                },
+                {
+                  "text": "b",
+                  "changed": true,
+                  "cut": true
+                }
+              ]
+            },
+            "comments": [
+              {
+                "author": "ada",
+                "created_at": "2026-01-01T00:00:00Z",
+                "url": "https://example.com/r/2",
+                "body_markdown": "",
+                "cut": false,
+                "hidden": true
+              }
+            ],
+            "comments_total": 12
+          },
+          {
+            "id": "T_one",
+            "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+            "side": "new",
+            "start": null,
+            "end": null,
+            "resolved": false,
+            "outdated": false,
+            "comments": [
+              {
+                "author": "lin",
+                "created_at": "2026-01-02T02:03:00Z",
+                "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                "body_markdown": "Is **new** right?",
+                "cut": false,
+                "hidden": false
+              }
+            ],
+            "comments_total": 1,
+            "was": null,
+            "extra": "left out"
+          }
+        ],
+        "total": 3,
+        "all": null
+      }
+    },
+    {
+      "patch": "",
+      "threads": null
+    },
+    {
+      "patch": ""
+    }
+  ],
+  "inputs": {
+    "now_ms": 0,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "list",
+      "paging": "button",
+      "items": [
+        {
+          "at": "/0",
+          "item": {
+            "node": "diff",
+            "patch": "",
+            "threads": {
+              "items": [
+                {
+                  "id": "T_one",
+                  "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                  "side": "new",
+                  "start": 1,
+                  "end": 1,
+                  "was": {
+                    "start": 1,
+                    "end": 1,
+                    "lines": [
+                      {
+                        "text": "new",
+                        "changed": true,
+                        "cut": false
+                      }
+                    ]
+                  },
+                  "resolved": false,
+                  "outdated": false,
+                  "comments": [
+                    {
+                      "author": "lin",
+                      "created_at": "2026-01-02T02:03:00Z",
+                      "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                      "body_markdown": "Is **new** right?",
+                      "cut": false,
+                      "hidden": false
+                    }
+                  ],
+                  "comments_total": 1
+                }
+              ],
+              "total": 1,
+              "all": {
+                "total": 1,
+                "loaded": 1
+              }
+            }
+          }
+        },
+        {
+          "at": "/1",
+          "item": {
+            "node": "diff",
+            "patch": "",
+            "threads": {
+              "items": [
+                {
+                  "id": "T_two",
+                  "url": "https://example.com/r/2",
+                  "side": "old",
+                  "resolved": true,
+                  "outdated": true,
+                  "was": {
+                    "start": 7,
+                    "end": 8,
+                    "lines": [
+                      {
+                        "text": "a",
+                        "changed": false,
+                        "cut": false
+                      },
+                      {
+                        "text": "b",
+                        "changed": true,
+                        "cut": true
+                      }
+                    ]
+                  },
+                  "comments": [
+                    {
+                      "author": "ada",
+                      "created_at": "2026-01-01T00:00:00Z",
+                      "url": "https://example.com/r/2",
+                      "body_markdown": "",
+                      "cut": false,
+                      "hidden": true
+                    }
+                  ],
+                  "comments_total": 12
+                },
+                {
+                  "id": "T_one",
+                  "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                  "side": "new",
+                  "resolved": false,
+                  "outdated": false,
+                  "comments": [
+                    {
+                      "author": "lin",
+                      "created_at": "2026-01-02T02:03:00Z",
+                      "url": "https://github.com/acme/widget/pull/42#discussion_r1",
+                      "body_markdown": "Is **new** right?",
+                      "cut": false,
+                      "hidden": false
+                    }
+                  ],
+                  "comments_total": 1
+                }
+              ],
+              "total": 3
+            }
+          }
+        },
+        {
+          "at": "/2",
+          "item": {
+            "node": "diff",
+            "patch": ""
+          }
+        },
+        {
+          "at": "/3",
+          "item": {
+            "node": "diff",
+            "patch": ""
+          }
+        }
+      ]
+    }
+  }
+}

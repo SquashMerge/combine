@@ -50,8 +50,8 @@ mod watch_pause;
 pub use crate::model::SelectionContext;
 
 pub use agent_programs::{
-    agent_program, describe_refusal, events_refusal, unknown_session_refusal, AgentProgram,
-    AGENT_PROGRAMS,
+    agent_program, describe_refusal, dollar, events_refusal, unknown_session_refusal, AgentProgram,
+    Dollar, AGENT_PROGRAMS,
 };
 pub use caller::{ignores_claim, resolve_caller, CallSource, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};
@@ -169,8 +169,8 @@ pub use plugins::{
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,
     empty_with_errors_summary, finish_lines_run, finish_run, finish_scheduled_run,
-    format_rfc3339_ms, paging_of, parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType,
-    Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
+    format_rfc3339_ms, paging_of, parse_rfc3339_ms, result_problem, valid_url, Column, ColumnSpec,
+    ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
     PreparedScheduledResult, RecordType, RecordTypeRegistry, ResultOutcome, ResultPage,
     ResultShape, RunDescriptor, RunFailure, RunReport, ScheduledPreparation, Schema, SchemaError,
     SchemaRefusal, SchemaRoot, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES,

@@ -226,6 +226,10 @@ export function focusPicked(panel: ParentNode, anchor: DiffAnchor, by: Picking['
   const place = by === 'key' ? placeOf(anchor, { files: [node], subject: anchor.subject, complete: true }) : null;
   const line = place?.at === 'here' || place?.at === 'moved'
     ? findLine(item, anchor.path, { side: place.side, n: place.start, section: place.section }) : null;
-  giveBackFocus(line ?? item);
+  // A review thread's button opened the box, and gets the focus back.
+  const thread = by !== 'key' || anchor.about?.url == null ? undefined
+    : node.threads?.items.find(({ url }) => url === anchor.about!.url)?.id;
+  const card = [...root!.querySelectorAll<HTMLElement>('[data-thread]')].find(({ dataset }) => dataset.thread === thread);
+  giveBackFocus(card?.querySelector<HTMLElement>('[data-address]') ?? line ?? item);
   return true;
 }

@@ -12,7 +12,8 @@
         "status": "/status",
         "additions": "/additions",
         "deletions": "/deletions",
-        "binary": "/binary"
+        "binary": "/binary",
+        "threads": "/threads"
       },
       {
         "node": "list",

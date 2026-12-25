@@ -8,6 +8,7 @@ import { forgetPanelView } from '../../../src/panels/panelViewMemory';
 import { DiffTree } from '../../../src/renderers/view/DiffTree';
 import { writeUnstoredMarks } from '../../../src/renderers/view/diffList';
 import type { HostId } from '../../../src/model/ids';
+import { absent, reviewed, REVIEWED, thread, unplaced } from '../../support/reviewThreads';
 import {
   DIFF, file, type FileRecord, files, foldButton, header, HEIGHT, isOpen, type Layout, layOut, lineAt, offsetOf, patch, placeOf,
   read, remembered, row, scroll, settle, show, toTop, viewport,
@@ -41,13 +42,13 @@ const viewed = (name: string) => control(name).getAttribute('aria-pressed') === 
 const width = () => layout.dimensions.width;
 
 /** A list in a panel `box` wide. */
-function draw(records: readonly unknown[], box = 1_200) {
+function draw(records: readonly unknown[], box = 1_200, view?: unknown) {
   vi.restoreAllMocks();
   layout = layOut({ box });
-  const drawn = render(show(records));
+  const drawn = render(show(records, view));
   settle(layout);
   return (next: readonly unknown[]) => {
-    drawn.rerender(show(next));
+    drawn.rerender(show(next, view));
     settle(layout);
   };
 }
@@ -480,4 +481,50 @@ it('45 and 46: counts a file’s comments of this diff that aren’t finished, a
   expect(counts()).toEqual(['2', undefined, '1?']);
   expect(node('file-2.ts').querySelector<HTMLElement>('.combine-view__diff-commented')!.dataset.waiting).toBe('true');
   expect(node('file-2.ts').getAttribute('aria-label')).toBe('file-2.ts, 1 comment, waiting for your answer');
+});
+
+it('33 and 34: counts a file’s open review threads and the user’s comments apart, folded and hidden too', () => {
+  layout = layOut({ box: 1_200 });
+  const records = [
+    reviewed(file(0, 30), [thread('a', 3), thread('b', 4), unplaced('c', { outdated: true }), thread('d', 5, { resolved: true })]),
+    file(1), reviewed(file(2, 30), [thread('e', 3, { resolved: true })]),
+  ];
+  const card: DiffCard = {
+    id: '1' as DecimalU64, text: '', label: '', said: null, note: null, buttons: [], finished: false, waiting: false,
+    anchor: { type: 'diff', path: 'src/file-0.ts', side: 'new', section: 0, start: 2, end: 2, blob: 'b1b1b1b', lines: [], subject: null, lost: false },
+  };
+  render(<DiffCommentsContext.Provider value={{ subject: null, picked: null, pick: undefined, cards: [card] }}>{show(records, REVIEWED)}</DiffCommentsContext.Provider>);
+  settle(layout);
+  const says = () => ['file-0.ts', 'file-1.ts', 'file-2.ts'].map((name) => [
+    node(name).querySelector('.combine-view__diff-reviewed')?.textContent, node(name).querySelector('.combine-view__diff-commented')?.textContent]);
+  const counted = [['3', '1'], [undefined, undefined], [undefined, undefined]];
+  expect(says()).toEqual(counted);
+  expect(node('file-0.ts').getAttribute('aria-label')).toBe('file-0.ts, 3 open review threads, 1 comment');
+  click(foldButton(0));
+  expect(says()).toEqual(counted);
+  click(screen.getByRole('button', { name: /^Reviews/ }));
+  expect(says()).toEqual(counted);
+  click(foldButton(0));
+  expect(says()).toEqual(counted);
+  expect(document.querySelectorAll('[data-thread]')).toHaveLength(0);
+});
+
+it('35: a file that is there only for its threads isn’t viewed, and its folder is without it', () => {
+  draw([file(0, 5), absent('src/gone.ts', [thread('a', 3)]), absent('lost/b.ts', [thread('b', 3, { resolved: true })]),
+    absent('lost/c.ts', [thread('c', 3)]), file(1, 5)], 1_200, REVIEWED);
+  const gone = node('gone.ts');
+  expect(gone.querySelector('button')).toBeNull();
+  expect(gone.querySelector('.combine-view__diff-type, .combine-view__diff-tree-counts')).toBeNull();
+  expect(gone.getAttribute('aria-label')).toBe('gone.ts, not in the diff any more, 1 open review thread');
+  expect(gone.title).toBe('src/gone.ts\nNot in the diff any more');
+  gone.focus();
+  key('v');
+  expect(node('gone.ts').getAttribute('aria-label')).not.toContain('viewed');
+  click(control('file-0.ts'));
+  click(control('file-1.ts'));
+  // Collapsed, a folder shows a dot while a file in it isn't viewed.
+  for (const name of ['src', 'lost']) {
+    click(node(name));
+    expect(node(name).querySelector('[data-unviewed]')).toBeNull();
+  }
 });

@@ -4,9 +4,10 @@ import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import type { BoundDiff } from './binder';
 import { commentsLabel } from './diffComments';
 import type { FileCards } from './diffComments';
-import { CHEVRON_FOLDED, CHEVRON_OPEN, CommentCount, countsOf, DiffIcon, fileLabel, isRename, isViewed, ViewedIcon } from './diffList';
+import { CHEVRON_FOLDED, CHEVRON_OPEN, CommentCount, countsOf, DiffIcon, fileLabel, isAbsent, isRename, isViewed, ReviewCount, ViewedIcon } from './diffList';
 import { treeRows } from './diffTreeRows';
 import type { TreeRow } from './diffTreeRows';
+import { openThreads, reviewsLabel } from './reviewThreads';
 import { giveBackFocus } from './viewEvents';
 
 /** As the stylesheet sets it: the tree scrolls by it without measuring. */
@@ -24,13 +25,15 @@ export function showsTree(choice: 'shown' | 'hidden' | undefined, width: number)
   return width >= TREE_WIDTH && (choice === undefined ? width >= TREE_BESIDE_WIDTH : choice === 'shown');
 }
 
-const Row = memo(function Row({ row, at, node, current, viewed, active, comments, waiting }: {
+const Row = memo(function Row({ row, at, node, current, viewed, active, comments, waiting, viewable }: {
   row: TreeRow;
   at: number;
   node: BoundDiff | undefined;
   /** It is the file being read, or the collapsed folder that file is in. */
   current: boolean;
-  /** The file is viewed, or every file under the folder is. */
+  /** There is a file to view: a folder can hold only files that aren't in the diff. */
+  viewable: boolean;
+  /** The file is viewed, or every file of the diff under the folder is. */
   viewed: boolean;
   /** The tree's tab stop. */
   active: boolean;
@@ -40,8 +43,11 @@ const Row = memo(function Row({ row, at, node, current, viewed, active, comments
 }) {
   const { additions, deletions } = node === undefined ? {} : countsOf(node);
   const folder = row.type === 'folder' ? row : null;
+  const absent = node !== undefined && isAbsent(node);
+  const open = node === undefined ? 0 : openThreads(node);
   const title = folder !== null ? folder.path : node === undefined ? undefined : [
-    node.path, [node.status, isRename(node) ? `from ${node.old_path}` : undefined].filter(Boolean).join(' '),
+    node.path, absent ? 'Not in the diff any more'
+      : [node.status, isRename(node) ? `from ${node.old_path}` : undefined].filter(Boolean).join(' '),
   ].filter(Boolean).join('\n');
   return (
     <div
@@ -53,7 +59,8 @@ const Row = memo(function Row({ row, at, node, current, viewed, active, comments
       aria-setsize={row.size}
       aria-expanded={folder === null ? undefined : !folder.collapsed}
       aria-current={current ? 'true' : undefined}
-      aria-label={node === undefined ? row.name : fileLabel(node, false, viewed, row.name, commentsLabel(comments, waiting))}
+      aria-label={node === undefined ? row.name : fileLabel(node, false, viewed, row.name,
+        [reviewsLabel(open), commentsLabel(comments, waiting)].filter(Boolean).join(', '))}
       title={title}
       tabIndex={active ? 0 : -1}
       style={{ top: at * ROW_HEIGHT, paddingInlineStart: 4 + (row.level - 1) * INDENT }}
@@ -70,14 +77,15 @@ const Row = memo(function Row({ row, at, node, current, viewed, active, comments
           </span>
         )}
       </span>
+      {open > 0 && <ReviewCount open={open} />}
       {comments > 0 && <CommentCount count={comments} waiting={waiting} />}
-      {node?.status && <span className="combine-view__diff-type">{node.status.slice(0, 1).toUpperCase()}</span>}
-      {folder === null ? (
+      {!absent && node?.status && <span className="combine-view__diff-type">{node.status.slice(0, 1).toUpperCase()}</span>}
+      {absent ? <span className="combine-view__diff-viewed" /> : folder === null ? (
         <button type="button" className="combine-view__diff-viewed" aria-label="Viewed" aria-pressed={viewed}
           title={viewed ? 'Mark as not viewed' : 'Mark as viewed'} tabIndex={-1}>
           <ViewedIcon viewed={viewed} />
         </button>
-      ) : folder.collapsed && !viewed && (
+      ) : folder.collapsed && !viewed && viewable && (
         <span className="combine-view__diff-viewed" data-unviewed="true"><ViewedIcon viewed={false} /></span>
       )}
     </div>
@@ -262,10 +270,11 @@ export const DiffTree = memo(function DiffTree({ files, cards, viewed, collapsed
         if ((at < drawn.from || at >= drawn.to) && at !== activeRow) return null;
         const node = row.type === 'file' ? files[row.index]! : undefined;
         const on = node === undefined ? undefined : cards.get(node);
+        const inDiff = (row.type === 'file' ? [row.index] : row.files).filter((index) => !isAbsent(files[index]!));
         return (
           <Row key={row.key} row={row} at={at} node={node}
             current={at === currentRow} active={at === activeRow} comments={on?.count ?? 0} waiting={on?.waiting === true}
-            viewed={row.type === 'file' ? seen[row.index]! : row.files.every((index) => seen[index])} />
+            viewable={inDiff.length > 0} viewed={inDiff.length > 0 && inDiff.every((index) => seen[index])} />
         );
       })}
       </div>

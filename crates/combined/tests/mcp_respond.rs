@@ -289,6 +289,7 @@ impl Window {
                     lines: Vec::new(),
                     subject: None,
                     lost: false,
+                    about: None,
                 }))),
                 text: text.to_owned(),
                 key: Some(new_key()),

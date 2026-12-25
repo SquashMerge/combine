@@ -23,6 +23,7 @@ import {
   type PanelDraft,
   type PickedBy,
   REQUEST_MAX_BYTES,
+  linesFixed,
   pathTooLong,
   sameLines,
   type PanelThreads,
@@ -40,7 +41,7 @@ import {
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
-import { type DiffPlace, type DrawnDiff, placeOf } from '../renderers/view/diffComments';
+import { type DrawnDiff, type GoTo, placeInList, placeOf } from '../renderers/view/diffComments';
 import { isMacPlatform, shortcutLabel } from './platform';
 
 /** How long after a watch is answered a thread the host didn't push again is kept. */
@@ -74,7 +75,9 @@ export function draftPlace(anchor: DiffAnchor, diff: DrawnDiff | undefined): Dra
 
 export const sameDiff = (a: DrawnDiff, b: DrawnDiff): boolean => {
   const [was, is] = [[...a.files], [...b.files]];
-  return a.subject?.id === b.subject?.id && a.complete === b.complete && was.length === is.length
+  const threads = [...b.threads ?? []];
+  return a.subject?.id === b.subject?.id && a.complete === b.complete
+    && (a.threads?.size ?? 0) === threads.length && threads.every((link) => a.threads!.has(link)) && was.length === is.length
     && was.every((file, at) => file.path === is[at]!.path && file.patch === is[at]!.patch);
 };
 
@@ -135,9 +138,9 @@ export class ThreadStore implements ThreadControls {
   private readonly diffs = new Map<string, DrawnDiff>();
   private diffChanges = 0;
   /** Where lines were found in a diff, so that each keystroke in a box doesn't look again. */
-  private readonly places = new WeakMap<DiffAnchor, { diff: DrawnDiff; place: DiffPlace }>();
+  private readonly places = new WeakMap<DiffAnchor, { diff: DrawnDiff; place: CommentPlace }>();
   /** How to go to lines of the diff each panel draws. */
-  private readonly reaches = new Map<string, (anchor: DiffAnchor) => void>();
+  private readonly reaches = new Map<string, GoTo>();
   /** How many threads draw each panel now. */
   private readonly drawing = new Map<string, number>();
 
@@ -242,8 +245,11 @@ export class ThreadStore implements ThreadControls {
     const entry = this.entries.get(key);
     if (entry === undefined) return;
     // Every text typed, the box's first.
-    const targets = [...new Set([draftTarget(entry), ...Object.keys(entry.drafts)])]
-      .filter((target) => (entry.drafts[target] ?? '') !== '');
+    const { comment } = entry;
+    const targets = [...new Set([draftTarget(entry), ...Object.keys(entry.drafts)])].filter((target) => {
+      const text = entry.drafts[target] ?? '';
+      return text !== '' && !(target === COMMENT_TARGET && comment?.id === null && text === comment.opened);
+    });
     const first = targets[0];
     if (this.dismissed.has(key) || first === undefined) {
       this.discard(space, panel);
@@ -398,13 +404,13 @@ export class ThreadStore implements ThreadControls {
     if (diff === undefined) return null;
     const known = this.places.get(anchor);
     if (known?.diff === diff) return known.place;
-    const place = placeOf(anchor, diff);
+    const place = placeInList(anchor, diff);
     this.places.set(anchor, { diff, place });
     return place;
   }
 
   /** The panel's diff goes to lines by `go`, until the returned call. */
-  reach(space: SpaceKey, panel: string, go: (anchor: DiffAnchor) => void): () => void {
+  reach(space: SpaceKey, panel: string, go: GoTo): () => void {
     const key = keyOf(space, panel);
     this.reaches.set(key, go);
     return () => {
@@ -412,8 +418,8 @@ export class ThreadStore implements ThreadControls {
     };
   }
 
-  goTo(space: SpaceKey, panel: string, anchor: DiffAnchor): void {
-    this.reaches.get(keyOf(space, panel))?.(anchor);
+  goTo(space: SpaceKey, panel: string, anchor: DiffAnchor, to?: 'thread'): void {
+    this.reaches.get(keyOf(space, panel))?.(anchor, to);
   }
 
   showRow(space: SpaceKey, panel: string, id: DecimalU64, order: readonly DecimalU64[]): void {
@@ -423,18 +429,20 @@ export class ThreadStore implements ThreadControls {
   /** The box goes to lines just picked. One with text on other lines is saved first. */
   pick(
     space: SpaceKey, panel: string, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,
-    expected: ActionSession | null,
+    expected: ActionSession | null, text = '',
   ): void {
     const entry = this.entry(space, panel);
     if (entry.gone || entry.out) return;
     const box = entry.open ? entry.comment : null;
     // Lines made longer or shorter are the same comment, and so is the same pick again.
-    if (box !== null && ((extended && box.id === null) || sameLines(box.anchor, anchor))) {
+    if (box !== null && ((extended && !linesFixed(box)) || sameLines(box.anchor, anchor))) {
       const next = box.id === null ? { ...box, anchor, by } : { ...box, by };
       this.change(space, panel, () => ({ comment: next, wantsFocus: true }));
       return;
     }
-    this.leave(space, panel, expected, () => this.onComment(space, panel, { anchor, id: null, by, key: newKey() }, '', choice));
+    this.leave(space, panel, expected, () => this.onComment(space, panel, {
+      anchor, id: null, by, key: newKey(), ...(text === '' ? {} : { opened: text }),
+    }, text, choice));
   }
 
   edit(space: SpaceKey, panel: string, draft: PanelDraft, choice: ThreadChoice, expected: ActionSession | null): void {
@@ -469,7 +477,7 @@ export class ThreadStore implements ThreadControls {
     }
     const text = entry.drafts[COMMENT_TARGET] ?? '';
     const saved = entry.thread?.drafts.find((draft) => draft.id === box.id);
-    // An empty new comment leaves nothing, and an edit left empty or as it was changes nothing.
+    // An empty new comment, or one as it was opened, leaves nothing, and an edit left so changes nothing.
     if (text.trim() === '' || text === saved?.text || text === box.opened || pathTooLong(box.anchor.path)) {
       this.change(space, panel, commentDone);
       then?.();
@@ -498,8 +506,8 @@ export class ThreadStore implements ThreadControls {
     const text = entry.drafts[COMMENT_TARGET] ?? '';
     const key = keyOf(space, panel);
     const drafts = entry.thread?.drafts ?? [];
-    // Saved as it was opened: newer words from elsewhere stay.
-    if (send === undefined && text === box.opened) {
+    // An edit saved as it was opened: newer words from elsewhere stay.
+    if (send === undefined && box.id !== null && text === box.opened) {
       this.change(space, panel, commentDone);
       return Promise.resolve(true);
     }

@@ -2027,7 +2027,7 @@ fn prompt_delivery_keeps_historical_loader_source_and_does_not_self_filter_its_p
     event.source = EventSource::Loader {
         panel: format!("line\n\"\u{1b}{}", "€".repeat(1000)),
     };
-    let line = event_line(&event, 512);
+    let line = event_line(&event, 512, combined::core::Dollar::Plain);
     assert!(line.contains(r#"loader "line\n\"\u001b"#), "{line}");
     assert!(!line.contains('\n') && !line.contains('\u{1b}'));
     assert!(line.len() <= 512);

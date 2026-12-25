@@ -486,6 +486,21 @@
   color: var(--amber);
 }
 
+/* The way to the review thread it is about. */
+.combine-view__diff-comment-head > button {
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lavender);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-overflow: ellipsis;
+}
+
 /* At most eight lines: the comment gives way to the answer. */
 .combine-view__diff-comment-text > p {
   display: -webkit-box;
@@ -593,6 +608,178 @@
 .combine-view__diff-commented[data-waiting] {
   color: var(--amber);
   font-weight: 700;
+}
+
+.combine-view__diff-reviewed {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+}
+
+/* A reviewer's thread: other people's words, so another edge and ground than the user's own comments. */
+.combine-view__diff[data-layout="two"] .combine-view__diff-comments:not([data-cards]) > .combine-view__diff-thread {
+  max-inline-size: 640px;
+}
+
+.combine-view__diff-thread {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: 640px;
+  padding: 5px 8px;
+  border: 1px solid var(--control-border);
+  border-inline-start: 3px solid var(--text);
+  border-radius: 6px;
+  background: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.combine-view__diff-thread[data-resolved] {
+  border-inline-start-color: var(--control-border);
+}
+
+.combine-view__diff-thread[data-finished] {
+  padding: 0;
+}
+
+.combine-view__diff-thread p {
+  margin: 0;
+}
+
+.combine-view__diff-thread-head,
+.combine-view__diff-thread-line {
+  display: flex;
+  column-gap: 8px;
+  color: var(--text-muted);
+}
+
+.combine-view__diff-thread-head {
+  flex-wrap: wrap;
+}
+
+.combine-view__diff-thread-head > strong,
+.combine-view__diff-thread-line > strong {
+  margin-inline-start: auto;
+  color: var(--text);
+}
+
+.combine-view__diff-thread-line {
+  align-items: center;
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-height: 0;
+  block-size: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  font: inherit;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.combine-view__diff-thread-line:hover {
+  background: var(--raised);
+}
+
+.combine-view__diff-thread-line > :not(.combine-view__diff-thread-excerpt) {
+  flex: none;
+}
+
+.combine-view__diff-thread-line > :first-child {
+  flex: 0 1 auto;
+}
+
+.combine-view__diff-thread-line > :first-child,
+.combine-view__diff-thread-excerpt {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.combine-view__diff-thread-excerpt {
+  flex: 1 1 0;
+}
+
+.combine-view__diff-thread-reply {
+  margin-block-start: 6px;
+  padding-block-start: 5px;
+  border-block-start: 1px solid var(--control-border);
+}
+
+.combine-view__diff-thread-note {
+  color: var(--text-muted);
+}
+
+/* Eight lines, unless the thread is open. */
+.combine-view__diff-thread-text {
+  margin-block: 3px;
+  max-block-size: calc(8 * 1.5em);
+  overflow: hidden;
+  line-height: 1.5;
+}
+
+.combine-view__diff-thread-text[data-whole] {
+  max-block-size: none;
+}
+
+.combine-view__diff-thread-text[data-plain] {
+  white-space: pre-wrap;
+}
+
+.combine-view__diff-thread-text[data-cut] {
+  /* Any opaque colour does: only how opaque it is counts. */
+  mask-image: linear-gradient(to bottom, var(--text) calc(100% - 1.5em), transparent);
+}
+
+.combine-view__diff-thread-text > .combine-markdown {
+  background: transparent;
+}
+
+.combine-view__diff-thread-text .combine-markdown :is(p, ul, ol, pre, blockquote, table, h1, h2, h3, h4, h5, h6) {
+  margin-block: 0 6px;
+}
+
+.combine-view__diff-thread-text .combine-markdown > :last-child {
+  margin-block-end: 0;
+}
+
+.combine-view__diff-thread-text .combine-markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1em;
+}
+
+.combine-view__diff-thread-text .combine-markdown :is(pre, table) {
+  overflow-x: auto;
+}
+
+.combine-view__diff-thread-text .combine-markdown pre {
+  border: 1px solid var(--control-border);
+}
+
+.combine-view__diff-thread-text .combine-markdown table {
+  display: block;
+}
+
+.combine-view__diff-thread a[data-combine-open-url],
+.combine-view__diff-toolbar a[data-combine-open-url] {
+  color: var(--lavender);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.combine-view__diff-thread a[data-combine-open-url]:focus-visible,
+.combine-view__diff-toolbar a[data-combine-open-url]:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: 2px;
+}
+
+/* As tall without a button, which comes once the text is known to be cut. */
+.combine-view__diff-thread > .combine-view__diff-comment-buttons {
+  min-block-size: 22px;
+  align-items: center;
+  column-gap: 12px;
 }
 
 /* Wrapped: a row is as tall as its taller side, with numbers and signs on the first line. */
@@ -727,6 +914,32 @@
   padding: 0;
 }
 
+.combine-view__diff-reviews {
+  flex: 0 1 auto;
+  gap: 6px;
+  min-inline-size: 0;
+  block-size: 28px;
+  padding: 0 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.combine-view__diff-reviews > svg {
+  flex: none;
+}
+
+.combine-view__diff-reviews > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.combine-view__diff-toolbar > a {
+  flex: none;
+  font-size: 12px;
+}
+
+.combine-view__diff-reviews[aria-pressed="true"],
 .combine-view__diff-tool[aria-pressed="true"] {
   border-color: var(--lavender);
   background: var(--raised);

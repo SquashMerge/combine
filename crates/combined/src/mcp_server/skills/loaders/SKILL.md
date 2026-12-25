@@ -35,7 +35,6 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 
 - `ctx.mcp.call` throws `SourceError`: `not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout` or `rate_limited`. The message is the daemon's, not the peer's. `run_loader` (even with `plugin`) and both live and sampled `onLines` answer `not_approved` without contacting a server. Test the call through a trusted panel.
 - A fresh result keeps its fetch time when cached or shared. The execution timeout is the host's `timeout_ms`; the time spent waiting also counts against the loader's budget. No new call starts in the last 500 ms of the run.
-- `ctx.mcp` has only `call`, and `list_sources` doesn't query a live tool catalog.
 
 `ctx.event` is the untrusted trigger envelope plus `coalesced` (drops since the last event run), or `null`.
 
@@ -50,7 +49,7 @@ Pass a schema-valid JSON object (16,384 UTF-8 bytes, 32 levels), with no getters
 
 `EventsError` codes include `invalid_arguments`, `unknown_topic`, `forbidden_topic`, `invalid_payload` and `payload_too_large`. Limits: 16 attempts per run, 1/s per panel (burst 5), shared space and mailbox caps (`rate_limited`), and 4 causal hops (`loop_limit`). A withdrawn or expired run is `stale_run`; closure is `stopped`.
 
-Reading `ctx.files`, `ctx.terminal` or `ctx.lib` throws.
+`ctx.check(result)` returns what the daemon would refuse in it, or `null`. Reading `ctx.files`, `ctx.terminal` or `ctx.lib` throws.
 
 ## Selection inputs
 
@@ -90,7 +89,7 @@ The registry result envelope's schema is `references/envelope.json`.
 - Series need `x_axis`, either `time` or `category`.
 - Issues, pull requests and checks each carry a `ref`, unique within a result. Issues and pull requests may carry `links`.
 - A detail embeds its list record (still capped at 8 KiB) and has a Markdown body up to 64 KiB and up to 100 comments with bodies up to 16 KiB each. Include the total comment count only when it exceeds the number returned. Record links may appear on both the detail and the list record.
-- A diff describes one file, with patch text up to 192 KiB and a required flag saying whether that file's patch was cut, independent of whether the page was truncated.
+- A diff describes one file: patch text up to 192 KiB, a required flag saying if that patch was cut (whatever the page's `truncated` says), and optionally the file's review `threads`.
 
 ## Returning records
 

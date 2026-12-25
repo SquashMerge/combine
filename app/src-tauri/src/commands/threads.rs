@@ -323,7 +323,9 @@ pub fn act_on_panel_thread(
 
 #[cfg(test)]
 mod tests {
-    use combine_protocol::{DiffAnchor, DiffSide, QuotedLine, RequestId, Subject};
+    use combine_protocol::{
+        AboutThread, DiffAnchor, DiffSide, QuotedLine, RequestId, Said, Subject,
+    };
     use serde_json::{json, Value};
 
     use super::*;
@@ -420,6 +422,7 @@ mod tests {
                 label: "acme/widgets#12".into(),
             }),
             lost: false,
+            about: None,
         })
     }
 
@@ -432,13 +435,25 @@ mod tests {
     }
 
     fn drafted() -> Anchor {
-        anchor(
+        let Anchor::Diff(diff) = anchor(
             DiffSide::New,
             vec![
                 line("  if (wait > max) return max;", true, false),
                 line("  return wait;", false, false),
             ],
-        )
+        );
+        Anchor::Diff(DiffAnchor {
+            about: Some(AboutThread {
+                url: Some("https://git.example/r1".into()),
+                said: vec![Said {
+                    author: "ann".into(),
+                    text: "Clamp it to the cap?".into(),
+                    cut: true,
+                }],
+                left: 3,
+            }),
+            ..diff
+        })
     }
 
     fn commented() -> PanelThread {
@@ -452,6 +467,7 @@ mod tests {
             lines: vec![line("const max = 30_000;", true, true)],
             subject: None,
             lost: true,
+            about: None,
         });
         PanelThread {
             other_app: None,

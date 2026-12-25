@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { type DecimalU64, type TermId } from '../../src/model/ids';
 import {
+  type DiffAnchor,
   type HoldReason,
   type PanelRequest,
   type PanelThread,
@@ -12,6 +13,7 @@ import {
   type ThreadTerminal,
   parsePanelThread,
   requestView,
+  sameLines,
   quotedPath,
 } from '../../src/model/panelThreads';
 
@@ -40,7 +42,7 @@ function terminal(state: State | null, idleForMs?: number): ThreadTerminal {
   return {
     id: TERMINAL,
     state: 'running',
-    agent: state === null ? null : { state, word: null, kind: null, progress: null, msg: null, turn: '1' as DecimalU64 },
+    agent: state === null ? null : { state, word: null, kind: null, progress: null, msg: null, app: null, turn: '1' as DecimalU64 },
     ...(idleForMs === undefined ? {} : { idleSinceMs: NOW - idleForMs }),
   };
 }
@@ -232,10 +234,24 @@ it('reads the program that runs where the agent was', () => {
   expect(() => read(1)).toThrow();
 });
 
+it('tells comments on two review threads of the same lines apart', () => {
+  const own: DiffAnchor = {
+    type: 'diff', path: 'a.ts', side: 'new', section: 0, start: 1, end: 2, blob: null, lines: [], subject: null, lost: false,
+  };
+  const on = (url: string | null, text = 'Why?'): DiffAnchor =>
+    ({ ...own, about: { url, said: [{ author: 'ann', text, cut: false }], left: 0 } });
+  expect(sameLines(own, { ...own, lost: true })).toBe(true);
+  expect(sameLines(on('https://git.example/1'), on('https://git.example/1', 'With a reply since'))).toBe(true);
+  expect(sameLines(on('https://git.example/1'), on('https://git.example/2'))).toBe(false);
+  expect(sameLines(own, on('https://git.example/1'))).toBe(false);
+  expect(sameLines(own, on(null))).toBe(false);
+  expect(sameLines(on(null), on(null))).toBe(true);
+});
+
 it('quotes a path as the daemon types it, so that the limit counts the same bytes', () => {
-  const { paths } = JSON.parse(readFileSync(resolve('test/fixtures/diff-quotes.json'), 'utf8')) as {
+  const { paths } = JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures/diff-quotes.json'), 'utf8')) as {
     paths: { path: string; quoted: string }[];
   };
   expect(paths.length).toBeGreaterThan(0);
-  for (const { path, quoted } of paths) expect(quotedPath(path)).toBe(quoted);
+  for (const { path, quoted } of paths) expect(quotedPath(path, true)).toBe(quoted);
 });

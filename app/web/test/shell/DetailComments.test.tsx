@@ -2,7 +2,7 @@ import { act, cleanup, createEvent, fireEvent, render, screen, within } from '@t
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import { PROMPT_MAX_BYTES, utf8Bytes } from '../../src/model/commentPrompt';
-import type { ThreadSpace } from '../../src/model/panelThreads';
+import { ADDRESS_TEXT, type DiffAnchor, type ThreadSpace } from '../../src/model/panelThreads';
 import type { DetailView, PanelResultContent } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DetailModal } from '../../src/shell/DetailModal';
@@ -10,7 +10,7 @@ import { DetailCommentStore } from '../../src/shell/useDetailComments';
 import { DIFFS, type FileRecord, file, files, layOut, lineAt, row, settle } from '../support/diffPanel';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
-import { HOST_A } from '../support/snapshots';
+import { agent, HOST_A } from '../support/snapshots';
 
 const SPACE = '/src/alpha';
 const SUBJECT = { id: 'pr/12', label: 'acme/widgets#12' };
@@ -231,6 +231,97 @@ describe('53: comments in the popup', () => {
   });
 });
 
+describe('40, 41: a review thread in the popup', () => {
+  const about = { url: 'https://git.example/r1', said: [{ author: 'alice', text: 'Why?\nReally', cut: false }], left: 2 };
+  const reviewed: DiffAnchor = {
+    type: 'diff', path: 'src/file-0.ts', side: 'new', section: 0, start: 3, end: 3, blob: 'b1b1b1b',
+    lines: [{ text: 'line 3', changed: false, cut: false }], subject: SUBJECT, lost: false, about,
+  };
+  const address = async (app: Awaited<ReturnType<typeof open>>, anchor = reviewed) => {
+    act(() => app.store.pick(app.key, anchor, 'pointer', false, { terminal: CLAUDE.id, seen: null, instance: 'core-a' }, ADDRESS_TEXT));
+    await flush();
+  };
+
+  it('opens the box with its text selected, says whose comment it is, and is a draft like any other', async () => {
+    const app = await open();
+    await address(app);
+    expect(document.activeElement).toBe(box());
+    expect([box()!.value, box()!.selectionStart, box()!.selectionEnd]).toEqual([ADDRESS_TEXT, 0, ADDRESS_TEXT.length]);
+    expect(box()!.getAttribute('aria-label')).toBe('Comment on src/file-0.ts, new line 3, about alice\'s comment');
+    expect(within(strip()).getByText("About alice's comment")).toBeTruthy();
+    expect(state()).toBe('');
+    await click('Add comment');
+    expect(cards()[0]!.textContent).toContain("About alice's comment");
+    expect(cards()[0]!.getAttribute('aria-label')).toBe("Comment on new line 3, Not sent, About alice's comment");
+    await click('Show comments');
+    expect(drafts()[0]!.textContent).toContain("About alice's comment");
+    // An edit of it selects nothing.
+    await later();
+    await click('Edit', cards()[0]);
+    expect([box()!.selectionStart, box()!.selectionEnd]).toEqual([ADDRESS_TEXT.length, ADDRESS_TEXT.length]);
+    await escape();
+    await click(/^Send 1 to Claude$/);
+    expect(app.prompts.calls[0]!.text).toContain([
+      'It is about a review thread. Its link, and what the reviewers wrote:', '| https://git.example/r1', '| "alice": Why?', '| > Really',
+      '| … 2 more comments not shown', `The comment: ${ADDRESS_TEXT}`].join('\n'));
+  });
+
+  it('keeps its lines at a Shift-click, which starts a comment of its own', async () => {
+    const app = await open();
+    await address(app);
+    write('Do it');
+    const cell = [...lineAt(0, 8)!.querySelectorAll<HTMLElement>('.combine-view__diff-num')].at(-1)!;
+    fireEvent.mouseDown(cell, { button: 0, buttons: 1, shiftKey: true, clientY: cell.closest('.combine-view__diff-row')!.getBoundingClientRect().top + 9 });
+    fireEvent.mouseUp(cell, { button: 0, shiftKey: true });
+    await flush();
+    expect(app.store.entry(app.key)).toMatchObject({
+      drafts: [{ anchor: { start: 3, end: 3, about } }], box: { anchor: { start: 8, end: 8 }, text: '' },
+    });
+  });
+
+  it('is dropped by leaving it as it opened, and nothing is asked about it', async () => {
+    const app = await open();
+    await address(app);
+    await escape();
+    expect([box(), app.store.entry(app.key).drafts, app.close.mock.calls.length]).toEqual([null, [], 0]);
+    await address(app);
+    expect(app.store.unsentInAll()).toBe(0);
+    await click('Close');
+    expect([screen.queryByTestId('detail-close-question'), app.close.mock.calls.length]).toEqual([null, 1]);
+    // Changed and left, it is kept.
+    write('Do it');
+    expect(app.store.unsentInAll()).toBe(1);
+    await escape();
+    expect(app.store.entry(app.key).drafts.map(({ text }) => text)).toEqual(['Do it']);
+  });
+
+  it('is sent as it opened', async () => {
+    const app = await open();
+    await address(app);
+    await click(/^Send 1 to Claude$/);
+    expect(app.prompts.calls[0]!.text).toContain(`The comment: ${ADDRESS_TEXT}`);
+  });
+
+  it('two threads on a line are two comments, and closing asks about the one the user wrote', async () => {
+    const app = await open();
+    await address(app);
+    write('Do it');
+    await address(app, { ...reviewed, about: { ...about, url: 'https://git.example/r2' } });
+    expect([state(), screen.getByRole('button', { name: 'Send 2 to Claude' }) !== null]).toEqual(['1 comment not sent', true]);
+    await click('Close');
+    expect(question()!.textContent).toContain("1 comment isn't sent.");
+  });
+
+  it('41: one whose lines are gone says so to the agent', async () => {
+    const app = await open();
+    await address(app, { ...reviewed, blob: null, lines: [{ text: 'was here', changed: true, cut: false }] });
+    await click('Add comment');
+    expect(cards()[0]!.textContent).toContain('Outdated');
+    await click(/^Send 1 to Claude$/);
+    expect(app.prompts.calls[0]!.text).toContain('new line 3, as they were when the user wrote this; the diff has changed since:\n|   3 + was here');
+  });
+});
+
 describe('54, 55: closing', () => {
   const ways: [string, (app: Awaited<ReturnType<typeof open>>) => Promise<void>][] = [
     ['Escape', escape], ['Close', () => click('Close')], ['a click outside', outside],
@@ -406,6 +497,24 @@ describe('61: the agent', () => {
     await click(/^Send 1/);
     expect(app.prompts.calls[0]!.expected).toBe(session);
   });
+});
+
+it('writes a `$` for the program of the agent picked, and as for Codex where that isn’t known', async () => {
+  const store = new DetailCommentStore(new MemoryPromptPort());
+  const key = { space: { hostId: HOST_A, path: SPACE }, subject: { id: 'pr/1', label: 'a $run' } };
+  const quoted = (picked: TermId, programs: [TermId, string | null][]) => {
+    store.choose(key, { terminal: picked, seen: null, instance: 'core-a' });
+    const terminals = programs.map(([id, app]) => ({ id, state: 'running' as const, agent: agent('idle', { app }) }));
+    return / of "(.*)"\. Lines/.exec(store.plan(key, offered({ terminals })).message)![1];
+  };
+  store.pick(key, {
+    type: 'diff', path: 'a.ts', side: 'new', section: 0, start: 1, end: 1, blob: null, lines: [], subject: key.subject, lost: false,
+  }, 'pointer', false, { terminal: null, seen: null, instance: null });
+  const both: [TermId, string][] = [[CLAUDE.id, 'claude-code'], [CODEX.id, 'codex']];
+  expect(quoted(CLAUDE.id, both)).toBe('a $run');
+  expect(quoted(CODEX.id, both)).toBe('a \\u0024run');
+  expect(quoted(CLAUDE.id, [[CLAUDE.id, null]])).toBe('a \\u0024run');
+  expect(quoted(CLAUDE.id, [])).toBe('a \\u0024run');
 });
 
 describe('62: how much fits', () => {

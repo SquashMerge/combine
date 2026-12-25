@@ -29,6 +29,8 @@ export interface AgentView {
   kind: AgentKind | null;
   progress: number | null;
   msg: string | null;
+  /** The program, as it reports itself. */
+  app: string | null;
   turn: DecimalU64;
 }
 
@@ -175,6 +177,7 @@ function parseAgent(value: unknown, what: string): AgentView | null {
     kind: kind as AgentKind | null,
     progress,
     msg: nullableStr(r['msg'], `${what}.msg`),
+    app: nullableStr(r['app'], `${what}.app`),
     turn: parseDecimalU64(r['turn']),
   };
 }

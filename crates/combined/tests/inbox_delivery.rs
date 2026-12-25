@@ -165,11 +165,15 @@ impl Rig {
     }
 
     fn emit(&mut self, from: Option<&str>, name: &str, t: u64) {
+        self.emit_payload(from, name, "{}", t);
+    }
+
+    fn emit_payload(&mut self, from: Option<&str>, name: &str, payload: &str, t: u64) {
         self.bus
             .emit(
                 &SpaceId(SPACE.to_owned()),
                 &format!("agent/{name}"),
-                "{}",
+                payload,
                 from.map(term),
                 at(t),
                 &mut self.ids,
@@ -273,6 +277,16 @@ fn an_unconfirmed_inbox_is_still_tried_at_each_send() {
     rig.outcome(send.ticket, InboxOutcome::Written, 2);
     assert_eq!(rig.route(), Some(SubscriptionDelivery::Inbox));
     assert_eq!(rig.lines(), [line(1, "route=inbox result=written")]);
+}
+
+#[test]
+fn a_dollar_stays_plain_in_a_sessions_inbox() {
+    let mut rig = Rig::new();
+    rig.inbox_sub();
+    rig.emit_payload(None, "x", r#"{"n":"$run"}"#, 1);
+    let send = rig.one_send(1);
+    assert!(send.inbox);
+    assert!(send.text.ends_with(r#"{"n":"$run"}"#), "{}", send.text);
 }
 
 #[test]

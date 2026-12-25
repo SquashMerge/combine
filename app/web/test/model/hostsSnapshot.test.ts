@@ -129,7 +129,7 @@ describe('parseHostsSnapshot', () => {
       word: null,
       kind: 'permission',
       progress: 40,
-      msg: 'Allow Bash?',
+      msg: 'Allow Bash?', app: 'claude-code',
       turn: '3',
     });
     expect(mac?.spaces[0]?.terminals[1]?.agent).toBeNull();

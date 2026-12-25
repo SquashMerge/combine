@@ -1,11 +1,12 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { View } from '../../../src/renderers/view/View';
 import type { FocusPlace, ViewSites } from '../../../src/renderers/view/viewSites';
 import { forgetPanelView, PanelSites } from '../../../src/panels/panelViewMemory';
 import type { HostId } from '../../../src/model/ids';
 import { focusGivenBack } from '../../../src/renderers/view/viewEvents';
 import { emptySite } from '../../../src/model/panelView';
+import { reviewed, REVIEWED, said, thread, unplaced } from '../../support/reviewThreads';
 import { diffBox, geometry } from '../../support/viewGeometry';
 
 const FILE = { node: 'diff', patch: '/patch', path: '/path' };
@@ -740,4 +741,92 @@ it('keeps the line of a diff without a row key through a newer draw, and starts 
   drawn.rerender(draw(3, [file(0), file(1, 100, 'a1a1a1a..c2c2c2c'), file(2)]));
   settle(sized);
   expect(offsetOf(header(1))).toBe(0);
+});
+
+describe('the reviewers’ threads', () => {
+  const list = (records: readonly unknown[]) => <View view={REVIEWED} records={records} nowMs={0} zone={0} />;
+  const start = (...first: Parameters<typeof reviewed>[1]) => {
+    const sized = sizes();
+    const records = (on: Parameters<typeof reviewed>[1]) => [reviewed(file(0), []), reviewed(file(1), on), file(2), file(3)];
+    const drawn = render(list(records(first)));
+    settle(sized);
+    return { sized, draw: (...on: Parameters<typeof reviewed>[1]) => {
+      drawn.rerender(list(records(on)));
+      settle(sized);
+    } };
+  };
+  const replies = [said('a', 'One.'), said('b', 'Two.')];
+
+  it('31: move no line that is read as they come, get a reply, are resolved and go', () => {
+    const { sized, draw } = start();
+    const at = read(sized, 1, 62);
+    for (const on of [
+      [thread('t', 30)], [thread('t', 30, { comments: replies })], [thread('t', 30, { comments: replies, comments_total: 9 }), unplaced('u', { outdated: true })],
+      [thread('t', 30, { resolved: true }), unplaced('u')], [thread('t', 62), thread('v', 61)], [],
+    ]) {
+      draw(...on);
+      expect(document.querySelectorAll('[data-thread]')).toHaveLength(on.length);
+      expect(offsetOf(lineAt(1, 62))).toBe(at);
+    }
+  });
+
+  it('31: give a file that was measured and is out of sight another height, and move nothing', () => {
+    const sized = sizes();
+    const records = (on: Parameters<typeof reviewed>[1]) => [file(0), reviewed(file(1), on), ...files(16).slice(2)];
+    const drawn = render(list(records([])));
+    settle(sized);
+    read(sized, 1, 50);
+    for (let pass = 0; pass < 3; pass += 1) {
+      scroll(1e6);
+      settle(sized);
+    }
+    const at = read(sized, 14, 40);
+    const top = () => parseFloat(header(14).closest('li')!.style.top);
+    const before = top();
+    expect(document.querySelector('[data-view-index="1"]')).toBeNull();
+    drawn.rerender(list(records([thread('t', 30, { comments: replies }), unplaced('u')])));
+    settle(sized);
+    expect(top()).toBeGreaterThan(before + 100);
+    expect(offsetOf(lineAt(14, 40))).toBe(at);
+  });
+
+  it('31: hold the line through the button that hides them', () => {
+    const { sized } = start(thread('t', 58, { comments: replies }), unplaced('u'));
+    const at = read(sized, 1, 62);
+    for (const count of [0, 2]) {
+      act(() => { screen.getByRole('button', { name: /^Reviews/ }).click(); });
+      settle(sized);
+      expect(document.querySelectorAll('[data-thread]')).toHaveLength(count);
+      expect(offsetOf(lineAt(1, 62))).toBe(at);
+    }
+  });
+
+  it('keep their top as one is opened and closed, and come under the header from out of sight', async () => {
+    const { sized } = start(thread('t', 58, { comments: [...replies, said('c', 'Three.'), said('d', 'Four.')] }), unplaced('u', { comments: [...replies, said('c', 'Three.')] }));
+    const card = (id: string) => document.querySelector<HTMLElement>(`[data-thread="${id}"]`)!;
+    const press = async (id: string) => {
+      await act(async () => {
+        card(id).querySelector('button')!.click();
+        await vi.dynamicImportSettled();
+      });
+      settle(sized);
+    };
+    read(sized, 1, 59);
+    // The card is the first thing under the header: the line above it is out of sight.
+    scroll(viewport().scrollTop - 135);
+    settle(sized);
+    const at = offsetOf(card('t'));
+    expect(at).toBe(33);
+    await press('t');
+    expect(card('t').textContent).toContain('Three.');
+    expect(offsetOf(card('t'))).toBe(at);
+    await press('t');
+    expect(offsetOf(card('t'))).toBe(at);
+    await press('t');
+    scroll(viewport().scrollTop + 150);
+    settle(sized);
+    expect(offsetOf(card('t'))).toBeLessThan(28);
+    await press('t');
+    expect(offsetOf(card('t'))).toBe(28);
+  });
 });

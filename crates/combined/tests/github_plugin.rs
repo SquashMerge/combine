@@ -2,10 +2,11 @@
 //! The shipped GitHub plugin through the real store, loader engine and result checks.
 //! CLI answers are scripted or supplied by local stand-ins: nothing here runs `gh`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use combine_protocol::HostId;
 use combined::adapters::fs::{host_trust::FsHostTrust, project_dirs::FsProjectDirs};
@@ -73,6 +74,7 @@ const DIFF: PrFill = PrFill {
     command: ["diff", "--color", "never"],
     output: OutputFormat::Text,
 };
+const REVIEW_SOURCE: &str = "github-pr-review";
 const PR_FILLS: [PrFill; 3] = [PR_DETAIL, CHECKS, DIFF];
 const G1_README: &str = include_str!("fixtures/github-g1/README.md");
 const ISSUES: List = List {
@@ -265,8 +267,9 @@ fn github_allowlist_preserves_g1_and_resolves_the_detail_entry() {
     }
     assert_eq!(old.entries().len(), 14);
     assert_eq!(found.len(), 14);
-    assert_eq!(settings.entries().len(), 18);
+    assert_eq!(settings.entries().len(), 19);
     found.insert(DETAIL_SOURCE.to_owned());
+    found.insert(REVIEW_SOURCE.to_owned());
     let detail = settings.entry(DETAIL_SOURCE).unwrap();
     for fill in PR_FILLS {
         let entry = settings.entry(fill.source).unwrap();
@@ -510,7 +513,7 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
     let installed = &fixture.store.plugins[0];
     let manifest = &installed.approved.as_ref().unwrap().manifest;
     assert_eq!(manifest.name, "github");
-    assert_eq!(manifest.release.to_string(), "2.2.1");
+    assert_eq!(manifest.release.to_string(), "2.3.0");
     assert!(manifest.kinds.is_empty());
     assert_eq!(
         manifest
@@ -677,8 +680,9 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
             ("1.1.0", installed.install.hash.as_str(), false),
             ("2.1.0", installed.install.hash.as_str(), false),
             ("2.2.0", installed.install.hash.as_str(), false),
-            ("2.2.1", &"0".repeat(64), false),
-            ("2.2.1", installed.install.hash.as_str(), true),
+            ("2.2.1", installed.install.hash.as_str(), false),
+            ("2.3.0", &"0".repeat(64), false),
+            ("2.3.0", installed.install.hash.as_str(), true),
         ] {
             let pin =
                 json!({"version": 1, "plugins": {"github": {"release": release, "hash": hash}}});
@@ -721,10 +725,46 @@ impl WallClock for FixedClock {
 struct Scripted {
     calls: Mutex<Vec<CliCall>>,
     answer: Mutex<Option<CliAnswer>>,
+    /// How long the next answer takes.
+    delay: Mutex<Duration>,
+    /// Calls to the review source, and its answers. With none left it knows of no reviews.
+    review_calls: Mutex<Vec<Value>>,
+    reviews: Mutex<VecDeque<CliAnswer>>,
+    review_delay: Mutex<Duration>,
+}
+
+/// The review source's answer about the pull request `url` names.
+fn review_answer(url: &str, threads: Value, reviews: Value) -> CliAnswer {
+    gh_json(
+        REVIEW_SOURCE,
+        &json!({"data": {"repository": {"pullRequest": {
+            "url": url, "reviewThreads": threads, "reviews": reviews,
+        }}}}),
+    )
+}
+
+fn no_reviews(slots: &Value) -> CliAnswer {
+    let word = |name: &str| slots[name].as_str().unwrap().split_once('=').unwrap().1;
+    let url = format!(
+        "https://github.com/{}/{}/pull/{}",
+        word("owner"),
+        word("name"),
+        word("number")
+    );
+    let none = json!({"totalCount": 0, "nodes": []});
+    review_answer(&url, none.clone(), none)
 }
 
 impl CliSources for Scripted {
     fn run(&self, call: CliCall) -> CliAnswer {
+        if call.label == REVIEW_SOURCE {
+            let slots: Value = serde_json::from_str(call.args.as_deref().unwrap()).unwrap();
+            self.review_calls.lock().unwrap().push(slots.clone());
+            std::thread::sleep(std::mem::take(&mut *self.review_delay.lock().unwrap()));
+            let answer = self.reviews.lock().unwrap().pop_front();
+            return answer.unwrap_or_else(|| no_reviews(&slots));
+        }
+        std::thread::sleep(std::mem::take(&mut *self.delay.lock().unwrap()));
         self.calls.lock().unwrap().push(call);
         self.answer
             .lock()
@@ -1250,6 +1290,16 @@ impl Fixture {
         let cwd = scratch.path().join("space");
         fs::create_dir(&cwd).unwrap();
         fs::write(cwd.join("response"), stdout).unwrap();
+        let CliAnswer {
+            result: Ok(CliValue::Json(none)),
+            ..
+        } = no_reviews(&json!({
+            "owner": "owner=acme", "name": "name=space-repo", "number": "number=42"
+        }))
+        else {
+            unreachable!()
+        };
+        fs::write(cwd.join("reviews"), none.to_string()).unwrap();
         let program = scratch.path().join("fixture-gh");
         let stderr = if status == 0 {
             ""
@@ -1258,23 +1308,28 @@ impl Fixture {
         };
         write_executable(
             &program,
-            &format!("#!/bin/sh\n/bin/cat ./response || exit 93\n{stderr}exit {status}\n"),
+            &format!("#!/bin/sh\n[ \"$1\" = api ] && exec /bin/cat ./reviews\n/bin/cat ./response || exit 93\n{stderr}exit {status}\n"),
         );
 
         let readme: Value = serde_json::from_str(&readme_settings()).unwrap();
-        let mut entry = readme["cli"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["label"] == fill.source)
-            .unwrap()
-            .clone();
-        entry["program"] = json!(program);
-        let mut settings = json!({"version": 1, "cli": [entry]});
+        let entry = |label: &str| {
+            let entries = readme["cli"].as_array().unwrap();
+            let mut entry = entries
+                .iter()
+                .find(|entry| entry["label"] == label)
+                .unwrap()
+                .clone();
+            entry["program"] = json!(program);
+            entry
+        };
+        let mut settings = json!({"version": 1, "cli": [entry(fill.source), entry(REVIEW_SOURCE)]});
         let pending = parse_host_settings(&settings.to_string()).unwrap();
         let definition = pending.entry(fill.source).unwrap();
         assert_eq!(pending.state(definition), EntryState::Pending);
-        settings["approvals"] = json!({fill.source: definition.definition_hash});
+        let review = pending.entry(REVIEW_SOURCE).unwrap();
+        settings["approvals"] = json!({
+            fill.source: definition.definition_hash, REVIEW_SOURCE: review.definition_hash,
+        });
         let approved = parse_host_settings(&settings.to_string()).unwrap();
         assert_eq!(
             approved.state(approved.entry(fill.source).unwrap()),
@@ -2329,7 +2384,7 @@ async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_mani
     let old_install = &old.plugins[0].install;
     let new_install = &fixture.store.plugins[0].install;
     assert_eq!(old_install.release.to_string(), "2.0.0");
-    assert_eq!(new_install.release.to_string(), "2.2.1");
+    assert_eq!(new_install.release.to_string(), "2.3.0");
     assert_ne!(old_install.hash, new_install.hash);
 
     let pin = |install: &PluginInstall| {
@@ -2376,7 +2431,9 @@ async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_mani
         expected.plugin_hash.clone_from(&old_install.hash);
         expected.plugin_release = old_install.release;
         expected.capabilities.retain(|label| {
-            label != DETAIL_SOURCE && !PR_FILLS.iter().any(|fill| label == fill.source)
+            label != DETAIL_SOURCE
+                && label != REVIEW_SOURCE
+                && !PR_FILLS.iter().any(|fill| label == fill.source)
         });
         assert_eq!(previous, expected, "{panel}");
         assert_eq!(next.kind.is_none(), panel == "action-runs");
@@ -4641,4 +4698,1521 @@ fn cli_approvals_keep_replace_or_add_by_label_on_both_upgrades() {
             "cli[14].label repeats the label of cli[0]"
         );
     }
+}
+
+// Reviewers' comments (#488). Names and texts are invented.
+
+const PR_URL: &str = "https://github.com/acme/space-repo/pull/42";
+const NEEDS_REVIEW_SOURCE: &str = "Reviewers' comments need the new source github-pr-review: run combine plugin setup github on this host, or approve it in Plugins";
+const RETRY_PATCH: &str = "diff --git a/src/retry.rs b/src/retry.rs
+index abcd123..abcd124 100644
+--- a/src/retry.rs
++++ b/src/retry.rs
+@@ -38,5 +38,6 @@ fn wait
+ fn next(base: u32) -> u32 {
+-    let wait = base * 2;
++    let cap = 60;
++    let wait = base.saturating_mul(2);
+     // jitter
+     wait
+ }
+";
+const MOVED_PATCH: &str = "diff --git a/src/was.rs b/src/now.rs
+similarity index 100%
+rename from src/was.rs
+rename to src/now.rs
+";
+
+fn fixture_answer(text: &str) -> CliAnswer {
+    gh_json(REVIEW_SOURCE, &serde_json::from_str(text).unwrap())
+}
+
+fn shipped_threads() -> CliAnswer {
+    fixture_answer(include_str!("fixtures/github-reviews/threads.json"))
+}
+
+/// An open thread on line 1 of `path`, with `comments` comments of `body`.
+fn thread(id: u64, path: &str, comments: u64, body: &str) -> Value {
+    let comment = |n: u64| {
+        json!({
+            "id": format!("C_{id}_{n}"), "url": format!("{PR_URL}#discussion_r{id}{n}"),
+            "body": body, "createdAt": format_rfc3339_ms(NOW + 1_000 * (100 * id + n)),
+            "state": "SUBMITTED", "isMinimized": false, "author": {"login": "ada"},
+        })
+    };
+    let mut first = comment(0);
+    first["diffHunk"] = json!("@@ -0,0 +1 @@\n+new");
+    json!({
+        "id": format!("T_{id}"), "isResolved": false, "isOutdated": false, "subjectType": "LINE",
+        "path": path, "line": 1, "startLine": null, "originalLine": 1, "originalStartLine": null,
+        "diffSide": "RIGHT", "startDiffSide": null,
+        "first": {"totalCount": comments, "nodes": [first]},
+        "latest": {"nodes": (comments.saturating_sub(9)..comments).map(comment).collect::<Vec<_>>()},
+    })
+}
+
+fn threads_answer(total: u64, nodes: Vec<Value>) -> CliAnswer {
+    let threads = json!({"totalCount": total, "nodes": nodes});
+    review_answer(PR_URL, threads, json!({"totalCount": 0, "nodes": []}))
+}
+
+fn refused_review(code: CliErrorCode, message: &str) -> CliAnswer {
+    CliAnswer::refused(REVIEW_SOURCE, code, message.to_owned())
+}
+
+fn too_large() -> CliAnswer {
+    refused_review(
+        CliErrorCode::SourceFailed,
+        "github-pr-review: the command wrote more than 2000000 bytes; its output was refused",
+    )
+}
+
+impl Fixture {
+    async fn reviewed(
+        &self,
+        fill: PrFill,
+        cursor: Option<&str>,
+        answer: CliAnswer,
+        reviews: impl IntoIterator<Item = CliAnswer>,
+    ) -> (Executed, Option<LoaderViewVerdict>) {
+        self.sources.reviews.lock().unwrap().extend(reviews);
+        self.sources.review_calls.lock().unwrap().clear();
+        let order = self.pr_order(&SpaceId(SPACE.into()), fill);
+        let result = self.pr_reply(&order, cursor, Some(answer)).await;
+        self.sources.reviews.lock().unwrap().clear();
+        result
+    }
+
+    async fn reviewed_diff(
+        &self,
+        patch: &str,
+        reviews: impl IntoIterator<Item = CliAnswer>,
+    ) -> (Executed, Option<LoaderViewVerdict>) {
+        self.reviewed(DIFF, None, diff_answer(patch), reviews).await
+    }
+
+    fn review_calls(&self) -> Vec<Value> {
+        self.sources.review_calls.lock().unwrap().clone()
+    }
+}
+
+/// The records of a drawn result with one error from the review source.
+fn without_reviews<'a>(
+    observation: &'a (Executed, Option<LoaderViewVerdict>),
+    code: &str,
+    message: &str,
+) -> &'a [Value] {
+    let valid = observation.0.valid();
+    assert_eq!(observation.1, Some(LoaderViewVerdict::Passed));
+    assert_eq!(valid.outcome(), ResultOutcome::Partial);
+    assert_eq!(
+        valid.errors,
+        [json!({"source": REVIEW_SOURCE, "code": code, "message": message})]
+    );
+    assert!(valid.records.iter().all(|r| r.get("threads").is_none()));
+    &valid.records
+}
+
+fn thread_ids(record: &Value) -> Vec<&str> {
+    record["threads"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect()
+}
+
+fn item<'a>(record: &'a Value, id: &str) -> &'a Value {
+    let items = record["threads"]["items"].as_array().unwrap();
+    items.iter().find(|item| item["id"] == id).unwrap()
+}
+
+async fn shipped_diff() -> Vec<Value> {
+    let fixture = Fixture::new();
+    let patch = format!("{RETRY_PATCH}{MOVED_PATCH}");
+    let result = fixture.reviewed_diff(&patch, [shipped_threads()]).await;
+    assert_eq!(
+        fixture.review_calls(),
+        [
+            json!({"owner": "owner=acme", "name": "name=space-repo", "number": "number=42",
+            "threads": "threads=100", "reviews": "reviews=0"})
+        ]
+    );
+    passed(&result).records.clone()
+}
+
+#[tokio::test]
+async fn review_threads_are_on_their_file() {
+    let records = shipped_diff().await;
+    let retry = &records[0];
+    assert_eq!(retry["path"], "src/retry.rs");
+    assert_eq!(retry["patch"], RETRY_PATCH);
+    // Oldest first, not in the order of the answer.
+    assert_eq!(
+        thread_ids(retry),
+        [
+            "T_line",
+            "T_range",
+            "T_crossed",
+            "T_old",
+            "T_outdated",
+            "T_file"
+        ]
+    );
+    assert_eq!(retry["threads"]["total"], 6);
+    assert_eq!(retry["threads"]["all"], json!({"total": 8, "loaded": 8}));
+    let comment = |author, at, n, body| {
+        json!({"author": author, "created_at": at, "url": format!("{PR_URL}#discussion_r{n}"),
+            "body_markdown": body, "cut": false, "hidden": false})
+    };
+    assert_eq!(
+        *item(retry, "T_line"),
+        json!({
+            "id": "T_line", "url": format!("{PR_URL}#discussion_r2"), "side": "new",
+            "start": 40, "end": 40,
+            "was": {"start": 40, "end": 40, "lines": [
+                {"text": "    let wait = base.saturating_mul(2);", "changed": true, "cut": false}
+            ]},
+            "resolved": false, "outdated": false, "comments_total": 2,
+            "comments": [
+                comment("ada", "2026-12-01T10:00:00Z", 2, "This still overflows. Clamp it to the `cap`?"),
+                comment("bo", "2026-12-03T10:00:00Z", 3, "Agreed, and a test please."),
+            ],
+        })
+    );
+    let old = item(retry, "T_old");
+    assert_eq!(old["side"], "old");
+    assert_eq!(old["resolved"], true);
+    assert_eq!(
+        old["was"],
+        json!({"start": 39, "end": 39, "lines": [
+            {"text": "    let wait = base * 2;", "changed": true, "cut": false}
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn a_range_keeps_its_end() {
+    let records = shipped_diff().await;
+    let lines = json!([
+        {"text": "    let cap = 60;", "changed": true, "cut": false},
+        {"text": "    let wait = base.saturating_mul(2);", "changed": true, "cut": false},
+        {"text": "    // jitter", "changed": false, "cut": false},
+    ]);
+    let was = json!({"start": 39, "end": 41, "lines": lines});
+    let range = item(&records[0], "T_range");
+    assert_eq!((&range["start"], &range["end"]), (&json!(39), &json!(41)));
+    assert_eq!(range["was"], was);
+    // From the old side to the new one: only the end is a line of the thread's side.
+    let crossed = item(&records[0], "T_crossed");
+    assert!(crossed.get("start").is_none());
+    assert_eq!(crossed["end"], 41);
+    assert_eq!(crossed["was"], was);
+
+    // A long range keeps its last 20 lines, and the numbers are those of the lines kept.
+    let fixture = Fixture::new();
+    let mut long = thread(1, "file", 1, "All of this?");
+    let hunk: String = (1..=30).map(|n| format!("\n+line {n}")).collect();
+    long["first"]["nodes"][0]["diffHunk"] = json!(format!("@@ -0,0 +1,30 @@{hunk}"));
+    for (name, line) in [("startLine", 3), ("originalStartLine", 3)] {
+        long[name] = json!(line);
+    }
+    for name in ["line", "originalLine"] {
+        long[name] = json!(30);
+    }
+    long["startDiffSide"] = json!("RIGHT");
+    let mut wide = long.clone();
+    wide["id"] = json!("T_2");
+    let hunk: String = (1..=30)
+        .map(|_| format!("\n+{}", "é".repeat(300)))
+        .collect();
+    wide["first"]["nodes"][0]["diffHunk"] = json!(format!("@@ -0,0 +1,30 @@{hunk}"));
+    let answer = threads_answer(2, vec![long, wide]);
+    let result = fixture
+        .reviewed_diff(&added_diff("file", "new"), [answer])
+        .await;
+    let record = &passed(&result).records[0];
+    let was = &item(record, "T_1")["was"];
+    assert_eq!((&was["start"], &was["end"]), (&json!(11), &json!(30)));
+    assert_eq!(was["lines"].as_array().unwrap().len(), 20);
+    assert_eq!(was["lines"][0]["text"], "line 11");
+    assert_eq!(was["lines"][19]["text"], "line 30");
+    let was = &item(record, "T_2")["was"];
+    assert_eq!((&was["start"], &was["end"]), (&json!(26), &json!(30)));
+    assert_eq!(
+        was["lines"][0],
+        json!({"text": "é".repeat(200), "changed": true, "cut": true})
+    );
+}
+
+#[tokio::test]
+async fn an_outdated_thread_keeps_its_quote() {
+    let records = shipped_diff().await;
+    let outdated = item(&records[0], "T_outdated");
+    assert_eq!(outdated["outdated"], true);
+    assert!(outdated.get("start").is_none() && outdated.get("end").is_none());
+    assert_eq!(
+        outdated["was"],
+        json!({"start": 10, "end": 11, "lines": [
+            {"text": "use b;", "changed": true, "cut": false},
+            {"text": "use c;", "changed": true, "cut": false},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn a_file_thread_has_no_lines() {
+    let records = shipped_diff().await;
+    let file = item(&records[0], "T_file");
+    for name in ["start", "end", "was"] {
+        assert!(file.get(name).is_none(), "{name}");
+    }
+    assert_eq!(file["side"], "new");
+    assert_eq!(file["comments"][0]["body_markdown"], "Split this file?");
+}
+
+#[tokio::test]
+async fn threads_of_absent_files_come_last() {
+    let records = shipped_diff().await;
+    assert_eq!(records.len(), 3);
+    // The thread on the old name is on the renamed file.
+    assert_eq!(records[1]["path"], "src/now.rs");
+    assert_eq!(thread_ids(&records[1]), ["T_moved"]);
+    assert!(records[1]["threads"].get("all").is_none());
+    let mut gone = records[2].clone();
+    let threads = gone.as_object_mut().unwrap().remove("threads").unwrap();
+    assert_eq!(
+        gone,
+        json!({"path": "docs/gone.md", "status": "Modified", "binary": false, "additions": 0,
+            "deletions": 0, "patch": "", "truncated": false})
+    );
+    assert_eq!(threads["total"], 1);
+    assert_eq!(threads["items"][0]["id"], "T_gone");
+}
+
+/// Files of which five make a page a little too large.
+fn five_files() -> Vec<String> {
+    (0..5)
+        .map(|n| added_diff(&format!("f-{n}"), &"x".repeat(196_300)))
+        .collect()
+}
+
+#[tokio::test]
+async fn later_pages_carry_their_threads() {
+    let fixture = Fixture::new();
+    let patch = five_files().concat() + &added_diff("last", "new");
+    let nodes = || {
+        [(1, "f-0"), (2, "f-1"), (3, "f-4"), (4, "last"), (5, "gone")]
+            .map(|(id, path)| thread(id, path, 1, &"é".repeat(1_900)))
+            .to_vec()
+    };
+    let mut cursor: Option<String> = None;
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    loop {
+        let answers = [threads_answer(5, nodes())];
+        let result = fixture
+            .reviewed(DIFF, cursor.as_deref(), diff_answer(&patch), answers)
+            .await;
+        let valid = passed(&result);
+        pages += 1;
+        assert!(result.0.envelope().to_string().len() <= RESULT_MAX_BYTES);
+        for (at, record) in valid.records.iter().enumerate() {
+            seen.push((
+                record["path"].as_str().unwrap().to_owned(),
+                thread_ids(record).join(","),
+            ));
+            let all = record["threads"].get("all").cloned();
+            let expected = (at == 0).then(|| json!({"total": 5, "loaded": 5}));
+            assert_eq!(all, expected);
+        }
+        let next = valid.page.as_ref().unwrap()["next_cursor"].clone();
+        let Some(next) = next.as_str() else { break };
+        cursor = Some(next.to_owned());
+    }
+    assert_eq!(pages, 2);
+    let expected = [
+        ("f-0", "T_1"),
+        ("f-1", "T_2"),
+        ("f-2", ""),
+        ("f-3", ""),
+        ("f-4", "T_3"),
+        ("last", "T_4"),
+        ("gone", "T_5"),
+    ];
+    assert_eq!(
+        seen,
+        expected.map(|(path, ids)| (path.to_owned(), ids.to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn totals_count_what_was_left_out() {
+    let fixture = Fixture::new();
+    let mut nodes: Vec<_> = (0..100).map(|n| thread(n, "file", 1, "Why?")).collect();
+    nodes[7] = thread(7, "file", 23, "Reply");
+    let result = fixture
+        .reviewed_diff(&added_diff("file", "new"), [threads_answer(214, nodes)])
+        .await;
+    let threads = &passed(&result).records[0]["threads"];
+    assert_eq!(threads["all"], json!({"total": 214, "loaded": 100}));
+    assert_eq!(threads["total"], 100);
+    let long = item(&passed(&result).records[0], "T_7");
+    assert_eq!(long["comments_total"], 23);
+    let comments = long["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 10);
+    assert_eq!(
+        comments[0]["url"],
+        format!("{PR_URL}#discussion_r70").as_str()
+    );
+    for (at, comment) in comments[1..].iter().enumerate() {
+        assert_eq!(
+            comment["url"],
+            format!("{PR_URL}#discussion_r7{}", at + 14).as_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn threads_never_shorten_a_patch() {
+    let fixture = Fixture::new();
+    let patch = added_diff("file", &"x".repeat(196_300));
+    let body = "é\"".repeat(2_000);
+    let resolved = |id| {
+        let mut thread = thread(id, "file", 5, &body);
+        thread["isResolved"] = json!(true);
+        thread
+    };
+    let run = async |nodes: Vec<Value>| {
+        let answer = threads_answer(nodes.len() as u64, nodes);
+        let result = fixture.reviewed_diff(&patch, [answer]).await;
+        let record = passed(&result).records[0].clone();
+        assert_eq!(record["patch"], patch.as_str());
+        assert_eq!(record["truncated"], false);
+        assert!(record["threads"].to_string().len() <= 60_000);
+        assert!(record.to_string().len() <= 262_144);
+        record
+    };
+
+    // Each body is cut at 4,000 bytes. Two threads of five comments fit, a third doesn't.
+    let record = run(vec![thread(1, "file", 5, &body), resolved(2)]).await;
+    assert_eq!(thread_ids(&record), ["T_1", "T_2"]);
+    let comment = &item(&record, "T_1")["comments"][0];
+    assert_eq!(comment["cut"], true);
+    let kept = comment["body_markdown"].as_str().unwrap();
+    assert!(body.starts_with(kept) && kept.len() + kept.matches('"').count() == 4_000);
+
+    // First the oldest resolved threads lose their replies.
+    let record = run(vec![
+        resolved(1),
+        thread(2, "file", 5, &body),
+        resolved(3),
+        thread(4, "file", 5, &body),
+    ])
+    .await;
+    assert_eq!(thread_ids(&record), ["T_1", "T_2", "T_3", "T_4"]);
+    let counts = |record: &Value, id: &str| {
+        let thread = item(record, id);
+        (
+            thread["comments"].as_array().unwrap().len(),
+            thread["comments_total"].as_u64().unwrap(),
+        )
+    };
+    assert_eq!(counts(&record, "T_1"), (1, 5));
+    assert_eq!(counts(&record, "T_3"), (1, 5));
+    assert_eq!(counts(&record, "T_2"), (5, 5));
+
+    // Then whole threads go: every resolved one before the oldest open one.
+    let mut nodes: Vec<_> = (1..=4).map(|id| thread(id, "file", 5, &body)).collect();
+    nodes.extend([resolved(5), resolved(6)]);
+    let record = run(nodes).await;
+    assert_eq!(thread_ids(&record), ["T_3", "T_4"]);
+    assert_eq!(record["threads"]["total"], 6);
+    assert_eq!(record["threads"]["all"], json!({"total": 6, "loaded": 6}));
+}
+
+#[tokio::test]
+async fn extra_threads_never_break_a_page() {
+    let fixture = Fixture::new();
+    let absent = |body: &str| {
+        let nodes = (0..100).map(|n| thread(n, &format!("gone-{n}"), 10, body));
+        threads_answer(100, nodes.collect())
+    };
+    let paths = |records: &[Value], prefix: &str| {
+        let path = |record: &Value| record["path"].as_str().unwrap().starts_with(prefix);
+        records.iter().filter(|record| path(record)).count()
+    };
+
+    // 1,000 files leave no room for another record.
+    let many: String = (0..1_000)
+        .map(|n| added_diff(&format!("file-{n}"), "new"))
+        .collect();
+    let result = fixture.reviewed_diff(&many, [absent("Why?")]).await;
+    let valid = passed(&result);
+    assert_eq!(paths(&valid.records, "file-"), 1_000);
+    assert_eq!(valid.records.len(), 1_000);
+    assert_diff_offer(&result.0, None);
+    assert_eq!(
+        valid.records[0]["threads"],
+        json!({"items": [], "total": 0, "all": {"total": 100, "loaded": 100}})
+    );
+
+    // A nearly full last page takes as many as fit, and still ends the diff.
+    let four = five_files()[..4].concat();
+    let result = fixture
+        .reviewed_diff(&four, [absent(&"y".repeat(3_000))])
+        .await;
+    let valid = passed(&result);
+    assert_eq!(paths(&valid.records, "f-"), 4);
+    let extra = paths(&valid.records, "gone-");
+    assert!((1..100).contains(&extra), "{extra}");
+    assert!(result.0.envelope().to_string().len() <= RESULT_MAX_BYTES);
+    assert_diff_offer(&result.0, None);
+
+    // A full page: its own threads push its last file to the next one, and none is lost.
+    let page: Vec<_> = five_files()[..4]
+        .iter()
+        .cloned()
+        .chain([added_diff("f-4", &"x".repeat(194_000))])
+        .collect();
+    let answer = || {
+        let nodes = (0..5).map(|n| thread(n, &format!("f-{n}"), 5, &"z".repeat(3_000)));
+        threads_answer(5, nodes.collect())
+    };
+    let result = fixture.reviewed_diff(&page.concat(), [answer()]).await;
+    assert_eq!(passed(&result).records.len(), 4);
+    let cursor = diff_cursor(&page.concat(), 4);
+    assert_diff_offer(&result.0, Some(&cursor));
+    let result = fixture
+        .reviewed(DIFF, Some(&cursor), diff_answer(&page.concat()), [answer()])
+        .await;
+    let records = &passed(&result).records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["patch"], page[4].as_str());
+    assert_eq!(thread_ids(&records[0]), ["T_4"]);
+
+    // The same on a later page: the cursor counts the files of the pages before it.
+    let two: String = ["a", "b"]
+        .iter()
+        .flat_map(|name| (0..5).map(move |n| (name, n)))
+        .map(|(name, n)| added_diff(&format!("{name}-{n}"), &"x".repeat(194_000)))
+        .collect();
+    let answer = || {
+        let nodes = (0..5).map(|n| thread(n, &format!("b-{n}"), 10, &"z".repeat(4_000)));
+        threads_answer(5, nodes.collect())
+    };
+    let mut cursor = None;
+    for (files, next) in [(5, Some(5)), (4, Some(9)), (1, None)] {
+        let result = fixture
+            .reviewed(DIFF, cursor.as_deref(), diff_answer(&two), [answer()])
+            .await;
+        assert_eq!(passed(&result).records.len(), files);
+        cursor = next.map(|index| diff_cursor(&two, index));
+        assert_diff_offer(&result.0, cursor.as_deref());
+    }
+
+    // An error takes room too.
+    let result = fixture
+        .reviewed_diff(&page.concat(), [CliAnswer::denied()])
+        .await;
+    let records = without_reviews(&result, "source_failed", NEEDS_REVIEW_SOURCE);
+    assert!(result.0.envelope().to_string().len() <= RESULT_MAX_BYTES);
+    assert!(records.len() >= 4);
+
+    // Two paths of 4,096 bytes beside a full patch.
+    let (old, new) = ("a".repeat(4_096), "b".repeat(4_096));
+    let renamed = format!(
+        "diff --git a/{old} b/{new}\nsimilarity index 50%\nrename from {old}\nrename to {new}\nindex abcd123..abcd124 100644\n--- a/{old}\n+++ b/{new}\n@@ -0,0 +1 @@\n+{}\n",
+        "x".repeat(200_000)
+    );
+    let nodes = (0..100).map(|n| thread(n, &old, 10, &"w".repeat(4_000)));
+    let result = fixture
+        .reviewed_diff(&renamed, [threads_answer(100, nodes.collect())])
+        .await;
+    let record = &passed(&result).records[0];
+    assert_eq!(record["truncated"], true);
+    assert_clipped_prefix(&renamed, &record["patch"], 196_608);
+    assert!(record.to_string().len() <= 262_144);
+    assert_eq!(record["threads"]["total"], 100);
+    assert!(!thread_ids(record).is_empty());
+}
+
+#[tokio::test]
+async fn people_and_states_are_mapped() {
+    let fixture = Fixture::new();
+    let mut hidden = thread(1, "file", 3, "Secret words");
+    hidden["latest"]["nodes"][1]["isMinimized"] = json!(true);
+    hidden["latest"]["nodes"][2]["author"] = Value::Null;
+    let mut mine = thread(2, "file", 1, "Not sent");
+    mine["first"]["nodes"][0]["state"] = json!("PENDING");
+    mine["latest"]["nodes"][0]["state"] = json!("PENDING");
+    let mut mixed = thread(3, "file", 2, "Sent");
+    mixed["latest"]["nodes"][1]["state"] = json!("PENDING");
+    mixed["latest"]["nodes"][1]["body"] = json!("Not sent");
+    let answer = threads_answer(3, vec![hidden, mine, mixed]);
+    let result = fixture
+        .reviewed_diff(&added_diff("file", "new"), [answer])
+        .await;
+    let record = &passed(&result).records[0];
+    assert_eq!(thread_ids(record), ["T_1", "T_3"]);
+    assert_eq!(record["threads"]["all"], json!({"total": 2, "loaded": 2}));
+    assert!(!record.to_string().contains("Not sent"));
+    let comments = &item(record, "T_1")["comments"];
+    assert_eq!(comments[1]["hidden"], true);
+    assert_eq!(comments[1]["body_markdown"], "");
+    assert_eq!(comments[2]["author"], "ghost");
+    assert_eq!(comments[2]["body_markdown"], "Secret words");
+    assert_eq!(item(record, "T_3")["comments_total"], 1);
+}
+
+#[tokio::test]
+async fn an_unapproved_review_source_leaves_the_diff() {
+    let fixture = Fixture::new();
+    let patch = added_diff("file", "new");
+    let result = fixture.reviewed_diff(&patch, [CliAnswer::denied()]).await;
+    let records = without_reviews(&result, "source_failed", NEEDS_REVIEW_SOURCE);
+    assert_eq!(
+        records,
+        [diff_record("file", "Added", &patch, false, [1, 0])]
+    );
+    assert_diff_offer(&result.0, None);
+    assert_eq!(fixture.review_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_review_source_leaves_the_diff() {
+    let fixture = Fixture::new();
+    let patch = added_diff("file", "new");
+    let backoff = || refused_review(CliErrorCode::RateLimited, "a backoff");
+    let malformed = gh_json(REVIEW_SOURCE, &json!({"data": {"repository": null}}));
+    let bad = |change: fn(&mut Value)| {
+        let mut node = thread(1, "file", 1, "Why?");
+        change(&mut node);
+        threads_answer(1, vec![node])
+    };
+    let unusable = "Reviewers' comments: gh api graphql returned unusable data.";
+    for (answers, code, message) in [
+        (
+            vec![refused_review(CliErrorCode::SourceTimeout, "a timeout")],
+            "source_timeout",
+            "Reviewers' comments: gh didn't answer in time",
+        ),
+        (
+            vec![backoff(), backoff()],
+            "rate_limited",
+            "Reviewers' comments: gh is waiting out its backoff",
+        ),
+        (
+            vec![refused_review(
+                CliErrorCode::SourceFailed,
+                "github-pr-review: the command exited with status 4",
+            )],
+            "auth_required",
+            "Reviewers' comments: gh isn't signed in to GitHub on this host: run gh auth login",
+        ),
+        (
+            vec![refused_review(
+                CliErrorCode::SourceFailed,
+                "github-pr-review: the command exited with status 1",
+            )],
+            "source_failed",
+            "Reviewers' comments: github-pr-review: the command exited with status 1",
+        ),
+        (vec![malformed], "source_failed", unusable),
+        // One value the daemon would refuse costs the threads, not the result.
+        (
+            vec![bad(|node| {
+                node["first"]["nodes"][0]["createdAt"] = json!("yesterday")
+            })],
+            "source_failed",
+            unusable,
+        ),
+        (
+            vec![bad(|node| {
+                node["first"]["nodes"][0]["url"] = json!("http://example.com/1")
+            })],
+            "source_failed",
+            unusable,
+        ),
+        (
+            vec![bad(|node| {
+                node["first"]["nodes"][0]["url"] = json!(format!("{PR_URL}#discussion_%ZZ"))
+            })],
+            "source_failed",
+            unusable,
+        ),
+        (
+            vec![bad(|node| {
+                node["first"]["nodes"][0]["createdAt"] = json!("2026-02-30T00:00:00Z")
+            })],
+            "source_failed",
+            unusable,
+        ),
+        (
+            vec![bad(|node| node["id"] = json!(""))],
+            "source_failed",
+            unusable,
+        ),
+    ] {
+        let result = fixture.reviewed_diff(&patch, answers).await;
+        let records = without_reviews(&result, code, message);
+        assert_eq!(
+            records,
+            [diff_record("file", "Added", &patch, false, [1, 0])]
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_threads_never_cost_the_diff() {
+    let late = "Reviewers' comments: gh didn't answer in time";
+    let patch = added_diff("file", "new");
+    // A patch that took over 5 s: the threads aren't asked for. This also shows that the clock a
+    // loader reads moves while it waits.
+    let slow_patch = async {
+        let fixture = Fixture::new();
+        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(5_100);
+        let result = fixture.reviewed_diff(&patch, [shipped_threads()]).await;
+        without_reviews(&result, "source_timeout", late);
+        assert!(fixture.review_calls().is_empty());
+    };
+    // Both slow: the patch just in time, then threads that use up their own 4 s.
+    let both_slow = async {
+        let fixture = Fixture::new();
+        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(4_500);
+        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(4_000);
+        let timeout = refused_review(CliErrorCode::SourceTimeout, "a timeout");
+        let result = fixture.reviewed_diff(&patch, [timeout]).await;
+        without_reviews(&result, "source_timeout", late);
+        assert_eq!(fixture.review_calls().len(), 1);
+    };
+    // A too large answer that came late isn't asked for again.
+    let late_retry = async {
+        let fixture = Fixture::new();
+        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(2_600);
+        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(2_600);
+        let result = fixture.reviewed_diff(&patch, [too_large()]).await;
+        without_reviews(
+            &result,
+            "source_failed",
+            "Reviewers' comments: github-pr-review: the command wrote more than 2000000 bytes; its output was refused",
+        );
+        assert_eq!(fixture.review_calls().len(), 1);
+    };
+    // Large threads that arrive late are left out: attaching them could take the rest of the run.
+    let page = five_files()[..4].concat() + &added_diff("f-4", &"x".repeat(194_000));
+    let nodes = || {
+        let nodes = (0..100).map(|n| thread(n, &format!("f-{}", n % 5), 10, &"y".repeat(1_500)));
+        nodes.collect::<Vec<_>>()
+    };
+    let late_answer = async {
+        let fixture = Fixture::new();
+        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(3_500);
+        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(3_900);
+        let answer = threads_answer(100, nodes());
+        let result = fixture.reviewed_diff(&page, [answer]).await;
+        assert!(without_reviews(&result, "source_timeout", late).len() >= 4);
+    };
+    // Just in time, they are attached or not, but never at the diff's cost.
+    let barely = async {
+        let fixture = Fixture::new();
+        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(3_000);
+        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(3_300);
+        let answer = threads_answer(100, nodes());
+        let result = fixture.reviewed_diff(&page, [answer]).await;
+        assert!(result.0.valid().records.len() >= 4);
+        assert_eq!(result.1, Some(LoaderViewVerdict::Passed));
+    };
+    let detail = || gh_json(PR_DETAIL.source, &pr_export("acme/space-repo"));
+    let slow_detail = async {
+        let fixture = Fixture::new();
+        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(5_100);
+        let result = fixture.reviewed(PR_DETAIL, None, detail(), []).await;
+        without_reviews(&result, "source_timeout", late);
+        assert!(fixture.review_calls().is_empty());
+    };
+    let late_reviews = async {
+        let fixture = Fixture::new();
+        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(3_500);
+        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(3_900);
+        let answer = fixture_answer(include_str!("fixtures/github-reviews/reviews.json"));
+        let result = fixture.reviewed(PR_DETAIL, None, detail(), [answer]).await;
+        without_reviews(&result, "source_timeout", late);
+    };
+    tokio::join!(
+        slow_patch,
+        both_slow,
+        late_retry,
+        late_answer,
+        barely,
+        slow_detail,
+        late_reviews
+    );
+}
+
+#[tokio::test]
+async fn a_patch_of_control_characters_fits_the_heap() {
+    // Each is six bytes in the JSON the daemon hands over, 12 MB in all.
+    let patch = added_diff("file", &format!("Ω{}", "\u{1}".repeat(1_990_000)));
+    let (result, _) = Fixture::new()
+        .reviewed_diff(&patch, [threads_answer(0, Vec::new())])
+        .await;
+    assert_eq!(result.valid().records[0]["truncated"], true);
+}
+
+#[tokio::test]
+async fn a_huge_discussion_never_costs_the_diff() {
+    let fixture = Fixture::new();
+    // One character outside Latin-1 makes QuickJS store two bytes for every one.
+    let wide = "Ω";
+    let one = added_diff("file", &format!("{wide}{}", "x".repeat(1_990_000)));
+    let many: String = (0..200)
+        .map(|n| {
+            added_diff(
+                &format!("file-{n}"),
+                &format!("{wide}{}", "x".repeat(9_800)),
+            )
+        })
+        .collect();
+    let answers = [
+        // Long hunks, long bodies, and escapes, which take more room once parsed.
+        (0..100)
+            .map(|n| {
+                let mut node = thread(n, "file", 1, "Why?");
+                node["first"]["nodes"][0]["diffHunk"] = json!(format!(
+                    "@@ -0,0 +1 @@\n{}\n+new",
+                    "+abcdefg\n".repeat(1_900) + wide
+                ));
+                node
+            })
+            .collect::<Vec<_>>(),
+        (0..100)
+            .map(|n| {
+                thread(
+                    n,
+                    &format!("file-{n}"),
+                    10,
+                    &format!("{wide}{}", "y".repeat(1_500)),
+                )
+            })
+            .collect(),
+        vec![thread(
+            1,
+            "file",
+            0,
+            &format!("{wide}{}", "z".repeat(1_900_000)),
+        )],
+    ];
+    for patch in [&one, &many] {
+        assert!(
+            (1_900_000..2_000_000).contains(&patch.len()),
+            "{}",
+            patch.len()
+        );
+        for nodes in &answers {
+            let answer = threads_answer(100, nodes.clone());
+            let CliAnswer {
+                result: Ok(CliValue::Json(text)),
+                ..
+            } = &answer
+            else {
+                unreachable!()
+            };
+            assert!(
+                (1_600_000..2_000_000).contains(&text.len()),
+                "{}",
+                text.len()
+            );
+            let result = fixture.reviewed_diff(patch, [answer]).await;
+            let valid = result.0.valid();
+            assert_eq!(result.1, Some(LoaderViewVerdict::Passed));
+            assert!(!valid.records.is_empty());
+            assert!(patch.starts_with(valid.records[0]["patch"].as_str().unwrap()));
+            // Running out of memory can't be caught, so it must not happen at all.
+            assert!(valid.records[0].get("threads").is_some());
+            assert!(valid.errors.is_empty(), "{:?}", valid.errors);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_patch_asks_for_no_threads() {
+    let fixture = Fixture::new();
+    let result = fixture
+        .reviewed(DIFF, None, CliAnswer::denied(), [shipped_threads()])
+        .await;
+    assert_failure(&result.0, RunErrorCode::NotApproved);
+    assert!(fixture.review_calls().is_empty());
+    let failed = CliAnswer::refused(DIFF.source, CliErrorCode::SourceTimeout, "late".into());
+    let result = fixture
+        .reviewed(DIFF, None, failed, [shipped_threads()])
+        .await;
+    assert_pr_error(&result, DIFF, "source_timeout", "gh didn't answer in time");
+    assert!(fixture.review_calls().is_empty());
+    for (patch, message) in [("not a patch\n", Some(BAD_DIFF)), ("", None)] {
+        let result = fixture.reviewed_diff(patch, [shipped_threads()]).await;
+        match message {
+            Some(message) => assert_pr_error(&result, DIFF, "source_failed", message),
+            None => assert!(passed(&result).records.is_empty()),
+        }
+        assert!(fixture.review_calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_huge_discussion_is_asked_for_again_smaller() {
+    let fixture = Fixture::new();
+    // The second run finds the large request backing off after the first one's refusal.
+    let backoff = refused_review(CliErrorCode::RateLimited, "a backoff");
+    for first in [too_large(), backoff] {
+        let nodes = (0..30).map(|n| thread(n, "file", 1, "Why?")).collect();
+        let answers = [first, threads_answer(214, nodes)];
+        let result = fixture
+            .reviewed_diff(&added_diff("file", "new"), answers)
+            .await;
+        let threads = &passed(&result).records[0]["threads"];
+        assert_eq!(threads["all"], json!({"total": 214, "loaded": 30}));
+        let asked: Vec<_> = fixture
+            .review_calls()
+            .iter()
+            .map(|slots| slots["threads"].clone())
+            .collect();
+        assert_eq!(asked, ["threads=100", "threads=30"]);
+    }
+    let result = fixture
+        .reviewed_diff(&added_diff("file", "new"), [too_large(), too_large()])
+        .await;
+    without_reviews(
+        &result,
+        "source_failed",
+        "Reviewers' comments: github-pr-review: the command wrote more than 2000000 bytes; its output was refused",
+    );
+    assert_eq!(fixture.review_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn another_pull_requests_threads_are_refused() {
+    let fixture = Fixture::new();
+    let none = json!({"totalCount": 0, "nodes": []});
+    for url in [
+        "https://github.com/acme/space-repo/pull/43",
+        "https://github.com/acme/other/pull/42",
+        "https://github.example/acme/space-repo/pull/42",
+    ] {
+        let threads = json!({"totalCount": 1, "nodes": [thread(1, "file", 1, "Why?")]});
+        let answer = || review_answer(url, threads.clone(), none.clone());
+        let message = "Reviewers' comments: gh api graphql returned unusable data.";
+        let result = fixture
+            .reviewed_diff(&added_diff("file", "new"), [answer()])
+            .await;
+        without_reviews(&result, "source_failed", message);
+        let detail = gh_json(PR_DETAIL.source, &pr_export("acme/space-repo"));
+        let result = fixture.reviewed(PR_DETAIL, None, detail, [answer()]).await;
+        without_reviews(&result, "source_failed", message);
+    }
+}
+
+#[test]
+fn the_review_slots_take_only_names() {
+    let settings = parse_host_settings(&readme_settings()).unwrap();
+    let entry = settings.entry(REVIEW_SOURCE).unwrap();
+    assert_eq!(entry.program, "/opt/homebrew/bin/gh");
+    assert_eq!(entry.output, Some(OutputFormat::Json));
+    assert_eq!((entry.timeout_ms, entry.ttl_ms), (Some(4000), Some(0)));
+    assert!(entry.env.is_empty() && entry.mode.is_none());
+    let query = entry
+        .args
+        .iter()
+        .find_map(|word| match word {
+            ArgWord::Literal(text) => text.strip_prefix("query="),
+            ArgWord::Slot(_) => None,
+        })
+        .unwrap();
+    // One read-only operation.
+    assert!(query.starts_with("query(") && !query.contains("mutation"));
+    let good = json!({"owner": "owner=123", "name": "name=.github", "number": "number=42",
+        "threads": "threads=100", "reviews": "reviews=0"});
+    let word = |text: &str| text.to_owned();
+    assert_eq!(
+        entry.resolve(Some(&good.to_string())).unwrap(),
+        [
+            word("api"),
+            word("graphql"),
+            word("--hostname"),
+            word("github.com"),
+            word("-f"),
+            format!("query={query}"),
+            // `-f` sends the value as text, also when it looks like a number.
+            word("-f"),
+            word("owner=123"),
+            word("-f"),
+            word("name=.github"),
+            word("-F"),
+            word("number=42"),
+            word("-F"),
+            word("threads=100"),
+            word("-F"),
+            word("reviews=0"),
+        ]
+    );
+    for (slot, bad) in [
+        ("owner", "owner=@file"),
+        ("owner", "owner=a b"),
+        ("owner", "owner="),
+        ("owner", "name=acme"),
+        ("owner", "acme"),
+        ("owner", "owner=a=b"),
+        ("name", "name=@file"),
+        ("name", "name=a b"),
+        ("name", "name=.."),
+        ("name", "name=a/b"),
+        ("name", "name=a\n"),
+        ("number", "number=0"),
+        ("number", "number=@1"),
+        ("number", "number=1 "),
+        ("threads", "threads=99"),
+        ("reviews", "reviews=100"),
+    ] {
+        let mut slots = good.clone();
+        slots[slot] = json!(bad);
+        assert!(entry.resolve(Some(&slots.to_string())).is_err(), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn reviews_are_in_the_details() {
+    let fixture = Fixture::new();
+    let detail = |data: &Value| gh_json(PR_DETAIL.source, data);
+    let export = pr_export("acme/space-repo");
+    let shipped = fixture_answer(include_str!("fixtures/github-reviews/reviews.json"));
+    let result = fixture
+        .reviewed(PR_DETAIL, None, detail(&export), [shipped])
+        .await;
+    assert_eq!(
+        fixture.review_calls(),
+        [
+            json!({"owner": "owner=acme", "name": "name=space-repo", "number": "number=42",
+            "threads": "threads=0", "reviews": "reviews=50"})
+        ]
+    );
+    let record = &passed(&result).records[0];
+    let review = |n: u32, author: &str, state: &str, body: &str| {
+        json!({"author": author, "state": state, "body_markdown": body,
+            "submitted_at": format!("2026-12-0{n}T10:00:00Z"),
+            "url": format!("{PR_URL}#pullrequestreview-{n}")})
+    };
+    assert_eq!(
+        record["reviews"],
+        json!([
+            review(1, "ada", "Commented", "A few questions."),
+            review(2, "bo", "Changes requested", "Please clamp it."),
+            review(4, "ghost", "Dismissed", "Out of date."),
+            review(5, "bo", "Approved", ""),
+        ])
+    );
+    assert!(record.get("reviews_total").is_none());
+
+    // Over 50, with long texts, beside a body and comments that fill the record.
+    let native = |n: u64, body: &str| {
+        json!({"state": "APPROVED", "body": body, "author": {"login": "ada"},
+            "submittedAt": format_rfc3339_ms(NOW + n * 1_000),
+            "url": format!("{PR_URL}#pullrequestreview-{n}"), "comments": {"totalCount": 0}})
+    };
+    let mut full = export;
+    full["body"] = json!("b".repeat(70_000));
+    full["comments"] = json!((0..20)
+        .map(|_| gh_comment("ada", DETAIL_UPDATED, &"c".repeat(16_000)))
+        .collect::<Vec<_>>());
+    let none = json!({"totalCount": 0, "nodes": []});
+    let run = async |nodes: Vec<Value>, total: u64| {
+        let reviews = json!({"totalCount": total, "nodes": nodes});
+        let answer = review_answer(PR_URL, none.clone(), reviews);
+        let result = fixture
+            .reviewed(PR_DETAIL, None, detail(&full), [answer])
+            .await;
+        let record = passed(&result).records[0].clone();
+        assert!(record.to_string().len() <= 262_144);
+        assert_eq!(record["body_markdown"].as_str().unwrap().len(), 65_536);
+        assert_eq!(record["comments_total"], 20);
+        assert!(!record["comments"].as_array().unwrap().is_empty());
+        record
+    };
+    let record = run((0..50).map(|n| native(n, "Fine.")).collect(), 63).await;
+    assert_eq!(record["reviews"].as_array().unwrap().len(), 50);
+    assert_eq!(record["reviews_total"], 63);
+    // More than were asked for: the latest 50 stay.
+    let record = run((0..51).map(|n| native(n, "Fine.")).collect(), 51).await;
+    assert_eq!(record["reviews"].as_array().unwrap().len(), 50);
+    assert_eq!(
+        record["reviews"][0]["url"],
+        format!("{PR_URL}#pullrequestreview-1").as_str()
+    );
+    assert_eq!(record["reviews_total"], 51);
+    let long = "é".repeat(10_000);
+    let record = run((0..6).map(|n| native(n, &long)).collect(), 6).await;
+    let reviews = record["reviews"].as_array().unwrap();
+    assert!(record["reviews"].to_string().len() <= 65_536);
+    // The latest stay, each cut at 16,384 bytes.
+    assert_eq!(reviews.len(), 3);
+    assert_eq!(record["reviews_total"], 6);
+    assert_eq!(
+        reviews[2]["url"],
+        format!("{PR_URL}#pullrequestreview-5").as_str()
+    );
+    assert_eq!(reviews[2]["body_markdown"], "é".repeat(8_192));
+}
+
+#[tokio::test]
+async fn details_survive_without_reviews() {
+    let fixture = Fixture::new();
+    let detail = || gh_json(PR_DETAIL.source, &pr_export("acme/space-repo"));
+    let whole = fixture.reviewed(PR_DETAIL, None, detail(), []).await;
+    let whole = &passed(&whole).records;
+    assert!(whole[0].get("reviews").is_none());
+    let none = json!({"totalCount": 0, "nodes": []});
+    let odd = |at: &str, url: &str| {
+        let review = json!({"state": "APPROVED", "body": "", "author": null, "submittedAt": at,
+            "url": url});
+        let reviews = json!({"totalCount": 1, "nodes": [review]});
+        (
+            review_answer(PR_URL, none.clone(), reviews),
+            "source_failed",
+            "Reviewers' comments: gh api graphql returned unusable data.",
+        )
+    };
+    for (answer, code, message) in [
+        (CliAnswer::denied(), "source_failed", NEEDS_REVIEW_SOURCE),
+        (
+            refused_review(CliErrorCode::SourceTimeout, "a timeout"),
+            "source_timeout",
+            "Reviewers' comments: gh didn't answer in time",
+        ),
+        (
+            too_large(),
+            "source_failed",
+            "Reviewers' comments: github-pr-review: the command wrote more than 2000000 bytes; its output was refused",
+        ),
+        odd("yesterday", PR_URL),
+        odd("2026-02-30T00:00:00Z", PR_URL),
+        odd(DETAIL_UPDATED, &format!("{PR_URL}#%ZZ")),
+    ] {
+        let result = fixture
+            .reviewed(PR_DETAIL, None, detail(), [answer])
+            .await;
+        assert_eq!(without_reviews(&result, code, message), whole.as_slice());
+    }
+    let result = fixture
+        .reviewed(PR_DETAIL, None, CliAnswer::denied(), [])
+        .await;
+    assert_failure(&result.0, RunErrorCode::NotApproved);
+    assert!(fixture.review_calls().is_empty());
+}
+
+#[tokio::test]
+async fn text_is_measured_as_the_daemon_measures_it() {
+    // A control character counts as six bytes, a line break and a tab too.
+    let fixture = Fixture::new();
+    let body = format!("{}\n", "x".repeat(22)).repeat(150);
+    let mut node = thread(1, "file", 1, &body);
+    let line = format!("{}{}", "\t".repeat(11), "x".repeat(360));
+    node["first"]["nodes"][0]["diffHunk"] = json!(format!("@@ -0,0 +1 @@\n+{line}"));
+    node["first"]["nodes"][0]["author"]["login"] = json!("a\t".repeat(50));
+    let result = fixture
+        .reviewed_diff(&added_diff("file", "new"), [threads_answer(1, vec![node])])
+        .await;
+    let item = &passed(&result).records[0]["threads"]["items"][0];
+    let comment = &item["comments"][0];
+    let kept = comment["body_markdown"].as_str().unwrap();
+    // 28 bytes a line: 142 lines and most of another.
+    assert_eq!(kept, &body[..142 * 23 + 22]);
+    assert_eq!(comment["cut"], true);
+    assert_eq!(comment["author"], "a\t".repeat(36) + "a");
+    let quoted = &item["was"]["lines"][0];
+    assert_eq!(quoted["text"], line[..11 + 334]);
+    assert_eq!(quoted["cut"], true);
+}
+
+#[tokio::test]
+async fn more_threads_than_asked_for_leave_the_diff() {
+    let fixture = Fixture::new();
+    let mut nodes: Vec<_> = (0..102).map(|n| thread(n, "file", 1, "Why?")).collect();
+    nodes[50]["isResolved"] = json!(true);
+    let result = fixture
+        .reviewed_diff(&added_diff("file", "new"), [threads_answer(102, nodes)])
+        .await;
+    let record = &passed(&result).records[0];
+    let ids = thread_ids(record);
+    assert_eq!(ids.len(), 100);
+    // The resolved one goes first, then the oldest.
+    assert!(!ids.contains(&"T_50") && !ids.contains(&"T_0") && ids.contains(&"T_1"));
+    assert_eq!(record["threads"]["total"], 102);
+}
+
+/// Repeatable random numbers (splitmix64).
+struct Dice {
+    state: u64,
+    /// How many values are odd: one in this many, or none.
+    odd: Option<u64>,
+}
+
+impl Dice {
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit
+    }
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len() as u64) as usize].clone()
+    }
+
+    /// A number near `limit` or a small one.
+    fn near(&mut self, limit: u64) -> u64 {
+        match self.below(3) {
+            0 => self.below(limit.min(12) + 1),
+            1 => self.below(limit + 1),
+            _ => (limit + self.below(7)).saturating_sub(3),
+        }
+    }
+
+    /// Text whose size as the daemon counts it is near `limit`: plain, odd or mixed characters.
+    fn text(&mut self, limit: u64) -> String {
+        const ODD: [char; 22] = [
+            '\0',
+            '\u{1}',
+            '\u{8}',
+            '\t',
+            '\n',
+            '\u{b}',
+            '\u{c}',
+            '\r',
+            '\u{1b}',
+            '\u{1f}',
+            '"',
+            '\\',
+            '\u{7f}',
+            '\u{85}',
+            'é',
+            '\u{200d}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{feff}',
+            '\u{fffd}',
+            '🙂',
+            '\u{10ffff}',
+        ];
+        let target = self.near(limit) as usize;
+        let plain = self.pick(&[0, 1, 2, 20, 200]);
+        let alphabet = [self.pick(&ODD), self.pick(&ODD), self.pick(&ODD)];
+        let mut text = String::new();
+        let mut size = 0;
+        while size < target {
+            let c = if self.below(plain + 1) == 0 {
+                self.pick(&alphabet)
+            } else {
+                self.pick(&['a', ' ', '`', '<', '/'])
+            };
+            size += match c {
+                '\0'..='\u{1f}' => 6,
+                '"' | '\\' => 2,
+                other => other.len_utf8(),
+            };
+            text.push(c);
+        }
+        text
+    }
+
+    /// A value the daemon takes, or now and then an odd one.
+    fn or_odd(&mut self, good: Value, bad: &[Value]) -> Value {
+        if self.odd.is_some_and(|n| self.one_in(n)) {
+            self.pick(bad)
+        } else {
+            good
+        }
+    }
+
+    fn url(&mut self) -> Value {
+        let tail = self.pick(&["", "#discussion_r1", "?q=%20a%2F", "#é", "/a[b]", "#a\"b"]);
+        let good = match self.below(20) {
+            0 => format!("{PR_URL}#{}", "u".repeat(4_000)),
+            _ => format!("{PR_URL}{tail}"),
+        };
+        let long = format!("{PR_URL}#{}", "u".repeat(4_096));
+        let bad = [
+            "",
+            "https://",
+            "http://example.com/",
+            "HTTPS://example.com/",
+            "javascript:alert(1)",
+            "https://github.com/%ZZ",
+            "https://github.com/#%2",
+            "https://999.999.999.999/",
+            "https://a b/",
+            "https://github.com/a\nb",
+            "https://github.com\\a",
+            "https://[::1/",
+            "https://-.xn--a/",
+            " https://github.com/",
+            "https://github.com:99999/",
+            &long,
+        ]
+        .map(|url| json!(url));
+        let bad = [&bad[..], &[Value::Null, json!(7)]].concat();
+        self.or_odd(json!(good), &bad)
+    }
+
+    fn time(&mut self) -> Value {
+        let good = match self.below(6) {
+            0 => json!("2024-02-29T23:59:59Z"),
+            1 => json!("2026-12-01T10:00:00.123456789Z"),
+            2 => json!("2026-12-01T10:00:00+14:00"),
+            _ => json!(format_rfc3339_ms(NOW - self.below(1 << 40))),
+        };
+        let bad = [
+            "",
+            "yesterday",
+            "2026-00-01T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2026-19-39T29:00:00Z",
+            "2026-12-01T24:00:00Z",
+            "2026-12-01T10:00:61Z",
+            "2026-12-01",
+            "2026-12-01T10:00:00",
+            "+12026-12-01T10:00:00Z",
+        ]
+        .map(|time| json!(time));
+        let bad = [&bad[..], &[Value::Null, json!(0)]].concat();
+        self.or_odd(good, &bad)
+    }
+
+    fn line(&mut self) -> Value {
+        let good = match self.below(6) {
+            0 => Value::Null,
+            1 => json!(9_007_199_254_740_991_u64 - self.below(3)),
+            _ => json!(1 + self.below(60)),
+        };
+        let bad = [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(1e300),
+            json!("3"),
+            json!(u64::MAX),
+        ];
+        self.or_odd(good, &bad)
+    }
+
+    fn author(&mut self, limit: u64) -> Value {
+        let good = match self.below(5) {
+            0 => Value::Null,
+            1 => json!({"login": ""}),
+            2 => json!({"login": self.text(limit)}),
+            _ => json!({"login": "ada"}),
+        };
+        self.or_odd(
+            good,
+            &[json!({}), json!([]), json!({"login": null}), json!("ada")],
+        )
+    }
+
+    fn hunk(&mut self) -> String {
+        let mut hunk = self
+            .pick(&["@@ -1,9 +1,9 @@ fn", "@@ -0,0 +1 @@", "@@ odd", ""])
+            .to_owned();
+        for _ in 0..self.near(20) {
+            hunk.push('\n');
+            hunk.push_str(self.pick(&["+", "-", " ", "\\ No newline", "", "?"]));
+            let limit = self.pick(&[8, 8, 8, 400]);
+            hunk.push_str(&self.text(limit).replace('\n', "\r"));
+        }
+        hunk
+    }
+
+    fn comment(&mut self, long: bool) -> Value {
+        let limit = if long { 4_000 } else { 40 };
+        json!({
+            "id": format!("C_{}", self.below(1 << 50)), "url": self.url(),
+            "body": self.text(limit), "createdAt": self.time(),
+            "state": self.pick(&["SUBMITTED", "SUBMITTED", "SUBMITTED", "SUBMITTED", "PENDING"]),
+            "isMinimized": self.one_in(8), "author": self.author(256),
+        })
+    }
+
+    fn thread(&mut self, path: &str, long: bool) -> Value {
+        let mut first = self.comment(long);
+        first["diffHunk"] = json!(self.hunk());
+        let latest: Vec<_> = (0..self.below(if long { 11 } else { 3 }))
+            .map(|_| self.comment(long))
+            .collect();
+        let side = |dice: &mut Self| dice.pick(&["LEFT", "RIGHT"]);
+        let id = match self.below(10) {
+            0 => json!("i".repeat(256)),
+            _ => json!(format!("T_{}", self.below(1 << 50))),
+        };
+        json!({
+            "id": self.or_odd(id, &[json!(""), Value::Null, json!("i".repeat(257))]),
+            "isResolved": self.one_in(3), "isOutdated": self.one_in(4),
+            "subjectType": self.pick(&["LINE", "LINE", "LINE", "FILE"]), "path": path,
+            "line": self.line(), "startLine": self.line(),
+            "originalLine": self.line(), "originalStartLine": self.line(),
+            "diffSide": side(self),
+            "startDiffSide": if self.one_in(2) { Value::Null } else { json!(side(self)) },
+            "first": {"totalCount": latest.len() as u64 + 1 + self.below(3), "nodes": [first]},
+            "latest": {"nodes": latest},
+        })
+    }
+
+    fn total(&mut self, count: usize) -> Value {
+        let good = json!(count as u64 + self.below(3));
+        self.or_odd(
+            good,
+            &[json!(-1), Value::Null, json!(0.5), json!(1e300), json!("1")],
+        )
+    }
+}
+
+/// The records are drawn with the reviewers' words, or, only when `odd`, with one error instead.
+/// Answers whether the words are there.
+fn survived(seed: u64, odd: bool, result: &(Executed, Option<LoaderViewVerdict>)) -> bool {
+    let RunReport::Valid(valid) = &result.0.report else {
+        panic!("seed {seed}: {:?}", result.0.report);
+    };
+    assert_eq!(result.1, Some(LoaderViewVerdict::Passed), "seed {seed}");
+    let unusable = json!([{"source": REVIEW_SOURCE, "code": "source_failed",
+        "message": "Reviewers' comments: gh api graphql returned unusable data."}]);
+    if valid.errors.is_empty() {
+        return true;
+    }
+    assert!(odd, "seed {seed}: {:?}", valid.errors);
+    assert_eq!(json!(valid.errors), unusable, "seed {seed}");
+    false
+}
+
+/// What reviewers and GitHub send is random here, through the shipped loaders and the daemon's
+/// own checks. `COMBINE_REVIEW_SEEDS=<first>..<end>` runs others than the suite's.
+#[tokio::test]
+async fn no_review_costs_the_diff_or_the_details() {
+    let seeds = std::env::var("COMBINE_REVIEW_SEEDS").unwrap_or_else(|_| "0..40".to_owned());
+    let (first, end) = seeds.split_once("..").unwrap();
+    let seeds = first.parse::<u64>().unwrap()..end.parse().unwrap();
+    let fixture = Fixture::new();
+    let small = [
+        added_diff("file", "new"),
+        added_diff("dir/other", "new"),
+        MOVED_PATCH.to_owned(),
+    ]
+    .concat();
+    let full = five_files()[..4].concat() + &added_diff("file", &"x".repeat(194_000));
+    let plain: Vec<Vec<Value>> = {
+        let mut plain = Vec::new();
+        for patch in [&small, &full] {
+            plain.push(
+                passed(&fixture.reviewed_diff(patch, []).await)
+                    .records
+                    .clone(),
+            );
+        }
+        plain
+    };
+    let none = json!({"totalCount": 0, "nodes": []});
+    let (mut clean, mut kept, mut lost) = (0, 0, 0);
+    for seed in seeds {
+        let mut dice = Dice {
+            state: seed,
+            odd: None,
+        };
+        dice.odd = dice.pick(&[None, None, Some(12), Some(300), Some(3_000)]);
+        let odd = dice.odd.is_some();
+        let long = dice.one_in(3);
+        let mut paths = vec![
+            "file".to_owned(),
+            "f-1".to_owned(),
+            "src/was.rs".to_owned(),
+            format!("gone/{}", dice.text(4_090)),
+            dice.text(20),
+        ];
+        paths.truncate(dice.pick(&[1, 5]));
+        let nodes: Vec<_> = (0..dice.near(100))
+            .map(|_| {
+                let path = dice.pick(&paths);
+                dice.thread(&path, long)
+            })
+            .collect();
+        let at = usize::from(dice.one_in(8));
+        let patch = [&small, &full][at];
+        let total = dice.total(nodes.len());
+        let threads = json!({"totalCount": total, "nodes": nodes});
+        let answer = review_answer(PR_URL, threads, none.clone());
+        let result = fixture.reviewed_diff(patch, [answer]).await;
+        let has_threads = survived(seed, odd, &result);
+        let valid = result.0.valid();
+        // The diff's own records are what they are without reviewers; a page may end sooner.
+        let own = valid.records.len().min(plain[at].len());
+        assert!(own > 0);
+        for (record, plain) in valid.records.iter().zip(&plain[at]) {
+            let mut record = record.clone();
+            record.as_object_mut().unwrap().remove("threads");
+            assert_eq!(&record, plain, "seed {seed}");
+        }
+        let next = &valid.page.as_ref().unwrap()["next_cursor"];
+        assert_eq!(own < plain[at].len(), next.is_string(), "seed {seed}");
+
+        let reviews: Vec<_> = (0..dice.near(50))
+            .map(|_| {
+                let limit = if long { 16_384 } else { 40 };
+                let state = json!(dice.pick(&[
+                    "APPROVED",
+                    "CHANGES_REQUESTED",
+                    "COMMENTED",
+                    "DISMISSED",
+                    "PENDING",
+                ]));
+                let state = dice.or_odd(state, &[json!("NEW"), json!("toString"), Value::Null]);
+                json!({"state": state, "body": dice.text(limit), "author": dice.author(4_096),
+                    "submittedAt": dice.time(), "url": dice.url()})
+            })
+            .collect();
+        let total = dice.total(reviews.len());
+        let reviews = json!({"totalCount": total, "nodes": reviews});
+        let mut export = pr_export("acme/space-repo");
+        if dice.one_in(4) {
+            export["body"] = json!(dice.text(65_536));
+            export["comments"] = json!((0..dice.near(100))
+                .map(|_| gh_comment("ada", DETAIL_UPDATED, &dice.text(4_000)))
+                .collect::<Vec<_>>());
+        }
+        let detail = || gh_json(PR_DETAIL.source, &export);
+        let whole = fixture.reviewed(PR_DETAIL, None, detail(), []).await;
+        let whole = &passed(&whole).records[0];
+        let answer = review_answer(PR_URL, none.clone(), reviews);
+        let result = fixture.reviewed(PR_DETAIL, None, detail(), [answer]).await;
+        let has_reviews = survived(seed, odd, &result);
+        let record = &result.0.valid().records[0];
+        for name in ["pull_request", "body_markdown"] {
+            assert_eq!(record[name], whole[name], "seed {seed}");
+        }
+        if !has_reviews {
+            assert_eq!(record, whole, "seed {seed}");
+        }
+        for has in [has_threads, has_reviews] {
+            match (odd, has) {
+                (false, _) => clean += 1,
+                (true, true) => kept += 1,
+                (true, false) => lost += 1,
+            }
+        }
+    }
+    println!("{clean} clean, {kept} odd ones kept, {lost} left out");
+    assert!(clean > 0 && kept > 0 && lost > 0);
 }

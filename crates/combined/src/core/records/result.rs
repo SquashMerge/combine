@@ -420,6 +420,18 @@ pub fn check_result_records(
     validate_records(schema, record_type, &value)
 }
 
+/// What the checks of a result's text and records find wrong first, in one line: for a loader
+/// that asks before it returns (`ctx.check`). An envelope's other members aren't looked at.
+pub fn result_problem(schema: &Schema, record_type: &str, text: &str) -> Option<String> {
+    let refused = result_value(text)
+        .and_then(|value| validate_records(schema, record_type, &value))
+        .err()?;
+    Some(match refused.index {
+        Some(index) => format!("/records/{index}{}: {}", refused.pointer, refused.summary),
+        None => refused.summary,
+    })
+}
+
 fn validate_records(
     schema: &Schema,
     record_type: &str,
@@ -839,16 +851,8 @@ fn own_envelope(registry: &RecordTypeRegistry) -> Result<&'static Schema, Invali
         .map_err(|_| root("the own record envelope could not be loaded".to_owned()))
 }
 
-/// [`check_result`] with the `as_of` a result gets when the loader names none: `default_ms`,
-/// the oldest source fetch or the finish. A loader's own `as_of` is still bounded by
-/// `finished_ms`.
-fn check_result_as_of<'a>(
-    registry: &RecordTypeRegistry,
-    declaration: Declaration<'_>,
-    text: &'a str,
-    finished_ms: u64,
-    default_ms: u64,
-) -> Result<CheckedResult<'a>, InvalidOutput> {
+/// The text of a result as JSON, within the size and depth every result has.
+fn result_value(text: &str) -> Result<Value, InvalidOutput> {
     if text.len() > RESULT_MAX_BYTES {
         return Err(root(format!(
             "the result is {} bytes of JSON; the limit is {RESULT_MAX_BYTES}",
@@ -860,9 +864,22 @@ fn check_result_as_of<'a>(
             "the result nests deeper than {RESULT_MAX_DEPTH} levels"
         )));
     }
-    let value: Value = serde_json::from_str(text).map_err(|_| {
+    serde_json::from_str(text).map_err(|_| {
         lone_surrogate(text).unwrap_or_else(|| root("the result isn't valid JSON".to_owned()))
-    })?;
+    })
+}
+
+/// [`check_result`] with the `as_of` a result gets when the loader names none: `default_ms`,
+/// the oldest source fetch or the finish. A loader's own `as_of` is still bounded by
+/// `finished_ms`.
+fn check_result_as_of<'a>(
+    registry: &RecordTypeRegistry,
+    declaration: Declaration<'_>,
+    text: &'a str,
+    finished_ms: u64,
+    default_ms: u64,
+) -> Result<CheckedResult<'a>, InvalidOutput> {
+    let value = result_value(text)?;
     let (declared, paged, paging_key, registry_descriptor) = match declaration {
         Declaration::Registry(descriptor) => (
             descriptor.record_type.name(),

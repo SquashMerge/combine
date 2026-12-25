@@ -64,6 +64,7 @@ fn summary(info: &TerminalInfo) -> TerminalSummary {
             kind: a.kind,
             progress: a.progress,
             msg: a.msg.clone(),
+            app: a.app.clone(),
             turn: DecimalU64(a.turn),
         }),
         subscribed: info.subscribed,
@@ -292,6 +293,7 @@ mod tests {
                 kind: Some(AgentKind::Permission),
                 progress: Some(40),
                 msg: Some("Allow Bash?".to_string()),
+                app: Some("claude".to_string()),
                 turn: DecimalU64(4),
             })
         );

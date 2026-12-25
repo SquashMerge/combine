@@ -186,7 +186,7 @@ fn a_loader_that_never_settles_or_spins_fails_within_its_caps_and_the_next_run_w
     assert_no_panel(&mut shim);
 }
 
-// AC1, AC2: no I/O globals, and ctx holds params, cli, mcp, event and events (run_loader refuses
+// AC1, AC2: no I/O globals, and ctx holds params, cli, mcp, event, events and check (run_loader refuses
 // ctx.mcp.call, but the key exists); an unapproved cli call fails the run.
 #[test]
 fn a_loader_sees_no_io_and_params_and_cli_through_the_shim() {
@@ -205,7 +205,7 @@ export default async function load(ctx) {
     assert_eq!(run.body["outcome"], "ok", "{}", run.body);
     assert_eq!(
         run.body["records"][0]["text"],
-        "undefined,undefined,undefined,undefined,undefined,undefined:params,cli,mcp,event,events:true"
+        "undefined,undefined,undefined,undefined,undefined,undefined:params,cli,mcp,event,events,check:true"
     );
     let cli = shim.call_tool(
         "run_loader",

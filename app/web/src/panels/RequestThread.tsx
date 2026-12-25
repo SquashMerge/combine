@@ -36,6 +36,9 @@ import {
   appName,
   draftOf,
   isUnfinished,
+  aboutLabel,
+  ADDRESS_TEXT,
+  commentLabel,
   linesLabel,
   pathTooLong,
   requestView,
@@ -306,25 +309,28 @@ export function Place({ anchor, place, quoted = false, onGo }: {
   place: CommentPlace | null;
   /** Shows the code in any case. */
   quoted?: boolean;
-  onGo: () => void;
+  onGo: (to?: 'thread') => void;
 }) {
-  const { at, start = anchor.start, end = anchor.end } = place ?? {};
+  const { at, thread, start = anchor.start, end = anchor.end } = place ?? {};
   const label = linesLabel({ ...anchor, start, end });
   const lost = at === 'gone' || at === 'hidden' || at === 'outdated';
+  const about = aboutLabel(anchor);
+  const go = (label: string, title: string, to?: 'thread') => (
+    <button type="button" title={title} onClick={(event) => {
+      // WebKit focuses no clicked button, and the focus is to stay here.
+      event.currentTarget.focus({ preventScroll: true });
+      onGo(to);
+    }}>
+      {label}
+    </button>
+  );
   return (
     <>
       <p className="request-place">
-        {at === 'here' || at === 'moved' || at === 'hidden' || at === 'outdated' ? (
-          <button type="button" title="Show in the diff" onClick={(event) => {
-            // WebKit focuses no clicked button, and the focus is to stay here.
-            event.currentTarget.focus({ preventScroll: true });
-            onGo();
-          }}>
-            {label}
-          </button>
-        ) : label}
+        {at === 'here' || at === 'moved' || at === 'hidden' || at === 'outdated' ? go(label, 'Show in the diff') : label}
         {at !== undefined && ELSEWHERE[at] !== undefined && <span className="request-note">{ELSEWHERE[at]}</span>}
       </p>
+      {about !== null && <p className="request-about">{thread === true ? go(about, 'Show the review thread', 'thread') : about}</p>}
       {(lost || quoted) && <DiffQuote lines={anchor.lines} left={anchor.end - anchor.start + 1 - anchor.lines.length} />}
     </>
   );
@@ -332,7 +338,7 @@ export function Place({ anchor, place, quoted = false, onGo }: {
 
 interface RowProps extends Shown {
   place: CommentPlace | null;
-  onGo: () => void;
+  onGo: (to?: 'thread') => void;
   thread: PanelThread;
   entry: ThreadEntry;
   space: ThreadSpace;
@@ -456,7 +462,7 @@ function Row({ place, onGo, request, view, thread, entry, space, onAnswer, onAct
 function DraftRow({ draft, place, onGo, off, sendOff, also, justMoved, onEdit, onDelete, onSend }: {
   draft: PanelDraft;
   place: CommentPlace | null;
-  onGo: () => void;
+  onGo: (to?: 'thread') => void;
   off: boolean;
   /** No agent can be sent to now. */
   sendOff: boolean;
@@ -525,6 +531,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   const { thread, replyTo, out, gone } = entry;
   const draft = draftOf(entry);
   const { comment } = entry;
+  const about = comment === null ? null : aboutLabel(comment.anchor);
   const unquotable = comment !== null && pathTooLong(comment.anchor.path);
 
   // A layout effect's cleanup runs while the box is still in the document.
@@ -541,9 +548,9 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   // Only after a click: a box drawn again, after a tab switch or a reconnect, takes no focus.
   useEffect(() => {
     if (!entry.wantsFocus) return;
-    if (field.current !== null) focusAtEnd(field.current);
+    if (field.current !== null) focusText(field.current, comment);
     store.focused(space, panel);
-  }, [entry.wantsFocus, panel, space, store]);
+  }, [comment, entry.wantsFocus, panel, space, store]);
 
   const terminal = picked(entry.choice, offered, thread);
   const none = noAgent(thread, offered);
@@ -585,11 +592,12 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
         {question !== undefined && !answered &&
           ` to: ${[...question.messages].reverse().find((m) => m.from === 'agent')?.text ?? ''}`}
       </p>
+      {about !== null && <p className="request-about">{about}</p>}
       <textarea
         ref={field}
         rows={2}
         data-testid="thread-text"
-        aria-label={comment !== null ? `Comment on ${linesLabel(comment.anchor)}`
+        aria-label={comment !== null ? commentLabel(comment.anchor)
           : replyTo === null ? `Request about ${title}` : `Answer about ${title}`}
         placeholder={comment !== null ? 'Your comment' : replyTo === null ? 'Ask about this panel' : 'Your answer'}
         value={draft}
@@ -683,6 +691,15 @@ export function focusAtEnd(field: HTMLTextAreaElement): void {
   field.setSelectionRange(field.value.length, field.value.length);
 }
 
+/**
+ * Focuses the box the user asked for. What it was opened with for a review thread is selected, so
+ * that typing replaces it.
+ */
+export function focusText(field: HTMLTextAreaElement, on: Pick<CommentBox, 'id' | 'anchor'> | null): void {
+  focusAtEnd(field);
+  if (on !== null && on.id === null && on.anchor.about !== undefined && field.value === ADDRESS_TEXT) field.select();
+}
+
 const copy = (text: string): void => void navigator.clipboard?.writeText(text).catch(() => undefined);
 
 /** The text kept of a removed panel, in one line, where another panel's thread is open. */
@@ -773,7 +790,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   const rank = (anchor: DiffAnchor): number => store.rank(space, panel, anchor);
   // Looked for only while the list is there to say it.
   const place = (anchor: DiffAnchor | null) => (expanded && anchor !== null ? store.place(space, panel, anchor) : null);
-  const goTo = (anchor: DiffAnchor | null) => { if (anchor !== null) store.goTo(space, panel, anchor); };
+  const goTo = (anchor: DiffAnchor | null, to?: 'thread') => { if (anchor !== null) store.goTo(space, panel, anchor, to); };
   const comments = commentsOf(drafts, shown).sort((a, b) => rank(a.anchor) - rank(b.anchor) || Number(a.id) - Number(b.id));
   const mine = comments.flatMap((comment) => (comment.draft !== undefined && here(comment.anchor) ? [comment.draft] : []));
   const others = new Map<string, { label: string; group: Comment[] }>();
@@ -932,7 +949,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
       key={request.id}
       request={request}
       place={place(request.anchor)}
-      onGo={() => goTo(request.anchor)}
+      onGo={(to) => goTo(request.anchor, to)}
       view={view}
       justMoved={justMoved}
       thread={thread!}
@@ -956,7 +973,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
       key={comment.id}
       draft={comment.draft}
       place={place(comment.anchor)}
-      onGo={() => goTo(comment.anchor)}
+      onGo={(to) => goTo(comment.anchor, to)}
       off={offline !== null || offered.session === null || entry.out}
       sendOff={terminal === undefined}
       also={also}
