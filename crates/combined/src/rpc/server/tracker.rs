@@ -110,27 +110,18 @@ impl Server {
         }
     }
 
-    /// The list, when a connection that can be written to is owed it.
-    pub(super) fn tracker_message(&self) -> Option<DaemonMessage> {
-        self.conns
-            .values()
-            .any(|state| {
-                self.tracker.owed(state)
-                    && !state.closing
-                    && state.writer.capacity() == state.writer.max_capacity()
-            })
-            .then(|| {
-                let kept = &self.tracker;
-                let view = self.delivery.view();
-                let instance = self.backend_instance();
-                let items = kept.tracker.items().iter().map(|item| {
-                    let start = self.start_message(item, &view, &instance);
-                    wire_item(item, kept.presence.get(&item.id).copied(), start)
-                });
-                DaemonMessage::Tracker(wire::Tracker {
-                    items: Some(items.collect()),
-                })
-            })
+    /// The list as every client is sent it.
+    pub(super) fn tracker_message(&self) -> DaemonMessage {
+        let kept = &self.tracker;
+        let view = self.delivery.view();
+        let instance = self.backend_instance();
+        let items = kept.tracker.items().iter().map(|item| {
+            let start = self.start_message(item, &view, &instance);
+            wire_item(item, kept.presence.get(&item.id).copied(), start)
+        });
+        DaemonMessage::Tracker(wire::Tracker {
+            items: Some(items.collect()),
+        })
     }
 
     /// An agent's call. `by` is its terminal, only when proven.

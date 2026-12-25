@@ -166,7 +166,8 @@ impl Tracker {
         }
         self.room_for_one(call.space)?;
         let mut item = TrackerItem {
-            id: 0,
+            // As long as any, for what is measured before it gets its own.
+            id: u64::MAX,
             space: call.space.clone(),
             title: title.clone(),
             status,

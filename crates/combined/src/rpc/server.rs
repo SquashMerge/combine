@@ -8415,7 +8415,7 @@ impl Server {
         let wall_ms = self.wall.now_unix_ms();
         let settings = self.host_settings();
         let thread_messages = self.thread_messages();
-        let tracker_message = self.tracker_message();
+        let mut tracker_message: Option<DaemonMessage> = None;
         let panel_world = PanelReadWorld {
             panels: &self.panels,
             scheduler: &self.scheduler,
@@ -8440,12 +8440,20 @@ impl Server {
         // Each space's plugin listing is built once per pass too.
         let mut listings: BTreeMap<SpaceId, SpaceListing> = BTreeMap::new();
         for conn in conns {
-            let Some(state) = self.conns.get_mut(&conn) else {
+            let Some(state) = self.conns.get(&conn) else {
                 continue;
             };
             if state.closing || state.writer.capacity() != state.writer.max_capacity() {
                 continue;
             }
+            // Built once, for the first that is owed it. A writer looked at only here can't turn
+            // idle between two looks, which would send `terminals` without the list.
+            let tracker = self
+                .tracker
+                .owed(state)
+                .then(|| tracker_message.get_or_insert_with(|| self.tracker_message()))
+                .cloned();
+            let state = self.conns.get_mut(&conn).expect("just seen");
             let mut batch: Vec<DaemonMessage> = state
                 .answers
                 .iter()
@@ -8471,13 +8479,11 @@ impl Server {
                 state.status_stale = false;
                 state.terminals_sent = Some(now);
             }
-            if self.tracker.owed(state) {
-                if let Some(message) = &tracker_message {
-                    // Before the `terminals`: a client whose first one comes without a list
-                    // knows that there is none.
-                    batch.insert(0, message.clone());
-                    state.tracker_sent = self.tracker.revision();
-                }
+            if let Some(message) = tracker {
+                // Before the `terminals`: a client whose first one comes without a list knows
+                // that there is none.
+                batch.insert(0, message);
+                state.tracker_sent = self.tracker.revision();
             }
             state.answers.clear();
             state.stale = false;
@@ -11199,6 +11205,73 @@ mod tests {
             pass(&mut rig);
             assert_eq!(panels(&mut slow_writer), 0);
             assert_eq!(panels(&mut other_writer), 0);
+        }
+
+        /// A writer that turns idle while a flush runs: its first `terminals` still has the list
+        /// before it, or waits for the next flush with it.
+        #[tokio::test]
+        async fn a_writer_idle_in_mid_flush_gets_the_list_first() {
+            use crate::core::{ItemFields, TrackerCall};
+
+            let mut rig = Rig::new().await;
+            let call = TrackerCall::Add {
+                key: None,
+                fields: ItemFields {
+                    title: Some("One".to_owned()),
+                    status: Some(crate::model::ItemStatus::Todo),
+                    ..ItemFields::default()
+                },
+            };
+            let space = rig.space.clone();
+            rig.server.call_tracker(&space, None, call).unwrap();
+            for _ in 0..50 {
+                // The first's batch tells that the flush is under way; the others take it time.
+                let first = rig.connect();
+                let mut signal = HeldWriter::attach(&mut rig, first);
+                let mut others = Vec::new();
+                for _ in 0..20 {
+                    let other = rig.connect();
+                    others.push((other, HeldWriter::attach(&mut rig, other)));
+                }
+                let late = rig.connect();
+                let mut held = HeldWriter::attach(&mut rig, late);
+                let filler = WriterCmd::Batch {
+                    messages: Vec::new(),
+                    results: 0,
+                };
+                rig.server.conns[&late].writer.try_send(filler).unwrap();
+                for (conn, id) in others.iter().map(|(conn, _)| (*conn, 1)).chain([(late, 2)]) {
+                    let watch = combine_protocol::WatchTerminals {
+                        request: RequestId(id),
+                    };
+                    let watch = ClientMessage::WatchTerminals(watch);
+                    rig.server.handle_event(ConnEvent::Message(conn, watch));
+                }
+                // Not the list: with it owed to one that is idle, it would be there for all.
+                for (conn, _) in &others {
+                    let state = rig.server.conns.get_mut(conn).unwrap();
+                    state.tracker_sent = rig.server.tracker.revision();
+                }
+                let state = rig.server.conns.get_mut(&first).unwrap();
+                state.answers.push_back(RequestId(3));
+
+                let drain = std::thread::spawn(move || {
+                    signal.queue.blocking_recv();
+                    held.batch();
+                    held
+                });
+                rig.server.flush(rig.server.clock.now());
+                let mut held = drain.join().unwrap();
+                if held.queue.is_empty() {
+                    rig.server.flush(rig.server.clock.now());
+                }
+                let batch = held.batch();
+                assert!(matches!(batch[0], DaemonMessage::Tracker(_)), "{batch:?}");
+                assert!(matches!(batch[1], DaemonMessage::Terminals(_)), "{batch:?}");
+                for conn in others.iter().map(|(conn, _)| *conn).chain([first, late]) {
+                    rig.server.conns.remove(&conn);
+                }
+            }
         }
 
         fn hold_writer(rig: &mut Rig, owner: ConnectionId, id: u64) {

@@ -608,6 +608,46 @@ fn done_items_are_dropped() {
 }
 
 /// The clock may have been set back since the others were finished.
+/// An item is measured before it has its number, which must not take it past the limit.
+#[test]
+fn a_new_number_is_measured() {
+    let mut rig = Rig::new();
+    rig.ids = Ids(u64::MAX - 1_000);
+    let sized = |bytes: usize| ItemFields {
+        detail: Some(Some("x".repeat(bytes))),
+        links: Some(Vec::new()),
+        ..fields("x", Todo)
+    };
+    let size = |rig: &Rig| encode_items(rig.tracker.items()).len();
+    let wide = ItemFields {
+        links: Some(vec![
+            url(&format!("https://e.com/{}", "a".repeat(2_000)));
+            5
+        ]),
+        ..sized(1_900)
+    };
+    let mut added = 0;
+    let mut add = |rig: &mut Rig, fields: ItemFields| {
+        added += 1;
+        rig.add_in(&format!("/{:03}", added), None, fields)
+    };
+    while TRACKER_MAX_BYTES - size(&rig) > 14_000 {
+        add(&mut rig, wide.clone()).unwrap();
+    }
+    let before = size(&rig);
+    add(&mut rig, sized(1)).unwrap();
+    let rest = size(&rig) - before - 1;
+    while TRACKER_MAX_BYTES - size(&rig) > 1_900 {
+        add(&mut rig, sized(500)).unwrap();
+    }
+    // One that fits with a short number only, then one that fits.
+    let left = TRACKER_MAX_BYTES - size(&rig) - rest;
+    let refusal = add(&mut rig, sized(left + 1)).unwrap_err();
+    assert_eq!(refusal, TrackerRefusal::TooLarge);
+    add(&mut rig, sized(left)).unwrap();
+    assert_eq!(size(&rig), TRACKER_MAX_BYTES);
+}
+
 #[test]
 fn the_item_being_finished_stays() {
     for by in [DoneBy::Agent, DoneBy::User] {
