@@ -236,8 +236,8 @@ pub struct Batch {
 }
 
 #[derive(Deserialize)]
-struct Versioned {
-    version: u32,
+pub(super) struct Versioned {
+    pub(super) version: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -268,7 +268,7 @@ pub fn decode_thread(bytes: &[u8]) -> Result<Thread, String> {
 
 /// Where a file stops parsing, and nothing of its text: a parser's message can quote the
 /// user's or an agent's words, and this one is logged.
-fn unparsed(error: serde_json::Error) -> String {
+pub(super) fn unparsed(error: serde_json::Error) -> String {
     format!(
         "it doesn't parse (line {}, column {})",
         error.line(),

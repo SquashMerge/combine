@@ -1,0 +1,72 @@
+//! What agents register for the user in the Tracker.
+
+use serde::{Deserialize, Serialize};
+
+use super::thread::space_path;
+use super::{SpaceId, ThreadAgent};
+
+/// One thing an agent registers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerItem {
+    /// From the daemon's ID counter, never used again.
+    pub id: u64,
+    #[serde(with = "space_path")]
+    pub space: SpaceId,
+    /// One line of plain text.
+    pub title: String,
+    pub status: ItemStatus,
+    /// Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<ItemLink>,
+    /// The agent's own name for the item, once per space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The agent that can be told to start it. Whether it is there now is computed, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ThreadAgent>,
+    /// When an agent last changed something of it.
+    pub written_ms: u64,
+    /// When an agent last wrote it or said that it is still right.
+    pub checked_ms: u64,
+    /// Since when it has its status.
+    pub status_ms: u64,
+    /// Set exactly while the status is `Done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<ItemDone>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    /// The agent can do it once the user says so.
+    Todo,
+    InProgress,
+    WaitingOnOperator,
+    /// It waits for something that isn't the user.
+    Blocked,
+    Done,
+}
+
+/// How an item was finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemDone {
+    pub by: DoneBy,
+    /// The status that reopening gives it back.
+    pub before: ItemStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoneBy {
+    Agent,
+    User,
+}
+
+/// Where an item leads, written as `{"url": "https://…"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemLink {
+    Url(String),
+}

@@ -1,0 +1,446 @@
+//! The Tracker's items: what agents and the user may do to them, the limits and the file's form.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use super::panel_store::IdSource;
+use super::threads::{unparsed, Versioned};
+use crate::core::{valid_idempotency_key, valid_url, IDEMPOTENCY_KEY_MAX_BYTES};
+use crate::model::{
+    is_bidi, DoneBy, ItemDone, ItemLink, ItemStatus, SpaceId, ThreadAgent, TrackerItem,
+};
+
+pub const ITEM_TITLE_MAX_BYTES: usize = 200;
+pub const ITEM_DETAIL_MAX_BYTES: usize = 2_000;
+pub const ITEM_LINKS_MAX: usize = 5;
+pub const ITEM_LINK_MAX_BYTES: usize = 2_048;
+pub const OPEN_ITEMS_SPACE_MAX: usize = 50;
+pub const OPEN_ITEMS_HOST_MAX: usize = 150;
+pub const DONE_ITEMS_MAX: usize = 50;
+pub const DONE_ITEM_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// All items, encoded. The list is sent whole in a frame of 1 MiB; the rest is for what is
+/// computed for each item and for a Start that waits.
+pub const TRACKER_MAX_BYTES: usize = 900 * 1024;
+const VERSION: u32 = 1;
+
+/// The items of every space of the host. A refused call changes no item, except that done ones
+/// past their time are dropped by any call.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    items: Vec<TrackerItem>,
+    revision: u64,
+}
+
+/// What an agent gives of an item. `None` leaves a field as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemFields {
+    pub title: Option<String>,
+    pub status: Option<ItemStatus>,
+    /// `Some(None)` clears it.
+    pub detail: Option<Option<String>>,
+    pub links: Option<Vec<ItemLink>>,
+}
+
+/// An agent's call.
+#[derive(Clone, Copy)]
+pub struct ItemCall<'a> {
+    pub space: &'a SpaceId,
+    /// The calling agent, only when its connection proves the terminal.
+    pub caller: Option<&'a ThreadAgent>,
+    /// Whether an item's owner is still in the space, in the same program.
+    pub owner_here: &'a dyn Fn(&ThreadAgent) -> bool,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackerRefusal {
+    /// A field breaks a rule: the rule's words, with nothing of the field.
+    Invalid(String),
+    /// No such item in the space, also when another space has it.
+    UnknownItem(u64),
+    /// An agent changed or removed a finished item.
+    ItemDone(u64),
+    SpaceFull,
+    HostFull,
+    TooLarge,
+}
+
+impl fmt::Display for TrackerRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TrackerRefusal::Invalid(why) => f.write_str(why),
+            TrackerRefusal::UnknownItem(id) => write!(f, "this space has no item {id}"),
+            TrackerRefusal::ItemDone(id) => write!(f, "item {id} is done"),
+            TrackerRefusal::SpaceFull => write!(
+                f,
+                "This space already has {OPEN_ITEMS_SPACE_MAX} open items; finish or remove some first"
+            ),
+            TrackerRefusal::HostFull => write!(
+                f,
+                "This host already has {OPEN_ITEMS_HOST_MAX} open items; finish or remove some first"
+            ),
+            TrackerRefusal::TooLarge => f.write_str(
+                "The tracker has no room for this much text; shorten it, or finish or remove some items first",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TrackerRefusal {}
+
+impl Tracker {
+    /// The tracker with the items of the file.
+    pub fn new(items: Vec<TrackerItem>, now_ms: u64) -> Tracker {
+        let mut tracker = Tracker {
+            revision: u64::from(!items.is_empty()),
+            items,
+        };
+        drop_done(&mut tracker.items, now_ms);
+        tracker
+    }
+
+    /// In the order they were added.
+    pub fn items(&self) -> &[TrackerItem] {
+        &self.items
+    }
+
+    /// Goes up with every change of an item, so it says what is still to be saved or sent. 0 for
+    /// a tracker that started empty and never had one.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Adds an item. With the key of an open one it updates that, and with the key of a done one
+    /// it answers that as it is, so that what the user finished doesn't come back.
+    pub fn add(
+        &mut self,
+        call: ItemCall<'_>,
+        ids: &mut dyn IdSource,
+        key: Option<String>,
+        fields: ItemFields,
+    ) -> Result<TrackerItem, TrackerRefusal> {
+        self.expire(call.now_ms);
+        let fields = checked(fields)?;
+        let (Some(title), Some(status)) = (&fields.title, fields.status) else {
+            return Err(invalid("a new item needs a title and a status"));
+        };
+        if let Some(key) = &key {
+            if !valid_idempotency_key(key) {
+                return Err(invalid(format!(
+                    "key must be 1 to {IDEMPOTENCY_KEY_MAX_BYTES} bytes with no control character"
+                )));
+            }
+            let same =
+                |item: &&TrackerItem| item.space == *call.space && item.key == Some(key.clone());
+            match self.items.iter().find(same) {
+                Some(item) if item.status == ItemStatus::Done => return Ok(item.clone()),
+                Some(item) => return self.change(call, item.id, fields),
+                None => {}
+            }
+        }
+        if status == ItemStatus::Done {
+            return Err(invalid("a new item can't be done already"));
+        }
+        self.room_for_one(call.space)?;
+        let mut item = TrackerItem {
+            id: 0,
+            space: call.space.clone(),
+            title: title.clone(),
+            status,
+            detail: fields.detail.flatten(),
+            links: fields.links.unwrap_or_default(),
+            key,
+            owner: call.caller.cloned(),
+            written_ms: call.now_ms,
+            checked_ms: call.now_ms,
+            status_ms: call.now_ms,
+            done: None,
+        };
+        let mut items = self.items.clone();
+        items.push(item.clone());
+        make_room(&mut items)?;
+        item.id = ids.take_id();
+        if let Some(last) = items.last_mut() {
+            last.id = item.id;
+        }
+        self.replace(items);
+        Ok(item)
+    }
+
+    /// Changes the given fields. With none it says that the item is still right.
+    pub fn update(
+        &mut self,
+        call: ItemCall<'_>,
+        id: u64,
+        fields: ItemFields,
+    ) -> Result<TrackerItem, TrackerRefusal> {
+        self.expire(call.now_ms);
+        let fields = checked(fields)?;
+        self.change(call, id, fields)
+    }
+
+    fn change(
+        &mut self,
+        call: ItemCall<'_>,
+        id: u64,
+        fields: ItemFields,
+    ) -> Result<TrackerItem, TrackerRefusal> {
+        let at = self.open_in(call.space, id);
+        let at = match at {
+            Err(TrackerRefusal::ItemDone(_)) if fields.status == Some(ItemStatus::Done) => {
+                return self.find(id).map(|at| self.items[at].clone());
+            }
+            at => at?,
+        };
+        let before = &self.items[at];
+        let mut item = before.clone();
+        if let Some(title) = fields.title {
+            item.title = title;
+        }
+        if let Some(detail) = fields.detail {
+            item.detail = detail;
+        }
+        if let Some(links) = fields.links {
+            item.links = links;
+        }
+        let grew = text_len(&item) > text_len(before);
+        if let Some(status) = fields.status {
+            set_status(&mut item, status, DoneBy::Agent, call.now_ms);
+        }
+        if item != *before {
+            item.written_ms = call.now_ms;
+        }
+        item.checked_ms = call.now_ms;
+        if let Some(caller) = call.caller {
+            let kept = item.owner.as_ref().is_some_and(call.owner_here);
+            if !kept {
+                item.owner = Some(caller.clone());
+            }
+        }
+        let mut items = self.items.clone();
+        items[at] = item.clone();
+        drop_done(&mut items, call.now_ms);
+        if grew {
+            make_room(&mut items)?;
+        }
+        self.replace(items);
+        Ok(item)
+    }
+
+    /// Takes an open item off the list.
+    pub fn remove(&mut self, call: ItemCall<'_>, id: u64) -> Result<TrackerItem, TrackerRefusal> {
+        self.expire(call.now_ms);
+        let at = self.open_in(call.space, id)?;
+        self.revision += 1;
+        Ok(self.items.remove(at))
+    }
+
+    /// The user is done with an item. A finished one is answered as it is.
+    pub fn finish(&mut self, id: u64, now_ms: u64) -> Result<TrackerItem, TrackerRefusal> {
+        self.expire(now_ms);
+        let at = self.find(id)?;
+        let mut item = self.items[at].clone();
+        set_status(&mut item, ItemStatus::Done, DoneBy::User, now_ms);
+        let mut items = self.items.clone();
+        items[at] = item.clone();
+        drop_done(&mut items, now_ms);
+        self.replace(items);
+        Ok(item)
+    }
+
+    /// The user takes a finished item back, with the status it had. An open one is answered as
+    /// it is.
+    pub fn reopen(&mut self, id: u64, now_ms: u64) -> Result<TrackerItem, TrackerRefusal> {
+        self.expire(now_ms);
+        let at = self.find(id)?;
+        if let Some(done) = self.items[at].done {
+            self.room_for_one(&self.items[at].space)?;
+            let mut items = self.items.clone();
+            set_status(&mut items[at], done.before, DoneBy::User, now_ms);
+            self.replace(items);
+        }
+        Ok(self.items[at].clone())
+    }
+
+    fn find(&self, id: u64) -> Result<usize, TrackerRefusal> {
+        self.items
+            .iter()
+            .position(|item| item.id == id)
+            .ok_or(TrackerRefusal::UnknownItem(id))
+    }
+
+    /// Where the space's open item is.
+    fn open_in(&self, space: &SpaceId, id: u64) -> Result<usize, TrackerRefusal> {
+        let at = self.find(id)?;
+        let item = &self.items[at];
+        if item.space != *space {
+            return Err(TrackerRefusal::UnknownItem(id));
+        }
+        if item.status == ItemStatus::Done {
+            return Err(TrackerRefusal::ItemDone(id));
+        }
+        Ok(at)
+    }
+
+    fn room_for_one(&self, space: &SpaceId) -> Result<(), TrackerRefusal> {
+        let open = || self.items.iter().filter(|item| item.done.is_none());
+        if open().filter(|item| item.space == *space).count() >= OPEN_ITEMS_SPACE_MAX {
+            return Err(TrackerRefusal::SpaceFull);
+        }
+        if open().count() >= OPEN_ITEMS_HOST_MAX {
+            return Err(TrackerRefusal::HostFull);
+        }
+        Ok(())
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        let before = self.items.len();
+        drop_done(&mut self.items, now_ms);
+        self.revision += u64::from(self.items.len() != before);
+    }
+
+    fn replace(&mut self, items: Vec<TrackerItem>) {
+        if items != self.items {
+            self.items = items;
+            self.revision += 1;
+        }
+    }
+}
+
+fn set_status(item: &mut TrackerItem, status: ItemStatus, by: DoneBy, now_ms: u64) {
+    if item.status == status {
+        return;
+    }
+    item.done = (status == ItemStatus::Done).then_some(ItemDone {
+        by,
+        before: item.status,
+    });
+    item.status = status;
+    item.status_ms = now_ms;
+}
+
+/// Drops the done items past their time, and the oldest past their number.
+fn drop_done(items: &mut Vec<TrackerItem>, now_ms: u64) {
+    items.retain(|item| {
+        item.done.is_none() || now_ms.saturating_sub(item.status_ms) < DONE_ITEM_MAX_AGE_MS
+    });
+    while items.iter().filter(|item| item.done.is_some()).count() > DONE_ITEMS_MAX {
+        drop_oldest_done(items);
+    }
+}
+
+/// Whether there was one.
+fn drop_oldest_done(items: &mut Vec<TrackerItem>) -> bool {
+    let oldest = (0..items.len())
+        .filter(|at| items[*at].done.is_some())
+        .min_by_key(|at| (items[*at].status_ms, items[*at].id));
+    if let Some(at) = oldest {
+        items.remove(at);
+    }
+    oldest.is_some()
+}
+
+/// Drops done items, the oldest first, until all fit.
+fn make_room(items: &mut Vec<TrackerItem>) -> Result<(), TrackerRefusal> {
+    while encode_items(items).len() > TRACKER_MAX_BYTES {
+        if !drop_oldest_done(items) {
+            return Err(TrackerRefusal::TooLarge);
+        }
+    }
+    Ok(())
+}
+
+fn text_len(item: &TrackerItem) -> usize {
+    serde_json::to_vec(&(&item.title, &item.detail, &item.links)).map_or(0, |text| text.len())
+}
+
+fn invalid(why: impl Into<String>) -> TrackerRefusal {
+    TrackerRefusal::Invalid(why.into())
+}
+
+/// The fields as they are kept, or the rule one breaks.
+fn checked(mut fields: ItemFields) -> Result<ItemFields, TrackerRefusal> {
+    if let Some(title) = &mut fields.title {
+        *title = one_line(title);
+        if title.is_empty() || title.len() > ITEM_TITLE_MAX_BYTES {
+            return Err(invalid(format!(
+                "title must be 1 to {ITEM_TITLE_MAX_BYTES} bytes on one line"
+            )));
+        }
+    }
+    if let Some(detail) = &mut fields.detail {
+        *detail = detail
+            .take()
+            .map(|text| text.replace(|c: char| c.is_control() && c != '\n' && c != '\t', " "))
+            .filter(|text| !text.trim().is_empty());
+        if detail
+            .as_ref()
+            .is_some_and(|text| text.len() > ITEM_DETAIL_MAX_BYTES)
+        {
+            return Err(invalid(format!(
+                "detail must be at most {ITEM_DETAIL_MAX_BYTES} bytes"
+            )));
+        }
+    }
+    if let Some(links) = &fields.links {
+        if links.len() > ITEM_LINKS_MAX {
+            return Err(invalid(format!(
+                "an item has at most {ITEM_LINKS_MAX} links"
+            )));
+        }
+        for (at, ItemLink::Url(url)) in links.iter().enumerate() {
+            if url.len() > ITEM_LINK_MAX_BYTES || !valid_url(url) {
+                return Err(invalid(format!(
+                    "link {} must be an http or https address of at most {ITEM_LINK_MAX_BYTES} bytes",
+                    at + 1
+                )));
+            }
+        }
+    }
+    Ok(fields)
+}
+
+/// `text` as one plain line: control and bidirectional formatting characters made spaces, each run
+/// of whitespace one space, both ends trimmed.
+fn one_line(text: &str) -> String {
+    let spaced = text.replace(|c: char| c.is_control() || is_bidi(c), " ");
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Serialize)]
+struct Encoded<'a> {
+    version: u32,
+    items: &'a [TrackerItem],
+}
+
+#[derive(Deserialize)]
+struct Decoded {
+    items: Vec<TrackerItem>,
+}
+
+/// The bytes of the tracker's file.
+pub fn encode_items(items: &[TrackerItem]) -> Vec<u8> {
+    serde_json::to_vec(&Encoded {
+        version: VERSION,
+        items,
+    })
+    .unwrap_or_default()
+}
+
+/// The items in the file's bytes, or why there are none, without any of the text.
+pub fn decode_items(bytes: &[u8]) -> Result<Vec<TrackerItem>, String> {
+    let Versioned { version } = serde_json::from_slice(bytes).map_err(unparsed)?;
+    if version != VERSION {
+        return Err(format!("version {version} is unknown"));
+    }
+    let Decoded { items } = serde_json::from_slice(bytes).map_err(unparsed)?;
+    let finished = |item: &TrackerItem| match item.done {
+        Some(done) => item.status == ItemStatus::Done && done.before != ItemStatus::Done,
+        None => item.status != ItemStatus::Done,
+    };
+    match items.iter().find(|item| !finished(item)) {
+        Some(item) => Err(format!("item {} is half done", item.id)),
+        None => Ok(items),
+    }
+}

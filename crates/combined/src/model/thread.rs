@@ -290,7 +290,7 @@ pub enum PanelPresence {
     Gone,
 }
 
-mod space_path {
+pub(super) mod space_path {
     use serde::{Deserialize, Deserializer, Serializer};
 
     use super::SpaceId;

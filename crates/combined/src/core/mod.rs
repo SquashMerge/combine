@@ -45,6 +45,7 @@ mod streams;
 mod terminal_actions;
 mod terminal_list;
 mod threads;
+mod tracker;
 mod trust;
 mod watch_pause;
 
@@ -240,6 +241,11 @@ pub use threads::{
     Hold, HoldFacts, Keyed, Responded, Response, ResponsePhase, SendOutcome, ThreadRefusal,
     DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
     OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
+};
+pub use tracker::{
+    decode_items, encode_items, ItemCall, ItemFields, Tracker, TrackerRefusal, DONE_ITEMS_MAX,
+    DONE_ITEM_MAX_AGE_MS, ITEM_DETAIL_MAX_BYTES, ITEM_LINKS_MAX, ITEM_LINK_MAX_BYTES,
+    ITEM_TITLE_MAX_BYTES, OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
 };
 pub use trust::{
     agent_approval, creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind,

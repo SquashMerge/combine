@@ -20,6 +20,7 @@ mod strict_json;
 mod terminal;
 mod thread;
 mod time;
+mod tracker;
 mod trust_file;
 
 pub use agent::{
@@ -53,6 +54,7 @@ pub use local_changes::{
     BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, ChangesHead, Fingerprint, NotABase,
     Operation, BASE_MAX_BYTES,
 };
+pub(crate) use names::is_bidi;
 pub use names::{
     folder_name, group_space_name, plain_name, terminal_name, NAME_LABEL, NAME_LABEL_MAX_BYTES,
     NAME_MAX_CHARS,
@@ -88,6 +90,7 @@ pub use thread::{
     RequestPhase, Said, Subject, Thread, ThreadAgent, ThreadMessage,
 };
 pub use time::Millis;
+pub use tracker::{DoneBy, ItemDone, ItemLink, ItemStatus, TrackerItem};
 pub use trust_file::{
     parse_trust_file, ManifestApproval, Origin, PluginInstall, Scope, TrustFile, TrustFileError,
     TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX, APPROVAL_PANEL_MAX_BYTES,
