@@ -196,6 +196,90 @@ describe('7, 8, 9: Cmd+I', () => {
   });
 });
 
+describe('10: right-click', () => {
+  const menu = () => screen.queryByRole('menu');
+  const item = (name: string) => within(menu()!).getByRole('menuitem', { name });
+
+  it('on a row offers its fields and its JSON', async () => {
+    await mount(LIST, items(1, 2));
+    focus(row('/0'));
+    expect(fireEvent.contextMenu(row('/1'), { button: 2, clientX: 30, clientY: 40 })).toBe(false);
+    expect([document.activeElement, menu()!.style.left, menu()!.style.top]).toEqual([item('Show all fields'), '30px', '40px']);
+    press('ArrowDown');
+    expect(document.activeElement).toBe(item('Copy as JSON'));
+    // What is left of a double click presses nothing.
+    fireEvent.click(item('Copy as JSON'), { detail: 2 });
+    expect(written).toEqual([]);
+    await act(async () => { fireEvent.click(item('Copy as JSON'), { detail: 1 }); });
+    expect([written.map((text) => JSON.parse(text)), menu(), document.activeElement]).toEqual([[items(2)[0]], null, row('/1')]);
+    fireEvent.contextMenu(row('/1'), { button: 2 });
+    fireEvent.click(item('Show all fields'));
+    expect([shows('hidden'), menu()]).toEqual(['secret 2', null]);
+  });
+
+  it('says why nothing was copied', async () => {
+    await mount(LIST, items(1));
+    clipboard = () => Promise.reject(new Error('not allowed'));
+    fireEvent.contextMenu(row('/0'), { button: 2 });
+    await act(async () => { fireEvent.click(item('Copy as JSON')); });
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't copy: not allowed");
+  });
+
+  it('closes on Escape, a press elsewhere and a scroll, and only it', async () => {
+    await mount(LIST, items(1, 2));
+    focus(row('/0'));
+    showFields();
+    for (const leave of [() => press('Escape'), () => fireEvent.pointerDown(document.body), () => fireEvent.scroll(section())]) {
+      fireEvent.contextMenu(row('/1'));
+      expect(menu()).not.toBeNull();
+      leave();
+      expect([menu(), sheet() === null]).toEqual([null, false]);
+    }
+    expect(document.activeElement).toBe(row('/1'));
+  });
+
+  it('is the webview’s on a link, selected text and a diff’s code, and beside the rows', async () => {
+    const detail = await mount(DETAIL, [DETAILS]);
+    for (const at of [section(), section().querySelector('[role="link"]')!]) expect(fireEvent.contextMenu(at)).toBe(true);
+    const comment = row('/0/comments/0');
+    getSelection()!.selectAllChildren(comment);
+    fireEvent.mouseDown(comment, { button: 2 });
+    expect(fireEvent.contextMenu(comment)).toBe(true);
+    // The webview selects the word under the pointer itself, after the press.
+    getSelection()!.removeAllRanges();
+    fireEvent.mouseDown(comment, { button: 2 });
+    getSelection()!.selectAllChildren(comment);
+    expect([fireEvent.contextMenu(comment), getSelection()!.isCollapsed]).toEqual([false, true]);
+    detail.unmount();
+    forgetPanelView(HOST, '/work', 'p');
+    await mount(DIFFS, [file(0)], { type: 'combine/diff@1' });
+    const viewed = within(header(0)).getByRole('button', { name: 'Viewed' });
+    expect([lineAt(0, 3)!, viewed].map((at) => fireEvent.contextMenu(at))).toEqual([true, true]);
+    // The header is a button, and its status and counts are in it.
+    expect([foldButton(0).lastElementChild!, header(0)].map((at) => fireEvent.contextMenu(at))).toEqual([false, false]);
+  });
+
+  it('is the View’s when the View uses it', async () => {
+    await mount({ ...LIST, item: { ...TEXT, on: { context_menu: [{ type: 'copy', value: '/title' }] } } }, items(1));
+    fireEvent.contextMenu(row('/0').querySelector('.combine-view__text')!);
+    expect(menu()).toBeNull();
+  });
+
+  it('with Ctrl isn’t a click on the row as well', async () => {
+    await mount(LIST, items(1, 2));
+    const clicked = vi.fn();
+    row('/0').addEventListener('click', clicked);
+    fireEvent.contextMenu(row('/0'), { button: 0, ctrlKey: true });
+    fireEvent.click(row('/0'), { ctrlKey: true });
+    fireEvent.click(row('/0'));
+    expect(clicked).toHaveBeenCalledTimes(1);
+    // Nor is the menu's own press taken for it, when that click never came.
+    fireEvent.contextMenu(row('/0'), { button: 0, ctrlKey: true });
+    fireEvent.click(item('Show all fields'));
+    expect(shows('hidden')).toBe('secret 1');
+  });
+});
+
 describe('12: following', () => {
   it('shows the row the user goes to, and the focus stays in the list', async () => {
     await mount(LIST, items(1, 2, 3));

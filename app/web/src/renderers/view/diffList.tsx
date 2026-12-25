@@ -384,7 +384,7 @@ export function useControl(press: (event: globalThis.MouseEvent) => void) {
     if (button === null) return;
     const events = new AbortController();
     const { signal } = events;
-    for (const type of ['click', 'dblclick', 'contextmenu']) {
+    for (const type of ['click', 'dblclick']) {
       button.addEventListener(type, (event) => event.stopPropagation(), { signal });
     }
     button.addEventListener('keydown', (event) => {

@@ -13,6 +13,7 @@ import { attachRenderedLinks } from './renderedLinks';
 /** A panel at least this wide has the sheet at its right; a narrower one below or above the row. */
 const WIDE = 640;
 const LINE = 28;
+const EDGE = 4;
 
 /** The records a panel shows. `keys` are its own names for them, when it has any. */
 export interface SheetRecords {
@@ -38,6 +39,13 @@ const keepsKeys = (element: Element, scope: Element): boolean => {
   return own !== null && own !== scope && scope.contains(own);
 };
 
+/** Where the webview's own menu is of use, or another one is at home. */
+const KEEPS_MENU = 'a, [role="link"], button:not(h3 > button[aria-expanded]), input, textarea, select, [contenteditable="true"], .combine-view__diff-body, .combine-view__diff-comments';
+const isSelected = (node: Node): boolean => {
+  const selection = document.getSelection();
+  return selection !== null && !selection.isCollapsed && selection.rangeCount > 0 && selection.getRangeAt(0).intersectsNode(node);
+};
+
 const isShowFields = (event: KeyboardEvent): boolean => {
   if (event.altKey || event.shiftKey || (event.key.toLowerCase() !== 'i' && event.code !== 'KeyI')) return false;
   const mac = navigator.platform.startsWith('Mac');
@@ -54,6 +62,12 @@ async function copyJson(record: JsonObject): Promise<string> {
   }
 }
 
+interface Menu {
+  at: ShownRecord;
+  x: number;
+  y: number;
+}
+
 export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
   /** The panel's own element, which this comes right after. */
   panel: RefObject<HTMLElement | null>;
@@ -64,6 +78,7 @@ export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
 }) {
   // `opening` tells one record from the next: what is unfolded and scrolled is one record's.
   const [sheet, setSheet] = useState<{ at: ShownRecord; recordType: string; opening: number } | null>(null);
+  const [menu, setMenu] = useState<Menu | null>(null);
   /** What had the focus last in the panel or the popup it is in, outside the sheet. */
   const place = useRef<HTMLElement | null>(null);
   const layer = useRef<HTMLDivElement>(null);
@@ -76,6 +91,7 @@ export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
   else if (sheet !== null && found !== null && (found.record !== sheet.at.record || found.index !== sheet.at.index)) {
     setSheet({ ...sheet, at: found });
   }
+  if (menu !== null && (shown === null || shown.records[menu.at.index] !== menu.at.record)) setMenu(null);
 
   const drawn = useRef<SheetRecords | null>(null);
   const latest = useRef({ shown, sheet, found });
@@ -175,23 +191,64 @@ export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
       // A row the panel focused itself, as it drew newer records, isn't one the user went to.
       if (focusGivenBack() === null && drawn.current === latest.current.shown) follow(rowOf(target));
     };
+    // The webview selects the word under a right-click before it asks for a menu, so what the user had
+    // selected is known only as the button goes down.
+    let selected = false;
+    const pressed = (event: MouseEvent) => { selected = isSelected(event.target as Element); };
+    const context = (event: MouseEvent) => {
+      const target = event.target as Element;
+      const row = rowOf(target);
+      if (row === null || !viewElementIsLive(row) || target.closest(KEEPS_MENU) !== null || selected) return;
+      const at = recordOf(row);
+      if (at === null) return;
+      event.preventDefault();
+      document.getSelection()?.removeAllRanges();
+      // The row the menu is for is the one the reader comes back to, as after a click.
+      if (!row.contains(document.activeElement)) row.focus({ preventScroll: true });
+      setMenu({ at, x: event.clientX, y: event.clientY });
+      if (event.button === 0) dropClick();
+    };
     document.addEventListener('keydown', escape, true);
     document.addEventListener('keydown', key);
     document.addEventListener('focusin', focused);
     element.addEventListener('click', clicked, true);
+    element.addEventListener('mousedown', pressed, true);
+    element.addEventListener('contextmenu', context);
     return () => {
       openers.delete(element);
       document.removeEventListener('keydown', escape, true);
       document.removeEventListener('keydown', key);
       document.removeEventListener('focusin', focused);
       element.removeEventListener('click', clicked, true);
+      element.removeEventListener('mousedown', pressed, true);
+      element.removeEventListener('contextmenu', context);
     };
   }, [open, panel, recordOf, scope]);
 
-  return sheet !== null && !closes && (
-    <Sheet {...sheet} gone={found === null} panel={panel} layer={layer} place={place} nowMs={nowMs}
-      openUrlPort={openUrlPort} giveBack={giveBack} onClose={() => setSheet(null)} />
+  return (
+    <>
+      {sheet !== null && !closes && (
+        <Sheet {...sheet} gone={found === null} panel={panel} layer={layer} place={place} nowMs={nowMs}
+          openUrlPort={openUrlPort} giveBack={giveBack} onClose={() => setSheet(null)} />
+      )}
+      {menu !== null && (
+        <RecordMenu {...menu} onShow={() => open(menu.at)} onClose={() => setMenu(null)} />
+      )}
+    </>
   );
+}
+
+/** Ctrl and a click is a right-click on a Mac, and the click still comes after it: it isn't one on the row. */
+function dropClick(): void {
+  const drop = (event: MouseEvent) => {
+    window.removeEventListener('click', drop, true);
+    window.removeEventListener('mousedown', drop, true);
+    if (event.type === 'mousedown' || !event.ctrlKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  window.addEventListener('click', drop, true);
+  window.addEventListener('mousedown', drop, true);
 }
 
 interface Box {
@@ -275,6 +332,60 @@ function Sheet({ at, recordType, opening, gone, panel, layer, place, nowMs, open
           </div>
         </div>
       </section>
+    </div>
+  );
+}
+
+function RecordMenu({ at, x, y, onShow, onClose }: Menu & { onShow: () => void; onClose: () => void }) {
+  const root = useRef<HTMLDivElement>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useLayoutEffect(() => {
+    const element = root.current!;
+    const before = document.activeElement;
+    const { width, height } = element.getBoundingClientRect();
+    element.style.left = `${Math.max(EDGE, Math.min(x, window.innerWidth - width - EDGE))}px`;
+    element.style.top = `${Math.max(EDGE, Math.min(y, window.innerHeight - height - EDGE))}px`;
+    element.querySelector('button')!.focus({ preventScroll: true });
+    const leave = (event: Event) => {
+      if (event.type === 'blur' || !element.contains(event.target as Node)) close.current();
+    };
+    window.addEventListener('pointerdown', leave, true);
+    window.addEventListener('scroll', leave, true);
+    window.addEventListener('blur', leave);
+    window.addEventListener('resize', leave);
+    return () => {
+      window.removeEventListener('pointerdown', leave, true);
+      window.removeEventListener('scroll', leave, true);
+      window.removeEventListener('blur', leave);
+      window.removeEventListener('resize', leave);
+      if (element.contains(document.activeElement) && before instanceof HTMLElement) before.focus({ preventScroll: true });
+    };
+  }, [x, y]);
+  return (
+    <div className="record-menu" role="menu" aria-label={recordName(at.record, at.index)} tabIndex={-1} ref={root}
+      onContextMenu={(event) => event.preventDefault()}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === 'Escape' || event.key === 'Tab') onClose();
+        else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          const items = [...event.currentTarget.querySelectorAll('button')];
+          items[items[0] === document.activeElement ? 1 : 0]?.focus();
+        } else return;
+        event.preventDefault();
+      }}
+    >
+      <button type="button" role="menuitem" onClick={(event) => {
+        if (event.detail > 1) return;
+        onShow();
+        onClose();
+      }}>Show all fields</button>
+      <button type="button" role="menuitem" onClick={(event) => {
+        if (event.detail > 1) return;
+        void copyJson(at.record).then((said) => said === 'Copied' ? close.current() : setFailed(said));
+      }}>Copy as JSON</button>
+      {failed !== null && <p role="alert">{failed}</p>}
     </div>
   );
 }

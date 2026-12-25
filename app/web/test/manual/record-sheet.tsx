@@ -1,6 +1,6 @@
 /**
- * All fields of a record in a real layout engine: `?view=table`, `diffs` or `detail`, `&light`, and `&open` for
- * the second row's sheet. Real keys and clicks can be sent to it, which jsdom has none of.
+ * All fields of a record in a real layout engine: `?view=table`, `diffs` or `detail`, `&light`, `&open` for
+ * the second row's sheet, and `&menu`. Real keys and clicks can be sent to it, which jsdom has none of.
  */
 import { createRoot } from 'react-dom/client';
 import '../../src/shell/fonts';
@@ -76,6 +76,9 @@ await pause(500);
 if (query.has('open')) {
   document.querySelector<HTMLElement>(`[data-view-at="/${query.get('open') || 1}"]`)?.focus();
   showActiveRecord(document.querySelector('.data-panel'));
+}
+if (query.has('menu')) {
+  document.querySelector('[data-view-at="/2"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 210, clientY: 190 }));
 }
 await pause(300);
 document.body.dataset.ready = 'true';

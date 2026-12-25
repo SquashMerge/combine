@@ -678,7 +678,7 @@ it('30: keeps a control\'s click and keys from the row, but not Escape or a shor
   render(show([file(0, 600)], { node: 'list', item: FILE, on: { click: select, double_click: select, context_menu: select } },
     { enabled: () => true, send }));
   const bubbled = vi.fn();
-  for (const type of ['click', 'dblclick', 'contextmenu', 'keydown']) viewport().addEventListener(type, bubbled);
+  for (const type of ['click', 'dblclick', 'keydown']) viewport().addEventListener(type, bubbled);
   fireEvent.click(header(0));
   for (const control of [header(0), more(0)!]) {
     fireEvent.doubleClick(control);

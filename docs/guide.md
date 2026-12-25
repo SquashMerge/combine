@@ -144,7 +144,7 @@ Records tables and kind View tables support:
 
 ### Seeing all of a record
 
-A panel shows only some of what its source sent. To see every field of one record, focus its row and press `Cmd+I` (macOS) or `Ctrl+I` (Linux). It works on lists, on the files of a diff, in detail panels and popups, and as **Show all fields** in the command palette. For a plugin's author it answers "did my loader send it?".
+A panel shows only some of what its source sent. To see every field of one record, focus its row and press `Cmd+I` (macOS) or `Ctrl+I` (Linux), or right-click the row and choose **Show all fields**. It works on lists, on the files of a diff, in detail panels and popups, and as **Show all fields** in the command palette. For a plugin's author it answers "did my loader send it?".
 
 - **Moving on:** the sheet stays open while you move through the rows, and shows the one you are on. `Tab` goes into it.
 - **Closing:** press `Escape`, `Cmd+I` / `Ctrl+I` again, or **Close**.
