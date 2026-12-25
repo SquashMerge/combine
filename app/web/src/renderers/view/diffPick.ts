@@ -123,9 +123,10 @@ export function usePicking({ node, file, rows, comments }: {
       let around = linesAround(parsed, side, from);
       const extended = event.shiftKey && kept !== null && offered?.picked?.fixed === false;
       if (extended) {
-        // Above the range its end stays, else its start.
+        // The end nearer to the press moves, and the other one stays.
         const rowOf = (n: number) => all.findIndex((row) => row.type === 'line' && row.section === kept.section && row[kept.side]?.n === n);
-        const row = all[rowOf(pressed.index < rowOf(kept.start) ? kept.end : kept.start)];
+        const [first, last] = [rowOf(kept.start), rowOf(kept.end)];
+        const row = all[pressed.index - first < last - pressed.index ? last : first];
         if (row?.type !== 'line') return;
         ({ side } = kept);
         from = row[side]!;

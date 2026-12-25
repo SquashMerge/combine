@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { ThreadSpace } from '../../src/model/panelThreads';
@@ -23,6 +23,8 @@ function mount() {
   const store = new DetailCommentStore(prompts);
   function Host() {
     const [asked, setAsked] = useState<Asked | null>(null);
+    // As a browser does once the page under the question is inert.
+    useLayoutEffect(() => { if (asked !== null) screen.getByLabelText('before').blur(); }, [asked]);
     return <QuitQuestion port={port} store={store} asked={asked} onAsked={setAsked} />;
   }
   render(<><input aria-label="before" /><Host /></>);
@@ -142,4 +144,18 @@ it('78: says how many, what goes, and that some may have arrived', async () => {
   app.prompts.fail('lost');
   await run(() => app.store.send(ALPHA, SPACE));
   expect(screen.getByRole('alertdialog', { description: "Comments made in a popup aren't saved. Some may have been sent already." })).toBeTruthy();
+});
+
+it('77: lets no key through to the page while it asks', async () => {
+  const app = mount();
+  await comment(app, ALPHA, 3);
+  await run(() => app.port.request('quit'));
+  const heard = vi.fn();
+  for (const target of [document, window]) target.addEventListener('keydown', heard);
+  for (const target of [button('Keep open'), document.body]) fireEvent.keyDown(target, { key: 'k', metaKey: true });
+  expect(heard).not.toHaveBeenCalled();
+  fireEvent.click(button('Keep open'));
+  fireEvent.keyDown(document.body, { key: 'k', metaKey: true });
+  expect(heard).toHaveBeenCalledTimes(2);
+  for (const target of [document, window]) target.removeEventListener('keydown', heard);
 });

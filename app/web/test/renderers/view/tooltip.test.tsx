@@ -753,7 +753,7 @@ describe('a newer draw of a list with the focus', () => {
   const draw = (result: number) => (
     <>
       <View key={result} view={{ node: 'list', item: { node: 'text', value: '/t', tooltip: '/t' } }} nowMs={0} zone={0}
-        records={paths.map((t) => ({ t }))} sites={{ site: () => undefined, keyAt: (at) => paths[Number(at.slice(1))]!, focused }} />
+        records={paths.map((t) => ({ t }))} sites={{ site: () => undefined, pending: () => null, keyAt: (at) => paths[Number(at.slice(1))]!, focused }} />
       <View key="other" view={{ node: 'text', value: 'other' }} records={[]} nowMs={0} zone={0} />
     </>
   );

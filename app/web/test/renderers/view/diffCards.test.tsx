@@ -309,6 +309,15 @@ describe('40a: what a card keeps to itself', () => {
     expect(send).toHaveBeenCalled();
   });
 
+  it('presses no button again for a held key', () => {
+    mount(files(1), [card(1, on(2))]);
+    const button = within(cardOf(1)!).getByRole('button', { name: 'Delete' });
+    for (const key of ['Enter', ' ']) {
+      expect([fireEvent.keyDown(button, { key }), fireEvent.keyDown(button, { key, repeat: true })]).toEqual([true, false]);
+    }
+    expect(fireEvent.keyDown(button, { key: 'Tab', repeat: true })).toBe(true);
+  });
+
   it('lets Escape through', () => {
     mount(files(1), [card(1, on(2))]);
     const heard = vi.fn();
@@ -610,6 +619,19 @@ it('48: draws no card of a comment on another diff', () => {
   const subject = { id: 'pr/1', label: 'one' };
   mount(files(1), [card(1, on(3, 3, { subject })), card(2, on(3))], { subject });
   expect(drawnCards()).toEqual(['1']);
+});
+
+it('47: a newer draw takes the place of the last report, and only the end of the list takes it back', () => {
+  const report = vi.fn();
+  const cards: DiffCard[] = [];
+  const drawn = mount(files(2), cards);
+  drawn.draw(cards, files(2), { report });
+  drawn.draw(cards, files(2), { report });
+  drawn.draw(cards, files(1), { report });
+  expect(report.mock.calls.map(([diff]) => (diff as { files: unknown[] } | null)?.files.length)).toEqual([2, 2, 1]);
+  drawn.unmount();
+  expect(report).toHaveBeenLastCalledWith(null);
+  expect(report).toHaveBeenCalledTimes(4);
 });
 
 it('38: draws again only the cards that changed', () => {

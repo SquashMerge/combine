@@ -679,10 +679,10 @@ const UNSEEN = /[\p{Cc}\p{Cf}\u2028\u2029[\]]/u;
 const fileMention = (before: string, at: string, next: string | undefined): boolean =>
   at === '@' && (before === ' ' || before === '\t') && ['/', '~', '.', '"'].includes(next ?? '');
 
-/** A path as a JSON string that also escapes what can't be seen, as the daemon types it. */
-export function quotedPath(path: string): string {
-  const characters = [...path];
-  const escaped = characters.map((character, index) => {
+/** The characters of a name, each as it is typed: what can't be seen is escaped too. */
+export function typedCharacters(name: string): string[] {
+  const characters = [...name];
+  return characters.map((character, index) => {
     if (character === '"' || character === '\\') return `\\${character}`;
     if (!UNSEEN.test(character) && !fileMention(characters[index - 1] ?? ' ', character, characters[index + 1])) {
       return character;
@@ -690,8 +690,10 @@ export function quotedPath(path: string): string {
     return Array.from({ length: character.length }, (_, at) =>
       `\\u${character.charCodeAt(at).toString(16).padStart(4, '0')}`).join('');
   });
-  return `"${escaped.join('')}"`;
 }
+
+/** A path as a JSON string that also escapes what can't be seen, as the daemon types it. */
+export const quotedPath = (path: string): string => `"${typedCharacters(path).join('')}"`;
 
 export const pathTooLong = (path: string): boolean =>
   new TextEncoder().encode(quotedPath(path)).length > PATH_QUOTED_MAX_BYTES;

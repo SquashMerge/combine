@@ -96,7 +96,7 @@ export function toTop(layout: Layout, index: number): void {
 export function remembered(records: readonly { path: string }[], stored?: unknown) {
   const sites = new PanelSites('host' as HostId, '/work', 'panel', () => undefined, stored);
   const site = () => sites.site('kind', '');
-  const kept: ViewSites = { site, keyAt: (at) => records[Number(at.slice(1))]!.path };
+  const kept: ViewSites = { site, pending: () => sites.pending, keyAt: (at) => records[Number(at.slice(1))]!.path };
   return {
     sites, site, kept,
     draw: () => render(show(records, DIFFS, undefined, kept)),

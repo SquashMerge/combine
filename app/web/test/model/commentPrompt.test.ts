@@ -25,6 +25,16 @@ describe('50a: the text agrees with the daemon’s', () => {
   });
 });
 
+it('62: a long label is cut as the daemon cuts one, after a whole character or escape', () => {
+  const label = (text: string) => /of "(.*)"\. Lines that/.exec(commentPrompt(text, [{ text: 'x', anchor: anchor() }]))![1]!;
+  expect(label('a'.repeat(128))).toBe('a'.repeat(128));
+  expect(label('a'.repeat(129))).toBe(`${'a'.repeat(125)}…`);
+  expect(label(`${'a'.repeat(124)}é${'b'.repeat(9)}`)).toBe(`${'a'.repeat(124)}…`);
+  expect(label('"'.repeat(64))).toBe('\\"'.repeat(64));
+  expect(label('"'.repeat(65))).toBe(`${'\\"'.repeat(62)}…`);
+  expect(label('\u007f'.repeat(1_024))).toBe(`${'\\u007f'.repeat(20)}…`);
+});
+
 it('62: a comment at every limit fits in one message, and its quote in 4,096 bytes', () => {
   // Each character is written as six bytes, so the quote's own limit counts the lines left out.
   const lines: QuotedLine[] = Array.from({ length: 6 }, () => ({ text: '\u200b'.repeat(133), changed: true, cut: true }));
@@ -35,5 +45,5 @@ it('62: a comment at every limit fits in one message, and its quote in 4,096 byt
     text: 'é'.repeat(4_096), anchor: anchor({ path: '\u200b'.repeat(170), start: 999_990, end: 1_000_009, lines, lost: true }),
   }]);
   expect(utf8Bytes(most)).toBeLessThanOrEqual(PROMPT_MAX_BYTES);
-  expect(utf8Bytes(most)).toBeGreaterThan(14_000);
+  expect(utf8Bytes(most)).toBeGreaterThan(13_800);
 });

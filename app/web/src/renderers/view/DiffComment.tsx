@@ -70,9 +70,11 @@ export const DiffComment = memo(function DiffComment({ placed }: { placed: Place
     }
     element.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') event.stopPropagation();
-      // A held key presses once.
-      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
     }, { signal });
+    // A held key presses once. The buttons let no key bubble up to here.
+    element.addEventListener('keydown', (event) => {
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+    }, { capture: true, signal });
     return () => events.abort();
   }, []);
 

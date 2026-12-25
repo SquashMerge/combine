@@ -25,18 +25,20 @@ const offered = (over: Partial<ThreadSpace> = {}): ThreadSpace => ({
 
 class Daemon extends MemoryPanelPort {
   records: FileRecord[] = files(2, 30);
+  more = false;
 
   override fetchResult(_host: HostId, space: string, panel: string, resultId: DecimalU64): Promise<PanelResultContent> {
     return Promise.resolve({
       space, panel, resultId, descriptorHash: 'descriptor', kindHash: HASHES[Number(panel.at(-1))]!,
       descriptor: parseDescriptor({ record_type: 'plugin/items@1' })!,
-      result: parseResult({ records: panel.endsWith('2') ? this.records : [{ title: `Tab ${panel.at(-1)}` }] })!,
+      result: parseResult({ records: panel.endsWith('2') ? this.records : [{ title: `Tab ${panel.at(-1)}` }],
+        ...(this.more ? { page: { next_cursor: 'c2', truncated: false } } : {}) })!,
       appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
     });
   }
 
   override fetchKind(_host: HostId, hash: string): Promise<JsonObject> {
-    return Promise.resolve(hash === HASHES[2] ? { record: { type: 'object' }, view: DIFFS }
+    return Promise.resolve(hash === HASHES[2] ? { record: { type: 'object' }, paging: { mode: 'append', key: '/path' }, view: DIFFS }
       : { record: { type: 'object' }, view: { node: 'list', item: { node: 'text', text: '/title' } } });
   }
 }
@@ -647,6 +649,33 @@ describe('68: a newer diff', () => {
     await click(/^Send 1/);
     expect(app.prompts.calls[0]!.text).not.toContain('the diff has changed since');
   });
+});
+
+it('68: a file on a page that is not loaded is not called gone', async () => {
+  const app = await open();
+  await comment(3, 'Further down', 1);
+  app.daemon.more = true;
+  await app.refresh(files(1, 30));
+  await click('Show comments');
+  expect(cards()).toHaveLength(0);
+  expect(drafts()[0]!.textContent).not.toContain('no longer in the diff');
+  expect(app.store.place(app.key, app.store.entry(app.key).drafts[0]!.anchor)).toEqual({ at: 'unloaded' });
+});
+
+it('58: a popup that never got the page leaves the comments as they were', async () => {
+  const app = await open();
+  await comment(3, 'Drafted');
+  await pick(8);
+  write('Being written');
+  act(() => app.store.showRow(app.key, app.store.entry(app.key).drafts[0]!.id));
+  const before = app.store.entry(app.key);
+  const other = render(<DetailModal scope={scope} views={viewsOf('1')} port={app.daemon} claim={() => false} onClose={vi.fn()}
+    comments={{ store: app.store, space: () => offered() }} />);
+  await flush();
+  expect(within(other.container).queryByTestId('detail-comments')).toBeNull();
+  other.unmount();
+  const { box: written, expanded } = app.store.entry(app.key);
+  expect([written, expanded, before.expanded]).toEqual([before.box, true, true]);
 });
 
 describe('58: the views end', () => {

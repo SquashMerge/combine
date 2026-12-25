@@ -213,6 +213,18 @@ describe('31: the pointer', () => {
     expect(ranges().slice(-2)).toEqual(['new 3-4 pointer extended', 'new 1-5 pointer extended']);
   });
 
+  it('moves the nearer end for a Shift-click inside the range', () => {
+    const drawn = show();
+    const from = (cell: HTMLElement, to: HTMLElement) => { press(cell); move(middle(to)); release(); };
+    from(number('new', 1), lineRow('new', 6));
+    expect(ranges()).toEqual(['new 1-6 pointer']);
+    drawn.again({ picked: { anchor: picks[0]![0], fixed: false } });
+    for (const n of [2, 5, 1, 6]) click(number('new', n), { shiftKey: true });
+    expect(ranges().slice(1)).toEqual([
+      'new 2-6 pointer extended', 'new 1-5 pointer extended', 'new 1-6 pointer extended', 'new 1-6 pointer extended',
+    ]);
+  });
+
   it('takes a Shift-click for a click with nothing picked, on a saved draft and with the pick in another file', () => {
     const drawn = show([RECORD, { ...RECORD, path: 'src/b.ts' }]);
     click(number('new', 3), { shiftKey: true });

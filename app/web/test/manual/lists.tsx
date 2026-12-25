@@ -49,7 +49,7 @@ interface Stage { box: HTMLElement; list: HTMLElement; site: PanelSites }
 async function show(view: unknown, width: number, kept: boolean, records: readonly unknown[] = RECORDS): Promise<Stage> {
   drawn += 1;
   const site = new PanelSites('host' as HostId, '/work', `panel-${drawn}`, () => undefined, null);
-  const sites = { site: (path: string) => site.site('kind', path), keyAt: (at: string) => RECORDS[Number(at.slice(1))]!.id };
+  const sites = { site: (path: string) => site.site('kind', path), pending: () => site.pending, keyAt: (at: string) => RECORDS[Number(at.slice(1))]!.id };
   flushSync(() => root.render(
     <div key={drawn} style={{ width, height: 384, display: 'flex', flexDirection: 'column' }}>
       <section className="data-panel" data-fill="true">

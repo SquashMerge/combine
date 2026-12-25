@@ -320,6 +320,7 @@ function DataPanelInstance({
     sites.current = new PanelSites(hostId, space, panelId, restartSave, storedView);
   }
   const viewSites = useRef(new Map<string, ViewSites>());
+  const pendingRows = useRef<ReturnType<ViewSites['pending']>>(null);
   /** The host session of the last draw on screen. */
   const drawnSession = useRef<number | undefined>(undefined);
   const rowKeys = useRef<readonly (string | null)[]>([]);
@@ -865,11 +866,10 @@ function DataPanelInstance({
   const shown = drawn?.view;
   rowKeys.current = pages?.keys ?? [];
   // Whether a table or list returning to a row may still have it arrive.
-  if (sites.current !== null) {
-    const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
-      || pages?.waiting === true;
-    sites.current.pending = arriving ? 'arriving' : pages?.more === true || pages?.missing === true ? 'more' : null;
-  }
+  const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
+    || pages?.waiting === true;
+  pendingRows.current = arriving ? 'arriving' : pages?.more === true || pages?.missing === true ? 'more' : null;
+  if (sites.current !== null) sites.current.pending = pendingRows.current;
   const host = statusHost.current;
   shownSlot.current = host.shown;
   const onTable = view.content && shownSlot.current;
@@ -1138,6 +1138,7 @@ function DataPanelInstance({
     if (kept === undefined) {
       kept = {
         site: (path) => sites.current?.site(hash, path),
+        pending: () => pendingRows.current,
         keyAt: (at) => rowKeys.current[Number(at.slice(1))] ?? null,
         focused: new Map(),
         status: host,

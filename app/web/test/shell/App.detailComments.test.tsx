@@ -497,6 +497,47 @@ describe('77: quitting', () => {
     expect(left()).toHaveLength(1);
   });
 
+  it('has every key and all of the page under it to itself, also with the focus nowhere', async () => {
+    const app = await mount();
+    const views = viewsOf('12');
+    views[1] = {
+      ...views[1]!, state: 'failed', error: { code: 'not_approved', message: 'gh is not approved', line: null, column: null, snippet: null },
+      plugin: { ...views[1]!.plugin, announcement: null, sourceApproval: { name: 'github', scope: { type: 'host' } } },
+    };
+    await app.open('12', views);
+    await comment(3, 'Drafted');
+    await click(screen.getByRole('tab', { name: 'Checks' }));
+    await click(button('Review sources'));
+    const plugins = () => document.querySelector<HTMLElement>('.plugins');
+    expect([plugins() !== null, plugins()!.closest('[inert]')]).toEqual([true, null]);
+    await ask(app);
+    expect([...document.querySelectorAll('.shell, .plugins')].map((layer) => layer.parentElement!.closest('[inert]') !== null)).toEqual([true, true]);
+    expect(asks()!.closest('[inert]')).toBeNull();
+    // As after a click on the question's text.
+    act(() => (document.activeElement as HTMLElement).blur());
+    fireEvent.keyDown(document.body, { key: 'Tab' });
+    expect(document.activeElement).toBe(button('Keep open'));
+    act(() => (document.activeElement as HTMLElement).blur());
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await flush();
+    expect([asks(), plugins() !== null, plugins()!.closest('[inert]')]).toEqual([null, true, null]);
+  });
+
+  it('takes Escape and Tab from the popup with the focus nowhere', async () => {
+    const app = await mount();
+    await app.open();
+    await comment(3, 'Drafted');
+    await ask(app);
+    expect(modal()!.closest('.shell-layers[inert]')).not.toBeNull();
+    act(() => (document.activeElement as HTMLElement).blur());
+    fireEvent.keyDown(document.body, { key: 'Tab' });
+    expect(document.activeElement).toBe(button('Keep open'));
+    act(() => (document.activeElement as HTMLElement).blur());
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await flush();
+    expect([asks(), modal() !== null, screen.queryByTestId('detail-close-question')]).toEqual([null, true, null]);
+  });
+
   it('lies over another dialog, and only the question goes', async () => {
     const app = await mount();
     await leave(app);

@@ -112,6 +112,11 @@ button[aria-disabled="true"] {
   color: var(--danger);
 }
 
+/* All that a question over the whole page makes inert. It takes no box. */
+.shell-layers {
+  display: contents;
+}
+
 .shell {
   display: flex;
   height: 100vh;

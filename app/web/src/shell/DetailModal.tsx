@@ -96,7 +96,8 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
   const announced = views.find(({ plugin }) => plugin.announcement?.subject !== undefined)?.plugin.announcement?.subject;
   if (subject === null && announced !== undefined) setSubject(announced);
   const { hostId, space } = scope;
-  const commentKey = useMemo(() => (subject === null ? null : { space: { hostId, path: space }, subject }), [hostId, space, subject]);
+  // A popup that didn't get the page shows no comments: they are left as they were.
+  const commentKey = useMemo(() => (!ownsFocus || subject === null ? null : { space: { hostId, path: space }, subject }), [hostId, ownsFocus, space, subject]);
   const store = comments?.store;
   useLayoutEffect(() => (commentKey === null ? undefined : store?.show(commentKey)), [commentKey, store]);
   const count = useDetailEntry(comments, commentKey, unsent);

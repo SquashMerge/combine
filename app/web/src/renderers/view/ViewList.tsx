@@ -307,11 +307,12 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const comments = useContext(DiffCommentsContext);
   const report = comments?.report;
   const subject = comments?.subject ?? null;
-  const complete = memory?.pending() == null;
+  // Asked of the panel: one that keeps no places has pages as well.
+  const complete = context === undefined || context.sites.pending() === null;
+  // Apart from the reports, so that the next one replaces the last.
+  useLayoutEffect(() => (fill && report !== undefined ? () => report(null) : undefined), [fill, report]);
   useLayoutEffect(() => {
-    if (!fill || report === undefined) return;
-    report({ files: files.filter((file) => file !== null), subject, complete });
-    return () => report(null);
+    if (fill) report?.({ files: files.filter((file) => file !== null), subject, complete });
   }, [complete, fill, files, report, subject]);
   // The files with comments alone are parsed for them, and each comment is looked for once in a diff.
   const places = useMemo(() => new WeakMap<DiffAnchor, DiffPlace>(), [complete, files, subject]);

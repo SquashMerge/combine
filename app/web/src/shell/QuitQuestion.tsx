@@ -10,6 +10,8 @@ import { countUnsent, type DetailCommentStore } from './useDetailComments';
 /** One request of the app's: a new object each time, since each wants an answer. */
 export interface Asked {
   leave: Leaving;
+  /** Where the focus was. */
+  from: Element | null;
 }
 
 interface QuitQuestionProps {
@@ -44,7 +46,7 @@ export function QuitQuestion({ port, store, asked, onAsked }: QuitQuestionProps)
   useEffect(() => {
     let live = true;
     let stop: (() => void) | undefined;
-    port.onQuitRequested((leave) => live && onAsked({ leave })).then((unsubscribe) => {
+    port.onQuitRequested((leave) => live && onAsked({ leave, from: document.activeElement })).then((unsubscribe) => {
       if (live) stop = unsubscribe;
       else unsubscribe();
     }, failed);
@@ -73,6 +75,7 @@ export function QuitQuestion({ port, store, asked, onAsked }: QuitQuestionProps)
       cancelLabel="Keep open"
       confirmLabel={`${verb} anyway`}
       danger
+      over={asked}
       onCancel={() => onAsked(null)}
       onConfirm={() => {
         if (leaving.current) return;

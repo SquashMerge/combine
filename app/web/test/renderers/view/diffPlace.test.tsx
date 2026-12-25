@@ -311,7 +311,7 @@ it('4: keeps a scroll that arrives with a new measurement', () => {
 function remembered(records: readonly { path: string }[], saved?: unknown) {
   const sites = new PanelSites('host' as HostId, '/work', 'panel', () => undefined, saved);
   const site = () => sites.site('kind', '');
-  const kept: ViewSites = { site, keyAt: (at) => records[Number(at.slice(1))]!.path };
+  const kept: ViewSites = { site, pending: () => sites.pending, keyAt: (at) => records[Number(at.slice(1))]!.path };
   const view = <View view={LIST} records={records} nowMs={0} zone={0} sites={kept} />;
   return { site, view, draw: () => render(view) };
 }
@@ -569,7 +569,7 @@ it('42: keeps the focus on the row of a plain list, by its key, when a panel dra
   const draw = (result: number, paths: readonly string[]) => (
     <View key={result} view={{ node: 'list', item: { node: 'text', value: '/path' } }} nowMs={0} zone={0}
       records={paths.map((path) => ({ path }))}
-      sites={{ site: () => undefined, keyAt: (at) => paths[Number(at.slice(1))]!, focused }} />
+      sites={{ site: () => undefined, pending: () => null, keyAt: (at) => paths[Number(at.slice(1))]!, focused }} />
   );
   const drawn = render(draw(1, ['a', 'b', 'c']));
   settle(sized);
@@ -616,7 +616,7 @@ function newer(item: unknown) {
   const focused = new Map<string, FocusPlace>();
   return (result: number, records: readonly { id: string }[]) => (
     <View key={result} view={{ node: 'list', item }} records={records} nowMs={0} zone={0}
-      sites={{ site: () => undefined, keyAt: (at) => records[Number(at.slice(1))]!.id, focused }} />
+      sites={{ site: () => undefined, pending: () => null, keyAt: (at) => records[Number(at.slice(1))]!.id, focused }} />
   );
 }
 
@@ -729,7 +729,7 @@ it('keeps the line of a diff without a row key through a newer draw, and starts 
   const sites = new PanelSites('host' as HostId, '/work', 'panel', () => undefined);
   const draw = (result: number, records: readonly unknown[]) => (
     <View key={result} view={LIST} records={records} nowMs={0} zone={0}
-      sites={{ site: () => sites.site('kind', ''), keyAt: () => null }} />
+      sites={{ site: () => sites.site('kind', ''), pending: () => sites.pending, keyAt: () => null }} />
   );
   const drawn = render(draw(1, files(4)));
   settle(sized);

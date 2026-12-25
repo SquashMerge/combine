@@ -2993,6 +2993,7 @@ export function App({
 
   return (
     <TerminalLookContext.Provider value={look.terminal}>
+    <div className="shell-layers" inert={quitAsked !== null}>
     <div className="shell" ref={shell} inert={detail?.claimed === true || managementView !== null || pluginsView !== null} tabIndex={-1}>
       <SpaceRail
         snapshot={snapshot}
@@ -3430,6 +3431,7 @@ export function App({
         {...(openUrlPort === undefined ? {} : { openUrlPort })}
       />
     )}
+    </div>
     {quitPort !== undefined && detailComments !== undefined && (
       <QuitQuestion port={quitPort} store={detailComments.store} asked={quitAsked} onAsked={setQuitAsked} />
     )}

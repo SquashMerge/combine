@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 
 interface ConfirmDialogProps {
@@ -15,6 +15,11 @@ interface ConfirmDialogProps {
    * the hold to end. A question opened by the pointer starts with no hold.
    */
   keyHeld?: boolean;
+  /**
+   * For a question over the whole page: where the focus was, since the page under it is inert by now.
+   * No key goes on to the page, and with the focus nowhere `Escape` and `Tab` are still the question's.
+   */
+  over?: { from: Element | null };
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -33,19 +38,22 @@ export function ConfirmDialog({
   cancelLabel = 'Cancel',
   danger = false,
   keyHeld = false,
+  over,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
   // One may be over another.
   const id = useId();
+  const backdrop = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
   const details = useRef<HTMLDivElement>(null);
   const heldKey = useRef(keyHeld);
   const [holding, setHolding] = useState(keyHeld);
 
+  const opened = useRef(over);
   useEffect(() => {
-    const previous = document.activeElement;
+    const previous = opened.current === undefined ? document.activeElement : opened.current.from;
     cancel.current?.focus();
     return () => {
       if (previous instanceof HTMLElement) previous.focus();
@@ -88,7 +96,7 @@ export function ConfirmDialog({
     if (event.repeat && isActivationKey(event.key)) event.preventDefault();
   }
 
-  function onKeyDown(event: KeyboardEvent) {
+  function onKeyDown(event: Pick<globalThis.KeyboardEvent, 'key' | 'shiftKey' | 'preventDefault'>) {
     if (event.key === 'Escape') {
       event.preventDefault();
       onCancel();
@@ -102,8 +110,24 @@ export function ConfirmDialog({
     stops[next]?.focus();
   }
 
+  const latestKeyDown = useRef(onKeyDown);
+  useLayoutEffect(() => { latestKeyDown.current = onKeyDown; });
+  const alone = over !== undefined;
+  useEffect(() => {
+    if (!alone) return;
+    // On the body: after the question's own handlers, and before the page's on the document and window.
+    const { body } = document;
+    function own(event: globalThis.KeyboardEvent) {
+      if (!(event.target instanceof Node && backdrop.current?.contains(event.target))) latestKeyDown.current(event);
+      event.stopPropagation();
+    }
+    body.addEventListener('keydown', own);
+    return () => body.removeEventListener('keydown', own);
+  }, [alone]);
+
   return (
     <div
+      ref={backdrop}
       className="confirm-backdrop"
       onKeyDown={onKeyDown}
       onClick={(event) => {
