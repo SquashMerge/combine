@@ -1839,6 +1839,7 @@ mod tests {
             fresh_publication: false,
             later_pages: vec![],
             subject: None,
+            changes: None,
         });
         write_daemon(&mut rig, opened_detail(activation, "selected_issue"));
         let (

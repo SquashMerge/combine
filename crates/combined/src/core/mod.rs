@@ -3,6 +3,7 @@
 mod agent_programs;
 mod caller;
 mod canonical;
+mod change_checks;
 mod config;
 mod driver;
 mod effects;
@@ -48,6 +49,7 @@ mod trust;
 mod watch_pause;
 
 pub use crate::model::SelectionContext;
+pub use change_checks::{ChangeChecks, ChangesKey, CheckOrder};
 
 pub use agent_programs::{
     agent_program, describe_refusal, dollar, events_refusal, unknown_session_refusal, AgentProgram,
@@ -140,11 +142,11 @@ pub use panel_store::{
     MAX_CHECKS_IN_FLIGHT, REMOVED_IDS_MAX, SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
 };
 pub use panel_wire::{
-    closed_summary, events_type_listing, execution_manifest_reply, panel_error_code, panel_part,
-    panel_reply, panel_result, panel_summary, panels_loading, panels_message,
-    panels_message_with_settings, pin_answer, space_plugins, CLOSED_TRIMMED, PANELS_LOADING,
-    PART_REFUSED, PIN_UNDONE, PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED,
-    TRIMMED_REASON,
+    changes_type_listing, closed_summary, events_type_listing, execution_manifest_reply,
+    panel_error_code, panel_part, panel_reply, panel_result, panel_summary, panels_loading,
+    panels_message, panels_message_with_settings, pin_answer, space_plugins, CLOSED_TRIMMED,
+    PANELS_LOADING, PART_REFUSED, PIN_UNDONE, PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE,
+    SKIPPED_TRIMMED, TRIMMED_REASON,
 };
 pub use panels::{
     normalize_cwd, panel_folder_refusal, parse_terminal_panel, shell_spec, template_info,
@@ -189,16 +191,17 @@ pub use render_status::{
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
 pub use scheduler::{
-    AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ClientView, CreateRefusal,
-    ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus, LastRun, ManifestRefusal,
-    ManifestView, PageRefusal, PageRunState, PanelAnnouncement, PluginPanelStatus, Priority,
-    ProjectOrder, PublicationContext, RefreshRefusal, Refreshed, ResultKind, ResultRefusal,
-    RunDone, RunOrder, RunOutcome, RunStatus, RunTicket, ScheduledResult, Scheduler,
-    SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectedPanelStatus,
-    SelectedStatusRefusal, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector,
-    TrustStatus, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS,
-    JUMP_STREAK_MAX, MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESTORE_PAGES_MAX,
-    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ChangesOrder, ChangesSummary,
+    ClientView, CreateRefusal, ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus,
+    LastRun, ManifestRefusal, ManifestView, PageRefusal, PageRunState, PanelAnnouncement,
+    PluginPanelStatus, Priority, ProjectOrder, PublicationContext, RefreshRefusal, Refreshed,
+    ResultKind, ResultRefusal, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
+    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
+    SchedulerTiming, SelectedPanelStatus, SelectedStatusRefusal, SelectionReadRefusal,
+    SelectionRefreshRefusal, StatusSelector, TrustStatus, UserApproval,
+    ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX,
+    MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESTORE_PAGES_MAX, RESULTS_MAX_BYTES,
+    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 pub(crate) use scheduler::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 #[cfg(feature = "test-support")]

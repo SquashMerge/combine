@@ -47,6 +47,7 @@ fn plugin_entry() -> PanelSummary {
                 fresh_publication: false,
                 later_pages: Vec::new(),
                 subject: None,
+                changes: None,
             }),
             selection_empty: false,
             failed_generation: None,

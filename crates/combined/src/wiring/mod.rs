@@ -20,6 +20,7 @@ use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::project_files::FsProjectFiles;
 use crate::adapters::fs::scratch_store::FsScratchStore;
 use crate::adapters::fs::thread_store::FsThreadStore;
+use crate::adapters::git::{GitConfig, GitLocalChanges};
 use crate::adapters::loader::{DiagramLimits, LoaderLimits};
 use crate::core::{
     Core, CoreConfig, Driver, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
@@ -268,6 +269,7 @@ pub fn server_parts_with_panels(
         caller_identity: None,
         mcp_audit: Arc::new(StderrAudit),
         loader_engine: panels.loader,
+        local_changes: panels::default_local_changes(),
         host_trust: Arc::new(NoHostTrust),
         scheduler: SchedulerSettings::production(),
         streams: None,
@@ -558,6 +560,11 @@ impl Startup {
             mcp_https_fixture,
         );
         let mcp = Arc::clone(&wiring.mcp);
+        let local_changes = GitLocalChanges::new(GitConfig::new(
+            data_dir.path().to_path_buf(),
+            home.clone().map(PathBuf::into_os_string),
+        ))
+        .map_err(|error| StartError::Runtime(format!("cannot prepare git reads: {error}")))?;
         let plugin_host = plugins::helper(
             helper_config,
             std::env::current_exe().ok(),
@@ -596,6 +603,7 @@ impl Startup {
             parts.plugin_host = plugin_host;
             parts.threads = Arc::new(FsThreadStore::new(data_dir.threads()));
             parts.agent_inbox = agent_inbox;
+            parts.local_changes = Arc::new(local_changes);
             parts.streams = Some(StreamParts {
                 runner: wiring.streams,
                 lane: loader::build_lane(wall),

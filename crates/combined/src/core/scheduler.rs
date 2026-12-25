@@ -25,10 +25,11 @@ use super::panel_store::{PanelApiError, PluginPanelEntry, SelectionIncarnation};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
 use super::plugin_listing::{list_kinds, list_plugins, ListedKind, SettingsView, SpaceListing};
 use super::plugins::{
-    chosen_install, events_descriptor, events_facts, events_param_schema, events_params_digest,
-    is_events_reference, kind_descriptor, panel_descriptor, resolve, usable_install, Availability,
-    EventDeclaration, EventIndex, EventInstall, LockInput, PluginEventTopics, PluginFacts,
-    Resolved,
+    changes_base_schema, changes_digest, changes_facts, changes_subject, chosen_install,
+    events_descriptor, events_facts, events_param_schema, events_params_digest,
+    is_built_in_reference, is_changes_reference, is_events_reference, kind_descriptor,
+    panel_descriptor, resolve, usable_install, Availability, EventDeclaration, EventIndex,
+    EventInstall, LockInput, PluginEventTopics, PluginFacts, Resolved, BASE_SETTING,
 };
 use super::records::{
     paging_of, Descriptor, PagingMode, ResultPage, RunDescriptor, Schema, TABLE_RECORDS_MAX,
@@ -48,10 +49,10 @@ use super::trust::{
 use crate::model::EventTrigger;
 pub use crate::model::SelectionContext;
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor, EventEmitter,
-    EventSource, KindRef, ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile,
-    Provenance, RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope,
-    SpaceFile, SpaceId, SpaceSettings, Subject,
+    parse_plugin_lock, parse_space_settings, BaseName, ChangesHead, ContentHash, EventAncestor,
+    EventCursor, EventEmitter, EventSource, KindRef, ManifestApproval, Millis, NotABase, Origin,
+    ParamSchema, PluginLock, PluginPanelFile, Provenance, RefreshAppendRefusal, RefreshPolicy,
+    RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, SpaceSettings, Subject,
 };
 use crate::ports::{
     HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
@@ -234,6 +235,7 @@ pub struct ValidatedScheduledCompletion {
     refreshed: Option<ValidatedRefresh>,
     page: Option<ResultPage>,
     row_refs: Option<Arc<[RefDigest]>>,
+    changes: Option<Box<ChangesSummary>>,
 }
 
 pub(in crate::core) struct ValidatedRefresh {
@@ -262,11 +264,39 @@ impl ScheduledValidation {
             refreshed,
             page: None,
             row_refs: None,
+            changes: None,
         }
+    }
+
+    /// The completion of a run that gave no result.
+    pub fn failed(
+        &self,
+        finished_ms: u64,
+        code: &str,
+        message: String,
+    ) -> ValidatedScheduledCompletion {
+        self.seal(
+            ScheduledResult {
+                finished_unix_ms: finished_ms,
+                outcome: RunOutcome::Failed,
+                code: Some(code.to_owned()),
+                message: Some(message),
+                records: None,
+                errors: None,
+                as_of_unix_ms: None,
+                text: None,
+            },
+            None,
+        )
     }
 }
 
 impl ValidatedScheduledCompletion {
+    pub fn with_changes(mut self, changes: ChangesSummary) -> Self {
+        self.changes = Some(Box::new(changes));
+        self
+    }
+
     pub(in crate::core) fn with_page(mut self, page: Option<ResultPage>) -> Self {
         self.page = page;
         self
@@ -377,12 +407,16 @@ pub struct ProjectOrder {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchedulerEffect {
     /// Read the space's file and answer with [`Scheduler::apply_space_file`].
-    ReadSpaceFile { space: SpaceId, file: SpaceFile },
+    ReadSpaceFile {
+        space: SpaceId,
+        file: SpaceFile,
+    },
     /// Run this loader and answer with a [`RunDone`].
     Run(RunOrder),
     /// Read the ring, make the Events panel's lines off the server loop and answer with
     /// [`Scheduler::apply_projection`]. It needs no permit and never queues.
     Project(ProjectOrder),
+    ReadChanges(Box<ChangesOrder>),
     /// The run is no longer wanted: its panel changed, lost its approval, stopped being
     /// runnable, was asked for again or is gone. If the engine hasn't started it, it mustn't;
     /// it is answered [`RunDone::Skipped`]. A run already going finishes, and its result is
@@ -421,6 +455,25 @@ pub struct ScheduledResult {
     pub as_of_unix_ms: Option<u64>,
     /// The result text; set only for `Ok` and `Partial`.
     pub text: Option<Arc<str>>,
+}
+
+/// What a result of a local changes panel is a diff of, beside its records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangesSummary {
+    pub head: ChangesHead,
+    pub new_files_left_out: u64,
+}
+
+/// A run of a local changes panel, answered from git rather than by the loader engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangesOrder {
+    pub ticket: RunTicket,
+    pub space: SpaceId,
+    pub panel: String,
+    pub base: Option<BaseName>,
+    /// Set for a later page of an earlier read.
+    pub cursor: Option<Arc<str>>,
+    pub validation: ScheduledValidation,
 }
 
 /// What a spawned run reports back.
@@ -475,6 +528,8 @@ pub struct LastGood {
     pub subject: Option<Subject>,
     pub finished_unix_ms: u64,
     pub finished_at: Millis,
+    /// What the result of a local changes panel is a diff of.
+    pub changes: Option<Box<ChangesSummary>>,
     pub as_of_unix_ms: u64,
     pub records: Option<usize>,
     pub errors: Option<usize>,
@@ -659,6 +714,8 @@ pub struct AnnouncedResult {
     pub later_pages: Vec<u64>,
     /// The selection the result was loaded for.
     pub subject: Option<Subject>,
+    /// What the result of a local changes panel is a diff of.
+    pub changes: Option<Box<ChangesSummary>>,
 }
 
 /// What a plugin panel's `panels` entry says of the panel, as the scheduler computes it. It shows
@@ -868,11 +925,24 @@ enum LaunchKind {
         params_json: String,
         install: Arc<EventInstall>,
     },
+    /// The built-in local changes panel: the server asks git about the space's folder.
+    Changes { base: Option<BaseName> },
     /// The built-in Events panel: reads the ring for `patterns` and keeps the last `keep`.
     Projection {
         patterns: Arc<[String]>,
         keep: usize,
     },
+}
+
+impl Launch {
+    /// Whether a person can ask for this run or a later page of it: a projection follows the
+    /// ring instead.
+    fn on_request(&self) -> bool {
+        matches!(
+            self.kind,
+            LaunchKind::Loader { .. } | LaunchKind::Changes { .. }
+        )
+    }
 }
 
 /// What a panel does when it is due, once its evaluation is runnable.
@@ -1285,8 +1355,20 @@ fn effective_input(
     selection: Option<&SelectionContext>,
     page: Option<&str>,
 ) -> Option<Arc<str>> {
-    let manifest = eval.manifest.as_ref()?;
     let kind = eval.fill.as_ref().map(|kind| kind.kind_hash());
+    // The local changes panel has no manifest: its digest stands for the base, and it follows
+    // no selection.
+    if let Some(LaunchKind::Changes { base }) = eval.launch.as_ref().map(|launch| &launch.kind) {
+        let input = json!({
+            "revision": revision,
+            "digest": eval.hash,
+            "kind": kind,
+            "base": base.as_ref().map(BaseName::as_str),
+            "page": page,
+        });
+        return Some(Arc::from(canonical_json(&input)));
+    }
+    let manifest = eval.manifest.as_ref()?;
     let mut input = selection_input(selection);
     input.extend([
         ("revision".to_owned(), json!(revision)),
@@ -1396,6 +1478,8 @@ struct Ran {
 }
 
 struct RunSlot {
+    /// A local changes read: a pool of its own, of one, outside the engine's permits.
+    local: bool,
     key: TargetKey,
     generation: u64,
     priority: Priority,
@@ -1590,6 +1674,9 @@ fn evaluate(
     }
     if sp.settings.unread() || sp.lock.unread() {
         return Evaluation::pending(file.reference.to_string());
+    }
+    if is_changes_reference(&file.reference) {
+        return evaluate_changes(file, settings_input(&sp.settings), kinds);
     }
     let lock = lock_input(&sp.lock);
     let resolved = match resolve(&file.reference, &space.0, &trust.plugins, &lock) {
@@ -1789,6 +1876,67 @@ fn shared_kind_fallback_approved(
 
 /// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
 /// manifest and no approval. Its hash slot holds the params digest.
+fn evaluate_changes(
+    file: &PluginPanelFile,
+    settings: SettingsInput<'_>,
+    kinds: &KindIndex,
+) -> Evaluation {
+    let facts = changes_facts();
+    let stopped = |problem| Evaluation::stopped(changes_facts(), None, problem);
+    if let Err(problem) = resolve_params(
+        &ParamSchema::default(),
+        &file.params,
+        SettingsInput::Missing,
+    ) {
+        return stopped(problem);
+    }
+    let resolution = match resolve_params(&changes_base_schema(), &BTreeMap::new(), settings) {
+        Ok(resolution) => resolution,
+        Err(problem) => return stopped(problem),
+    };
+    let text = resolution
+        .params
+        .iter()
+        .find(|param| param.name == "base")
+        .and_then(|param| param.value.as_str())
+        .unwrap_or_default();
+    let base = match BaseName::parse(text) {
+        Ok(base) => base,
+        Err(NotABase) => {
+            return stopped(Problem {
+                code: ProblemCode::InvalidParams,
+                message: format!("the space setting {BASE_SETTING} isn't a branch or commit name"),
+                param: None,
+                level: Some(ParamLevel::Setting),
+                setting: Some(BASE_SETTING.to_owned()),
+            });
+        }
+    };
+    let Some(kind) = kinds.built_in(1, "diff") else {
+        return stopped(Problem::new(
+            ProblemCode::PluginUnavailable,
+            "the built-in diff kind isn't available".to_owned(),
+        ));
+    };
+    let digest = changes_digest(text);
+    Evaluation {
+        pending: false,
+        facts,
+        policy: Some(RefreshPolicy::Manual),
+        hash: Some(digest.clone()),
+        input: Some(digest),
+        launch: Some(Launch {
+            descriptor: kind_descriptor("combine", &kind),
+            kind: LaunchKind::Changes { base },
+            triggers: Arc::from([]),
+            declared: Arc::from([]),
+        }),
+        fill: Some(kind),
+        params: Some(Vec::new()),
+        ..Evaluation::pending(String::new())
+    }
+}
+
 fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
     let facts = events_facts();
     let resolution =
@@ -2516,7 +2664,7 @@ impl Scheduler {
         space: &SpaceId,
         file: &PluginPanelFile,
     ) -> Result<Option<SelectionInputs<'_>>, PanelApiError> {
-        if is_events_reference(&file.reference)
+        if is_built_in_reference(&file.reference)
             || self.trust_accepted
                 && resolve(
                     &file.reference,
@@ -3314,10 +3462,7 @@ impl Scheduler {
             .as_ref()
             .filter(|eval| eval.runnable())
             .ok_or(Input(SelectionReadRefusal::NotReady))?;
-        if !matches!(
-            eval.launch.as_ref().map(|launch| &launch.kind),
-            Some(LaunchKind::Loader { .. })
-        ) {
+        if !eval.launch.as_ref().is_some_and(Launch::on_request) {
             return Err(Input(SelectionReadRefusal::InvalidInput));
         }
         let target = if entry.dependent {
@@ -3424,10 +3569,7 @@ impl Scheduler {
             }
             (Audience::Shared, &entry.shared)
         };
-        if !matches!(
-            eval.launch.as_ref().map(|launch| &launch.kind),
-            Some(LaunchKind::Loader { .. })
-        ) {
+        if !eval.launch.as_ref().is_some_and(Launch::on_request) {
             return Err(Input(SelectionReadRefusal::InvalidInput));
         }
         let input = effective_input(eval, entry.revision, target.selection.as_ref(), None)
@@ -3995,6 +4137,20 @@ impl Scheduler {
             parse_topics_param(topics).map_err(|_| refuse("params", TOPICS_REFUSAL.to_owned()))?;
             return Ok(String::new());
         }
+        if is_changes_reference(&file.reference) {
+            resolve_params(
+                &ParamSchema::default(),
+                &file.params,
+                SettingsInput::Missing,
+            )
+            .map_err(|problem| refuse("params", problem.message))?;
+            // Its base is a space setting. A bad one is shown on the panel, where it can be
+            // put right, so it refuses nothing here.
+            if self.spaces.get(space).is_none_or(|sp| sp.settings.unread()) {
+                return Err(refuse("plugin", PLACE_STILL_READING.to_owned()));
+            }
+            return Ok(String::new());
+        }
         match resolve(
             &file.reference,
             &space.0,
@@ -4040,6 +4196,62 @@ impl Scheduler {
             revision: entry.revision,
             generation: entry.shared.generation,
         })
+    }
+
+    /// Reads a local changes panel again after its folder changed. A run already waiting or
+    /// going covers it.
+    pub fn refresh_changed(&mut self, space: &SpaceId, panel: &str, now: Millis) {
+        let key = (space.clone(), panel.to_owned());
+        if !self.reads_locally(&TargetKey::shared(&key))
+            || self.refreshable(&key).is_err()
+            || self.panel(&key).is_none_or(|entry| !entry.shared.idle())
+        {
+            return;
+        }
+        self.admit_shared(&key, Priority::Interval, Cause::Automatic);
+        self.pump(now);
+    }
+
+    /// The local changes panels that can be read, with the base each compares with.
+    pub fn changes_panels(&self) -> impl Iterator<Item = (&SpaceId, &str, Option<&BaseName>)> {
+        self.spaces.iter().flat_map(|(space, sp)| {
+            sp.panels.iter().filter_map(move |(panel, entry)| {
+                let eval = entry.eval.as_ref().filter(|eval| eval.runnable())?;
+                match &eval.launch.as_ref()?.kind {
+                    LaunchKind::Changes { base } => Some((space, panel.as_str(), base.as_ref())),
+                    _ => None,
+                }
+            })
+        })
+    }
+
+    /// Whether a run has been withdrawn, or overtaken, since it was ordered.
+    pub fn run_is_withdrawn(&self, ticket: RunTicket) -> bool {
+        self.running
+            .get(&ticket)
+            .is_none_or(|slot| slot.withdrawn || !self.current(slot, ticket))
+    }
+
+    /// Whether a run is still the one its panel waits for.
+    pub fn run_is_current(&self, ticket: RunTicket) -> bool {
+        self.running
+            .get(&ticket)
+            .is_some_and(|slot| self.current(slot, ticket))
+    }
+
+    /// Drops a local changes read nobody waits for any more: nothing is recorded and it isn't
+    /// queued again.
+    pub fn drop_read(&mut self, ticket: RunTicket, now: Millis) {
+        if !self.running.get(&ticket).is_some_and(|slot| slot.local) {
+            return;
+        }
+        let Some(slot) = self.free_ticket(ticket) else {
+            return;
+        };
+        if self.holds(&slot, ticket) {
+            self.drop_page_run(&slot);
+        }
+        self.pump(now);
     }
 
     fn refreshable(&self, key: &Key) -> Result<&PanelSched, RefreshRefusal> {
@@ -5103,7 +5315,7 @@ impl Scheduler {
                         };
                         Some((descriptor.clone(), Arc::clone(patterns), *keep))
                     }
-                    LaunchKind::Loader { .. } => None,
+                    LaunchKind::Loader { .. } | LaunchKind::Changes { .. } => None,
                 })
             else {
                 continue;
@@ -5146,9 +5358,12 @@ impl Scheduler {
 
     /// The next run of `priority` that may start, taken out of the queue or the deferred list,
     /// with its stamp. The priority's spaces take turns in byte order after the one it served
-    /// last; in the chosen space its oldest run goes, queued or deferred.
-    fn take(&mut self, priority: Priority) -> Option<(TargetKey, u64)> {
+    /// last; in the chosen space its oldest run goes, queued or deferred. A local changes
+    /// read waits only for the one before it; `loaders_free` says whether the engine has a
+    /// permit for the rest.
+    fn take(&mut self, priority: Priority, loaders_free: bool) -> Option<(TargetKey, u64)> {
         let mut ready: BTreeMap<SpaceId, bool> = BTreeMap::new();
+        let reading = self.running.values().any(|slot| slot.local);
         let mut oldest: BTreeMap<SpaceId, (u64, bool)> = BTreeMap::new();
         let queued = self.queue[priority.index()]
             .iter()
@@ -5162,9 +5377,18 @@ impl Scheduler {
             .map(|(stamp, key)| (*stamp, key, true));
         for (stamp, key, from_deferred) in queued.chain(deferred) {
             let space = &key.panel.0;
-            let ok = *ready
-                .entry(space.clone())
-                .or_insert_with(|| self.space_ready(space));
+            let ok = if self.reads_locally(key) {
+                !reading
+                    && self
+                        .spaces
+                        .get(space)
+                        .is_some_and(SpaceSched::inputs_current)
+            } else {
+                loaders_free
+                    && *ready
+                        .entry(space.clone())
+                        .or_insert_with(|| self.space_ready(space))
+            };
             if !ok || self.held(key) {
                 continue;
             }
@@ -5190,6 +5414,18 @@ impl Scheduler {
             target.deferred = None;
         }
         Some((key, stamp))
+    }
+
+    fn reads_locally(&self, key: &TargetKey) -> bool {
+        self.panel(&key.panel)
+            .and_then(|panel| panel.eval.as_ref())
+            .and_then(|eval| eval.launch.as_ref())
+            .is_some_and(|launch| matches!(launch.kind, LaunchKind::Changes { .. }))
+    }
+
+    /// How many runs hold one of the engine's permits.
+    fn loading(&self) -> usize {
+        self.running.values().filter(|slot| !slot.local).count()
     }
 
     /// Whether the panel's waiting run is automatic work of an inactive space: it stays where it
@@ -5231,7 +5467,7 @@ impl Scheduler {
     /// since the last interval refresh, a waiting interval refresh goes next. Deferred runs
     /// wait at their own priority beside the queued ones, so the queue cap never holds one
     /// back.
-    fn pick(&mut self) -> Option<(Priority, TargetKey, u64)> {
+    fn pick(&mut self, loaders_free: bool) -> Option<(Priority, TargetKey, u64)> {
         let mut order = Vec::with_capacity(5);
         if self.since_initial >= JUMP_STREAK_MAX {
             order.push(Priority::Initial);
@@ -5241,7 +5477,7 @@ impl Scheduler {
         }
         order.extend([Priority::Jump, Priority::Interval, Priority::Initial]);
         order.into_iter().find_map(|priority| {
-            let (key, stamp) = self.take(priority)?;
+            let (key, stamp) = self.take(priority, loaders_free)?;
             Some((priority, key, stamp))
         })
     }
@@ -5270,27 +5506,37 @@ impl Scheduler {
         else {
             return;
         };
-        let LaunchKind::Loader {
-            loader,
-            allowed_cli,
-            mcp_access,
-            params_json,
-            install,
-        } = &launch.kind
-        else {
-            return;
+        let (engine, base) = match &launch.kind {
+            LaunchKind::Loader {
+                loader,
+                allowed_cli,
+                mcp_access,
+                params_json,
+                install,
+            } => (
+                Some((
+                    Arc::clone(loader),
+                    params_json.clone(),
+                    allowed_cli.clone(),
+                    mcp_access.clone(),
+                    Arc::clone(install),
+                )),
+                None,
+            ),
+            LaunchKind::Changes { base } => (None, base.clone()),
+            LaunchKind::Projection { .. } => return,
         };
+        let local = engine.is_none();
         let manifest_hash = eval.hash.clone().unwrap_or_default();
         let descriptor = Arc::new(launch.descriptor.clone());
         let kind = eval.fill.clone();
         let provider = eval.provider.clone();
-        let loader = Arc::clone(loader);
-        let params = params_json.clone();
-        let allowed_cli = allowed_cli.clone();
-        let mcp_access = mcp_access.clone();
         let declared = Arc::clone(&launch.declared);
         let revision = panel.revision;
-        let emitter_install = (key.audience == Audience::Shared).then(|| Arc::clone(install));
+        let emitter_install = engine
+            .as_ref()
+            .filter(|_| key.audience == Audience::Shared)
+            .map(|(.., install)| Arc::clone(install));
         let paged = paging_of(&launch.descriptor).is_some();
         let page_run = panel
             .target(key.audience)
@@ -5327,40 +5573,53 @@ impl Scheduler {
             ),
         };
         let recent_through = sp.ring_head;
-        let s2 = S2RunOrder {
-            selection: target.selection.clone().map(Box::new),
-            validation: ScheduledValidation {
-                instance: self.selection.instance.clone(),
-                ticket,
-                descriptor: Arc::clone(&descriptor),
-                kind: kind.clone(),
-            },
-        };
-        let order = RunOrder {
+        let validation = ScheduledValidation {
+            instance: self.selection.instance.clone(),
             ticket,
-            space: key.panel.0.clone(),
-            panel: key.panel.1.clone(),
-            generation,
-            manifest_hash: manifest_hash.clone(),
-            loader,
-            params,
-            allowed_cli,
-            mcp_access,
-            descriptor: (*descriptor).clone(),
-            page,
+            descriptor: Arc::clone(&descriptor),
             kind: kind.clone(),
-            trigger: trigger.clone().map(Box::new),
-            declared,
-            recent_through,
-            client_dependent: key.audience != Audience::Shared,
-            s2,
+        };
+        let effect = match engine {
+            Some((loader, params, allowed_cli, mcp_access, _)) => SchedulerEffect::Run(RunOrder {
+                ticket,
+                space: key.panel.0.clone(),
+                panel: key.panel.1.clone(),
+                generation,
+                manifest_hash: manifest_hash.clone(),
+                loader,
+                params,
+                allowed_cli,
+                mcp_access,
+                descriptor: (*descriptor).clone(),
+                page,
+                kind: kind.clone(),
+                trigger: trigger.clone().map(Box::new),
+                declared,
+                recent_through,
+                client_dependent: key.audience != Audience::Shared,
+                s2: S2RunOrder {
+                    selection: target.selection.clone().map(Box::new),
+                    validation,
+                },
+            }),
+            None => SchedulerEffect::ReadChanges(Box::new(ChangesOrder {
+                ticket,
+                space: key.panel.0.clone(),
+                panel: key.panel.1.clone(),
+                base,
+                cursor: page.and_then(|page| page.cursor).map(Arc::from),
+                validation,
+            })),
         };
         target.running = Some(ticket);
         let automatic = target.automatic;
-        sp.running += 1;
+        if !local {
+            sp.running += 1;
+        }
         self.running.insert(
             ticket,
             RunSlot {
+                local,
                 key: key.clone(),
                 generation,
                 priority,
@@ -5382,6 +5641,8 @@ impl Scheduler {
             },
         );
         match priority {
+            // The turns are between the runs the engine's permits are shared by.
+            _ if local => {}
             Priority::Initial => self.since_initial = 0,
             Priority::Interval => {
                 self.since_initial = self.since_initial.saturating_add(1);
@@ -5396,7 +5657,7 @@ impl Scheduler {
             self.page_ends.insert(key.panel.0.clone());
         }
         self.cursors[priority.index()] = Some(key.panel.0);
-        self.effects.push(SchedulerEffect::Run(order));
+        self.effects.push(effect);
     }
 
     /// Refills the queue and dispatches until no permit is free or no waiting run may start:
@@ -5406,12 +5667,9 @@ impl Scheduler {
         self.dispatch_projections(now);
         loop {
             self.refill();
-            let free = self.busy_until.is_none_or(|until| until <= now)
-                && self.running.len() < self.limits.host_permits;
-            if !free {
-                return;
-            }
-            let Some((priority, key, stamp)) = self.pick() else {
+            let loaders_free = self.busy_until.is_none_or(|until| until <= now)
+                && self.loading() < self.limits.host_permits;
+            let Some((priority, key, stamp)) = self.pick(loaders_free) else {
                 return;
             };
             self.dispatch(priority, key, stamp, now);
@@ -5421,7 +5679,7 @@ impl Scheduler {
     fn free_ticket(&mut self, ticket: RunTicket) -> Option<RunSlot> {
         let slot = self.running.remove(&ticket)?;
         if let Some(sp) = self.spaces.get_mut(&slot.key.panel.0) {
-            sp.running = sp.running.saturating_sub(1);
+            sp.running = sp.running.saturating_sub(usize::from(!slot.local));
             if slot.reply.is_some() {
                 self.replied.retain(|held| *held != ticket);
             }
@@ -5595,6 +5853,10 @@ impl Scheduler {
         if result.outcome != RunOutcome::Failed {
             let mut good = last_good(&slot.ran(), &result, replied_at);
             good.row_refs = completion.row_refs;
+            if let Some(changes) = &completion.changes {
+                good.subject = Some(changes_subject(&changes.head));
+            }
+            good.changes = completion.changes;
             if !self.publish_validated(
                 &slot,
                 good,
@@ -5987,7 +6249,7 @@ impl Scheduler {
     /// arm no timer.
     pub fn next_deadline(&self) -> Option<Millis> {
         let busy = self.busy_until.filter(|_| {
-            self.running.len() < self.limits.host_permits
+            self.loading() < self.limits.host_permits
                 && self
                     .queue
                     .iter()
@@ -6100,7 +6362,7 @@ impl Scheduler {
             let slots = self
                 .running
                 .values()
-                .filter(|slot| &slot.key.panel.0 == space);
+                .filter(|slot| &slot.key.panel.0 == space && !slot.local);
             if sp.running != slots.clone().count() {
                 return Err(format!("{space:?} has inconsistent run permits"));
             }
@@ -6194,6 +6456,7 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         errors: result.errors,
         bytes: text.len(),
         row_refs: None,
+        changes: None,
         text,
         descriptor_hash: ran.descriptor.hash(),
         descriptor: Arc::clone(&ran.descriptor),
@@ -6499,6 +6762,7 @@ fn announced_good(
         fresh_publication,
         later_pages: Vec::new(),
         subject: good.subject.clone(),
+        changes: good.changes.clone(),
     }
 }
 
@@ -6535,7 +6799,7 @@ impl Scheduler {
     ) -> Result<String, CreateRefusal> {
         // The built-in Events panel has no install, lockfile or settings to read: its params are
         // checked against its own schema, exactly as `create_panel` checks them.
-        if is_events_reference(&file.reference) {
+        if is_built_in_reference(&file.reference) {
             return self.check_create(space, file);
         }
         let refuse = |field: &'static str, message: String| CreateRefusal { field, message };

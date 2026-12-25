@@ -6,7 +6,7 @@ use std::{mem, sync::Arc};
 use super::installed::KindIndex;
 use super::{Kind, BUILT_IN_KIND_MAJOR};
 use crate::core::plugins::{
-    chosen_install, installed_releases, installs_named, is_events_reference, mismatched_pin,
+    chosen_install, installed_releases, installs_named, is_built_in_reference, mismatched_pin,
     scope_word, usable_install, LockInput, Resolved,
 };
 use crate::core::trust::{ManifestRead, PanelKinds, Problem, ProblemCode};
@@ -358,7 +358,7 @@ pub(crate) fn resolve_selection_kinds(
             !lock.is_some_and(|lock| mismatched_pin(&candidate.install, lock).is_some())
         })
     };
-    let owner = (!is_events_reference(reference))
+    let owner = (!is_built_in_reference(reference))
         .then(|| candidate(&reference.plugin, reference.major))
         .flatten();
     let Some(owner) = owner else {

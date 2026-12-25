@@ -8,20 +8,21 @@ use std::sync::Arc;
 use combine_protocol::{HostId, PanelState, TermId};
 use combined::core::PluginPanelEntry;
 use combined::core::{
-    render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ConnectionId,
-    DependentCacheLimits, EventBus, EventLimits, IdSource, LastGoodMark, ManifestRefusal,
-    NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelStatus,
-    ProblemCode, ProjectOrder, RecordTypeRegistry, RefreshRefusal, Refreshed, ResultRefusal,
-    ResultShape, RunDescriptor, RunOrder, RunOutcome, RunTicket, ScheduledPreparation,
-    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
-    SchedulerTiming, SelectionOperation, SelectionReadRefusal, SelectionRefreshRefusal,
-    SelectionStore, TriggerEvent, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX,
-    EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
-    SPEC_SPACE_RUNS,
+    render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ChangeChecks, ChangesKey,
+    ChangesOrder, ChangesSummary, CheckOrder, ConnectionId, DependentCacheLimits, EventBus,
+    EventLimits, IdSource, LastGoodMark, ManifestRefusal, NonNullSelectionValue, PanelFolder,
+    PanelRead, PanelStore, PanelTiming, PluginPanelStatus, ProblemCode, ProjectOrder,
+    RecordTypeRegistry, RefreshRefusal, Refreshed, ResultRefusal, ResultShape, RunDescriptor,
+    RunOrder, RunOutcome, RunTicket, ScheduledPreparation, ScheduledResult, Scheduler,
+    SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectionOperation,
+    SelectionReadRefusal, SelectionRefreshRefusal, SelectionStore, TriggerEvent, UserApproval,
+    ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX,
+    PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 use combined::model::{
-    ContentHash, EventCursor, EventSource, Millis, Origin, PluginPanelFile, PluginRef, Provenance,
-    RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, Subject, TrustFile, ValueApproval,
+    ChangesError, ChangesHead, ContentHash, EventCursor, EventSource, Fingerprint, Millis, Origin,
+    PluginPanelFile, PluginRef, Provenance, RefreshedEvent, RefreshedTopic, Scope, SpaceFile,
+    SpaceId, Subject, TrustFile, ValueApproval,
 };
 use combined::ports::{
     DirListing, EntryKind, HostTrust, HostTrustSnapshot, ListedEntry, LoaderOutput, LoaderRun,
@@ -152,7 +153,11 @@ impl SelectionRig {
     }
 
     fn read(&mut self, space: &SpaceId, id: &str, kind: &str) {
-        let panel = format!(r#"{{"version":1,"plugin":"focus@1/{kind}"}}"#);
+        let plugin = match kind {
+            "changes" => "combine@1/changes".to_owned(),
+            kind => format!("focus@1/{kind}"),
+        };
+        let panel = format!(r#"{{"version":1,"plugin":"{plugin}"}}"#);
         self.read_file(space, id, &panel);
     }
 
@@ -4433,6 +4438,7 @@ struct Rig {
     inventory: BTreeMap<(SpaceId, String), PluginPanelEntry>,
     spaces: Vec<SpaceId>,
     runs: Vec<RunOrder>,
+    reads: Vec<ChangesOrder>,
     projects: Vec<ProjectOrder>,
     other: Vec<SchedulerEffect>,
 }
@@ -4453,6 +4459,7 @@ impl Rig {
             inventory: BTreeMap::new(),
             spaces: Vec::new(),
             runs: Vec::new(),
+            reads: Vec::new(),
             projects: Vec::new(),
             other: Vec::new(),
         };
@@ -4472,6 +4479,7 @@ impl Rig {
         for effect in self.sched.drain_effects() {
             match effect {
                 SchedulerEffect::Run(order) => self.runs.push(order),
+                SchedulerEffect::ReadChanges(order) => self.reads.push(*order),
                 SchedulerEffect::Project(order) => self.projects.push(order),
                 other => self.other.push(other),
             }
@@ -4615,6 +4623,48 @@ impl Rig {
             text.map_or(Ok(None), stored),
             Millis(self.now),
             self.wall,
+        );
+        self.step();
+    }
+
+    fn only_read(&mut self) -> ChangesOrder {
+        let [read]: [ChangesOrder; 1] = std::mem::take(&mut self.reads)
+            .try_into()
+            .expect("one read");
+        read
+    }
+
+    /// A read lands as the server makes it, with one changed file.
+    fn finish_read(&mut self, order: &ChangesOrder) {
+        let completion = order
+            .validation
+            .validate(
+                RecordTypeRegistry::shipped().unwrap(),
+                &LoaderRun {
+                    output: LoaderOutput::Returned(ONE_CHANGE.to_owned()),
+                    trace: Trace::default(),
+                    finished_ms: self.wall,
+                    stream: None,
+                },
+            )
+            .with_changes(ChangesSummary {
+                head: ChangesHead {
+                    branch: None,
+                    commit: None,
+                    base_name: "HEAD".to_owned(),
+                    base_commit: None,
+                    doing: None,
+                    conflicts: 0,
+                },
+                new_files_left_out: 0,
+            });
+        self.sched.apply_run_with_events(
+            order.ticket,
+            completion,
+            Millis(self.now),
+            Scheduler::publication_context(&mut self.bus, self.wall, &mut || {
+                Some(self.ids.take_id())
+            }),
         );
         self.step();
     }
@@ -4797,6 +4847,110 @@ fn ids(runs: &[RunOrder]) -> Vec<String> {
 }
 
 const NONE: Params<'static> = &[];
+
+const CHANGES: &str = "combine@1/changes";
+const ONE_CHANGE: &str = r#"{"type":"combine/diff@1","records":[{"path":"a.rs",
+"status":"Modified","binary":false,"additions":1,"deletions":0,"patch":"@@ -0,0 +1 @@\n+a\n",
+"truncated":false}],"page":{"next_cursor":null,"truncated":false}}"#;
+
+fn base_settings(base: &str) -> String {
+    json!({"version": 1, "settings": {"git.base": base}}).to_string()
+}
+
+#[test]
+fn changes_reads_take_no_loader_permit() {
+    let mut rig = Rig::new(spec());
+    let space = rig.open("/work/a");
+    let loaders: Vec<String> = (0..=SPEC_SPACE_RUNS).map(|n| format!("l{n}")).collect();
+    let mut list: Vec<(&str, &str, Params<'_>)> = vec![
+        ("c0", CHANGES, NONE),
+        ("c1", CHANGES, NONE),
+        ("c2", CHANGES, NONE),
+    ];
+    list.extend(loaders.iter().map(|id| (id.as_str(), "jira@1/list", NONE)));
+    rig.panels(&space, &list);
+    rig.approve_all();
+
+    let first = rig.only_read();
+    let mut runs = rig.take_runs();
+    assert_eq!(runs.len(), SPEC_SPACE_RUNS);
+    rig.finish_read(&first);
+    let second = rig.only_read();
+    assert_ne!(second.panel, first.panel);
+    assert!(rig.take_runs().is_empty());
+    // A loader's permit frees while a read is going.
+    rig.finish(&runs.remove(0));
+    assert_eq!(rig.take_runs().len(), 1);
+    assert!(rig.reads.is_empty());
+    rig.finish_read(&second);
+    let third = rig.only_read();
+    rig.finish_read(&third);
+    assert!(rig.reads.is_empty());
+}
+
+#[test]
+fn the_changes_panel_follows_no_selection() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load("/work/a", &[("selector", "prs"), ("local", "changes")]);
+    let read = s.rig.only_read();
+    s.rig.finish_read(&read);
+    s.finish_setters();
+    s.turn(&space, vec![]);
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(123)))]);
+    assert!(!s.rig.sched.is_dependent(&space, "local"));
+    assert!(s.rig.reads.is_empty());
+    assert!(s.rig.sched.last_good_id(&space, "local").is_some());
+}
+
+#[test]
+fn the_base_is_the_spaces_setting() {
+    let mut rig = Rig::new(spec());
+    let space = rig.open("/work/a");
+    let list = [("c0", CHANGES, NONE), ("c1", CHANGES, NONE)];
+    let base_of = |order: &ChangesOrder| order.base.as_ref().map(|base| base.as_str().to_owned());
+    let read_both = |rig: &mut Rig| {
+        let mut bases = Vec::new();
+        for _ in 0..2 {
+            let read = rig.only_read();
+            bases.push(base_of(&read));
+            rig.finish_read(&read);
+        }
+        assert!(rig.reads.is_empty());
+        bases
+    };
+    rig.panels(&space, &list);
+    assert_eq!(read_both(&mut rig), [None, None]);
+    assert!(rig.status(&space, "c0").trust.is_none());
+    rig.settings_file(&space, Some(&base_settings("")));
+    assert!(rig.reads.is_empty());
+
+    rig.settings_file(&space, Some(&base_settings("main")));
+    let drawn = rig.sched.last_good_id(&space, "c0");
+    assert_eq!(drawn, None, "another base's result isn't shown");
+    let main = Some("main".to_owned());
+    assert_eq!(read_both(&mut rig), [main.clone(), main]);
+
+    rig.settings_file(&space, Some(&base_settings("-x")));
+    let problem = rig.status(&space, "c0").problem.unwrap();
+    assert_eq!(problem.code, ProblemCode::InvalidParams);
+    assert_eq!(problem.setting.as_deref(), Some("git.base"));
+    assert!(rig.reads.is_empty());
+    // It can still be placed, to be put right on the panel.
+    let file = rig.entry("c2", CHANGES, NONE).file;
+    assert!(rig.sched.check_place(&space, &file).is_ok());
+
+    rig.settings_file(&space, Some("{"));
+    let problem = rig.status(&space, "c0").problem.unwrap();
+    assert_eq!(problem.code, ProblemCode::SettingsUnusable);
+
+    let unread = SpaceId("/work/b".to_owned());
+    rig.sched.add_space(&unread);
+    assert!(rig.sched.check_place(&unread, &file).is_err());
+    rig.panels(&unread, &[("c0", CHANGES, NONE)]);
+    assert!(rig.reads.is_empty());
+    assert!(rig.status(&unread, "c0").problem.is_none());
+}
 
 #[test]
 fn set_panels_adds_an_unknown_space_and_reads_its_files() {
@@ -8326,4 +8480,88 @@ fn a_queued_event_run_of_an_inactive_space_waits_though_it_is_a_jump() {
     rig.use_only(&[&a, &b]);
     rig.pull();
     assert_eq!(ids(&rig.drain_runs()), ["e"]);
+}
+
+fn changes_key(panel: &str) -> ChangesKey {
+    ChangesKey {
+        space: SpaceId("/s".to_owned()),
+        panel: panel.to_owned(),
+    }
+}
+
+fn print_of(text: &str) -> Result<Fingerprint, ChangesError> {
+    Ok(Fingerprint(text.to_owned()))
+}
+
+fn look(checks: &mut ChangeChecks, at: u64) -> Option<CheckOrder> {
+    checks.start(Millis(at))
+}
+
+#[test]
+fn checks_run_only_while_watched() {
+    let mut checks = ChangeChecks::default();
+    assert_eq!(look(&mut checks, 0), None);
+    checks.watch(
+        [
+            (changes_key("a"), None, None),
+            (changes_key("b"), None, None),
+        ],
+        Millis(0),
+    );
+    let first = look(&mut checks, 0).unwrap();
+    // One at a time.
+    assert_eq!(look(&mut checks, 0), None);
+    assert_eq!(checks.next_deadline(), None);
+    assert!(checks.checked(&first, print_of("1"), 10, Millis(10)));
+    let second = look(&mut checks, 10).unwrap();
+    assert_ne!(second.key, first.key);
+
+    // Unwatched while running: its answer is dropped.
+    checks.watch([], Millis(20));
+    assert!(!checks.checked(&second, print_of("1"), 10, Millis(30)));
+    assert_eq!(checks.next_deadline(), None);
+
+    // Watched again: due at once.
+    checks.watch([(changes_key("a"), None, None)], Millis(40));
+    assert_eq!(checks.next_deadline(), Some(Millis(40)));
+}
+
+#[test]
+fn checks_space_themselves_by_cost() {
+    for (took, wait) in [(10, 2_000), (500, 15_000), (30_000, 300_000)] {
+        let mut checks = ChangeChecks::default();
+        checks.watch([(changes_key("a"), None, None)], Millis(0));
+        let order = look(&mut checks, 0).unwrap();
+        checks.checked(&order, print_of("1"), took, Millis(took));
+        assert_eq!(checks.next_deadline(), Some(Millis(took + wait)), "{took}");
+    }
+}
+
+#[test]
+fn a_failed_read_is_tried_again() {
+    let mut checks = ChangeChecks::default();
+    checks.watch([(changes_key("a"), None, None)], Millis(0));
+    let mut at = 0;
+    let mut answer = |checks: &mut ChangeChecks, result| {
+        at += 10_000;
+        let order = look(checks, at).unwrap();
+        checks.checked(&order, result, 10, Millis(at))
+    };
+    assert!(answer(&mut checks, print_of("1")));
+    checks.read(&changes_key("a"), print_of("1"), 10, Millis(0));
+    assert!(!answer(&mut checks, print_of("1")));
+    // The same failure is shown once.
+    assert!(answer(&mut checks, Err(ChangesError::NoRepository)));
+    assert!(!answer(&mut checks, Err(ChangesError::NoRepository)));
+    assert!(answer(&mut checks, print_of("1")));
+    // A read that fails while the folder stays as it is.
+    checks.read(
+        &changes_key("a"),
+        Err(ChangesError::TookTooLong),
+        10,
+        Millis(0),
+    );
+    assert!(answer(&mut checks, print_of("1")));
+    checks.read(&changes_key("a"), print_of("1"), 10, Millis(0));
+    assert!(!answer(&mut checks, print_of("1")));
 }

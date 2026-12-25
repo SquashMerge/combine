@@ -98,6 +98,7 @@ use crate::ports::{LoaderEmitProbe, LoaderMailbox};
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
 use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
+use local_changes::{LocalDone, LocalLane};
 use mcp_events::{push_event_streams, DirectEventBudget};
 use picker::{ClientCreateAnswer, ClientCreateCall, FilesListed};
 use prompt::PromptCall;
@@ -107,6 +108,7 @@ use threads::{ThreadKey, Threads};
 
 mod image_paste;
 mod inbox;
+mod local_changes;
 mod mcp_events;
 mod picker;
 mod prompt;
@@ -1353,6 +1355,8 @@ enum Wake {
     StreamTimer,
     /// An Events panel's projection was made.
     Projected(Projected),
+    Local(LocalDone),
+    LocalCheck,
     /// The host's trust.json or plugin store changed.
     TrustChanged,
     /// A user's approval was written, or refused.
@@ -1737,6 +1741,10 @@ struct Server {
     stream_armed: bool,
     /// How a projection made on a blocking thread reports back.
     projections_tx: mpsc::UnboundedSender<Projected>,
+    local: LocalLane,
+    local_reads: mpsc::UnboundedReceiver<LocalDone>,
+    local_timer: Pin<Box<Sleep>>,
+    local_armed: bool,
     projections: mpsc::UnboundedReceiver<Projected>,
     /// Each scheduled run in flight's fence, cancelled when the scheduler withdraws the run.
     run_fences: BTreeMap<RunTicket, RunFence>,
@@ -1905,6 +1913,7 @@ pub async fn serve_watched(
         caller_identity,
         mcp_audit,
         loader_engine,
+        local_changes,
         host_trust,
         scheduler: scheduler_settings,
         streams,
@@ -1947,6 +1956,7 @@ pub async fn serve_watched(
         probe: loader_engine.emit_probe(),
     };
     let (projections_tx, projections) = mpsc::unbounded_channel();
+    let (local_tx, local_reads) = mpsc::unbounded_channel();
     let (stream_tx, stream_rx) = mpsc::unbounded_channel();
     let stream_host = streams.map(|parts| {
         StreamHost::new(
@@ -2032,6 +2042,10 @@ pub async fn serve_watched(
         stream_armed: false,
         projections_tx,
         projections,
+        local: LocalLane::new(local_changes, local_tx),
+        local_reads,
+        local_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        local_armed: false,
         run_fences: BTreeMap::new(),
         trust_wake,
         approvals_tx,
@@ -2108,6 +2122,7 @@ pub async fn serve_watched(
         Some(Ok(())) => server.run(shutdown.as_mut()).await,
     };
     drop(server.loader_emits.take());
+    server.local.shutdown();
     // The panel file work in flight is awaited, so nothing is left running on a blocking
     // thread. Nothing more starts.
     if let Some(running) = server.panel_running.take() {
@@ -3440,6 +3455,8 @@ impl Server {
                 Some(wake) = self.stream_rx.recv() => Wake::Stream(wake),
                 () = &mut self.stream_timer, if self.stream_armed => Wake::StreamTimer,
                 Some(done) = self.projections.recv() => Wake::Projected(done),
+                Some(done) = self.local_reads.recv() => Wake::Local(done),
+                () = &mut self.local_timer, if self.local_armed => Wake::LocalCheck,
                 Some(()) = self.trust_wake.recv() => Wake::TrustChanged,
                 Some(done) = self.approvals.recv() => Wake::Approved(done),
                 () = &mut self.scheduler_timer, if self.scheduler_armed => Wake::SchedulerTick,
@@ -3592,6 +3609,8 @@ impl Server {
                     self.scheduler
                         .apply_projection(&order, result, through, self.clock.now());
                 }
+                Wake::Local(done) => self.local_done(done),
+                Wake::LocalCheck => self.local_armed = false,
                 Wake::TrustChanged => self.reread_host_trust(),
                 Wake::Approved(done) => self.approval_done(done),
                 Wake::FilesListed(done) => self.files_listed(done),
@@ -6967,6 +6986,7 @@ impl Server {
                         let _ = done.send(project(&*wall, order, input));
                     });
                 }
+                SchedulerEffect::ReadChanges(order) => self.read_changes(order),
                 SchedulerEffect::Cancel(ticket) => cancel_fence(&self.run_fences, ticket),
                 SchedulerEffect::RecordApproval(approval) => {
                     let trust = Arc::clone(&self.host_trust);
@@ -8302,6 +8322,10 @@ impl Server {
                 self.pump_scheduler();
             }
             self.arm_streams();
+            if self.sync_local_changes() {
+                self.pump_scheduler();
+            }
+            self.arm_local_changes();
             // A held gesture's selection has to be released and its runs dispatched in this pass too.
             if self.settle_held_details(self.clock.now()) {
                 continue;

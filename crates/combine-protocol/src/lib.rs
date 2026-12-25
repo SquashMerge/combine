@@ -102,8 +102,8 @@ pub use plugins::{
     StringFormat, CREATE_PARAMS_MAX,
 };
 pub use results::{
-    ColumnKind, ManifestParam, ParamSource, RecordsJson, ResultAnnouncement, ResultColumn,
-    ResultDescriptor, ResultJson, ResultMark, XAxis, LATER_PAGES_MAX,
+    ColumnKind, GitOperation, ManifestParam, ParamSource, RecordsJson, ResultAnnouncement,
+    ResultChanges, ResultColumn, ResultDescriptor, ResultJson, ResultMark, XAxis, LATER_PAGES_MAX,
 };
 pub use space_management::{
     ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, DependentTerminal,

@@ -19,7 +19,8 @@ use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
     AgentInbox, CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine,
-    Monotonic, PluginHost, ProjectDirs, ProjectFiles, ScratchStore, ThreadStore, WallClock,
+    LocalChanges, Monotonic, PluginHost, ProjectDirs, ProjectFiles, ScratchStore, ThreadStore,
+    WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -169,6 +170,8 @@ pub struct ServerParts {
     /// Runs MCP run_loader calls and the scheduler's runs on its worker pool, beside the server
     /// loop.
     pub loader_engine: Arc<dyn LoaderEngine>,
+    /// What local changes panels ask about a space's folder.
+    pub local_changes: Arc<dyn LocalChanges>,
     /// The installs and approvals the run scheduler reads.
     pub host_trust: Arc<dyn HostTrust>,
     pub scheduler: SchedulerSettings,

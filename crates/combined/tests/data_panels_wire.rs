@@ -6360,6 +6360,7 @@ fn the_largest_result_reply_fits_one_frame() {
         subject: None,
         finished_unix_ms: u64::MAX,
         finished_at: Millis(0),
+        changes: None,
         as_of_unix_ms: u64::MAX,
         records: Some(0),
         errors: Some(0),

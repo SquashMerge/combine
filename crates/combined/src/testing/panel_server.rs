@@ -27,11 +27,12 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
 use crate::ports::{
-    AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, Monotonic,
-    NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PluginHost, ScratchStore, SettingsWatch,
-    StreamRunner, TerminalBackend,
+    AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, LocalChanges,
+    Monotonic, NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PluginHost, ScratchStore,
+    SettingsWatch, StreamRunner, TerminalBackend,
 };
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
+use crate::testing::FakeLocalChanges;
 use crate::wiring::ids::IdReservation;
 use crate::wiring::panels::PanelParts;
 use crate::wiring::server_parts_with_panels;
@@ -77,6 +78,8 @@ pub struct PanelServerConfig {
     pub host_trust: Option<Arc<dyn HostTrust>>,
     /// The engine that runs loaders, in place of the real one built from `loader` and `sources`.
     pub loader_engine: Option<Arc<dyn LoaderEngine>>,
+    /// The git of local changes panels; `None` is a fresh [`FakeLocalChanges`].
+    pub local_changes: Option<Arc<dyn LocalChanges>>,
     /// The scheduler's limits and timing; `None` is production's.
     pub scheduler: Option<SchedulerSettings>,
     /// The settings the streams read to check an entry's approval; `None` approves nothing. A
@@ -109,6 +112,7 @@ impl Default for PanelServerConfig {
             sources: None,
             host_trust: None,
             loader_engine: None,
+            local_changes: None,
             scheduler: None,
             settings: None,
             stream_runner: None,
@@ -460,6 +464,10 @@ fn launch_server(
     let sources = config.sources.clone();
     let host_trust = config.host_trust.clone();
     let loader_engine = config.loader_engine.clone();
+    let local_changes = config
+        .local_changes
+        .clone()
+        .unwrap_or_else(|| Arc::new(FakeLocalChanges::default()));
     let scheduler = config.scheduler;
     let settings = config.settings.clone();
     let stream_runner = config.stream_runner.clone();
@@ -511,6 +519,7 @@ fn launch_server(
             )
             .unwrap();
             parts.caller_identity = Some(callers);
+            parts.local_changes = local_changes;
             parts.threads = Arc::new(FsThreadStore::new(threads));
             parts.mcp_audit = audit;
             if let Some(clock) = unused_clock {
