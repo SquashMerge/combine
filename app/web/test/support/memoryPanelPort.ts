@@ -229,7 +229,7 @@ export class MemoryPanelPort implements PanelPort {
   private answers: ((panel: string) => PanelContent | undefined) | null = null;
 
   constructor(limit?: number) {
-    this.queue = new PanelFetchQueue((hostId, space, panel) => this.rawSend(hostId, space, panel), limit);
+    this.queue = new PanelFetchQueue((hostId, space, panel) => this.rawSend(hostId, space, panel), limit, true);
     this.resultQueue = new PanelFetchQueue<PanelResultContent, DecimalU64>(
       (hostId, space, panel, resultId) =>
         new Promise<PanelResultContent>((resolve, reject) => {
@@ -253,8 +253,14 @@ export class MemoryPanelPort implements PanelPort {
     return this.listenGate === null ? Promise.resolve(register()) : this.listenGate.then(register);
   }
 
-  fetchPanel(hostId: HostId, space: string, panel: string, urgent: boolean): Promise<PanelContent> {
-    return this.queue.fetch(hostId, space, panel, urgent);
+  fetchPanel(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    urgent: boolean,
+    signal?: AbortSignal,
+  ): Promise<PanelContent> {
+    return this.queue.fetch(hostId, space, panel, urgent, undefined, signal);
   }
 
   fetchResult(

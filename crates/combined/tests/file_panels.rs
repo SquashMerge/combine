@@ -815,6 +815,20 @@ fn a_closed_file_panel_follows_nothing() {
     assert_eq!(rig.get("p").1, "");
 }
 
+/// The text can have 2 MiB, so its memory goes with it, not only its length.
+#[test]
+fn a_closed_file_panel_holds_no_text() {
+    let mut rig = Rig::shown("one");
+    let (_, shown) = rig.store.get(&space(), "p").unwrap();
+    let held = shown.as_ptr();
+    rig.store.close(&space(), "p", rig.t()).unwrap();
+    // Only a panel that is shown lends out its own text.
+    rig.create(file_panel(PLAN)).unwrap();
+    let (_, left) = rig.store.get(&space(), "p").unwrap();
+    assert_eq!(left, "");
+    assert_ne!(left.as_ptr(), held);
+}
+
 #[test]
 fn reopen_shows_the_panel_with_or_without_its_file() {
     for (read, seen) in [

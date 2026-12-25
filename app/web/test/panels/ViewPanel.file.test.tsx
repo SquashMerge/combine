@@ -93,6 +93,25 @@ describe('a file panel', () => {
     expect(drawn()).toBe('text of c');
   });
 
+  it('lets go of a fetch when the panel goes, or shows another file or a newer text', async () => {
+    const port = new MemoryPanelPort();
+    const fetches = vi.spyOn(port, 'fetchPanel');
+    const given = () => fetches.mock.calls.map((call) => call[4]?.aborted);
+    const panel = mountPanel({ port, render: draw, entry: fileEntry('1', { path: 'a.md' }) });
+    expect(given()).toEqual([false]);
+    await update(panel, { entry: fileEntry('2', { path: 'a.md' }) });
+    expect(given()).toEqual([true, false]);
+    await update(panel, { entry: fileEntry('3', { path: 'b.md', state: 'validating' }) });
+    expect(given()).toEqual([true, true]);
+    await update(panel, { entry: fileEntry('3', { path: 'b.md' }) });
+    await update(panel, { entry: { kind: 'missing' } });
+    expect(given()).toEqual([true, true, true]);
+    await update(panel, { entry: fileEntry('4', { path: 'b.md' }) });
+    expect(given().at(-1)).toBe(false);
+    panel.view.unmount();
+    expect(given().at(-1)).toBe(true);
+  });
+
   it('a file over the content limit is drawn', async () => {
     const port = new MemoryPanelPort();
     const render = vi.fn(renderSource);

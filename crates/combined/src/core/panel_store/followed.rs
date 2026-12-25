@@ -60,7 +60,7 @@ impl Record {
     /// Forgets the text and what is known of the file.
     pub(super) fn drop_followed(&mut self) {
         if self.followed_path().is_some() {
-            self.source.clear();
+            self.source = String::new();
             self.follow = FollowState::default();
         }
     }

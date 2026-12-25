@@ -1373,9 +1373,17 @@ export class PanelReplies {
   private readonly pending = new Map<string, PendingWait>();
   private readonly early = new Map<string, ReplyEvent>();
 
-  /** Resolves with the panel a `get_panel` request asked for. */
-  async wait(hostId: HostId | string, request: DecimalU64, timeoutMs?: number): Promise<PanelContent> {
-    const event = await this.waitEvent(hostId, request, timeoutMs);
+  /**
+   * Resolves with the panel a `get_panel` request asked for. `timeoutMs` is what is left of
+   * `totalMs`, the time the timeout's message names.
+   */
+  async wait(
+    hostId: HostId | string,
+    request: DecimalU64,
+    timeoutMs?: number,
+    totalMs?: number,
+  ): Promise<PanelContent> {
+    const event = await this.waitEvent(hostId, request, timeoutMs, totalMs);
     if (event.kind === 'panel') return event.panel;
     throw unexpectedReply();
   }
@@ -1466,6 +1474,7 @@ export class PanelReplies {
     hostId: HostId | string,
     request: DecimalU64,
     timeoutMs: number = PANEL_FETCH_TIMEOUT_MS,
+    totalMs: number = timeoutMs,
   ): Promise<ReplyEvent> {
     const key = replyKey(hostId, request);
     const buffered = this.early.get(key);
@@ -1482,7 +1491,7 @@ export class PanelReplies {
     return new Promise<ReplyEvent>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
-        reject(new PanelRequestError(null, `No reply from the host within ${timeoutMs / 1000} s.`));
+        reject(noReply(totalMs));
       }, timeoutMs);
       this.pending.set(key, { hostId, resolve, reject, timer });
     });
@@ -1538,14 +1547,24 @@ interface Waiting<T, A> {
   panel: string;
   arg: A;
   urgent: boolean;
+  signal: AbortSignal | undefined;
   resolve: (content: T) => void;
   reject: (error: PanelRequestError) => void;
 }
 
 interface HostQueue<T, A> {
   inFlight: number;
+  /** The panels with a call sent, where a panel has one at a time. */
+  running: Set<string>;
   waiting: Waiting<T, A>[];
 }
+
+/** Why a call ended without its answer when a newer one, or nobody, wants it. */
+export const superseded = (): PanelRequestError =>
+  new PanelRequestError('superseded', 'A newer request replaced this one.');
+
+export const noReply = (timeoutMs: number): PanelRequestError =>
+  new PanelRequestError(null, `No reply from the host within ${timeoutMs / 1000} s.`);
 
 function waitingKey(space: string, panel: string): string {
   return JSON.stringify([space, panel]);
@@ -1556,19 +1575,30 @@ function waitingKey(space: string, panel: string): string {
  * `get_panel_result` calls (with the result ID as `A`) for results, so a screen of panel tiles never
  * has more replies outstanding than the daemon tolerates. The rest wait: urgent ones first, then
  * in call order. A waiting call is replaced by a newer one for the same panel; a sent one is not.
+ *
+ * With `onePerPanel`, a panel has one call sent at a time and a newer one waits for it. `send` can
+ * ask `stopped` between its requests: whether a newer call waits, or the caller's signal is aborted.
  */
 export class PanelFetchQueue<T = PanelContent, A = void> {
   private readonly hosts = new Map<string, HostQueue<T, A>>();
 
   constructor(
-    private readonly send: (hostId: HostId, space: string, panel: string, arg: A) => Promise<T>,
+    private readonly send: (
+      hostId: HostId,
+      space: string,
+      panel: string,
+      arg: A,
+      stopped: () => boolean,
+    ) => Promise<T>,
     private readonly limit: number = PANEL_FETCHES_IN_FLIGHT,
+    private readonly onePerPanel: boolean = false,
   ) {}
 
-  fetch(hostId: HostId, space: string, panel: string, urgent: boolean, arg: A): Promise<T> {
+  /** A call whose `signal` is aborted while it waits is never sent. */
+  fetch(hostId: HostId, space: string, panel: string, urgent: boolean, arg: A, signal?: AbortSignal): Promise<T> {
     const host = this.hostQueue(hostId);
     return new Promise<T>((resolve, reject) => {
-      const call: Waiting<T, A> = { space, panel, arg, urgent, resolve, reject };
+      const call: Waiting<T, A> = { space, panel, arg, urgent, signal, resolve, reject };
       const key = waitingKey(space, panel);
       const at = host.waiting.findIndex((w) => waitingKey(w.space, w.panel) === key);
       const replaced = at < 0 ? undefined : host.waiting[at];
@@ -1577,7 +1607,7 @@ export class PanelFetchQueue<T = PanelContent, A = void> {
       } else {
         call.urgent = urgent || replaced.urgent;
         host.waiting[at] = call;
-        replaced.reject(new PanelRequestError('superseded', 'A newer request replaced this one.'));
+        replaced.reject(superseded());
       }
       this.pump(hostId, host);
     });
@@ -1599,25 +1629,36 @@ export class PanelFetchQueue<T = PanelContent, A = void> {
   private hostQueue(hostId: HostId): HostQueue<T, A> {
     let host = this.hosts.get(hostId);
     if (host === undefined) {
-      host = { inFlight: 0, waiting: [] };
+      host = { inFlight: 0, running: new Set(), waiting: [] };
       this.hosts.set(hostId, host);
     }
     return host;
   }
 
   private pump(hostId: HostId, host: HostQueue<T, A>): void {
-    while (host.inFlight < this.limit && host.waiting.length > 0) {
-      const urgent = host.waiting.findIndex((call) => call.urgent);
-      const [next] = host.waiting.splice(urgent < 0 ? 0 : urgent, 1);
+    const dropped = host.waiting.filter((call) => call.signal?.aborted === true);
+    if (dropped.length > 0) {
+      host.waiting = host.waiting.filter((call) => !dropped.includes(call));
+      for (const call of dropped) call.reject(superseded());
+    }
+    while (host.inFlight < this.limit) {
+      const ready = host.waiting.filter((call) => !host.running.has(waitingKey(call.space, call.panel)));
+      const next = ready.find((call) => call.urgent) ?? ready[0];
       if (next === undefined) return;
+      host.waiting.splice(host.waiting.indexOf(next), 1);
+      const key = waitingKey(next.space, next.panel);
       host.inFlight += 1;
+      if (this.onePerPanel) host.running.add(key);
+      const stopped = (): boolean =>
+        next.signal?.aborted === true || host.waiting.some((call) => waitingKey(call.space, call.panel) === key);
       const done = (): void => {
         host.inFlight -= 1;
+        host.running.delete(key);
         this.pump(hostId, host);
       };
       let sent: Promise<T>;
       try {
-        sent = this.send(hostId, next.space, next.panel, next.arg);
+        sent = this.send(hostId, next.space, next.panel, next.arg, stopped);
       } catch (cause) {
         sent = Promise.reject(cause);
       }

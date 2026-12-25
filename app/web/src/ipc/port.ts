@@ -204,8 +204,17 @@ export interface PanelPort {
   /** Resolves once queued, not applied. Outcomes arrive on onPanelsEvent. */
   setSelection(mutation: SelectionMutation): Promise<DecimalU64>;
   onPanelsEvent(listener: (event: PanelsEvent) => void): Promise<Unsubscribe>;
-  /** Through the host's PanelFetchQueue; rejects with PanelRequestError. */
-  fetchPanel(hostId: HostId, space: string, panel: string, urgent: boolean): Promise<PanelContent>;
+  /**
+   * Through the host's PanelFetchQueue; rejects with PanelRequestError. Abort `signal` once nobody
+   * wants the answer: no further request is then sent for it.
+   */
+  fetchPanel(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    urgent: boolean,
+    signal?: AbortSignal,
+  ): Promise<PanelContent>;
   /** A plugin panel's result as announced under `resultId`, through its own limited queue; rejects with PanelRequestError (code `result_gone` once another result replaced it). */
   fetchResult(
     hostId: HostId,

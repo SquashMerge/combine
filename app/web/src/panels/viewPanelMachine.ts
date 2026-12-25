@@ -47,8 +47,7 @@ export type Effect =
   | { kind: 'fetch'; token: number; revision: DecimalU64; urgent: boolean }
   | { kind: 'render'; token: number; renderer: RendererName; source: string }
   | { kind: 'report'; shown: Shown }
-  /** `forget` when what comes next is another document, so its reader starts at its top. */
-  | { kind: 'clear'; forget?: true }
+  | { kind: 'clear' }
   | { kind: 'show'; fragment: DocumentFragment | null };
 
 export interface Decision {
@@ -140,7 +139,7 @@ export function decide(state: MachineState, input: Input): Decision {
             session: next.session,
             connected: next.connected,
           };
-          effects.push({ kind: 'clear', forget: true });
+          effects.push({ kind: 'clear' });
         }
         next = { ...next, path };
       }

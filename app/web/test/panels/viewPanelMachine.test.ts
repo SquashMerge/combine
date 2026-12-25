@@ -71,7 +71,7 @@ describe('viewPanelMachine fetching', () => {
     const run = new Run();
     expect(run.entry(file('5', 'a.md')).map((e) => e.kind)).toEqual(['fetch']);
     expect(run.entry(file('6', 'b.md'))).toEqual([
-      { kind: 'clear', forget: true },
+      { kind: 'clear' },
       { kind: 'fetch', token: 2, revision: '6', urgent: false },
     ]);
     expect(run.send({ kind: 'fetched', token: 1, content: content('5') })).toEqual([]);
