@@ -156,7 +156,27 @@ class GuardTest(unittest.TestCase):
         )
 
     def test_adapters_may_do_io(self):
-        self.assertFlags({"crates/combined/src/adapters/fs/store.rs": "use std::fs;\nuse tokio::process::Command;\n"})
+        self.assertFlags({
+            "crates/combined/src/adapters/fs/store.rs": "use std::fs;\n",
+            "crates/combined/src/adapters/sources/runner.rs": "use tokio::process::Command;\n",
+        })
+
+    def test_only_their_adapters_start_programs(self):
+        spawns = "fn run() { std::process::Command::new(\"x\"); }\n"
+        self.assertFlags(
+            {
+                "crates/combined/src/adapters/sources/cli.rs": spawns,
+                "crates/combined/src/adapters/plugin_host.rs": spawns,
+                "crates/combined/src/adapters/git/process.rs": spawns,
+                "crates/combined/src/adapters/fs/probe.rs": spawns,
+                "crates/combined/src/rpc/server.rs": "use std::process::{self, Command};\n",
+                "crates/combined/src/wiring/start.rs": "use tokio::process;\n",
+                "crates/combined/src/main.rs": "fn main() { std::process::exit(0); }\n",
+            },
+            ("processes-only-in-their-adapters", "crates/combined/src/adapters/fs/probe.rs"),
+            ("processes-only-in-their-adapters", "crates/combined/src/rpc/server.rs"),
+            ("processes-only-in-their-adapters", "crates/combined/src/wiring/start.rs"),
+        )
 
     def test_comments_strings_and_tests_are_ignored(self):
         core = """\

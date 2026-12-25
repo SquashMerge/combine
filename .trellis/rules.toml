@@ -101,6 +101,13 @@ app = "combined"
 order = 2
 paths = ["crates/combined/src/adapters/plugin_host.rs", "crates/combined/src/adapters/plugin_host/**"]
 
+# Runs the host's `git` for the Local changes panel, in commands that write nothing in a
+# repository. The only adapter that starts git.
+[layers.adapter-git]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/git.rs", "crates/combined/src/adapters/git/**"]
+
 # Spaces, panels, layout, trust, scheduling, cache, generations. Talks to the world only
 # through ports.
 [layers.daemon-core]
