@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { PanelEntry, PanelResultContent } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
@@ -12,6 +12,9 @@ const HOST = 'host-1' as HostId;
 const LINE = 20;
 const ROWS = 'combine/row@1';
 const LOG = 'combine/log@1';
+
+// Loaded before, so that the first draw too is over when its result is delivered.
+beforeAll(async () => { await import('../../src/renderers/records/render'); });
 
 let written: string[];
 let width: number;
@@ -229,6 +232,29 @@ describe('20: a log', () => {
     expect([shows('text'), document.activeElement]).toEqual(['line 2', log()]);
     press('Escape');
     expect(sheet()).toBeNull();
+  });
+
+  it('keeps the text node of its button while lines arrive, so a press on Resume lasts', async () => {
+    const { append } = await mount(LOG, lines(0, 5));
+    const toggle = section().querySelector('.records-log-pause')!;
+    const text = toggle.firstChild;
+    fireEvent.click(toggle);
+    const seen = [toggle.textContent];
+    await append(lines(5, 2));
+    seen.push(toggle.textContent);
+    fireEvent.click(toggle);
+    seen.push(toggle.textContent);
+    expect(seen).toEqual(['Paused · Resume', 'Paused · 2 new · Resume', 'Pause']);
+    expect([toggle.firstChild === text, toggle.childNodes.length]).toEqual([true, 1]);
+  });
+
+  it('stays paused when the event of the log’s own scroll to its tail comes after the pause', async () => {
+    const { append } = await mount(LOG, lines(0, 7));
+    fireEvent.scroll(log());
+    await append(lines(7, 2));
+    fireEvent.click(section().querySelector('.records-log-pause')!);
+    fireEvent.scroll(log());
+    expect(isPaused()).toBe(true);
   });
 
   it('takes a line as it is pressed, as a running log moves on before the click', async () => {

@@ -50,6 +50,8 @@ export function drawLog(
   const toolbar = el('div', 'records-toolbar');
   const toggle = el('button', 'records-log-pause', PAUSE_LABEL);
   toggle.type = 'button';
+  // One text node for good: a press on a button whose text node is replaced before the release is no click.
+  const label = toggle.firstChild as Text;
   toggle.dataset.focusId = 'log-toggle';
   toggle.setAttribute('aria-label', 'Pause log');
   const dropped = el('span', 'records-log-dropped');
@@ -74,9 +76,16 @@ export function drawLog(
   // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
   // like a scroll away. `userScrolling` is set by input on the scroller and cleared by our jumps.
   let userScrolling = false;
+  /** Where the log scrolled itself last, until the event for it comes: that is after a press on Pause, or another line that needed no scroll. */
+  let ownTop: number | null = null;
+  const scrollItself = (top: number): void => {
+    const before = scroller.scrollTop;
+    scroller.scrollTop = top;
+    if (scroller.scrollTop !== before) ownTop = scroller.scrollTop;
+  };
   const toEnd = (): void => {
     userScrolling = false;
-    scroller.scrollTop = scroller.scrollHeight;
+    scrollItself(scroller.scrollHeight);
   };
   for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
     scroller.addEventListener(type, () => {
@@ -88,14 +97,14 @@ export function drawLog(
       showDropped();
       if (pause.isPaused) {
         const count = pause.newLines;
-        toggle.textContent = pausedLabel(count);
+        label.data = pausedLabel(count);
         toggle.setAttribute(
           'aria-label',
           count > 0 ? `Resume log, ${count} new ${count === 1 ? 'line' : 'lines'}` : 'Resume log',
         );
         toggle.dataset.paused = 'true';
       } else {
-        toggle.textContent = PAUSE_LABEL;
+        label.data = PAUSE_LABEL;
         toggle.setAttribute('aria-label', 'Pause log');
         delete toggle.dataset.paused;
         toEnd();
@@ -130,20 +139,18 @@ export function drawLog(
   // A resize clamps the scroll position to the new end and fires `scroll` too, but moving up; only
   // a scroll down to the end is the user's way back to the tail.
   let lastTop = 0;
-  let revealed: number | null = null;
   scroller.addEventListener('scroll', () => {
     const top = scroller.scrollTop;
     const distance = scroller.scrollHeight - scroller.clientHeight - top;
     const movedDown = top > lastTop;
     lastTop = top;
-    // Scrolled to show a line: the end of the log then isn't the user's way back to the tail.
-    const shown = top === revealed;
-    revealed = null;
-    if (shown) return;
+    // Scrolled there by the log, to its tail or to show a line, the end isn't the user's way back to the tail.
+    const own = top === ownTop;
+    ownTop = null;
     if (distance > TAIL_SLACK) {
       if (userScrolling) pause.pause();
       else if (!pause.isPaused) toEnd();
-    } else if (movedDown) pause.resume();
+    } else if (movedDown && !own) pause.resume();
   });
   toggle.addEventListener('click', () => {
     if (pause.isPaused) pause.resume();
@@ -183,10 +190,7 @@ export function drawLog(
         if (!reveal) return;
         const [view, box] = [scroller.getBoundingClientRect(), line.getBoundingClientRect()];
         const by = box.top < view.top ? box.top - view.top : Math.max(0, box.bottom - view.bottom);
-        const before = scroller.scrollTop;
-        scroller.scrollTop += by;
-        // The event comes later, maybe after another line that needed no scroll.
-        if (scroller.scrollTop !== before) revealed = scroller.scrollTop;
+        scrollItself(scroller.scrollTop + by);
       },
     },
   }));
