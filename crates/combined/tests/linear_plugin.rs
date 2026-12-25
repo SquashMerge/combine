@@ -5,6 +5,8 @@ mod daemon_support;
 mod linear_support;
 mod panel_support;
 
+use std::time::Duration;
+
 use combine_protocol::{
     ClientMessage, DaemonMessage, GetKind, PageRefusalCode, PageRequestedOutcome,
     PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelState, ParamSource,
@@ -17,7 +19,8 @@ use combined::core::{
 use combined::model::{PluginRef, RefreshPolicy};
 use combined::ports::{HostTrust, LoaderOutput, LoaderRun, RunErrorCode, TraceEntry, TraceKind};
 use linear_support::{
-    shipped_plugins, with_bearer, Answer, Reply, Rig, BEARER, DETAIL_PANEL, LIST_PANEL, PEER_SECRET,
+    shipped_plugins, shipped_timeout, with_bearer, Answer, Reply, Rig, BEARER, DETAIL_PANEL,
+    LIST_PANEL, PEER_SECRET,
 };
 use serde_json::{json, Value};
 
@@ -764,7 +767,7 @@ fn list_preserves_mcp_refusals() {
             &["List_issues", "get_issue"][..],
         ),
     ] {
-        rig.grant(tools, 2250, stale, false);
+        rig.grant(tools, shipped_timeout(), stale, false);
         let generation = if stale {
             rig.approve("list", &manifest.manifest_hash);
             None
@@ -837,7 +840,11 @@ fn list_preserves_mcp_refusals() {
     ] {
         let mut rig = Rig::start(json!({"linear.workspace":"Acme","linear.team":private_team}));
         let called = answer.is_some();
-        rig.grant(&["list_issues"], 2250, false, !called);
+        let timeout = match code {
+            "source_timeout" => 1_000,
+            _ => shipped_timeout(),
+        };
+        rig.grant(&["list_issues"], timeout, false, !called);
         rig.script(answer);
         rig.start_list(json!({}));
         if code == "source_timeout" {
@@ -1099,6 +1106,51 @@ fn assert_detail_unset(rig: &mut Rig, dispatches: usize) {
     rig.assert_calls(&[]);
 }
 
+/// Each of the two calls is slower than the 2,250 ms the plugin's definition first allowed (#424),
+/// and both together fit into the loader's own time.
+#[test]
+fn two_slow_detail_calls_fit_the_shipped_definition_and_one_run() {
+    if !with_bearer("two_slow_detail_calls_fit_the_shipped_definition_and_one_run") {
+        return;
+    }
+    const SLOW: Duration = Duration::from_millis(2_500);
+    let mut rig = Rig::start(settings());
+    let listed = start_list_for_selection(&mut rig);
+    start_detail(&mut rig);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
+    let data = detail_fixture();
+    let comments = comment_page(3);
+    let (issue_sent, issue_held) = tokio::sync::watch::channel(false);
+    let (comments_sent, comments_held) = tokio::sync::watch::channel(false);
+    rig.script([
+        Answer::HeldResult(envelope(data["issue"].clone()), issue_held),
+        Answer::HeldResult(envelope(comments.clone()), comments_held),
+    ]);
+
+    rig.select(&listed["ref"], SelectionReason::Gesture, None);
+    for (calls, sent) in [(1, issue_sent), (2, comments_sent)] {
+        rig.wait_for_tools(calls);
+        std::thread::sleep(SLOW);
+        sent.send_replace(true);
+    }
+
+    rig.run();
+    let draw = detail_draw(&mut rig, None);
+    assert_detail_record(
+        pull_detail(&mut rig, &draw),
+        &listed,
+        &data["issue"]["description"],
+        &comments,
+        None,
+    );
+    rig.assert_tool_calls(&detail_calls());
+}
+
 #[test]
 fn linear_detail_calls_get_issue_then_list_comments() {
     if !with_bearer("linear_detail_calls_get_issue_then_list_comments") {
@@ -1109,11 +1161,12 @@ fn linear_detail_calls_get_issue_then_list_comments() {
     let dispatches = rig.dispatches();
     start_detail(&mut rig);
     assert_detail_unset(&mut rig, dispatches);
-    let shipped: Value =
-        serde_json::from_str(include_str!("../../../plugins/linear/sources.json")).unwrap();
-    let timeout = shipped["mcp"][0]["server"]["timeout_ms"].as_u64().unwrap();
-    assert_eq!(timeout, 8000);
-    rig.grant(&["get_issue", "list_comments"], timeout, false, false);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
 
     let data = detail_fixture();
     let selected = &listed["ref"];
@@ -1257,7 +1310,12 @@ fn assert_detail_error(run: &LoaderRun, case: &str, source: &str, message: &str)
 fn assert_rejected_detail(case: &str, issue_reply: Value, comments_reply: Option<Value>) {
     let mut rig = Rig::start(settings());
     let listed = start_list_for_selection(&mut rig);
-    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
     rig.select(&listed["ref"], SelectionReason::Gesture, None);
     let (source, calls) = if comments_reply.is_some() {
         ("linear/list_comments", 2)
@@ -1380,7 +1438,12 @@ fn detail_rejects_malformed_replies() {
     // A tool error on a later refresh must leave the last complete detail on offer.
     let mut rig = Rig::start(settings());
     let listed = start_list_for_selection(&mut rig);
-    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
     rig.select(&listed["ref"], SelectionReason::Gesture, None);
     rig.script([envelope(issue.clone()), envelope(comment_page(1))]);
     start_detail(&mut rig);
@@ -1441,7 +1504,12 @@ fn detail_resolves_shared_issue_kind() {
 
     let mut rig = Rig::start(settings());
     let listed = start_list_for_selection(&mut rig);
-    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
     rig.select(&listed["ref"], SelectionReason::Gesture, None);
     rig.script([
         envelope(detail_fixture()["issue"].clone()),
