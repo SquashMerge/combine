@@ -3158,6 +3158,7 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         }
     }
 
@@ -3208,6 +3209,7 @@ mod tests {
                     request,
                     space: "/work".to_string(),
                     panel: "gone".to_string(),
+                    from: None,
                 })
             })
             .expect("registered");

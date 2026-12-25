@@ -62,6 +62,22 @@ class Run {
 }
 
 describe('viewPanelMachine fetching', () => {
+  it('forgets everything about the file it showed when the path changes, and nothing at the first list', () => {
+    const file = (revision: string, path: string): PanelEntry => {
+      const entry = listed(revision);
+      if (entry.kind !== 'listed') throw new Error('expected a listed entry');
+      return { ...entry, summary: { ...entry.summary, file: { path } } };
+    };
+    const run = new Run();
+    expect(run.entry(file('5', 'a.md')).map((e) => e.kind)).toEqual(['fetch']);
+    expect(run.entry(file('6', 'b.md'))).toEqual([
+      { kind: 'clear', forget: true },
+      { kind: 'fetch', token: 2, revision: '6', urgent: false },
+    ]);
+    expect(run.send({ kind: 'fetched', token: 1, content: content('5') })).toEqual([]);
+    expect(run.state.latestAccepted).toBeNull();
+  });
+
   it('F1 fetches a connected validated revision, urgent when focused', () => {
     const run = new Run();
     run.focused = true;

@@ -42,7 +42,7 @@ pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
     CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, EventPayload, Focus,
     GetExecutionManifest, GetKind, GetPanel, GetPanelResult, Hello, ImageData, ImageFormat, Input,
-    ListTemplates, McpOpen, MutateLayout, PanelRefreshProvenance, PasteImage, PinPanel,
+    ListTemplates, McpOpen, MutateLayout, PanelPart, PanelRefreshProvenance, PasteImage, PinPanel,
     RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh,
     Resize, Resume, SaveSetting, SelectionJson, SelectionReason, SendPrompt, SetDisplay,
     SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,

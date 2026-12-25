@@ -1,6 +1,9 @@
 //! Protocol 24: the project file a panel shows, in its `panels` entry (#380).
 
+mod common;
+
 use combine_protocol::*;
+use common::{control_frame, decode_client, decode_daemon};
 
 fn entry(tail: &str) -> String {
     format!(
@@ -47,5 +50,54 @@ fn a_file_panel_names_its_file_and_its_problem() {
             serde_json::from_str::<PanelSummary>(&json).unwrap(),
             summary
         );
+    }
+}
+
+#[test]
+fn a_later_part_is_asked_for_by_its_revision_and_offset() {
+    for (tail, from) in [
+        ("", None),
+        (
+            r#","from":{"revision":18446744073709551615,"offset":4294967295}"#,
+            Some(PanelPart {
+                revision: u64::MAX,
+                offset: u32::MAX,
+            }),
+        ),
+    ] {
+        let json =
+            format!(r#"{{"type":"get_panel","request":6,"space":"/w","panel":"plan"{tail}}}"#);
+        let message = ClientMessage::GetPanel(GetPanel {
+            request: RequestId(6),
+            space: "/w".into(),
+            panel: "plan".into(),
+            from,
+        });
+        assert_eq!(message.encode().unwrap(), control_frame(&json));
+        assert_eq!(decode_client(&json).unwrap(), message);
+    }
+}
+
+#[test]
+fn a_part_says_where_the_next_one_starts() {
+    for (tail, next) in [("", None), (r#","next":4"#, Some(4))] {
+        let json = format!(
+            r##"{{"type":"panel","request":6,"space":"/w","id":"plan","revision":7,"renderer":"markdown","source":"# a\n","state":"validated","error":null,"descriptor":null,"result":null{tail}}}"##
+        );
+        let message = DaemonMessage::Panel(Panel {
+            request: RequestId(6),
+            space: "/w".into(),
+            id: "plan".into(),
+            revision: 7,
+            renderer: Renderer::Markdown,
+            source: "# a\n".into(),
+            state: PanelState::Validated,
+            error: None,
+            descriptor: None,
+            result: None,
+            next,
+        });
+        assert_eq!(message.encode().unwrap(), control_frame(&json));
+        assert_eq!(decode_daemon(&json).unwrap(), message);
     }
 }

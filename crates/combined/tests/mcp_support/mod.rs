@@ -263,6 +263,7 @@ impl McpWire {
             request,
             space: self.space.clone(),
             panel: "sync-no-such-panel".to_string(),
+            from: None,
         }));
         let mut frames = Vec::new();
         loop {
@@ -311,6 +312,7 @@ impl McpWire {
             request,
             space: self.space.clone(),
             panel: "sync-no-such-panel".to_string(),
+            from: None,
         }));
         match self.client.recv() {
             DaemonMessage::Error(error) => {

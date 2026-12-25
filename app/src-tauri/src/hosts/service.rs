@@ -871,6 +871,7 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         };
         let plugins = SpacePlugins {
             request: None,

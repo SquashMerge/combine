@@ -141,6 +141,8 @@ export interface PanelContent {
   descriptor?: RecordsDescriptor | null;
   /** A records panel's result, else null. The parsers always fill it; a missing field reads as null. */
   result?: RecordsResult | null;
+  /** The byte offset of the next part of a file panel's text; absent on the last part. */
+  next?: number;
 }
 
 /** A plugin panel's current result, as a pull answers it. */
@@ -906,6 +908,10 @@ function parseList(value: unknown): PanelList {
 
 function parseContent(value: unknown): PanelContent {
   const r = asRecord(value, 'panel content');
+  const next = r['next'];
+  if (next !== undefined && !(typeof next === 'number' && Number.isSafeInteger(next) && next > 0)) {
+    throw new Error('panel content.next: expected a byte offset');
+  }
   return {
     space: str(r['space'], 'panel content.space'),
     id: str(r['id'], 'panel content.id'),
@@ -922,6 +928,7 @@ function parseContent(value: unknown): PanelContent {
       r['result'] === null || r['result'] === undefined
         ? null
         : parseRecordsResult(r['result'], 'panel content.result', r['recordBytes'], r['envelopeBytes']),
+    ...(next === undefined ? {} : { next }),
   };
 }
 
@@ -1367,8 +1374,8 @@ export class PanelReplies {
   private readonly early = new Map<string, ReplyEvent>();
 
   /** Resolves with the panel a `get_panel` request asked for. */
-  async wait(hostId: HostId | string, request: DecimalU64): Promise<PanelContent> {
-    const event = await this.waitEvent(hostId, request);
+  async wait(hostId: HostId | string, request: DecimalU64, timeoutMs?: number): Promise<PanelContent> {
+    const event = await this.waitEvent(hostId, request, timeoutMs);
     if (event.kind === 'panel') return event.panel;
     throw unexpectedReply();
   }

@@ -585,10 +585,11 @@ fn a_file_that_stops_fitting_keeps_the_last_text() {
 }
 
 #[test]
-fn a_text_that_no_frame_can_carry_is_a_problem() {
+fn a_text_larger_than_a_frame_is_shown() {
     let mut rig = Rig::shown("one");
-    rig.save_file(text(&"\u{1}".repeat(204_800)));
-    assert_eq!(rig.seen(), validated("one", Some("too_large")));
+    let large = "\u{1}".repeat(2_097_152);
+    rig.save_file(text(&large));
+    assert_eq!(rig.seen(), validated(&large, None));
 }
 
 #[test]

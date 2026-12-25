@@ -4,6 +4,7 @@ import type { HostId } from '../model/ids';
 import type { PanelEntry } from '../model/panels';
 import type { RenderOutcome, RendererName } from '../model/render';
 import { renderSource } from '../renderers/lazy';
+import { MAX_FILE_BYTES } from '../renderers/outcome';
 import { FindBar, type ListenForShortcut } from './FindBar';
 import { MarkdownReader } from './markdownReader';
 import { MarkedTextView } from './MarkedTextView';
@@ -31,7 +32,7 @@ export interface ViewPanelProps {
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
   listenForShortcut: ListenForShortcut;
-  render?: (renderer: RendererName, source: string) => Promise<RenderOutcome>;
+  render?: (renderer: RendererName, source: string, maxBytes?: number) => Promise<RenderOutcome>;
 }
 
 export const INERT_OPEN_URL: OpenUrlPort = { openUrl: async () => {} };
@@ -85,9 +86,11 @@ export function ViewPanel({
           );
           return;
         case 'render':
-          void render(effect.renderer, effect.source).then((outcome) =>
-            dispatch({ kind: 'rendered', token: effect.token, outcome }),
-          );
+          void (
+            current.current.path === null
+              ? render(effect.renderer, effect.source)
+              : render(effect.renderer, effect.source, MAX_FILE_BYTES)
+          ).then((outcome) => dispatch({ kind: 'rendered', token: effect.token, outcome }));
           return;
         case 'report':
           port
@@ -104,7 +107,7 @@ export function ViewPanel({
             );
           return;
         case 'clear':
-          reader.current?.clear();
+          reader.current?.clear(effect.forget);
           setMarkdown(null);
           return;
         case 'show': {

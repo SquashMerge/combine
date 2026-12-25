@@ -440,6 +440,16 @@ describe('a panel shown again', () => {
     expect(at('line 6')).toBe(0);
   });
 
+  it('starts another document at its top, with nothing marked as changed', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(100);
+    reader.clear(true);
+    await draw(reader, [...lines(1, 19), 'another']);
+    expect(scroller.scrollTop).toBe(0);
+    expect(marked()).toEqual([]);
+  });
+
   it('takes no scroll while it has no height, and is back in place once it has', async () => {
     const reader = mount();
     await draw(reader, lines(1, 20));

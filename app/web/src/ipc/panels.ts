@@ -16,6 +16,7 @@ import {
   PanelRequestError,
   PanelFetchQueue,
   PanelReplies,
+  type PanelContent,
   type PanelEmitOutcome,
   type PanelEmitReply,
   type PanelRefreshOutcome,
@@ -59,6 +60,9 @@ function failureText(error: unknown): string {
 /** The daemon tolerates 4 unanswered `get_panel_result` requests per connection. */
 export const RESULT_FETCHES_IN_FLIGHT = 4;
 
+const partsTimeout = () =>
+  new PanelRequestError(null, `No reply from the host within ${PANEL_FETCH_TIMEOUT_MS / 1000} s.`);
+
 const DRAW_REQUESTS_IN_FLIGHT = 4;
 const DRAW_REQUEST_TIMEOUT_MS = 5_000;
 
@@ -96,17 +100,38 @@ export function createTauriPanelPort(): PanelPort {
   const retiredDrawSessions = new Map<string, DecimalU64>();
   const detailOwners = new Map<string, DetailReceiver>();
 
+  // A file panel's text comes in parts, one after another within the fetch's one place in the
+  // queue and its one time limit. A part of another revision is that revision's first: start over.
   const queue = new PanelFetchQueue(async (hostId, space, panel) => {
     await ensureListening();
     const started = generation(hostId);
-    let id;
-    try {
-      id = parseDecimalU64(await invoke(GET_PANEL_COMMAND, { hostId, space, panel }));
-    } catch (error) {
-      throw new PanelRequestError(null, failureText(error));
+    const deadline = performance.now() + PANEL_FETCH_TIMEOUT_MS;
+    let source = '';
+    let from: { revision: DecimalU64; offset: number } | null = null;
+    for (;;) {
+      let id;
+      try {
+        id = parseDecimalU64(
+          await invoke(GET_PANEL_COMMAND, { hostId, space, panel, ...(from === null ? {} : { from }) }),
+        );
+      } catch (error) {
+        throw new PanelRequestError(null, failureText(error));
+      }
+      if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+      const left = deadline - performance.now();
+      if (from !== null && left <= 0) throw partsTimeout();
+      const { next, ...part }: PanelContent = await replies.wait(hostId, id, from === null ? undefined : left).catch(
+        (cause: unknown) => {
+          throw performance.now() >= deadline ? partsTimeout() : cause;
+        },
+      );
+      const continues: boolean = from !== null && part.revision === from.revision;
+      const offset: number = continues && from !== null ? from.offset : 0;
+      source = continues ? source + part.source : part.source;
+      if (next === undefined) return { ...part, source };
+      if (next <= offset) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+      from = { revision: part.revision, offset: next };
     }
-    if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
-    return replies.wait(hostId, id);
   });
 
   const resultQueue = new PanelFetchQueue<PanelResultContent, DecimalU64>(

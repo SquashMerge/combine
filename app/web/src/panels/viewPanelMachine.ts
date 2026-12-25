@@ -10,6 +10,8 @@ export interface Shown {
 }
 
 export interface MachineState {
+  /** The project file the last listed entry shows, or null when it shows none. */
+  path: string | null;
   latestAccepted: DecimalU64 | null;
   /** `session` is the host session the request was issued in. */
   fetching: { token: number; revision: DecimalU64; session: number } | null;
@@ -45,7 +47,8 @@ export type Effect =
   | { kind: 'fetch'; token: number; revision: DecimalU64; urgent: boolean }
   | { kind: 'render'; token: number; renderer: RendererName; source: string }
   | { kind: 'report'; shown: Shown }
-  | { kind: 'clear' }
+  /** `forget` when what comes next is another document, so its reader starts at its top. */
+  | { kind: 'clear'; forget?: true }
   | { kind: 'show'; fragment: DocumentFragment | null };
 
 export interface Decision {
@@ -57,6 +60,7 @@ export const RENDER_ERROR_CODE = 'render_error';
 
 export function initialState(): MachineState {
   return {
+    path: null,
     latestAccepted: null,
     fetching: null,
     fetchFailed: null,
@@ -125,6 +129,20 @@ export function decide(state: MachineState, input: Input): Decision {
         };
         effects.push({ kind: 'clear' });
         return { state: next, effects };
+      }
+      const path = entry.kind === 'listed' ? (entry.summary.file?.path ?? null) : next.path;
+      if (path !== next.path) {
+        // One file's text never shows under another's name.
+        if (next.latestAccepted !== null || next.fetching !== null || next.fetchFailed !== null) {
+          next = {
+            ...initialState(),
+            nextToken: next.nextToken,
+            session: next.session,
+            connected: next.connected,
+          };
+          effects.push({ kind: 'clear', forget: true });
+        }
+        next = { ...next, path };
       }
       if (entry.kind === 'listed' && next.connected) {
         const { revision } = entry.summary;
@@ -267,10 +285,19 @@ export interface ViewMarked {
   snippet: string | null;
 }
 
-/** The exact copy of the brief's section 5.5. */
+/** The panel's lines. A file panel's name its file, and say when its text may be old. */
 export function viewMarked(state: MachineState, entry: PanelEntry, id: string): ViewMarked {
+  const marked = stateMarked(state, entry, id);
+  const file = entry.kind === 'listed' ? entry.summary.file : undefined;
+  if (file?.problem === undefined || marked.status !== null || marked.error !== null) return marked;
+  return { ...marked, status: [{ code: file.path }, `: ${file.problem}. Showing the last version read.`] };
+}
+
+/** The exact copy of the brief's section 5.5. */
+function stateMarked(state: MachineState, entry: PanelEntry, id: string): ViewMarked {
   const view = viewState(state, entry);
   const none: ViewMarked = { status: null, error: null, snippet: null };
+  const file = entry.kind === 'listed' ? entry.summary.file : undefined;
   switch (view) {
     case 'missing':
       return { ...none, status: ['Panel ', { code: id }, ' is missing'] };
@@ -282,9 +309,12 @@ export function viewMarked(state: MachineState, entry: PanelEntry, id: string): 
     case 'fetching':
       return state.shown === null ? { ...none, status: 'Loading…' } : none;
     case 'validating':
-      return { ...none, status: 'Validating…' };
+      return { ...none, status: file === undefined ? 'Validating…' : 'Loading…' };
     case 'failed': {
       const error = entry.kind === 'listed' ? entry.summary.error : null;
+      if (file !== undefined) {
+        return { ...none, error: ["Can't show ", { code: file.path }, error === null ? '' : `: ${error.message}`] };
+      }
       return {
         ...none,
         error: `Validation failed${position(error)}${error === null ? '' : `: ${error.message}`}`,

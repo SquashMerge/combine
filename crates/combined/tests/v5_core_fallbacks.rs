@@ -46,6 +46,7 @@ fn panel_request(request: u64) -> (wire::GetPanel, wire::ClosePanel, wire::PinPa
             request: wire::RequestId(request),
             space: space.clone(),
             panel: panel.clone(),
+            from: None,
         },
         wire::ClosePanel {
             request: wire::RequestId(request + 1),

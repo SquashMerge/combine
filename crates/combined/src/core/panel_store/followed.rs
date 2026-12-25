@@ -4,13 +4,12 @@
 
 use std::collections::BTreeSet;
 
-use combine_protocol::{PanelError, PanelState, Renderer, MAX_FRAME_LEN};
+use combine_protocol::{PanelError, PanelState};
 
 use super::{
-    bump_range, plain_error, too_large_frame, IdSource, Out, PanelApiError, PanelEffect, PanelView,
-    Record, SpaceState,
+    bump_range, plain_error, IdSource, Out, PanelApiError, PanelEffect, PanelView, Record,
+    SpaceState,
 };
-use crate::core::panel_file::panel_reply_len;
 use crate::core::panels::PANEL_FILE;
 use crate::model::{ContentHash, FollowedPath, Millis, PanelBody};
 use crate::ports::{FileMark, FileProblem, FollowedText};
@@ -217,20 +216,9 @@ impl SpaceState {
         ) {
             rec.follow.retry_at = Some(now.saturating_add(Millis(retry_ms)));
         }
-        let read = match read {
-            Err(problem) => Err(plain_error(problem.code(), problem.to_string())),
-            Ok(read) if rec.follow.hash == Some(read.hash) => Ok(read),
-            Ok(read) => {
-                let encoded = panel_reply_len(&self.id, id, Renderer::Markdown, &read.text);
-                if encoded > MAX_FRAME_LEN as usize {
-                    Err(too_large_frame(encoded))
-                } else {
-                    Ok(read)
-                }
-            }
-        };
         match read {
             Err(problem) => {
+                let problem = plain_error(problem.code(), problem.to_string());
                 if rec.follow.problem.as_ref() == Some(&problem) {
                     return;
                 }

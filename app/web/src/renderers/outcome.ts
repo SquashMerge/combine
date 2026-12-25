@@ -1,20 +1,21 @@
 import type { RenderOutcome } from '../model/render';
 
 export const MAX_SOURCE_BYTES = 204_800;
-export const SOURCE_TOO_LARGE_MESSAGE = 'The source is larger than 204,800 bytes.';
+/** The largest project file a file panel draws: what the daemon reads of one. */
+export const MAX_FILE_BYTES = 2_097_152;
 
 const UNKNOWN_FAILURE_MESSAGE = 'The source could not be rendered.';
 
-/** A failure outcome for a source over the limit, or null when it fits. */
-export function refuseOversizedSource(source: string): RenderOutcome | null {
+/** A failure outcome for a source over `maxBytes`, or null when it fits. */
+export function refuseOversizedSource(source: string, maxBytes = MAX_SOURCE_BYTES): RenderOutcome | null {
   // A string never has more UTF-16 units than UTF-8 bytes, so the cheap check goes first.
   if (
-    source.length <= MAX_SOURCE_BYTES &&
-    new TextEncoder().encode(source).byteLength <= MAX_SOURCE_BYTES
+    source.length <= maxBytes &&
+    new TextEncoder().encode(source).byteLength <= maxBytes
   ) {
     return null;
   }
-  return { ok: false, error: { message: SOURCE_TOO_LARGE_MESSAGE } };
+  return { ok: false, error: { message: `The source is larger than ${maxBytes.toLocaleString('en-US')} bytes.` } };
 }
 
 function isPosition(n: number | undefined): n is number {

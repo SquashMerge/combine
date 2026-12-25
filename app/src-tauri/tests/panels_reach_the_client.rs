@@ -193,6 +193,7 @@ fn a_panel_created_in_core_reaches_the_client() {
                 request,
                 space: space.0.clone(),
                 panel: "doc".to_string(),
+                from: None,
             })
         })
         .expect("send the fetch");

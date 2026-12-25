@@ -299,6 +299,7 @@ fn get_panel_of_a_plugin_panel_is_invalid_request() {
         request: RequestId(5),
         space: rig.space.0.clone(),
         panel: "plug".to_owned(),
+        from: None,
     }));
     let refused = expect_error(&client, 5);
     assert_eq!(refused.code, ErrorCode::InvalidRequest);
@@ -310,6 +311,7 @@ fn get_panel_of_a_plugin_panel_is_invalid_request() {
         request: RequestId(6),
         space: rig.space.0.clone(),
         panel: "ghost".to_owned(),
+        from: None,
     }));
     assert_eq!(expect_error(&client, 6).code, ErrorCode::UnknownPanel);
 }
@@ -333,6 +335,7 @@ fn report_render_of_a_plugin_panel_is_ignored() {
         request: RequestId(900),
         space: rig.space.0.clone(),
         panel: "a/b".to_owned(),
+        from: None,
     }));
     assert_eq!(expect_error(&client, 900).code, ErrorCode::InvalidRequest);
     assert_eq!(

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use combine_protocol::{
     detail_handle_parts, DetailModalState, DetailOutcome, DetailRowSelected,
-    DetailRowSelectedOutcome, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
+    DetailRowSelectedOutcome, PanelPart, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
     SetSelection, DETAIL_HANDLE_PREFIX,
 };
 use combine_protocol::{
@@ -53,7 +53,7 @@ use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
     execution_manifest_reply, finish_run, has_tile, layout_snapshot, loader_events, merge_listened,
-    ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
+    ops_from_wire, panel_error_code, panel_folder_refusal, panel_part, panel_reply, panel_result,
     panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
     render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
     ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
@@ -539,6 +539,7 @@ enum PanelOut {
         request: RequestId,
         space: SpaceId,
         panel: String,
+        from: Option<PanelPart>,
     },
     /// Answered from the scheduler when it is flushed.
     Manifest(ManifestRequest),
@@ -4693,6 +4694,7 @@ impl Server {
                 request: get.request,
                 space: SpaceId(get.space),
                 panel: get.panel,
+                from: get.from,
             },
         };
         self.queue_panel_out(conn, item);
@@ -8616,11 +8618,9 @@ impl Server {
                         request,
                         space,
                         panel,
+                        from,
                     } => match self.panels.get(&space, &panel) {
-                        Ok((view, source)) => match panel_reply(request, &view, source) {
-                            Some(reply) => DaemonMessage::Panel(reply),
-                            None => DaemonMessage::Error(plugin_panel_get(request, &panel)),
-                        },
+                        Ok((view, source)) => panel_answer(request, &view, source, from),
                         Err(error) => DaemonMessage::Error(ErrorMessage {
                             code: panel_error_code(&error),
                             message: error.to_string(),
@@ -8822,6 +8822,25 @@ impl Server {
                 self.scheduler.commit_detail(plan);
             }
         }
+    }
+}
+
+/// The answer to a `get_panel` of a panel the space has.
+fn panel_answer(
+    request: RequestId,
+    view: &PanelView,
+    source: &str,
+    from: Option<PanelPart>,
+) -> DaemonMessage {
+    if matches!(view.file.body, PanelBody::File(_)) {
+        return match panel_part(request, view, source, from) {
+            Ok(part) => DaemonMessage::Panel(part),
+            Err(why) => DaemonMessage::Error(invalid_request(request, why.to_owned())),
+        };
+    }
+    match panel_reply(request, view, source) {
+        Some(reply) => DaemonMessage::Panel(reply),
+        None => DaemonMessage::Error(plugin_panel_get(request, &view.id)),
     }
 }
 
@@ -14921,6 +14940,7 @@ mod tests {
                     request: RequestId(request),
                     space: space.clone(),
                     panel: "issues".to_owned(),
+                    from: None,
                 })
             };
             let position = |batch: &[DaemonMessage], request| {
@@ -15044,6 +15064,7 @@ mod tests {
                     request: RequestId(request),
                     space: space.clone(),
                     panel: "issues".to_owned(),
+                    from: None,
                 })
             };
             rig.server.handle_event(ConnEvent::Message(owner, get(23)));

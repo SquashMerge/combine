@@ -179,12 +179,24 @@ pub struct SpawnTerminal {
 
 /// Asks for one panel of a space, with its source. The daemon answers `panel`
 /// carrying this `request`, or an `error` with `unknown_space`,
-/// `unknown_panel` or `invalid_request`.
+/// `unknown_panel` or `invalid_request`. `from` asks for a later part of a file panel's text, and
+/// is ignored for any other panel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetPanel {
     pub request: RequestId,
     pub space: String,
     pub panel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PanelPart>,
+}
+
+/// Where a part of a file panel's text starts: the revision being read and the byte `offset` its
+/// last part gave as `next`. The answer is the first part of the current revision when that is
+/// another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelPart {
+    pub revision: u64,
+    pub offset: u32,
 }
 
 /// Asks for the current result of a plugin panel. `result_id` is the one the panel's `panels`

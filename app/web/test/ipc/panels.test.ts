@@ -127,6 +127,84 @@ describe('createTauriPanelPort', () => {
     expect(invoke).toHaveBeenCalledWith('get_panel', { hostId: host, space: '/work', panel: 'notes' });
   });
 
+  describe('a file panel whose text comes in parts', () => {
+    type Part = { revision: string; source: string; next?: number };
+    const REV = '9007199254740993';
+
+    /** Answers each `get_panel` with the next of `parts`; a string is an error's message. */
+    function serve(parts: (Part | string | null)[]): void {
+      let request = 0;
+      invoke.mockImplementation(async () => {
+        const id = String(++request);
+        const part = parts.shift();
+        queueMicrotask(() => {
+          if (part === null || part === undefined) return;
+          emit(
+            typeof part === 'string'
+              ? { ...fixture.error, request: id, message: part }
+              : { ...fixture.panel, request: id, panel: { ...(fixture.panel['panel'] as object), id: 'plan', ...part } },
+          );
+        });
+        return id;
+      });
+    }
+    const asked = () => invoke.mock.calls.map(([, args]) => (args as { from?: unknown }).from);
+    const fetchPlan = () => createTauriPanelPort().fetchPanel(host, '/work', 'plan', false);
+
+    it('asks for one after another and returns the whole text', async () => {
+      serve([{ revision: REV, source: 'one ', next: 4 }, { revision: REV, source: 'two ', next: 8 }, { revision: REV, source: 'three' }]);
+      const content = await fetchPlan();
+      expect(content).toMatchObject({ revision: REV, source: 'one two three' });
+      expect(content).not.toHaveProperty('next');
+      expect(asked()).toEqual([undefined, { revision: REV, offset: 4 }, { revision: REV, offset: 8 }]);
+      const { getPanelPartInvoke } = JSON.parse(
+        readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
+      ) as { getPanelPartInvoke: { args: { from: object } } };
+      expect(Object.keys(getPanelPartInvoke.args)).toEqual(Object.keys(invoke.mock.calls[1]?.[1] as object));
+      expect(Object.keys(getPanelPartInvoke.args.from)).toEqual(['revision', 'offset']);
+    });
+
+    it('starts over when a save comes between two parts', async () => {
+      serve([{ revision: '7', source: 'old ', next: 4 }, { revision: '8', source: 'new ', next: 4 }, { revision: '8', source: 'text' }]);
+      await expect(fetchPlan()).resolves.toMatchObject({ revision: '8', source: 'new text' });
+      expect(asked()).toEqual([undefined, { revision: '7', offset: 4 }, { revision: '8', offset: 4 }]);
+    });
+
+    it('fails without a part of the text when the panel closes or the host goes', async () => {
+      serve([{ revision: '7', source: 'one ', next: 4 }, 'the panel was closed']);
+      await expect(fetchPlan()).rejects.toMatchObject({ message: 'the panel was closed' });
+      invoke.mockReset();
+      serve([{ revision: '7', source: 'one ', next: 4 }, null]);
+      const cut = fetchPlan();
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+      await new Promise((r) => setTimeout(r, 0));
+      emit(fixture.disconnected);
+      await expect(cut).rejects.toMatchObject({ message: 'The host disconnected.' });
+    });
+
+    it('refuses a next part that is no further on', async () => {
+      serve([{ revision: '7', source: 'one ', next: 4 }, { revision: '7', source: '', next: 4 }]);
+      await expect(fetchPlan()).rejects.toMatchObject({ message: 'The host sent an unexpected reply.' });
+    });
+
+    it('gives all parts together 30 s', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      try {
+        serve([{ revision: '7', source: 'one ', next: 4 }, null]);
+        const inner = invoke.getMockImplementation();
+        invoke.mockImplementation(async (...args: unknown[]) => {
+          await new Promise((r) => setTimeout(r, 20_000));
+          return (inner as (...args: unknown[]) => Promise<string>)(...args);
+        });
+        const failed = fetchPlan().catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(5 + 20_000 + 20_000 + 1_000);
+        expect(await failed).toMatchObject({ message: 'No reply from the host within 30 s.' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it('rejects a fetch with the host error and with an invoke failure', async () => {
     invoke.mockImplementationOnce(async () => {
       queueMicrotask(() => emit(fixture.error));

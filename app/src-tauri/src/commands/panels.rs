@@ -18,7 +18,7 @@ use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
     EmitEvent, ErrorCode, EventPayload, ExecutionManifest, FollowedFile, GetExecutionManifest,
     GetKind, GetPanel, GetPanelResult, HostId, ManifestParam, PageRefusalCode,
-    PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime, PanelRefresh,
+    PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime, PanelPart, PanelRefresh,
     PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend,
     PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType, PinPanel,
     PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget, RecordsJson,
@@ -335,6 +335,9 @@ pub struct IpcPanelContent {
     /// The bytes of that retention's result text outside the records; absent with `record_bytes`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub envelope_bytes: Option<u32>,
+    /// Where the next part of a file panel's text starts; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<u32>,
 }
 
 impl From<Panel> for IpcPanelContent {
@@ -356,6 +359,7 @@ impl From<Panel> for IpcPanelContent {
             result: panel.result,
             record_bytes,
             envelope_bytes,
+            next: panel.next,
         }
     }
 }
@@ -1303,11 +1307,29 @@ impl From<IpcPanelError> for PanelError {
     }
 }
 
+/// Where a later part of a file panel's text starts, and the revision it is a part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpcPanelPart {
+    pub revision: DecimalU64,
+    pub offset: u32,
+}
+
+impl From<IpcPanelPart> for PanelPart {
+    fn from(part: IpcPanelPart) -> Self {
+        PanelPart {
+            revision: part.revision.0,
+            offset: part.offset,
+        }
+    }
+}
+
 fn get(
     outbound: &Outbound,
     host_id: String,
     space: String,
     panel: String,
+    from: Option<IpcPanelPart>,
 ) -> Result<DecimalU64, String> {
     outbound
         .send(&HostId(host_id), RequestKind::Panel, |request| {
@@ -1315,6 +1337,7 @@ fn get(
                 request,
                 space,
                 panel,
+                from: from.map(Into::into),
             })
         })
         .map(Into::into)
@@ -1502,7 +1525,8 @@ fn report(outbound: &Outbound, host_id: String, report: IpcRenderReport) -> Resu
         .map_err(|err| err.to_string())
 }
 
-/// Asks a host for one panel's source. The panel arrives as a `panels-changed` event; the
+/// Asks a host for one panel's source, or with `from` for a later part of a file panel's. The
+/// panel arrives as a `panels-changed` event; the
 /// result is the request ID it carries.
 #[tauri::command]
 pub fn get_panel(
@@ -1510,8 +1534,9 @@ pub fn get_panel(
     host_id: String,
     space: String,
     panel: String,
+    from: Option<IpcPanelPart>,
 ) -> Result<DecimalU64, String> {
-    get(&service.outbound(), host_id, space, panel)
+    get(&service.outbound(), host_id, space, panel, from)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2046,6 +2071,7 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         }
     }
 
@@ -3161,6 +3187,42 @@ mod tests {
     /// the panels event whole; a longer message is cut to 400 chars with the mark, as plain
     /// text (#206).
     #[test]
+    fn a_later_part_is_asked_for_as_the_contract_does() {
+        let contract = fixture("ipc-contract.json");
+        let args = &contract["getPanelPartInvoke"]["args"];
+        let from: IpcPanelPart = serde_json::from_value(args["from"].clone()).expect("a part");
+        let text = |field: &str| args[field].as_str().expect("text").to_string();
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        get(
+            &outbound,
+            "h".to_string(),
+            text("space"),
+            text("panel"),
+            Some(from),
+        )
+        .expect("sent");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::GetPanel(GetPanel {
+                request: RequestId(1),
+                space: "/work".to_string(),
+                panel: "plan".to_string(),
+                from: Some(PanelPart {
+                    revision: 9_007_199_254_740_993,
+                    offset: 1_046_000,
+                }),
+            })))
+        );
+        let content = |next| {
+            let panel = Panel { next, ..notes(1) };
+            serde_json::to_value(IpcPanelContent::from(panel)).expect("it serializes")
+        };
+        assert_eq!(content(Some(1_046_000))["next"], 1_046_000);
+        assert_eq!(content(None).get("next"), None);
+    }
+
+    #[test]
     fn a_file_panel_names_its_file_as_the_contract_does() {
         let entry = |path: &str, problem: Option<&str>| {
             let summary = PanelSummary {
@@ -3280,7 +3342,8 @@ mod tests {
                 &outbound,
                 "h".to_string(),
                 "/work".to_string(),
-                "notes".to_string()
+                "notes".to_string(),
+                None,
             ),
             Err("not connected".to_string())
         );
@@ -3306,6 +3369,7 @@ mod tests {
             "h".to_string(),
             "/work".to_string(),
             "notes".to_string(),
+            None,
         )
         .expect("sent");
         assert_eq!(id, DecimalU64(1));
@@ -3315,6 +3379,7 @@ mod tests {
                 request: RequestId(1),
                 space: "/work".to_string(),
                 panel: "notes".to_string(),
+                from: None
             })))
         );
         assert_eq!(

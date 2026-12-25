@@ -22,8 +22,8 @@ pub const SCRATCH_FILE: &str = "scratch.json";
 pub const DS_STORE: &str = ".DS_Store";
 /// The largest source the daemon validates.
 pub const SOURCE_MAX_BYTES: usize = 204_800;
-/// The largest text a file panel shows.
-pub const FOLLOWED_MAX_BYTES: usize = SOURCE_MAX_BYTES;
+/// The largest text a file panel shows. It reaches a client in parts, each in its own frame.
+pub const FOLLOWED_MAX_BYTES: usize = 2_097_152;
 /// The bound a content file is read with: a source this big is still hashed, so the echo of a
 /// daemon write is ignored.
 pub const CONTENT_READ_MAX_BYTES: usize = MAX_FRAME_LEN as usize;
@@ -407,6 +407,7 @@ pub fn panel_reply_len(space: &SpaceId, id: &str, renderer: Renderer, source: &s
         }),
         descriptor,
         result,
+        next: None,
     });
     match reply.encode() {
         Ok(frame) => frame.len().saturating_sub(4),

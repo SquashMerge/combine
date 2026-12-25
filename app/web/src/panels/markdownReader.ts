@@ -172,8 +172,11 @@ export class MarkdownReader {
     this.save();
   }
 
-  /** Takes the document away. Its reader's place is kept for when it is drawn again. */
-  clear(): void {
+  /**
+   * Takes the document away. Its reader's place is kept for when it is drawn again, unless `forget`
+   * says that another document comes next.
+   */
+  clear(forget = false): void {
     if (this.wrapper !== null) this.resized?.unobserve(this.wrapper);
     this.wrapper = null;
     this.blocks = [];
@@ -183,6 +186,9 @@ export class MarkdownReader {
     this.marks.clear();
     clearTimeout(this.timer);
     this.host.replaceChildren();
+    if (!forget) return;
+    this.scroller.scrollTop = 0;
+    this.save();
   }
 
   /**

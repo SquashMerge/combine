@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, FollowedFile, GetPanel, GetPanelResult, PanelState,
-    PanelSummary, Panels, RequestId,
+    ClientMessage, DaemonMessage, ErrorCode, FollowedFile, GetPanel, GetPanelResult, Panel,
+    PanelPart, PanelState, PanelSummary, Panels, RequestId,
 };
 use combined::core::{PanelCreate, LAYOUT_FILE};
 use combined::model::{FollowedPath, PanelBody};
@@ -91,6 +91,7 @@ fn source(rig: &PanelRig, client: &mut WireClient, request: u64) -> (u64, String
         request: RequestId(request),
         space: rig.space.0.clone(),
         panel: "plan".to_owned(),
+        from: None,
     }));
     loop {
         match client.recv() {
@@ -279,4 +280,95 @@ fn a_create_for_an_open_file_places_only_a_panel_in_no_tile() {
     std::thread::sleep(QUIET);
     rig.create(in_tile("main")).unwrap();
     wait([plan(), empty()]);
+}
+
+/// Asks for a part of the panel's text and returns the answer.
+fn part(
+    rig: &PanelRig,
+    client: &mut WireClient,
+    request: u64,
+    from: Option<(u64, u32)>,
+) -> Result<Panel, (ErrorCode, String)> {
+    client.send(&ClientMessage::GetPanel(GetPanel {
+        request: RequestId(request),
+        space: rig.space.0.clone(),
+        panel: "plan".to_owned(),
+        from: from.map(|(revision, offset)| PanelPart { revision, offset }),
+    }));
+    loop {
+        match client.recv() {
+            DaemonMessage::Panel(panel) if panel.request == RequestId(request) => return Ok(panel),
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                return Err((error.code, error.message))
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `bytes` bytes of lines that say `word`.
+fn long(word: &str, bytes: usize) -> String {
+    let line = format!("{word} \u{20ac}\n");
+    let mut text = line.repeat(bytes / line.len());
+    text.push_str(&"x".repeat(bytes - text.len()));
+    text
+}
+
+#[test]
+fn a_save_between_parts_starts_over() {
+    let (rig, mut client, first) = shown();
+    let old = long("old", 1_300_000);
+    save(&rig, &old);
+    let large = pushed(&client, |entry| entry.revision > first.revision);
+    let one = part(&rig, &mut client, 5, None).unwrap();
+    assert_eq!(one.revision, large.revision);
+    let next = one.next.expect("more than one part");
+    assert_eq!(one.source, old[..next as usize]);
+
+    let new = long("new", 1_300_000);
+    save(&rig, &new);
+    pushed(&client, |entry| entry.revision > large.revision);
+    let again = part(&rig, &mut client, 6, Some((one.revision, next))).unwrap();
+    assert!(again.revision > one.revision);
+    let next = again.next.expect("more than one part");
+    assert_eq!(again.source, new[..next as usize]);
+    let last = part(&rig, &mut client, 7, Some((again.revision, next))).unwrap();
+    assert_eq!((last.revision, last.next), (again.revision, None));
+    assert!(again.source + &last.source == new);
+}
+
+#[test]
+fn a_part_must_start_at_a_character() {
+    let (rig, mut client, first) = shown();
+    save(&rig, "a\u{20ac}b");
+    let shown = pushed(&client, |entry| entry.revision > first.revision);
+    let at = |offset| Some((shown.revision, offset));
+    assert_eq!(
+        part(&rig, &mut client, 5, at(1)).unwrap().source,
+        "\u{20ac}b"
+    );
+    for offset in [2, 6] {
+        assert_eq!(
+            part(&rig, &mut client, 6, at(offset)),
+            Err((
+                ErrorCode::InvalidRequest,
+                "the part doesn't start at a character".to_owned()
+            ))
+        );
+    }
+}
+
+#[test]
+fn a_file_is_shown_up_to_two_mebibytes() {
+    let (rig, client, first) = shown();
+    save(&rig, &long("big", 2_097_152));
+    let big = pushed(&client, |entry| entry.revision > first.revision);
+    assert_eq!(big.file, file(None));
+    save(&rig, &long("big", 2_097_153));
+    let over = pushed(&client, |entry| entry.file != file(None));
+    assert_eq!(over.revision, big.revision);
+    assert_eq!(
+        over.file,
+        file(Some("the file is larger than 2,097,152 bytes"))
+    );
 }

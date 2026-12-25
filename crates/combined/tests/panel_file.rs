@@ -37,6 +37,7 @@ fn panel_reply_len_matches_the_encoded_frame() {
         }),
         descriptor: None,
         result: None,
+        next: None,
     });
     let frame = reply.encode().unwrap();
     assert_eq!(
@@ -75,6 +76,7 @@ fn a_records_panels_reply_is_measured_with_its_descriptor_and_raw_result() {
             x_axis: None,
         })),
         result: Some(Box::new(ResultJson::new(result).unwrap())),
+        next: None,
     });
     let frame = reply.encode().unwrap();
     assert_eq!(

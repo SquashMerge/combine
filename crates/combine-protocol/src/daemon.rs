@@ -242,7 +242,8 @@ pub struct Panels {
 /// `source` is the revision's full text; `error` is set while `state` is
 /// `failed`. `descriptor` and `result` are set only for a validated records
 /// panel, whose `source` is then `""`; they are boxed so a `panel` stays no larger than the other
-/// messages. It is control traffic.
+/// messages. A file panel's text may take several: `source` is then one part, and `next` the byte
+/// offset of the part after it, left out on the last. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Panel {
     pub request: RequestId,
@@ -257,6 +258,8 @@ pub struct Panel {
     pub descriptor: Option<Box<ResultDescriptor>>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub result: Option<Box<ResultJson>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u32>,
 }
 
 /// A plugin panel's current result, answering a `get_panel_result` with that `request`.
