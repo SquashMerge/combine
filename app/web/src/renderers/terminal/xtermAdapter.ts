@@ -12,9 +12,12 @@ import {
   KittyFlagStack,
   PaintStartScanner,
 } from './kittyKeyboard';
-import { blankImagePlaceholders } from './imagePlaceholders';
+import { ImageLayer } from './imageLayer';
+import { keepImagePlaceholders } from './imagePlaceholders';
+import { GraphicsScanner } from './kittyGraphics';
 import { isSgrMotionReport, isX10MotionReport } from './mouseReport';
 import { TERMINAL_HISTORY_LINES } from './settings';
+import { decodeWithWebview, GraphicsCommands, TerminalImages } from './terminalImages';
 
 const encoder = new TextEncoder();
 
@@ -36,7 +39,7 @@ function isControlV(event: KeyboardEvent): boolean {
   );
 }
 
-export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, initial) => {
+export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, initial, kept) => {
   const child = document.createElement('div');
   child.className = 'terminal-view__xterm';
   host.appendChild(child);
@@ -60,7 +63,27 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   const unicode11 = new Unicode11Addon();
   terminal.loadAddon(unicode11);
   terminal.unicode.activeVersion = '11';
-  blankImagePlaceholders(terminal);
+
+  // Inline images (#441): the kitty graphics commands in the output fill `images`, and the layer
+  // draws them over the placeholder cells the program printed. RIS clears them; a paint doesn't,
+  // since it repeats the cells and not the images.
+  const images = kept ?? new TerminalImages(decodeWithWebview);
+  const graphicsCommands = new GraphicsCommands(images);
+  const imageLayer = new ImageLayer(terminal, keepImagePlaceholders(terminal), images);
+  // Once a frame, however many commands the output holds.
+  let imageFrame: number | null = null;
+  const stopImages = images.subscribe(() => {
+    imageFrame ??= requestAnimationFrame(() => {
+      imageFrame = null;
+      imageLayer.drawAll();
+    });
+  });
+  terminal.onRender(({ start, end }) => imageLayer.draw(start, end));
+  terminal.onSelectionChange(() => imageLayer.drawAll());
+  terminal.parser.registerEscHandler({ final: 'c' }, () => {
+    graphicsCommands.reset();
+    return false;
+  });
 
   // xterm answers DECXCPR through onData synchronously, right after this handler returns false.
   let capturing = false;
@@ -147,6 +170,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   let paintPending = false;
   const paintStart = (): void => {
     kittyReset();
+    graphicsCommands.dropUpload();
     paintPending = true;
   };
   const c1Control = (): void => {
@@ -161,10 +185,15 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     }
     return false;
   });
+  const graphics = new GraphicsScanner();
   const writeOutput = (bytes: Uint8Array, done?: () => void): void => {
     const cuts = [
       ...paintStarts.scan(bytes).map((at) => ({ at, apply: paintStart })),
       ...c1Controls.scan(bytes).map((at) => ({ at, apply: c1Control })),
+      ...graphics.scan(bytes).map(({ at, command }) => ({
+        at,
+        apply: () => (command === null ? graphicsCommands.dropUpload() : graphicsCommands.apply(command)),
+      })),
     ].sort((a, b) => a.at - b.at);
     let from = 0;
     for (const cut of cuts) {
@@ -413,6 +442,11 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       disposed = true;
       child.removeEventListener('focusin', callbacks.onFocus);
       child.removeEventListener('paste', onPaste, true);
+      imageLayer.dispose();
+      stopImages();
+      if (imageFrame !== null) cancelAnimationFrame(imageFrame);
+      graphicsCommands.end();
+      if (kept === undefined) images.dispose();
       webgl?.dispose();
       webgl = null;
       unicode11.dispose();

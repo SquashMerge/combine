@@ -856,6 +856,166 @@ fn kitty_keyboard_flags_and_keys_pass_through_herdr_core() {
     }
 }
 
+/// A 4 by 4 pixel PNG in base64, sent as two chunks, as a program splits a larger one.
+const IMAGE_DATA: [&str; 2] = [
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGM4IWcD",
+    "RwzEcQDgQxIh0JD36gAAAABJRU5ErkJggg==",
+];
+
+/// The two rows of cells that show image 33620483 (0x02010203: the foreground colour 1, 2, 3
+/// and the third mark, 2, as its high byte), placement 7 (the underline colour). Each row names
+/// itself in its first cell and leaves the marks of the rest out.
+const IMAGE_ROWS: [&str; 2] = [
+    "\x1b[38;2;1;2;3m\x1b[58;5;7m\u{10eeee}\u{305}\u{305}\u{30e}\u{10eeee}\u{10eeee}\x1b[0m",
+    "\x1b[38;2;1;2;3m\x1b[58;5;7m\u{10eeee}\u{30d}\u{305}\u{30e}\u{10eeee}\u{10eeee}\x1b[0m",
+];
+
+/// What a program such as Claude Code writes to show an image: the data with a virtual
+/// placement of 3 by 2 cells, then the cells, then `marker`.
+fn image_output(marker: &str) -> String {
+    let [first, last] = IMAGE_DATA;
+    let [top, bottom] = IMAGE_ROWS;
+    format!(
+        "\x1b_Ga=T,U=1,q=2,f=100,i=33620483,p=7,c=3,r=2,m=1;{first}\x1b\\\x1b_Gm=0;{last}\x1b\\\
+         {top}\r\n{bottom}\r\n{marker}"
+    )
+}
+
+/// Checks that a paint repeats the image's cells and holds no kitty graphics command. herdr-core
+/// 0.1.23 sends none; a core that does has gained what the app works around, and the message
+/// says what to change.
+fn cells_without_image(paint: &[u8]) -> Result<(), String> {
+    if let Some(start) = find(paint, b"\x1b_G") {
+        let end = paint.len().min(start + 200);
+        return Err(format!(
+            "herdr-core now sends image commands in a first paint (herdrdev/herdr-core#234, PR \
+             #237), which Combine doesn't rely on yet. Nothing is broken by that alone. To do:\n\
+             1. Check in the app, with this core, that an image sent while no panel showed the \
+             terminal is drawn when a panel opens, and that images already drawn stay. If not, \
+             fix app/web/src/renderers/terminal/kittyGraphics.ts for the commands below.\n\
+             2. Change this test to require the image data in the paint, for a core that sends it.\n\
+             3. Update SPEC.md (\"Inline images\": Paints, What a hidden panel misses; \"The \
+             herdr-core run\": the image test) and docs/herdr-core-requests.md, request 4.\n\
+             The first command, at byte {start} of the paint: {:?}",
+            String::from_utf8_lossy(&paint[start..end])
+        ));
+    }
+    in_order(
+        paint,
+        &[
+            (b"38;2;1;2;3", "the image ID's colour"),
+            (
+                "\u{10eeee}\u{305}\u{305}\u{30e}".as_bytes(),
+                "then the top row's first cell and its marks",
+            ),
+            (
+                "\u{10eeee}\u{30d}\u{305}\u{30e}".as_bytes(),
+                "then the bottom row's first cell and its marks",
+            ),
+        ],
+    )?;
+    for (what, colour) in [("ID", "38;2;1;2;3"), ("placement", "58;5;7")] {
+        at(paint, colour.as_bytes(), &format!("image {what} colour"))?;
+    }
+    let cells = paint
+        .windows("\u{10eeee}".len())
+        .filter(|w| *w == "\u{10eeee}".as_bytes())
+        .count();
+    if cells != 6 {
+        return Err(format!("the paint has {cells} image cells, not 6"));
+    }
+    Ok(())
+}
+
+/// #441. What the terminal panel's images rely on: herdr-core relays image data and placement
+/// to an attached viewer unchanged, and a later attach's paint repeats the cells, with the marks
+/// and colours that name the image, but not the image. So the app remembers images itself, and
+/// one sent while no panel shows the terminal stays blank.
+async fn images_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
+    let backend = target.backend();
+    let term = spawn_one(target, backend.as_ref(), "images").await;
+    let mut viewer = backend
+        .attach(&term, attach_options())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut events = viewer.events();
+
+    let output = image_output("SEEN");
+    target
+        .emit(&term, output.as_bytes())
+        .await
+        .map_err(|e| e.0.to_string())?;
+    let live = data_until(&mut events, &mut viewer, 10, "the live image", |seen| {
+        find(seen, b"SEEN").is_some()
+    })
+    .await?;
+    at(&live, output.as_bytes(), "live image, byte for byte")?;
+    let paint = first_paint(target, &term, b"SEEN").await?;
+    cells_without_image(&paint).map_err(|e| format!("a second viewer: {e}"))?;
+    viewer.detach().await.map_err(|e| e.to_string())?;
+    backend.kill(&term).await.map_err(|e| e.to_string())?;
+
+    // A terminal nobody is attached to as the program sends it: nothing brings the data later.
+    let term = spawn_one(target, backend.as_ref(), "images-unseen").await;
+    let output = image_output("UNSEEN");
+    target
+        .emit(&term, output.as_bytes())
+        .await
+        .map_err(|e| e.0.to_string())?;
+    let paint = first_paint(target, &term, b"UNSEEN").await?;
+    cells_without_image(&paint).map_err(|e| format!("sent while nobody was attached: {e}"))?;
+
+    backend.kill(&term).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// #441: images in a terminal, live and on a later attach.
+#[test]
+fn images_are_relayed_live_and_not_repainted_by_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    let mut target = HerdrCoreTarget::from_lane();
+    let outcome = HerdrCoreTarget::block_on(images_scenario(&mut target));
+    let verdict = match &outcome {
+        Ok(()) => Verdict::Pass,
+        Err(reason) => Verdict::Fail(contract::Failure::new("images", reason.clone())),
+    };
+    let line = record(
+        "images_are_relayed_live_and_not_repainted_by_herdr_core",
+        &target.describe(),
+        &verdict,
+    );
+    if let Err(reason) = outcome {
+        panic!("{line}\n{reason}");
+    }
+}
+
+/// The check above, without a core: a paint of the cells passes, and one that also brings the
+/// image, in the form herdr-core PR #237 proposes, fails with what to do.
+#[test]
+fn a_paint_that_brings_images_says_what_to_change() {
+    let [top, bottom] = IMAGE_ROWS;
+    let cells = format!("\x18\x1b[!p{top}\r\n{bottom}\r\nSEEN");
+    assert_eq!(cells_without_image(cells.as_bytes()), Ok(()));
+
+    let [first, last] = IMAGE_DATA;
+    let resent = format!(
+        "{cells}\x1b_Ga=t,f=100,i=33620483,q=2,m=1;{first}\x1b\\\x1b_Gm=0;{last}\x1b\\\
+         \x1b_Ga=p,U=1,i=33620483,p=7,c=3,r=2,q=2\x1b\\"
+    );
+    let reason = cells_without_image(resent.as_bytes()).expect_err("a resend is reported");
+    for part in [
+        "#234",
+        "To do:",
+        "kittyGraphics.ts",
+        "SPEC.md",
+        "a=t,f=100,i=33620483",
+    ] {
+        assert!(reason.contains(part), "no {part:?} in: {reason}");
+    }
+}
+
 /// The shell the lane pins for the core (`SHELL` in `tools/herdr-core-lane.sh`), with startup
 /// files only in the lane's own `ZDOTDIR`, whose `.zshrc` prints [`SHELL_READY`].
 const LANE_SHELL: &str = "/bin/zsh";

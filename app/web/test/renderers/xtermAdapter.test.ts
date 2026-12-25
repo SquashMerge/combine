@@ -1,6 +1,9 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_LOOK, resolveLook, type TerminalLook } from '../../src/model/look';
 import type { XtermAdapter, XtermCallbacks } from '../../src/renderers/terminal/adapter';
+import { decodeWithWebview, TerminalImages } from '../../src/renderers/terminal/terminalImages';
+import { imageContext, installFakeScreen, screenMap } from '../support/fakeScreen';
+import { MARK, png, settle, transmit } from '../support/kittyImages';
 import { installTerminalDom } from '../support/terminalDom';
 import { renderHook } from '@testing-library/react';
 import { useGlobalShortcut } from '../../src/shell/useGlobalShortcut';
@@ -104,7 +107,7 @@ interface Harness {
   term: () => HTMLTextAreaElement;
 }
 
-function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
+function make(look: TerminalLook = DEFAULT_LOOK.terminal, kept?: TerminalImages): Harness {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const inputs: string[] = [];
@@ -133,7 +136,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
       repeats.push(repeat);
     },
   };
-  const adapter = createXtermAdapter(host, { cols: 80, rows: 24 }, callbacks, look);
+  const adapter = createXtermAdapter(host, { cols: 80, rows: 24 }, callbacks, look, kept);
   return {
     adapter,
     host,
@@ -305,6 +308,296 @@ describe('createXtermAdapter', () => {
 
     it('leaves a malformed control sequence as xterm reads it', async () => {
       expect(await show(bytes(`X\x1b[5${CELL}qY`))).toMatchObject({ row: 'XqY', column: 3 });
+    });
+  });
+
+  describe('inline images (#441)', () => {
+    const CELL = '\u{10eeee}';
+    const [M0, M1] = MARK;
+    const GRID = { cols: 4, rows: 2 };
+    const IMAGE = transmit('a=T,U=1,q=2,f=100,i=42,c=4,r=2', png(40, 40), 32);
+    const CELLS = [M0, M1].map((row) => `\x1b[38;5;42m${CELL}${row}${CELL.repeat(3)}\x1b[m`).join('\r\n');
+    /** What herdr-core 0.1.23 starts a paint with. */
+    const PAINT = '\x18\x1b[!p\x1b[?1049l\x1b[H\x1b[2J';
+    interface Bitmap {
+      width: number;
+      height: number;
+      closed: boolean;
+      close: () => void;
+    }
+    let bitmaps: Bitmap[];
+    let decode: ReturnType<typeof vi.fn>;
+    let screen: { uninstall: () => void };
+
+    beforeEach(() => {
+      bitmaps = [];
+      decode = vi.fn((blob: Blob) => {
+        void blob;
+        const bitmap: Bitmap = {
+          width: 40,
+          height: 40,
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        bitmaps.push(bitmap);
+        return Promise.resolve(bitmap);
+      });
+      vi.stubGlobal('createImageBitmap', decode);
+      screen = installFakeScreen(() => terminals.at(-1) as unknown as { cols: number; rows: number });
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      screen.uninstall();
+    });
+
+    const drawn = async (h: Harness) => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return screenMap(h.host, GRID, 6, 3);
+    };
+    const NOTHING = ['......', '......', '......'];
+    const WHOLE = ['ABCD..', 'EFGH..', '......'];
+
+    it('draws an image from the output, with the cells before or after it', async () => {
+      for (const output of [IMAGE + CELLS, CELLS + IMAGE]) {
+        const h = make();
+        await write(h.adapter, output);
+        expect(await drawn(h)).toEqual(WHOLE);
+        h.adapter.dispose();
+      }
+    });
+
+    it('draws once a frame, however many commands the output holds', async () => {
+      const h = make();
+      await write(h.adapter, IMAGE + CELLS);
+      await drawn(h);
+      const context = imageContext(h.host);
+      if (context === null) throw new Error('no canvas');
+      const before = context.drawCalls;
+      await write(h.adapter, '\x1b_Ga=p,U=1,i=42,c=4,r=2\x1b\\'.repeat(200));
+      expect(await drawn(h)).toEqual(WHOLE);
+      expect(context.drawCalls - before).toBeGreaterThan(0);
+      expect(context.drawCalls - before).toBeLessThan(20);
+      // Each later image is drawn when it is decoded, with no output to bring it about.
+      for (const size of [1, 2]) {
+        let decoded = (): void => {};
+        decode.mockImplementationOnce(
+          () => new Promise((resolve) => (decoded = () => resolve({ width: 40, height: 40, close() {} }))),
+        );
+        await write(h.adapter, transmit('a=T,U=1,f=100,i=42,c=4,r=2', png(40, 40, new Uint8Array(size))));
+        await drawn(h);
+        const calls = context.drawCalls;
+        decoded();
+        await drawn(h);
+        expect(context.drawCalls).toBeGreaterThan(calls);
+      }
+      h.adapter.dispose();
+    });
+
+    it('decodes the image once however the output is split', async () => {
+      const small = transmit('a=T,U=1,f=100,i=42,c=4,r=2', png(40, 40, new Uint8Array(1)), 44);
+      const bytes = new TextEncoder().encode(`${small}${CELLS}`);
+      const h = make();
+      // Every byte is GraphicsScanner's test; here the parts work together.
+      for (let at = 1; at < bytes.length; at += 3) {
+        decode.mockClear();
+        // RIS: nothing is left of the last round.
+        h.adapter.write(new TextEncoder().encode('\x1bc'), () => {});
+        h.adapter.write(bytes.slice(0, at), () => {});
+        await new Promise<void>((resolve) => h.adapter.write(bytes.slice(at), resolve));
+        await settle();
+        expect([at, decode.mock.calls.length]).toEqual([at, 1]);
+      }
+      expect(await drawn(h)).toEqual(WHOLE);
+      h.adapter.dispose();
+    });
+
+    it('with the DOM renderer, and after the WebGL context is lost', async () => {
+      const lost = make();
+      await write(lost.adapter, IMAGE + CELLS);
+      webgl.contextLoss[0]?.();
+      await write(lost.adapter, '\x1b[H\x1b[L');
+      expect(lost.adapter.renderer).toBe('dom');
+      expect(await drawn(lost)).toEqual(['......', 'ABCD..', 'EFGH..']);
+      lost.adapter.dispose();
+      webgl.failOnLoad = true;
+      const dom = make();
+      await write(dom.adapter, IMAGE + CELLS);
+      expect(await drawn(dom)).toEqual(WHOLE);
+      dom.adapter.dispose();
+    });
+
+    it('a paint keeps the images and draws them in its cells', async () => {
+      const h = make();
+      await write(h.adapter, IMAGE + CELLS);
+      await write(h.adapter, `${PAINT}\r\n${CELLS}`);
+      expect(await drawn(h)).toEqual(['......', 'ABCD..', 'EFGH..']);
+      h.adapter.dispose();
+    });
+
+    describe('a paint that brings the images, as herdr-core PR #237 writes it', () => {
+      const START = '\x1b_Gq=2,m=0;\x1b\\\x1b_Ga=d,d=R,x=1,y=4294967295,q=2\x1b\\\x1b]8;;\x1b\\\x1b[H\x1b[2J';
+      /** Its chunks repeat `q=2`: `a=t,f=100,i=…,q=2,m=1` and then `q=2,m=…`. */
+      const data = (id: number) =>
+        transmit(`a=t,f=100,i=${id},q=2`, png(40, 40), 32).replaceAll('\x1b_Gm=', '\x1b_Gq=2,m=');
+
+      it('draws the images that come after the text', async () => {
+        const h = make();
+        await write(h.adapter, `${START}${CELLS}\x1b]2;title\x1b\\`);
+        expect(await drawn(h)).toEqual(NOTHING);
+        await write(h.adapter, data(42));
+        expect(await drawn(h)).toEqual(NOTHING);
+        await write(h.adapter, '\x1b_Ga=p,U=1,i=42,c=4,r=2,q=2\x1b\\');
+        expect(await drawn(h)).toEqual(WHOLE);
+        h.adapter.dispose();
+      });
+
+      it('clears the images it does not bring, and an unfinished upload', async () => {
+        const h = make();
+        await write(h.adapter, IMAGE + CELLS + IMAGE.slice(0, IMAGE.indexOf('\x1b\\') + 2));
+        await write(h.adapter, START + CELLS);
+        expect(await drawn(h)).toEqual(NOTHING);
+        expect(bitmaps.every(({ closed }) => closed)).toBe(true);
+        await write(h.adapter, `${data(42)}\x1b_Ga=p,U=1,i=42,q=2\x1b\\`);
+        expect(await drawn(h)).toEqual(WHOLE);
+        h.adapter.dispose();
+      });
+
+      it('shows the part a placement crops, and no direct placement', async () => {
+        const h = make();
+        await write(
+          h.adapter,
+          `${START}${data(1)}\x1b[1;1H\x1b_Ga=p,i=1,x=0,y=0,w=40,h=40,X=0,Y=0,c=4,r=2,z=0,C=1,q=2\x1b\\\x1b[H\x1b[J` +
+            `\x1b[38;5;42m\x1b[58;5;7m${CELL}${CELL}\x1b[m` +
+            `${data(42)}\x1b_Ga=p,U=1,i=42,p=7,c=2,r=1,x=20,y=20,w=20,h=20,z=-3,q=2\x1b\\`,
+        );
+        expect(await drawn(h)).toEqual(['GH....', '......', '......']);
+        h.adapter.dispose();
+      });
+    });
+
+    it('a resize, and the paint that follows it', async () => {
+      const h = make();
+      await write(h.adapter, IMAGE + CELLS);
+      h.adapter.resize({ cols: 40, rows: 10 });
+      await write(h.adapter, PAINT + CELLS);
+      expect(await drawn(h)).toEqual(WHOLE);
+      expect(imageContext(h.host)?.canvas.width).toBe(400);
+      h.adapter.dispose();
+    });
+
+    it('a paint in the middle of an upload ends it, and a later image is drawn', async () => {
+      const chunks = IMAGE.split(/(?<=\x1b\\)/);
+      for (const cut of [chunks[0] ?? '', IMAGE.slice(0, 60)]) {
+        const h = make();
+        await write(h.adapter, cut + PAINT + chunks.slice(1).join('') + CELLS);
+        expect(await drawn(h)).toEqual(NOTHING);
+        await write(h.adapter, IMAGE);
+        expect(await drawn(h)).toEqual(WHOLE);
+        h.adapter.dispose();
+      }
+    });
+
+    it('RIS clears the images, and DECSTR keeps them', async () => {
+      const h = make();
+      await write(h.adapter, `${IMAGE}\x1b[!p${CELLS}`);
+      expect(await drawn(h)).toEqual(WHOLE);
+      await write(h.adapter, `\x1bc${CELLS}`);
+      expect(await drawn(h)).toEqual(NOTHING);
+      expect(bitmaps.map(({ closed }) => closed)).toEqual([true]);
+      h.adapter.dispose();
+    });
+
+    it('sends the program nothing, whatever it asks', async () => {
+      const h = make();
+      await write(
+        h.adapter,
+        '\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Gi=32,s=1,v=1,a=q,t=f,f=32;L3RtcC94\x1b\\' +
+          `\x1b_Ga=T,U=1,i=42,f=100,c=4,r=2,t=f;L3RtcC94LnBuZw==\x1b\\${CELLS}${IMAGE.replace('q=2,', '')}`,
+      );
+      await drawn(h);
+      expect([...h.inputs, ...h.replies, ...h.focusReports, ...h.motions]).toEqual([]);
+      expect(decode).toHaveBeenCalledTimes(1);
+      h.adapter.dispose();
+    });
+
+    it('copies a selection across a picture as spaces', async () => {
+      const h = make();
+      await write(h.adapter, `${IMAGE}|\r\n${CELLS.replaceAll('\x1b[m', '\x1b[m|')}`);
+      const term = terminals.at(-1) as unknown as import('@xterm/xterm').Terminal;
+      term.select(0, 0, term.cols * 3);
+      expect(term.getSelection().split('\n').map((line) => line.trimEnd())).toEqual(['|', '    |', '    |']);
+      h.adapter.dispose();
+    });
+
+    it('disposed while decoding: draws nothing and frees the image', async () => {
+      const h = make();
+      let finish = () => {};
+      const bitmap: Bitmap = { width: 40, height: 40, closed: false, close: () => (bitmap.closed = true) };
+      decode.mockImplementation(() => new Promise((resolve) => (finish = () => resolve(bitmap))));
+      await write(h.adapter, IMAGE + CELLS);
+      h.adapter.dispose();
+      finish();
+      await settle();
+      expect(bitmap.closed).toBe(true);
+      expect(document.querySelector('.terminal-view__images')).toBeNull();
+    });
+
+    it('draws an image whose decoding ends after its cells were drawn', async () => {
+      const h = make();
+      let finish = () => {};
+      const bitmap: Bitmap = { width: 40, height: 40, closed: false, close: () => {} };
+      decode.mockImplementation(() => new Promise((resolve) => (finish = () => resolve(bitmap))));
+      await write(h.adapter, IMAGE + CELLS);
+      expect(await drawn(h)).toEqual(NOTHING);
+      finish();
+      expect(await drawn(h)).toEqual(WHOLE);
+      h.adapter.dispose();
+    });
+
+    it("draws a terminal's kept images in a later instance, from its first paint", async () => {
+      const kept = new TerminalImages(decodeWithWebview);
+      const first = make(undefined, kept);
+      // The last upload is unfinished: it ends with its instance.
+      await write(first.adapter, `${IMAGE}${CELLS}${IMAGE.slice(0, IMAGE.indexOf('\x1b\\') + 2)}`);
+      expect(await drawn(first)).toEqual(WHOLE);
+      first.adapter.dispose();
+      expect(bitmaps.map(({ closed }) => closed)).toEqual([false]);
+      const second = make(undefined, kept);
+      await write(second.adapter, `${PAINT}${CELLS}\x1b_Gm=0;QUJD\x1b\\`);
+      expect(await drawn(second)).toEqual(WHOLE);
+      expect(decode).toHaveBeenCalledTimes(1);
+      // Another view of the terminal draws them too, and goes on when this one is gone.
+      const third = make(undefined, kept);
+      await write(third.adapter, CELLS);
+      second.adapter.dispose();
+      // The kept images hold on to nothing of an instance that is gone.
+      expect((kept as unknown as { listeners: Set<unknown> }).listeners.size).toBe(1);
+      await write(third.adapter, '\x1b[H\x1b[L');
+      expect(await drawn(third)).toEqual(['......', 'ABCD..', 'EFGH..']);
+      third.adapter.dispose();
+      kept.dispose();
+      expect(bitmaps.map(({ closed }) => closed)).toEqual([true]);
+    });
+
+    it('shades a selected image', async () => {
+      const h = make();
+      await write(h.adapter, IMAGE + CELLS);
+      await drawn(h);
+      (terminals.at(-1) as unknown as import('@xterm/xterm').Terminal).select(0, 0, 2);
+      const tinted = [...(imageContext(h.host)?.cells ?? [])].filter(([, { tint }]) => tint !== undefined);
+      expect(tinted.map(([key]) => key)).toEqual(['0,0', '1,0']);
+      h.adapter.dispose();
+    });
+
+    it('has no canvas without an image', async () => {
+      const h = make();
+      await write(h.adapter, `text ${CELLS}`);
+      expect(await drawn(h)).toEqual(NOTHING);
+      expect(imageContext(h.host)).toBeNull();
+      h.adapter.dispose();
     });
   });
 
