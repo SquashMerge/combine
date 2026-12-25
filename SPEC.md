@@ -1,4 +1,4 @@
-# Combine — Spec (rev 181)
+# Combine — Spec (rev 182)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev TBD (#379: comments on a passage or a part of a diagram):**
+**Changes from rev 181 (#379: comments on a passage or a part of a diagram):**
 
 - **Two more anchors.** A comment can be on a passage of a Markdown panel (`passage`) or on a node or a group of a Mermaid diagram (`part`). The daemon checks, stores, types and pushes them as it does a comment on a diff (Request threads).
 - **Commenting on a passage.** Select text in a Markdown panel and press `Comment`, or find it and press the find bar's `Comment` (View panel host, Comments on a passage). A mark at the right edge of the panel stands for the comment, and opens a card with the agent's answer. The document keeps its height and the reader's place.
