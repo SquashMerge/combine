@@ -26,8 +26,8 @@ pub struct FollowedText {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileProblem {
     Missing,
-    /// The file or the project's folder can't be read. It may get readable again without a
-    /// change that [`ProjectFiles::changes`] reports.
+    /// The file or the project's folder can't be read. This, `Outside` and `InsideGit` may end
+    /// without a change that [`ProjectFiles::changes`] reports.
     Unreadable(String),
     /// With links followed, the file is outside the project.
     Outside,

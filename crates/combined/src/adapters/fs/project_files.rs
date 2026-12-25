@@ -3,7 +3,9 @@
 //! writes, renames or removes a file.
 //!
 //! The confinement isn't race-free, as the project folder check isn't: a process that can modify
-//! the project can swap a folder for a link between the check and the read.
+//! the project can swap a folder for a link between the check and the read. Opening the checked
+//! path with no link followed in any part of it would close that on macOS: share the helper that
+//! #479's git index reader brings, once it is on main.
 //!
 //! A change is found by a stat, not by FSEvents, which has reported minutes late (#320, #329).
 
@@ -34,6 +36,9 @@ const UNLISTED_FOLDERS: [&str; 2] = ["node_modules", "target"];
 #[derive(Default)]
 struct Followed {
     paths: BTreeMap<SpaceId, BTreeSet<FollowedPath>>,
+    /// The files followed since the last check that weren't before: the next check reports them,
+    /// whatever it knows of them from an earlier follow.
+    joined: BTreeSet<(SpaceId, FollowedPath)>,
     ended: bool,
 }
 
@@ -81,12 +86,12 @@ impl Drop for FsProjectFiles {
 }
 
 /// Stats every followed file each [`FOLLOW_CHECK`] and reports those that differ from the check
-/// before, or that had none. Sleeps while nothing is followed.
+/// before, and those that joined since. Sleeps while nothing is followed.
 fn check_loop(shared: &Shared, changes: &UnboundedSender<FollowedChange>) {
     let mut seen: BTreeMap<(SpaceId, FollowedPath), Stamp> = BTreeMap::new();
     loop {
-        let followed = {
-            let followed = shared
+        let (followed, joined) = {
+            let mut followed = shared
                 .changed
                 .wait_while(shared.lock(), |followed| {
                     !followed.ended && followed.paths.is_empty()
@@ -95,9 +100,10 @@ fn check_loop(shared: &Shared, changes: &UnboundedSender<FollowedChange>) {
             if followed.ended {
                 return;
             }
-            followed.paths.clone()
+            (followed.paths.clone(), std::mem::take(&mut followed.joined))
         };
         let mut before = std::mem::take(&mut seen);
+        before.retain(|key, _| !joined.contains(key));
         for (space, paths) in followed {
             for path in paths {
                 let stamp = Stamp::follow(&Path::new(&space.0).join(path.as_str()));
@@ -180,12 +186,14 @@ impl ProjectFiles for FsProjectFiles {
 
     fn follow(&self, space: &SpaceId, paths: &[FollowedPath]) {
         let mut followed = self.shared.lock();
-        if paths.is_empty() {
-            followed.paths.remove(space);
-        } else {
-            followed
-                .paths
-                .insert(space.clone(), paths.iter().cloned().collect());
+        let before = followed.paths.remove(space).unwrap_or_default();
+        let paths: BTreeSet<FollowedPath> = paths.iter().cloned().collect();
+        let joined = paths.difference(&before).cloned();
+        followed
+            .joined
+            .extend(joined.map(|path| (space.clone(), path)));
+        if !paths.is_empty() {
+            followed.paths.insert(space.clone(), paths);
         }
         self.shared.changed.notify_all();
     }
@@ -264,7 +272,10 @@ fn list_within(space: &SpaceId, bounds: &ListBounds) -> Result<FileList, String>
                 };
                 if kind.is_dir() {
                     let listed = !UNLISTED_FOLDERS.contains(&name);
-                    if listed && path.len() < FOLLOWED_PATH_MAX_BYTES {
+                    // The shortest file in it adds `/a.md`.
+                    let holds_paths = path.len() + 5 <= FOLLOWED_PATH_MAX_BYTES
+                        && !name.chars().any(char::is_control);
+                    if listed && holds_paths {
                         deeper.push(path);
                     }
                     continue;
@@ -309,6 +320,20 @@ mod tests {
         entries: 100,
         bytes: 1_000,
     };
+
+    #[test]
+    fn a_folder_no_listed_file_can_be_in_costs_no_entries() {
+        let root = std::env::temp_dir().join(format!("combine-skip-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("tab\there")).unwrap();
+        for at in 0..5 {
+            std::fs::write(root.join(format!("tab\there/{at}.md")), "").unwrap();
+        }
+        let space = SpaceId(root.to_str().unwrap().to_owned());
+        // The folder itself is the one entry looked at.
+        let list = list_within(&space, &ListBounds { entries: 1, ..WIDE }).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!((list.paths.len(), list.truncated), (0, false));
+    }
 
     #[test]
     fn each_bound_cuts_the_deepest_files() {

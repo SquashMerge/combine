@@ -421,6 +421,30 @@ fn a_space_that_is_no_longer_followed_is_silent() {
 }
 
 #[test]
+fn a_file_followed_again_is_reported_again() {
+    let project = Project::new();
+    let mut changes = Changes::of(&project.files);
+    let follow = |paths: &[FollowedPath]| project.files.follow(&project.space, paths);
+    // The only followed file, so nothing is followed in between.
+    follow(&[followed("a.md")]);
+    assert_eq!(changes.next_path(), "a.md");
+    follow(&[]);
+    changes.none();
+    follow(&[followed("a.md")]);
+    assert_eq!(changes.next_path(), "a.md");
+    changes.none();
+    // Too fast for a check to see it left.
+    follow(&[]);
+    follow(&[followed("a.md")]);
+    assert_eq!(changes.next_path(), "a.md");
+    changes.none();
+    // One that stays followed isn't reported when another joins it.
+    follow(&[followed("a.md"), followed("b.md")]);
+    assert_eq!(changes.next_path(), "b.md");
+    changes.none();
+}
+
+#[test]
 fn a_dropped_adapter_ends_its_thread() {
     for followed_files in [0, 1] {
         let project = Project::new();
