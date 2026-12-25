@@ -3,16 +3,17 @@
 //! when, what the user's actions do, where the owners are, and what a restart keeps. Waits are
 //! polls with a deadline.
 
+mod daemon_support;
+
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::net::UnixStream;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use combine_protocol::{
-    read_message, write_message, ActOnItem, ClientMessage, DaemonMessage, ErrorCode, Hello,
-    ItemAction, ItemDoneBy, ItemOwner, ItemStatus, OwnerPresence, RequestId, TermId, TrackerItem,
-    WatchLayout, WatchTerminals, PROTOCOL_VERSION,
+    read_message, write_message, ActOnItem, ClientMessage, DaemonMessage, ErrorCode, ItemAction,
+    ItemDoneBy, ItemOwner, ItemStatus, OwnerPresence, RequestId, TermId, TrackerItem, WatchLayout,
+    WatchTerminals,
 };
 use combined::adapters::fs::tracker_store::FsTrackerStore;
 use combined::core::{
@@ -20,7 +21,8 @@ use combined::core::{
 };
 use combined::model::{self, AgentState, AgentStatus, SpaceId, TermGroup};
 use combined::ports::TrackerStore;
-use combined::testing::{FakeConfig, PanelServer, PanelServerConfig, WireClient};
+use combined::rpc::ServeOptions;
+use combined::testing::{FakeConfig, PanelServer, PanelServerConfig, WireClient, ANSWER_WAIT};
 
 const APP: &str = "combinetest";
 /// How long a test looks for what must not come.
@@ -242,13 +244,26 @@ fn every_window_follows() {
     assert_eq!(none.client.recv_within(QUIET), None);
 }
 
-/// A client that reads nothing keeps the daemon's writer at its first list.
+/// A client that stops reading in the middle of its first list, which no socket buffer takes whole,
+/// holds the daemon's writer there.
 #[test]
 fn a_busy_window_gets_the_newest_list() {
-    let server = start();
+    let mut backend = FakeConfig::default();
+    backend.capabilities.agent_state = true;
+    let config = PanelServerConfig {
+        options: ServeOptions {
+            write_timeout: ANSWER_WAIT,
+            ..ServeOptions::default()
+        },
+        ..PanelServerConfig::default()
+    };
+    let server = PanelServer::start_with_backend(config, backend);
     for at in 0..40 {
+        let link =
+            |n| model::ItemLink::Url(format!("https://example.com/{n}/{}", "x".repeat(2_000)));
         let fields = ItemFields {
             detail: Some(Some("x".repeat(2_000))),
+            links: Some((0..5).map(link).collect()),
             ..titled("Long")
         };
         let call = TrackerCall::Add { key: None, fields };
@@ -256,16 +271,14 @@ fn a_busy_window_gets_the_newest_list() {
         server.panels.tracker(&space, None, call).unwrap().unwrap();
     }
     let id = add(&server, "Change 0");
-    let mut busy = UnixStream::connect(&server.socket).unwrap();
-    let hello = Hello {
-        protocol_version: PROTOCOL_VERSION,
-    };
+    let mut busy = daemon_support::connect_and_never_read(&server.socket);
+    busy.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
     let watch = WatchTerminals {
         request: RequestId(1),
     };
-    write_message(&mut busy, &ClientMessage::Hello(hello)).unwrap();
     write_message(&mut busy, &ClientMessage::WatchTerminals(watch)).unwrap();
-    busy.flush().unwrap();
+    let mut begun = [0; 1];
+    busy.read_exact(&mut begun).unwrap();
     let mut other = Window::open(&server.socket);
     for change in 1..=10 {
         let title = format!("Change {change}");
@@ -273,16 +286,26 @@ fn a_busy_window_gets_the_newest_list() {
         other.wait(|items| items[40].title == title);
     }
 
-    busy.set_read_timeout(Some(QUIET)).unwrap();
-    let mut lists = Vec::new();
-    while let Ok(Some(message)) = read_message::<DaemonMessage, _>(&mut busy) {
-        if let DaemonMessage::Tracker(tracker) = message {
-            lists.push(tracker.items.unwrap()[40].title.clone());
-        }
+    let first = read_message(&mut begun.as_slice().chain(&busy));
+    let first: DaemonMessage = first.unwrap().unwrap();
+    let mut size = Vec::new();
+    write_message(&mut size, &first).unwrap();
+    assert!(size.len() > 400_000, "{}", size.len());
+    let title = |message| match message {
+        DaemonMessage::Tracker(tracker) => Some(tracker.items.unwrap()[40].title.clone()),
+        _ => None,
+    };
+    let mut lists = vec![title(first).expect("the list it was held at")];
+    while lists.last().unwrap() != "Change 10" {
+        let message = read_message(&mut busy).unwrap().unwrap();
+        lists.extend(title(message));
     }
-    // One was being written and one was ready behind it; then comes the newest.
-    assert_eq!(lists.last().unwrap(), "Change 10");
+    // One was being written and one was ready behind it; then came the newest, once.
     assert!(lists.len() <= 3, "{lists:?}");
+    busy.set_read_timeout(Some(QUIET)).unwrap();
+    while let Ok(Some(message)) = read_message(&mut busy) {
+        assert_eq!(title(message), None);
+    }
 }
 
 #[test]
