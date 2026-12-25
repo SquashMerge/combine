@@ -34,7 +34,7 @@ function terminal(id: TermId, state: State, idleSinceMs?: number): ThreadTermina
   return {
     id,
     state: 'running',
-    agent: { state, word: null, kind: null, progress: null, msg: null, turn: '1' as DecimalU64 },
+    agent: { state, word: null, kind: null, progress: null, msg: null, app: null, turn: '1' as DecimalU64 },
     ...(idleSinceMs === undefined ? {} : { idleSinceMs }),
   };
 }

@@ -177,7 +177,8 @@ fn a_batch_pending_while_blocked_goes_out_as_one_prompt_when_the_status_leaves_b
         prompt_header(
             &SpaceId(server.space.0.clone()),
             cursor["epoch"].as_u64().unwrap(),
-            3
+            3,
+            combined::core::Dollar::Plain
         )
     );
     let first = cursor["seq"].as_u64().unwrap() + 1;

@@ -127,6 +127,7 @@ mod tests {
             kind: Some(AgentKind::Question),
             progress: None,
             msg: None,
+            app: None,
             turn: DecimalU64(1),
         }
     }

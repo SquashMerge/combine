@@ -284,10 +284,11 @@ export class DetailCommentStore {
     // No thread is behind a popup, so no program is known to have taken a bound agent's place.
     const terminal = picked(entry.choice, space, null);
     const diff = this.diffs.get(keyOf(key));
+    const app = space.terminals.find(({ id }) => id === terminal)?.agent?.app ?? null;
     const message = commentPrompt(key.subject.label, drafts.map(({ anchor, text }) => {
       const place = draftPlace(anchor, diff);
       return { text, anchor: place.type === 'at' ? { ...anchor, ...place, type: 'diff' } : { ...anchor, lost: place.type === 'lost' } };
-    }));
+    }), app);
     const long = drafts.find(({ text }) => utf8Bytes(text) > REQUEST_MAX_BYTES);
     const bytes = utf8Bytes(message);
     return {

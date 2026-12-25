@@ -20,7 +20,7 @@ const ANCHOR: DiffAnchor = {
 
 type State = NonNullable<ThreadTerminal['agent']>['state'];
 const terminal = (id: TermId, state: State, idleSinceMs?: number): ThreadTerminal => ({
-  id, state: 'running', agent: { state, word: null, kind: null, progress: null, msg: null, turn: '1' as DecimalU64 },
+  id, state: 'running', agent: { state, word: null, kind: null, progress: null, msg: null, app: null, turn: '1' as DecimalU64 },
   ...(idleSinceMs === undefined ? {} : { idleSinceMs }),
 });
 const user = (delivery: Extract<ThreadMessage, { from: 'user' }>['delivery']): ThreadMessage =>

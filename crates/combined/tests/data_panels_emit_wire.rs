@@ -390,9 +390,11 @@ fn an_offered_view_emits_as_the_kind_provider_not_the_filling_plugin() {
         source
     );
     assert_eq!(combined::core::event_from(event), None);
-    assert!(combined::core::event_line(event, 4_096).contains(&format!(
-        "from panel \"issues\" on connection {connection}, provenance gesture:"
-    )));
+    assert!(
+        combined::core::event_line(event, 4_096, combined::core::Dollar::Plain).contains(&format!(
+            "from panel \"issues\" on connection {connection}, provenance gesture:"
+        ))
+    );
     assert!(!appended
         .events
         .iter()

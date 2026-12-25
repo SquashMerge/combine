@@ -249,8 +249,8 @@ pub struct TerminalSummary {
     pub prompt_refusal: Option<String>,
 }
 
-/// A terminal program's self-reported status. The titles, `app` and `changed_ms` of the wire's
-/// `AgentInfo` are not carried. `msg` and `word` are program text, trimmed for display.
+/// A terminal program's self-reported status. The titles and `changed_ms` of the wire's `AgentInfo`
+/// are not carried. `msg` and `word` are program text, trimmed for display; `app` is never shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentView {
@@ -259,6 +259,7 @@ pub struct AgentView {
     pub kind: Option<AgentKind>,
     pub progress: Option<u8>,
     pub msg: Option<String>,
+    pub app: Option<String>,
     pub turn: DecimalU64,
 }
 
@@ -503,6 +504,7 @@ mod tests {
                                 kind: Some(AgentKind::Permission),
                                 progress: Some(40),
                                 msg: Some("Allow Bash?".to_string()),
+                                app: Some("claude-code".to_string()),
                                 turn: DecimalU64(3),
                             }), Some(SubscriptionDelivery::Prompt)),
                             terminal("hc:t9", "prime-1", "prime-agent run", TerminalState::Running, None, None),

@@ -36,6 +36,7 @@ fn anchor() -> Anchor {
             label: "acme/widgets#12".into(),
         }),
         lost: false,
+        about: None,
     })
 }
 
@@ -166,6 +167,47 @@ fn a_result_announces_its_subject_only_when_it_has_one() {
     assert!(!serde_json::to_string(&without)
         .expect("encode")
         .contains("subject"));
+}
+
+#[test]
+fn a_comment_can_carry_the_review_thread_it_is_about() {
+    const ABOUT: &str =
+        r#","about":{"url":null,"said":[{"author":"ann","text":"Why?","cut":false}],"left":3}"#;
+    let Anchor::Diff(plain) = anchor();
+    let about = Anchor::Diff(DiffAnchor {
+        about: Some(AboutThread {
+            url: None,
+            said: vec![Said {
+                author: "ann".into(),
+                text: "Why?".into(),
+                cut: false,
+            }],
+            left: 3,
+        }),
+        ..plain
+    });
+    let json = ANCHOR.replace(r#""lost":false"#, &format!(r#""lost":false{ABOUT}"#));
+    assert_eq!(serde_json::to_string(&about).expect("encode"), json);
+    assert_eq!(serde_json::from_str::<Anchor>(&json).expect("parse"), about);
+    let frame = NEW.replace("ANCHOR", &json);
+    assert_eq!(
+        decode_client(&frame).expect("decode"),
+        save(7, None, Some(about), "Why?")
+    );
+    for (field, name) in [
+        (r#""url":null,"#, "url"),
+        (r#""cut":false"#, "cut"),
+        (r#","left":3"#, "left"),
+    ] {
+        let part = ABOUT
+            .replace(field, "")
+            .replace(r#""Why?",}"#, r#""Why?"}"#);
+        let bad = frame.replace(ABOUT, &part);
+        assert!(
+            client_detail(&bad).contains(&format!("missing field `{name}`")),
+            "{name}"
+        );
+    }
 }
 
 #[test]

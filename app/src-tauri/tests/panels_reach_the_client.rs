@@ -575,6 +575,7 @@ fn a_draft_to_a_changed_session_is_refused() {
         }],
         subject: None,
         lost: false,
+        about: None,
     });
     let save = |expected: &ExpectedSession, panel: &str| {
         service.save_panel_draft(

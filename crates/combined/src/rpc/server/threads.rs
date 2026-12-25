@@ -23,9 +23,9 @@ use crate::core::{
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
-    AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, PanelPresence,
-    PanelRequest, QuotedLine, ReplyKind, RequestOrigin, RequestPhase, SpaceId, Subject, TermState,
-    Thread, ThreadAgent, ThreadMessage,
+    AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace,
+    PanelPresence, PanelRequest, QuotedLine, ReplyKind, RequestOrigin, RequestPhase, Said, SpaceId,
+    Subject, TermState, Thread, ThreadAgent, ThreadMessage,
 };
 use crate::ports::{BackendError, BackendResult, NoThreadStore, PromptOutcome, ThreadStore};
 
@@ -907,6 +907,19 @@ fn wire_anchor(anchor: &Anchor) -> wire::Anchor {
             label: subject.label.clone(),
         }),
         lost: diff.lost,
+        about: diff.about.as_ref().map(|about| wire::AboutThread {
+            url: about.url.clone(),
+            said: about
+                .said
+                .iter()
+                .map(|said| wire::Said {
+                    author: said.author.clone(),
+                    text: said.text.clone(),
+                    cut: said.cut,
+                })
+                .collect(),
+            left: about.left,
+        }),
     })
 }
 
@@ -936,6 +949,19 @@ fn model_anchor(anchor: wire::Anchor) -> Anchor {
             label: subject.label,
         }),
         lost: diff.lost,
+        about: diff.about.map(|about| AboutThread {
+            url: about.url,
+            said: about
+                .said
+                .into_iter()
+                .map(|said| Said {
+                    author: said.author,
+                    text: said.text,
+                    cut: said.cut,
+                })
+                .collect(),
+            left: about.left,
+        }),
     })
 }
 

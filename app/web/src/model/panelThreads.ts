@@ -51,6 +51,23 @@ export interface DiffSubject {
   label: string;
 }
 
+/** What one reviewer wrote. */
+export interface Said {
+  author: string;
+  text: string;
+  /** The text is only the comment's start. */
+  cut: boolean;
+}
+
+/** The review thread a comment is about, by what other people wrote in it. */
+export interface AboutThread {
+  url: string | null;
+  /** The first comment, and the latest when there is another. */
+  said: Said[];
+  /** How many comments of the thread aren't in `said`. */
+  left: number;
+}
+
 /** Where a comment on lines of a diff points. */
 export interface DiffAnchor {
   type: 'diff';
@@ -67,6 +84,8 @@ export interface DiffAnchor {
   subject: DiffSubject | null;
   /** Set at the send: the lines were looked for and not found. */
   lost: boolean;
+  /** Set when the comment hands over a review thread. */
+  about?: AboutThread;
 }
 
 /** A comment kept unsent. */
@@ -197,6 +216,24 @@ function parseQuotedLine(value: unknown): QuotedLine {
   };
 }
 
+function parseSaid(value: unknown): Said {
+  const r = asRecord(value, 'review comment');
+  return {
+    author: str(r['author'], 'review comment.author'),
+    text: str(r['text'], 'review comment.text'),
+    cut: flag(r['cut'], 'review comment.cut'),
+  };
+}
+
+function parseAbout(value: unknown, what: string): AboutThread {
+  const r = asRecord(value, what);
+  return {
+    url: r['url'] === null ? null : str(r['url'], `${what}.url`),
+    said: array(r['said'], `${what}.said`).map(parseSaid),
+    left: whole(r['left'], `${what}.left`),
+  };
+}
+
 function parseAnchor(value: unknown, what: string): DiffAnchor {
   const r = asRecord(value, what);
   return {
@@ -210,6 +247,7 @@ function parseAnchor(value: unknown, what: string): DiffAnchor {
     lines: array(r['lines'], `${what}.lines`).map(parseQuotedLine),
     subject: r['subject'] === null ? null : parseDiffSubject(r['subject'], `${what}.subject`),
     lost: flag(r['lost'], `${what}.lost`),
+    ...(r['about'] === undefined ? {} : { about: parseAbout(r['about'], `${what}.about`) }),
   };
 }
 
@@ -680,34 +718,44 @@ export function linesLabel({ path, side, start, end }: DiffAnchor): string {
   return `${path}, ${side} ${start === end ? `line ${start}` : `lines ${start}–${end}`}`;
 }
 
+/** Two review threads on the same lines are told apart, and the user's own comment from both. */
 export const sameLines = (a: DiffAnchor, b: DiffAnchor): boolean =>
   a.path === b.path && a.side === b.side && a.section === b.section && a.start === b.start && a.end === b.end
-  && a.subject?.id === b.subject?.id;
+  && a.subject?.id === b.subject?.id && (a.about === undefined) === (b.about === undefined)
+  && a.about?.url === b.about?.url;
 
 /** The most bytes a path takes once quoted; a comment on a longer one is refused. */
 export const PATH_QUOTED_MAX_BYTES = 1_024;
 
-/** With the brackets, so that nothing in a path reads as one of the markers of the daemon's frame. */
-const UNSEEN = /[\p{Cc}\p{Cf}\u2028\u2029[\]]/u;
+/** Every UTF-16 unit of the text as a `\u` escape. */
+export const codeUnits = (text: string): string => Array.from({ length: text.length }, (_, at) =>
+  `\\u${text.charCodeAt(at).toString(16).padStart(4, '0')}`).join('');
 
-/** An `@` an agent program could read as the mention of a file: any but one that goes on a word. */
-const fileMention = (before: string, at: string): boolean => at === '@' && !/^[A-Za-z0-9]$/.test(before);
+/**
+ * What an agent program could read as a mention, as a pattern with the `u` flag: of a file, any `@`
+ * but one that goes on a word; of a skill, a `$` before a name with a letter in it, which Codex takes
+ * in the middle of a word too. `escapedFor` says which programs do.
+ */
+export const MENTION = String.raw`(?<![A-Za-z0-9])@|\$(?=[0-9_:\-]*[A-Za-z])`;
+
+/** Whether a program that reports itself as `app` could read `$name` as a call of that skill: any but these. */
+export const callsSkills = (app: string | null | undefined): boolean => app !== 'claude-code' && app !== 'opencode';
+
+/** What an escape is to match, as it is typed for a program that does or doesn't call skills so. */
+export const escapedFor = (character: string, skills: boolean): string =>
+  (character === '$' && !skills ? character : codeUnits(character));
+
+/** A character of a name. With the brackets, so that nothing in one reads as a marker of the daemon's frame. */
+const NAME_CHARACTER = new RegExp(String.raw`(["\\])|([\p{Cc}\p{Cf}\u2028\u2029[\]]|${MENTION})|[^]`, 'gu');
 
 /** The characters of a name, each as it is typed: what can't be seen is escaped too. */
-export function typedCharacters(name: string): string[] {
-  const characters = [...name];
-  return characters.map((character, index) => {
-    if (character === '"' || character === '\\') return `\\${character}`;
-    if (!UNSEEN.test(character) && !fileMention(characters[index - 1] ?? ' ', character)) {
-      return character;
-    }
-    return Array.from({ length: character.length }, (_, at) =>
-      `\\u${character.charCodeAt(at).toString(16).padStart(4, '0')}`).join('');
-  });
-}
+export const typedCharacters = (name: string, skills: boolean): string[] =>
+  [...name.matchAll(NAME_CHARACTER)].map(([character, quoted, escaped]) =>
+    (quoted !== undefined ? `\\${character}` : escaped === undefined ? character : escapedFor(character, skills)));
 
 /** A path as a JSON string that also escapes what can't be seen, as the daemon types it. */
-export const quotedPath = (path: string): string => `"${typedCharacters(path).join('')}"`;
+export const quotedPath = (path: string, skills: boolean): string => `"${typedCharacters(path, skills).join('')}"`;
 
+/** As the daemon counts at a save, where the agent isn't known: as written for one that calls skills by `$`. */
 export const pathTooLong = (path: string): boolean =>
-  new TextEncoder().encode(quotedPath(path)).length > PATH_QUOTED_MAX_BYTES;
+  new TextEncoder().encode(quotedPath(path, true)).length > PATH_QUOTED_MAX_BYTES;

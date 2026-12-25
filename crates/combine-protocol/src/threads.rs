@@ -75,6 +75,8 @@ struct FlatAnchor {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     subject: Option<Subject>,
     lost: bool,
+    #[serde(default)]
+    about: Option<AboutThread>,
 }
 
 impl From<FlatAnchor> for Anchor {
@@ -90,6 +92,7 @@ impl From<FlatAnchor> for Anchor {
                 lines: flat.lines,
                 subject: flat.subject,
                 lost: flat.lost,
+                about: flat.about,
             }),
         }
     }
@@ -111,6 +114,29 @@ pub struct DiffAnchor {
     pub subject: Option<Subject>,
     /// The lines weren't found when the comment was sent. A client sends `false`.
     pub lost: bool,
+    /// Set when the comment hands over a review thread, and left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<AboutThread>,
+}
+
+/// A review thread a comment is about: what other people wrote, never the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AboutThread {
+    /// It starts with `https://`.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub url: Option<String>,
+    /// The thread's first comment, and its latest when there is another.
+    pub said: Vec<Said>,
+    /// How many of its comments aren't in `said`.
+    pub left: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    pub author: String,
+    pub text: String,
+    /// The text is only the start of the comment.
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

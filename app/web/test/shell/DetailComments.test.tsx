@@ -10,7 +10,7 @@ import { DetailCommentStore } from '../../src/shell/useDetailComments';
 import { DIFFS, type FileRecord, file, files, layOut, lineAt, row, settle } from '../support/diffPanel';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
-import { HOST_A } from '../support/snapshots';
+import { agent, HOST_A } from '../support/snapshots';
 
 const SPACE = '/src/alpha';
 const SUBJECT = { id: 'pr/12', label: 'acme/widgets#12' };
@@ -406,6 +406,24 @@ describe('61: the agent', () => {
     await click(/^Send 1/);
     expect(app.prompts.calls[0]!.expected).toBe(session);
   });
+});
+
+it('writes a `$` for the program of the agent picked, and as for Codex where that isn’t known', async () => {
+  const store = new DetailCommentStore(new MemoryPromptPort());
+  const key = { space: { hostId: HOST_A, path: SPACE }, subject: { id: 'pr/1', label: 'a $run' } };
+  const quoted = (picked: TermId, programs: [TermId, string | null][]) => {
+    store.choose(key, { terminal: picked, seen: null, instance: 'core-a' });
+    const terminals = programs.map(([id, app]) => ({ id, state: 'running' as const, agent: agent('idle', { app }) }));
+    return / of "(.*)"\. Lines/.exec(store.plan(key, offered({ terminals })).message)![1];
+  };
+  store.pick(key, {
+    type: 'diff', path: 'a.ts', side: 'new', section: 0, start: 1, end: 1, blob: null, lines: [], subject: key.subject, lost: false,
+  }, 'pointer', false, { terminal: null, seen: null, instance: null });
+  const both: [TermId, string][] = [[CLAUDE.id, 'claude-code'], [CODEX.id, 'codex']];
+  expect(quoted(CLAUDE.id, both)).toBe('a $run');
+  expect(quoted(CODEX.id, both)).toBe('a \\u0024run');
+  expect(quoted(CLAUDE.id, [[CLAUDE.id, null]])).toBe('a \\u0024run');
+  expect(quoted(CLAUDE.id, [])).toBe('a \\u0024run');
 });
 
 describe('62: how much fits', () => {

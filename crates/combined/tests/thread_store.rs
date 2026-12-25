@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{add_draft, add_request, decode_thread, encode_thread, sha256_hex};
-use combined::model::{Anchor, DiffAnchor, DiffSide, QuotedLine, SpaceId, Subject, Thread};
+use combined::model::{
+    AboutThread, Anchor, DiffAnchor, DiffSide, QuotedLine, Said, SpaceId, Subject, Thread,
+};
 use combined::ports::ThreadStore;
 use daemon_support::ShortTempDir;
 
@@ -208,10 +210,29 @@ fn a_thread_file_keeps_drafts_and_anchors() {
             label: "acme/widgets#12".to_owned(),
         }),
         lost: false,
+        about: None,
+    });
+    let Anchor::Diff(diff) = &anchor;
+    let handed_over = Anchor::Diff(DiffAnchor {
+        about: Some(AboutThread {
+            url: Some("https://git.example/r1".to_owned()),
+            said: vec![Said {
+                author: "ann".to_owned(),
+                text: "private\r\nreview \u{202e}".to_owned(),
+                cut: true,
+            }],
+            left: 3,
+        }),
+        ..diff.clone()
     });
     let mut commented = thread("commented");
     add_draft(&mut commented, 2, "a draft", anchor.clone(), None, 20).unwrap();
     commented.requests[0].anchor = Some(anchor);
+    // A comment that is about no review thread is stored as it was before there were any.
+    let text = String::from_utf8(encode_thread(&commented)).unwrap();
+    assert!(!text.contains("about"), "{text}");
+    assert_eq!(decode_thread(text.as_bytes()).unwrap(), commented);
+    add_draft(&mut commented, 3, "Address this.", handed_over, None, 30).unwrap();
 
     let scratch = ShortTempDir::new();
     let root = scratch.path().join("threads");
