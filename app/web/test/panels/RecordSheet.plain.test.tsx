@@ -76,7 +76,7 @@ async function mount(type: string, records: JsonObject[]) {
       await deliver(list);
     },
     append: (more: JsonObject[]) => act(async () => {
-      port.emit({ kind: 'append', hostId: HOST, space: '/work', panel: 'p', resultId: String(id) as DecimalU64,
+      port.emit({ kind: 'append', hostId: HOST, nativeSession: '1' as DecimalU64, space: '/work', panel: 'p', resultId: String(id) as DecimalU64,
         fromSeq: String(seq) as DecimalU64, records: more, linesDropped: '0' as DecimalU64 });
       seq += more.length;
     }),
