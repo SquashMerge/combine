@@ -531,6 +531,8 @@ struct ScratchGlobal {
     failures: Vec<DeleteFailure>,
     /// The scratch panels that ended for good since the server last asked.
     ended: Vec<(SpaceId, String)>,
+    /// The panels made since the server last asked.
+    made: Vec<(SpaceId, String)>,
 }
 
 impl ScratchGlobal {
@@ -3024,6 +3026,12 @@ impl PanelStore {
             })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
+        if let Ok(outcome) = &result {
+            if outcome.created {
+                let made = (space.clone(), outcome.view.id.clone());
+                self.out.scratch.made.push(made);
+            }
+        }
         result
     }
 
@@ -3577,6 +3585,12 @@ impl PanelStore {
     /// The closes and removes whose scratch folder couldn't be deleted since the last call.
     pub fn take_delete_failures(&mut self) -> Vec<DeleteFailure> {
         std::mem::take(&mut self.out.scratch.failures)
+    }
+
+    /// The panels made since the last call, by any create. Whatever the server still holds
+    /// under one of their IDs was another panel's.
+    pub fn take_made(&mut self) -> Vec<(SpaceId, String)> {
+        std::mem::take(&mut self.out.scratch.made)
     }
 
     /// The panels removed for good since the last call: a remove whose delete is done, and a

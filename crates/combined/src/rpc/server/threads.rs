@@ -115,7 +115,7 @@ impl Server {
     pub(super) fn pump_threads(&mut self) {
         self.watch_thread_terminals();
         // First: a workspace panel may already hold the ID of an ended scratch panel.
-        self.drop_ended();
+        self.drop_left_over();
         let idle = self.panel_lane_idle();
         if idle {
             self.hide_gone_threads();
@@ -441,18 +441,33 @@ impl Server {
         self.thread_changed(&key);
     }
 
-    fn drop_ended(&mut self) {
-        for key in self.panels.take_ended() {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) fn test_hide_thread(&mut self, space: &SpaceId, panel: &str) {
+        let mut thread = Thread::new(space.clone(), panel.to_owned());
+        thread.hidden_ms = Some(self.wall.now_unix_ms());
+        self.keep_thread(thread);
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) fn test_has_thread(&self, space: &SpaceId, panel: &str) -> bool {
+        self.threads
+            .threads
+            .contains_key(&(space.clone(), panel.to_owned()))
+    }
+
+    /// Drops the threads of panels removed for good, and what a new panel finds under its ID.
+    fn drop_left_over(&mut self) {
+        let ended = self.panels.take_ended();
+        for key in ended.into_iter().chain(self.panels.take_made()) {
             self.drop_thread(&key);
         }
     }
 
     /// Starts the thread of a panel just made, bound to the agent that made it when a prompt
-    /// can be typed into it. Anything left under the ID was another panel's.
+    /// can be typed into it.
     pub(super) fn start_thread(&mut self, key: ThreadKey, creator: Option<TermId>) {
-        // An ended scratch panel of this ID must not take the new thread with it.
-        self.drop_ended();
-        self.drop_thread(&key);
+        // What the ID's earlier panel left goes first, so that it doesn't take this one too.
+        self.drop_left_over();
         let Some(agent) = creator.and_then(|terminal| self.thread_agent(&key.0, terminal).ok())
         else {
             return;
