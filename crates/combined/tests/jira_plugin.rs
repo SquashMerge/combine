@@ -2563,6 +2563,96 @@ async fn comments_past_the_caps_are_counted_not_shown() {
     assert_eq!(record["comments_coverage"], "All comments shown");
 }
 
+/// A comment of `bytes` letters, as acli gives one.
+fn plain_comment(bytes: usize) -> Value {
+    json!({
+        "author": {"displayName": "Ada Example"},
+        "created": "2026-03-03T10:00:00Z",
+        "body": adf_doc(vec![adf_paragraph(vec![adf_text(&"c".repeat(bytes))])])
+    })
+}
+
+/// A total is 21 bytes shorter than the coverage it replaces, so a list just over the cap with the
+/// coverage would fit whole with a total, which the daemon refuses (#368).
+#[tokio::test]
+async fn a_total_is_never_only_the_comments_shown() {
+    const CAP: usize = 262_144;
+    let fixture = Fixture::new();
+    let run = |last: usize| {
+        let mut view = detail_view("PROJ-45");
+        view["fields"]["description"] =
+            adf_doc(vec![adf_paragraph(vec![adf_text(&"b".repeat(65_000))])]);
+        let mut comments = vec![plain_comment(15_000); 12];
+        comments.push(plain_comment(last));
+        view["fields"]["comment"] = json!({"total": 13, "comments": comments});
+        fixture.detail(
+            detail_params(),
+            selected_issue("PROJ-45"),
+            vec![auth_ok(), json_answer(LOOKUP, &view)],
+        )
+    };
+    let size = run(1).await.record().to_string().len();
+    for (over, shown) in [(0, 13), (1, 12), (21, 12)] {
+        let result = run(1 + CAP + over - size).await;
+        let record = result.record();
+        assert_eq!(
+            record["comments"].as_array().unwrap().len(),
+            shown,
+            "{over}"
+        );
+        if over == 0 {
+            assert_eq!(record.to_string().len(), CAP);
+            assert_eq!(record["comments_coverage"], "All comments shown");
+        } else {
+            assert_eq!(record["comments_total"], 13, "{over}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_a_total_coverage_is_said_only_of_comments_left_out() {
+    let fixture = Fixture::new();
+    for (comment, shown, coverage) in [
+        (None, 0, None),
+        (Some(json!({"comments": []})), 0, None),
+        (
+            Some(json!({"comments": vec![plain_comment(3); 2]})),
+            2,
+            None,
+        ),
+        (
+            Some(json!({"comments": vec![plain_comment(3); 101]})),
+            100,
+            Some("More comments not counted"),
+        ),
+        (
+            Some(json!({"comments": vec![plain_comment(15_000); 30]})),
+            17,
+            Some("More comments not counted"),
+        ),
+    ] {
+        let mut view = detail_view("PROJ-45");
+        if let Some(comment) = comment {
+            view["fields"]["comment"] = comment;
+        }
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_issue("PROJ-45"),
+                vec![auth_ok(), json_answer(LOOKUP, &view)],
+            )
+            .await;
+        let record = result.record();
+        assert_eq!(record["comments"].as_array().unwrap().len(), shown);
+        assert!(record.get("comments_total").is_none(), "{shown}");
+        assert_eq!(
+            record.get("comments_coverage").and_then(Value::as_str),
+            coverage,
+            "{shown}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_pull_request_key_in_its_title_branch_or_body_shows_that_issue() {
     let fixture = Fixture::new();

@@ -32,7 +32,7 @@ On the host that will run the panels, run `combine plugin setup linear` from you
 
    Installing plugin bytes, approving a panel's execution manifest and its space-setting values, and approving the MCP definition and tool are separate decisions. A new or changed setting value read by the panel may require approval even if it loses page-size precedence. Reinstalling changed plugin files also changes the execution manifest.
 
-After upgrading Combine, rerun `combine plugin setup linear`. Version 1.0.1 reviews the change from the old 2250 ms definition to 8000 ms if you used the old value; the two detail calls still share one loader run budget. Update an applicable project pin to the release and actual hash shown by setup, and review changed execution manifests separately.
+After upgrading Combine, rerun `combine plugin setup linear`. Version 1.1.0 reviews the change from the old 2250 ms definition to 8000 ms if you used the old value; the two detail calls still share one loader run budget. Update an applicable project pin to the release and actual hash shown by setup, and review changed execution manifests separately.
 
 ## Workspace, team and page size
 

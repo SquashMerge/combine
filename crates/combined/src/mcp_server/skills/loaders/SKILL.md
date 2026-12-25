@@ -86,10 +86,10 @@ Read the schema of the type before writing records. Each is served beside this f
 The registry result envelope's schema is `references/envelope.json`.
 
 - Rows need `columns`, a list of `{id, label, type}`: 1 to 32 columns; the type is text, number, time, url, state, user or tags; the id is 1 to 64 bytes of a-z, 0-9 and `_`, starting with a letter; the label is 1 to 512 bytes.
-- Series need `x_axis`, either `time` or `category`.
+- Series need `x_axis`, `time` or `category`.
 - Issues, pull requests and checks each carry a `ref`, unique within a result. Issues and pull requests may carry `links`.
-- A detail embeds its list record (still capped at 8 KiB) and has a Markdown body up to 64 KiB and up to 100 comments with bodies up to 16 KiB each. Include the total comment count only when it exceeds the number returned. Record links may appear on both the detail and the list record.
-- A diff describes one file: patch text up to 192 KiB, a required flag saying if that patch was cut (whatever the page's `truncated` says), and optionally the file's review `threads`.
+- A detail holds its list record (capped at 8 KiB), a Markdown body up to 64 KiB and up to 100 comments of up to 16 KiB each. Set `comments_total` only above the number returned, else an issue's `comments_coverage` if known: `All comments shown` or `More comments not counted`. Either record may have links.
+- A diff describes one file: patch text up to 192 KiB, a required flag saying if it was cut (whatever the page's `truncated` says), and optionally the file's review `threads`.
 
 ## Returning records
 

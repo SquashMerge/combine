@@ -41,7 +41,7 @@ import {
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
-import { type DrawnDiff, type GoTo, placeInList, placeOf } from '../renderers/view/diffComments';
+import { type DrawnDiff, type GoTo, locate, placeInList, placeOf } from '../renderers/view/diffComments';
 import { isMacPlatform, shortcutLabel } from './platform';
 
 /** How long after a watch is answered a thread the host didn't push again is kept. */
@@ -400,8 +400,11 @@ export class ThreadStore implements ThreadControls {
   }
 
   rank(space: SpaceKey, panel: string, anchor: DiffAnchor): number {
-    const files = [...(this.diffs.get(keyOf(space, panel))?.files ?? [])];
-    const file = files.findIndex(({ path }) => path === anchor.path);
+    const diff = this.diffs.get(keyOf(space, panel));
+    const files = [...(diff?.files ?? [])];
+    // A path can be there twice, and the comment is on the one that has its lines.
+    const node = diff === undefined ? undefined : locate(anchor, diff).node;
+    const file = node === undefined ? files.findIndex(({ path }) => path === anchor.path) : files.indexOf(node);
     return (file === -1 ? files.length : file) * 1e9 + anchor.start;
   }
 

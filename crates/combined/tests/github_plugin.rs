@@ -3015,6 +3015,40 @@ async fn github_issue_detail_omits_comments_at_the_compact_cap() {
     assert_eq!(detail, &expected);
 }
 
+/// A total is 21 bytes shorter than the coverage it replaces, so a list just over the cap with the
+/// coverage would fit whole with a total, which the daemon refuses (#368).
+#[tokio::test]
+async fn github_issue_detail_never_counts_only_the_comments_it_shows() {
+    const CAP: usize = 262144;
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    data["body"] = json!("b".repeat(65_000));
+    let with_last = |data: &mut Value, last: usize| {
+        let mut comments = vec![gh_comment("octocat", DETAIL_UPDATED, &"c".repeat(15_000)); 12];
+        comments.push(gh_comment("octocat", DETAIL_UPDATED, &"d".repeat(last)));
+        data["comments"] = json!(comments);
+    };
+    with_last(&mut data, 1);
+    let small = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let size = detail_record(&small).to_string().len();
+    for (over, shown) in [(0, 13), (1, 12), (21, 12)] {
+        with_last(&mut data, 1 + CAP + over - size);
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        let detail = detail_record(&result);
+        assert_eq!(
+            detail["comments"].as_array().unwrap().len(),
+            shown,
+            "{over}"
+        );
+        if over == 0 {
+            assert_eq!(detail.to_string().len(), CAP);
+            assert_eq!(detail["comments_coverage"], "All comments shown");
+        } else {
+            assert_eq!(detail["comments_total"], 13, "{over}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn github_issue_detail_rejects_a_malformed_comment_after_the_cap() {
     let fixture = Fixture::new();

@@ -77,7 +77,8 @@ function detailOf(data, scope, id) {
   let bytes = compactBytes(detail);
   for (const { comment, bytes: size } of candidates) {
     bytes += size + (detail.comments.length === 0 ? 0 : 1);
-    if (bytes > DETAIL_BYTES) break;
+    // A total must exceed the comments beside it, though it is shorter than the coverage it replaced.
+    if (bytes > DETAIL_BYTES || detail.comments.length + 1 === source.length) break;
     detail.comments.push(comment);
   }
   return detail;

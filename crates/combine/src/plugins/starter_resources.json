@@ -16,7 +16,7 @@
         "pull-requests.js",
         "sources.json"
       ],
-      "tree_hash": "96bf38d133a52811c10416b19244c206946d8316e263601df304c43d4d01a8c6"
+      "tree_hash": "ae83a340483324de1071c71550d825fec46bdf6b0c0fad69e53319c88c13c33a"
     },
     {
       "name": "jira",
@@ -28,7 +28,7 @@
         "plugin.json",
         "sources.json"
       ],
-      "tree_hash": "a38bb9c52be42574c0f9fc680fcb9a324e627fdc3f39930d05cd1df9e2737b3f"
+      "tree_hash": "dcfb19f904a6a56527172107c1711a3a88834ec96097b160d6751b0f57c451ce"
     },
     {
       "name": "linear",
@@ -40,7 +40,7 @@
         "plugin.json",
         "sources.json"
       ],
-      "tree_hash": "fc7d98f33f6f948656f45be7d51b97748683e0e017e5acfbfb57278836dbd93c"
+      "tree_hash": "ad8426e22127996ed0ca3941d56394db8beb7a531c616229dee711684e295abd"
     }
   ]
 }

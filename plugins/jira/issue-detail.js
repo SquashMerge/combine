@@ -461,6 +461,8 @@ function detailOf(data, requested, site) {
   };
 
   const { page, total } = commentPageOf(fields.comment);
+  // Without a total, a page that fits says nothing about coverage.
+  if (total === null) delete detail.comments_coverage;
   const candidates = [];
   for (const raw of page.slice(0, COMMENTS_MAX)) {
     const comment = commentOf(raw);
@@ -470,17 +472,19 @@ function detailOf(data, requested, site) {
     (bytes, candidate, index) => bytes + candidate.bytes + (index === 0 ? 0 : 1),
     compactBytes(detail),
   );
-  if (candidates.length === total && all <= DETAIL_BYTES) {
+  if (candidates.length === (total ?? page.length) && all <= DETAIL_BYTES) {
     detail.comments = candidates.map(({ comment }) => comment);
     return detail;
   }
-  // The total takes space itself: budget it before choosing a prefix of whole comments.
+  // The total or coverage takes space itself: budget it before choosing a prefix of whole comments.
   delete detail.comments_coverage;
-  detail.comments_total = total;
+  if (total === null) detail.comments_coverage = "More comments not counted";
+  else detail.comments_total = total;
   let bytes = compactBytes(detail);
   for (const { comment, bytes: size } of candidates) {
     bytes += size + (detail.comments.length === 0 ? 0 : 1);
-    if (bytes > DETAIL_BYTES) break;
+    // A total must exceed the comments beside it, though it is shorter than the coverage it replaced.
+    if (bytes > DETAIL_BYTES || detail.comments.length + 1 === total) break;
     detail.comments.push(comment);
   }
   return detail;
@@ -564,16 +568,16 @@ function timeOf(value, field) {
   return value.slice(0, 19) + fraction + offset;
 }
 
-// The comments page acli embeds, and the total Jira holds.
+// The comments page acli embeds, and the total Jira holds, or null where it doesn't say.
 function commentPageOf(raw) {
-  if (raw === null || raw === undefined) return { page: [], total: 0 };
+  if (raw === null || raw === undefined) return { page: [], total: null };
   requireObject(raw, "comment");
   const list = raw.comments;
   if (list !== null && list !== undefined && !Array.isArray(list)) {
     throw new Malformed("expected a list for comments");
   }
   const page = list ?? [];
-  let total = page.length;
+  let total = null;
   if (raw.total !== undefined) {
     if (
       !Number.isSafeInteger(raw.total) || raw.total < page.length

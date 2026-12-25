@@ -6,11 +6,13 @@ import { parsePanelView, serializePanelView } from '../../../src/model/panelView
 import { forgetPanelView } from '../../../src/panels/panelViewMemory';
 import { DiffCommentsContext } from '../../../src/renderers/view/diffComments';
 import type { DiffAnchor, DiffCard, DiffComments } from '../../../src/renderers/view/diffComments';
+import type { BoundDiff } from '../../../src/renderers/view/binder';
 import { writeUnstoredMarks } from '../../../src/renderers/view/diffList';
 import { focusPicked } from '../../../src/renderers/view/diffPick';
 import {
   DIFF, file, files, foldButton, header, isOpen, layOut, lineAt, offsetOf, patch, read, remembered, row, settle, show, viewport,
 } from '../../support/diffPanel';
+import { ThreadStore } from '../../../src/shell/usePanelThreads';
 import type { FileRecord, Layout } from '../../support/diffPanel';
 
 let layout: Layout;
@@ -181,6 +183,16 @@ describe('a comment', () => {
     act(() => row(1).focus());
     act(() => { focusPicked(document, on({ side: 'old', blob: 'a1a1a1a' }), 'pointer'); });
     expect(document.activeElement).toBe(row(0));
+  });
+
+  it('sorts where its file is in the list of the thread’s comments', () => {
+    const store = new ThreadStore(undefined);
+    const space = { hostId: 'host' as HostId, path: '/work' };
+    const nodes = twice().map((node) => ({ ...node }) as unknown as BoundDiff);
+    store.report(space, 'panel', { files: nodes, subject: null, complete: true });
+    const between = on({ path: 'src/file-1.ts', blob: 'b1b1b1b' });
+    expect(store.rank(space, 'panel', on({}))).toBeGreaterThan(store.rank(space, 'panel', between));
+    expect(store.rank(space, 'panel', on({ blob: 'b1b1b1b' }))).toBeLessThan(store.rank(space, 'panel', between));
   });
 
   it('gives it back to the active row of two with the same lines', () => {
