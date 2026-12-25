@@ -20,6 +20,7 @@ mod strict_json;
 mod terminal;
 mod thread;
 mod time;
+mod tracker;
 mod trust_file;
 
 pub use agent::{
@@ -47,12 +48,13 @@ pub use followed_path::{names_git, FollowedPath, FollowedPathRefusal, FOLLOWED_P
 pub use kind_id::{valid_kind_name, KindId, KindRef};
 pub use layout::{
     InvalidId, LayoutRevision, LayoutTab, LayoutTabId, PanelId, SpaceLayout, Split, SplitDir,
-    SplitNode, Tile, TileId, ACTIVE_TERMINAL_TAB,
+    SplitNode, Tile, TileId, ACTIVE_TERMINAL_TAB, TRACKER_TAB,
 };
 pub use local_changes::{
     BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, ChangesHead, Fingerprint, NotABase,
     Operation, BASE_MAX_BYTES,
 };
+pub(crate) use names::is_bidi;
 pub use names::{
     folder_name, group_space_name, plain_name, terminal_name, NAME_LABEL, NAME_LABEL_MAX_BYTES,
     NAME_MAX_CHARS,
@@ -88,6 +90,7 @@ pub use thread::{
     RequestPhase, Said, Subject, Thread, ThreadAgent, ThreadMessage,
 };
 pub use time::Millis;
+pub use tracker::{DoneBy, ItemDone, ItemLink, ItemStatus, TrackerItem};
 pub use trust_file::{
     parse_trust_file, ManifestApproval, Origin, PluginInstall, Scope, TrustFile, TrustFileError,
     TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX, APPROVAL_PANEL_MAX_BYTES,

@@ -88,7 +88,7 @@ fn status_of(shim: &mut Shim, panel: &str) -> Value {
 // AC1
 
 #[test]
-fn tools_list_through_the_shim_is_exactly_eighteen() {
+fn tools_list_through_the_shim_is_exactly_twenty_two() {
     let server = server();
     let mut shim = shim_for(&server);
     let reply = shim.request("tools/list", json!({}));
@@ -118,12 +118,31 @@ fn tools_list_through_the_shim_is_exactly_eighteen() {
             "get_kind",
             "list_tiles",
             "respond",
+            "tracker_add",
+            "tracker_update",
+            "tracker_remove",
+            "tracker_list",
             "show_file"
         ]
     );
     for tool in reply["result"]["tools"].as_array().unwrap().iter().skip(6) {
         assert!(!tool["description"].as_str().unwrap().is_empty());
     }
+}
+
+#[test]
+fn an_item_is_registered_through_the_shim() {
+    let server = server();
+    let mut shim = shim_for(&server);
+    let added = shim.call_tool(
+        "tracker_add",
+        json!({"title": "Review the retry change", "status": "waiting_on_operator"}),
+    );
+    assert!(!added.is_error, "{added:?}");
+    let listed = shim.call_tool("tracker_list", json!({}));
+    assert!(!listed.is_error, "{listed:?}");
+    assert_eq!(listed.body["items"][0]["id"], added.body["item"]["id"]);
+    assert_eq!(listed.body["items"][0]["title"], "Review the retry change");
 }
 
 // AC12
@@ -145,7 +164,7 @@ fn a_dual_era_client_probes_server_discover_and_works_in_the_modern_era() {
 
     let listed = shim.request_modern("tools/list", json!({}));
     assert_eq!(listed["result"]["resultType"], "complete", "{listed}");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 22);
 
     // A cancel for an id the server doesn't know gets no reply and doesn't disturb the channel.
     shim.send(&json!({
@@ -185,7 +204,7 @@ fn a_dual_era_client_retries_after_32022() {
     meta["io.modelcontextprotocol/protocolVersion"] = supported[0].clone();
     let retried = shim.request("tools/list", json!({"_meta": meta}));
     assert_eq!(retried["result"]["resultType"], "complete", "{retried}");
-    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 22);
 }
 
 #[test]
@@ -207,7 +226,7 @@ fn a_legacy_client_still_works() {
 
     let listed = shim.request("tools/list", json!({}));
     assert!(listed["result"].get("resultType").is_none(), "{listed}");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 22);
 
     let created = shim.request(
         "tools/call",

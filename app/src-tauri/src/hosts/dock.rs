@@ -1,24 +1,42 @@
-//! The dock badge: how many blocked agents there are, and when to show a new count.
+//! The dock badge: how many blocked agents there are and how many tracker items wait for the user,
+//! and when to show a new count.
 //!
 //! No Tauri here: the call that sets the badge is passed in from `commands/hosts.rs`.
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use combine_protocol::AgentState;
+use combine_protocol::{AgentState, ItemStatus};
 
-use super::model::{ConnectionState, HostsSnapshot};
+use super::model::{ConnectionState, HostView, HostsSnapshot};
 
 /// The shortest time between two sets of the badge (a starting value).
 pub const DOCK_INTERVAL_MS: u64 = 250;
 
+/// The hosts whose state is current: connected, with a terminal list of this connection.
+fn live_hosts(snapshot: &HostsSnapshot) -> impl Iterator<Item = &HostView> {
+    let live = |host: &&HostView| host.spaces_live && host.connection == ConnectionState::Connected;
+    snapshot.hosts.iter().filter(live)
+}
+
+/// What the badge shows: what needs the user, blocked agents and tracker items that wait for them.
+pub fn badge_count(snapshot: &HostsSnapshot) -> u32 {
+    blocked_count(snapshot).saturating_add(waiting_count(snapshot))
+}
+
+/// Tracker items that wait for the user, over the same hosts as [`blocked_count`].
+fn waiting_count(snapshot: &HostsSnapshot) -> u32 {
+    let waiting = live_hosts(snapshot)
+        .flat_map(|host| &host.tracker)
+        .filter(|item| item.status == ItemStatus::WaitingOnOperator)
+        .count();
+    u32::try_from(waiting).unwrap_or(u32::MAX)
+}
+
 /// Blocked agents of any kind over every space of every host that is connected and has sent its
 /// terminal list on this connection. A host that dropped keeps its spaces, so it is left out.
 pub fn blocked_count(snapshot: &HostsSnapshot) -> u32 {
-    let blocked = snapshot
-        .hosts
-        .iter()
-        .filter(|host| host.spaces_live && host.connection == ConnectionState::Connected)
+    let blocked = live_hosts(snapshot)
         .flat_map(|host| &host.spaces)
         .flat_map(|space| &space.terminals)
         .filter(|terminal| {
@@ -115,7 +133,7 @@ mod tests {
 
     use super::super::model::{
         AgentView, BackendView, ConfigStatus, DecimalU64, HostView, SpaceKey, SpaceView,
-        TerminalState, TerminalSummary,
+        TerminalState, TerminalSummary, TrackerItemView,
     };
     use super::super::testing::{host_id, HOST_A, HOST_B};
     use super::*;
@@ -175,6 +193,25 @@ mod tests {
                 id: "herdr-core".to_string(),
                 instance: None,
             }),
+            tracker: Vec::new(),
+            tracker_unsent: false,
+        }
+    }
+
+    fn item(status: ItemStatus) -> TrackerItemView {
+        TrackerItemView {
+            id: DecimalU64(1),
+            space: "/work".to_string(),
+            title: "Review it".to_string(),
+            status,
+            detail: None,
+            links: Vec::new(),
+            owner: None,
+            written_ms: 1,
+            checked_ms: 1,
+            status_ms: 1,
+            done_by: None,
+            start: None,
         }
     }
 
@@ -232,6 +269,37 @@ mod tests {
             host("b", HOST_B, ConnectionState::Connected, false, &[B]),
         ]);
         assert_eq!(blocked_count(&snapshot), 0);
+    }
+
+    #[test]
+    fn what_waits_counts() {
+        use ItemStatus::{Blocked, Done, InProgress, Todo, WaitingOnOperator};
+        let with_items = |mut host: HostView, statuses: &[ItemStatus]| {
+            host.tracker = statuses.iter().copied().map(item).collect();
+            host
+        };
+        let every = [
+            Todo,
+            InProgress,
+            WaitingOnOperator,
+            Blocked,
+            Done,
+            WaitingOnOperator,
+        ];
+        let connected = ConnectionState::Connected;
+        let connecting = ConnectionState::Connecting;
+        let snapshot = snapshot(vec![
+            with_items(host("a", HOST_A, connected.clone(), true, &[B]), &every),
+            with_items(host("b", HOST_B, connecting, true, &[B]), &every),
+            with_items(host("c", HOST_B, connected.clone(), false, &[B]), &every),
+            with_items(
+                host("d", HOST_B, connected, true, &[]),
+                &[WaitingOnOperator],
+            ),
+        ]);
+        assert_eq!(waiting_count(&snapshot), 3);
+        assert_eq!(blocked_count(&snapshot), 1, "an item is no blocked agent");
+        assert_eq!(badge_count(&snapshot), 4);
     }
 
     #[test]

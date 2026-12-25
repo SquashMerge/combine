@@ -20,7 +20,7 @@ use crate::model::Millis;
 use crate::ports::{
     AgentInbox, CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine,
     LocalChanges, Monotonic, PluginHost, ProjectDirs, ProjectFiles, ScratchStore, ThreadStore,
-    WallClock,
+    TrackerStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -147,6 +147,8 @@ pub struct ServerParts {
     pub layout_timing: LayoutTiming,
     /// Where the request threads of panels are kept.
     pub threads: Arc<dyn ThreadStore>,
+    /// Where the Tracker's items are kept.
+    pub tracker: Arc<dyn TrackerStore>,
     /// Checks the folders a spawn would start in.
     pub project_dirs: Box<dyn ProjectDirs>,
     pub host_directories: Arc<dyn HostDirectories>,

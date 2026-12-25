@@ -31,7 +31,7 @@ import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
-import type { ActionSession, SubscriptionTarget, PromptOutcome } from '../model/terminalActions';
+import type { ActionSession, ItemAction, SubscriptionTarget, PromptOutcome } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
 
@@ -122,6 +122,12 @@ export interface TerminalActionPort {
     target: SubscriptionTarget,
     expected: ActionSession,
   ): Promise<boolean>;
+  /**
+   * Does one thing to an item of the host's Tracker; resolves when the host has done it, or had
+   * already, and rejects with TerminalActionError. The change itself comes with the next hosts
+   * snapshot. `expected` binds the call to a session as it does for `endTerminal`.
+   */
+  actOnItem(hostId: HostId, item: DecimalU64, action: ItemAction, expected: ActionSession): Promise<void>;
 }
 
 export interface PromptPort {
@@ -173,8 +179,8 @@ export interface QuitPort {
 }
 
 export interface OpenUrlPort {
-  /** Asks the shell to open the URL in the system browser. Never rejects; a refusal is a no-op. */
-  openUrl(url: string): Promise<void>;
+  /** Asks the shell to open the URL in the system browser. Never rejects; resolves `false` when it wasn't opened. */
+  openUrl(url: string): Promise<false | void>;
 }
 
 export interface PanelPort {

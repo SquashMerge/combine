@@ -113,8 +113,8 @@ export function focusFallback(root: Element | null): void {
 
 export const ownerOf = (element: Element): Element | null => element.closest('.tile, .records-modal');
 
-/** Redraws when an idle agent next reaches the age that leaves a request unanswered. */
-export function useUnansweredTick(terminals: readonly ThreadTerminal[]): void {
+/** Redraws when an idle agent next reaches the age that leaves a request unanswered, and counts how often it has. */
+export function useUnansweredTick(terminals: readonly Pick<ThreadTerminal, 'idleSinceMs'>[]): number {
   const [ticks, tick] = useReducer((count: number) => count + 1, 0);
   const due = terminals
     .flatMap((terminal) => (terminal.idleSinceMs === undefined ? [] : [terminal.idleSinceMs + IDLE_UNANSWERED_MS]))
@@ -125,6 +125,7 @@ export function useUnansweredTick(terminals: readonly ThreadTerminal[]): void {
     const timer = setTimeout(tick, Math.max(0, next - Date.now()));
     return () => clearTimeout(timer);
   }, [next, ticks]);
+  return ticks;
 }
 
 /** The space's terminals, an idle one's time counted for each request from the later of its turning idle and that request's last change. */

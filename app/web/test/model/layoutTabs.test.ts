@@ -139,6 +139,14 @@ describe('tab names and what closing loses', () => {
     expect(cleanTabName('  \n ')).toBeNull();
   });
 
+  it('the tracker tab is no terminal', () => {
+    expect(closingLoses(['.tracker'])).toEqual({ panels: 0, terminals: 0 });
+    expect(closingLoses(['.tracker', '.active-terminal', 'a'])).toEqual({ panels: 1, terminals: 0 });
+    const tabs = [tab('main', tile('t1', ['.tracker'])), tab('two', tile('t2', ['.tracker'])), tab('three', tile('t3'))];
+    expect([panelHolder(tabs, 'main', '.tracker'), panelHolder(tabs, 'two', '.tracker'), panelHolder(tabs, 'three', '.tracker')])
+      .toEqual(['t1', 't2', null]);
+  });
+
   it('counts data panels and pinned terminals, not the follow-active one', () => {
     expect(closingLoses(['.active-terminal'])).toEqual({ panels: 0, terminals: 0 });
     expect(closingLoses(['a', 'b', '.terminal/core/t1', '.active-terminal'])).toEqual({ panels: 2, terminals: 1 });

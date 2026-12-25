@@ -68,7 +68,8 @@ pub enum RequestKind {
     Resume,
     Panel,
     Selection,
-    /// `end_terminal`, `remove_terminal`, `send_prompt`, `end_subscription` and `paste_image`.
+    /// `end_terminal`, `remove_terminal`, `send_prompt`, `end_subscription`, `act_on_item` and
+    /// `paste_image`.
     TerminalAction,
 }
 

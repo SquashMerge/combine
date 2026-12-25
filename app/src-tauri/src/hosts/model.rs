@@ -1,18 +1,21 @@
 //! The DTOs that cross the Tauri boundary, and `DecimalU64`, which keeps 64-bit IDs exact in JS.
 //!
 //! No DTO field is a raw `u64`: a JS number rounds above 2^53, so every protocol counter that
-//! crosses is a decimal string.
+//! crosses is a decimal string. The one exception is a time in milliseconds since the epoch, which
+//! stays far below that.
 
 use std::fmt;
 
 use combine_protocol::{
-    AgentKind, AgentState, AttachmentId, BackendGeneration, Cursor, Epoch, HostId,
-    OwnershipGeneration, RequestId, Seq, SubscriptionDelivery, TermId,
+    AgentKind, AgentState, AttachmentId, BackendGeneration, Cursor, Epoch, HostId, ItemDoneBy,
+    ItemLink, ItemOwner, ItemStatus, OwnerPresence, OwnershipGeneration, RequestId, Seq,
+    SubscriptionDelivery, TermId, TrackerItem,
 };
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::text::{display_text, is_blank};
+use super::text::{display_text, is_blank, whole_text};
+use super::threads::{program, IpcPanelThread};
 
 /// A `u64` that serializes as its canonical decimal string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -135,6 +138,68 @@ pub struct HostView {
     /// The backend that owns the host's terminals, once the daemon has said. Always serialized,
     /// `null` until then.
     pub backend: Option<BackendView>,
+    /// The host's Tracker, in the daemon's order. A dropped host keeps its last one.
+    pub tracker: Vec<TrackerItemView>,
+    /// The newest Tracker was too large to be sent: `tracker` is the last one that was.
+    pub tracker_unsent: bool,
+}
+
+/// One thing an agent registered for the user. `space` and a link's address cross unchanged; the
+/// title is made safe to show on one line and is never cut. The detail is Markdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerItemView {
+    pub id: DecimalU64,
+    pub space: String,
+    pub title: String,
+    pub status: ItemStatus,
+    pub detail: Option<String>,
+    pub links: Vec<ItemLink>,
+    pub owner: Option<ItemOwnerView>,
+    pub written_ms: u64,
+    pub checked_ms: u64,
+    pub status_ms: u64,
+    pub done_by: Option<ItemDoneBy>,
+    /// The user's Start of the item, while it has one.
+    pub start: Option<IpcPanelThread>,
+}
+
+/// The agent that registered an item. `app` is trimmed, and empty when it named none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemOwnerView {
+    pub terminal: TermId,
+    pub app: String,
+    pub presence: OwnerPresence,
+}
+
+impl From<ItemOwner> for ItemOwnerView {
+    fn from(owner: ItemOwner) -> Self {
+        ItemOwnerView {
+            terminal: owner.terminal,
+            app: program(&owner.app),
+            presence: owner.presence,
+        }
+    }
+}
+
+impl From<TrackerItem> for TrackerItemView {
+    fn from(item: TrackerItem) -> Self {
+        TrackerItemView {
+            id: DecimalU64(item.id),
+            space: item.space,
+            title: whole_text(&item.title),
+            status: item.status,
+            detail: item.detail,
+            links: item.links,
+            owner: item.owner.map(Into::into),
+            written_ms: item.written_ms,
+            checked_ms: item.checked_ms,
+            status_ms: item.status_ms,
+            done_by: item.done_by,
+            start: item.start.map(Into::into),
+        }
+    }
 }
 
 /// The session a webview action was offered from: the connection number and backend instance of
@@ -275,6 +340,10 @@ pub enum TerminalState {
 
 #[cfg(test)]
 mod tests {
+    use combine_protocol::{
+        PanelThread, ThreadAgent, ThreadDelivery, ThreadHold, ThreadMessage, ThreadOrigin,
+        ThreadPhase, ThreadRequest,
+    };
     use serde_json::{json, Value};
 
     use super::*;
@@ -457,6 +526,8 @@ mod tests {
             spaces_live,
             connection_number: DecimalU64(connection_number),
             backend,
+            tracker: Vec::new(),
+            tracker_unsent: false,
         }
     }
 
@@ -479,11 +550,112 @@ mod tests {
         }
     }
 
+    fn sample_tracker() -> Vec<TrackerItemView> {
+        let terminal = || TermId("hc:t8".to_string());
+        let app = || "claude-code".to_string();
+        let item = |id, title: &str, status| TrackerItem {
+            id,
+            space: "/Users/example/src/trellis".to_string(),
+            title: title.to_string(),
+            status,
+            detail: None,
+            links: Vec::new(),
+            owner: Some(ItemOwner {
+                terminal: terminal(),
+                app: app(),
+                presence: OwnerPresence::Here,
+            }),
+            written_ms: 1_700_000_000_000,
+            checked_ms: 1_700_000_000_000,
+            status_ms: 1_700_000_000_000,
+            done_by: None,
+            start: None,
+        };
+        let start = PanelThread {
+            agent: Some(ThreadAgent {
+                terminal: terminal(),
+                app: app(),
+            }),
+            hold: Some(ThreadHold::Blocked),
+            other_app: None,
+            drafts: Vec::new(),
+            requests: vec![ThreadRequest {
+                id: 42,
+                origin: ThreadOrigin::User,
+                reached: false,
+                phase: ThreadPhase::Open,
+                progress: None,
+                messages: vec![ThreadMessage::User {
+                    text: "start item 41".to_string(),
+                    at_ms: 1_700_000_001_000,
+                    queued_ms: 1_700_000_001_000,
+                    delivery: ThreadDelivery::Queued,
+                }],
+                created_ms: 1_700_000_001_000,
+                updated_ms: 1_700_000_001_000,
+                anchor: None,
+            }],
+        };
+        [
+            TrackerItem {
+                detail: Some("It now stops after **3** tries.".to_string()),
+                links: vec![ItemLink::Url(
+                    "https://github.com/acme/widgets/pull/12".to_string(),
+                )],
+                checked_ms: 1_700_000_060_000,
+                ..item(
+                    MIDDLE,
+                    "Review the retry change before I merge",
+                    ItemStatus::WaitingOnOperator,
+                )
+            },
+            TrackerItem {
+                start: Some(start),
+                ..item(41, "Split the loader tests", ItemStatus::Todo)
+            },
+            TrackerItem {
+                owner: None,
+                done_by: Some(ItemDoneBy::User),
+                ..item(7, "Pick a name", ItemStatus::Done)
+            },
+        ]
+        .map(TrackerItemView::from)
+        .into()
+    }
+
+    /// The daemon refuses these; a title that got here anyway still draws as one safe line.
+    #[test]
+    fn an_items_title_and_app_are_cleaned_and_not_cut() {
+        let long = "t".repeat(500);
+        let shown = TrackerItemView::from(TrackerItem {
+            id: 1,
+            space: "/a\u{202E}b".to_string(),
+            title: format!("{long}\n\u{202E}end"),
+            status: ItemStatus::Todo,
+            detail: Some("one\ntwo".to_string()),
+            links: Vec::new(),
+            owner: Some(ItemOwner {
+                terminal: TermId("hc:t8".to_string()),
+                app: " codex\u{200F}".to_string(),
+                presence: OwnerPresence::Gone,
+            }),
+            written_ms: 1,
+            checked_ms: 1,
+            status_ms: 1,
+            done_by: None,
+            start: None,
+        });
+        assert_eq!(shown.title, format!("{long} end"));
+        assert_eq!(shown.owner.expect("an owner").app, "codex");
+        assert_eq!(shown.detail.as_deref(), Some("one\ntwo"));
+        assert_eq!(shown.space, "/a\u{202E}b", "a key crosses as it is");
+    }
+
     #[test]
     fn snapshot_matches_shared_fixture() {
         let this_mac = "0f8c2a6e-4b1d-4c5e-9a7b-3d2e1f0a9b8c";
         let mini = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
-        let snapshot = HostsSnapshot {
+        let mut snapshot = HostsSnapshot {
             revision: DecimalU64(u64::MAX),
             config: ConfigStatus {
                 path: "/Users/example/Library/Application Support/com.squashmerge.combine/hosts.json".to_string(),
@@ -555,6 +727,8 @@ mod tests {
                 view("new", None, ConnectionState::Connecting, Vec::new(), false, 0, None),
             ],
         };
+        snapshot.hosts[0].tracker = sample_tracker();
+        snapshot.hosts[0].tracker_unsent = true;
         let file = fixture("hosts-snapshot.json");
         assert_eq!(serde_json::to_value(&snapshot).expect("serialize"), file);
         let parsed: HostsSnapshot = serde_json::from_value(file).expect("deserialize");

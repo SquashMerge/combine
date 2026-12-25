@@ -1,0 +1,260 @@
+/* The Tracker (#381). In the rail it is over Settings: at most 40% of the rail, and it scrolls inside. */
+.tracker-place {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  max-height: 40%;
+}
+
+.tracker-place[hidden] {
+  display: none;
+}
+
+.tracker {
+  box-sizing: border-box;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--raised);
+  padding: 8px 0 0 12px;
+}
+
+.tracker h2,
+.tracker-group h3 {
+  flex: none;
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+:is(.tracker h2, .tracker-group h3) > button {
+  gap: 4px;
+  min-height: 24px;
+  padding: 0 8px 0 4px;
+  border: 0;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-weight: 600;
+  text-align: start;
+}
+
+.tracker h2 > button {
+  font-family: var(--font-display);
+  font-weight: 700;
+  color: var(--text);
+}
+
+:is(.tracker h2, .tracker-group h3) > button > [aria-hidden] {
+  width: 12px;
+  color: var(--text-muted);
+}
+
+.tracker-count {
+  box-sizing: border-box;
+  min-width: 18px;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--raised);
+  font-family: var(--font-ui);
+  font-weight: 600;
+  text-align: center;
+}
+
+/* Its rows are held while the user is in it (trackerHold.ts), which the browser's own anchoring would upset. */
+.tracker-body {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+}
+
+.tracker-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 12px 4px 0;
+}
+
+.tracker-group > ul {
+  gap: 10px;
+  padding: 2px 0 6px;
+}
+
+.tracker-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  padding-left: 12px;
+}
+
+/* In a tile (#381): the filter stays over the list, which scrolls under it. */
+.tracker-tile {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 8px 0 0 8px;
+}
+
+.tracker-filter {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 6px 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tracker-filter > select {
+  min-width: 0;
+  min-height: 28px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--text);
+}
+
+/* Not so wide that a row's buttons are far from its title. */
+.tracker-tile .tracker-groups {
+  max-width: 640px;
+}
+
+.tracker-tile .tracker-error {
+  color: var(--danger);
+}
+
+/* Text that is pressed: it has no frame until it is pointed at. */
+:is(.tracker-title, .tracker-line) {
+  max-width: 100%;
+  min-height: 0;
+  padding: 1px 8px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.tracker-title {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.tracker-title > span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.tracker-title[aria-expanded="true"] > span {
+  display: inline;
+}
+
+.tracker-line {
+  color: var(--text-muted);
+}
+
+.tracker-unsent {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.tracker-row > .tracker-note {
+  overflow-wrap: anywhere;
+}
+
+.tracker-label {
+  color: var(--text);
+}
+
+.tracker-age {
+  white-space: nowrap;
+}
+
+.tracker-row > .tracker-error {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.tracker-buttons {
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  width: 100%;
+  padding: 4px 0 0 8px;
+}
+
+.tracker-link {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--text);
+  text-align: start;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+.tracker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.tracker-actions > button {
+  min-height: 24px;
+  padding: 0 10px;
+}
+
+.tracker-row > [id] {
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.tracker-detail {
+  margin: 6px 0 0 8px;
+  padding: 0 8px;
+  border-left: 2px solid var(--raised);
+  font-size: 13px;
+  line-height: 20px;
+  overflow-x: auto;
+}
+
+.tracker-detail .combine-markdown {
+  background: transparent;
+}
+
+.tracker-detail p {
+  margin: 0 0 6px;
+  padding: 0;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.tracker-detail ul {
+  display: block;
+  margin: 0 0 6px;
+  padding-left: 20px;
+  list-style: disc;
+}
+
+.tracker-plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

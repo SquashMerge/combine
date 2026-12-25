@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTauriTerminalActionPort } from '../../src/ipc/terminalActions';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
-import { TerminalActionError } from '../../src/model/terminalActions';
+import { type ItemAction, TerminalActionError } from '../../src/model/terminalActions';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -68,7 +68,9 @@ describe('createTauriTerminalActionPort', () => {
             ? 'prompt_sent'
             : command === 'end_subscription'
               ? 'subscription_ended'
-              : 'removed';
+              : command === 'act_on_item'
+                ? 'item_set'
+                : 'removed';
       queueMicrotask(() => reply({ ...fixture[kind], request: '6' }));
       return '6';
     });
@@ -80,6 +82,9 @@ describe('createTauriTerminalActionPort', () => {
       } else if (command === 'end_subscription') {
         const a = spec.args as { hostId: HostId; space: string; terminal: TermId; expected: typeof SESSION };
         await port.endSubscription(a.hostId, a.space, a.terminal, a.expected);
+      } else if (command === 'act_on_item') {
+        const a = spec.args as { hostId: HostId; item: DecimalU64; action: ItemAction; expected: typeof SESSION };
+        await port.actOnItem(a.hostId, a.item, a.action, a.expected);
       } else {
         const a = spec.args as { hostId: HostId; space: string; terminal: TermId; expected: typeof SESSION };
         const call = command === 'end_terminal' ? port.endTerminal : port.removeTerminal;
@@ -88,6 +93,7 @@ describe('createTauriTerminalActionPort', () => {
       expect(invoke).toHaveBeenLastCalledWith(command, spec.args);
     }
     expect(Object.keys(args.commands).sort()).toEqual([
+      'act_on_item',
       'end_subscription',
       'end_terminal',
       'remove_terminal',
@@ -187,6 +193,25 @@ describe('createTauriTerminalActionPort', () => {
       code: null,
       message: 'Unexpected reply from the host.',
     });
+  });
+
+  it('act_on_item resolves on item_set, rejects with a refusal, and takes no other reply', async () => {
+    const answer = (payload: Record<string, unknown> | undefined) =>
+      invoke.mockImplementationOnce(async () => {
+        reply({ ...payload, request: '16' });
+        return '16';
+      });
+    const port = createTauriTerminalActionPort();
+    const done = () => port.actOnItem(hostId, '41' as DecimalU64, { type: 'done' }, SESSION);
+    answer(fixture['item_set']);
+    await expect(done()).resolves.toBeUndefined();
+    answer({ ...fixture['error'], code: 'invalid_request', message: "That item isn't on the list any more" });
+    await expect(done()).rejects.toMatchObject({
+      code: 'invalid_request',
+      message: "That item isn't on the list any more",
+    });
+    answer(fixture['ended']);
+    await expect(done()).rejects.toMatchObject({ code: null, message: 'Unexpected reply from the host.' });
   });
 
   it('a prompt waits 100 s for its reply and says so', async () => {

@@ -6,15 +6,16 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::hosts::dock::{blocked_count, run_dock};
+use crate::hosts::dock::{badge_count, run_dock};
 use crate::hosts::model::HostsSnapshot;
 use crate::hosts::service::{HostsService, SnapshotSink};
 
 /// The event the webview listens on for every new hosts snapshot.
 pub const HOSTS_EVENT: &str = "hosts-changed";
 
-/// Publishes each snapshot to the webview as a `hosts-changed` event, and hands the blocked
-/// count to the dock thread. `publish` runs under the registry lock, so it only sends.
+/// Publishes each snapshot to the webview as a `hosts-changed` event, and hands the dock thread
+/// the count of what needs the user: blocked agents and tracker items that wait for them.
+/// `publish` runs under the registry lock, so it only sends.
 pub struct TauriSink {
     app: AppHandle,
     dock: mpsc::Sender<u32>,
@@ -25,7 +26,7 @@ impl SnapshotSink for TauriSink {
         if let Err(err) = self.app.emit(HOSTS_EVENT, snapshot) {
             eprintln!("could not emit {HOSTS_EVENT}: {err}");
         }
-        let _ = self.dock.send(blocked_count(snapshot));
+        let _ = self.dock.send(badge_count(snapshot));
     }
 }
 

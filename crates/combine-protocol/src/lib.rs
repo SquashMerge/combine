@@ -37,6 +37,7 @@ mod spawn;
 mod stream;
 mod terminals;
 mod threads;
+mod tracker;
 
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
@@ -122,4 +123,8 @@ pub use threads::{
     QuotedLine, Said, SavePanelDraft, SendPanelRequest, Subject, ThreadAction, ThreadAgent,
     ThreadDelivery, ThreadDraft, ThreadHold, ThreadMessage, ThreadOrigin, ThreadPhase,
     ThreadReplyKind, ThreadRequest,
+};
+pub use tracker::{
+    ActOnItem, ItemAction, ItemDoneBy, ItemLink, ItemOwner, ItemSet, ItemStatus, OwnerPresence,
+    Tracker, TrackerItem,
 };

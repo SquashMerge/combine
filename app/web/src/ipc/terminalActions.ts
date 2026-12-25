@@ -4,6 +4,7 @@ import { parseDecimalU64 } from '../model/ids';
 import { malformedReplyOf } from '../model/spawn';
 import {
   type ActionSession,
+  type ItemAction,
   PROMPT_WAIT_TIMEOUT_MS,
   type PromptOutcome,
   type SubscriptionTarget,
@@ -13,6 +14,7 @@ import {
   parseTerminalActionEvent,
 } from '../model/terminalActions';
 import {
+  ACT_ON_ITEM_COMMAND,
   END_SUBSCRIPTION_COMMAND,
   END_TERMINAL_COMMAND,
   REMOVE_TERMINAL_COMMAND,
@@ -170,7 +172,15 @@ export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort
     throw new TerminalActionError(null, 'Unexpected reply from the host.');
   }
 
+  async function actOnItem(hostId: string, item: string, action: ItemAction, expected: ActionSession): Promise<void> {
+    const reply = await request(ACT_ON_ITEM_COMMAND, hostId, { hostId, item, action, expected });
+    if (reply.kind === 'item_set') return;
+    if (reply.kind === 'error') throw new TerminalActionError(reply.code, reply.message);
+    throw new TerminalActionError(null, 'Unexpected reply from the host.');
+  }
+
   return {
+    actOnItem,
     sendPrompt,
     endSubscription,
     endTerminal: (hostId, space, terminal, expected) =>

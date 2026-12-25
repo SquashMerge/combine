@@ -16,7 +16,20 @@ Combine puts all of your machines in one window. The left column is the **rail**
 
 - **Reorder spaces:** drag a space row up or down within its host, or focus it and press `Alt+↑` / `Alt+↓`. Order is saved per client and host.
 - **Collapse a host:** click the disclosure arrow beside a host name. A collapsed host still shows its connection status and a combined attention summary, so blocked or errored agents stay visible.
-- **Attention badges and notices:** each space shows counts for agents that are `blocked`, in `error`, or `done`. Viewing a terminal clears only its `done` count; `blocked` and `error` follow the agent's status. When an agent becomes `blocked` or `error` outside the focused tile, or while the Combine window isn't focused (or is already in that state when a host connects), Combine shows an in-app notice at the top of the rail (up to 3 slots; past 3, the newest 2 appear with a `+N more` button). `done` raises no notice. On macOS, the dock icon shows the total number of `blocked` agents across connected hosts.
+- **Attention badges and notices:** each space shows counts for agents that are `blocked`, in `error`, or `done`. Viewing a terminal clears only its `done` count; `blocked` and `error` follow the agent's status. When an agent becomes `blocked` or `error` outside the focused tile, or while the Combine window isn't focused (or is already in that state when a host connects), Combine shows an in-app notice at the top of the rail (up to 3 slots; past 3, the newest 2 appear with a `+N more` button). `done` raises no notice. On macOS, the dock icon shows the total number of `blocked` agents across connected hosts, plus the [Tracker](#the-tracker) items that wait for you.
+
+### The Tracker
+
+Agents can leave you a note of what they need: a decision, a review, or work they suggest. Combine lists these for all your hosts in the **Tracker**, at the bottom of the rail above **Settings**. It appears with the first item. The number beside its name is how many items wait for you.
+
+- **Groups:** **Waiting for you** and **To do** are open at first; **In progress**, **Blocked** and **Done** are closed. Click a group's name to open or close it.
+- **Read an item:** click its title for the details. Links open in your browser.
+- **Go to the agent:** click the line under the title. It shows the agent's terminal, or the space if the terminal is gone. Nothing is sent.
+- **Start** (on a to-do) tells the agent to begin. The row then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
+- **Done** closes an item, and **Reopen** in the **Done** group brings it back.
+- **In a tile:** click a tile's `+` and pick **Tracker**, or run **Show the tracker here** in the command palette, to have the list beside your terminals. Above it, **Show** picks all items, those of this space, or those of the selected agent, the one whose terminal is active. The rail always lists all.
+
+A new item never takes the keyboard, opens anything or moves the row you are pointing at. While your pointer is in the rail the list keeps its size: scroll it to see what has come in, or move the pointer away.
 
 ### Adding and closing spaces
 
@@ -363,6 +376,7 @@ Register `combine mcp` per project (never user-global) as shown in [install.md](
 | --- | --- | --- |
 | **Panels** | `show_diagram`, `create_panel`, `show_file`, `update_panel`, `panel_status`, `list_panels`, `list_tiles`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, show a Markdown file of the project and follow its saves, pop up scratch records tables/logs/charts, find the tile you named, place or refresh plugin panels, and remove panels |
 | **Requests** | `respond` | Answer the requests you write on a panel, which reach the agent as a `[combine request]` prompt |
+| **Tracker** | `tracker_add`, `tracker_update`, `tracker_remove`, `tracker_list` | Register what you have to do or decide while you are elsewhere, keep its status right, take it off, and list the space's items |
 | **Loaders & sources** | `run_loader`, `list_sources` | Test a loader in the sandbox against approved CLI sources and inspect which CLI and MCP sources exist on the host |
 | **Kinds** | `list_kinds`, `get_kind` | Discover built-in and installed kinds available in the space and read their definitions |
 | **Space events** | `emit_event`, `list_event_topics`, `subscribe_events`, `unsubscribe_events` | Coordinate across agents and panels on `agent/<name>` or plugin topics, and opt in to receiving matching events (see [Events sent to agents](#events-sent-to-agents)) |

@@ -9,7 +9,7 @@ import {
   actionSessionOf,
   sessionKey,
 } from '../model/terminalActions';
-import { ACTIVE_TERMINAL_TAB } from '../model/terminalTabs';
+import { ACTIVE_TERMINAL_TAB, TRACKER_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
 import { describeConnection } from './connectionText';
@@ -25,6 +25,7 @@ export type PaletteAction =
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
+  | { kind: 'show-tracker'; space: SpaceKey; tile: string }
   | { kind: 'move-panel'; space: SpaceKey; tile: string; panel: string }
   | { kind: 'move-tile'; space: SpaceKey; tile: string }
   | { kind: 'add-panel'; space: SpaceKey; tile: string }
@@ -57,6 +58,7 @@ export interface PaletteHandlers {
   onPinPanel?: (space: SpaceKey, panel: string) => void;
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
+  onShowTracker?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
   /** Opens the move picker for one tab; `opener` says whether Enter ran the entry. */
   onMovePanel?: (space: SpaceKey, tile: string, panel: string, opener: CloseOpener) => void;
@@ -98,6 +100,8 @@ export interface PalettePanels {
   /** Whether the focused tab, and the focused tile, have anywhere to move that changes the layout. */
   canMove?: { tab: boolean; tile: boolean };
   editable: boolean;
+  /** Whether the app has a Tracker to put in a tile. */
+  tracker?: boolean;
   /** The layout tabs not shown, in their order; offered offline and read-only too. */
   otherTabs?: readonly { id: string; label: string }[];
   /** The shown layout tab and what may be done with it; absent offline and read-only. */
@@ -168,6 +172,15 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
       label: 'Show the active terminal here',
       ...described(['in ', { code: folder }]),
       action: { kind: 'show-active-terminal', space, tile: focusedTile },
+    });
+  }
+  if (panels.tracker === true && focusedTile !== null && focused?.panel !== TRACKER_TAB) {
+    entries.push({
+      id: `show-tracker:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Show the tracker here',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'show-tracker', space, tile: focusedTile },
     });
   }
   if (focused !== null && panels.canMove?.tab === true) {
@@ -439,6 +452,9 @@ export function runPaletteAction(
       return;
     case 'show-active-terminal':
       handlers.onShowActiveTerminal?.(action.space, action.tile);
+      return;
+    case 'show-tracker':
+      handlers.onShowTracker?.(action.space, action.tile);
       return;
     case 'move-panel':
       handlers.onMovePanel?.(action.space, action.tile, action.panel, opener);

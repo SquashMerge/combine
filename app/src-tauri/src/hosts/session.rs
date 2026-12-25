@@ -225,6 +225,8 @@ impl SessionPhase for LivePhase {
         // backend instance: a pinned panel must not attach or resume before it knows the
         // session's instance, whatever the registry still shows from the last session.
         let mut session: Option<u64> = None;
+        // The daemon sends its Tracker before the first `terminals`, or has no items.
+        let mut tracked = false;
         let native_session = registration.generation();
         let management_reply = |reply| events.management_reply(reply);
         let plugin_reply = |reply| events.plugin_management_reply(reply);
@@ -332,6 +334,10 @@ impl SessionPhase for LivePhase {
                     match message {
                         DaemonMessage::Terminals(list) => {
                             notify_detail(registration.watch_spaces(&list.spaces));
+                            if !tracked {
+                                tracked = true;
+                                events.tracker(host_id, Some(Vec::new()));
+                            }
                             let instance = list.backend.instance.clone();
                             match (session, instance) {
                                 (None, instance) => {
@@ -539,6 +545,14 @@ impl SessionPhase for LivePhase {
                                 host_id,
                                 TerminalActionReply::SubscriptionEnded(ended),
                             );
+                        }
+                        DaemonMessage::Tracker(tracker) => {
+                            tracked = true;
+                            events.tracker(host_id, tracker.items);
+                        }
+                        DaemonMessage::ItemSet(set) => {
+                            events
+                                .terminal_action_reply(host_id, TerminalActionReply::ItemSet(set));
                         }
                         DaemonMessage::Templates(templates) => {
                             events.spawn_reply(host_id, SpawnReply::Templates(templates));
@@ -2383,6 +2397,8 @@ mod tests {
                 spaces_live: false,
                 connection_number: DecimalU64(1),
                 backend: None,
+                tracker: Vec::new(),
+                tracker_unsent: false,
             }],
         );
         let events = Arc::new(RegistryEvents(Mutex::new(registry)));
@@ -2442,6 +2458,72 @@ mod tests {
         assert_eq!(agent.kind, Some(AgentKind::Permission));
         assert!(events.0.lock().expect("registry").snapshot().hosts[0].spaces_live);
         assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    /// The Trackers, by their number of items, and the terminal lists handed over, as they came.
+    #[derive(Default)]
+    struct TrackerEvents(Mutex<Vec<String>>);
+
+    impl HostEvents for TrackerEvents {
+        fn connection(&self, _name: &str, _state: ConnectionState) {}
+        fn host_id(&self, _name: &str, _host_id: &HostId) {}
+        fn spaces(&self, _: &HostId, _: Vec<SpaceView>, _: BackendView) {
+            self.0.lock().expect("events").push("spaces".to_string());
+        }
+        fn tracker(&self, _: &HostId, items: Option<Vec<combine_protocol::TrackerItem>>) {
+            let event = format!("tracker of {:?}", items.map(|items| items.len()));
+            self.0.lock().expect("events").push(event);
+        }
+    }
+
+    /// The events of a session the daemon sends `messages` in.
+    fn tracker_events(messages: &[DaemonMessage]) -> Vec<String> {
+        let events = Arc::new(TrackerEvents::default());
+        let mut rig = start(events.clone());
+        read_client(&mut rig.daemon);
+        for message in messages {
+            write_message(&mut rig.daemon, message).expect("write");
+        }
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        let events = events.0.lock().expect("events");
+        events.clone()
+    }
+
+    /// Only the first terminal list of a connection says that the host has no items, and only
+    /// when no Tracker came before it.
+    #[test]
+    fn only_a_first_terminal_list_empties_the_tracker() {
+        let terminals = || DaemonMessage::Terminals(list());
+        let refused = || {
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::Internal,
+                message: "no list now".to_string(),
+                request: Some(RequestId(1)),
+                attachment: None,
+            })
+        };
+        let tracker = |items| DaemonMessage::Tracker(combine_protocol::Tracker { items });
+        assert_eq!(tracker_events(&[]), [""; 0]);
+        assert_eq!(tracker_events(&[refused()]), [""; 0]);
+        assert_eq!(
+            tracker_events(&[refused(), terminals(), terminals()]),
+            ["tracker of Some(0)", "spaces", "spaces"]
+        );
+        // There are items, though they were too many to send.
+        assert_eq!(
+            tracker_events(&[tracker(None), terminals(), terminals()]),
+            ["tracker of None", "spaces", "spaces"]
+        );
+        // The one tracker event is the message itself.
+        assert_eq!(
+            tracker_events(&[
+                tracker(Some(Vec::new())),
+                terminals(),
+                refused(),
+                terminals()
+            ]),
+            ["tracker of Some(0)", "spaces", "spaces"]
+        );
     }
 
     #[test]

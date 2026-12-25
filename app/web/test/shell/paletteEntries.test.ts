@@ -488,6 +488,18 @@ describe('paletteEntries', () => {
       expect(find(panels({ focused: null, focusedTile: 'tile-2' }))?.action).toMatchObject({ tile: 'tile-2' });
     });
 
+    it('show_the_tracker_here', () => {
+      const find = (p: PalettePanels) => buildPaletteEntries(sample(), p).find((e) => e.action.kind === 'show-tracker');
+      const entry = find(panels({ tracker: true }));
+      expect(entry).toMatchObject({
+        label: 'Show the tracker here', detail: 'in alpha', action: { kind: 'show-tracker', space: alpha, tile: 'tile-1' },
+      });
+      expect(find(panels())).toBeUndefined();
+      expect(find(panels({ tracker: true, editable: false }))).toBeUndefined();
+      expect(find(panels({ tracker: true, focused: { tile: 'tile-1', panel: '.tracker' } }))).toBeUndefined();
+      expect(find(panels({ tracker: true, focused: null, focusedTile: 'tile-2' }))?.action).toMatchObject({ tile: 'tile-2' });
+    });
+
     it('names a focused terminal tab by its label in the Close panel detail', () => {
       const entries = buildPaletteEntries(
         sample(),

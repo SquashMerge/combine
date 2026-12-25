@@ -42,6 +42,7 @@ const UNEXPECTED_PANEL: &str = "panel requests are answered by the server, not b
 const UNEXPECTED_TERMINAL_ACTION: &str =
     "end and remove requests are answered by the server, not by core";
 const UNEXPECTED_PANEL_THREAD: &str = "panel requests aren't served here";
+const UNEXPECTED_ITEM: &str = "act_on_item is answered by the server, not by core";
 const UNEXPECTED_PROMPT: &str = "send_prompt is answered by the server, not by core";
 const UNEXPECTED_IMAGE_PASTE: &str = "paste_image is answered by the server, not by core";
 const UNEXPECTED_END_SUBSCRIPTION: &str = "end_subscription is answered by the server, not by core";
@@ -674,6 +675,13 @@ impl Core {
                 ErrorCode::InvalidRequest,
                 UNEXPECTED_PANEL_THREAD,
                 Some(action.request),
+                None,
+            ),
+            ClientMessage::ActOnItem(act) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_ITEM,
+                Some(act.request),
                 None,
             ),
             ClientMessage::SavePanelDraft(save) => self.send_error(

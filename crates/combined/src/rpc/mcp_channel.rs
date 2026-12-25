@@ -19,11 +19,11 @@ use tokio::sync::mpsc::Sender;
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    sample_lines_json, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
+    sample_lines_json, AgentItem, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
     EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType,
     Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
     PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller, Responded,
-    SubscribeRefusal, Subscribed, TokenBucket, TopicList,
+    SubscribeRefusal, Subscribed, TokenBucket, TopicList, TrackerCall, TrackerRefusal,
 };
 use crate::mcp_server::{
     CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi, RespondArgs, RespondError,
@@ -464,6 +464,18 @@ impl PanelApi for SpacePanels {
 
     fn respond(&self, args: RespondArgs) -> Result<Responded, RespondError> {
         self.handle.respond(&self.space.get(), args)
+    }
+
+    fn tracker(
+        &self,
+        by: Option<TermId>,
+        call: TrackerCall,
+    ) -> Result<Result<AgentItem, TrackerRefusal>, PanelApiError> {
+        self.handle.tracker(&self.space.get(), by, call)
+    }
+
+    fn tracker_list(&self, by: Option<TermId>) -> Result<Vec<AgentItem>, PanelApiError> {
+        self.handle.tracker_list(&self.space.get(), by)
     }
 
     fn layout(&self) -> Result<SpaceLayout, PanelApiError> {

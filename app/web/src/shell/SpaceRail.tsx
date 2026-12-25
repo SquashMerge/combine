@@ -51,6 +51,11 @@ interface SpaceRailProps {
   seen?: Seen;
   /** The in-app notices, shown under the header. */
   notices?: ReactNode;
+  /**
+   * The Tracker, kept in sight with Settings under the hosts, which then scroll by themselves.
+   * Given always or never: the rail's rows are drawn anew when that changes.
+   */
+  tracker?: ReactNode;
   /** Ends or removes a terminal; only the selected space's rows offer it. */
   onTerminalAction?: (
     space: SpaceKey,
@@ -367,6 +372,7 @@ export function SpaceRail({
   addTerminal,
   seen = NO_SEEN,
   notices,
+  tracker,
   onTerminalAction,
   busyTerminals,
   onOpenSettings,
@@ -393,8 +399,8 @@ export function SpaceRail({
       return { opened, closed };
     });
   };
-  return (
-    <nav aria-label="Spaces">
+  const spaces = (
+    <>
       <div className="rail-header">
         <div className="rail-brand">
           <img src={logoUrl} alt="" width={29} height={28} />
@@ -446,6 +452,12 @@ export function SpaceRail({
         !isListed(snapshot, selected) && (
         <p className="rail-hint">Select a space to see its terminals.</p>
       )}
+    </>
+  );
+  return (
+    <nav aria-label="Spaces">
+      {tracker === undefined ? spaces : <div className="rail-scroll">{spaces}</div>}
+      {tracker}
       {onOpenSettings !== undefined && (
         <button type="button" className="rail-settings" onClick={onOpenSettings}>
           Settings

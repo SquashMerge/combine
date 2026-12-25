@@ -82,7 +82,7 @@ import { type DetailScope, type DetailView, type PanelSummary, closedPanelLabel,
 import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
-import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
+import { type DescribeOption, describeOption, existingTerminalRows, pinTarget, trackerOption } from '../model/tileChooser';
 import {
   type ActionSession,
   type SubscriptionTarget,
@@ -94,6 +94,7 @@ import type { PluginPreview, PluginTarget } from '../model/pluginManagement';
 import { managementTarget, managementTargetIsCurrent } from '../model/spaceManagement';
 import {
   ACTIVE_TERMINAL_TAB,
+  TRACKER_TAB,
   type TerminalTabsContext,
   isTerminalTab,
   parseTerminalTabId,
@@ -150,6 +151,8 @@ import {
 } from './recordsModalQueue';
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
+import { TrackerSection } from './TrackerSection';
+import { TRACKER_TILE_STATE, TrackerTile } from './TrackerTile';
 import {
   type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceNotice,
   DependentEndList, SpaceManagement, SpaceManagementNotice, useShellRecovery,
@@ -597,6 +600,8 @@ export function App({
   // Per space, the terminal of the last tile that gained the focus while showing an agent. In memory only.
   const [lastAgents, setLastAgents] = useState<LastAgents>(new Map());
   const threads = usePanelThreads(panelPort, snapshot, lastAgents);
+  const [trackerTile, setTrackerTile] = useState(TRACKER_TILE_STATE);
+  const hasTracker = terminalActionPort !== undefined && openUrlPort !== undefined;
   const detailComments = useDetailComments(promptPort, threads);
   const [quitAsked, setQuitAsked] = useState<Asked | null>(null);
   // A tile gained the focus by a click or the keyboard; `n` makes a repeat on the same tile a new gesture.
@@ -2109,7 +2114,7 @@ export function App({
   };
 
   const openTerminal = useCallback(
-    (space: SpaceKey, id: TermId) => {
+    (space: SpaceKey, id: TermId, fromTile = false) => {
       recordSelection(space, id);
       const live = layout.snapshot;
       if (selected === null || !sameSpace(space, selected) || live === null || live.readOnly) return;
@@ -2118,12 +2123,20 @@ export function App({
       const instance = terminalTabs?.backend?.instance ?? null;
       const tab = instance === null ? null : terminalTabId(instance, id);
       if (tab === null) return;
-      const focusedId = restoredTiles.focusedTile;
+      // A press in the Tracker's tile is one in that tile, whichever has the tile focus.
+      const pressed = fromTile ? panelHolder(live.tabs, layoutTab, TRACKER_TAB) : null;
+      const focusedId = pressed ?? restoredTiles.focusedTile;
       const focusedData = layoutTiles(root).get(focusedId);
       if (focusedData === undefined) return;
       const shown = shownPanel({ id: focusedId, ...focusedData }, restoredTiles.activeTabs);
       if (shown === ACTIVE_TERMINAL_TAB) return;
       const holder = panelHolder(live.tabs, layoutTab, tab);
+      const follow = pressed !== null && holder === null ? panelHolder(live.tabs, layoutTab, ACTIVE_TERMINAL_TAB) : null;
+      if (follow !== null) {
+        // The Tracker's rows lead to terminals: each press would else split a tile again.
+        focusInLayout(space, live.tabs, follow, ACTIVE_TERMINAL_TAB);
+        return;
+      }
       if (holder !== null) {
         focusInLayout(space, live.tabs, holder, tab);
         return;
@@ -2139,13 +2152,18 @@ export function App({
   // The rail's terminal rows, the notices and the palette: a selection that takes no input and
   // ends any earlier choice that might (#311).
   const openAndView = useCallback(
-    (space: SpaceKey, id: TermId) => {
+    (space: SpaceKey, id: TermId, fromTile = false) => {
       endChoices();
       viewed(terminalKey(space.hostId, id));
-      openTerminal(space, id);
+      openTerminal(space, id, fromTile);
     },
     [endChoices, openTerminal, viewed],
   );
+  // Two that stay the same for the Tracker, which would draw its every row again for a new one.
+  const newestView = useRef(openAndView);
+  newestView.current = openAndView;
+  const openFromTracker = useCallback((space: SpaceKey, id: TermId) => newestView.current(space, id), []);
+  const openFromTrackerTile = useCallback((space: SpaceKey, id: TermId) => newestView.current(space, id, true), []);
   const selectSpaceFromPalette = useCallback(
     (space: SpaceKey) => {
       endChoices();
@@ -2358,11 +2376,11 @@ export function App({
     [requestFocus, selected],
   );
 
-  const showActiveTerminalHere = useCallback(
-    (space: SpaceKey, tile: string) => {
+  const showTabHere = useCallback(
+    (space: SpaceKey, tile: string, tab: string) => {
       if (shownLayout === null || selectedId === null || spaceKeyId(space) !== selectedId) return;
-      layout.showPanelIn(ACTIVE_TERMINAL_TAB, tile);
-      focusInLayout(space, shownLayout.tabs, tile, ACTIVE_TERMINAL_TAB);
+      layout.showPanelIn(tab, tile);
+      focusInLayout(space, shownLayout.tabs, tile, tab);
     },
     [focusInLayout, layout, selectedId, shownLayout],
   );
@@ -2690,6 +2708,7 @@ export function App({
               ...(terminalEntry === null ? {} : { label: terminalTabLabel(panel, terminalEntry) }),
             },
       focusedTile: focusedTileData === undefined ? null : focusedId,
+      tracker: hasTracker,
       canMove: {
         tab:
           focusedId !== null && panel !== null &&
@@ -2700,7 +2719,7 @@ export function App({
       },
       editable: layoutEditable,
     };
-  }, [selected, shownLayout, shownLayoutTab, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, terminalTabs]);
+  }, [selected, shownLayout, shownLayoutTab, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, hasTracker, terminalTabs]);
 
   const modalQueue = useMemo(() => {
     if (selectedId === null || shownLayout === null) return [];
@@ -3023,6 +3042,18 @@ export function App({
     return host !== undefined && isConnected(host) ? host.hostId : null;
   };
 
+  const activeSummary = terminalTabs === null || terminalTabs.activeTerminal === null
+    ? null : (terminalTabs.terminals.get(terminalTabs.activeTerminal) ?? null);
+  const trackerProps = terminalActionPort === undefined || openUrlPort === undefined ? null : {
+    hosts: snapshot.hosts,
+    port: terminalActionPort,
+    openUrlPort,
+    onShowTerminal: openFromTracker,
+    onShowSpace: selectSpaceFromRail,
+    idleSince: threads?.idleSince,
+    now,
+  };
+
   return (
     <TerminalLookContext.Provider value={look.terminal}>
     <div className="shell-layers" inert={quitAsked !== null}>
@@ -3044,6 +3075,7 @@ export function App({
         rails={rails}
         onMoveSpaces={moveSpaces}
         onToggleHost={toggleHost}
+        tracker={trackerProps === null ? undefined : <TrackerSection {...trackerProps} />}
         notices={
           <>
             {(spaceManagementPort !== undefined || pluginManagementPort !== undefined) && (
@@ -3131,6 +3163,16 @@ export function App({
           onHoldTab={(tab) => switchLayoutTab(tab, 'hold')}
           onSetRatio={layout.setRatio}
           terminalPort={terminalPort}
+          tracker={trackerProps === null || selected === null ? undefined : (
+            <TrackerTile
+              {...trackerProps}
+              onShowTerminal={openFromTrackerTile}
+              space={selected}
+              selected={activeSummary}
+              state={trackerTile}
+              onState={setTrackerTile}
+            />
+          )}
           terminalTabs={terminalTabs}
           onSelectActiveTerminal={selectActiveTerminal}
           onRepinTerminal={repinTerminal}
@@ -3184,7 +3226,8 @@ export function App({
         onClosePanel={closeShownPanel}
         onPinPanel={pinPanel}
         onReopenPanel={reopenPanel}
-        onShowActiveTerminal={showActiveTerminalHere}
+        onShowActiveTerminal={(space, tile) => showTabHere(space, tile, ACTIVE_TERMINAL_TAB)}
+        onShowTracker={(space, tile) => showTabHere(space, tile, TRACKER_TAB)}
         onMovePanel={(space, tile, panel, opener) => openMovePicker(space, { kind: 'tab', tile, panel }, opener)}
         onMoveTile={(space, tile, opener) => {
           const shown = palettePanels?.focused?.panel;
@@ -3323,6 +3366,11 @@ export function App({
           onPlugin={(byKey, opener) => {
             setChooser(null);
             openPicker(shownChooser.space, shownChooser.tile, byKey && enterDown.current, shownChooser.awaitingSplit, opener);
+          }}
+          {...(!hasTracker ? {} : { tracker: trackerOption(shownLayoutTab?.root ?? null) })}
+          onTracker={() => {
+            setChooser(null);
+            showTabHere(shownChooser.space, shownChooser.tile, TRACKER_TAB);
           }}
           onSpawned={(terminal, instance) => {
             setChooser(null);

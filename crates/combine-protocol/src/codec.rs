@@ -34,6 +34,7 @@ use crate::space_management::{SpaceManagement, SpaceManagementResult};
 use crate::threads::{
     PanelThreadAction, PanelThreadDone, PanelThreadPush, SavePanelDraft, SendPanelRequest,
 };
+use crate::tracker::{ActOnItem, ItemSet, Tracker};
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
@@ -285,6 +286,7 @@ impl sealed::Sealed for ClientMessage {
                     "panel_thread_action" => {
                         Self::PanelThreadAction(parse::<PanelThreadAction>(text)?)
                     }
+                    "act_on_item" => Self::ActOnItem(parse::<ActOnItem>(text)?),
                     "save_panel_draft" => Self::SavePanelDraft(parse::<SavePanelDraft>(text)?),
                     "paste_image" => Self::PasteImage(parse::<PasteImage>(text)?),
                     "remove_terminal" => Self::RemoveTerminal(parse::<RemoveTerminal>(text)?),
@@ -412,6 +414,8 @@ impl sealed::Sealed for DaemonMessage {
                     "prompt_sent" => Self::PromptSent(parse::<PromptSent>(text)?),
                     "panel_thread_done" => Self::PanelThreadDone(parse::<PanelThreadDone>(text)?),
                     "panel_thread" => Self::PanelThread(parse::<PanelThreadPush>(text)?),
+                    "tracker" => Self::Tracker(parse::<Tracker>(text)?),
+                    "item_set" => Self::ItemSet(parse::<ItemSet>(text)?),
                     "image_pasted" => Self::ImagePasted(parse::<ImagePasted>(text)?),
                     "terminal_removed" => Self::TerminalRemoved(parse::<TerminalRemoved>(text)?),
                     "subscription_ended" => {

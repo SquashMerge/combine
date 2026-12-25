@@ -1,13 +1,13 @@
-//! Tauri commands and the event for ending and removing a terminal, sending it a prompt and ending
-//! its event subscription: the four requests, and the `terminal-actions` event that carries their answers, refusals and the end of the session.
+//! Tauri commands and the event for ending and removing a terminal, sending it a prompt, ending its
+//! event subscription and acting on a tracker item: the five requests, and the `terminal-actions` event that carries their answers, refusals and the end of the session.
 //! Request IDs cross as `DecimalU64`.
 //!
 //! Space and terminal IDs cross unchanged, because the webview names them back to the daemon.
 //! A refusal's text is trimmed.
 
 use combine_protocol::{
-    ClientMessage, EndSubscription, EndTerminal, ErrorCode, HostId, PromptOutcome, RemoveTerminal,
-    RequestId, SendPrompt, TermId,
+    ActOnItem, ClientMessage, EndSubscription, EndTerminal, ErrorCode, HostId, ItemAction,
+    PromptOutcome, RemoveTerminal, RequestId, SendPrompt, TermId,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -60,6 +60,11 @@ pub enum IpcTerminalActionEvent {
         session: Option<String>,
         ended: bool,
     },
+    ItemSet {
+        host_id: String,
+        request: DecimalU64,
+        item: DecimalU64,
+    },
     Error {
         host_id: String,
         request: DecimalU64,
@@ -106,6 +111,11 @@ pub fn reply_event(host_id: &HostId, reply: TerminalActionReply) -> IpcTerminalA
                 ended: ended.ended,
             }
         }
+        TerminalActionReply::ItemSet(set) => IpcTerminalActionEvent::ItemSet {
+            host_id,
+            request: set.request.into(),
+            item: DecimalU64(set.item),
+        },
         TerminalActionReply::Error {
             request,
             code,
@@ -167,6 +177,16 @@ fn end_subscription_message(
             space,
             terminal: terminal.map(TermId),
             session,
+        })
+    }
+}
+
+fn item_message(item: DecimalU64, action: ItemAction) -> impl FnOnce(RequestId) -> ClientMessage {
+    move |request| {
+        ClientMessage::ActOnItem(ActOnItem {
+            request,
+            item: item.0,
+            action,
         })
     }
 }
@@ -255,15 +275,30 @@ pub fn end_subscription(
     )
 }
 
+/// Asks a host to do one thing to an item of its Tracker, on the same terms as `end_terminal`:
+/// item IDs aren't reused, but the terminal a Start names may be. The answer arrives as a
+/// `terminal-actions` event: `item_set`, or a refusal.
+#[tauri::command]
+pub fn act_on_item(
+    service: State<'_, HostsService>,
+    host_id: String,
+    item: DecimalU64,
+    action: ItemAction,
+    expected: ExpectedSession,
+) -> Result<DecimalU64, String> {
+    act(&service, host_id, &expected, item_message(item, action))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
     use std::sync::Arc;
 
     use combine_protocol::{
-        ImagePasted, PromptSent, RequestId, SubscriptionEnded, TerminalEnded, TerminalRemoved,
+        ImagePasted, ItemSet, PromptSent, RequestId, SubscriptionEnded, TerminalEnded,
+        TerminalRemoved,
     };
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     use super::*;
     use crate::hosts::outbound::{Outbound, Outgoing};
@@ -292,6 +327,7 @@ mod tests {
             contract["commands"]["endSubscription"],
             stringify!(end_subscription)
         );
+        assert_eq!(contract["commands"]["actOnItem"], stringify!(act_on_item));
     }
 
     #[test]
@@ -357,6 +393,16 @@ mod tests {
                 ),
             ),
             (
+                "item_set",
+                reply_event(
+                    &host,
+                    TerminalActionReply::ItemSet(ItemSet {
+                        request: RequestId(9_007_199_254_741_003),
+                        item: 9_007_199_254_740_993,
+                    }),
+                ),
+            ),
+            (
                 "error",
                 reply_event(
                     &host,
@@ -388,6 +434,7 @@ mod tests {
                 "ended",
                 "error",
                 "image_pasted",
+                "item_set",
                 "prompt_sent",
                 "removed",
                 "subscription_ended"
@@ -484,6 +531,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn act_on_item_builds_its_request() {
+        let build = |action: Value| {
+            let action = serde_json::from_value(action).expect("an action");
+            item_message(DecimalU64(41), action)(RequestId(7))
+        };
+        let expected = |action| {
+            ClientMessage::ActOnItem(ActOnItem {
+                request: RequestId(7),
+                item: 41,
+                action,
+            })
+        };
+        assert_eq!(
+            build(json!({ "type": "start", "terminal": "hc:t8" })),
+            expected(ItemAction::Start {
+                terminal: TermId("hc:t8".to_string())
+            })
+        );
+        assert_eq!(
+            build(json!({ "type": "drop_start" })),
+            expected(ItemAction::DropStart)
+        );
+        assert_eq!(build(json!({ "type": "done" })), expected(ItemAction::Done));
+        assert_eq!(
+            build(json!({ "type": "reopen" })),
+            expected(ItemAction::Reopen)
+        );
+    }
+
     /// The commands invoked through Tauri's mock runtime with the arguments the webview sends
     /// (`terminal-action-args.json`, which the web's own test holds the webview to). With no host
     /// connected, each gets Combine's own refusal; a renamed or mis-cased argument would get
@@ -492,7 +569,6 @@ mod tests {
         use std::path::PathBuf;
 
         use combine_protocol::{LayoutSnapshot, RequestId};
-        use serde_json::json;
         use tauri::ipc::{CallbackFn, InvokeBody};
         use tauri::test::{
             get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
@@ -559,6 +635,7 @@ mod tests {
             );
             let app = mock_builder()
                 .invoke_handler(tauri::generate_handler![
+                    act_on_item,
                     end_subscription,
                     end_terminal,
                     remove_terminal,
@@ -600,6 +677,7 @@ mod tests {
             assert_eq!(
                 names,
                 [
+                    "act_on_item",
                     "end_subscription",
                     "end_terminal",
                     "remove_terminal",

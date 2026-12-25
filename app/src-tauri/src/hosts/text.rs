@@ -47,6 +47,11 @@ pub fn panel_error_text(raw: &str) -> String {
     display_text_within(raw, PANEL_ERROR_MAX_CHARS, PANEL_ERROR_MAX_CHARS - 1)
 }
 
+/// [`display_text`] without a cut, for text whose sender already bounds it.
+pub fn whole_text(raw: &str) -> String {
+    display_text_within(raw, usize::MAX, usize::MAX)
+}
+
 /// Text of at most `max_chars` is kept whole; longer text is cut to `cut_chars`, any trailing
 /// space dropped, and ends in [`TRUNCATION_MARK`].
 fn display_text_within(raw: &str, max_chars: usize, cut_chars: usize) -> String {
@@ -150,6 +155,16 @@ mod tests {
         let out = panel_error_text(&format!("{} {}", "a".repeat(398), "b".repeat(10)));
         assert_eq!(out, format!("{}\u{2026}", "a".repeat(398)));
         assert_eq!(panel_error_text(&out), out);
+    }
+
+    #[test]
+    fn whole_text_is_cleaned_and_never_cut() {
+        let long = "x".repeat(DISPLAY_TEXT_MAX_CHARS + 1);
+        assert_eq!(
+            whole_text(&format!(" {long}\n\u{202E}y")),
+            format!("{long} y")
+        );
+        assert_eq!(whole_text("\u{2067}\n"), EMPTY_TEXT);
     }
 
     #[test]

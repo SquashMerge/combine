@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use combine_protocol::{
     Anchor, ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, PanelThreadAction,
     Panels, PluginOp, RequestId, SavePanelDraft, SendPanelRequest, SpaceManagementOp, SpacePlugins,
-    TermId, ThreadAction,
+    TermId, ThreadAction, TrackerItem,
 };
 
 use super::attachments::{Attachments, TerminalSink};
@@ -196,6 +196,14 @@ impl HostEvents for Inner {
         self.mutate(|r| r.replace_spaces(host_id, spaces, backend));
     }
 
+    /// Publishes only a change: most hosts have no items, and say so at each connect.
+    fn tracker(&self, host_id: &HostId, items: Option<Vec<TrackerItem>>) {
+        let mut registry = self.registry();
+        if registry.replace_tracker(host_id, items) {
+            self.sink.publish(&registry.snapshot());
+        }
+    }
+
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot) {
         self.deps.layout_sink.layout(host_id, request, snapshot);
     }
@@ -308,6 +316,8 @@ impl HostsService {
                 spaces_live: false,
                 connection_number: DecimalU64(0),
                 backend: None,
+                tracker: Vec::new(),
+                tracker_unsent: false,
             })
             .collect();
         let status = ConfigStatus {
@@ -971,6 +981,8 @@ mod tests {
             spaces_live: false,
             connection_number: DecimalU64(0),
             backend: None,
+            tracker: Vec::new(),
+            tracker_unsent: false,
         };
         let registry = Mutex::new(HostRegistry::new(
             ConfigStatus {

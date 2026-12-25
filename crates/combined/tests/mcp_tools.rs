@@ -1066,6 +1066,24 @@ fn list_tiles_gives_each_tabs_tiles_in_reading_order(era: Era) {
 
 both_eras!(list_tiles_gives_each_tabs_tiles_in_reading_order);
 
+fn list_tiles_names_the_tracker(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let layout = r#"{"version":1,"root":{"type":"tile","id":"main",
+        "panels":[".active-terminal",".tracker"],"active":".tracker"}}"#;
+    rig.store
+        .write_outside(&rig.space, LAYOUT_FILE, layout.as_bytes().to_vec());
+
+    let listed = wire.tool("list_tiles", json!({}));
+
+    assert!(!listed.is_error, "{:?}", listed.body);
+    assert_eq!(
+        listed.body["tabs"][0]["tiles"][0]["shown"],
+        json!({"panel": ".tracker", "title": "the user's tracker"})
+    );
+}
+
+both_eras!(list_tiles_names_the_tracker);
+
 /// A two by two grid whose tree goes column by column, and a tab with a tile in its middle.
 const GRIDS: &str = r#"{"version":2,"tabs":[
     {"id":"main","root":{"type":"split","dir":"h","ratio":0.5,

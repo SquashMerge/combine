@@ -8,11 +8,12 @@ use combine_protocol::{DroppedNotice, Renderer, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
-    CallSource, ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened,
+    AgentItem, CallSource, ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened,
     EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
     PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
     Refreshed, Responded, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
-    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList,
+    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList, TrackerCall,
+    TrackerRefusal,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
@@ -36,6 +37,20 @@ pub enum PanelCall {
         space: SpaceId,
         args: RespondArgs,
         reply: oneshot::Sender<Result<Result<Responded, RespondError>, PanelApiError>>,
+    },
+    /// An agent's call on the space's tracker items. The outer error is the call failing, the
+    /// inner one the tracker refusing it.
+    Tracker {
+        space: SpaceId,
+        /// The proven terminal of the agent that calls.
+        by: Option<TermId>,
+        call: TrackerCall,
+        reply: oneshot::Sender<Result<Result<AgentItem, TrackerRefusal>, PanelApiError>>,
+    },
+    TrackerList {
+        space: SpaceId,
+        by: Option<TermId>,
+        reply: oneshot::Sender<Result<Vec<AgentItem>, PanelApiError>>,
     },
     Layout {
         space: SpaceId,
@@ -303,6 +318,33 @@ impl PanelHandle {
             reply,
         })
         .map_err(RespondError::Panel)?
+    }
+
+    /// An agent's call on the space's tracker items. `by` is its terminal, only when proven.
+    pub fn tracker(
+        &self,
+        space: &SpaceId,
+        by: Option<TermId>,
+        call: TrackerCall,
+    ) -> Result<Result<AgentItem, TrackerRefusal>, PanelApiError> {
+        self.call(|reply| PanelCall::Tracker {
+            space: space.clone(),
+            by,
+            call,
+            reply,
+        })
+    }
+
+    pub fn tracker_list(
+        &self,
+        space: &SpaceId,
+        by: Option<TermId>,
+    ) -> Result<Vec<AgentItem>, PanelApiError> {
+        self.call(|reply| PanelCall::TrackerList {
+            space: space.clone(),
+            by,
+            reply,
+        })
     }
 
     pub fn layout(&self, space: &SpaceId) -> Result<SpaceLayout, PanelApiError> {

@@ -4,7 +4,7 @@ use combine_protocol::TermId;
 use combined::core::{
     add_draft, add_request, answer_question, close_request, decode_thread, edit_draft,
     encode_thread, finish_send, hold, oldest_queued, release, remove, respond, restore_thread,
-    rewrite_draft, send_drafts, sent_differs, take_prompt, Hold, HoldFacts, Response,
+    rewrite_draft, send_drafts, sent_differs, take_prompt, take_start, Hold, HoldFacts, Response,
     ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS,
     OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
@@ -197,6 +197,15 @@ fn every_phase_takes_or_refuses_every_event() {
             assert_eq!(request(&thread, 1).progress, None);
         }
     }
+}
+
+#[test]
+fn a_start_is_its_text_alone() {
+    let mut thread = asked();
+    let batch = take_start(&mut thread).unwrap();
+    assert_eq!((batch.prompt.as_str(), batch.sends), ("why?", vec![(1, 0)]));
+    assert_eq!(deliveries(&thread, 1), [Delivery::Sending]);
+    assert_eq!(take_start(&mut thread), None);
 }
 
 #[test]

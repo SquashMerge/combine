@@ -77,6 +77,7 @@ macro_rules! with_commands {
             terminal_actions::remove_terminal,
             terminal_actions::send_prompt,
             terminal_actions::end_subscription,
+            terminal_actions::act_on_item,
             quit::set_unsent_comments,
             quit::answer_quit
             $($extra)*

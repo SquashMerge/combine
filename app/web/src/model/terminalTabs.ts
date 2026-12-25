@@ -4,6 +4,9 @@ import type { HostId, TermId } from './ids';
 /** The tab that shows the space's active terminal. A layout holds at most one. */
 export const ACTIVE_TERMINAL_TAB = '.active-terminal';
 
+/** The tab that shows the Tracker (#381). Like the active terminal's, a layout tab holds at most one. */
+export const TRACKER_TAB = '.tracker';
+
 const PINNED_PREFIX = '.terminal/';
 const MAX_TAB_ID_BYTES = 256;
 const MAX_INSTANCE_BYTES = 128;
@@ -19,6 +22,7 @@ export type GoneWhy = 'unlisted' | 'other-instance' | 'no-instance';
 
 export type TerminalTabEntry =
   | { kind: 'follow-active'; terminal: TerminalSummary | null }
+  | { kind: 'tracker' }
   | { kind: 'unknown' }
   | { kind: 'pending'; terminal: TermId }
   | { kind: 'gone'; why: GoneWhy; terminal: TermId }
@@ -64,12 +68,12 @@ export function parseTerminalTabId(id: string): ParsedTerminalTab | null {
   return { instance, terminal };
 }
 
-/** A tab ID that starts with `.` is a terminal tab, whatever the panel list says. */
+/** A tab ID that starts with `.` is a terminal tab or the Tracker's, whatever the panel list says. */
 export function isTerminalTab(id: string): boolean {
   return id.startsWith('.');
 }
 
-/** The entry of a terminal tab, or null for any other ID. */
+/** The entry of a tab whose ID starts with `.`, or null for any other ID. */
 export function terminalTabEntry(id: string, ctx: TerminalTabsContext): TerminalTabEntry | null {
   if (!isTerminalTab(id)) return null;
   if (id === ACTIVE_TERMINAL_TAB) {
@@ -79,6 +83,7 @@ export function terminalTabEntry(id: string, ctx: TerminalTabsContext): Terminal
       terminal: activeTerminal === null ? null : (ctx.terminals.get(activeTerminal) ?? null),
     };
   }
+  if (id === TRACKER_TAB) return { kind: 'tracker' };
   const parsed = parseTerminalTabId(id);
   if (parsed === null) return { kind: 'unknown' };
   const { backend } = ctx;
@@ -101,6 +106,8 @@ export function terminalTabLabel(id: string, entry: TerminalTabEntry): string {
     case 'pending':
     case 'gone':
       return entry.terminal;
+    case 'tracker':
+      return 'Tracker';
     case 'unknown':
       return id;
   }
@@ -117,6 +124,8 @@ export function terminalTabKind(entry: TerminalTabEntry): string {
       return 'terminal-gone';
     case 'pending':
       return 'terminal-pending';
+    case 'tracker':
+      return 'tracker';
     case 'unknown':
       return 'missing';
   }
