@@ -6,10 +6,11 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev TBD (#381: the Tracker's store):**
+**Changes from rev TBD (#381: the Tracker in the daemon):**
 
-- **Persistence.** The daemon can keep what agents register for the user, the items of every space, in `<daemon data>/tracker.json`. Nothing uses it yet: the messages, the agents' tools and the list in the app follow.
-- **Limits.** 50 open items per space and 150 per host, 50 done ones for 7 days, and 900 KiB for all of them.
+- **Persistence.** The daemon can keep what agents register for the user, the items of every space, in `<daemon data>/tracker.json`. The agents' tools, Start and the list in the app follow.
+- **Wire: joins protocol 24.** `tracker` sends every client the whole list, and `act_on_item`, answered `item_set`, is what the user does to an item (Version 24 messages (#381)).
+- **Limits.** 50 open items per space and 150 per host, 50 done ones for 7 days, and 850 KiB for all of them.
 
 **Changes from rev 181 (#379: comments on a passage or a part of a diagram):**
 
@@ -1988,6 +1989,18 @@ Every machine that runs agents runs a daemon that listens only on a local Unix s
   - **`subject` in an announcement.** A plugin entry's `announcement` has `subject: {id, label}` when the result's run followed a selection, and omits it otherwise. `id` is the first 16 hex digits of the SHA-256 of the followed values' canonical JSON, and `label` is `<scope>#<id>` when one value is followed and it is a `Ref`, else empty. It comes from the run's own input and stays with the result, so a diff still shown while the next one loads keeps its own.
   - **Checks.** The connection must watch the space. A new request, an answer, a saved draft and a `send` or `send_drafts` action need their panel in sight, and a terminal they name must be listed and running in the space and take a typed prompt, with `send_prompt`'s codes and words. A panel that can't be read now, or that the space doesn't have, is `unknown_panel`; a thread's refusal is `invalid_request`. Refusals are `error` replies with the `request`. There is no retry token.
   - **Pushes.** Each change goes to every connection watching the space, a change of `other_app` by a status too, with nothing queued. A watch is sent every thread of its space after its answer's `panels`.
+- **Version 24 messages (#381):** the Tracker. No error code is added, and the frame header and handshake are unchanged. No released build or host runs version 24, so this change joins it under Rule R. All are kind-1 control frames.
+
+  | Message | Fields |
+  | --- | --- |
+  | daemon `tracker` | `items`: every item of the host, in the order they were added |
+  | client `act_on_item` | `request`, `item`, `action`: `{type: "start", terminal}` (the terminal the user saw as the owner's), `{type: "drop_start"}`, `{type: "done"}` or `{type: "reopen"}` |
+  | daemon `item_set` | `request`, `item`: the action was done, or had been already |
+
+  - An item is `{id, space, title, status, detail, links: [{url}], owner, written_ms, checked_ms, status_ms, done_by, start}` (Persistence, `tracker.json`). `detail`, `owner`, `done_by` and `start` may be `null`. `done_by` is `agent` or `user`. `start` is a `thread`, `null` until Start is built.
+  - `owner` is `{terminal, app, presence}`. `presence` is `here`, `moved` (its terminal is in another space now), `other_program` (its terminal runs another program, or none that reports) or `gone` (its terminal has ended or isn't listed, or is of another backend instance). The daemon works it out in each pass of its loop and never stores it.
+  - **Pushes.** Every connection that watches terminals gets the list, whatever space it watches: whenever an item or a presence changed since the list it has, once its writer is idle, so a slow one gets the newest. It goes before the `terminals` answer of the same turn. So a client whose first `terminals` comes without a `tracker` before it knows that there are no items; a tracker that never had one sends nothing.
+  - **Actions.** The connection must watch terminals. `done` on a done item and `reopen` on an open one change nothing and are answered `item_set`. An item that is gone, and a reopen past the limits, are `invalid_request` with a sentence for the user. `start` and `drop_start` are `not_supported` until Start is built. The replies count toward the 16 end and remove replies.
 - **Version 24 messages (#380):** the file a panel shows, and opening one. It adds `open_file`, `list_files` and `files`, and no error code; the frame header and handshake are unchanged. No released build or host runs version 24, so this change joins it under Rule R.
   - A `panels` entry of a file panel has `file: {path, problem?}`, and every other entry omits it: `"file":{"path":"docs/plan.md","problem":"the file doesn't exist"}`. `path` is relative to the project's folder. `problem` says why the text shown may be old; a panel with no text has its reason in `error` instead. The entry's `renderer` is `markdown`.
   - **Parts.** A file panel's text can be longer than a frame, so `get_panel` answers with a part of it. The daemon cuts the text at a character, so that the `panel` message fits one frame, and `next` is the byte offset where the next part starts; the last part omits it. The client asks for that part with `from: {revision, offset}`: `{"type":"get_panel","request":13,"space":"/work","panel":"plan","from":{"revision":7,"offset":1046000}}`. If `from.revision` isn't the current one, the answer is the first part of the current one, and the client starts over with it. An offset past the end or inside a character is `invalid_request` (`the part doesn't start at a character`). The daemon keeps nothing between parts. Every other panel's reply has no `next`, and its `from` is ignored.
@@ -4433,7 +4446,7 @@ What reviewers wrote on a pull request (#488) is untrusted too: on a public repo
 | `panel.json` | 8 KiB (8,192 bytes) |
 | Diagram checks in flight per host | 2, one per panel |
 | Scratch panel lifetime | 7 days after its last change |
-| Tracker items (#381) | Open: 50 per space and 150 per host, one more refused, a reopened one too. Done: the newest 50 per host, for 7 days. A title 1 to 200 bytes, a detail 2,000, a key 1 to 256, and 5 links of 2,048 bytes; past that refused. All items encoded: 900 KiB, so that they fit one frame; an add or an update that adds text drops done items for it, the oldest first, and is refused when that isn't enough |
+| Tracker items (#381) | Open: 50 per space and 150 per host, one more refused, a reopened one too. Done: the newest 50 per host, for 7 days. A title 1 to 200 bytes, a detail 2,000, a key 1 to 256, and 5 links of 2,048 bytes; past that refused. All items encoded: 850 KiB, so that they fit one frame of 1 MiB with what is computed for each and a Start on every open one; an add or an update that adds text drops done items for it, the oldest first, and is refused when that isn't enough |
 | MCP connections per host | 16, besides the 64 client connections; one counts from its accepted `mcp_open` until its socket is closed and its thread has ended, which happens within one 50 ms check after the close, or when a `run_loader` in flight ends |
 | MCP requests per connection | One runs at a time; 16 may wait and 16 replies may stay unread; more disconnects it; a closed connection's waiting requests are dropped unrun; a `notifications/cancelled` never waits or counts; an open `events/stream` is none of them, and a request answered `-32600` for an id in flight takes no waiting place |
 | `mcp` message parse | 1 MiB of JSON text, 64 levels of nesting, a request `id` of at most 1,024 bytes of JSON text, a cancel's `requestId` of at most 1,024 bytes (a number's JSON text, or a string decoded, written in at most 6,146), and a modern `protocolVersion` that is a JSON string (else `-32602`) of at most 64 bytes (a longer string is `-32022`); error replies echo at most 128 bytes of client text (a name, a requested version or a URI), 256 in `skills/get`'s not-found message, and a `uri` in `skills/get` or `resources/read` is at most 1,024 bytes |

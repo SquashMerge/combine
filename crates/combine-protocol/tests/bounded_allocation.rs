@@ -870,6 +870,12 @@ fn a_frame_of_small_values_in_a_thread_message_is_bounded() {
                 "0]}",
             ),
             (
+                "an unknown field of an item's action",
+                r#"{"type":"act_on_item","request":1,"item":1,"action":{"type":"done","x":["#
+                    .to_owned(),
+                "0]}",
+            ),
+            (
                 "a place",
                 format!(
                     r#"{action}{{"type":"send_drafts","terminal":null,"drafts":[{{"id":1,"place":{{"type":"lost","x":["#

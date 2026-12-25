@@ -12,12 +12,13 @@ use crate::core::{
     EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
     PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
     Refreshed, Responded, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
-    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList,
+    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList, TrackerCall,
+    TrackerRefusal,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
 use crate::mcp_server::{CancelKey, RespondArgs, RespondError};
-use crate::model::{EventCursor, KindRef, SpaceId, SpaceLayout};
+use crate::model::{EventCursor, KindRef, SpaceId, SpaceLayout, TrackerItem};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -36,6 +37,15 @@ pub enum PanelCall {
         space: SpaceId,
         args: RespondArgs,
         reply: oneshot::Sender<Result<Result<Responded, RespondError>, PanelApiError>>,
+    },
+    /// An agent's call on the space's tracker items. The outer error is the call failing, the
+    /// inner one the tracker refusing it.
+    Tracker {
+        space: SpaceId,
+        /// The proven terminal of the agent that calls.
+        by: Option<TermId>,
+        call: TrackerCall,
+        reply: oneshot::Sender<Result<Result<TrackerItem, TrackerRefusal>, PanelApiError>>,
     },
     Layout {
         space: SpaceId,
@@ -303,6 +313,21 @@ impl PanelHandle {
             reply,
         })
         .map_err(RespondError::Panel)?
+    }
+
+    /// An agent's call on the space's tracker items. `by` is its terminal, only when proven.
+    pub fn tracker(
+        &self,
+        space: &SpaceId,
+        by: Option<TermId>,
+        call: TrackerCall,
+    ) -> Result<Result<TrackerItem, TrackerRefusal>, PanelApiError> {
+        self.call(|reply| PanelCall::Tracker {
+            space: space.clone(),
+            by,
+            call,
+            reply,
+        })
     }
 
     pub fn layout(&self, space: &SpaceId) -> Result<SpaceLayout, PanelApiError> {

@@ -105,6 +105,7 @@ use prompt::PromptCall;
 use same_file::{FileLookedUp, TurnedCreate};
 use streams::{StreamHost, StreamWake};
 use threads::{ThreadKey, Threads};
+use tracker::KeptTracker;
 
 mod image_paste;
 mod inbox;
@@ -116,6 +117,7 @@ mod same_file;
 mod streams;
 mod subscription;
 mod threads;
+mod tracker;
 
 pub use streams::StreamParts;
 
@@ -220,6 +222,8 @@ struct ConnState {
     panel_out: VecDeque<PanelOut>,
     /// The threads to push at the next flush.
     threads_out: BTreeSet<ThreadKey>,
+    /// The revision of the Tracker the connection has.
+    tracker_sent: u64,
     /// Manifest reads fenced by settings or lockfile I/O. These share the control reply cap.
     held_manifests: VecDeque<ManifestAsk>,
     selection_out: VecDeque<DaemonMessage>,
@@ -1707,6 +1711,8 @@ struct Server {
     prompt_calls: BTreeMap<SendTicket, PromptCall>,
     /// The request threads of panels, and their sends that are running.
     threads: Threads,
+    /// What agents registered for the user.
+    tracker: KeptTracker,
     /// The image pastes whose write is running, answered when each ends.
     image_puts: ImagePuts,
     /// The uploading and writing image pastes of every connection, at most
@@ -1901,6 +1907,7 @@ pub async fn serve_watched(
         unused_clock,
         file_store,
         threads,
+        tracker,
         layout_timing,
         project_dirs,
         host_directories,
@@ -2020,6 +2027,7 @@ pub async fn serve_watched(
         send_aborts: BTreeMap::new(),
         prompt_calls: BTreeMap::new(),
         threads: Threads::load(threads),
+        tracker: KeptTracker::load(tracker, wall_clock.now_unix_ms()),
         image_puts: FuturesUnordered::new(),
         image_pastes_open: 0,
         paste_names: 0,
@@ -2141,6 +2149,7 @@ pub async fn serve_watched(
     server.close_all();
     // Its last writes land while the data directory is still this daemon's.
     server.threads.close();
+    server.tracker.close();
     drop(lock);
     result.and(flushed)
 }
@@ -3777,6 +3786,7 @@ impl Server {
                 plugins: PluginConnection::default(),
                 panel_out: VecDeque::new(),
                 threads_out: BTreeSet::new(),
+                tracker_sent: 0,
                 held_manifests: VecDeque::new(),
                 selection_out: VecDeque::new(),
                 detail: DetailConnection::default(),
@@ -3962,6 +3972,7 @@ impl Server {
                     ClientMessage::PanelThreadAction(action) => {
                         self.panel_thread_action(conn, action)
                     }
+                    ClientMessage::ActOnItem(act) => self.act_on_item(conn, act),
                     ClientMessage::PasteImage(paste) => self.paste_image(conn, paste),
                     ClientMessage::ImageData(data) => self.image_data(conn, data),
                     ClientMessage::EndSubscription(end) => self.end_subscription(conn, end),
@@ -6416,6 +6427,7 @@ impl Server {
             core.has_output(*conn)
                 || !state.answers.is_empty()
                 || state.stale
+                || self.tracker.owed(state)
                 || self.status_due(state, now)
                 || !state.layout_out.is_empty()
                 || state.layout_stale
@@ -7285,6 +7297,15 @@ impl Server {
             }
             PanelCall::Respond { space, args, reply } => {
                 PanelAnswer::Responded(reply, Ok(self.answer_requests(space, args)))
+            }
+            PanelCall::Tracker {
+                space,
+                by,
+                call,
+                reply,
+            } => {
+                drop(reply.send(Ok(self.call_tracker(&space, by, call))));
+                return;
             }
             PanelCall::Update {
                 space,
@@ -8311,6 +8332,7 @@ impl Server {
             self.release_selection_changes();
             self.drive_detail_approvals();
             self.pump_threads();
+            self.pump_tracker();
             self.pump_deliveries();
             if self.mark_active_spaces() {
                 continue;
@@ -8393,6 +8415,7 @@ impl Server {
         let wall_ms = self.wall.now_unix_ms();
         let settings = self.host_settings();
         let thread_messages = self.thread_messages();
+        let tracker_message = self.tracker_message();
         let panel_world = PanelReadWorld {
             panels: &self.panels,
             scheduler: &self.scheduler,
@@ -8447,6 +8470,14 @@ impl Server {
             if !batch.is_empty() {
                 state.status_stale = false;
                 state.terminals_sent = Some(now);
+            }
+            if self.tracker.owed(state) {
+                if let Some(message) = &tracker_message {
+                    // Before the `terminals`: a client whose first one comes without a list
+                    // knows that there is none.
+                    batch.insert(0, message.clone());
+                    state.tracker_sent = self.tracker.revision();
+                }
             }
             state.answers.clear();
             state.stale = false;

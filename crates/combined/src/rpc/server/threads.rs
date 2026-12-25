@@ -328,7 +328,7 @@ impl Server {
         };
     }
 
-    fn backend_instance(&self) -> String {
+    pub(super) fn backend_instance(&self) -> String {
         self.driver.backend().instance().unwrap_or_default()
     }
 

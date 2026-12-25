@@ -21,7 +21,7 @@ pub const DONE_ITEMS_MAX: usize = 50;
 pub const DONE_ITEM_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// All items, encoded. The list is sent whole in a frame of 1 MiB; the rest is for what is
 /// computed for each item and for a Start that waits.
-pub const TRACKER_MAX_BYTES: usize = 900 * 1024;
+pub const TRACKER_MAX_BYTES: usize = 850 * 1024;
 const VERSION: u32 = 1;
 
 /// The items of every space of the host. A refused call changes no item, except that done ones
@@ -42,7 +42,23 @@ pub struct ItemFields {
     pub links: Option<Vec<ItemLink>>,
 }
 
-/// An agent's call.
+/// What an agent asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackerCall {
+    Add {
+        key: Option<String>,
+        fields: ItemFields,
+    },
+    Update {
+        id: u64,
+        fields: ItemFields,
+    },
+    Remove {
+        id: u64,
+    },
+}
+
+/// Who calls, from where and when.
 #[derive(Clone, Copy)]
 pub struct ItemCall<'a> {
     pub space: &'a SpaceId,
@@ -105,10 +121,15 @@ impl Tracker {
         &self.items
     }
 
-    /// Goes up with every change of an item, so it says what is still to be saved or sent. 0 for
-    /// a tracker that started empty and never had one.
+    /// Goes up with every change a client must see. 0 for a tracker that started empty and never
+    /// had an item.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Something about the items that isn't kept here changed, which clients must see too.
+    pub fn raise(&mut self) {
+        self.revision += 1;
     }
 
     /// Adds an item. With the key of an open one it updates that, and with the key of a done one

@@ -243,9 +243,10 @@ pub use threads::{
     OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
 pub use tracker::{
-    decode_items, encode_items, ItemCall, ItemFields, Tracker, TrackerRefusal, DONE_ITEMS_MAX,
-    DONE_ITEM_MAX_AGE_MS, ITEM_DETAIL_MAX_BYTES, ITEM_LINKS_MAX, ITEM_LINK_MAX_BYTES,
-    ITEM_TITLE_MAX_BYTES, OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
+    decode_items, encode_items, ItemCall, ItemFields, Tracker, TrackerCall, TrackerRefusal,
+    DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS, ITEM_DETAIL_MAX_BYTES, ITEM_LINKS_MAX,
+    ITEM_LINK_MAX_BYTES, ITEM_TITLE_MAX_BYTES, OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX,
+    TRACKER_MAX_BYTES,
 };
 pub use trust::{
     agent_approval, creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind,

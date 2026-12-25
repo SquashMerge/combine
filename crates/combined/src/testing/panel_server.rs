@@ -20,6 +20,7 @@ use super::{
 };
 use crate::adapters::fs::data_dir::DataDir;
 use crate::adapters::fs::thread_store::FsThreadStore;
+use crate::adapters::fs::tracker_store::FsTrackerStore;
 use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use crate::core::{
     DeliveryView, EventRead, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
@@ -483,6 +484,7 @@ fn launch_server(
     let callers = fixtures.callers.clone();
     let audit = fixtures.audit.clone();
     let threads = data_dir.threads();
+    let tracker = data_dir.tracker_json();
     let server = rpc::spawn(
         socket,
         move || {
@@ -521,6 +523,7 @@ fn launch_server(
             parts.caller_identity = Some(callers);
             parts.local_changes = local_changes;
             parts.threads = Arc::new(FsThreadStore::new(threads));
+            parts.tracker = Arc::new(FsTrackerStore::new(tracker));
             parts.mcp_audit = audit;
             if let Some(clock) = unused_clock {
                 parts.unused_clock = clock;
