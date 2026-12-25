@@ -12,7 +12,7 @@ import type { ItemAction } from '../model/terminalActions';
 import type { TrackerRow, TrackerView } from '../model/tracker';
 import { TrackerDetail } from '../panels/TrackerDetail';
 import { BeforeUpdate } from './BeforeUpdate';
-import { type Places, hold, placesOf, release, reveal } from './trackerHold';
+import { type Places, hold, placesOf, release, reveal, rowRead } from './trackerHold';
 
 /** The groups the rail shows open until the user folds them. */
 const OPEN_AT_FIRST: ReadonlySet<ItemStatus> = new Set<ItemStatus>(['waiting_on_operator', 'todo']);
@@ -35,8 +35,10 @@ export interface TrackerListProps {
   /** The groups the user has opened or closed. */
   folds: ReadonlyMap<ItemStatus, boolean>;
   onFold: (status: ItemStatus, open: boolean) => void;
-  /** What scrolls the list; its height is the list's to set while the user is in it. */
+  /** What scrolls the list. */
   scroller: RefObject<HTMLElement | null>;
+  /** The user's own press made the list taller. */
+  onGrow?: () => void;
   /** Where the focus goes when the row it was in has gone and no other is next. */
   header: RefObject<HTMLElement | null>;
 }
@@ -58,7 +60,7 @@ const placeAt = (target: EventTarget | null): string | null =>
 const heightOf = (list: HTMLElement, place: string | null): number | undefined =>
   [...list.querySelectorAll<HTMLElement>('[data-place]')].find((part) => part.dataset['place'] === place)?.offsetHeight;
 
-export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpace, folds, onFold, scroller, header }: TrackerListProps) {
+export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpace, folds, onFold, scroller, onGrow, header }: TrackerListProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
   const list = useRef<HTMLDivElement>(null);
@@ -79,12 +81,7 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     if (element === null || box === null) return null;
     if (element.contains(document.activeElement)) return placeAt(document.activeElement);
     if (pointed.current !== null) return pointed.current;
-    const limits = box.getBoundingClientRect();
-    const reading = [...element.querySelectorAll<HTMLElement>('li[data-open]')].find((row) => {
-      const { top, bottom } = row.getBoundingClientRect();
-      return bottom >= limits.top && top <= limits.bottom;
-    });
-    return reading?.dataset['place'] ?? null;
+    return rowRead(box);
   };
 
   const read = (): Before => {
@@ -137,13 +134,14 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
     const own = growing.current;
     if (own !== null && heightOf(element, own) !== before.growing) {
       growing.current = null;
+      onGrow?.();
       release(box);
       reveal(box, own);
     } else if (before.places !== null) hold(box, before.places);
     else release(box);
   };
 
-  /** The user has left the list: it takes the height its rows need, unless an item is open. */
+  /** The user has left the list: its rows go where they belong, unless an item is open. */
   const left = (): void => {
     if (scroller.current !== null && wantedPlace() === null) release(scroller.current);
   };
@@ -151,9 +149,10 @@ export function TrackerList({ view, port, openUrlPort, onShowTerminal, onShowSpa
   const drawn = useCallback((place: string) => {
     if (scroller.current === null || opening.current !== place) return;
     opening.current = null;
+    onGrow?.();
     release(scroller.current);
     reveal(scroller.current, place);
-  }, [scroller]);
+  }, [onGrow, scroller]);
 
   const settle = (row: TrackerRow, press: Omit<Press, 'statusMs'>): void => {
     setPresses((current) => new Map(current).set(row.key, { ...press, statusMs: row.item.statusMs }));

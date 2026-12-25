@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostView, TrackerItem } from '../../src/model/hosts';
 import type { HoldReason } from '../../src/model/panelThreads';
 import { TrackerSection } from '../../src/shell/TrackerSection';
@@ -380,4 +380,72 @@ it('a place that can not be scrolled to is made up for with room', () => {
 it('shows no terminal ID', () => {
   mount([item(1, { status: 'todo' })], { spaces: [space(HOST_A, WIDGETS, [terminal(AGENT, 'agent')])] });
   expect(tracker()!.outerHTML).not.toContain(AGENT);
+});
+
+describe('the section keeps its height while the user is in the rail', () => {
+  /** Every row makes the section 50 px taller; jsdom has no layout of its own. */
+  function inRail(tracker: TrackerItem[]) {
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.style.height === '' ? this.querySelectorAll('li').length * 50 : Number.parseInt(this.style.height, 10);
+    });
+    const draw = (items: TrackerItem[]) => (
+      <nav>
+        <button type="button">space</button>
+        <TrackerSection
+          hosts={[trackerHost(items)]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} now={() => NOW}
+        />
+      </nav>
+    );
+    const view = render(draw(tracker));
+    return (items: TrackerItem[]) => view.rerender(draw(items));
+  }
+  const height = () => document.querySelector<HTMLElement>('.tracker-place')!.style.height;
+  const aSpace = () => screen.getByRole('button', { name: 'space' });
+  const rail = () => screen.getByRole('navigation');
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('with the pointer on a space, until it leaves the rail', async () => {
+    const push = inRail([item(1)]);
+    push([item(1), item(2)]);
+    expect(height()).toBe('');
+    fireEvent.pointerOver(aSpace());
+    push([item(1), item(2), item(3)]);
+    expect(height()).toBe('100px');
+    expect(header().textContent).toContain('3 waiting for you');
+    push([]);
+    expect(height()).toBe('100px');
+    act(() => { rail().dispatchEvent(new PointerEvent('pointerleave')); });
+    await settle();
+    expect(height()).toBe('');
+  });
+
+  it('with the focus on a space, until that leaves the rail', async () => {
+    const push = inRail([item(1)]);
+    act(() => aSpace().focus());
+    push([item(1), item(2)]);
+    expect(height()).toBe('50px');
+    act(() => header().focus());
+    await settle();
+    expect(height()).toBe('50px');
+    act(() => header().blur());
+    await settle();
+    expect(height()).toBe('');
+  });
+
+  it('but grows at once for what the user opens in it', () => {
+    const push = inRail([item(1), item(2, { status: 'blocked' })]);
+    fireEvent.pointerOver(aSpace());
+    push([item(1), item(2, { status: 'blocked' }), item(3)]);
+    expect(height()).toBe('50px');
+    click(group('Blocked'));
+    expect(height()).toBe('');
+    push([item(1), item(2, { status: 'blocked' })]);
+    expect(height()).toBe('150px');
+    click(header());
+    expect(height()).toBe('');
+  });
 });

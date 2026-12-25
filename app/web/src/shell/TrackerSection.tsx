@@ -2,7 +2,7 @@
  * The Tracker in the rail (#381): what the user's agents need from them, on every host. With no
  * items it draws nothing to see.
  */
-import { memo, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
 import type { HostView, ItemStatus } from '../model/hosts';
 import type { TermId } from '../model/ids';
@@ -10,7 +10,9 @@ import type { SpaceKey } from '../model/space';
 import { type IdleSince, trackerView, waitingText } from '../model/tracker';
 import { useUnansweredTick } from '../panels/RequestThread';
 import { useNow } from '../panels/useNow';
+import { BeforeUpdate } from './BeforeUpdate';
 import { TrackerList } from './TrackerList';
+import { type SectionBefore, freeHeight, keepHeight, rowRead, sectionBefore } from './trackerHold';
 import './tracker.css';
 
 interface TrackerSectionProps {
@@ -46,11 +48,46 @@ export const TrackerSection = memo(function TrackerSection({
   const [said, setSaid] = useState({ waiting: view.waiting, text: '' });
   if (said.waiting !== view.waiting) setSaid({ waiting: view.waiting, text: waitingText(view.waiting) });
 
+  // While the user is anywhere in the rail nothing in it moves under them: the section keeps its height.
+  const place = useRef<HTMLDivElement>(null);
+  const pointerIn = useRef(false);
+  const ownPress = useRef(false);
+  const grow = useCallback(() => {
+    if (place.current !== null) freeHeight(place.current);
+  }, []);
+  const held = useCallback((): boolean => pointerIn.current
+    || place.current?.closest('nav')?.contains(document.activeElement) === true
+    || (scroller.current !== null && rowRead(scroller.current) !== null), []);
+  useEffect(() => {
+    const rail = place.current?.closest('nav');
+    if (!rail) return;
+    // The focus that moves within the rail is at its new place once the event is over.
+    const left = () => queueMicrotask(() => { if (!held()) grow(); });
+    const over = () => { pointerIn.current = true; };
+    const out = () => { pointerIn.current = false; left(); };
+    rail.addEventListener('pointerover', over);
+    rail.addEventListener('pointerleave', out);
+    rail.addEventListener('focusout', left);
+    return () => {
+      rail.removeEventListener('pointerover', over);
+      rail.removeEventListener('pointerleave', out);
+      rail.removeEventListener('focusout', left);
+    };
+  }, [grow, held]);
+  const after = (before: unknown): void => {
+    const own = ownPress.current;
+    ownPress.current = false;
+    if (place.current === null) return;
+    if (own || before === null) grow();
+    else keepHeight(place.current, before as SectionBefore);
+  };
+
   return (
     <>
-      {view.groups.length > 0 && <section className="tracker" aria-label="Tracker">
+      <BeforeUpdate read={() => (place.current !== null && held() ? sectionBefore(place.current) : null)} after={after} />
+      <div ref={place} className="tracker-place">{view.groups.length > 0 && <section className="tracker" aria-label="Tracker">
         <h2>
-          <button ref={header} type="button" aria-expanded={!folded} aria-controls={id} onClick={() => setFolded(!folded)}>
+          <button ref={header} type="button" aria-expanded={!folded} aria-controls={id} onClick={() => { ownPress.current = true; setFolded(!folded); }}>
             <span aria-hidden="true">{folded ? '▸' : '▾'}</span>
             <span className="tracker-name">Tracker</span>
             {view.waiting > 0 && (
@@ -70,10 +107,11 @@ export const TrackerSection = memo(function TrackerSection({
             folds={folds}
             onFold={(status, open) => setFolds((current) => new Map(current).set(status, open))}
             scroller={scroller}
+            onGrow={grow}
             header={header}
           />
         </div>
-      </section>}
+      </section>}</div>
       <p className="visually-hidden" role="status">{said.text}</p>
     </>
   );

@@ -180,7 +180,7 @@ it('the tracker is under the hosts, which scroll by themselves, and over Setting
   await mountApp([item(1)]);
   const rail = document.querySelector('nav[aria-label="Spaces"]')!;
   const parts = [...rail.children].filter((part) => !part.classList.contains('visually-hidden'));
-  expect(parts.map((part) => part.className)).toEqual(['rail-scroll', 'tracker', 'rail-settings']);
+  expect(parts.map((part) => part.className)).toEqual(['rail-scroll', 'tracker-place', 'rail-settings']);
   expect(parts[0]!.querySelector('section[data-connection]')).not.toBeNull();
 });
 

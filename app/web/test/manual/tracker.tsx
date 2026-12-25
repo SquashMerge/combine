@@ -92,7 +92,13 @@ const row = (title: string) => button(title).closest('li')!;
 const y = (element: Element) => Math.round(element.getBoundingClientRect().top * 10) / 10;
 const body = () => document.querySelector<HTMLElement>('.tracker-body')!;
 const over = (element: Element) => element.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
-const leave = () => document.querySelector('.tracker-groups')!.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+const rail = () => document.querySelector('nav')!;
+const slot = () => document.querySelector<HTMLElement>('.tracker-place')!;
+/** The pointer goes from the list out of the rail. */
+const leave = () => {
+  document.querySelector('.tracker-groups')?.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+  rail().dispatchEvent(new PointerEvent('pointerleave'));
+};
 
 async function checks(): Promise<void> {
   const results: { name: string; pass: boolean; measured: unknown }[] = [];
@@ -118,7 +124,8 @@ async function checks(): Promise<void> {
       same(`and one that goes above it, pointer on the row ${name}`, at, y(row(target)));
     }
     leave();
-    add(`the section has its own height after the pointer left (${name})`, body().style.height === '' && body().style.paddingTop === '', body().style.cssText);
+    await settle();
+    add(`the section has its own height after the pointer left (${name})`, slot().style.height === '' && body().style.paddingTop === '', [slot().style.cssText, body().style.cssText]);
   }
 
   draw([]); draw(base);
@@ -128,15 +135,51 @@ async function checks(): Promise<void> {
   same('items that arrive over the row with the focus', focusedAt, y(row('Item 10')));
   (document.activeElement as HTMLElement).blur();
   await settle();
-  add('the section has its own height after the focus left', body().style.height === '', body().style.cssText);
+  add('the section has its own height after the focus left', slot().style.height === '', slot().style.cssText);
+
+  // The pointer or the focus on a row of the spaces, which a taller section would cover.
+  const top = () => slot().getBoundingClientRect().top;
+  draw([]); draw([plain(1)]);
+  over(spaceRow);
+  const topAt = top();
+  draw([plain(1), plain(2), plain(3)]);
+  same('items that arrive, pointer on a space', topAt, top());
+  add('the number changes at once', document.querySelector('.tracker-count')!.textContent!.startsWith('3'), document.querySelector('.tracker-count')!.textContent);
+  draw([]);
+  same('items that go, pointer on a space', topAt, top());
+  leave();
+  await settle();
+  add('the height it needs once the pointer has left the rail', slot().style.height === '' && top() !== topAt, [topAt, top()]);
+  draw([plain(1)]);
+  (spaceRow as HTMLElement).focus();
+  const focusTop = top();
+  draw([plain(1), plain(2), plain(3)]);
+  same('items that arrive, focus on a space', focusTop, top());
+  (spaceRow as HTMLElement).blur();
+  await settle();
+  add('the height it needs once the focus has left the rail', top() < focusTop - 20, [focusTop, top()]);
+
+  const crowded = Array.from({ length: 24 }, (_, n) => space(HOST_A, `/src/space-${n}`));
+  draw([], { spaces: crowded });
+  over(document.querySelector('.space-button')!);
+  draw(base, { spaces: crowded });
+  add('the first items, pointer on a space and no room free: not yet', slot().offsetHeight === 0, slot().offsetHeight);
+  leave();
+  await settle();
+  add('and once it has left', slot().offsetHeight > 100, slot().offsetHeight);
+  draw([]);
+  over(document.querySelector('.space-button')!);
+  draw(base);
+  add('the first items with room free: at once', slot().offsetHeight > 100, slot().offsetHeight);
+  leave();
+  await settle();
 
   const long = Array.from({ length: 12 }, (_, n) => plain(n + 1, n === 6 ? { detail: DETAIL } : {}));
   draw([]); draw(long);
   button('Item 7').click();
   await settle();
-  const rail = document.querySelector('nav')!;
   const section = document.querySelector('.tracker')!;
-  add('at most 40% of the rail', section.clientHeight <= rail.clientHeight * 0.4 + 1 && body().scrollHeight > body().clientHeight, [section.clientHeight, rail.clientHeight]);
+  add('at most 40% of the rail', section.clientHeight <= rail().clientHeight * 0.4 + 1 && body().scrollHeight > body().clientHeight, [section.clientHeight, rail().clientHeight]);
   const settings = document.querySelector('.rail-settings')!.getBoundingClientRect();
   add('Settings stays in sight', settings.bottom <= innerHeight, settings.bottom);
   const opened = row('Item 7').getBoundingClientRect();

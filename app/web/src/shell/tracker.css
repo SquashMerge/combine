@@ -1,10 +1,21 @@
 /* The Tracker in the rail (#381), over Settings: at most 40% of the rail, and it scrolls inside. */
-.tracker {
-  box-sizing: border-box;
+.tracker-place {
   display: flex;
   flex: none;
   flex-direction: column;
   max-height: 40%;
+}
+
+.tracker-place[hidden] {
+  display: none;
+}
+
+.tracker {
+  box-sizing: border-box;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
   border-top: 1px solid var(--raised);
   padding: 8px 0 0 12px;
 }
@@ -51,10 +62,10 @@
   text-align: center;
 }
 
-/* Its height is held while the user is in it (trackerHold.ts), which the browser's own anchoring would upset. */
+/* Its rows are held while the user is in it (trackerHold.ts), which the browser's own anchoring would upset. */
 .tracker-body {
   box-sizing: border-box;
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overflow-anchor: none;

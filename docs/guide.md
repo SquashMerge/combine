@@ -28,7 +28,7 @@ Agents can leave you a note of what they need: a decision, a review, or work the
 - **Start** (on a to-do) tells the agent to begin. The row then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
 - **Done** closes an item, and **Reopen** in the **Done** group brings it back.
 
-A new item never takes the keyboard, opens anything or moves the row you are pointing at. While your pointer is in the list, scroll to see what has come in.
+A new item never takes the keyboard, opens anything or moves the row you are pointing at. While your pointer is in the rail the list keeps its size: scroll it to see what has come in, or move the pointer away.
 
 ### Adding and closing spaces
 

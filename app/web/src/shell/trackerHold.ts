@@ -1,15 +1,12 @@
 /**
- * Keeps what the user reads or points at in the Tracker where it is while its list changes. The
- * section grows upwards and its rows are pushed down, so while it is held it keeps its height and
- * the row in question its place; a new row is then found by scrolling.
+ * Keeps what the user reads or points at where it is while the Tracker's list changes. In the rail
+ * the section grows upwards, over the spaces, and its rows are pushed down. So while the user is in
+ * the rail the section keeps its height, and while they are in the list its row keeps its place; a
+ * new row is then found by scrolling.
  */
 
-/** Where the parts of the list were, before an update. */
-export interface Places {
-  height: number;
-  /** The parts to hold in place, the wanted one first and then those above it, by `data-place`. */
-  tops: { place: string; top: number }[];
-}
+/** Where the parts of the list were, before an update: those to hold in place, the wanted one first and then those above it. */
+export type Places = { place: string; top: number }[];
 
 const parts = (list: HTMLElement): HTMLElement[] => [...list.querySelectorAll<HTMLElement>('[data-place]')];
 const topIn = (scroller: HTMLElement, part: HTMLElement): number =>
@@ -21,7 +18,7 @@ export function placesOf(scroller: HTMLElement, wanted: string, leaves: boolean)
   const at = all.findIndex((part) => part.dataset['place'] === wanted);
   const tops = all.slice(0, at + 1).reverse().map((part) => ({ place: part.dataset['place'] ?? '', top: topIn(scroller, part) }));
   // Of the parts above only those in sight say anything to the user.
-  return { height: scroller.offsetHeight, tops: tops.filter(({ top }, index) => (index === 0 ? !leaves : top >= 0)) };
+  return tops.filter(({ top }, index) => (index === 0 ? !leaves : top >= 0));
 }
 
 /** The nearest there is to a scroll position, and the room above or below that makes up the rest. */
@@ -34,12 +31,11 @@ function room(scroller: HTMLElement, above: number, below: number): void {
   scroller.style.paddingBottom = below === 0 ? '' : `${below}px`;
 }
 
-/** Gives the section the height it had and the first part still there the place it had. */
+/** Gives the first part still there the place it had. */
 export function hold(scroller: HTMLElement, places: Places): void {
-  scroller.style.height = `${places.height}px`;
   room(scroller, 0, 0);
   const kept = parts(scroller);
-  for (const { place, top } of places.tops) {
+  for (const { place, top } of places) {
     const part = kept.find((candidate) => candidate.dataset['place'] === place);
     if (part === undefined) continue;
     const to = scrollFor(topIn(scroller, part) + scroller.scrollTop - top, scroller.scrollHeight - scroller.clientHeight);
@@ -49,10 +45,45 @@ export function hold(scroller: HTMLElement, places: Places): void {
   }
 }
 
-/** Lets the section have the height its rows need again. */
+/** Takes away the room `hold` made. */
 export function release(scroller: HTMLElement): void {
-  scroller.style.height = '';
   room(scroller, 0, 0);
+}
+
+/** The open row the user may be reading: the first one in sight. */
+export function rowRead(scroller: HTMLElement): string | null {
+  const limits = scroller.getBoundingClientRect();
+  const row = [...scroller.querySelectorAll<HTMLElement>('li[data-open]')].find((open) => {
+    const { top, bottom } = open.getBoundingClientRect();
+    return bottom >= limits.top && top <= limits.bottom;
+  });
+  return row?.dataset['place'] ?? null;
+}
+
+/** What `keepHeight` needs to know from before an update. */
+export interface SectionBefore {
+  height: number;
+  empty: boolean;
+}
+
+export const sectionBefore = (section: HTMLElement): SectionBefore =>
+  ({ height: section.offsetHeight, empty: section.childElementCount === 0 || section.hidden === true });
+
+/** Keeps the section's height. One that was empty may take room that is free, and else shows later. */
+export function keepHeight(section: HTMLElement, before: SectionBefore): void {
+  if (!before.empty) {
+    section.style.height = `${before.height}px`;
+    return;
+  }
+  freeHeight(section);
+  const spaces = section.previousElementSibling;
+  section.hidden = spaces !== null && spaces.scrollHeight > spaces.clientHeight;
+}
+
+/** Lets the section have the height its rows need again. */
+export function freeHeight(section: HTMLElement): void {
+  section.style.height = '';
+  section.hidden = false;
 }
 
 /** Scrolls a part into the section's sight, its top first if it is taller. */
