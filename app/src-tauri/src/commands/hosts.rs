@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::hosts::dock::{blocked_count, run_dock, waiting_count};
+use crate::hosts::dock::{badge_count, run_dock};
 use crate::hosts::model::HostsSnapshot;
 use crate::hosts::service::{HostsService, SnapshotSink};
 
@@ -26,8 +26,7 @@ impl SnapshotSink for TauriSink {
         if let Err(err) = self.app.emit(HOSTS_EVENT, snapshot) {
             eprintln!("could not emit {HOSTS_EVENT}: {err}");
         }
-        let count = blocked_count(snapshot).saturating_add(waiting_count(snapshot));
-        let _ = self.dock.send(count);
+        let _ = self.dock.send(badge_count(snapshot));
     }
 }
 

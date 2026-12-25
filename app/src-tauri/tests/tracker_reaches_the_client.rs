@@ -138,6 +138,13 @@ impl Rig {
         first.tracker
     }
 
+    /// The items the webview was sent last. A change is published under the lock `wait` reads
+    /// under, so what `wait` saw is in it.
+    fn published(&self) -> Vec<TrackerItemView> {
+        let snapshots = self.recorder.snapshots.lock().expect("snapshots");
+        snapshots.last().expect("a snapshot").tracker.clone()
+    }
+
     fn session(&self) -> ExpectedSession {
         let host = self.host();
         ExpectedSession {
@@ -244,6 +251,7 @@ fn the_list_reaches_the_webview() {
     add(&rig.daemon, SECOND);
     let host = rig.wait("the second item", |h| h.tracker.len() == 2);
     assert_eq!(titles(&host.tracker), [FIRST, SECOND]);
+    assert_eq!(titles(&rig.published()), [FIRST, SECOND]);
     let owner = host.tracker[1].owner.clone().expect("an owner");
     assert_eq!(
         (owner.terminal, owner.presence),
@@ -307,6 +315,7 @@ fn a_stale_action_isnt_sent() {
         h.tracker[0].status == ItemStatus::Done
     });
     assert_eq!(host.tracker[0].done_by, Some(ItemDoneBy::User));
+    assert_eq!(rig.published(), host.tracker);
 
     // An item that is gone is refused in words for the user.
     let sent = rig.act(item + 1_000, ItemAction::Done, &rig.session());

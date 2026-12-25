@@ -19,8 +19,13 @@ fn live_hosts(snapshot: &HostsSnapshot) -> impl Iterator<Item = &HostView> {
     snapshot.hosts.iter().filter(live)
 }
 
+/// What the badge shows: what needs the user, blocked agents and tracker items that wait for them.
+pub fn badge_count(snapshot: &HostsSnapshot) -> u32 {
+    blocked_count(snapshot).saturating_add(waiting_count(snapshot))
+}
+
 /// Tracker items that wait for the user, over the same hosts as [`blocked_count`].
-pub fn waiting_count(snapshot: &HostsSnapshot) -> u32 {
+fn waiting_count(snapshot: &HostsSnapshot) -> u32 {
     let waiting = live_hosts(snapshot)
         .flat_map(|host| &host.tracker)
         .filter(|item| item.status == ItemStatus::WaitingOnOperator)
@@ -293,6 +298,7 @@ mod tests {
         ]);
         assert_eq!(waiting_count(&snapshot), 3);
         assert_eq!(blocked_count(&snapshot), 1, "an item is no blocked agent");
+        assert_eq!(badge_count(&snapshot), 4);
     }
 
     #[test]

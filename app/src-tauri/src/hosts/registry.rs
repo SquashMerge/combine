@@ -161,7 +161,7 @@ impl HostRegistry {
 mod tests {
     use std::path::PathBuf;
 
-    use combine_protocol::{AgentState, TermId};
+    use combine_protocol::{AgentState, ItemStatus, TermId};
 
     use super::super::config::StoreError;
     use super::super::failure::SshFailure;
@@ -537,5 +537,35 @@ mod tests {
         assert_eq!(registry.snapshot().hosts[0].host_id, Some(host_id(HOST_A)));
         registry.set_connection("mini", ConnectionState::Connected);
         assert_eq!(registry.snapshot().revision, DecimalU64(2));
+    }
+
+    #[test]
+    fn a_tracker_goes_to_the_host_it_names() {
+        let item = TrackerItem {
+            id: 7,
+            space: "/work".to_string(),
+            title: "Review it".to_string(),
+            status: ItemStatus::WaitingOnOperator,
+            detail: None,
+            links: Vec::new(),
+            owner: None,
+            written_ms: 1,
+            checked_ms: 1,
+            status_ms: 1,
+            done_by: None,
+            start: None,
+        };
+        let hosts = vec![host("a", Some(HOST_A)), host("b", Some(HOST_B))];
+        let mut registry = HostRegistry::new(config(None), hosts);
+        let ids = |registry: &HostRegistry| -> Vec<Vec<u64>> {
+            let hosts = registry.snapshot().hosts;
+            let ids = |host: &HostView| host.tracker.iter().map(|item| item.id.0).collect();
+            hosts.iter().map(ids).collect()
+        };
+        assert!(registry.replace_tracker(&host_id(HOST_B), vec![item.clone()]));
+        assert_eq!(ids(&registry), [vec![], vec![7]]);
+        assert!(!registry.replace_tracker(&host_id(HOST_B), vec![item]));
+        assert!(registry.replace_tracker(&host_id(HOST_B), Vec::new()));
+        assert_eq!(ids(&registry), [Vec::<u64>::new(), vec![]]);
     }
 }
