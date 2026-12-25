@@ -6331,6 +6331,39 @@ async fn branch_reviews_are_the_threads_of_the_branchs_open_pull_request() {
 }
 
 #[tokio::test]
+async fn branch_reviews_say_how_many_threads_there_are_when_not_all_were_loaded() {
+    let fixture = Fixture::new();
+    let loaded = vec![thread(1, "src/a.rs", 1, "Why?"), thread(2, "b", 1, "No.")];
+    let result = fixture
+        .branch_review(branch_pull("OPEN"), [threads_answer(130, loaded)])
+        .await;
+    let valid = result.valid();
+    assert_eq!(
+        valid.records[0]["threads"]["all"],
+        json!({"total": 130, "loaded": 2})
+    );
+    assert_eq!(valid.records[1]["threads"].get("all"), None);
+}
+
+#[tokio::test]
+async fn branch_reviews_name_gh_pr_status_when_its_answer_cant_be_used() {
+    let fixture = Fixture::new();
+    let elsewhere = "https://github.example.com/acme/space-repo/pull/42";
+    for current in [
+        json!({"number": 42, "url": elsewhere, "state": "OPEN"}),
+        json!({"number": 41, "url": PR_URL, "state": "OPEN"}),
+        json!({"number": 42, "url": 7, "state": "OPEN"}),
+        json!("open"),
+    ] {
+        let answer = gh_json("github-branch-pr", &json!({"currentBranch": current}));
+        let result = fixture.branch_review(answer, []).await;
+        let envelope = result.envelope();
+        assert_eq!(envelope["errors"][0]["source"], BRANCH_SOURCE, "{current}");
+        assert!(fixture.review_calls().is_empty(), "{current}");
+    }
+}
+
+#[tokio::test]
 async fn a_branch_without_an_open_pull_request_asks_for_no_threads() {
     let fixture = Fixture::new();
     let none = gh_json(

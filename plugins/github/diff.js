@@ -87,18 +87,27 @@ export default async function load(ctx) {
 // records for the files with threads, without their patches. `gh` finds the pull request. The
 // kind has no paging, so the result has no page.
 async function branchReview(ctx, started) {
-  let pull;
+  let status;
   try {
-    pull = object(await ctx.cli.run(BRANCH_SOURCE, {})).currentBranch ?? null;
+    status = await ctx.cli.run(BRANCH_SOURCE, {});
   } catch (error) {
     if (error?.name !== "SourceError" || error.code === "not_approved") throw error;
     const { code, message } = problemOf(error, "gh couldn't find the branch's pull request");
     return ok(TYPE, [], { errors: [{ source: BRANCH_SOURCE, code, message }] });
   }
+  let match;
   try {
+    const pull = object(status).currentBranch ?? null;
     if (pull === null || object(pull).state !== "OPEN") return ok(TYPE, []);
-    const match = PULL_URL.exec(string(pull.url));
+    match = PULL_URL.exec(string(pull.url));
     requireDiff(match !== null && asciiEquals(match[1], SITE) && SCOPE.test(match[2]));
+    requireDiff(pull.number === Number(match[3]));
+  } catch (error) {
+    if (!(error instanceof Malformed)) throw error;
+    const message = "gh pr status returned unusable data, or a pull request that isn't on github.com.";
+    return ok(TYPE, [], { errors: [{ source: BRANCH_SOURCE, code: "source_failed", message }] });
+  }
+  try {
     const connection = await reviewOf(ctx, match[2].toLowerCase(), match[3], started);
     const files = { records: [], sizes: [], paths: new Set(), moved: new Map(), first: 0, next: null };
     const result = ok(TYPE, withThreads(files, threadsOf(connection, () => {}), () => {}).records);
@@ -692,17 +701,25 @@ function withThreads(page, { threads, total }, inTime) {
     record.threads = threadsWithin(items, RECORD_BYTES - page.sizes[index], index ? undefined : all);
   });
   const extras = [];
+  // With no file of a patch to say it on, the first record of an absent one gives the whole count.
+  let unsaid = page.records.length === 0 ? all : undefined;
   for (const [path, items] of byPath) {
-    if (!page.paths.has(path)) extras.push((room) => (inTime(), absentFile(path, items, room)));
+    if (page.paths.has(path)) continue;
+    extras.push((room) => {
+      inTime();
+      const record = absentFile(path, items, room, unsaid);
+      if (record !== null) unsaid = undefined;
+      return record;
+    });
   }
   return fitted(page, extras);
 }
 
 // A file that isn't in the patch: no patch text, only the threads that fit. Null if none does.
-function absentFile(path, items, room) {
+function absentFile(path, items, room, all) {
   if (path === "" || path.includes("\0") || escapedLength(path) > 4096) return null;
   const record = { path, status: "Modified", binary: false, additions: 0, deletions: 0, patch: "", truncated: false };
-  record.threads = threadsWithin(items, room - compactBytes(record));
+  record.threads = threadsWithin(items, room - compactBytes(record), all);
   return record.threads.items.length === 0 ? null : record;
 }
 
