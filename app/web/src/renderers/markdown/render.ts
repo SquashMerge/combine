@@ -28,9 +28,9 @@ for (const scheme of ['ftp:', 'mailto:', '//']) md.linkify.add(scheme, null);
 // would hide where it goes.
 md.normalizeLinkText = (url) => url;
 
-export const renderMarkdown: Renderer = async (source) => {
+export const renderMarkdown: Renderer = async (source, maxBytes) => {
   try {
-    const refused = refuseOversizedSource(source);
+    const refused = refuseOversizedSource(source, maxBytes);
     if (refused) return refused;
     budget = highlightBudget();
     return {

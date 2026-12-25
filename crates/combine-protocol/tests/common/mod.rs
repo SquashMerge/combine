@@ -342,6 +342,7 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
                 request: RequestId(12),
                 space: s(SPACE),
                 panel: s("classes"),
+                from: None,
             }),
             control_frame(
                 r#"{"type":"get_panel","request":12,"space":"/Users/me/src/trellis","panel":"classes"}"#,
@@ -807,6 +808,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         }),
                         lifetime: PanelLifetime::Persistent,
                         plugin: None,
+                        file: None,
                     },
                     PanelSummary {
                         id: s("flow"),
@@ -824,6 +826,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         created_by: Some(CreatedBy::User),
                         lifetime: PanelLifetime::Scratch,
                         plugin: None,
+                        file: None,
                     },
                 ],
                 closed: vec![ClosedPanel {
@@ -888,6 +891,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     created_by: None,
                     lifetime: PanelLifetime::Scratch,
                     plugin: None,
+                    file: None,
                 }],
                 closed: vec![],
                 skipped: vec![SkippedPanel {
@@ -912,8 +916,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 state: PanelState::Validated,
                 error: None,
                 descriptor: None,
-                result: None,
-            }),
+                result: None, next: None }),
             control_frame(
                 r#"{"type":"panel","request":12,"space":"/Users/me/src/trellis","id":"classes","revision":7,"renderer":"mermaid","source":"classDiagram\n  Animal <|-- Duck\n","state":"validated","error":null,"descriptor":null,"result":null}"#,
             ),

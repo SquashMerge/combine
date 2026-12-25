@@ -476,6 +476,7 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         };
         expect_internal(
             written(DaemonMessage::Panel(big)),

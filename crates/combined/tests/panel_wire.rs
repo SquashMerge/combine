@@ -4,18 +4,19 @@
 use std::collections::BTreeMap;
 
 use combine_protocol::{
-    CreatedBy, DaemonMessage, ErrorCode, PanelError, PanelLifetime, PanelState, Panels, ParamType,
-    PluginAvailability, PluginScope, Renderer, RequestId, ScalarValue, SettingsState, SkippedPanel,
-    StringFormat, WireMessage,
+    CreatedBy, DaemonMessage, ErrorCode, FollowedFile, Panel, PanelError, PanelLifetime, PanelPart,
+    PanelState, Panels, ParamType, PluginAvailability, PluginScope, Renderer, RequestId,
+    ScalarValue, SettingsState, SkippedPanel, StringFormat, WireMessage,
 };
 use combined::core::{
-    closed_summary, panel_reply, panel_summary, panels_loading, panels_message, pin_answer,
-    space_plugins, ListedAvailability, ListedPlugin, ListedType, PanelApiError, PanelList,
-    PanelView, SettingsView, SpaceListing, CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE,
-    PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
+    closed_summary, panel_part, panel_reply, panel_summary, panels_loading, panels_message,
+    pin_answer, space_plugins, ListedAvailability, ListedPlugin, ListedType, PanelApiError,
+    PanelList, PanelView, SettingsView, SpaceListing, CLOSED_TRIMMED, PANELS_LOADING, PART_REFUSED,
+    PIN_UNDONE, PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
 };
 use combined::model::{
-    parse_plugin_manifest, Lifetime, PanelBody, Release, Scope, SpaceId, ViewPanelFile,
+    parse_plugin_manifest, FollowedPath, Lifetime, PanelBody, Release, Scope, SpaceId,
+    ViewPanelFile,
 };
 
 fn view(space: &SpaceId, id: &str, state: PanelState) -> PanelView {
@@ -39,6 +40,7 @@ fn view(space: &SpaceId, id: &str, state: PanelState) -> PanelView {
             column: None,
             snippet: None,
         }),
+        followed_problem: None,
         file_error: None,
         dropped: None,
         read_only: false,
@@ -735,5 +737,110 @@ fn a_message_that_cannot_be_framed_at_all_is_an_internal_error() {
             assert_eq!(error.request, Some(RequestId(9)));
         }
         other => panic!("not an error: {other:?}"),
+    }
+}
+
+#[test]
+fn a_file_panel_is_listed_as_markdown_with_its_file() {
+    let space = SpaceId("/work/app".to_owned());
+    let mut shown = view(&space, "p", PanelState::Validated);
+    shown.file.body = PanelBody::File(FollowedPath::parse("docs/plan.md").unwrap());
+    let file = |problem: Option<&str>| {
+        Some(Box::new(FollowedFile {
+            path: "docs/plan.md".to_owned(),
+            problem: problem.map(str::to_owned),
+        }))
+    };
+    let entry = panel_summary(&shown, None);
+    assert_eq!(
+        (entry.renderer, entry.state, entry.error, entry.plugin),
+        (Renderer::Markdown, PanelState::Validated, None, None)
+    );
+    assert_eq!(entry.file, file(None));
+
+    shown.followed_problem = shown.error.clone();
+    assert_eq!(panel_summary(&shown, None).file, file(Some("broken")));
+    let reply = panel_part(RequestId(1), &shown, "# plan", None).unwrap();
+    assert_eq!((reply.source.as_str(), reply.error), ("# plan", None));
+
+    // Without a text the panel's own error says why.
+    let mut failed = view(&space, "p", PanelState::Failed);
+    failed.file.body = shown.file.body.clone();
+    let entry = panel_summary(&failed, None);
+    assert_eq!(entry.error.unwrap().code, "bad");
+    assert_eq!(entry.file, file(None));
+    assert_eq!(closed_summary(&failed).renderer, Renderer::Markdown);
+    assert_eq!(
+        panel_summary(&view(&space, "p", PanelState::Validated), None).file,
+        None
+    );
+}
+
+/// A file panel with `text`, read part by part, each checked to fit a frame.
+fn parts(space: &SpaceId, id: &str, text: &str) -> Vec<Panel> {
+    let mut view = view(space, id, PanelState::Validated);
+    view.file.body = PanelBody::File(FollowedPath::parse("docs/plan.md").unwrap());
+    let mut parts: Vec<Panel> = Vec::new();
+    loop {
+        let from = parts.last().map(|part| PanelPart {
+            revision: view.revision,
+            offset: part.next.unwrap(),
+        });
+        let part = panel_part(RequestId(u64::MAX), &view, text, from).unwrap();
+        assert!(DaemonMessage::Panel(part.clone()).encode().is_ok());
+        assert_ne!(part.next, Some(0));
+        let last = part.next.is_none();
+        parts.push(part);
+        if last {
+            return parts;
+        }
+    }
+}
+
+#[test]
+fn a_file_panel_text_is_cut_into_parts_that_fit_a_frame() {
+    let space = SpaceId("/work/app".to_owned());
+    // Three-byte characters, so a cut by bytes alone would land inside one.
+    let wide = "\u{20ac}".repeat(2_097_152 / 3);
+    let plain = "a line of a plan with \"quotes\"\n".repeat(1_300_000 / 32);
+    // The most a part can cost: every byte escapes to six.
+    let controls = "\u{1}".repeat(2_097_152);
+    for (text, expected) in [(&wide, 3), (&plain, 2), (&controls, 13)] {
+        let parts = parts(&space, "p", text);
+        assert_eq!(parts.len(), expected);
+        let joined: String = parts.iter().map(|part| part.source.as_str()).collect();
+        assert!(joined == *text);
+    }
+    assert_eq!(parts(&space, "p", "").len(), 1);
+    // The longest names leave less room, and still some.
+    let deep = SpaceId(format!("/{}", "\u{1}".repeat(4_095)));
+    let joined: usize = parts(&deep, &worst_name(1), &controls)
+        .iter()
+        .map(|part| part.source.len())
+        .sum();
+    assert_eq!(joined, controls.len());
+}
+
+#[test]
+fn a_part_is_refused_or_starts_over_by_its_revision() {
+    let space = SpaceId("/work/app".to_owned());
+    let mut shown = view(&space, "p", PanelState::Validated);
+    shown.file.body = PanelBody::File(FollowedPath::parse("docs/plan.md").unwrap());
+    let part = |revision, offset| {
+        panel_part(
+            RequestId(1),
+            &shown,
+            "a\u{20ac}b",
+            Some(PanelPart { revision, offset }),
+        )
+        .map(|part| part.source)
+    };
+    assert_eq!(part(3, 1).as_deref(), Ok("\u{20ac}b"));
+    assert_eq!(part(3, 5).as_deref(), Ok(""));
+    assert_eq!(part(3, 2), Err(PART_REFUSED));
+    assert_eq!(part(3, 6), Err(PART_REFUSED));
+    assert_eq!(part(3, u32::MAX), Err(PART_REFUSED));
+    for offset in [0, 2, 6] {
+        assert_eq!(part(2, offset).as_deref(), Ok("a\u{20ac}b"));
     }
 }

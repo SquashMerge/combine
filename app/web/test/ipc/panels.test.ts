@@ -127,6 +127,165 @@ describe('createTauriPanelPort', () => {
     expect(invoke).toHaveBeenCalledWith('get_panel', { hostId: host, space: '/work', panel: 'notes' });
   });
 
+  describe('a file panel whose text comes in parts', () => {
+    type Part = { revision: string; source: string; next?: number };
+    const REV = '9007199254740993';
+
+    /** Answers each `get_panel` with the next of `parts`; a string is an error's message. */
+    function serve(parts: (Part | string | null)[]): void {
+      let request = 0;
+      invoke.mockImplementation(async () => {
+        const id = String(++request);
+        const part = parts.shift();
+        queueMicrotask(() => {
+          if (part === null || part === undefined) return;
+          emit(
+            typeof part === 'string'
+              ? { ...fixture.error, request: id, message: part }
+              : { ...fixture.panel, request: id, panel: { ...(fixture.panel['panel'] as object), id: 'plan', ...part } },
+          );
+        });
+        return id;
+      });
+    }
+    const asked = () => invoke.mock.calls.map(([, args]) => (args as { from?: unknown }).from);
+    const fetchPlan = () => createTauriPanelPort().fetchPanel(host, '/work', 'plan', false);
+
+    it('asks for one after another and returns the whole text', async () => {
+      serve([{ revision: REV, source: 'one ', next: 4 }, { revision: REV, source: 'two ', next: 8 }, { revision: REV, source: 'three' }]);
+      const content = await fetchPlan();
+      expect(content).toMatchObject({ revision: REV, source: 'one two three' });
+      expect(content).not.toHaveProperty('next');
+      expect(asked()).toEqual([undefined, { revision: REV, offset: 4 }, { revision: REV, offset: 8 }]);
+      const { getPanelPartInvoke } = JSON.parse(
+        readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
+      ) as { getPanelPartInvoke: { args: { from: object } } };
+      expect(Object.keys(getPanelPartInvoke.args)).toEqual(Object.keys(invoke.mock.calls[1]?.[1] as object));
+      expect(Object.keys(getPanelPartInvoke.args.from)).toEqual(['revision', 'offset']);
+    });
+
+    it('starts over when a save comes between two parts', async () => {
+      serve([{ revision: '7', source: 'old ', next: 4 }, { revision: '8', source: 'new ', next: 4 }, { revision: '8', source: 'text' }]);
+      await expect(fetchPlan()).resolves.toMatchObject({ revision: '8', source: 'new text' });
+      expect(asked()).toEqual([undefined, { revision: '7', offset: 4 }, { revision: '8', offset: 4 }]);
+    });
+
+    it('fails without a part of the text when the panel closes or the host goes', async () => {
+      serve([{ revision: '7', source: 'one ', next: 4 }, 'the panel was closed']);
+      await expect(fetchPlan()).rejects.toMatchObject({ message: 'the panel was closed' });
+      invoke.mockReset();
+      serve([{ revision: '7', source: 'one ', next: 4 }, null]);
+      const cut = fetchPlan();
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+      await new Promise((r) => setTimeout(r, 0));
+      emit(fixture.disconnected);
+      await expect(cut).rejects.toMatchObject({ message: 'The host disconnected.' });
+    });
+
+    it('refuses a next part that is no further on', async () => {
+      serve([{ revision: '7', source: 'one ', next: 4 }, { revision: '7', source: '', next: 4 }]);
+      await expect(fetchPlan()).rejects.toMatchObject({ message: 'The host sent an unexpected reply.' });
+    });
+
+    /** Requests answered by hand: the n-th request has the ID n. */
+    function byHand(): { asked: () => string[]; reply: (request: number, panel: string, part: Part) => void } {
+      let request = 0;
+      invoke.mockImplementation(async () => String(++request));
+      return {
+        asked: () =>
+          invoke.mock.calls.map(([, args]) => {
+            const { panel, from } = args as { panel: string; from?: { offset: number } };
+            return from === undefined ? panel : `${panel}+${from.offset}`;
+          }),
+        reply: (id, panel, part) =>
+          emit({ ...fixture.panel, request: String(id), panel: { ...(fixture.panel['panel'] as object), id: panel, ...part } }),
+      };
+    }
+    const settle = () => new Promise((r) => setTimeout(r, 10));
+
+    it('stops before its next part once a newer fetch waits, and takes one place meanwhile', async () => {
+      const { asked, reply } = byHand();
+      const port = createTauriPanelPort();
+      const fetch = (panel: string) => port.fetchPanel(host, '/work', panel, false);
+      const fetches = [fetch('plan')];
+      const ended = [fetches[0]?.catch((error: unknown) => error)];
+      await settle();
+      for (let n = 0; n < 4; n += 1) {
+        const newer = fetch('plan');
+        fetches.push(newer);
+        ended.push(newer.catch((error: unknown) => error));
+      }
+      const others = ['a', 'b', 'c'].map(fetch);
+      await settle();
+      expect(asked()).toEqual(['plan', 'a', 'b', 'c']);
+      reply(1, 'plan', { revision: '7', source: 'old ', next: 4 });
+      await settle();
+      expect(asked()).toEqual(['plan', 'a', 'b', 'c', 'plan']);
+      for (const end of ended.slice(0, 4)) expect(await end).toMatchObject({ code: 'superseded' });
+      reply(5, 'plan', { revision: '8', source: 'new ', next: 4 });
+      await settle();
+      expect(asked().at(-1)).toBe('plan+4');
+      reply(6, 'plan', { revision: '8', source: 'text' });
+      await expect(fetches[4]).resolves.toMatchObject({ source: 'new text' });
+      ['a', 'b', 'c'].forEach((panel, n) => reply(n + 2, panel, { revision: '1', source: panel }));
+      await expect(Promise.all(others)).resolves.toHaveLength(3);
+    });
+
+    it('stops before its next part once nobody wants it', async () => {
+      const { asked, reply } = byHand();
+      const controller = new AbortController();
+      const fetch = createTauriPanelPort().fetchPanel(host, '/work', 'plan', false, controller.signal);
+      const ended = fetch.catch((error: unknown) => error);
+      await settle();
+      controller.abort();
+      reply(1, 'plan', { revision: '7', source: 'one ', next: 4 });
+      expect(await ended).toMatchObject({ code: 'superseded' });
+      await settle();
+      expect(asked()).toEqual(['plan']);
+    });
+
+    it.each([
+      ['asks for no part after the 30 s', { revision: '7', source: 'one ', next: 4 }, 'No reply from the host within 30 s.'],
+      ["keeps the host's own error after the 30 s", 'the panel was closed', 'the panel was closed'],
+      ['says that the host disconnected after the 30 s', 'disconnect', 'The host disconnected.'],
+    ])('%s', async (_, answer, message) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      try {
+        // The answer comes while the first request is still being sent, which takes 31 s.
+        invoke.mockImplementation(async () => {
+          await new Promise((r) => setTimeout(r, 31_000));
+          if (answer === 'disconnect') emit(fixture.disconnected);
+          else if (typeof answer === 'string') emit({ ...fixture.error, request: '1', message: answer });
+          else emit({ ...fixture.panel, request: '1', panel: { ...(fixture.panel['panel'] as object), id: 'plan', ...answer } });
+          return '1';
+        });
+        const failed = fetchPlan().catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(100_000);
+        expect(await failed).toMatchObject({ message });
+        expect(invoke).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('gives all parts together 30 s', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      try {
+        serve([{ revision: '7', source: 'one ', next: 4 }, null]);
+        const inner = invoke.getMockImplementation();
+        invoke.mockImplementation(async (...args: unknown[]) => {
+          await new Promise((r) => setTimeout(r, 20_000));
+          return (inner as (...args: unknown[]) => Promise<string>)(...args);
+        });
+        const failed = fetchPlan().catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(5 + 20_000 + 20_000 + 1_000);
+        expect(await failed).toMatchObject({ message: 'No reply from the host within 30 s.' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it('rejects a fetch with the host error and with an invoke failure', async () => {
     invoke.mockImplementationOnce(async () => {
       queueMicrotask(() => emit(fixture.error));

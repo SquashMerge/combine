@@ -13,6 +13,8 @@ interface Place {
 
 /** The blocks of a drawing, by their content, and where its reader was. */
 interface Kept {
+  /** The project file the drawing was of, or null for a panel's own content. */
+  path: string | null;
   keys: readonly string[];
   place: Place;
   /** What the block at `place` says. */
@@ -104,6 +106,8 @@ function patch(wrapper: Element, before: readonly string[], next: readonly Eleme
  */
 export class MarkdownReader {
   private wrapper: Element | null = null;
+  /** The project file last drawn, or null for the panel's own content. */
+  private path: string | null = null;
   private topKeys: readonly string[] = [];
   private blocks: readonly Element[] = [];
   private keys: readonly string[] = [];
@@ -130,8 +134,16 @@ export class MarkdownReader {
     this.resized?.observe(scroller);
   }
 
-  /** Draws a rendered revision. One that isn't Markdown is only put in the page. */
-  draw(fragment: DocumentFragment): void {
+  /**
+   * Draws a rendered revision of the project file `path`, or of the panel's own content. One that
+   * isn't Markdown is only put in the page. Another file than the last one starts at its top.
+   */
+  draw(fragment: DocumentFragment, path: string | null = null): void {
+    if (path !== this.path) {
+      this.clear();
+      this.path = path;
+      this.scroller.scrollTop = 0;
+    }
     const next = fragment.firstElementChild;
     if (next === null || !next.classList.contains('combine-markdown')) {
       this.clear();
@@ -143,7 +155,8 @@ export class MarkdownReader {
     const nextBlocks = blocksOf(next);
     const keys = nextBlocks.map(keyOf);
     if (this.wrapper === null) {
-      const kept = spaces.get(spaceKey(this.hostId, this.space))?.get(this.panelId);
+      const left = spaces.get(spaceKey(this.hostId, this.space))?.get(this.panelId);
+      const kept = left?.path === path ? left : undefined;
       this.host.replaceChildren(fragment);
       this.wrapper = next;
       this.blocks = nextBlocks;
@@ -290,8 +303,8 @@ export class MarkdownReader {
   }
 
   private kept(): Kept | null {
-    const { keys, place } = this;
-    return place === null ? null : { keys, place, text: textOf(this.blocks[place.block] as Element) };
+    const { path, keys, place } = this;
+    return place === null ? null : { path, keys, place, text: textOf(this.blocks[place.block] as Element) };
   }
 
   private save(): void {

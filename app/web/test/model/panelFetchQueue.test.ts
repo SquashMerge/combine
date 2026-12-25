@@ -107,6 +107,40 @@ describe('PanelFetchQueue', () => {
     await expect(second).resolves.toBeDefined();
   });
 
+  it('with one per panel, a newer call waits, and tells the sent one to stop', async () => {
+    const sent: { panel: string; stopped: () => boolean; settle: () => void }[] = [];
+    const queue = new PanelFetchQueue<string>(
+      (_host, _space, panel, _arg, stopped) =>
+        new Promise((resolve) => sent.push({ panel, stopped, settle: () => resolve(panel) })),
+      2,
+      true,
+    );
+    const first = queue.fetch(A, '/w', 'p', false);
+    expect(sent[0]?.stopped()).toBe(false);
+    const second = queue.fetch(A, '/w', 'p', true);
+    void queue.fetch(A, '/w', 'q', false);
+    // The panel's newer call leaves the other place free for another panel.
+    expect(sent.map((s) => s.panel)).toEqual(['p', 'q']);
+    expect(sent.map((s) => s.stopped())).toEqual([true, false]);
+    sent[0]?.settle();
+    await expect(first).resolves.toBe('p');
+    expect(sent.map((s) => s.panel)).toEqual(['p', 'q', 'p']);
+    sent[2]?.settle();
+    await expect(second).resolves.toBe('p');
+  });
+
+  it('never sends a waiting call nobody wants any more', async () => {
+    const { sent, queue } = harness(1);
+    void queue.fetch(A, '/w', 'busy', false);
+    const controller = new AbortController();
+    const dropped = queue.fetch(A, '/w', 'p', true, undefined, controller.signal);
+    void queue.fetch(A, '/w', 'q', false);
+    controller.abort();
+    sent[0]?.resolve();
+    await expect(dropped).rejects.toMatchObject({ code: 'superseded' });
+    expect(sent.map((s) => s.panel)).toEqual(['busy', 'q']);
+  });
+
   it('a_disconnect_rejects_the_waiting_ones', async () => {
     const { sent, queue } = harness(1);
     const running = queue.fetch(A, '/w', 'p0', false);

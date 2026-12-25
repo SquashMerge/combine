@@ -8,15 +8,20 @@ use tokio::task::JoinError;
 
 use crate::core::{
     panel_file_bound, FileWrite, PanelEffect, PanelFolder, PanelRead, SaveEnd, SaveReport,
-    SaveTicket, DS_STORE, PANELS_DIR, PANEL_FILE, PANEL_LIST_MAX, SCRATCH_FILE, SCRATCH_LIST_MAX,
+    SaveTicket, DS_STORE, FOLLOWED_MAX_BYTES, PANELS_DIR, PANEL_FILE, PANEL_LIST_MAX, SCRATCH_FILE,
+    SCRATCH_LIST_MAX,
 };
-use crate::model::{ContentHash, SpaceId};
-use crate::ports::{DirListing, FileMark, FileStore, ScratchListing, ScratchStore, StoreError};
+use crate::model::{ContentHash, FollowedPath, SpaceId};
+use crate::ports::{
+    DirListing, FileMark, FileProblem, FileStore, FollowedText, ProjectFiles, ScratchListing,
+    ScratchStore, StoreError,
+};
 
 /// The stores the lane's effects use.
 pub(super) struct PanelIo {
     store: Arc<dyn FileStore>,
     scratch: Arc<dyn ScratchStore>,
+    files: Arc<dyn ProjectFiles>,
 }
 
 /// What one effect found, for the store's `apply_*` call.
@@ -33,6 +38,12 @@ pub(super) enum LaneOutcome {
         file: &'static str,
         read: PanelRead,
     },
+    Followed {
+        space: SpaceId,
+        panel: String,
+        path: FollowedPath,
+        read: Result<FollowedText, FileProblem>,
+    },
     Saved {
         ticket: SaveTicket,
         report: SaveReport,
@@ -44,8 +55,22 @@ pub(super) enum LaneOutcome {
 }
 
 impl PanelIo {
-    pub(super) fn new(store: Arc<dyn FileStore>, scratch: Arc<dyn ScratchStore>) -> PanelIo {
-        PanelIo { store, scratch }
+    pub(super) fn new(
+        store: Arc<dyn FileStore>,
+        scratch: Arc<dyn ScratchStore>,
+        files: Arc<dyn ProjectFiles>,
+    ) -> PanelIo {
+        PanelIo {
+            store,
+            scratch,
+            files,
+        }
+    }
+
+    /// Sets which project files of `space` are checked for changes ([`ProjectFiles::follow`]).
+    /// It does no file work, so it runs on the server loop.
+    pub(super) fn follow(&self, space: &SpaceId, paths: &[FollowedPath]) {
+        self.files.follow(space, paths);
     }
 
     /// Tells the store which panel folders of `space` the daemon serves
@@ -55,8 +80,8 @@ impl PanelIo {
     }
 
     /// Starts `effect` on a blocking thread, which drives the store's futures to the end. For
-    /// `ListWorkspace`, `ListScratch`, `Read`, `Save` and `Delete` only: the server runs `Watch`,
-    /// `Check` and `Log` itself.
+    /// `ListWorkspace`, `ListScratch`, `Read`, `ReadFollowed`, `Save` and `Delete` only: the
+    /// server runs `Watch`, `Check` and `Log` itself.
     ///
     /// It must be called inside the server's runtime.
     pub(super) fn start(
@@ -65,7 +90,8 @@ impl PanelIo {
     ) -> BoxFuture<'static, Result<LaneOutcome, JoinError>> {
         let store = Arc::clone(&self.store);
         let scratch = Arc::clone(&self.scratch);
-        let work = async move { run(&*store, &*scratch, effect).await };
+        let files = Arc::clone(&self.files);
+        let work = async move { run(&*store, &*scratch, &*files, effect).await };
         let handle = tokio::runtime::Handle::current();
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
     }
@@ -74,6 +100,7 @@ impl PanelIo {
 async fn run(
     store: &dyn FileStore,
     scratch: &dyn ScratchStore,
+    project_files: &dyn ProjectFiles,
     effect: PanelEffect,
 ) -> LaneOutcome {
     match effect {
@@ -97,6 +124,15 @@ async fn run(
                 at,
                 file,
                 read: PanelRead::from(read),
+            }
+        }
+        PanelEffect::ReadFollowed { space, panel, path } => {
+            let read = project_files.read(&space, &path, FOLLOWED_MAX_BYTES);
+            LaneOutcome::Followed {
+                space,
+                panel,
+                path,
+                read,
             }
         }
         PanelEffect::Save { ticket, at, files } => LaneOutcome::Saved {

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use combine_protocol::{
     detail_handle_parts, DetailModalState, DetailOutcome, DetailRowSelected,
-    DetailRowSelectedOutcome, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
+    DetailRowSelectedOutcome, PanelPart, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
     SetSelection, DETAIL_HANDLE_PREFIX,
 };
 use combine_protocol::{
@@ -53,7 +53,7 @@ use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
     execution_manifest_reply, finish_run, has_tile, layout_snapshot, loader_events, merge_listened,
-    ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
+    ops_from_wire, panel_error_code, panel_folder_refusal, panel_part, panel_reply, panel_result,
     panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
     render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
     ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
@@ -79,14 +79,14 @@ use crate::mcp_server::{
     id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan, RespondError,
 };
 use crate::model::{
-    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, HostSettings,
-    LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId,
-    TermEvent, TermInfo, TileId,
+    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, FollowedPath,
+    HostSettings, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile,
+    SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     space_management_refused, AgentInbox, BackendResult, CallerIdentity, DiagramCheck,
-    DiagramCheckError, DiagramVerdict, FileChange, FileMark, HostDirectories, HostTrust,
-    HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
+    DiagramCheckError, DiagramVerdict, FileChange, FileMark, FollowedChange, HostDirectories,
+    HostTrust, HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
     LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
     LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, Monotonic, ReadHostDirectory, RunFence,
     ScheduledLoaderRequest, ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof,
@@ -539,6 +539,7 @@ enum PanelOut {
         request: RequestId,
         space: SpaceId,
         panel: String,
+        from: Option<PanelPart>,
     },
     /// Answered from the scheduler when it is flushed.
     Manifest(ManifestRequest),
@@ -1320,6 +1321,8 @@ enum Wake {
     Driver,
     Watch(Option<TermEvent>),
     File(Option<FileChange>),
+    /// A project file a panel follows may have changed.
+    Followed(Option<FollowedChange>),
     Flush,
     Layout,
     StatusPush,
@@ -1475,6 +1478,7 @@ struct CheckDone {
 /// Panel work that arrived while the lane was busy, applied in arrival order once it is idle.
 enum Deferred {
     Change(SpaceId, String),
+    Followed(FollowedChange),
     /// The space's panels are read again at once: nothing watched them for a while.
     Reread(SpaceId),
     Check(CheckDone),
@@ -1757,6 +1761,11 @@ struct Server {
     /// The workspace panels the file store was last told each space serves
     /// ([`PanelIo::served_panels`]).
     served_told: BTreeMap<SpaceId, Vec<String>>,
+    /// The project files each space was last said to follow ([`PanelIo::follow`]); a space that
+    /// follows none isn't here.
+    follow_told: BTreeMap<SpaceId, Vec<FollowedPath>>,
+    /// The changes of the followed files.
+    followed: Option<BoxStream<'static, FollowedChange>>,
     /// The panel file effect running on a blocking thread, if any.
     panel_running: Option<BoxFuture<'static, Result<LaneOutcome, JoinError>>>,
     /// Effects taken from the panel store and not started yet.
@@ -1873,6 +1882,7 @@ pub async fn serve_watched(
         diagram_check,
         wall_clock,
         scratch,
+        project_files,
         panel_timing,
         panel_calls,
         caller_identity,
@@ -2021,8 +2031,10 @@ pub async fn serve_watched(
         setup_work: None,
         setup_queue: VecDeque::new(),
         panel_watch: None,
-        panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch),
+        followed: Some(project_files.changes()),
+        panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch, project_files),
         served_told: BTreeMap::new(),
+        follow_told: BTreeMap::new(),
         panel_running: None,
         panel_queue: VecDeque::new(),
         panel_deferred: VecDeque::new(),
@@ -3386,6 +3398,7 @@ impl Server {
                 () = std::future::poll_fn(|cx| self.driver.poll_event(cx, clock.now())) => Wake::Driver,
                 item = next_item(&mut self.watch), if self.watch.is_some() => Wake::Watch(item),
                 item = next_item(&mut self.changes), if self.changes.is_some() => Wake::File(item),
+                item = next_item(&mut self.followed), if self.followed.is_some() => Wake::Followed(item),
                 () = &mut self.flush_timer, if self.flush_armed => Wake::Flush,
                 () = &mut self.layout_timer, if self.layout_armed => Wake::Layout,
                 () = &mut self.status_timer, if self.status_armed => Wake::StatusPush,
@@ -3459,6 +3472,8 @@ impl Server {
                 }
                 Wake::File(Some(change)) => self.file_changed(change),
                 Wake::File(None) => self.changes = None,
+                Wake::Followed(Some(change)) => self.followed_changed(change),
+                Wake::Followed(None) => self.followed = None,
                 Wake::Layout => {
                     self.layout_armed = false;
                     self.layouts.tick(self.clock.now());
@@ -4679,6 +4694,7 @@ impl Server {
                 request: get.request,
                 space: SpaceId(get.space),
                 panel: get.panel,
+                from: get.from,
             },
         };
         self.queue_panel_out(conn, item);
@@ -6144,6 +6160,7 @@ impl Server {
                 .filter_map(McpLink::folder)
                 .cloned(),
         );
+        let rested = self.watch_pause.paused().clone();
         let changes = self.watch_pause.update(
             self.ever_watched.iter().chain(self.unwatched.keys()),
             &used,
@@ -6175,6 +6192,15 @@ impl Server {
             }
             self.change_panels(Deferred::Reread(space.clone()));
             self.queue_watch(space);
+        }
+        // A resting space follows no files, and one that is back follows its panels' again: each
+        // file is then read once, so an edit made meanwhile shows.
+        let turned: Vec<SpaceId> = rested
+            .symmetric_difference(self.watch_pause.paused())
+            .cloned()
+            .collect();
+        for space in turned {
+            self.tell_followed(&space);
         }
         self.start_watch_setup();
         resumed
@@ -7216,9 +7242,13 @@ impl Server {
                 return;
             }
             PanelCall::Placed { space, id, reply } => {
-                let placed =
-                    PanelId::new(id).is_ok_and(|panel| self.layouts.is_placed(&space, &panel));
-                drop(reply.send(Ok(placed)));
+                let answer =
+                    match self.layouts.open(&space, now) {
+                        Err(LayoutUnread::Loading) => Err(PanelApiError::LayoutLoading),
+                        Ok(_) | Err(LayoutUnread::Unusable(_)) => Ok(PanelId::new(id)
+                            .is_ok_and(|panel| self.layouts.is_placed(&space, &panel))),
+                    };
+                drop(reply.send(answer));
                 return;
             }
             PanelCall::Pin { space, id, reply } => {
@@ -7449,12 +7479,13 @@ impl Server {
                     }
                 }
             }
-            PanelBody::Plugin(_) | PanelBody::Static(_) => None,
+            PanelBody::Plugin(_) | PanelBody::Static(_) | PanelBody::File(_) => None,
         };
         let selections = &self.selections;
         let scheduler = &self.scheduler;
         let layouts = &mut self.layouts;
         let placement = create.placement.clone();
+        let placement_asked = create.placement.clone();
         let result = self.panels.create_guarded(
             &space,
             create,
@@ -7485,6 +7516,14 @@ impl Server {
                     );
                 }
                 self.removals.push((space, outcome.view.id.clone()));
+            } else if outcome.same_file {
+                // The file has a panel already. It goes where this call asks, not where its
+                // own `placement` says, and stays in the tile it is in.
+                let mut view = outcome.view.clone();
+                view.file.placement = placement_asked;
+                if !needs_placement || view.file.placement.is_some() {
+                    self.place(&space, &view, needs_placement, now);
+                }
             }
         }
         PanelAnswer::View(reply, result.map(|outcome| outcome.view))
@@ -7925,6 +7964,15 @@ impl Server {
                     }
                 }
             }
+            LaneOutcome::Followed {
+                space,
+                panel,
+                path,
+                read,
+            } => {
+                self.panels
+                    .apply_followed(&space, &panel, &path, read, now, self.driver.core_mut())
+            }
             LaneOutcome::Saved { ticket, report } => self.panels.apply_saved(ticket, report, now),
             LaneOutcome::Deleted { ticket, report } => {
                 self.panels.apply_deleted(ticket, report, now)
@@ -7936,6 +7984,17 @@ impl Server {
     /// idle, and when it is next idle otherwise.
     fn panel_change(&mut self, space: SpaceId, path: String) {
         self.change_panels(Deferred::Change(space, path));
+    }
+
+    /// A file that panels follow may have changed. It is only noted, now or once the lane is
+    /// idle: the store reads it once the changes settle.
+    fn followed_changed(&mut self, change: FollowedChange) {
+        let item = Deferred::Followed(change);
+        if self.panel_lane_idle() {
+            self.apply_deferred(item);
+        } else {
+            self.panel_deferred.push_back(item);
+        }
     }
 
     /// Applies `item`, a [`Deferred::Change`] or [`Deferred::Reread`], now or once the lane is
@@ -7968,6 +8027,10 @@ impl Server {
                 let now = server.clock.now();
                 server.panels.apply_change(&space, &path, now);
             }),
+            Deferred::Followed(change) => {
+                self.panels
+                    .apply_followed_change(&change.space, &change.path, self.clock.now())
+            }
             Deferred::Reread(space) => self.panel_turn(|server| {
                 let now = server.clock.now();
                 server.panels.reread(&space, now);
@@ -8021,6 +8084,7 @@ impl Server {
             changed.insert(space);
         }
         for space in changed {
+            self.tell_followed(&space);
             self.tell_served_panels(space);
         }
     }
@@ -8032,6 +8096,28 @@ impl Server {
         if self.served_told.get(&space) != Some(&ids) {
             self.panel_io.served_panels(&space, &ids);
             self.served_told.insert(space, ids);
+        }
+    }
+
+    /// Sets which project files of `space` are checked for changes, when that differs from what
+    /// was last set: those its live panels follow, and none while the space rests. The store then
+    /// reads none of them either.
+    fn tell_followed(&mut self, space: &SpaceId) {
+        let rests = self.watch_pause.paused().contains(space);
+        self.panels.rest_followed(space, rests);
+        let files = if rests {
+            Vec::new()
+        } else {
+            self.panels.followed_files(space)
+        };
+        if self.follow_told.get(space).map_or(&[][..], Vec::as_slice) == files {
+            return;
+        }
+        self.panel_io.follow(space, &files);
+        if files.is_empty() {
+            self.follow_told.remove(space);
+        } else {
+            self.follow_told.insert(space.clone(), files);
         }
     }
 
@@ -8539,11 +8625,9 @@ impl Server {
                         request,
                         space,
                         panel,
+                        from,
                     } => match self.panels.get(&space, &panel) {
-                        Ok((view, source)) => match panel_reply(request, &view, source) {
-                            Some(reply) => DaemonMessage::Panel(reply),
-                            None => DaemonMessage::Error(plugin_panel_get(request, &panel)),
-                        },
+                        Ok((view, source)) => panel_answer(request, &view, source, from),
                         Err(error) => DaemonMessage::Error(ErrorMessage {
                             code: panel_error_code(&error),
                             message: error.to_string(),
@@ -8748,6 +8832,25 @@ impl Server {
     }
 }
 
+/// The answer to a `get_panel` of a panel the space has.
+fn panel_answer(
+    request: RequestId,
+    view: &PanelView,
+    source: &str,
+    from: Option<PanelPart>,
+) -> DaemonMessage {
+    if matches!(view.file.body, PanelBody::File(_)) {
+        return match panel_part(request, view, source, from) {
+            Ok(part) => DaemonMessage::Panel(part),
+            Err(why) => DaemonMessage::Error(invalid_request(request, why.to_owned())),
+        };
+    }
+    match panel_reply(request, view, source) {
+        Some(reply) => DaemonMessage::Panel(reply),
+        None => DaemonMessage::Error(plugin_panel_get(request, &view.id)),
+    }
+}
+
 /// The error for a `get_panel` naming a plugin panel: its result is fetched with
 /// `get_panel_result`.
 fn plugin_panel_get(request: RequestId, panel: &str) -> ErrorMessage {
@@ -8795,7 +8898,9 @@ fn plugin_target(
     }
     match view.file.body {
         PanelBody::Plugin(_) => Ok(view.revision),
-        PanelBody::Static(_) => Err((ErrorCode::InvalidRequest, static_text())),
+        PanelBody::Static(_) | PanelBody::File(_) => {
+            Err((ErrorCode::InvalidRequest, static_text()))
+        }
     }
 }
 
@@ -14842,6 +14947,7 @@ mod tests {
                     request: RequestId(request),
                     space: space.clone(),
                     panel: "issues".to_owned(),
+                    from: None,
                 })
             };
             let position = |batch: &[DaemonMessage], request| {
@@ -14965,6 +15071,7 @@ mod tests {
                     request: RequestId(request),
                     space: space.clone(),
                     panel: "issues".to_owned(),
+                    from: None,
                 })
             };
             rig.server.handle_event(ConnEvent::Message(owner, get(23)));

@@ -126,11 +126,12 @@ pub use names::{
 };
 pub use ownership::{OwnershipChange, TerminalOwnership};
 pub use panel_file::{
-    clip_text, content_file, created_by_refusal, encode_scratch_meta, encode_view_panel,
-    panel_file_bound, panel_reply_len, parse_scratch_meta, parse_view_panel, valid_idempotency_key,
-    valid_placement, valid_slot, valid_title, ScratchMeta, CONTENT_READ_MAX_BYTES, DS_STORE,
-    IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE, MERMAID_FILE, PANEL_ERROR_TEXT_MAX, RECORDS_FILE,
-    SCRATCH_FILE, SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
+    clip_text, content_file, content_name, created_by_refusal, encode_scratch_meta,
+    encode_view_panel, followed_path, panel_file_bound, panel_reply_len, parse_scratch_meta,
+    parse_view_panel, valid_idempotency_key, valid_placement, valid_slot, valid_title, ScratchMeta,
+    CONTENT_READ_MAX_BYTES, DS_STORE, FOLLOWED_MAX_BYTES, IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE,
+    MERMAID_FILE, PANEL_ERROR_TEXT_MAX, RECORDS_FILE, SCRATCH_FILE, SCRATCH_FILE_MAX_BYTES,
+    SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use panel_store::{
     CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, PanelApiError, PanelCreate,
@@ -139,10 +140,11 @@ pub use panel_store::{
     MAX_CHECKS_IN_FLIGHT, REMOVED_IDS_MAX, SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
 };
 pub use panel_wire::{
-    closed_summary, events_type_listing, execution_manifest_reply, panel_error_code, panel_reply,
-    panel_result, panel_summary, panels_loading, panels_message, panels_message_with_settings,
-    pin_answer, space_plugins, CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE, PLUGINS_TRIMMED_REASON,
-    PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
+    closed_summary, events_type_listing, execution_manifest_reply, panel_error_code, panel_part,
+    panel_reply, panel_result, panel_summary, panels_loading, panels_message,
+    panels_message_with_settings, pin_answer, space_plugins, CLOSED_TRIMMED, PANELS_LOADING,
+    PART_REFUSED, PIN_UNDONE, PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED,
+    TRIMMED_REASON,
 };
 pub use panels::{
     normalize_cwd, panel_folder_refusal, parse_terminal_panel, shell_spec, template_info,

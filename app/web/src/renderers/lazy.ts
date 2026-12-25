@@ -21,6 +21,7 @@ const NOT_AVAILABLE: Record<RendererName, string> = {
 export async function renderSource(
   renderer: RendererName,
   source: string,
+  maxBytes?: number,
 ): Promise<RenderOutcome> {
   if (renderer === 'records') return failure(RECORDS_THROUGH_DATA_PANEL);
   let render: Renderer;
@@ -33,7 +34,7 @@ export async function renderSource(
     return failure(NOT_AVAILABLE[renderer]);
   }
   try {
-    return await render(source);
+    return await render(source, maxBytes);
   } catch (e) {
     return failureFrom(e);
   }

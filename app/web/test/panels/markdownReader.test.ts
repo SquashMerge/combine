@@ -55,10 +55,10 @@ function mount(panel = 'p'): MarkdownReader {
   return reader;
 }
 
-async function draw(reader: MarkdownReader, source: string | string[]): Promise<void> {
+async function draw(reader: MarkdownReader, source: string | string[], path?: string): Promise<void> {
   const outcome = await renderMarkdown(typeof source === 'string' ? source : source.join('\n\n'));
   if (!outcome.ok) throw new Error(outcome.error.message);
-  reader.draw(outcome.fragment);
+  reader.draw(outcome.fragment, path);
 }
 
 const scroll = (to: number, event = true) => {
@@ -437,6 +437,35 @@ describe('a panel shown again', () => {
     reader.clear();
     scroller.dispatchEvent(new Event('scroll'));
     await draw(reader, lines(1, 20));
+    expect(at('line 6')).toBe(0);
+  });
+
+  it('starts another file at its top, also after the panel was away', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20), 'a.md');
+    scroll(100);
+    reader.clear();
+    await draw(reader, [...lines(1, 19), 'another'], 'b.md');
+    expect(scroller.scrollTop).toBe(0);
+    expect(marked()).toEqual([]);
+
+    scroll(100);
+    await draw(mount(), lines(1, 20), 'c.md');
+    expect(scroller.scrollTop).toBe(0);
+    scroll(100);
+    // The panel's own content is another document than any file.
+    await draw(mount(), lines(1, 20));
+    expect(scroller.scrollTop).toBe(0);
+  });
+
+  it('keeps the place in the same file, whatever was in between', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20), 'a.md');
+    scroll(100);
+    reader.clear();
+    await draw(reader, lines(1, 20), 'a.md');
+    expect(at('line 6')).toBe(0);
+    await draw(mount(), lines(1, 20), 'a.md');
     expect(at('line 6')).toBe(0);
   });
 

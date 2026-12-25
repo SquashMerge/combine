@@ -21,7 +21,9 @@ use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{
     LayoutTiming, PanelCreate, PanelTiming, PanelUpdate, LAYOUT_FILE, SCRATCH_TTL_MS, WATCH_GRACE,
 };
-use combined::model::{AgentState, AgentStatus, BusEvent, Scope, SpaceId, TermGroup};
+use combined::model::{
+    AgentState, AgentStatus, BusEvent, FollowedPath, PanelBody, Scope, SpaceId, TermGroup,
+};
 use combined::ports::StoreError;
 use combined::rpc::ServeOptions;
 use combined::testing::{
@@ -303,6 +305,64 @@ impl Rig {
 }
 
 // ---- when a space rests
+
+#[test]
+fn a_resting_space_follows_no_file_and_shows_it_as_it_is_when_used_again() {
+    let rig = rig();
+    let plan = Path::new(&rig.home.0).join("plan.md");
+    std::fs::write(&plan, "one").unwrap();
+    let file = FollowedPath::parse("plan.md").unwrap();
+    rig.server
+        .panels
+        .create(
+            &rig.home,
+            PanelCreate {
+                body: PanelBody::File(file),
+                ..named("plan", markdown(""))
+            },
+        )
+        .unwrap();
+    rig.wait_source("plan", "one");
+    rig.rest();
+    std::fs::write(&plan, "while it rests").unwrap();
+    // Longer than two checks of the followed files.
+    std::thread::sleep(Duration::from_millis(1_300));
+    assert_eq!(rig.source("plan"), "one");
+    rig.come_back();
+    rig.wait_source("plan", "while it rests");
+    std::fs::write(&plan, "used again").unwrap();
+    rig.wait_source("plan", "used again");
+}
+
+#[test]
+fn a_resting_space_does_not_try_an_unreadable_file_again() {
+    let rig = rig();
+    let plan = Path::new(&rig.home.0).join("plan.md");
+    let elsewhere = rig.away.join("plan.md");
+    std::fs::write(&elsewhere, "outside").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &plan).unwrap();
+    rig.server
+        .panels
+        .create(
+            &rig.home,
+            PanelCreate {
+                body: PanelBody::File(FollowedPath::parse("plan.md").unwrap()),
+                ..named("plan", markdown(""))
+            },
+        )
+        .unwrap();
+    let state = || rig.server.panels.get(&rig.home, "plan").unwrap().0.state;
+    assert!(wait_until(ANSWER_WAIT, || state() == PanelState::Failed));
+    rig.rest();
+    // A read asked for just before the rest may still be out.
+    std::thread::sleep(QUIET);
+    std::fs::remove_file(&plan).unwrap();
+    std::fs::write(&plan, "in the project").unwrap();
+    std::thread::sleep(Duration::from_millis(10 * TEST_TIMING.retry_ms));
+    assert_eq!(state(), PanelState::Failed);
+    rig.come_back();
+    rig.wait_source("plan", "in the project");
+}
 
 #[test]
 fn a_space_left_behind_is_unwatched_once_after_ten_minutes() {

@@ -330,7 +330,7 @@ Register `combine mcp` per project (never user-global) as shown in [install.md](
 
 | Group | Tools | What agents can do |
 | --- | --- | --- |
-| **Panels** | `show_diagram`, `create_panel`, `update_panel`, `panel_status`, `list_panels`, `list_tiles`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, pop up scratch records tables/logs/charts, find the tile you named, place or refresh plugin panels, and remove panels |
+| **Panels** | `show_diagram`, `create_panel`, `show_file`, `update_panel`, `panel_status`, `list_panels`, `list_tiles`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, show a Markdown file of the project and follow its saves, pop up scratch records tables/logs/charts, find the tile you named, place or refresh plugin panels, and remove panels |
 | **Requests** | `respond` | Answer the requests you write on a panel, which reach the agent as a `[combine request]` prompt |
 | **Loaders & sources** | `run_loader`, `list_sources` | Test a loader in the sandbox against approved CLI sources and inspect which CLI and MCP sources exist on the host |
 | **Kinds** | `list_kinds`, `get_kind` | Discover built-in and installed kinds available in the space and read their definitions |

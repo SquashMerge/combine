@@ -11,11 +11,14 @@ import {
   isRelatedSelectionKey,
   type DetailView,
   type ExecutionManifest,
+  noReply,
   PAGE_REQUEST_TIMEOUT_MS,
   PANEL_FETCH_TIMEOUT_MS,
+  PANEL_FETCHES_IN_FLIGHT,
   PanelRequestError,
   PanelFetchQueue,
   PanelReplies,
+  type PanelContent,
   type PanelEmitOutcome,
   type PanelEmitReply,
   type PanelRefreshOutcome,
@@ -24,6 +27,7 @@ import {
   type PanelResultContent,
   type PanelsEvent,
   type ScalarValue,
+  superseded,
   parseDetailEvent,
   parsePanelEmitReply,
   parsePanelRefreshReply,
@@ -96,18 +100,41 @@ export function createTauriPanelPort(): PanelPort {
   const retiredDrawSessions = new Map<string, DecimalU64>();
   const detailOwners = new Map<string, DetailReceiver>();
 
-  const queue = new PanelFetchQueue(async (hostId, space, panel) => {
-    await ensureListening();
-    const started = generation(hostId);
-    let id;
-    try {
-      id = parseDecimalU64(await invoke(GET_PANEL_COMMAND, { hostId, space, panel }));
-    } catch (error) {
-      throw new PanelRequestError(null, failureText(error));
-    }
-    if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
-    return replies.wait(hostId, id);
-  });
+  // A file panel's text comes in parts, one after another within the fetch's one place in the
+  // queue and its one time limit. A part of another revision is that revision's first: start over.
+  const queue = new PanelFetchQueue<PanelContent>(
+    async (hostId, space, panel, _, stopped) => {
+      await ensureListening();
+      const started = generation(hostId);
+      const deadline = performance.now() + PANEL_FETCH_TIMEOUT_MS;
+      let source = '';
+      let from: { revision: DecimalU64; offset: number } | null = null;
+      for (;;) {
+        if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+        if (from !== null && stopped()) throw superseded();
+        if (performance.now() >= deadline) throw noReply(PANEL_FETCH_TIMEOUT_MS);
+        let id;
+        try {
+          id = parseDecimalU64(
+            await invoke(GET_PANEL_COMMAND, { hostId, space, panel, ...(from === null ? {} : { from }) }),
+          );
+        } catch (error) {
+          throw new PanelRequestError(null, failureText(error));
+        }
+        if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+        const left = Math.max(0, deadline - performance.now());
+        const { next, ...part }: PanelContent = await replies.wait(hostId, id, left, PANEL_FETCH_TIMEOUT_MS);
+        const continues: boolean = from !== null && part.revision === from.revision;
+        const offset: number = continues && from !== null ? from.offset : 0;
+        source = continues ? source + part.source : part.source;
+        if (next === undefined) return { ...part, source };
+        if (next <= offset) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+        from = { revision: part.revision, offset: next };
+      }
+    },
+    PANEL_FETCHES_IN_FLIGHT,
+    true,
+  );
 
   const resultQueue = new PanelFetchQueue<PanelResultContent, DecimalU64>(
     async (hostId, space, panel, resultId) => {
@@ -323,7 +350,8 @@ export function createTauriPanelPort(): PanelPort {
         listeners.delete(listener);
       };
     },
-    fetchPanel: (hostId, space, panel, urgent) => queue.fetch(hostId, space, panel, urgent),
+    fetchPanel: (hostId, space, panel, urgent, signal) =>
+      queue.fetch(hostId, space, panel, urgent, undefined, signal),
     fetchResult: (hostId, space, panel, resultId, urgent) =>
       resultQueue.fetch(hostId, space, panel, urgent, resultId),
     async fetchKind(hostId, hash) {

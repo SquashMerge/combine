@@ -305,7 +305,7 @@ impl Rig {
 }
 
 fn link_of(panel: &PanelSummary) -> Option<PluginTarget> {
-    panel.plugin.as_ref()?.source_approval.clone()
+    panel.plugin.as_ref()?.source_approval.as_deref().cloned()
 }
 
 fn error_of(panel: &PanelSummary) -> (&str, &str) {
@@ -858,7 +858,10 @@ fn a_detail_view_names_its_plugin() {
         manifest_hash: untrusted.plugin.manifest_hash.unwrap(),
     }));
     let failed = view_of(&rig.client, |view| view.state == PanelState::Failed);
-    assert_eq!(failed.plugin.source_approval, host_jira());
+    assert_eq!(
+        failed.plugin.source_approval.as_deref().cloned(),
+        host_jira()
+    );
     // Once the view with its link is sent, the server owes nothing more.
     settle(&rig.server);
 

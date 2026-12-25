@@ -291,6 +291,7 @@ fn panel_render_and_layout_events_are_appended() {
             request: RequestId(900),
             space: space.0.clone(),
             panel: "a/b".to_owned(),
+            from: None,
         }));
         match client.recv() {
             DaemonMessage::Error(error) => assert_eq!(error.code, ErrorCode::InvalidRequest),

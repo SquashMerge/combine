@@ -42,7 +42,7 @@ pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
     CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, EventPayload, Focus,
     GetExecutionManifest, GetKind, GetPanel, GetPanelResult, Hello, ImageData, ImageFormat, Input,
-    ListTemplates, McpOpen, MutateLayout, PanelRefreshProvenance, PasteImage, PinPanel,
+    ListTemplates, McpOpen, MutateLayout, PanelPart, PanelRefreshProvenance, PasteImage, PinPanel,
     RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh,
     Resize, Resume, SaveSetting, SelectionJson, SelectionReason, SendPrompt, SetDisplay,
     SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
@@ -84,8 +84,8 @@ pub use layout::{
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
 pub use panels::{detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX};
 pub use panels::{
-    ClosedPanel, CreatedBy, PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelState,
-    PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
+    ClosedPanel, CreatedBy, FollowedFile, PanelError, PanelKind, PanelLifetime, PanelRefresh,
+    PanelState, PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
 };
 pub use plugin_management::{
     CopyFix, CopyState, FileChange, InstallAction, InstalledPlugin, KeptSources,

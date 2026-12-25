@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import contract from '../fixtures/ipc-contract.json';
 import refreshFixture from '../fixtures/refresh-event.json';
 import type { DecimalU64 } from '../../src/model/ids';
 import {
@@ -55,6 +56,21 @@ function list(panels: PanelSummary[], skipped: PanelList['skipped'] = []): Panel
 }
 
 describe('parsePanelsChanged', () => {
+  it('reads the project file a panel shows, and why its text may be old', () => {
+    const { list, ...event } = fixture.plugins as { list: object };
+    const parse = (panels: unknown[]) => {
+      const parsed = parsePanelsChanged({ ...event, list: { ...list, panels } });
+      return parsed.kind === 'list' ? parsed.list.panels : [];
+    };
+    expect(parse(contract.filePanels)).toEqual(contract.filePanels);
+    const { file, ...plain } = contract.filePanels[0]!;
+    expect(file).toEqual({ path: 'docs/plan.md' });
+    expect(parse([plain])[0]).not.toHaveProperty('file');
+    for (const bad of [null, 'docs/plan.md', {}, { path: 7 }, { path: 'a.md', problem: null }]) {
+      expect(() => parse([{ ...plain, file: bad }])).toThrow('file');
+    }
+  });
+
   it('parses_a_plugin_panel_and_its_announcement', () => {
     const pushed = parsePanelsChanged(fixture.plugins);
     if (pushed.kind !== 'list') throw new Error('a list');

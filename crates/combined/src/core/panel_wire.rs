@@ -4,14 +4,16 @@
 use std::collections::BTreeMap;
 
 use combine_protocol::{
-    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, ManifestParam, Panel,
-    PanelError, PanelLifetime, PanelPinned, PanelRefresh, PanelResult, PanelState, PanelSummary,
-    PanelTypeListing, Panels, ParamListing, ParamSource, ParamType, PluginAvailability,
-    PluginEntry, PluginPanel, PluginScope, RefreshKind, Renderer, RequestId, ResultAnnouncement,
-    ResultJson, ResultMark, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, SpacePlugins, StringFormat, WireMessage,
+    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, FollowedFile,
+    ManifestParam, Panel, PanelError, PanelLifetime, PanelPart, PanelPinned, PanelRefresh,
+    PanelResult, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamSource,
+    ParamType, PluginAvailability, PluginEntry, PluginPanel, PluginScope, RefreshKind, Renderer,
+    RequestId, ResultAnnouncement, ResultJson, ResultMark, ScalarValue, SettingsListing,
+    SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat, WireMessage,
+    MAX_FRAME_LEN,
 };
 
+use crate::core::panel_file::panel_reply_len;
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
 use crate::core::params::ParamLevel;
 use crate::core::plugin_listing::{
@@ -22,10 +24,12 @@ use crate::core::records_panel::{records_parts, run_result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
 use crate::core::streams::StreamResult;
 use crate::model::{
-    HostSettings, Lifetime, PanelBody, ParamFormat, ParamKind, ParamProperty, RefreshPolicy, Scope,
-    SpaceId,
+    cut_json, HostSettings, Lifetime, PanelBody, ParamFormat, ParamKind, ParamProperty,
+    RefreshPolicy, Scope, SpaceId,
 };
 
+/// Why a `get_panel`'s `from` is refused.
+pub const PART_REFUSED: &str = "the part doesn't start at a character";
 /// The `error` of a `panels` message for a space whose panels aren't read yet.
 pub const PANELS_LOADING: &str = "the space's panels are loading";
 /// The `reason` of a panel left out of a `panels` message so it fits one frame.
@@ -57,7 +61,7 @@ fn summary(
     settings: Option<&HostSettings>,
 ) -> PanelSummary {
     let (state, error, plugin) = match &view.file.body {
-        PanelBody::Static(_) => (view.state, failed_error(view), None),
+        PanelBody::Static(_) | PanelBody::File(_) => (view.state, failed_error(view), None),
         PanelBody::Plugin(file) => match announcement {
             Some(announced) => (
                 announced.state,
@@ -99,6 +103,16 @@ fn summary(
             Lifetime::Scratch => PanelLifetime::Scratch,
         },
         plugin,
+        file: match &view.file.body {
+            PanelBody::File(path) => Some(Box::new(FollowedFile {
+                path: path.as_str().to_owned(),
+                problem: view
+                    .followed_problem
+                    .as_ref()
+                    .map(|problem| problem.message.clone()),
+            })),
+            PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+        },
     }
 }
 
@@ -125,7 +139,8 @@ fn plugin_panel(announced: &PanelAnnouncement, settings: Option<&HostSettings>) 
         failed_generation: announced.failed_generation,
         source_approval: settings
             .filter(|_| announced.state == PanelState::Failed)
-            .and_then(|settings| announced.sources.as_ref()?.to_review(settings)),
+            .and_then(|settings| announced.sources.as_ref()?.to_review(settings))
+            .map(Box::new),
     }
 }
 
@@ -326,7 +341,7 @@ pub fn panels_loading(request: Option<RequestId>, space: &SpaceId) -> Panels {
 /// The `panel` reply for `view` with its `source`; `error` is set only while the panel is `failed`.
 /// A validated records panel's reply carries the descriptor and raw result of its records file
 /// instead, and its `source` is empty. A plugin panel has no reply: a request for one is answered
-/// as for an ID the space doesn't have.
+/// as for an ID the space doesn't have. A file panel's is [`panel_part`].
 pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option<Panel> {
     let renderer = view.file.body.renderer()?;
     let (source, descriptor, result) = match renderer {
@@ -351,6 +366,41 @@ pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option
         error: failed_error(view),
         descriptor,
         result,
+        next: None,
+    })
+}
+
+/// The `panel` reply for a file panel: the part of its text, `source`, that `from` asks for, cut
+/// at a character so the reply fits one frame. `next` is where the part after it starts. When
+/// `from` is of another revision, the first part of the current one. Nothing is kept between
+/// parts. The refusal says why `from` is no place in the text.
+pub fn panel_part(
+    request: RequestId,
+    view: &PanelView,
+    source: &str,
+    from: Option<PanelPart>,
+) -> Result<Panel, &'static str> {
+    let start = from
+        .filter(|from| from.revision == view.revision)
+        .map_or(0, |from| from.offset as usize);
+    let rest = source.get(start..).ok_or(PART_REFUSED)?;
+    // Room for the worst error a reply can have. A reply with text has none, which is more than
+    // `next` takes.
+    let envelope = panel_reply_len(&view.space, &view.id, Renderer::Markdown, "");
+    let part = cut_json(rest, (MAX_FRAME_LEN as usize).saturating_sub(envelope));
+    let end = start + part.len();
+    Ok(Panel {
+        request,
+        space: view.space.0.clone(),
+        id: view.id.clone(),
+        revision: view.revision,
+        renderer: Renderer::Markdown,
+        source: part,
+        state: view.state,
+        error: failed_error(view),
+        descriptor: None,
+        result: None,
+        next: u32::try_from(end).ok().filter(|_| end < source.len()),
     })
 }
 

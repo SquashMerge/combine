@@ -3158,6 +3158,7 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         }
     }
 
@@ -3184,6 +3185,7 @@ mod tests {
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
                 plugin: None,
+                file: None,
             }],
             closed: Vec::new(),
             skipped: Vec::new(),
@@ -3207,6 +3209,7 @@ mod tests {
                     request,
                     space: "/work".to_string(),
                     panel: "gone".to_string(),
+                    from: None,
                 })
             })
             .expect("registered");

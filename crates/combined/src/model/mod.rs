@@ -6,6 +6,7 @@ mod cli_settings;
 mod content_hash;
 mod event_trigger;
 mod events;
+mod followed_path;
 mod kind_id;
 mod layout;
 mod local_changes;
@@ -42,6 +43,7 @@ pub use events::{
     BusEvent, EventAncestor, EventCause, EventCursor, EventSource, Provenance,
     RefreshAppendRefusal, RefreshedEvent, RefreshedTopic, EVENT_HOPS_MAX,
 };
+pub use followed_path::{names_git, FollowedPath, FollowedPathRefusal, FOLLOWED_PATH_MAX_BYTES};
 pub use kind_id::{valid_kind_name, KindId, KindRef};
 pub use layout::{
     InvalidId, LayoutRevision, LayoutTab, LayoutTabId, PanelId, SpaceLayout, Split, SplitDir,

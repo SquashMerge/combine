@@ -198,6 +198,12 @@ describe('renderMarkdown', () => {
       expect(error).toEqual({ message: 'The source is larger than 204,800 bytes.' });
     });
 
+    it('takes another limit from its caller, and names it', async () => {
+      expect((await renderMarkdown('a'.repeat(204_801), 204_801)).ok).toBe(true);
+      const error = errorOf(await renderMarkdown('a'.repeat(2_097_153), 2_097_152));
+      expect(error).toEqual({ message: 'The source is larger than 2,097,152 bytes.' });
+    });
+
     it('counts bytes, not UTF-16 units', async () => {
       const error = errorOf(await renderMarkdown(String.fromCharCode(0x20ac).repeat(68_267)));
       expect(error.message).toBe('The source is larger than 204,800 bytes.');

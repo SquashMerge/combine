@@ -689,7 +689,7 @@ fn discover_instructions_name_every_skill() {
     let legacy = legacy(&server, "initialize", r#"{"protocolVersion":"2025-06-18"}"#);
     assert_eq!(
         legacy["result"]["instructions"],
-        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID. When a prompt starts with [combine request], answer it with respond."
+        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. To show a Markdown file that is already in the project, use show_file rather than copying its text into create_panel. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID. When a prompt starts with [combine request], answer it with respond."
     );
 }
 
@@ -775,6 +775,7 @@ fn skills_cover_their_workflows() {
                 "list_panels",
                 "remove_panel",
                 "remove_conflict",
+                "show_file",
                 "idempotency_key",
                 "placement",
             ],

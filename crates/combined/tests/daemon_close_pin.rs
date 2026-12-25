@@ -816,6 +816,7 @@ fn a_closed_persistent_panel_is_listed_in_closed_and_reopens_from_its_folder() {
         request: RequestId(5),
         space: rig.space.0.clone(),
         panel: "notes".to_string(),
+        from: None,
     }));
     match other.recv() {
         DaemonMessage::Panel(panel) => assert_eq!(panel.source, "two"),

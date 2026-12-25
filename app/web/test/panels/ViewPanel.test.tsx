@@ -194,12 +194,14 @@ describe('ViewPanel', () => {
     await flush();
     panel.update({ entry: listed('6') });
     await flush();
+    // One request at a time for a panel: the newer one waits for the reply nobody wants.
+    expect(port.sends).toHaveLength(1);
+    await act(async () => port.sends[0]?.resolve(content('5', 'five')));
+    await flush();
+    expect(panel.content().textContent).toBe('');
     expect(port.sends).toHaveLength(2);
     await act(async () => port.sends[1]?.resolve(content('6', 'six')));
     await waitFor(() => expect(panel.content().textContent).toBe('six'));
-    await act(async () => port.sends[0]?.resolve(content('5', 'five')));
-    await flush();
-    expect(panel.content().textContent).toBe('six');
     expect(panel.section().getAttribute('data-shown-revision')).toBe('6');
     expect(port.reports.map((r) => r.report.revision)).toEqual(['6']);
   });

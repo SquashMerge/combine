@@ -9,4 +9,5 @@ export interface RenderError {
 
 export type RenderOutcome = { ok: true; fragment: DocumentFragment } | { ok: false; error: RenderError };
 
-export type Renderer = (source: string) => Promise<RenderOutcome>;
+/** `maxBytes` is the largest source it draws, where that isn't the usual limit. */
+export type Renderer = (source: string, maxBytes?: number) => Promise<RenderOutcome>;

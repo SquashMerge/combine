@@ -4,6 +4,7 @@ import type { HostId } from '../model/ids';
 import type { PanelEntry } from '../model/panels';
 import type { RenderOutcome, RendererName } from '../model/render';
 import { renderSource } from '../renderers/lazy';
+import { MAX_FILE_BYTES } from '../renderers/outcome';
 import { FindBar, type ListenForShortcut } from './FindBar';
 import { MarkdownReader } from './markdownReader';
 import { MarkedTextView } from './MarkedTextView';
@@ -31,7 +32,7 @@ export interface ViewPanelProps {
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
   listenForShortcut: ListenForShortcut;
-  render?: (renderer: RendererName, source: string) => Promise<RenderOutcome>;
+  render?: (renderer: RendererName, source: string, maxBytes?: number) => Promise<RenderOutcome>;
 }
 
 export const INERT_OPEN_URL: OpenUrlPort = { openUrl: async () => {} };
@@ -58,6 +59,8 @@ export function ViewPanel({
   const scroller = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const reader = useRef<MarkdownReader | null>(null);
+  /** The fetch whose answer the panel still wants. */
+  const wanted = useRef<{ token: number; abort: () => void } | null>(null);
   /** The Markdown document on screen: one element through all its revisions. */
   const [markdown, setMarkdown] = useState<Element | null>(null);
   // Held in refs so the dispatcher stays one function for the panel's lifetime.
@@ -68,13 +71,20 @@ export function ViewPanel({
     const decision = decide(current.current, input);
     current.current = decision.state;
     setState(decision.state);
+    if (wanted.current !== null && wanted.current.token !== decision.state.fetching?.token) {
+      wanted.current.abort();
+      wanted.current = null;
+    }
     for (const effect of decision.effects) run(effect);
 
     function run(effect: Effect): void {
       const { hostId, space, panelId, port, render } = live.current;
       switch (effect.kind) {
-        case 'fetch':
-          port.fetchPanel(hostId, space, panelId, effect.urgent).then(
+        case 'fetch': {
+          const { token } = effect;
+          const controller = new AbortController();
+          wanted.current = { token, abort: () => controller.abort() };
+          port.fetchPanel(hostId, space, panelId, effect.urgent, controller.signal).then(
             (fetched) => dispatch({ kind: 'fetched', token: effect.token, content: fetched }),
             (cause: unknown) =>
               dispatch({
@@ -84,10 +94,13 @@ export function ViewPanel({
               }),
           );
           return;
+        }
         case 'render':
-          void render(effect.renderer, effect.source).then((outcome) =>
-            dispatch({ kind: 'rendered', token: effect.token, outcome }),
-          );
+          void (
+            current.current.path === null
+              ? render(effect.renderer, effect.source)
+              : render(effect.renderer, effect.source, MAX_FILE_BYTES)
+          ).then((outcome) => dispatch({ kind: 'rendered', token: effect.token, outcome }));
           return;
         case 'report':
           port
@@ -109,7 +122,7 @@ export function ViewPanel({
           return;
         case 'show': {
           if (effect.fragment === null) reader.current?.clear();
-          else reader.current?.draw(effect.fragment);
+          else reader.current?.draw(effect.fragment, current.current.path);
           const drawn = content.current?.firstElementChild ?? null;
           setMarkdown(drawn?.classList.contains('combine-markdown') === true ? drawn : null);
         }

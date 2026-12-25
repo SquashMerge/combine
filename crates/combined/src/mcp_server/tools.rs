@@ -1,4 +1,4 @@
-//! The seventeen tools: names, descriptions and input schemas, as `tools/list` offers them.
+//! The eighteen tools: names, descriptions and input schemas, as `tools/list` offers them.
 
 use super::TOOL_NAMES;
 
@@ -14,7 +14,7 @@ const CREATE_DESCRIPTION: &str = r#"Create a panel next to this terminal in the 
 
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"renderer":{"type":"string","enum":["mermaid","markdown","records"],"description":"mermaid for a Mermaid diagram (Mermaid 12.1.0 syntax), markdown for a Markdown note, records for a result in a window over the app (with records, not content)."},"content":{"type":"string","description":"The whole source: at most 204,800 bytes of UTF-8."},"title":{"type":"string","description":"The tab title: 1 to 1,024 bytes, no control characters."},"id":{"type":"string","description":"The panel ID: 1 to 255 bytes, no control characters, no /, not starting with a dot. Omit it and the daemon picks panel-<n>."},"lifetime":{"type":"string","enum":["persistent","scratch"],"description":"persistent (the default) saves the panel in the project's .workspace/panels/<id>/; scratch keeps it in the daemon's data until 7 days after its last change."},"idempotency_key":{"type":"string","description":"1 to 256 bytes. A repeated create with a key a live panel of this space has returns that panel."},"placement":{"type":"string","description":"The ID of the layout tile to show the panel in, from a Describe request or list_tiles. Required, except for a records panel, which takes none. If you weren't told where, ask the user."},"plugin":{"type":"string","description":"A plugin panel instead of renderer and content: <plugin>@<major>/<panel type> of a plugin installed on this host."},"params":{"type":"object","description":"With plugin: the panel's parameter values, each a string, number or boolean."},"records":{"type":"object","description":"With renderer records: a result envelope {type, records, as_of, errors} of a record type Combine ships. Caps: 960 KiB per result, 256 KiB per detail or diff record and 8 KiB per other record. At most one record per issue or pull request detail result; zero records without errors is valid. A static detail result cannot contain errors without a record. At most 1,000 records per diff or table result and 1,000 points across all series in a series result. Supported views are tables, logs and charts; combine/issue_detail@1, combine/pull_request_detail@1 and combine/diff@1 have no default records view."},"columns":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"label":{"type":"string"},"type":{"type":"string","enum":["text","number","time","url","state","user","tags"]}},"required":["id","label","type"],"additionalProperties":false},"description":"With renderer records, combine/row@1 only, and required for it: 1 to 32 columns; id is 1 to 64 bytes of a-z, 0-9 and _, starting with a letter; label is 1 to 512 bytes."},"x_axis":{"type":"string","enum":["time","category"],"description":"With renderer records, combine/series@1 only, and required for it."}},"additionalProperties":false}"#;
 
-const UPDATE_DESCRIPTION: &str = r#"Change a panel's content or title, or both, and get its new revision and state. Send the whole new source as content: this is how to fix a failed diagram, on the same panel id. Like create_panel, the call waits up to about 5 s and answers "validated", "failed" (code, message, line, column, snippet) or "validating". Revisions only go up. title null clears the title. Content is at most 204,800 bytes of UTF-8; Mermaid uses Mermaid 12.1.0 syntax. Refused with removed for a removed panel, read_only when its folder is read-only, and unreadable while its files can't be read. If the panel's files changed outside the daemon while it saved, the outside edit wins: the result is the newer revision, with superseded true."#;
+const UPDATE_DESCRIPTION: &str = r#"Change a panel's content or title, or both, and get its new revision and state. Send the whole new source as content: this is how to fix a failed diagram, on the same panel id. Like create_panel, the call waits up to about 5 s and answers "validated", "failed" (code, message, line, column, snippet) or "validating". Revisions only go up. title null clears the title. Content is at most 204,800 bytes of UTF-8; Mermaid uses Mermaid 12.1.0 syntax. A panel made by show_file has no content to change; edit its file. Refused with removed for a removed panel, read_only when its folder is read-only, and unreadable while its files can't be read. If the panel's files changed outside the daemon while it saved, the outside edit wins: the result is the newer revision, with superseded true."#;
 
 const UPDATE_SCHEMA: &str = r#"{"type":"object","properties":{"panel":{"type":"string","description":"The panel's ID, as create_panel or show_diagram returned it."},"content":{"type":"string","description":"The whole new source: at most 204,800 bytes of UTF-8."},"title":{"type":["string","null"],"description":"The new title, or null to clear it."}},"required":["panel"],"additionalProperties":false}"#;
 
@@ -30,7 +30,7 @@ const LIST_DESCRIPTION: &str = "List the panels of this terminal's space, sorted
 
 const LIST_SCHEMA: &str = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 
-const REMOVE_DESCRIPTION: &str = r#"Remove a panel. A persistent panel's .workspace/panels/<id>/ files are deleted; a scratch panel is deleted from the daemon's data. Its tab is taken out of the space's layout. The result has state "removed". If the panel's files changed outside Combine since the daemon last read them, nothing is deleted and the call fails with remove_conflict, giving the panel's id, revision and state as they are now: look at the files or panel_status, then remove it again if you still want to. A removed id answers "removed" until the daemon restarts."#;
+const REMOVE_DESCRIPTION: &str = r#"Remove a panel. A persistent panel's .workspace/panels/<id>/ files are deleted; a scratch panel is deleted from the daemon's data. The file a show_file panel follows is never deleted. Its tab is taken out of the space's layout. The result has state "removed". If the panel's files changed outside Combine since the daemon last read them, nothing is deleted and the call fails with remove_conflict, giving the panel's id, revision and state as they are now: look at the files or panel_status, then remove it again if you still want to. A removed id answers "removed" until the daemon restarts."#;
 
 const REMOVE_SCHEMA: &str = r#"{"type":"object","properties":{"panel":{"type":"string","description":"The panel's ID."}},"required":["panel"],"additionalProperties":false}"#;
 
@@ -79,8 +79,12 @@ const LIST_TILES_SCHEMA: &str = r#"{"type":"object","properties":{},"additionalP
 const RESPOND_DESCRIPTION: &str = r#"Answer the user's requests on a panel of this space. A request reaches you as a prompt that starts with [combine request] and names the panel and the request numbers. Answer with this tool, because the user reads the answer on the panel. phase is: start, when you begin; progress, with an optional short text that replaces the last one; reply, to say something and keep the request open; needs-reply, to ask the user one question about exactly one request (the answer comes as a new prompt); done, when finished, with an optional short text; error, when you can't do it, with the reason. text is plain text of at most 8,192 bytes, required for reply, needs-reply and error. requests holds 1 to 20 request numbers of that panel; the phase and text apply to each. If one of them can't take the call, nothing changes: unknown_panel means the panel is gone and its requests with it (stop working on them), unknown_request means the panel has no such request, request_not_sent means the user's request hasn't gone to an agent yet (leave it alone), request_closed means it is finished or the user closed it (stop working on it), and thread_full means the text doesn't fit (send a shorter one). done, error and a user's close are final. Returns {space, panel, requests: [{id, phase}]}."#;
 const RESPOND_SCHEMA: &str = r#"{"type":"object","properties":{"panel":{"type":"string","description":"The panel's ID, as the request named it."},"requests":{"type":"array","items":{"type":"integer","minimum":1},"minItems":1,"maxItems":20,"uniqueItems":true,"description":"The request numbers."},"phase":{"type":"string","enum":["start","progress","reply","needs-reply","done","error"]},"text":{"type":"string","description":"Plain text, at most 8,192 bytes. Required for reply, needs-reply and error; refused with start."}},"required":["panel","requests","phase"],"additionalProperties":false}"#;
 
-/// The seventeen tools, in `TOOL_NAMES` order.
-pub(super) const TOOLS: [ToolSpec; 17] = [
+const SHOW_FILE_DESCRIPTION: &str = "Show a Markdown file of this project in a panel that follows it on disk: every save shows in place within about two seconds. path is relative to the project folder, or absolute inside it; only .md and .markdown files of at most 2 MiB, and a path outside the project or into .git is refused. If the file doesn't exist yet or can't be read, the panel says so and shows the text once it can. A file has one panel: if it is already open in a tile, that panel is the answer, where it is, and no placement is needed. The panel never changes or deletes the file. Edit the file itself to change what is shown; update_panel changes only the panel's title, and remove_panel removes only the panel.";
+
+const SHOW_FILE_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string","description":"The Markdown file, relative to the project folder or absolute inside it."},"title":{"type":"string","description":"The panel's title. Without it, the file's path. Used only when the call makes a new panel."},"placement":{"type":"string","description":"The ID of the layout tile to show the panel in, from a Describe request or list_tiles. Required, except for a records panel, which takes none. If you weren't told where, ask the user."}},"required":["path"],"additionalProperties":false}"#;
+
+/// The eighteen tools, in `TOOL_NAMES` order.
+pub(super) const TOOLS: [ToolSpec; 18] = [
     ToolSpec {
         name: TOOL_NAMES[0],
         description: CREATE_DESCRIPTION,
@@ -166,9 +170,14 @@ pub(super) const TOOLS: [ToolSpec; 17] = [
         description: RESPOND_DESCRIPTION,
         input_schema: RESPOND_SCHEMA,
     },
+    ToolSpec {
+        name: TOOL_NAMES[17],
+        description: SHOW_FILE_DESCRIPTION,
+        input_schema: SHOW_FILE_SCHEMA,
+    },
 ];
 
-/// The `tools/list` result: the seventeen entries and nothing else.
+/// The `tools/list` result: the eighteen entries and nothing else.
 pub(super) fn list_result() -> String {
     let entries: Vec<String> = TOOLS
         .iter()
