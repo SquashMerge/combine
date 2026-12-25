@@ -607,6 +607,20 @@ fn the_users_next_send_ends_a_held_send() {
 }
 
 #[test]
+fn sending_comments_ends_a_held_send() {
+    let rig = rig();
+    rig.server.control.answer_next_send(FakeSendAnswer::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    let draft = window.draft(PANEL, "and this?");
+    rig.stays_at(1);
+    window.send_drafts(PANEL, &[draft], Some(&rig.term));
+    window.delivered(PANEL, &[Sent, Sent]);
+    assert_eq!(rig.prompts().len(), 2);
+}
+
+#[test]
 fn a_busy_slot_delays_a_request() {
     let rig = rig();
     let hold = rig.server.control.hold_sends();
@@ -762,10 +776,22 @@ fn a_send_cant_name_a_terminal_of_another_space() {
     assert_eq!(request.unwrap_err().0, ErrorCode::UnknownTerminal);
     let again = ThreadAction::Send {
         requests: vec![id],
-        terminal: other,
+        terminal: other.clone(),
     };
     assert_eq!(
         window.act(PANEL, again).unwrap_err().0,
+        ErrorCode::UnknownTerminal
+    );
+    let draft = window.draft(PANEL, "and this?");
+    let comments = ThreadAction::SendDrafts {
+        drafts: vec![DraftSend {
+            id: draft,
+            place: DraftPlace::Unchecked,
+        }],
+        terminal: Some(other),
+    };
+    assert_eq!(
+        window.act(PANEL, comments).unwrap_err().0,
         ErrorCode::UnknownTerminal
     );
     rig.stays_at(0);

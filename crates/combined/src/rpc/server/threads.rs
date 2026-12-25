@@ -663,6 +663,7 @@ impl Server {
             ThreadAction::SendDrafts { drafts, terminal } => {
                 self.check_shown(key)?;
                 let agent = terminal
+                    .clone()
                     .map(|terminal| self.thread_agent(&key.0, terminal))
                     .transpose()?;
                 let drafts: Vec<(u64, DraftPlace)> = drafts
@@ -671,6 +672,9 @@ impl Server {
                     .collect();
                 let mut thread = self.thread_or_new(key);
                 send_drafts(&mut thread, &drafts, agent, now).map_err(refused)?;
+                if let Some(terminal) = terminal {
+                    self.threads.held.remove(&terminal);
+                }
                 thread
             }
             ThreadAction::Remove { id } => {
