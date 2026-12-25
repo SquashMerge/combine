@@ -19,7 +19,7 @@ use combine_protocol::{
     ResultAnnouncement, ResultMark, UnwatchLayout,
 };
 use combined::adapters::git::{default_programs, GitConfig, GitLocalChanges};
-use combined::model::{ChangeStatus, ChangedFile};
+use combined::model::{ChangeStatus, ChangedFile, ChangesError};
 use combined::ports::LocalChanges;
 use combined::testing::{
     changed_file, FakeLocalChanges, PanelServerConfig, ShortTempDir, WireClient,
@@ -404,6 +404,53 @@ fn a_page_of_a_read_no_longer_kept_reads_again() {
     wait_for("it was read again", || git.reads().len() == reads + 1);
     let again = rig.next_result("p1", firsts[0].result_id);
     assert_eq!(again.mark, ResultMark::Current);
+}
+
+#[test]
+fn a_change_behind_a_waiting_later_page_is_read() {
+    let git = Arc::new(FakeLocalChanges::default());
+    git.change(files("a", 1_500));
+    let mut rig = Rig::start(git.clone(), &["p1", "p2"]);
+    let first = rig.announced("p1", |_| true);
+    rig.announced("p2", |_| true);
+
+    // The later page waits behind the other panel's read while the folder changes.
+    git.hold();
+    rig.refresh_panel("p2");
+    wait_for("the read began", || git.reads().len() == 3);
+    rig.load_more("p1", "s1.1000");
+    git.change(files("b", 1_500));
+    // Kept short: a slow read is waited for thirty times over before the next check.
+    thread::sleep(Duration::from_millis(50));
+    git.release();
+    let new = rig.announced("p1", |found| {
+        found.result_id != first.result_id && found.mark == ResultMark::Current
+    });
+    assert_eq!(rig.paths("p1", new.result_id).first().unwrap(), "b00000");
+}
+
+#[test]
+fn a_failed_read_does_not_stay_when_its_client_returns() {
+    let git = scripted("a.rs");
+    let mut rig = Rig::start(git.clone(), &["local"]);
+    let first = rig.announced("local", |_| true);
+
+    git.fail_reads(Some(ChangesError::TookTooLong));
+    rig.refresh_panel("local");
+    rig.entry("local", |entry| entry.error.is_some());
+    rig.client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    git.fail_reads(None);
+    let reads = git.reads().len();
+    thread::sleep(TWO_CHECKS);
+    assert_eq!(git.reads().len(), reads);
+
+    // The folder never changed.
+    let back = rig.entry("local", |entry| {
+        entry.error.is_none() && entry.state == PanelState::Validated
+    });
+    assert!(git.reads().len() > reads);
+    assert_ne!(announcement(&back).unwrap().result_id, first.result_id);
 }
 
 #[test]

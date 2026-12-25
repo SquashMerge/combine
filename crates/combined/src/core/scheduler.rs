@@ -471,6 +471,8 @@ pub struct ChangesOrder {
     pub space: SpaceId,
     pub panel: String,
     pub base: Option<BaseName>,
+    /// The user or an agent waits for it: no check of the folder asked for it.
+    pub asked: bool,
     /// Set for a later page of an earlier read.
     pub cursor: Option<Arc<str>>,
     pub validation: ScheduledValidation,
@@ -4236,6 +4238,20 @@ impl Scheduler {
         self.pump(now);
     }
 
+    /// Whether a local changes read or later page that someone asked for waits to be
+    /// dispatched.
+    pub fn asked_read_waits(&self) -> bool {
+        self.spaces.iter().any(|(space, sp)| {
+            sp.panels.iter().any(|(panel, entry)| {
+                let target = &entry.shared;
+                target.waiting().is_some()
+                    && (!target.automatic
+                        || target.pages.has_pending() && !target.pages.restoring())
+                    && self.reads_locally(&TargetKey::shared(&(space.clone(), panel.clone())))
+            })
+        })
+    }
+
     /// The local changes panels that can be read, with the base each compares with.
     pub fn changes_panels(&self) -> impl Iterator<Item = (&SpaceId, &str, Option<&BaseName>)> {
         self.spaces.iter().flat_map(|(space, sp)| {
@@ -5624,6 +5640,7 @@ impl Scheduler {
                 space: key.panel.0.clone(),
                 panel: key.panel.1.clone(),
                 base,
+                asked: !target.automatic,
                 cursor: page.and_then(|page| page.cursor).map(Arc::from),
                 validation,
             })),

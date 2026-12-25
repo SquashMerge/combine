@@ -240,6 +240,10 @@ impl Server {
             self.local.jobs.withdraw(run);
         }
 
+        self.local
+            .jobs
+            .asked_behind(self.scheduler.asked_read_waits());
+
         let mut gave_back = false;
         while let Some(job) = self.local.jobs.next(now) {
             match job {
@@ -329,7 +333,7 @@ impl Server {
         };
         self.local
             .jobs
-            .order_read(order.ticket, key, order.base.clone());
+            .order_read(order.ticket, key, order.base.clone(), order.asked);
         self.local.orders.insert(order.ticket, order);
     }
 

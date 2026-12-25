@@ -15,6 +15,7 @@ struct State {
     version: u64,
     files: Vec<ChangedFile>,
     failure: Option<ChangesError>,
+    read_failure: Option<ChangesError>,
     held: bool,
     /// Moves on at each shutdown; a read begun before it ends cancelled.
     stops: u64,
@@ -61,6 +62,11 @@ impl FakeLocalChanges {
         let mut state = self.state();
         state.version += 1;
         state.failure = Some(error);
+    }
+
+    /// Reads begun from now on fail so, or succeed again, over a folder that stays as it is.
+    pub fn fail_reads(&self, error: Option<ChangesError>) {
+        self.state().read_failure = error;
     }
 
     /// Reads begun from now on wait for [`FakeLocalChanges::release`].
@@ -112,7 +118,7 @@ impl LocalChanges for FakeLocalChanges {
         let mut state = self.state();
         state.reads.push(base.clone());
         let stops = state.stops;
-        let found = match &state.failure {
+        let found = match state.failure.as_ref().or(state.read_failure.as_ref()) {
             Some(error) => Err(error.clone()),
             None => Ok(Changes {
                 head: ChangesHead {

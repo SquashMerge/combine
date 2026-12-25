@@ -18,6 +18,9 @@ const QUICK_MS: u64 = 200;
 /// A slower job is waited for this many times over, so a folder costs a share of one core.
 const COST_TIMES: u64 = 30;
 const PAUSE_MAX_MS: u64 = 5 * 60 * 1_000;
+/// After this many reads have gone ahead of a folder's due check, the check is not to be
+/// cancelled, and goes ahead of the next waiting read.
+const PUT_OFF_MAX: u32 = 3;
 
 /// A local changes panel.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +51,8 @@ struct Watch {
     due: Millis,
     /// Why the last check failed.
     failure: Option<ChangesError>,
+    /// The reads started while its check was due, since a check of it last ended.
+    put_off: u32,
 }
 
 /// How long a failed read is left alone while the folder stays as it was.
@@ -124,6 +129,8 @@ struct Read {
     run: RunTicket,
     key: ChangesKey,
     base: Option<BaseName>,
+    /// The user or an agent waits for it; no check asked for it.
+    asked: bool,
     /// A client has watched the panel since the read was ordered. An agent's read with no
     /// client there goes on.
     watched: bool,
@@ -142,7 +149,7 @@ struct Running {
     work: Work,
     started: Millis,
     cancelled: bool,
-    /// A check that goes ahead of a waiting read, so another space's reads can't hold it off.
+    /// A check that goes ahead of a waiting read; only an asked one cancels it.
     in_turn: bool,
 }
 
@@ -158,6 +165,8 @@ pub struct ChangeJobs {
     turns: BTreeMap<SpaceId, u64>,
     /// The space of the read that ended last, until one job has started since.
     read_last: Option<SpaceId>,
+    /// A read someone waits for is queued behind the ordered one.
+    asked_behind: bool,
 }
 
 fn pause(took_ms: u64) -> u64 {
@@ -236,14 +245,13 @@ impl ChangeJobs {
             let arrived = watched && !prior.as_ref().is_some_and(|prior| prior.watched);
             if watched {
                 let folder = Folder::new(&key.space, base.as_ref());
-                let due = self.folders.get(&folder).map_or(now, |watch| watch.due);
+                let prior_watch = self.folders.get(&folder);
+                let due = prior_watch.map_or(now, |watch| watch.due);
                 let watch = folders.entry(folder).or_insert_with(|| Watch {
                     base: base.clone(),
                     due,
-                    failure: self
-                        .folders
-                        .get(&Folder::new(&key.space, base.as_ref()))
-                        .and_then(|watch| watch.failure.clone()),
+                    failure: prior_watch.and_then(|watch| watch.failure.clone()),
+                    put_off: prior_watch.map_or(0, |watch| watch.put_off),
                 });
                 if arrived {
                     watch.due = watch.due.min(now);
@@ -285,18 +293,54 @@ impl ChangeJobs {
         }
     }
 
-    /// The scheduler ordered a read. A check in its way is cancelled, unless it is its turn.
-    pub fn order_read(&mut self, run: RunTicket, key: ChangesKey, base: Option<BaseName>) {
+    /// The scheduler ordered a read, `asked` for by the user or an agent or else by a check. A
+    /// check in its way is cancelled, unless it has been put off too often, or it has its turn
+    /// and nobody waits for the read.
+    pub fn order_read(
+        &mut self,
+        run: RunTicket,
+        key: ChangesKey,
+        base: Option<BaseName>,
+        asked: bool,
+    ) {
         let watched = self.watched(&key);
         self.reads.push_back(Read {
             run,
             key,
             base,
+            asked,
             watched,
             withdrawn: false,
         });
-        if let Some(running) = &mut self.running {
-            running.cancelled |= matches!(running.work, Work::Check(_)) && !running.in_turn;
+        if asked
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|running| !running.in_turn)
+        {
+            self.cancel_check();
+        }
+    }
+
+    /// Whether a read the user or an agent waits for is queued at the scheduler. An ordered
+    /// read holds the one place before it, so no check is to hold that one up.
+    pub fn asked_behind(&mut self, waiting: bool) {
+        self.asked_behind = waiting;
+        if waiting && !self.reads.is_empty() {
+            self.cancel_check();
+        }
+    }
+
+    fn cancel_check(&mut self) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        if let Work::Check(folder) = &running.work {
+            let starved = self
+                .folders
+                .get(folder)
+                .is_some_and(|watch| watch.put_off >= PUT_OFF_MAX);
+            running.cancelled |= !starved;
         }
     }
 
@@ -336,17 +380,18 @@ impl ChangeJobs {
             .map(|running| running.ticket)
     }
 
-    /// The folder to check: of the due ones, the space waiting longest, leaving out `not`.
-    fn due_folder(&self, now: Millis, not: Option<&SpaceId>) -> Option<Folder> {
+    /// The folder to check: of the due ones that are `wanted`, the space waiting longest.
+    fn due_folder(&self, now: Millis, wanted: impl Fn(&Folder, &Watch) -> bool) -> Option<Folder> {
         self.folders
             .iter()
-            .filter(|(folder, watch)| watch.due <= now && Some(&folder.space) != not)
+            .filter(|(folder, watch)| watch.due <= now && wanted(folder, watch))
             .min_by_key(|(folder, watch)| (self.turns.get(&folder.space), watch.due))
             .map(|(folder, _)| folder.clone())
     }
 
     /// The next thing to do, if anything: an abandoned read, or, while no job runs, an ordered
-    /// read or else a due check. Between two reads, another space's due check goes first.
+    /// read or else a due check. Between two reads a check put off too often goes first, and
+    /// before a read nobody asked for, so does another space's.
     pub fn next(&mut self, now: Millis) -> Option<ChangeJob> {
         let panels = &self.panels;
         let unwanted = self.reads.iter().enumerate().find_map(|(at, read)| {
@@ -361,11 +406,15 @@ impl ChangeJobs {
             return None;
         }
         let owed = self.read_last.take().filter(|_| !self.reads.is_empty());
-        let turn = owed.and_then(|space| self.due_folder(now, Some(&space)));
+        let turn = owed.and_then(|space| {
+            let asked = self.asked_behind || self.reads.front().is_some_and(|read| read.asked);
+            self.due_folder(now, |_, watch| watch.put_off >= PUT_OFF_MAX)
+                .or_else(|| self.due_folder(now, |folder, _| !asked && folder.space != space))
+        });
         let in_turn = turn.is_some();
         let folder = match turn {
             Some(folder) => Some(folder),
-            None if self.reads.is_empty() => Some(self.due_folder(now, None)?),
+            None if self.reads.is_empty() => Some(self.due_folder(now, |_, _| true)?),
             None => None,
         };
         self.next_ticket += 1;
@@ -382,6 +431,9 @@ impl ChangeJobs {
             }
             None => {
                 let read = self.reads.pop_front()?;
+                for watch in self.folders.values_mut().filter(|watch| watch.due <= now) {
+                    watch.put_off = watch.put_off.saturating_add(1);
+                }
                 let job = ChangeJob::Read {
                     ticket,
                     run: read.run,
@@ -421,6 +473,7 @@ impl ChangeJobs {
                 if !running.cancelled {
                     if let Some(watch) = self.folders.get_mut(&folder) {
                         watch.due = next;
+                        watch.put_off = 0;
                         let failure = result.as_ref().err().cloned();
                         news = failure.is_some() && watch.failure != failure;
                         watch.failure = failure;
@@ -449,6 +502,7 @@ impl ChangeJobs {
                     .get_mut(&Folder::new(&read.key.space, read.base.as_ref()))
                 {
                     watch.due = next;
+                    watch.put_off = 0;
                 }
                 let panel = self
                     .panels
