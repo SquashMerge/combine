@@ -671,7 +671,7 @@ it('30: counts what is copied against the limit, not the files it is copied from
   expect(copied(viewport())!.split('\n')).toEqual(['last', 'line 1', 'line 1']);
 });
 
-it('30: keeps a control\'s click and keys from the row, but not Escape', () => {
+it('30: keeps a control\'s click and keys from the row, but not Escape or a shortcut', () => {
   sizes();
   const send = vi.fn();
   const select = [{ type: 'select', value: '/path' }];
@@ -687,7 +687,8 @@ it('30: keeps a control\'s click and keys from the row, but not Escape', () => {
     fireEvent.keyDown(control, { key: ' ' });
     expect(bubbled).not.toHaveBeenCalled();
     expect(fireEvent.keyDown(control, { key: 'Escape' })).toBe(true);
-    expect(bubbled).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(control, { key: 'k', metaKey: true });
+    expect(bubbled).toHaveBeenCalledTimes(2);
     bubbled.mockClear();
   }
   expect(send).not.toHaveBeenCalled();

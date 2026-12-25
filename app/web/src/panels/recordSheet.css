@@ -24,15 +24,19 @@
   margin: 0;
 }
 
-/* A value of its own names is set in, with narrower columns. */
+/* A value of its own names goes below its name: beside it, each level would halve the width. */
+.record-fields > div:has(> dd > .record-fields) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .record-fields .record-fields {
-  padding-left: 8px;
+  margin-left: 4px;
+  padding-left: 10px;
   border-left: 1px solid var(--control-border);
 }
 
-.record-fields .record-fields > div {
-  grid-template-columns: minmax(48px, 35%) minmax(0, 1fr);
-  column-gap: 8px;
+.record-text + .record-word {
+  display: inline-block;
 }
 
 .record-text {
@@ -47,8 +51,94 @@
 }
 
 .record-more {
-  display: block;
+  display: flex;
+  min-height: 24px;
   margin: 2px 0;
-  padding: 0 6px;
-  font-size: 12px;
+  padding: 0 8px;
+}
+
+/*
+ * At the panel's lower edge and without a height of its own, so the panel keeps its size and its
+ * scrolling doesn't move the sheet, which stands on it. `--sheet-room` is the height of the content in sight.
+ */
+.record-sheet-layer {
+  position: relative;
+  z-index: 3;
+  flex: none;
+  height: 0;
+}
+
+.record-sheet {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 320px;
+  height: var(--sheet-room);
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.record-sheet-layer:not([data-placed="right"]) > .record-sheet {
+  left: 0;
+  width: auto;
+  height: auto;
+  max-height: calc(var(--sheet-room) / 2);
+}
+
+.record-sheet-layer[data-placed="top"] > .record-sheet {
+  top: calc(-1 * var(--sheet-room));
+  bottom: auto;
+}
+
+.record-sheet-head {
+  flex: none;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--control-border);
+}
+
+.record-sheet-head h3,
+.record-sheet-head > .record-word {
+  display: block;
+  margin: 0;
+  overflow: hidden;
+  font-size: 13px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.record-sheet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 6px;
+}
+
+.record-sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 6px 12px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.record-sheet-body [data-greyed] {
+  opacity: var(--disabled-opacity);
+}
+
+.record-sheet-gone {
+  margin: 0 0 6px;
+}
+
+/* A popup is as high as its content: a short one makes room for the sheet. */
+.detail-modal-body > .data-panel:has(+ .record-sheet-layer),
+.records-modal-body > .data-panel:has(+ .record-sheet-layer) {
+  min-height: min(320px, 40vh);
 }

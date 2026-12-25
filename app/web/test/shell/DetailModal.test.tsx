@@ -819,3 +819,28 @@ it('offers Retry on a private View whose first run failed, through the modal por
   expect(await screen.findByText(issue.title)).toBeTruthy();
   expect(modal.port.refreshRequests).toHaveLength(1);
 });
+
+it('188: Cmd+I shows all of the record from anywhere in the popup, and Escape closes that first', async () => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  const source = view(0, 'issue-detail', 'combine/issue_detail@1');
+  const modal = renderModal([source]);
+  await modal.draw(source, 'issue-detail', [{ issue: { ...issue, native_state: 'triaged' }, body_markdown: '', comments: [] }]);
+  const heading = await screen.findByRole('heading', { name: 'Issue detail' });
+  expect(document.activeElement).toBe(heading);
+  const press = (key: string, more = {}) => fireEvent.keyDown(document.activeElement!, { key, ...more });
+  await waitFor(() => expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn'));
+  press('i', { metaKey: true });
+  const sheet = () => screen.queryByTestId('record-sheet');
+  expect(within(sheet()!).getByText('triaged')).toBeTruthy();
+  expect(document.activeElement).toBe(heading);
+  within(sheet()!).getByRole('button', { name: 'Close' }).focus();
+  press('Escape');
+  expect([sheet(), document.activeElement, modal.close.mock.calls.length]).toEqual([null, heading, 0]);
+  // With the focus nowhere, too.
+  press('i', { metaKey: true });
+  heading.blur();
+  press('Escape');
+  expect([sheet(), modal.close.mock.calls.length]).toEqual([null, 0]);
+  press('Escape');
+  expect(modal.close).toHaveBeenCalledTimes(1);
+});

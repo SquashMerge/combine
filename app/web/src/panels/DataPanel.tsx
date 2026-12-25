@@ -48,6 +48,7 @@ import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
 import { forgetPanelView, PanelSites } from './panelViewMemory';
 import { INERT_OPEN_URL } from './ViewPanel';
+import { RecordSheet } from './RecordSheet';
 import './dataPanel.css';
 
 export type DrawRecords = (
@@ -332,6 +333,7 @@ function DataPanelInstance({
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
+  const section = useRef<HTMLElement>(null);
   const sessionProps = useRef({ session, connected, viewSelection, relatedDetail, onViewStateChange });
   const viewState = useRef(new Map<string, string>());
   const scopedPull = useRef<{ token: number; scope: DrawScope } | null>(null);
@@ -1190,8 +1192,17 @@ function DataPanelInstance({
   }
   const lines = view.content && emitProblem?.isLive() === true
     ? [...view.lines, { text: `Couldn't emit the event: ${emitProblem.message}`, alert: true }] : view.lines;
+  const sheetRecords = pages?.records ?? shown?.content.result.records;
+  const sheetKeys = pages?.keys;
+  const sheetType = shown?.content.descriptor.recordType;
+  const inSheet = useMemo(
+    () => sheetRecords === undefined || sheetType === undefined || !view.content ? null
+      : { recordType: sheetType, records: sheetRecords, keys: sheetKeys },
+    [sheetRecords, sheetKeys, sheetType, view.content],
+  );
   return (
-    <section className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}
+    <>
+    <section ref={section} className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}
       data-fill={view.content && shown != null && fillsPanel(shown.kind.definition.view) ? 'true' : undefined}>
       {changesBar && (
         <ChangesBar
@@ -1310,5 +1321,7 @@ function DataPanelInstance({
         data-greyed={shown == null && view.greyed ? 'true' : undefined}
       />
     </section>
+    <RecordSheet panel={section} shown={inSheet} nowMs={nowMs} openUrlPort={openUrlPort ?? INERT_OPEN_URL} />
+    </>
   );
 }

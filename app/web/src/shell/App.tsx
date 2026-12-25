@@ -118,6 +118,7 @@ import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { draftOf } from '../model/panelThreads';
 import { useThreadEntry } from '../panels/RequestThread';
+import { showActiveRecord } from '../panels/RecordSheet';
 import { LeftComments } from './DetailComments';
 import { useDetailComments } from './useDetailComments';
 import { type Asked, QuitQuestion } from './QuitQuestion';
@@ -2658,6 +2659,9 @@ export function App({
     );
   }, [snapshot, selected, layout.layoutSession, layout.snapshot, layout.error]);
 
+  const showFields = useCallback((_space: SpaceKey, panel: string) => {
+    showActiveRecord(document.querySelector(`.tile-body > .data-panel[data-panel-id="${CSS.escape(panel)}"]`));
+  }, []);
   const palettePanels = useMemo<PalettePanels | null>(() => {
     if (selected === null || shownLayout === null || shownLayoutTab === null) return null;
     const hostName = findHostName(snapshot, selected.hostId);
@@ -3225,6 +3229,7 @@ export function App({
         onShowPanel={showPanel}
         onClosePanel={closeShownPanel}
         onPinPanel={pinPanel}
+        onShowFields={showFields}
         onReopenPanel={reopenPanel}
         onShowActiveTerminal={(space, tile) => showTabHere(space, tile, ACTIVE_TERMINAL_TAB)}
         onShowTracker={(space, tile) => showTabHere(space, tile, TRACKER_TAB)}

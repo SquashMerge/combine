@@ -1,0 +1,81 @@
+/**
+ * All fields of a record in a real layout engine: `?view=table`, `diffs` or `detail`, `&light`, and `&open` for
+ * the second row's sheet. Real keys and clicks can be sent to it, which jsdom has none of.
+ */
+import { createRoot } from 'react-dom/client';
+import '../../src/shell/fonts';
+import '../../src/shell/tokens.css';
+import '../../src/shell/shell.css';
+import diffKind from '../../../../crates/combined/src/core/kinds/diff.json';
+import detailKind from '../../../../crates/combined/src/core/kinds/issue-detail.json';
+import listKind from '../../../../crates/combined/src/core/kinds/issue-list.json';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { PanelEntry } from '../../src/model/panels';
+import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
+import { DataPanel } from '../../src/panels/DataPanel';
+import { showActiveRecord } from '../../src/panels/RecordSheet';
+import { files } from '../support/diffPanel';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+
+const query = new URLSearchParams(location.search);
+const NAMES = ['Export stops at the first empty row', 'Dark theme keeps the old accent after a restart', 'Search ignores accents in titles',
+  'Undo after a paste restores the wrong selection', 'Tooltips cover the button they describe', 'Slow start with many workspaces'];
+const issue = (id: number): JsonObject => ({
+  ref: { backend: 'jira', site: 'tracker.example', scope: 'ACME', id: `ACME-${id}` },
+  title: NAMES[id % NAMES.length]!, state: id % 3 === 0 ? 'Closed' : 'Open', native_state: 'In triage', priority: 'High', native_priority: '2 - High',
+  assignees: ['ada', 'grace'], labels: ['editor', 'regression'], updated_at: '2026-12-20T09:30:00Z', url: `https://tracker.example/browse/ACME-${id}`,
+  links: [], ext: { jira: { issue_type: 'Bug', sprint: null, story_points: 3, components: [{ name: 'Editor', lead: { name: 'ada', active: true } }] } },
+});
+const DETAIL: JsonObject = { issue: issue(12), body_markdown: '## Steps\n\n1. Open a sheet\n2. Export it\n\nIt stops at row 40.',
+  comments: [{ author: 'grace', created_at: '2026-12-21T10:00:00Z', body_markdown: 'Seen here as well.' }], comments_total: 1 };
+const SCENES = {
+  table: { kind: listKind, records: Array.from({ length: 60 }, (_, at) => issue(at + 1)) },
+  diffs: { kind: diffKind, records: files(6, 40).map((file) => ({ ...file, status: 'Modified', binary: false, additions: 4, deletions: 4, truncated: false })) },
+  detail: { kind: detailKind, records: [DETAIL] },
+};
+const { kind, records } = SCENES[(query.get('view') ?? 'table') as keyof typeof SCENES] as { kind: { record: string }; records: JsonObject[] };
+
+if (query.has('light')) {
+  const light = { '--ink': '#ffffff', '--surface': '#f6f6fa', '--raised': '#e9e9f1', '--text': '#1b1c24', '--text-muted': '#565869',
+    '--control-border': '#8a8c9c', '--lavender': '#5148c7', '--selection': '#5148c733', '--danger': '#b3261e' };
+  for (const [name, value] of Object.entries(light)) document.documentElement.style.setProperty(name, value);
+}
+
+const HASH = 'ab'.repeat(32);
+const port = new MemoryPanelPort();
+const entry: PanelEntry = { kind: 'listed', summary: {
+  id: 'p', title: 'Issues', renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null, lifetime: 'persistent',
+  plugin: { reference: 'acme@1/items', kind: { id: 'acme/items', hash: HASH }, refresh: { policy: 'manual', intervalSecs: null }, manifestHash: 'm',
+    announcement: { resultId: '1' as DecimalU64, generation: '1' as DecimalU64, descriptorHash: 'h', recordType: kind.record, bytes: 9,
+      records: records.length, errors: 0, recordsCapped: false, asOfMs: Date.now(), finishedMs: Date.now(), mark: 'current' } },
+} };
+const pause = (ms: number) => new Promise((done) => { setTimeout(done, ms); });
+
+const log: string[] = [];
+Object.assign(window, { log, port });
+for (const type of ['click', 'keydown', 'contextmenu']) {
+  document.addEventListener(type, (event) => log.push(`${type}${event.defaultPrevented ? '!' : ''}`));
+}
+createRoot(document.getElementById('root')!).render(
+  <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--surface)' }}>
+    <textarea aria-label="Elsewhere" style={{ height: 24 }} />
+    <div className="tile-body">
+      <DataPanel hostId={'h' as HostId} space="/work" panelId="p" focused session={1} connected port={port} entry={entry}
+        openUrlPort={{ openUrl: async (url) => { log.push(`open ${url}`); } }} />
+    </div>
+  </div>,
+);
+await pause(200);
+port.resultSends[0]!.resolve({
+  space: '/work', panel: 'p', resultId: '1' as DecimalU64, descriptorHash: 'h', kindHash: HASH, descriptor: parseDescriptor({ record_type: kind.record })!,
+  result: parseResult({ records, page: { next_cursor: null, truncated: false } })!, appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
+});
+await pause(200);
+port.kindSends[0]!.resolve(kind as unknown as JsonObject);
+await pause(500);
+if (query.has('open')) {
+  document.querySelector<HTMLElement>(`[data-view-at="/${query.get('open') || 1}"]`)?.focus();
+  showActiveRecord(document.querySelector('.data-panel'));
+}
+await pause(300);
+document.body.dataset.ready = 'true';

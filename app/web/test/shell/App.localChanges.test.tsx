@@ -252,3 +252,28 @@ it('comments follow a changing folder', async () => {
   expect(box.value).toBe('still typing');
   expect(document.activeElement).toBe(box);
 });
+
+it('188: all fields of a changed file, by Cmd+I and from the palette', async () => {
+  vi.stubGlobal('navigator', Object.create(navigator, { platform: { value: 'MacIntel' } }));
+  const app = await mount([CHANGES_PANEL]);
+  app.settings();
+  await app.publish(changesAnnouncement('10'), files(2, 5));
+  const press = (key: string, more = {}) => fireEvent.keyDown(document.activeElement!, { key, ...more });
+  const sheet = () => screen.queryByTestId('record-sheet');
+  act(() => row(1).focus());
+  press('i', { metaKey: true });
+  expect([sheet()!.getAttribute('aria-label'), document.activeElement]).toEqual(['src/file-1.ts', row(1)]);
+  press('Escape');
+  // The bar is in the panel but about no file, and its base and terminals keep the key.
+  act(() => base().focus());
+  press('i', { metaKey: true });
+  const terminal = document.querySelector<HTMLElement>('[data-terminal-id], .terminal-entry')!;
+  fireEvent.keyDown(terminal, { key: 'i', metaKey: true });
+  expect(sheet()).toBeNull();
+
+  act(() => row(1).focus());
+  fireEvent.keyDown(window, { key: 'k', metaKey: true });
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'all fields' } });
+  press('Enter');
+  expect([screen.queryByRole('combobox'), sheet()!.getAttribute('aria-label'), document.activeElement]).toEqual([null, 'src/file-1.ts', row(1)]);
+});

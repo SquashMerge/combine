@@ -26,7 +26,7 @@ function TextValue({ value, path, opened, nowMs }: {
     <>
       {url === null ? <span className="record-text">{text}</span>
         : <a role="link" tabIndex={0} className="record-text" {...{ [OPEN_URL_ATTRIBUTE]: url }}>{text}</a>}
-      {time !== null && <span className="record-word"> {agoText(time, nowMs)}</span>}
+      {time !== null && <> <span className="record-word">{agoText(time, nowMs)}</span></>}
       {size !== null && (
         <button type="button" className="record-more" onClick={() => opened.toggle(path)}>
           {opened.has(path) ? 'Show less' : `Show all (${size})`}

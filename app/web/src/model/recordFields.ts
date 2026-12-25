@@ -81,3 +81,43 @@ export function recordName(record: JsonObject, index: number): string {
   }
   return `Record ${index + 1}`;
 }
+
+/** What tells a record from the others of its panel, besides the panel's own key for it. */
+const identity = (record: unknown): string | null => {
+  if (!isObject(record)) return null;
+  const name = ['ref', 'key', 'path'].find((each) => record[each] !== undefined && record[each] !== null);
+  return name === undefined ? null : JSON.stringify([name, record[name]]);
+};
+
+/** A record on screen: its place in the panel's records, and the panel's key for it if it has one. */
+export interface ShownRecord {
+  record: JsonObject;
+  index: number;
+  key: string | null;
+}
+
+export function recordAt(records: readonly unknown[], keys: readonly (string | null)[] | undefined, index: number): ShownRecord | null {
+  const record = records[index];
+  return isObject(record) ? { record, index, key: keys?.[index] ?? null } : null;
+}
+
+/**
+ * Where a record is among newer ones, or null when it isn't there or can't be told. It goes by the
+ * panel's key, then by a `ref`, `key` or `path` no other record has. Without one, only an equal record
+ * in the same place is the same.
+ */
+export function findRecord(
+  records: readonly unknown[], keys: readonly (string | null)[] | undefined, shown: ShownRecord,
+): ShownRecord | null {
+  if (records[shown.index] === shown.record) return recordAt(records, keys, shown.index);
+  if (shown.key !== null && keys !== undefined) {
+    const at = keys.indexOf(shown.key);
+    return at < 0 ? null : recordAt(records, keys, at);
+  }
+  const wanted = identity(shown.record);
+  if (wanted !== null) {
+    const found = records.flatMap((record, at) => identity(record) === wanted ? [at] : []);
+    if (found.length < 2) return found[0] === undefined ? null : recordAt(records, keys, found[0]);
+  }
+  return JSON.stringify(records[shown.index]) === JSON.stringify(shown.record) ? recordAt(records, keys, shown.index) : null;
+}
