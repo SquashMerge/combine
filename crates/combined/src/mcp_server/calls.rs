@@ -101,6 +101,8 @@ const RESPOND_REQUESTS_MAX: usize = 20;
 const RESPOND_REQUESTS_RULE: &str = "requests must hold 1 to 20 request numbers, each at least 1";
 const RESPOND_PHASE_RULE: &str =
     r#"phase must be "start", "progress", "reply", "needs-reply", "done" or "error""#;
+const TRACKER_FULL_ADVICE: &str =
+    "finish or remove items of yours that are dealt with; if there are none, tell the user";
 const REMOVE_CONFLICT: &str = "the panel's files changed outside Combine, so it wasn't removed";
 
 #[derive(Clone, Copy)]
@@ -1107,15 +1109,18 @@ fn respond_refusal(error: &RespondError) -> ToolError {
 struct ItemAddArgs {
     title: String,
     status: ItemStatus,
+    #[serde(default, deserialize_with = "present")]
     detail: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     links: Option<Vec<ItemLink>>,
+    #[serde(default, deserialize_with = "present")]
     key: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ItemUpdateArgs {
-    item: u64,
+    item: NonZeroU64,
     #[serde(default, deserialize_with = "present")]
     title: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -1129,7 +1134,7 @@ struct ItemUpdateArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ItemRemoveArgs {
-    item: u64,
+    item: NonZeroU64,
 }
 
 /// An item as its agents are told it. The list has the fields after `mine` too.
@@ -1184,7 +1189,7 @@ fn tracker_call(tool: Tool, arguments: Option<&RawValue>) -> Result<TrackerCall,
         Tool::TrackerUpdate => {
             let args: ItemUpdateArgs = parse_args(arguments)?;
             TrackerCall::Update {
-                id: args.item,
+                id: args.item.get(),
                 fields: ItemFields {
                     title: args.title,
                     status: args.status,
@@ -1194,21 +1199,22 @@ fn tracker_call(tool: Tool, arguments: Option<&RawValue>) -> Result<TrackerCall,
             }
         }
         _ => TrackerCall::Remove {
-            id: parse_args::<ItemRemoveArgs>(arguments)?.item,
+            id: parse_args::<ItemRemoveArgs>(arguments)?.item.get(),
         },
     })
 }
 
 fn tracker_refusal(refusal: &TrackerRefusal) -> ToolError {
-    let code = match refusal {
-        TrackerRefusal::Invalid(_) => "invalid_arguments",
-        TrackerRefusal::UnknownItem(_) => "unknown_item",
-        TrackerRefusal::ItemDone(_) => "item_done",
-        TrackerRefusal::SpaceFull | TrackerRefusal::HostFull | TrackerRefusal::TooLarge => {
-            "tracker_full"
-        }
-    };
-    ToolError::new(code, refusal.to_string())
+    // The refusal's own words are the user's, who may finish any item.
+    let full = |why: &str| ToolError::new("tracker_full", format!("{why}; {TRACKER_FULL_ADVICE}"));
+    match refusal {
+        TrackerRefusal::Invalid(_) => ToolError::invalid(refusal.to_string()),
+        TrackerRefusal::UnknownItem(_) => ToolError::new("unknown_item", refusal.to_string()),
+        TrackerRefusal::ItemDone(_) => ToolError::new("item_done", refusal.to_string()),
+        TrackerRefusal::SpaceFull => full("this space has no room for another open item"),
+        TrackerRefusal::HostFull => full("this host has no room for another open item"),
+        TrackerRefusal::TooLarge => full("the tracker has no room for this much text"),
+    }
 }
 
 /// `count` when `fit` takes them all, else the most it takes, which may be none.

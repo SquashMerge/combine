@@ -14,7 +14,7 @@ use combine_protocol::{
     ActOnItem, ClientMessage, DaemonMessage, ItemAction, McpCaller, RequestId, TermId, TrackerItem,
     WatchTerminals,
 };
-use combined::core::{DeliveryLimits, ItemFields, ResolvedCaller, TrackerCall};
+use combined::core::{DeliveryLimits, ItemFields, ResolvedCaller, Schema, TrackerCall};
 use combined::model::{AgentState, AgentStatus, ItemLink, ItemStatus, SpaceId, TermGroup};
 use combined::testing::{FakeConfig, WireClient, ANSWER_WAIT};
 use daemon_support::wait_until;
@@ -254,7 +254,10 @@ fn an_agent_registers_an_item() {
         add(&mut wire, &format!("Number {at}"), "todo");
     }
     let one_more = json!({"title": "One more", "status": "todo"});
-    assert_eq!(code(&mut wire, "tracker_add", one_more), "tracker_full");
+    let full = wire.tool("tracker_add", one_more);
+    assert_eq!(full.code(), "tracker_full");
+    let why = full.body["error"]["message"].as_str().unwrap();
+    assert!(why.contains("items of yours that are dealt with; if there are none, tell the user"));
 }
 
 #[test]
@@ -339,6 +342,9 @@ fn arguments_are_checked() {
     let rig = rig();
     let mut wire = rig.channel(&rig.term);
     let id = add(&mut wire, "Fine", "todo");
+    let keyed = json!({"title": "Keyed", "status": "todo", "key": "k", "detail": "Kept",
+                       "links": [{"url": "https://example.com"}]});
+    item(&mut wire, "tracker_add", keyed);
     let before = listed(&mut wire);
     let link = json!({"url": "https://example.com"});
     let new = |field: &str, value: Value| {
@@ -364,6 +370,20 @@ fn arguments_are_checked() {
         new("item", json!(id)),
         change("key", json!("a")),
         new("status", json!("done")),
+        (
+            "tracker_add",
+            json!({"title": "By its key", "status": "done", "key": "k"}),
+        ),
+        (
+            "tracker_add",
+            json!({"title": "t", "status": "todo", "key": "k", "detail": null}),
+        ),
+        (
+            "tracker_add",
+            json!({"title": "t", "status": "todo", "key": "k", "links": null}),
+        ),
+        ("tracker_update", json!({"item": 0})),
+        ("tracker_remove", json!({"item": 0})),
         new("key", json!("")),
         new("key", json!("k".repeat(257))),
         // Nothing is cleared that can't be.
@@ -394,11 +414,86 @@ fn arguments_are_checked() {
         assert!(answered.is_error, "{tool} {arguments}");
         assert_eq!(answered.code(), "invalid_arguments", "{tool} {arguments}");
     }
-    assert_eq!(
-        code(&mut wire, "tracker_update", json!({"item": 0})),
-        "unknown_item"
-    );
     assert_eq!(listed(&mut wire), before);
+}
+
+/// What a client's schema check lets through and what the daemon takes are the same, field by field.
+/// Lengths in bytes and the rules of an address are only in the texts.
+#[test]
+fn the_schemas_say_what_is_taken() {
+    let rig = rig();
+    let mut wire = rig.channel(&rig.term);
+    let tools = wire.call("tools/list", json!({}))["result"]["tools"].clone();
+    let schema = |name: &str| {
+        let mut tools = tools.as_array().unwrap().iter();
+        let tool = tools.find(|tool| tool["name"] == name).unwrap();
+        Schema::from_value(tool["inputSchema"].clone()).unwrap()
+    };
+    let id = add(&mut wire, "To change", "todo");
+    let link = json!({"url": "https://example.com"});
+    let values = [
+        Value::Null,
+        json!(true),
+        json!(1),
+        json!(1.5),
+        json!(-1),
+        json!(0),
+        json!("words"),
+        json!("todo"),
+        json!("in_progress"),
+        json!("waiting_on_operator"),
+        json!("blocked"),
+        json!({}),
+        link.clone(),
+        json!([]),
+        json!([link]),
+        json!(vec![link.clone(); 5]),
+        json!(vec![link.clone(); 6]),
+        json!([null]),
+        json!(["https://example.com"]),
+        json!([{}]),
+        json!([{"url": null}]),
+        json!([{"url": "https://example.com", "title": "x"}]),
+        // Last, as it finishes the item.
+        json!("done"),
+    ];
+    let new = json!({"title": "New", "status": "todo"});
+    let keyed = json!({"title": "Keyed", "status": "todo", "key": "k"});
+    let update = json!({"item": id});
+    let cases = [
+        ("tracker_add", &new),
+        ("tracker_add", &keyed),
+        ("tracker_update", &update),
+        ("tracker_remove", &json!({"item": 999_999})),
+        ("tracker_list", &json!({})),
+    ];
+    for (tool, whole) in cases {
+        let schema = schema(tool);
+        let mut same = |arguments: &Value| {
+            let answered = wire.tool(tool, arguments.clone());
+            let taken = !answered.is_error || answered.code() != "invalid_arguments";
+            let allowed = schema.validate(arguments).is_ok();
+            assert_eq!(allowed, taken, "{tool} {arguments}: {}", answered.body);
+            if tool == "tracker_add" && taken && answered.body["item"]["key"].is_null() {
+                wire.tool(
+                    "tracker_remove",
+                    json!({"item": answered.body["item"]["id"]}),
+                );
+            }
+        };
+        same(whole);
+        for field in ["title", "status", "detail", "links", "key", "item", "other"] {
+            for value in &values {
+                let mut arguments = whole.clone();
+                arguments[field] = value.clone();
+                same(&arguments);
+            }
+            let mut without = whole.clone();
+            if without.as_object_mut().unwrap().remove(field).is_some() {
+                same(&without);
+            }
+        }
+    }
 }
 
 #[test]

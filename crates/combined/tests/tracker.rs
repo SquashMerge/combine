@@ -189,7 +189,16 @@ fn an_item_is_added() {
         let refusal = rig.refused(|rig| rig.add_in("/p", None, missing));
         assert!(is_invalid(&refusal), "{refusal}");
     }
-    assert_eq!(rig.add("Next", Todo).id, 43);
+    let next = rig.add("Next", Todo).id;
+    assert_eq!(next, 43);
+
+    // An add never finishes one, also by its key.
+    let keyed = rig
+        .add_in("/p", Some("key"), fields("Keyed", Todo))
+        .unwrap();
+    let refusal = rig.refused(|rig| rig.add_in("/p", Some("key"), fields("Keyed", Done)));
+    assert!(is_invalid(&refusal), "{refusal}");
+    assert_eq!(rig.item(keyed.id).unwrap().status, Todo);
 }
 
 #[test]
@@ -207,7 +216,16 @@ fn text_and_links_are_checked() {
     }
     assert_eq!(title(&"x".repeat(200)).unwrap().len(), 200);
     assert_eq!(title(&format!("{}\n", "x".repeat(200))).unwrap().len(), 200);
-    for refused in ["", " \n\u{202e} ", &"x".repeat(201), &"é".repeat(101)] {
+    // Joiners stay in a title that has something to see.
+    assert_eq!(title("a\u{200b}b").unwrap(), "a\u{200b}b");
+    for refused in [
+        "",
+        " \n\u{202e} ",
+        "\u{200b}\u{2060}\u{feff}",
+        "\u{ad} \u{3164}\u{2800}\u{fe0f}",
+        &"x".repeat(201),
+        &"é".repeat(101),
+    ] {
         assert!(is_invalid(&title(refused).unwrap_err()));
     }
 

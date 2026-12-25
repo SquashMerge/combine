@@ -1,7 +1,9 @@
 //! The Tracker's items: what agents and the user may do to them, the limits and the file's form.
 
 use std::fmt;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::panel_store::IdSource;
@@ -155,6 +157,9 @@ impl Tracker {
         let (Some(title), Some(status)) = (&fields.title, fields.status) else {
             return Err(invalid("a new item needs a title and a status"));
         };
+        if status == ItemStatus::Done {
+            return Err(invalid("an item can't be added as done"));
+        }
         if let Some(key) = &key {
             if !valid_idempotency_key(key) {
                 return Err(invalid(format!(
@@ -168,9 +173,6 @@ impl Tracker {
                 Some(item) => return self.change(call, item.id, fields),
                 None => {}
             }
-        }
-        if status == ItemStatus::Done {
-            return Err(invalid("a new item can't be done already"));
         }
         self.room_for_one(call.space)?;
         let mut item = TrackerItem {
@@ -443,6 +445,9 @@ fn checked(mut fields: ItemFields) -> Result<ItemFields, TrackerRefusal> {
                 "title must be 1 to {ITEM_TITLE_MAX_BYTES} bytes on one line"
             )));
         }
+        if !shows(title) {
+            return Err(invalid("title has only invisible characters"));
+        }
     }
     if let Some(detail) = &mut fields.detail {
         *detail = detail
@@ -474,6 +479,13 @@ fn checked(mut fields: ItemFields) -> Result<ItemFields, TrackerRefusal> {
         }
     }
     Ok(fields)
+}
+
+/// Whether the text has a character one can see.
+fn shows(text: &str) -> bool {
+    static SEEN: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"[^\s\p{Cf}\p{Default_Ignorable_Code_Point}\x{2800}]").ok());
+    SEEN.as_ref().is_none_or(|seen| seen.is_match(text))
 }
 
 /// `text` as one plain line: control and bidirectional formatting characters made spaces, each run
