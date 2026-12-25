@@ -108,6 +108,8 @@ describe('41a: the lines it is for', () => {
     expect(placeOf(made, { files: [node], subject: SUBJECT, complete: true })).toEqual({ at: 'outdated' });
     // Only the last lines are known.
     expect(start(node, { ...listed, was: { start: 2, end: 32, lines: lines(13, 32) } }, null)).toEqual([13, 32]);
+    // A plugin may send more lines than there can be up to the last one.
+    expect(start(node, { ...listed, was: { start: 1, end: 2, lines: lines(1, 5) } }, null)).toEqual([1, 2]);
     expect(threadAnchor(node, thread({ was: { start: 5, end: 5, lines: [{ text: 'x', changed: false, cut: true }] } }), null, SUBJECT)!.lines)
       .toEqual([{ text: 'x', changed: false, cut: true }]);
     // On the whole file.

@@ -48,8 +48,9 @@ export function threadAnchor(
   const on = { type: 'diff', path: node.path, side, subject, lost: false, about } as const;
   if (section === null) {
     if (was === undefined) return null;
-    const lines = lastLines(was.lines);
-    return { ...on, section: 0, start: Math.max(1, was.end - lines.length + 1), end: was.end, blob: null, lines: quote(lines) };
+    // A quote can't have more lines than there are up to its last.
+    const lines = lastLines(was.lines.slice(-was.end));
+    return { ...on, section: 0, start: was.end - lines.length + 1, end: was.end, blob: null, lines: quote(lines) };
   }
   const of = parsedFile(node).sections[section];
   if (of === undefined || end === undefined) return null;
