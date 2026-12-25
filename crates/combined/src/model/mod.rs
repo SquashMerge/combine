@@ -84,8 +84,8 @@ pub use terminal::{
 };
 pub use thread::{
     AboutThread, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, PanelPresence,
-    PanelRequest, QuotedLine, ReplyKind, RequestOrigin, RequestPhase, Said, Subject, Thread,
-    ThreadAgent, ThreadMessage,
+    PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind, RequestOrigin,
+    RequestPhase, Said, Subject, Thread, ThreadAgent, ThreadMessage,
 };
 pub use time::Millis;
 pub use trust_file::{

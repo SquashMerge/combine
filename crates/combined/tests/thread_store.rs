@@ -12,7 +12,8 @@ use std::time::Duration;
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{add_draft, add_request, decode_thread, encode_thread, sha256_hex};
 use combined::model::{
-    AboutThread, Anchor, DiffAnchor, DiffSide, QuotedLine, Said, SpaceId, Subject, Thread,
+    AboutThread, Anchor, DiffAnchor, DiffSide, PartAnchor, PartKind, PassageAnchor, QuotedLine,
+    Said, SpaceId, Subject, Thread,
 };
 use combined::ports::ThreadStore;
 use daemon_support::ShortTempDir;
@@ -193,7 +194,7 @@ fn a_thread_file_keeps_drafts_and_anchors() {
     let text = String::from_utf8(bytes).unwrap();
     assert!(!text.contains("drafts") && !text.contains("anchor"));
 
-    let anchor = Anchor::Diff(DiffAnchor {
+    let on_lines = DiffAnchor {
         path: "src/retry.ts".to_owned(),
         side: DiffSide::Old,
         section: 2,
@@ -211,8 +212,8 @@ fn a_thread_file_keeps_drafts_and_anchors() {
         }),
         lost: false,
         about: None,
-    });
-    let Anchor::Diff(diff) = &anchor;
+    };
+    let anchor = Anchor::Diff(on_lines.clone());
     let handed_over = Anchor::Diff(DiffAnchor {
         about: Some(AboutThread {
             url: Some("https://git.example/r1".to_owned()),
@@ -223,7 +224,7 @@ fn a_thread_file_keeps_drafts_and_anchors() {
             }],
             left: 3,
         }),
-        ..diff.clone()
+        ..on_lines
     });
     let mut commented = thread("commented");
     add_draft(&mut commented, 2, "a draft", anchor.clone(), None, 20).unwrap();
@@ -244,11 +245,50 @@ fn a_thread_file_keeps_drafts_and_anchors() {
 
     let unknown = String::from_utf8(encode_thread(&commented))
         .unwrap()
-        .replace("\"type\":\"diff\"", "\"type\":\"passage\"");
+        .replace("\"type\":\"diff\"", "\"type\":\"figure\"");
     let why = decode_thread(unknown.as_bytes()).unwrap_err();
     assert!(why.starts_with("it doesn't parse (line "), "{why}");
-    assert!(
-        !why.contains("passage") && !why.contains("private"),
-        "{why}"
-    );
+    assert!(!why.contains("figure") && !why.contains("private"), "{why}");
+}
+
+#[test]
+fn a_thread_file_keeps_passages_and_parts() {
+    let mut commented = thread("plan");
+    let before = encode_thread(&commented);
+    for (id, file) in [(2, Some("docs/plan.md".to_owned())), (3, None)] {
+        let passage = Anchor::Passage(PassageAnchor {
+            file,
+            start: 41,
+            end: 43,
+            text: "We wait\ntwice as long. \u{202e}".to_owned(),
+            cut: true,
+            before: "again. ".to_owned(),
+            after: String::new(),
+            only: false,
+            lost: false,
+        });
+        add_draft(&mut commented, id, "why?", passage, None, id).unwrap();
+    }
+    let part = Anchor::Part(PartAnchor {
+        kind: PartKind::Group,
+        id: "B".to_owned(),
+        text: "Retry?".to_owned(),
+        cut: false,
+        lost: true,
+    });
+    commented.requests[0].anchor = Some(part);
+
+    let scratch = ShortTempDir::new();
+    let root = scratch.path().join("threads");
+    // A file of before there were any loads as it was.
+    let old = file(&root, &thread("old"));
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    let bytes = String::from_utf8(before).unwrap().replace("plan", "old");
+    fs::write(&old, bytes).unwrap();
+    let store = FsThreadStore::new(root.clone());
+    store.put(&commented);
+    drop(store);
+    let loaded = FsThreadStore::new(root).load();
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded.contains(&commented) && loaded.contains(&thread("old")));
 }

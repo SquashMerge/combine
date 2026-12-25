@@ -28,8 +28,8 @@ pub struct IpcPanelThread {
     pub drafts: Vec<IpcThreadDraft>,
 }
 
-/// An anchor crosses as the protocol has it: every field is one word, and its line numbers are far
-/// below 2^53.
+/// An anchor crosses as the protocol has it, whatever it is on: every field is one word, and its line
+/// numbers are far below 2^53.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcThreadDraft {
@@ -408,8 +408,8 @@ mod tests {
         }
     }
 
-    fn anchor(side: DiffSide, lines: Vec<QuotedLine>) -> Anchor {
-        Anchor::Diff(DiffAnchor {
+    fn on_lines(side: DiffSide, lines: Vec<QuotedLine>) -> DiffAnchor {
+        DiffAnchor {
             path: "src/retry.ts".into(),
             side,
             section: 0,
@@ -423,7 +423,7 @@ mod tests {
             }),
             lost: false,
             about: None,
-        })
+        }
     }
 
     fn line(text: &str, changed: bool, cut: bool) -> QuotedLine {
@@ -435,7 +435,7 @@ mod tests {
     }
 
     fn drafted() -> Anchor {
-        let Anchor::Diff(diff) = anchor(
+        let diff = on_lines(
             DiffSide::New,
             vec![
                 line("  if (wait > max) return max;", true, false),
@@ -534,6 +534,36 @@ mod tests {
     }
 
     /// The web parses each of these words; a new one has to be added on both sides.
+    #[test]
+    fn a_passage_and_a_part_cross_as_the_protocol_has_them() {
+        for anchor in [
+            json!({
+                "type": "passage", "file": null, "start": 41, "end": 43, "text": "We wait.",
+                "cut": false, "before": "again. ", "after": " The cap", "only": true, "lost": false,
+            }),
+            json!({"type": "part", "kind": "node", "id": "B", "text": "", "cut": false, "lost": true}),
+        ] {
+            let draft = ThreadDraft {
+                id: 41,
+                text: "Why?".into(),
+                anchor: serde_json::from_value(anchor.clone()).expect("an anchor"),
+                created_ms: 3,
+                updated_ms: 4,
+            };
+            let thread = PanelThread {
+                drafts: vec![draft],
+                ..commented()
+            };
+            let event = sent(thread_event(
+                &HostId("host-1".into()),
+                1,
+                push(Some(thread)),
+            ));
+            let crossed = event.pointer("/thread/drafts/0/anchor");
+            assert_eq!(crossed, Some(&anchor), "{event}");
+        }
+    }
+
     #[test]
     fn thread_words_match_the_shared_fixture() {
         use ThreadDelivery as D;

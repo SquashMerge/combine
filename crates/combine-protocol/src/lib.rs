@@ -118,7 +118,8 @@ pub use terminals::{
 };
 pub use threads::{
     AboutThread, Anchor, DiffAnchor, DiffSide, DraftPlace, DraftSend, PanelThread,
-    PanelThreadAction, PanelThreadDone, PanelThreadPush, QuotedLine, Said, SavePanelDraft,
-    SendPanelRequest, Subject, ThreadAction, ThreadAgent, ThreadDelivery, ThreadDraft, ThreadHold,
-    ThreadMessage, ThreadOrigin, ThreadPhase, ThreadReplyKind, ThreadRequest,
+    PanelThreadAction, PanelThreadDone, PanelThreadPush, PartAnchor, PartKind, PassageAnchor,
+    QuotedLine, Said, SavePanelDraft, SendPanelRequest, Subject, ThreadAction, ThreadAgent,
+    ThreadDelivery, ThreadDraft, ThreadHold, ThreadMessage, ThreadOrigin, ThreadPhase,
+    ThreadReplyKind, ThreadRequest,
 };

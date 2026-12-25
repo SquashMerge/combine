@@ -24,8 +24,9 @@ use crate::core::{
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
     AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace,
-    PanelPresence, PanelRequest, QuotedLine, ReplyKind, RequestOrigin, RequestPhase, Said, SpaceId,
-    Subject, TermState, Thread, ThreadAgent, ThreadMessage,
+    PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
+    RequestOrigin, RequestPhase, Said, SpaceId, Subject, TermState, Thread, ThreadAgent,
+    ThreadMessage,
 };
 use crate::ports::{BackendError, BackendResult, NoThreadStore, PromptOutcome, ThreadStore};
 
@@ -957,8 +958,34 @@ fn wire_draft(draft: &Draft) -> wire::ThreadDraft {
 }
 
 fn wire_anchor(anchor: &Anchor) -> wire::Anchor {
-    let Anchor::Diff(diff) = anchor;
-    wire::Anchor::Diff(wire::DiffAnchor {
+    match anchor {
+        Anchor::Diff(diff) => wire::Anchor::Diff(wire_diff(diff)),
+        Anchor::Passage(passage) => wire::Anchor::Passage(wire::PassageAnchor {
+            file: passage.file.clone(),
+            start: passage.start,
+            end: passage.end,
+            text: passage.text.clone(),
+            cut: passage.cut,
+            before: passage.before.clone(),
+            after: passage.after.clone(),
+            only: passage.only,
+            lost: passage.lost,
+        }),
+        Anchor::Part(part) => wire::Anchor::Part(wire::PartAnchor {
+            kind: match part.kind {
+                PartKind::Node => wire::PartKind::Node,
+                PartKind::Group => wire::PartKind::Group,
+            },
+            id: part.id.clone(),
+            text: part.text.clone(),
+            cut: part.cut,
+            lost: part.lost,
+        }),
+    }
+}
+
+fn wire_diff(diff: &DiffAnchor) -> wire::DiffAnchor {
+    wire::DiffAnchor {
         path: diff.path.clone(),
         side: match diff.side {
             DiffSide::Old => wire::DiffSide::Old,
@@ -995,12 +1022,38 @@ fn wire_anchor(anchor: &Anchor) -> wire::Anchor {
                 .collect(),
             left: about.left,
         }),
-    })
+    }
 }
 
 fn model_anchor(anchor: wire::Anchor) -> Anchor {
-    let wire::Anchor::Diff(diff) = anchor;
-    Anchor::Diff(DiffAnchor {
+    match anchor {
+        wire::Anchor::Diff(diff) => Anchor::Diff(model_diff(diff)),
+        wire::Anchor::Passage(passage) => Anchor::Passage(PassageAnchor {
+            file: passage.file,
+            start: passage.start,
+            end: passage.end,
+            text: passage.text,
+            cut: passage.cut,
+            before: passage.before,
+            after: passage.after,
+            only: passage.only,
+            lost: passage.lost,
+        }),
+        wire::Anchor::Part(part) => Anchor::Part(PartAnchor {
+            kind: match part.kind {
+                wire::PartKind::Node => PartKind::Node,
+                wire::PartKind::Group => PartKind::Group,
+            },
+            id: part.id,
+            text: part.text,
+            cut: part.cut,
+            lost: part.lost,
+        }),
+    }
+}
+
+fn model_diff(diff: wire::DiffAnchor) -> DiffAnchor {
+    DiffAnchor {
         path: diff.path,
         side: match diff.side {
             wire::DiffSide::Old => DiffSide::Old,
@@ -1037,7 +1090,7 @@ fn model_anchor(anchor: wire::Anchor) -> Anchor {
                 .collect(),
             left: about.left,
         }),
-    })
+    }
 }
 
 fn model_place(place: wire::DraftPlace) -> DraftPlace {

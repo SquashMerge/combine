@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AboutThread, Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend,
-    ErrorCode, PanelThread, PanelThreadAction, QuotedLine, Renderer, ReopenPanel, RequestId, Said,
-    SavePanelDraft, SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold,
-    ThreadMessage, ThreadPhase,
+    ErrorCode, PanelThread, PanelThreadAction, PartAnchor, PartKind, PassageAnchor, QuotedLine,
+    Renderer, ReopenPanel, RequestId, Said, SavePanelDraft, SendPanelRequest, TermId, ThreadAction,
+    ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -1887,6 +1887,145 @@ fn a_held_comment_keeps_its_thread() {
     assert_eq!(rig.prompts()[0].text.matches(typed).count(), 1);
 }
 
+fn passage() -> PassageAnchor {
+    PassageAnchor {
+        file: None,
+        start: 41,
+        end: 43,
+        text: "We wait twice as long.".to_owned(),
+        cut: false,
+        before: "Try again. ".to_owned(),
+        after: String::new(),
+        only: true,
+        lost: false,
+    }
+}
+
+fn part() -> Anchor {
+    Anchor::Part(PartAnchor {
+        kind: PartKind::Node,
+        id: "B".to_owned(),
+        text: "Retry?".to_owned(),
+        cut: false,
+        lost: false,
+    })
+}
+
+#[test]
+fn a_held_passage_keeps_its_place() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    let on_text = window
+        .save(
+            PANEL,
+            None,
+            Some(Anchor::Passage(passage())),
+            "Say how long.",
+        )
+        .unwrap()
+        .unwrap();
+    let on_part = window
+        .save(PANEL, None, Some(part()), "Say when.")
+        .unwrap()
+        .unwrap();
+    let action = ThreadAction::SendDrafts {
+        drafts: vec![
+            DraftSend {
+                id: on_text,
+                place: DraftPlace::At {
+                    start: 50,
+                    end: 50,
+                    section: 0,
+                    blob: None,
+                },
+            },
+            DraftSend {
+                id: on_part,
+                place: DraftPlace::Lost,
+            },
+        ],
+        terminal: Some(rig.term.clone()),
+    };
+    window.act(PANEL, action).unwrap();
+    let thread = window.held(PANEL, ThreadHold::Blocked);
+    let moved = Anchor::Passage(PassageAnchor {
+        start: 50,
+        end: 50,
+        ..passage()
+    });
+    assert_eq!(thread.requests[0].anchor, Some(moved.clone()));
+    rig.stays_at(0);
+    rig.set(&rig.term, AgentState::Idle);
+    window.delivered(PANEL, &[Sent, Sent]);
+    let typed = format!(
+        "\n[request {on_text}] A comment on the panel's Markdown source, line 50:\n\
+         | We wait twice as long.\n\
+         | (after \"Try again. \")\n\
+         The comment: Say how long.\n\
+         [request {on_part}] A comment on node \"B\" of the diagram, as it was when the user wrote \
+         this; the diagram has changed since, with the label:\n\
+         | Retry?\n\
+         The comment: Say when."
+    );
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].text.ends_with(&typed), "{}", prompts[0].text);
+
+    // Nothing sent is typed again after a restart, and a draft waits as before.
+    let kept = window
+        .save(PANEL, None, Some(part()), "Later.")
+        .unwrap()
+        .unwrap();
+    window.wait(PANEL, |thread| drafts(thread) == [(kept, "Later.")]);
+    drop(window);
+    rig.server.restart();
+    let mut window = rig.window();
+    let thread = window.wait(PANEL, |thread| drafts(thread) == [(kept, "Later.")]);
+    assert_eq!(thread.drafts[0].anchor, part());
+    assert_eq!(thread.requests[0].anchor, Some(moved));
+    rig.stays_at(1);
+}
+
+#[test]
+fn a_bad_passage_is_refused() {
+    let rig = rig();
+    let mut window = rig.window();
+    let blank = Anchor::Passage(PassageAnchor {
+        text: " \n".to_owned(),
+        ..passage()
+    });
+    let outside = Anchor::Passage(PassageAnchor {
+        file: Some("../plan.md".to_owned()),
+        ..passage()
+    });
+    for anchor in [blank, outside] {
+        let (code, _) = window.save(PANEL, None, Some(anchor), "why?").unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidRequest);
+    }
+    let id = window
+        .save(PANEL, None, Some(part()), "why?")
+        .unwrap()
+        .unwrap();
+    let action = ThreadAction::SendDrafts {
+        drafts: vec![DraftSend {
+            id,
+            place: DraftPlace::At {
+                start: 1,
+                end: 1,
+                section: 0,
+                blob: None,
+            },
+        }],
+        terminal: Some(rig.term.clone()),
+    };
+    let (code, _) = window.act(PANEL, action).unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidRequest);
+    let thread = window.wait(PANEL, |thread| !thread.drafts.is_empty());
+    assert_eq!(drafts(&thread), [(id, "why?")]);
+    rig.stays_at(0);
+}
+
 #[test]
 fn a_bad_anchor_is_refused() {
     let rig = rig();
@@ -1952,7 +2091,9 @@ fn a_bad_anchor_is_refused() {
         .unwrap();
     let thread = window.wait(PANEL, |thread| !thread.drafts.is_empty());
     assert_eq!(thread.drafts.len(), 1);
-    let Anchor::Diff(kept) = &thread.drafts[0].anchor;
+    let Anchor::Diff(kept) = &thread.drafts[0].anchor else {
+        panic!("{thread:?}");
+    };
     assert!(!kept.lost);
 }
 
