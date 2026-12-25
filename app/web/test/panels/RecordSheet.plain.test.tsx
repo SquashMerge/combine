@@ -29,8 +29,8 @@ beforeEach(() => {
     return this.matches('.records-log-scroller') ? this.childElementCount * LINE : 0;
   });
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-    if (this.matches('.records-log-scroller')) return new DOMRect(0, 0, 700, 100);
-    if (this.matches('.data-panel, .data-panel-content')) return new DOMRect(0, 0, width, 100);
+    if (this.matches('.records-log-scroller')) return new DOMRect(0, 0, width, 100);
+    if (this.matches('.data-panel, .data-panel-content')) return new DOMRect(0, -30, width, 130);
     const at = this.matches('.records-log-line') ? [...this.parentElement!.children].indexOf(this) : -1;
     return at < 0 ? new DOMRect(0, 0, 0, 0) : new DOMRect(0, at * LINE - this.parentElement!.scrollTop, 700, LINE);
   });
@@ -209,6 +209,8 @@ describe('20: a log', () => {
     log().scrollTop = 200;
     showFields(log());
     expect([shows('text'), placed()]).toEqual(['line 14', 'top']);
+    // Its toolbar, 30 px high, stays free.
+    expect(document.querySelector<HTMLElement>('.record-sheet-layer')!.style.getPropertyValue('--sheet-room')).toBe('100px');
     const seen = [1, 2, 3, 4].map(() => {
       fireEvent.click(button('Previous'));
       return [shows('text'), placed()];
@@ -227,6 +229,23 @@ describe('20: a log', () => {
     expect([shows('text'), document.activeElement]).toEqual(['line 2', log()]);
     press('Escape');
     expect(sheet()).toBeNull();
+  });
+
+  it('takes a line as it is pressed, as a running log moves on before the click', async () => {
+    await mount(LOG, lines(0, 7));
+    fireEvent.mouseDown(line('line 2'));
+    expect([sheet(), isPaused()]).toEqual([null, false]);
+    showFields(log());
+    fireEvent.click(section().querySelector('.records-log-pause')!);
+    fireEvent.mouseDown(line('line 3'), { button: 2 });
+    fireEvent.mouseDown(line('line 3'), { ctrlKey: true });
+    expect([shows('text'), isPaused()]).toEqual(['line 6', false]);
+    fireEvent.mouseDown(line('line 3'));
+    expect([shows('text'), isPaused(), marked()]).toEqual(['line 3', true, ['line 3']]);
+    const body = sheet()!.querySelector('.record-sheet-body');
+    fireEvent.click(log());
+    fireEvent.click(log().children[3]!);
+    expect(sheet()!.querySelector('.record-sheet-body')).toBe(body);
   });
 
   it('a click on the line it shows isn’t another line, though the log has just moved up', async () => {

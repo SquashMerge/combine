@@ -43,7 +43,7 @@ import {
   textMeasurer,
 } from './columns';
 import { el, stateNode } from './dom';
-import { registerPlainRecords } from './plainRecords';
+import { registerPlainRecords } from '../plainRecords';
 import { openColumnsPopover, openFilterPopover } from './popover';
 import type { ColumnChoice, ColumnsPopover, FilterData, FilterPopover } from './popover';
 

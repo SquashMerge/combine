@@ -3,7 +3,7 @@ import { LogPause } from '../../model/logPause';
 import { BARE_ENVELOPE_BYTES, LogRetention, recordBytes } from '../../model/logRetention';
 import type { JsonObject } from '../../model/records';
 import { el, stateNode } from './dom';
-import { registerPlainRecords } from './plainRecords';
+import { registerPlainRecords } from '../plainRecords';
 
 /** Within this many pixels of the end, the log is following its tail. */
 const TAIL_SLACK = 4;

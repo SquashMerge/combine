@@ -1,4 +1,4 @@
-import type { JsonObject } from '../../model/records';
+import type { JsonObject } from '../model/records';
 
 /** What a panel without a View shows, for what is told of a record outside its table or log. */
 export interface PlainRecords {

@@ -6,7 +6,7 @@ import { type CSSProperties, type RefObject, useCallback, useEffect, useLayoutEf
 import type { OpenUrlPort } from '../ipc/port';
 import { type ShownRecord, findRecord, recordAt, recordName } from '../model/recordFields';
 import type { JsonObject } from '../model/records';
-import { type PlainRecords, plainRecords } from '../renderers/records/plainRecords';
+import { type PlainRecords, plainRecords } from '../renderers/plainRecords';
 import { focusGivenBack, viewElementIsLive } from '../renderers/view/viewEvents';
 import { ignoreDoubleClick } from './doubleClick';
 import { RecordFields } from './RecordFields';
@@ -257,7 +257,12 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
     // selected is known only as the button goes down.
     // null when the menu is asked for by key, which finds the selection as it is.
     let selected: boolean | null = null;
-    const pressed = (event: MouseEvent) => { selected = isSelected(event.target as Element); };
+    const pressed = (event: MouseEvent) => {
+      const target = event.target as Element;
+      selected = isSelected(target);
+      // The lines of a running log move on before the click comes, which then belongs to none of them.
+      if (event.button === 0 && !event.ctrlKey && target.closest('.records-log-line') !== null) follow(rowOf(target));
+    };
     const typed = () => { selected = null; };
     const context = (event: MouseEvent) => {
       const target = event.target as Element;
@@ -375,8 +380,10 @@ function Sheet({ at, recordType, opening, step, gone, panel, layer, inSight, mar
     const whole = element.getBoundingClientRect();
     const frame = frameOf(element)?.getBoundingClientRect() ?? whole;
     const outer = { width: whole.width, top: Math.max(whole.top, frame.top), bottom: Math.min(whole.bottom, frame.bottom) };
-    const content = element.querySelector(':scope > .data-panel-content:not([hidden])')?.getBoundingClientRect();
-    const start = Math.min(Math.max(outer.top, content?.top ?? outer.top), outer.bottom);
+    const content = element.querySelector(':scope > .data-panel-content:not([hidden])');
+    // Below a log's own toolbar, which resumes it.
+    const room = (content?.querySelector('.records-log-scroller') ?? content)?.getBoundingClientRect();
+    const start = Math.min(Math.max(outer.top, room?.top ?? outer.top), outer.bottom);
     const height = outer.bottom - start;
     const wide = outer.width >= WIDE;
     const line = inSight()?.getBoundingClientRect() ?? null;
