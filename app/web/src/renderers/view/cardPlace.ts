@@ -14,6 +14,11 @@ const CARDS = '.combine-view__diff-thread, .combine-view__diff-comment';
 /** What a card's height is made of: one of them is held, so the text stays where a width or an edit moves the rest. */
 const PARTS = 'p, li, pre, tr, h1, h2, h3, h4, h5, h6, button';
 
+const replyOf = (part: Element) => part.closest<HTMLElement>('[data-reply]')?.dataset.reply;
+/** Those of one reply, or the card's own, which are in none. */
+const partsOf = (card: Element, reply: string | undefined) =>
+  [...card.querySelectorAll(PARTS)].filter((part) => replyOf(part) === reply);
+
 const topOf = (element: Element, hostTop: number) => element.getBoundingClientRect().top - hostTop;
 const edgeOf = (file: Element) => file.querySelector('h3')?.getBoundingClientRect().height ?? 0;
 
@@ -43,8 +48,8 @@ export function cardOnScreen(row: Element, hostTop: number, hostBottom: number):
     const at = cards.findIndex(below);
     const card = cards[at];
     if (key === undefined || card === undefined || card.getBoundingClientRect().top >= hostBottom) continue;
-    const parts = [...card.querySelectorAll(PARTS)];
-    const part = parts.findIndex(below);
+    const part = [...card.querySelectorAll(PARTS)].find(below);
+    const reply = part === undefined ? undefined : replyOf(part);
     const next = cards[at + 1];
     const line = lineOf(file, card);
     const above = card.closest('[data-cards]')?.previousElementSibling;
@@ -52,7 +57,9 @@ export function cardOnScreen(row: Element, hostTop: number, hostBottom: number):
       ...line, key, offset: above == null ? 0 : topOf(above, hostTop),
       card: {
         id: idOf(card), offset: topOf(card, hostTop),
-        ...(part < 0 ? {} : { part, at: topOf(parts[part]!, hostTop) }),
+        ...(part === undefined ? {} : {
+          part: partsOf(card, reply).indexOf(part), at: topOf(part, hostTop), ...(reply === undefined ? {} : { reply }),
+        }),
         ...(next === undefined ? {} : { next: idOf(next) }),
       },
     };
@@ -117,7 +124,7 @@ export function cardMoved(row: Element, key: string, card: CardPlace, hostTop: n
   const file = fileIn(row, key);
   const element = cardIn(file, card.id);
   if (file === undefined || element === undefined) return null;
-  const part = card.part === undefined || card.at === undefined ? undefined : element.querySelectorAll(PARTS)[card.part];
+  const part = card.part === undefined || card.at === undefined ? undefined : partsOf(element, card.reply)[card.part];
   const by = part === undefined ? topOf(element, hostTop) - card.offset : topOf(part, hostTop) - card.at!;
   // One that is shorter by now, as a thread resolved since, isn't left out of sight.
   const edge = edgeOf(file);

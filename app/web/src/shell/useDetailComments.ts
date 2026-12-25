@@ -33,6 +33,8 @@ export interface DetailBox {
   id: DecimalU64 | null;
   by: PickedBy;
   text: string;
+  /** The words a new one opened with, if any: left as they are, nobody wrote them. */
+  opened?: string;
 }
 
 /** The comments on one diff. */
@@ -68,7 +70,7 @@ export const countOf = (count: number): string => `${count} ${count === 1 ? 'com
 
 export const countUnsent = (count: number): string => `${count} unsent ${count === 1 ? 'comment' : 'comments'}`;
 
-/** What the box would leave: its text as a draft. An empty one leaves nothing, or its draft as it was. */
+/** The drafts with the box's text as one. An empty one adds nothing, or leaves its draft as it was. */
 function withBox({ drafts, box }: DetailEntry, id: DecimalU64): readonly DetailDraft[] {
   if (box === null || box.text.trim() === '') return drafts;
   return box.id === null ? [...drafts, { id, anchor: box.anchor, text: box.text }]
@@ -76,8 +78,12 @@ function withBox({ drafts, box }: DetailEntry, id: DecimalU64): readonly DetailD
 }
 
 const NEXT = '0' as DecimalU64;
-/** The comments not sent, with the box's own. */
-export const unsent = (entry: DetailEntry): number => withBox(entry, NEXT).length;
+/** What leaving the box would keep: of a new comment only words the user wrote. */
+const written = (entry: DetailEntry, id: DecimalU64): readonly DetailDraft[] =>
+  (entry.box?.id === null && entry.box.text === entry.box.opened ? entry.drafts : withBox(entry, id));
+
+/** The comments not sent, with the box's own if the user wrote it. */
+export const unsent = (entry: DetailEntry): number => written(entry, NEXT).length;
 
 /** What a press of Send would do now. */
 export interface SendPlan {
@@ -214,7 +220,7 @@ export class DetailCommentStore {
       return;
     }
     this.leave(key);
-    this.open(key, { anchor, id: null, by, text }, choice);
+    this.open(key, { anchor, id: null, by, text, ...(text === '' ? {} : { opened: text }) }, choice);
   }
 
   edit(key: DetailKey, id: DecimalU64, choice: ThreadChoice): void {
@@ -239,10 +245,19 @@ export class DetailCommentStore {
     this.change(key, ({ box }) => (box === null ? {} : { box: { ...box, text } }));
   }
 
-  /** Closes the box. Its text is kept as a draft, however long. */
+  /** Closes the box. Its text is kept as a draft, however long, but not one still as the box opened with it. */
   leave(key: DetailKey): void {
+    this.done(key, written);
+  }
+
+  /** Makes the box's text a draft as it is. */
+  add(key: DetailKey): void {
+    this.done(key, withBox);
+  }
+
+  private done(key: DetailKey, keep: typeof withBox): void {
     if (this.entry(key).box === null) return;
-    this.change(key, (entry) => ({ drafts: withBox(entry, String(this.made += 1) as DecimalU64), box: null, wantsFocus: false }));
+    this.change(key, (entry) => ({ drafts: keep(entry, String(this.made += 1) as DecimalU64), box: null, wantsFocus: false }));
   }
 
   focused(key: DetailKey): void {
@@ -307,7 +322,7 @@ export class DetailCommentStore {
     const { out } = this.entry(key);
     const { agent, message, ids, count, problem } = this.plan(key, space);
     if (out || agent === undefined || space.session === null || problem !== null || count === 0) return;
-    this.leave(key);
+    this.add(key);
     this.change(key, () => ({ out: true, said: null }));
     const done = (next: Partial<DetailEntry>) => this.change(key, () => ({ out: false, ...next }));
     const refused = (text: string) => done({ said: { text, refused: true } });

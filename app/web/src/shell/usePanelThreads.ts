@@ -245,8 +245,11 @@ export class ThreadStore implements ThreadControls {
     const entry = this.entries.get(key);
     if (entry === undefined) return;
     // Every text typed, the box's first.
-    const targets = [...new Set([draftTarget(entry), ...Object.keys(entry.drafts)])]
-      .filter((target) => (entry.drafts[target] ?? '') !== '');
+    const { comment } = entry;
+    const targets = [...new Set([draftTarget(entry), ...Object.keys(entry.drafts)])].filter((target) => {
+      const text = entry.drafts[target] ?? '';
+      return text !== '' && !(target === COMMENT_TARGET && comment?.id === null && text === comment.opened);
+    });
     const first = targets[0];
     if (this.dismissed.has(key) || first === undefined) {
       this.discard(space, panel);
@@ -437,7 +440,9 @@ export class ThreadStore implements ThreadControls {
       this.change(space, panel, () => ({ comment: next, wantsFocus: true }));
       return;
     }
-    this.leave(space, panel, expected, () => this.onComment(space, panel, { anchor, id: null, by, key: newKey() }, text, choice));
+    this.leave(space, panel, expected, () => this.onComment(space, panel, {
+      anchor, id: null, by, key: newKey(), ...(text === '' ? {} : { opened: text }),
+    }, text, choice));
   }
 
   edit(space: SpaceKey, panel: string, draft: PanelDraft, choice: ThreadChoice, expected: ActionSession | null): void {
@@ -472,7 +477,7 @@ export class ThreadStore implements ThreadControls {
     }
     const text = entry.drafts[COMMENT_TARGET] ?? '';
     const saved = entry.thread?.drafts.find((draft) => draft.id === box.id);
-    // An empty new comment leaves nothing, and an edit left empty or as it was changes nothing.
+    // An empty new comment, or one as it was opened, leaves nothing, and an edit left so changes nothing.
     if (text.trim() === '' || text === saved?.text || text === box.opened || pathTooLong(box.anchor.path)) {
       this.change(space, panel, commentDone);
       then?.();
@@ -501,8 +506,8 @@ export class ThreadStore implements ThreadControls {
     const text = entry.drafts[COMMENT_TARGET] ?? '';
     const key = keyOf(space, panel);
     const drafts = entry.thread?.drafts ?? [];
-    // Saved as it was opened: newer words from elsewhere stay.
-    if (send === undefined && text === box.opened) {
+    // An edit saved as it was opened: newer words from elsewhere stay.
+    if (send === undefined && box.id !== null && text === box.opened) {
       this.change(space, panel, commentDone);
       return Promise.resolve(true);
     }

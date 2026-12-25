@@ -104,9 +104,9 @@ function Text({ comment, whole, onCut }: { comment: Comment; whole: boolean; onC
   // Apart, so that React never has children where the fragment goes.
   return fragment == null
     ? <div key="plain" ref={box} className="combine-view__diff-thread-text" data-whole={whole ? 'true' : undefined}
-        data-cut={cut ? 'true' : undefined} data-plain="true">{source}</div>
+        data-cut={cut ? 'true' : undefined} data-reply={comment.url} data-plain="true">{source}</div>
     : <div key="drawn" ref={box} className="combine-view__diff-thread-text" data-whole={whole ? 'true' : undefined}
-        data-cut={cut ? 'true' : undefined} />;
+        data-cut={cut ? 'true' : undefined} data-reply={comment.url} />;
 }
 
 function When({ at, now }: { at: string; now: number }) {
@@ -116,7 +116,7 @@ function When({ at, now }: { at: string; now: number }) {
 
 function Reply({ comment, whole, now, onCut }: { comment: Comment; whole: boolean; now: number; onCut: (cut: boolean) => void }) {
   return (
-    <div className="combine-view__diff-thread-reply">
+    <div className="combine-view__diff-thread-reply" data-reply={comment.url}>
       <p className="combine-view__diff-thread-head">
         <span>{comment.author}</span>
         <When at={comment.created_at} now={now} />

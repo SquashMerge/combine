@@ -50,9 +50,11 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
   const popup = next !== undefined;
   const space = offer.space(at.space);
   const terminal = picked(entry.choice, space, null) ?? undefined;
-  const count = unsent(entry);
   // Worked out here for the limits, and again at the press.
   const plan = useMemo(() => store.plan(at, space), [at, entry, space, store]);
+  const { count } = plan;
+  // A box still as it opened isn't one of them, though Send takes it.
+  const written = unsent(entry);
   const rows = store.sorted(at, drafts);
 
   // A newer diff may move the rows under the pointer. The user's own changes and tabs don't count.
@@ -108,8 +110,8 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
       {count > 0 && (
         <div className="request-line request-line-wraps">
           <span className="request-summary" role="status" data-testid="detail-comments-state">
-            {!popup ? standing(count, unsure !== null, at.subject.label === '' ? '' : ` on ${at.subject.label}`)
-              : `${countOf(count)}${unsure === null ? ' not sent' : ', may have been sent already'}`}
+            {written === 0 ? '' : !popup ? standing(written, unsure !== null, at.subject.label === '' ? '' : ` on ${at.subject.label}`)
+              : `${countOf(written)}${unsure === null ? ' not sent' : ', may have been sent already'}`}
           </span>
           {drafts.length > 0 && (
             <button type="button" aria-label={expanded ? 'Hide comments' : 'Show comments'} aria-expanded={expanded}
@@ -181,14 +183,14 @@ function Box({ offer: { store }, at, box, wantsFocus }: {
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
           if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || composing(event)) return;
           event.preventDefault();
-          if (!event.repeat && !empty) store.leave(at);
+          if (!event.repeat && !empty) store.add(at);
         }} />
       <div className="request-buttons">
         <button type="button" data-testid="detail-comment-save" aria-disabled={empty ? 'true' : undefined} onClick={(event) => {
           if (empty || event.detail > 1) return;
           // WebKit focuses no clicked button. From the field the focus goes on to the lines.
           field.current?.focus();
-          store.leave(at);
+          store.add(at);
         }}>
           {box.id === null ? 'Add comment' : 'Save'}
         </button>

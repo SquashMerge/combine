@@ -368,6 +368,10 @@ describe('comments on a diff in the window', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(500); });
       await click(address('t'));
       expect(field().value).toBe('Address this comment.');
+      // Left as it is, it was never written.
+      const saves = app.daemon.threadDrafts.length;
+      await escape();
+      expect([box(), app.daemon.threadDrafts.length]).toEqual([null, saves]);
     });
 
     it('41: one whose line is gone is handed over with the lines it was written on', async () => {
@@ -375,6 +379,7 @@ describe('comments on a diff in the window', () => {
         was: { start: 40, end: 41, lines: [{ text: 'gone', changed: false, cut: false }, { text: 'too', changed: true, cut: false }] } })) });
       await app.push(drafts());
       await click(address('t'));
+      type('Do it');
       await escape();
       const { anchor: at } = app.daemon.threadDrafts[0]!.draft;
       expect(at).toMatchObject({ start: 40, end: 41, blob: null, lines: [{ text: 'gone' }, { text: 'too' }] });
@@ -389,6 +394,7 @@ describe('comments on a diff in the window', () => {
     it('41a: a range is cut to what is in the diff, and its last line is always in the quote', async () => {
       const app = await mount({ records: on(thread('u', 24, { start: 2, was: { ...thread('u', 24, { start: 5 }).was!, start: 2 } })) });
       await click(address('u'));
+      type('Do it');
       await escape();
       const { anchor: at } = app.daemon.threadDrafts[0]!.draft;
       expect([at!.start, at!.end, at!.lines.length, at!.lines.at(-1)!.text]).toEqual([5, 24, 20, 'line 24']);

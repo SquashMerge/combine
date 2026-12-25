@@ -125,7 +125,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
     else if (entry !== undefined && !entry.out && unsent(entry) > 0) setClosing(true);
     else onClose();
   }
-  /** Escape goes back one step: from the question, from the box, which becomes a draft, then out. */
+  /** Escape goes back one step: from the question, from the box, whose words become a draft, then out. */
   function escape(): void {
     if (asking) setClosing(false);
     else if (commentKey !== null && store !== undefined && store.entry(commentKey).box !== null) store.leave(commentKey);

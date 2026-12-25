@@ -249,7 +249,7 @@ describe('40, 41: a review thread in the popup', () => {
     expect([box()!.value, box()!.selectionStart, box()!.selectionEnd]).toEqual([ADDRESS_TEXT, 0, ADDRESS_TEXT.length]);
     expect(box()!.getAttribute('aria-label')).toBe('Comment on src/file-0.ts, new line 3, about alice\'s comment');
     expect(within(strip()).getByText("About alice's comment")).toBeTruthy();
-    expect(state()).toBe('1 comment not sent');
+    expect(state()).toBe('');
     await click('Add comment');
     expect(cards()[0]!.textContent).toContain("About alice's comment");
     expect(cards()[0]!.getAttribute('aria-label')).toBe("Comment on new line 3, Not sent, About alice's comment");
@@ -269,6 +269,7 @@ describe('40, 41: a review thread in the popup', () => {
   it('keeps its lines at a Shift-click, which starts a comment of its own', async () => {
     const app = await open();
     await address(app);
+    write('Do it');
     const cell = [...lineAt(0, 8)!.querySelectorAll<HTMLElement>('.combine-view__diff-num')].at(-1)!;
     fireEvent.mouseDown(cell, { button: 0, buttons: 1, shiftKey: true, clientY: cell.closest('.combine-view__diff-row')!.getBoundingClientRect().top + 9 });
     fireEvent.mouseUp(cell, { button: 0, shiftKey: true });
@@ -278,13 +279,37 @@ describe('40, 41: a review thread in the popup', () => {
     });
   });
 
-  it('two threads on a line are two comments, and closing asks about them', async () => {
+  it('is dropped by leaving it as it opened, and nothing is asked about it', async () => {
     const app = await open();
     await address(app);
-    await address(app, { ...reviewed, about: { ...about, url: 'https://git.example/r2' } });
-    expect(state()).toBe('2 comments not sent');
+    await escape();
+    expect([box(), app.store.entry(app.key).drafts, app.close.mock.calls.length]).toEqual([null, [], 0]);
+    await address(app);
+    expect(app.store.unsentInAll()).toBe(0);
     await click('Close');
-    expect(question()!.textContent).toContain("2 comments aren't sent.");
+    expect([screen.queryByTestId('detail-close-question'), app.close.mock.calls.length]).toEqual([null, 1]);
+    // Changed and left, it is kept.
+    write('Do it');
+    expect(app.store.unsentInAll()).toBe(1);
+    await escape();
+    expect(app.store.entry(app.key).drafts.map(({ text }) => text)).toEqual(['Do it']);
+  });
+
+  it('is sent as it opened', async () => {
+    const app = await open();
+    await address(app);
+    await click(/^Send 1 to Claude$/);
+    expect(app.prompts.calls[0]!.text).toContain(`The comment: ${ADDRESS_TEXT}`);
+  });
+
+  it('two threads on a line are two comments, and closing asks about the one the user wrote', async () => {
+    const app = await open();
+    await address(app);
+    write('Do it');
+    await address(app, { ...reviewed, about: { ...about, url: 'https://git.example/r2' } });
+    expect([state(), screen.getByRole('button', { name: 'Send 2 to Claude' }) !== null]).toEqual(['1 comment not sent', true]);
+    await click('Close');
+    expect(question()!.textContent).toContain("1 comment isn't sent.");
   });
 
   it('41: one whose lines are gone says so to the agent', async () => {

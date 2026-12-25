@@ -4,9 +4,10 @@ import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type {
   DiffAnchor, HoldReason, PanelRequest, PanelThread, ThreadMessage, ThreadPhase, ThreadSpace, ThreadTerminal,
 } from '../../src/model/panelThreads';
+import type { PanelList, PanelsEvent } from '../../src/model/panels';
 import type { SpaceKey } from '../../src/model/space';
 import { useDiffComments } from '../../src/panels/useDiffComments';
-import { ThreadStore } from '../../src/shell/usePanelThreads';
+import { ThreadStore, unsentComments } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const SPACE: SpaceKey = { hostId: 'host-1' as HostId, path: '/work' };
@@ -202,8 +203,44 @@ describe('39: a review thread', () => {
   it('keeps its lines whatever says they were made longer', () => {
     const app = mount(thread([]));
     act(() => app.comments().address!(REVIEWED, 'pointer'));
+    act(() => app.store.setDraft(SPACE, 'p', 'Do it'));
     act(() => app.comments().pick!({ ...ANCHOR, end: 9 }, { by: 'pointer', extended: true }));
     expect(app.port.threadDrafts[0]!.draft.anchor).toEqual(REVIEWED);
+  });
+
+  it('is dropped by leaving it as it opened, and saved so by Add comment', async () => {
+    const app = mount(thread([]));
+    const { session } = app.space;
+    const address = () => act(() => app.comments().address!(REVIEWED, 'pointer'));
+    address();
+    expect(unsentComments(entry(app))).toBe(0);
+    act(() => app.store.leave(SPACE, 'p', session));
+    expect(entry(app)).toMatchObject({ open: false, comment: null, drafts: {} });
+    // Other lines picked are left with nothing to save.
+    address();
+    act(() => app.comments().pick!({ ...ANCHOR, start: 9, end: 9 }, { by: 'pointer', extended: false }));
+    expect(entry(app)).toMatchObject({ comment: { anchor: { start: 9 } }, drafts: { comment: '' } });
+    expect(app.port.threadDrafts).toHaveLength(0);
+    address();
+    await act(async () => { void app.store.saveComment(SPACE, 'p', session!); });
+    expect(app.port.threadDrafts[0]!.draft).toMatchObject({ text: 'Address this comment.', anchor: { about: ABOUT } });
+    // The user wanted it: once a save has failed, leaving tries again.
+    await act(async () => { app.port.threadDrafts[0]!.reject(new Error('Gone')); });
+    act(() => app.store.leave(SPACE, 'p', session));
+    expect(app.port.threadDrafts).toHaveLength(2);
+  });
+
+  it.each([['Address this comment.', false], ['Do it', true]])('keeps %j of a panel that was removed: %s', (text, kept) => {
+    const app = mount(thread([]));
+    const list = (panels: PanelList['panels']) => act(() => app.store.receive({
+      kind: 'list', hostId: 'host-1', nativeSession: '1' as DecimalU64, request: null,
+      list: { space: '/work', panels, closedPanels: [], skipped: [], error: null } as unknown as PanelList,
+    } as PanelsEvent));
+    list([{ id: 'p', state: 'validated' }] as unknown as PanelList['panels']);
+    act(() => app.comments().address!(REVIEWED, 'pointer'));
+    act(() => app.store.setDraft(SPACE, 'p', text));
+    list([]);
+    expect(app.store.goneHomeless(SPACE, new Set()) !== null).toBe(kept);
   });
 
   it('44: can’t be handed over offline', () => {

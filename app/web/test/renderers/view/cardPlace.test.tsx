@@ -62,7 +62,7 @@ async function panel(first: readonly { path: string }[], cards: readonly DiffCar
   };
 }
 
-const replies = (count: number) => Array.from({ length: count }, (_, n) => said('bob', `Reply ${n}.`));
+const replies = (count: number) => Array.from({ length: count }, (_, n) => said('bob', `Reply ${n}.`, { url: `https://example.com/pull/12#r${n}` }));
 const long = (id: string, line: number) => thread(id, line, { comments: replies(10) });
 const pair = (...items: BoundThread[]) => [file(0, 30), reviewed(file(1, 60), items)];
 /** Twelve outdated ones above the first line: 1,080px of them. */
@@ -106,6 +106,23 @@ describe('a refresh while only threads are in sight', () => {
     expect(at('t')).toBe(-200);
     await refresh([file(0, 90), reviewed(file(1, 80, 'a1a1a1a..d4d4d4d'), [long('t', 41)])]);
     expect(at('t')).toBe(-200);
+  });
+
+  it('keeps the reply it reads as the thread gets new ones, and older ones aren’t sent any more', async () => {
+    const { refresh } = await inside(200);
+    const reading = () => offsetOf([...card('t')!.querySelectorAll('p')].find((each) => each.textContent === 'Reply 4.')!);
+    expect(reading()).toBe(30);
+    const now = (count: number) => replies(count).filter((_, n) => n === 0 || n > count - 10);
+    await refresh(pair(thread('t', 20, { comments: now(11), comments_total: 11 }), thread('u', 20)));
+    expect([reading(), at('t')]).toEqual([30, -160]);
+    await refresh(pair(thread('t', 20, { comments: now(13), comments_total: 13 }), thread('u', 20)));
+    expect([reading(), at('t')]).toEqual([30, -80]);
+  });
+
+  it('shows a thread that is shorter by now from its top', async () => {
+    const { refresh } = await inside(200);
+    await refresh(pair(thread('t', 20, { comments: replies(2) }), thread('u', 20)));
+    expect(at('t')).toBe(28);
   });
 
   it('keeps it in the list drawn on, and at another width', async () => {

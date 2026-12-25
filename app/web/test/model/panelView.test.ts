@@ -187,7 +187,7 @@ describe('a diff list\'s stored state (row 28)', () => {
   });
 
   it('488: round trips a card being read, also in a file without lines, and drops a bad one alone', () => {
-    const card = { id: 'thread:t', offset: -700, part: 4, at: 31, next: 'thread:u' };
+    const card = { id: 'thread:t', offset: -700, part: 4, reply: 'https://example.com/r1', at: 31, next: 'thread:u' };
     const back = (kept: unknown) => parsePanelView({
       version: 1, kind: 'k', sites: { '': { place: { key: 'c', index: 2, offset: 0, left: 0, line: kept } } },
     })!.sites.get('')!.site.place!.line;
@@ -197,6 +197,8 @@ describe('a diff list\'s stored state (row 28)', () => {
       expect(parsePanelView(entry)!.sites.get('')!.site.place!.line).toEqual(each);
     }
     for (const bad of ['t', { offset: 1 }, { id: '' }]) expect(back({ ...line, card: bad })).toEqual(line);
+    const { reply: _reply, ...rest } = card;
+    expect(back({ ...line, card: { ...card, reply: 7 } })).toEqual({ ...line, card: rest });
     expect(back({ ...line, card: { ...card, part: -1, next: 7 } })).toEqual({ ...line, card: { id: 'thread:t', offset: -700 } });
   });
 

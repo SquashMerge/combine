@@ -594,7 +594,7 @@ export interface CommentBox {
   by: PickedBy;
   /** Sent with every save of it as a new comment, so that the host stores it once. */
   key: string;
-  /** The words an edit opened with: left as they are, it changes nothing. */
+  /** The words the box opened with, if any. Left as they are, an edit changes nothing, and a new comment is one nobody wrote. */
   opened?: string;
 }
 

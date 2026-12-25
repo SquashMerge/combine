@@ -54,8 +54,10 @@ export interface LinePlace {
 export interface CardPlace {
   id: string;
   offset: number;
-  /** The first part of it in sight, by its position in the card, and where that sat. */
+  /** The first part of it in sight, by its position in the reply it is in, else in the card, and where that sat. */
   part?: number;
+  /** The link of the reviewer's comment that part is in: a thread's replies come and go. */
+  reply?: string;
   at?: number;
   /** The card after it in the file, which stands in for one that is gone. */
   next?: string;
@@ -138,8 +140,8 @@ const cardId = (value: unknown): value is string => typeof value === 'string' &&
 
 function parseCard(value: unknown): CardPlace | undefined {
   if (!isObject(value) || !cardId(value.id)) return undefined;
-  const { id, offset, part, at, next } = value;
-  return { id, offset: finite(offset), ...(whole(part) ? { part, at: finite(at) } : {}), ...(cardId(next) ? { next } : {}) };
+  const { id, offset, part, reply, at, next } = value;
+  return { id, offset: finite(offset), ...(whole(part) ? { part, at: finite(at), ...(cardId(reply) ? { reply } : {}) } : {}), ...(cardId(next) ? { next } : {}) };
 }
 
 /** The newest folds that fit. */

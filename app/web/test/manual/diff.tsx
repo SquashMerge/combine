@@ -1478,8 +1478,9 @@ async function cardsKeepLine(width: number): Promise<Check> {
 
 const REVIEWED = { node: 'list', item: { ...FILE, threads: '/threads' } };
 const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+let comments = 0;
 const said = (author: string, body_markdown: string, hours = 50, over: Partial<BoundThread['comments'][number]> = {}) => ({
-  author, created_at: ago(hours), url: 'https://example.com/pull/12#c', body_markdown, cut: false, hidden: false, ...over,
+  author, created_at: ago(hours), url: `https://example.com/pull/12#c${comments += 1}`, body_markdown, cut: false, hidden: false, ...over,
 });
 
 /** A thread on the line of the file, or on what it was if `over` says so. */
@@ -1982,7 +1983,7 @@ async function popup(what: string): Promise<Check[]> {
     await reached('t5');
     press('t5');
     await settle();
-    store.leave(key);
+    store.add(key);
     // Past the time in which a click is taken for one on what was there before the card came.
     await new Promise((done) => { setTimeout(done, 600); });
     await reached('t4');
