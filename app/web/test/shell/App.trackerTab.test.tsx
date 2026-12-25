@@ -282,6 +282,12 @@ describe('a press on the line of a row', () => {
     expect(fireEvent.mouseDown(await within(list()).findByText('Words'), { detail: 2 })).toBe(true);
   });
 
+  it('and beside the tracker, not the focused tile, when no tile follows', async () => {
+    const { mutations } = await mountApp(split(tile('t3', ['notes']), tile('t2', [TRACKER_TAB])), 't3', [FROM_BUILD]);
+    await click(line('From build'));
+    expect(mutations()).toMatchObject([[{ op: 'split_tile', tile: 't2' }, { op: 'add_panel', tile: 't-new' }]]);
+  });
+
   it('and beside the tracker when no tile follows', async () => {
     const { mutations } = await mountApp(tile('t2', [TRACKER_TAB]), 't2', [FROM_BUILD]);
     await click(line('From build'));
