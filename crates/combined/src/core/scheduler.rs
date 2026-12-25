@@ -1876,6 +1876,21 @@ fn shared_kind_fallback_approved(
 
 /// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
 /// manifest and no approval. Its hash slot holds the params digest.
+const BASE_SHOWN_CHARS: usize = 80;
+
+/// What a `git.base` that names nothing to compare with reads as, its value cut short.
+fn not_a_base(value: &Value) -> String {
+    let cut = |text: &str| match text.char_indices().nth(BASE_SHOWN_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    };
+    let shown = match value {
+        Value::String(text) => Value::from(cut(text)).to_string(),
+        other => cut(&other.to_string()),
+    };
+    format!("{shown} isn't a branch or commit.")
+}
+
 fn evaluate_changes(
     file: &PluginPanelFile,
     settings: SettingsInput<'_>,
@@ -1890,9 +1905,18 @@ fn evaluate_changes(
     ) {
         return stopped(problem);
     }
+    let typed = match settings {
+        SettingsInput::Loaded(loaded) => loaded.values.get(BASE_SETTING),
+        _ => None,
+    };
     let resolution = match resolve_params(&changes_base_schema(), &BTreeMap::new(), settings) {
         Ok(resolution) => resolution,
-        Err(problem) => return stopped(problem),
+        Err(mut problem) => {
+            if let Some(value) = typed.filter(|_| problem.code == ProblemCode::InvalidParams) {
+                problem.message = not_a_base(value);
+            }
+            return stopped(problem);
+        }
     };
     let text = resolution
         .params
@@ -1905,7 +1929,7 @@ fn evaluate_changes(
         Err(NotABase) => {
             return stopped(Problem {
                 code: ProblemCode::InvalidParams,
-                message: format!("the space setting {BASE_SETTING} isn't a branch or commit name"),
+                message: not_a_base(&Value::from(text)),
                 param: None,
                 level: Some(ParamLevel::Setting),
                 setting: Some(BASE_SETTING.to_owned()),
@@ -4225,13 +4249,6 @@ impl Scheduler {
         })
     }
 
-    /// Whether a run has been withdrawn, or overtaken, since it was ordered.
-    pub fn run_is_withdrawn(&self, ticket: RunTicket) -> bool {
-        self.running
-            .get(&ticket)
-            .is_none_or(|slot| slot.withdrawn || !self.current(slot, ticket))
-    }
-
     /// Whether a run is still the one its panel waits for.
     pub fn run_is_current(&self, ticket: RunTicket) -> bool {
         self.running
@@ -4239,8 +4256,8 @@ impl Scheduler {
             .is_some_and(|slot| self.current(slot, ticket))
     }
 
-    /// Drops a local changes read nobody waits for any more: nothing is recorded and it isn't
-    /// queued again.
+    /// Drops a local changes read whose git has ended and that nobody waits for: nothing is
+    /// recorded and it isn't queued again.
     pub fn drop_read(&mut self, ticket: RunTicket, now: Millis) {
         if !self.running.get(&ticket).is_some_and(|slot| slot.local) {
             return;

@@ -257,7 +257,7 @@ fn a_refresh_wins_over_a_check() {
     wait_for("the read began", || git.reads().len() == 2);
     git.change(file("new.rs"));
     rig.refresh_panel("local");
-    // The older read is withdrawn, and the one asked for begins beside it.
+    // The older read is withdrawn, and the one asked for begins once it has ended.
     wait_for("the refresh began", || git.reads().len() == 3);
     assert_eq!(git.cancelled(), 1);
     git.release();
@@ -272,10 +272,18 @@ fn a_withdrawn_read_is_dropped() {
     let mut rig = Rig::start(git.clone(), &["local"]);
     let first = rig.announced("local", |_| true);
 
-    // Another base while it reads.
     git.hold();
     git.change(file("b.rs"));
     wait_for("the read began", || git.reads().len() == 2);
+    // A setting that isn't the base: the read goes on.
+    rig.write(
+        "settings.json",
+        r#"{"version":1,"settings":{"jira.project":"ABC"}}"#,
+    );
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!((git.cancelled(), git.reads().len()), (0, 2));
+
+    // Another base while it reads.
     rig.write(
         "settings.json",
         r#"{"version":1,"settings":{"git.base":"release"}}"#,

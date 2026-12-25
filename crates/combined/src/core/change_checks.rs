@@ -1,52 +1,163 @@
-//! When the folder of a watched local changes panel is looked at again. Pure: the caller does the
-//! looking and passes the time in.
+//! The git jobs of local changes panels: the checks of the watched folders and the reads the
+//! scheduler orders. Pure: the caller runs git, cancels it, and passes the time in.
+//!
+//! One job runs at a time, and it holds its place until the caller says its git has ended,
+//! cancelled or not. What a panel shows changes only when a read of it ends, so a change seen by
+//! a check stays unseen, and is found again, until a read has shown it. Panels of one space with
+//! one base share their checks, spaces take turns, and a read that keeps failing on an untouched
+//! folder is asked for less and less often.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
+use super::scheduler::RunTicket;
 use crate::model::{BaseName, ChangesError, Fingerprint, Millis, SpaceId};
 
-/// The wait after a check that took under [`QUICK_MS`].
+/// The wait after a job that took under [`QUICK_MS`].
 const PAUSE_MS: u64 = 2_000;
 const QUICK_MS: u64 = 200;
-/// A slower check is waited for this many times over, so a folder costs a share of one core.
+/// A slower job is waited for this many times over, so a folder costs a share of one core.
 const COST_TIMES: u64 = 30;
 const PAUSE_MAX_MS: u64 = 5 * 60 * 1_000;
 
-/// A panel whose folder is to be looked at.
+/// A local changes panel.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ChangesKey {
     pub space: SpaceId,
     pub panel: String,
 }
 
-/// A look to make, and to answer with [`ChangeChecks::checked`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckOrder {
-    pub key: ChangesKey,
-    pub base: Option<BaseName>,
+/// What a check looks at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Folder {
+    space: SpaceId,
+    base: Option<String>,
 }
 
-#[derive(Debug, Default)]
-struct Watched {
+impl Folder {
+    fn new(space: &SpaceId, base: Option<&BaseName>) -> Folder {
+        Folder {
+            space: space.clone(),
+            base: base.map(|base| base.as_str().to_owned()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Watch {
     base: Option<BaseName>,
-    /// The panel is being read, so it isn't looked at: a check that found a change then
-    /// would have that read's result dropped.
-    reading: bool,
-    /// When the next look is due; `None` while one is running.
-    due: Option<Millis>,
-    /// Of the folder as the panel's result shows it. `None` before the first read and after a
-    /// failed one, so the next look asks for another.
-    shown: Option<Fingerprint>,
-    /// The failure the panel shows.
+    due: Millis,
+    /// Why the last check failed.
     failure: Option<ChangesError>,
-    read_failed: bool,
 }
 
-/// The checks of the watched panels. One runs at a time.
+/// How long a failed read is left alone while the folder stays as it was.
 #[derive(Debug, Default)]
-pub struct ChangeChecks {
-    panels: BTreeMap<ChangesKey, Watched>,
-    running: Option<ChangesKey>,
+struct Retry {
+    seen: Option<Fingerprint>,
+    wait: u64,
+    until: Millis,
+}
+
+/// Names a job to [`ChangeJobs::finished`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTicket(u64);
+
+/// What the caller does next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeJob {
+    /// Look at the folder and answer with [`ChangeJobs::finished`].
+    Check {
+        ticket: JobTicket,
+        space: SpaceId,
+        base: Option<BaseName>,
+    },
+    /// Read for the ordered run and answer with [`ChangeJobs::finished`].
+    Read { ticket: JobTicket, run: RunTicket },
+    /// An ordered read that is not to start.
+    Abandon { run: RunTicket, fate: ReadFate },
+}
+
+/// What becomes of an ordered read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFate {
+    /// Its result is the panel's.
+    Publish,
+    /// Nothing comes of it; the scheduler queues it again if its panel still waits for it.
+    Skip,
+    /// Its last client left: nothing comes of it and it isn't queued again.
+    Drop,
+}
+
+/// What an ended job asks of the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// Not the running job's ticket.
+    Stale,
+    Checked {
+        /// The panels to read again.
+        stale: Vec<ChangesKey>,
+        /// The check failed, and not as the one before it did.
+        news: bool,
+    },
+    Read {
+        run: RunTicket,
+        fate: ReadFate,
+        /// The read failed, and not as the panel's last one did.
+        news: bool,
+    },
+}
+
+#[derive(Debug)]
+struct Panel {
+    base: Option<BaseName>,
+    watched: bool,
+    /// What the last read that ended for it came to.
+    shown: Option<Result<Fingerprint, ChangesError>>,
+    /// What the last check of its folder saw.
+    found: Option<Fingerprint>,
+    /// Set while what it shows is a failure.
+    retry: Option<Retry>,
+}
+
+#[derive(Debug)]
+struct Read {
+    run: RunTicket,
+    key: ChangesKey,
+    base: Option<BaseName>,
+    /// A client has watched the panel since the read was ordered. An agent's read with no
+    /// client there goes on.
+    watched: bool,
+    withdrawn: bool,
+}
+
+#[derive(Debug)]
+enum Work {
+    Check(Folder),
+    Read(Read),
+}
+
+#[derive(Debug)]
+struct Running {
+    ticket: JobTicket,
+    work: Work,
+    started: Millis,
+    cancelled: bool,
+    /// A check that goes ahead of a waiting read, so another space's reads can't hold it off.
+    in_turn: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct ChangeJobs {
+    panels: BTreeMap<ChangesKey, Panel>,
+    /// The folders some client watches.
+    folders: BTreeMap<Folder, Watch>,
+    reads: VecDeque<Read>,
+    running: Option<Running>,
+    next_ticket: u64,
+    /// The ticket of each space's last check.
+    turns: BTreeMap<SpaceId, u64>,
+    /// The space of the read that ended last, until one job has started since.
+    read_last: Option<SpaceId>,
 }
 
 fn pause(took_ms: u64) -> u64 {
@@ -57,145 +168,331 @@ fn pause(took_ms: u64) -> u64 {
     }
 }
 
-impl ChangeChecks {
-    /// The panels in a layout some client watches, with their base. One new here, or with
-    /// another base, is due at once; what is left out is forgotten. A new one comes with the
-    /// fingerprint of the read its result is from, when that is still known.
-    pub fn watch(
+impl Read {
+    /// Why the read is not to go on, if it isn't.
+    fn unwanted(&self, watched_now: bool) -> Option<ReadFate> {
+        if self.withdrawn {
+            Some(ReadFate::Skip)
+        } else if self.watched && !watched_now {
+            Some(ReadFate::Drop)
+        } else {
+            None
+        }
+    }
+}
+
+impl Panel {
+    /// Whether a check that found `found` calls for a read.
+    fn stale(&mut self, found: &Result<Fingerprint, ChangesError>, now: Millis) -> bool {
+        let Ok(print) = found else {
+            return self.shown.as_ref() != Some(found);
+        };
+        self.found = Some(print.clone());
+        let Some(retry) = &mut self.retry else {
+            return self.shown.as_ref() != Some(found);
+        };
+        match &retry.seen {
+            Some(seen) if seen != print => {
+                retry.seen = Some(print.clone());
+                retry.wait = 0;
+                true
+            }
+            _ => {
+                retry.seen = Some(print.clone());
+                now >= retry.until
+            }
+        }
+    }
+
+    /// Takes what a read came to. True if it failed in a new way.
+    fn show(&mut self, result: Result<Fingerprint, ChangesError>, now: Millis) -> bool {
+        let news = result.is_err() && self.shown.as_ref() != Some(&result);
+        self.retry = result.is_err().then(|| {
+            let prior = self.retry.take().filter(|_| !news).unwrap_or_default();
+            let wait = prior.wait.saturating_mul(2).clamp(PAUSE_MS, PAUSE_MAX_MS);
+            Retry {
+                seen: self.found.clone(),
+                wait,
+                until: Millis(now.0.saturating_add(wait)),
+            }
+        });
+        self.shown = Some(result);
+        news
+    }
+}
+
+impl ChangeJobs {
+    /// Every panel that can be read, with its base and whether a client watches it. What is left
+    /// out is forgotten.
+    pub fn panels(
         &mut self,
-        panels: impl IntoIterator<Item = (ChangesKey, Option<BaseName>, Option<Fingerprint>)>,
+        panels: impl IntoIterator<Item = (ChangesKey, Option<BaseName>, bool)>,
         now: Millis,
     ) {
         let mut kept = BTreeMap::new();
-        for (key, base, shown) in panels {
-            let watched = self
-                .panels
-                .remove(&key)
-                .filter(|watched| watched.base == base)
-                .unwrap_or_else(|| Watched {
-                    base,
-                    shown,
-                    due: Some(now),
-                    ..Watched::default()
+        let mut folders = BTreeMap::new();
+        for (key, base, watched) in panels {
+            let prior = self.panels.remove(&key).filter(|prior| prior.base == base);
+            let arrived = watched && !prior.as_ref().is_some_and(|prior| prior.watched);
+            if watched {
+                let folder = Folder::new(&key.space, base.as_ref());
+                let due = self.folders.get(&folder).map_or(now, |watch| watch.due);
+                let watch = folders.entry(folder).or_insert_with(|| Watch {
+                    base: base.clone(),
+                    due,
+                    failure: self
+                        .folders
+                        .get(&Folder::new(&key.space, base.as_ref()))
+                        .and_then(|watch| watch.failure.clone()),
                 });
-            kept.insert(key, watched);
+                if arrived {
+                    watch.due = watch.due.min(now);
+                }
+            }
+            let mut panel = prior.unwrap_or(Panel {
+                base,
+                watched,
+                shown: None,
+                found: None,
+                retry: None,
+            });
+            panel.watched = watched;
+            // Someone has come to look: a failure is tried again at once.
+            if let Some(retry) = panel.retry.as_mut().filter(|_| arrived) {
+                retry.until = now;
+            }
+            kept.insert(key, panel);
         }
         self.panels = kept;
+        self.folders = folders;
+        self.turns
+            .retain(|space, _| self.folders.keys().any(|folder| folder.space == *space));
+
+        let panels = &self.panels;
+        let watched = |key: &ChangesKey| panels.get(key).is_some_and(|panel| panel.watched);
+        for read in &mut self.reads {
+            read.watched |= watched(&read.key);
+        }
+        if let Some(running) = &mut self.running {
+            running.cancelled |= match &mut running.work {
+                Work::Check(folder) => !self.folders.contains_key(folder),
+                Work::Read(read) => {
+                    let now = watched(&read.key);
+                    read.watched |= now;
+                    read.unwanted(now).is_some()
+                }
+            };
+        }
     }
 
-    /// The most overdue look, unless one is running.
-    pub fn start(&mut self, now: Millis) -> Option<CheckOrder> {
+    /// The scheduler ordered a read. A check in its way is cancelled, unless it is its turn.
+    pub fn order_read(&mut self, run: RunTicket, key: ChangesKey, base: Option<BaseName>) {
+        let watched = self.watched(&key);
+        self.reads.push_back(Read {
+            run,
+            key,
+            base,
+            watched,
+            withdrawn: false,
+        });
+        if let Some(running) = &mut self.running {
+            running.cancelled |= matches!(running.work, Work::Check(_)) && !running.in_turn;
+        }
+    }
+
+    /// Nobody waits for `run` as it was ordered: its panel closed or moved to another base, a
+    /// newer run overtook it, or its space's files are being read again.
+    pub fn withdraw(&mut self, run: RunTicket) {
+        for read in &mut self.reads {
+            read.withdrawn |= read.run == run;
+        }
+        if let Some(running) = &mut self.running {
+            if let Work::Read(read) = &mut running.work {
+                if read.run == run {
+                    read.withdrawn = true;
+                    running.cancelled = true;
+                }
+            }
+        }
+    }
+
+    /// The ordered reads that haven't ended.
+    pub fn reads(&self) -> impl Iterator<Item = RunTicket> + '_ {
+        let running = self
+            .running
+            .iter()
+            .filter_map(|running| match &running.work {
+                Work::Read(read) => Some(read),
+                Work::Check(_) => None,
+            });
+        running.chain(&self.reads).map(|read| read.run)
+    }
+
+    /// The running job, if the caller is to stop its git.
+    pub fn cancelled(&self) -> Option<JobTicket> {
+        self.running
+            .as_ref()
+            .filter(|running| running.cancelled)
+            .map(|running| running.ticket)
+    }
+
+    /// The folder to check: of the due ones, the space waiting longest, leaving out `not`.
+    fn due_folder(&self, now: Millis, not: Option<&SpaceId>) -> Option<Folder> {
+        self.folders
+            .iter()
+            .filter(|(folder, watch)| watch.due <= now && Some(&folder.space) != not)
+            .min_by_key(|(folder, watch)| (self.turns.get(&folder.space), watch.due))
+            .map(|(folder, _)| folder.clone())
+    }
+
+    /// The next thing to do, if anything: an abandoned read, or, while no job runs, an ordered
+    /// read or else a due check. Between two reads, another space's due check goes first.
+    pub fn next(&mut self, now: Millis) -> Option<ChangeJob> {
+        let panels = &self.panels;
+        let unwanted = self.reads.iter().enumerate().find_map(|(at, read)| {
+            let watched = panels.get(&read.key).is_some_and(|panel| panel.watched);
+            Some((at, read.unwanted(watched)?))
+        });
+        if let Some((at, fate)) = unwanted {
+            let run = self.reads.remove(at)?.run;
+            return Some(ChangeJob::Abandon { run, fate });
+        }
         if self.running.is_some() {
             return None;
         }
-        let (key, watched) = self
-            .panels
-            .iter_mut()
-            .filter(|(_, watched)| !watched.reading && watched.due.is_some_and(|due| due <= now))
-            .min_by_key(|(_, watched)| watched.due)?;
-        watched.due = None;
-        self.running = Some(key.clone());
-        Some(CheckOrder {
-            key: key.clone(),
-            base: watched.base.clone(),
-        })
-    }
-
-    /// The look of `order` ended after `took_ms`. Answers whether the panel is to be read again.
-    pub fn checked(
-        &mut self,
-        order: &CheckOrder,
-        result: Result<Fingerprint, ChangesError>,
-        took_ms: u64,
-        now: Millis,
-    ) -> bool {
-        self.running = None;
-        let Some(watched) = self
-            .panels
-            .get_mut(&order.key)
-            .filter(|watched| watched.base == order.base)
-        else {
-            return false;
+        let owed = self.read_last.take().filter(|_| !self.reads.is_empty());
+        let turn = owed.and_then(|space| self.due_folder(now, Some(&space)));
+        let in_turn = turn.is_some();
+        let folder = match turn {
+            Some(folder) => Some(folder),
+            None if self.reads.is_empty() => Some(self.due_folder(now, None)?),
+            None => None,
         };
-        let next = Millis(now.0.saturating_add(pause(took_ms)));
-        if result == Err(ChangesError::Cancelled) {
-            // The panel may have come back since, due at once.
-            watched.due.get_or_insert(next);
-            return false;
-        }
-        watched.due = Some(next);
-        match result {
-            Ok(found) => {
-                // A read that failed is tried again whether or not the folder changed.
-                let again = watched.read_failed || watched.shown.as_ref() != Some(&found);
-                watched.failure = None;
-                watched.read_failed = false;
-                if again {
-                    watched.shown = Some(found);
-                }
-                again
+        self.next_ticket += 1;
+        let ticket = JobTicket(self.next_ticket);
+        let (work, job) = match folder {
+            Some(folder) => {
+                self.turns.insert(folder.space.clone(), ticket.0);
+                let job = ChangeJob::Check {
+                    ticket,
+                    space: folder.space.clone(),
+                    base: self.folders.get(&folder)?.base.clone(),
+                };
+                (Work::Check(folder), job)
             }
-            Err(error) => {
-                let news = watched.failure.as_ref() != Some(&error);
-                watched.failure = Some(error);
-                watched.shown = None;
-                news
+            None => {
+                let read = self.reads.pop_front()?;
+                let job = ChangeJob::Read {
+                    ticket,
+                    run: read.run,
+                };
+                (Work::Read(read), job)
             }
-        }
+        };
+        self.running = Some(Running {
+            ticket,
+            work,
+            started: now,
+            cancelled: false,
+            in_turn,
+        });
+        Some(job)
     }
 
-    /// A read of the panel began.
-    pub fn reading(&mut self, key: &ChangesKey) {
-        if let Some(watched) = self.panels.get_mut(key) {
-            watched.reading = true;
-        }
-    }
-
-    /// A read of the panel ended after `took_ms`: with the fingerprint of the look it began
-    /// with, or why it failed. The wait before the next look counts from here.
-    pub fn read(
+    /// The git of the job `ticket` has ended: with what it saw (a read, as it began), or why it
+    /// failed.
+    pub fn finished(
         &mut self,
-        key: &ChangesKey,
+        ticket: JobTicket,
         result: Result<Fingerprint, ChangesError>,
-        took_ms: u64,
         now: Millis,
-    ) {
-        let Some(watched) = self.panels.get_mut(key) else {
+    ) -> Ended {
+        let Some(running) = self.running.take_if(|running| running.ticket == ticket) else {
+            return Ended::Stale;
+        };
+        let next = Millis(
+            now.0
+                .saturating_add(pause(now.0.saturating_sub(running.started.0))),
+        );
+        match running.work {
+            Work::Check(folder) => {
+                let mut stale = Vec::new();
+                let mut news = false;
+                if !running.cancelled {
+                    if let Some(watch) = self.folders.get_mut(&folder) {
+                        watch.due = next;
+                        let failure = result.as_ref().err().cloned();
+                        news = failure.is_some() && watch.failure != failure;
+                        watch.failure = failure;
+                    }
+                    for (key, panel) in &mut self.panels {
+                        if panel.watched
+                            && Folder::new(&key.space, panel.base.as_ref()) == folder
+                            && panel.stale(&result, now)
+                        {
+                            stale.push(key.clone());
+                        }
+                    }
+                }
+                Ended::Checked { stale, news }
+            }
+            Work::Read(read) => {
+                let watched = self.watched(&read.key);
+                let fate = match read.unwanted(watched) {
+                    Some(fate) => fate,
+                    // Cancelled when its client left, which has come back since.
+                    None if running.cancelled => ReadFate::Skip,
+                    None => ReadFate::Publish,
+                };
+                if let Some(watch) = self
+                    .folders
+                    .get_mut(&Folder::new(&read.key.space, read.base.as_ref()))
+                {
+                    watch.due = next;
+                }
+                let panel = self
+                    .panels
+                    .get_mut(&read.key)
+                    .filter(|panel| panel.base == read.base);
+                let news = panel
+                    .filter(|_| fate == ReadFate::Publish)
+                    .is_some_and(|panel| panel.show(result, now));
+                self.read_last = Some(read.key.space);
+                Ended::Read {
+                    run: read.run,
+                    fate,
+                    news,
+                }
+            }
+        }
+    }
+
+    /// The panel's result can't be paged any more, so the next check finds it out of date.
+    pub fn forget(&mut self, key: &ChangesKey, now: Millis) {
+        let Some(panel) = self.panels.get_mut(key) else {
             return;
         };
-        watched.reading = false;
-        if watched.due.is_some() {
-            watched.due = Some(Millis(now.0.saturating_add(pause(took_ms))));
-        }
-        match result {
-            Err(ChangesError::Cancelled) => {}
-            Ok(fingerprint) => {
-                watched.shown = Some(fingerprint);
-                watched.failure = None;
-                watched.read_failed = false;
-            }
-            Err(error) => {
-                watched.shown = None;
-                watched.failure = Some(error);
-                watched.read_failed = true;
-            }
+        panel.shown = None;
+        panel.retry = None;
+        let folder = Folder::new(&key.space, panel.base.as_ref());
+        if let Some(watch) = self.folders.get_mut(&folder) {
+            watch.due = now;
         }
     }
 
-    /// Whether a client watches the panel.
-    pub fn watches(&self, key: &ChangesKey) -> bool {
-        self.panels.contains_key(key)
+    pub fn watched(&self, key: &ChangesKey) -> bool {
+        self.panels.get(key).is_some_and(|panel| panel.watched)
     }
 
-    /// When [`ChangeChecks::start`] next has something.
+    /// When [`ChangeJobs::next`] next has something to do, unless the running job must end
+    /// first.
     pub fn next_deadline(&self) -> Option<Millis> {
         if self.running.is_some() {
             return None;
         }
-        self.panels
-            .values()
-            .filter(|watched| !watched.reading)
-            .filter_map(|watched| watched.due)
-            .min()
+        if !self.reads.is_empty() {
+            return Some(Millis(0));
+        }
+        self.folders.values().map(|watch| watch.due).min()
     }
 }

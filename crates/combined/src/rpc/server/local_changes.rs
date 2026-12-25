@@ -9,10 +9,10 @@ use tokio::time::Instant;
 
 use super::Server;
 use crate::core::{
-    ChangeChecks, ChangesKey, ChangesOrder, ChangesSummary, CheckOrder, RecordTypeRegistry,
-    RunTicket, ValidatedScheduledCompletion,
+    ChangeJob, ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, Ended, JobTicket, ReadFate,
+    RecordTypeRegistry, RunTicket, ValidatedScheduledCompletion,
 };
-use crate::model::{BaseName, Changes, ChangesError, Fingerprint, Millis, PanelId, SpaceId};
+use crate::model::{Changes, ChangesError, Fingerprint, Millis, PanelId, SpaceId};
 use crate::ports::{Cancel, LoaderOutput, LoaderRun, LocalChanges, Trace};
 
 const RECORD_TYPE: &str = "combine/diff@1";
@@ -26,10 +26,12 @@ const GONE: &str = "The files have changed; refresh to load the first page.";
 /// What a task off the loop reports back.
 pub(super) enum LocalDone {
     Checked {
-        order: CheckOrder,
+        ticket: JobTicket,
+        space: SpaceId,
         result: Result<Fingerprint, ChangesError>,
     },
     Read {
+        ticket: JobTicket,
         order: Box<ChangesOrder>,
         result: Result<Changes, ChangesError>,
     },
@@ -37,19 +39,11 @@ pub(super) enum LocalDone {
     Page { order: Box<ChangesOrder> },
 }
 
-struct Check {
-    key: ChangesKey,
+/// The git running for the job `ticket`.
+struct Git {
+    ticket: JobTicket,
     cancel: Cancel,
     started: Millis,
-}
-
-struct Reading {
-    key: ChangesKey,
-    cancel: Cancel,
-    started: Millis,
-    /// Whether a client has watched the panel during the read. Its leaving withdraws it; a
-    /// read an agent asked for with no client there goes on.
-    watched: bool,
 }
 
 /// One read's records as they are sent, and what its pages say beside them.
@@ -59,12 +53,10 @@ struct Kept {
     truncated: bool,
     bytes: usize,
     summary: ChangesSummary,
-    base: Option<BaseName>,
-    fingerprint: Fingerprint,
 }
 
 impl Kept {
-    fn new(number: u64, base: Option<BaseName>, changes: Changes) -> Kept {
+    fn new(number: u64, changes: Changes) -> Kept {
         let mut truncated = changes.truncated;
         let mut bytes = 0;
         let mut records = Vec::with_capacity(changes.files.len());
@@ -89,8 +81,6 @@ impl Kept {
                 head: changes.head,
                 new_files_left_out: changes.omitted_new,
             },
-            base,
-            fingerprint: changes.fingerprint,
         }
     }
 
@@ -129,9 +119,10 @@ impl Kept {
 /// The server's state for local changes panels.
 pub(super) struct LocalLane {
     port: Arc<dyn LocalChanges>,
-    checks: ChangeChecks,
-    checking: Option<Check>,
-    reading: BTreeMap<RunTicket, Reading>,
+    jobs: ChangeJobs,
+    git: Option<Git>,
+    /// The reads the scheduler ordered that haven't ended.
+    orders: BTreeMap<RunTicket, Box<ChangesOrder>>,
     kept: BTreeMap<ChangesKey, Kept>,
     next_read: u64,
     done: mpsc::UnboundedSender<LocalDone>,
@@ -144,13 +135,31 @@ impl LocalLane {
     ) -> LocalLane {
         LocalLane {
             port,
-            checks: ChangeChecks::default(),
-            checking: None,
-            reading: BTreeMap::new(),
+            jobs: ChangeJobs::default(),
+            git: None,
+            orders: BTreeMap::new(),
             kept: BTreeMap::new(),
             next_read: 0,
             done,
         }
+    }
+
+    /// The handle that stops the git of the job `ticket`.
+    fn started(&mut self, ticket: JobTicket, now: Millis) -> Cancel {
+        let cancel = Cancel::default();
+        self.git = Some(Git {
+            ticket,
+            cancel: cancel.clone(),
+            started: now,
+        });
+        cancel
+    }
+
+    /// The git of the job `ticket` has ended; how long it took.
+    fn ended(&mut self, ticket: JobTicket, now: Millis) -> u64 {
+        self.git
+            .take_if(|git| git.ticket == ticket)
+            .map_or(0, |git| now.0.saturating_sub(git.started.0))
     }
 
     /// Stops git for the daemon's exit.
@@ -201,12 +210,12 @@ impl Server {
         })
     }
 
-    /// Brings the checks up to date with the layouts and the scheduler, withdraws the reads
-    /// whose last client left, and starts the check that is due. True when a read was
-    /// withdrawn, so the scheduler may have another run to dispatch.
+    /// Brings the jobs up to date with the layouts and the scheduler, cancels the git nobody
+    /// waits for and starts what is next. True when a run was given back to the scheduler, so
+    /// it may have another to dispatch.
     pub(super) fn sync_local_changes(&mut self) -> bool {
         let now = self.clock.now();
-        let watched: Vec<_> = self
+        let panels: Vec<_> = self
             .scheduler
             .changes_panels()
             .map(|(space, panel, base)| {
@@ -214,50 +223,70 @@ impl Server {
                     space: space.clone(),
                     panel: panel.to_owned(),
                 };
-                (key, base.cloned())
-            })
-            .filter(|(key, _)| self.changes_watched(key))
-            .map(|(key, base)| {
-                let shown = self
-                    .local
-                    .kept
-                    .get(&key)
-                    .filter(|kept| kept.base == base)
-                    .map(|kept| kept.fingerprint.clone());
-                (key, base, shown)
+                let watched = self.changes_watched(&key);
+                (key, base.cloned(), watched)
             })
             .collect();
-        self.local.checks.watch(watched, now);
-        if let Some(check) = &self.local.checking {
-            if !self.local.checks.watches(&check.key) {
-                check.cancel.cancel();
-            }
+        self.local.jobs.panels(panels, now);
+        // A read overtaken is stopped. One only held while the space's files are read again
+        // goes on, as a loader already going does.
+        let overtaken: Vec<RunTicket> = self
+            .local
+            .jobs
+            .reads()
+            .filter(|run| !self.scheduler.run_is_current(*run))
+            .collect();
+        for run in overtaken {
+            self.local.jobs.withdraw(run);
         }
 
-        let mut left = Vec::new();
-        let mut arrived = Vec::new();
-        for (ticket, reading) in &self.local.reading {
-            // Its panel closed, its base changed or the space's files are being read again.
-            if self.scheduler.run_is_withdrawn(*ticket) {
-                reading.cancel.cancel();
-            }
-            match (reading.watched, self.changes_watched(&reading.key)) {
-                (true, false) => left.push(*ticket),
-                (false, true) => arrived.push(*ticket),
-                _ => {}
+        let mut gave_back = false;
+        while let Some(job) = self.local.jobs.next(now) {
+            match job {
+                ChangeJob::Check {
+                    ticket,
+                    space,
+                    base,
+                } => {
+                    let cancel = self.local.started(ticket, now);
+                    let port = Arc::clone(&self.local.port);
+                    let done = self.local.done.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result = port.check(&space.0, base.as_ref(), &cancel);
+                        let _ = done.send(LocalDone::Checked {
+                            ticket,
+                            space,
+                            result,
+                        });
+                    });
+                }
+                ChangeJob::Read { ticket, run } => {
+                    let Some(order) = self.local.orders.remove(&run) else {
+                        continue;
+                    };
+                    let cancel = self.local.started(ticket, now);
+                    let port = Arc::clone(&self.local.port);
+                    let done = self.local.done.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result = port.read(&order.space.0, order.base.as_ref(), &cancel);
+                        let _ = done.send(LocalDone::Read {
+                            ticket,
+                            order,
+                            result,
+                        });
+                    });
+                }
+                ChangeJob::Abandon { run, fate } => {
+                    self.local.orders.remove(&run);
+                    self.give_back(run, fate, now);
+                    gave_back = true;
+                }
             }
         }
-        for ticket in arrived {
-            if let Some(reading) = self.local.reading.get_mut(&ticket) {
-                reading.watched = true;
-                self.local.checks.reading(&reading.key);
+        if let Some(git) = &self.local.git {
+            if self.local.jobs.cancelled() == Some(git.ticket) {
+                git.cancel.cancel();
             }
-        }
-        for ticket in &left {
-            if let Some(reading) = self.local.reading.get(ticket) {
-                reading.cancel.cancel();
-            }
-            self.scheduler.drop_read(*ticket, now);
         }
 
         let Server {
@@ -266,28 +295,18 @@ impl Server {
         local
             .kept
             .retain(|key, _| scheduler.last_good_id(&key.space, &key.panel).is_some());
+        gave_back
+    }
 
-        if local.checking.is_none() {
-            if let Some(order) = local.checks.start(now) {
-                let cancel = Cancel::default();
-                local.checking = Some(Check {
-                    key: order.key.clone(),
-                    cancel: cancel.clone(),
-                    started: now,
-                });
-                let port = Arc::clone(&local.port);
-                let done = local.done.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = port.check(&order.key.space.0, order.base.as_ref(), &cancel);
-                    let _ = done.send(LocalDone::Checked { order, result });
-                });
-            }
+    fn give_back(&mut self, run: RunTicket, fate: ReadFate, now: Millis) {
+        match fate {
+            ReadFate::Drop => self.scheduler.drop_read(run, now),
+            ReadFate::Skip | ReadFate::Publish => self.scheduler.apply_skipped(run, now),
         }
-        !left.is_empty()
     }
 
     pub(super) fn arm_local_changes(&mut self) {
-        match self.local.checks.next_deadline() {
+        match self.local.jobs.next_deadline() {
             Some(due) => {
                 let wait = due.0.saturating_sub(self.clock.now().0);
                 self.local_timer
@@ -308,81 +327,81 @@ impl Server {
             space: order.space.clone(),
             panel: order.panel.clone(),
         };
-        let cancel = Cancel::default();
-        self.local.checks.reading(&key);
-        self.local.reading.insert(
-            order.ticket,
-            Reading {
-                watched: self.changes_watched(&key),
-                key,
-                cancel: cancel.clone(),
-                started: self.clock.now(),
-            },
-        );
-        let port = Arc::clone(&self.local.port);
-        let done = self.local.done.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = port.read(&order.space.0, order.base.as_ref(), &cancel);
-            let _ = done.send(LocalDone::Read { order, result });
-        });
+        self.local
+            .jobs
+            .order_read(order.ticket, key, order.base.clone());
+        self.local.orders.insert(order.ticket, order);
     }
 
     pub(super) fn local_done(&mut self, done: LocalDone) {
         let now = self.clock.now();
         match done {
-            LocalDone::Checked { order, result } => {
-                let Some(check) = self.local.checking.take() else {
-                    return;
-                };
-                let took = now.0.saturating_sub(check.started.0);
-                if let Err(error) = &result {
-                    log_failure(&order.key.space, error, took);
-                }
-                if self.local.checks.checked(&order, result, took, now) {
-                    self.scheduler
-                        .refresh_changed(&order.key.space, &order.key.panel, now);
+            LocalDone::Checked {
+                ticket,
+                space,
+                result,
+            } => {
+                let took = self.local.ended(ticket, now);
+                let failure = result.as_ref().err().cloned();
+                if let Ended::Checked { stale, news } =
+                    self.local.jobs.finished(ticket, result, now)
+                {
+                    if let Some(error) = failure.filter(|_| news) {
+                        log_failure(&space, &error, took);
+                    }
+                    // One that can't be queued now is found out of date again.
+                    for key in stale {
+                        self.scheduler.refresh_changed(&key.space, &key.panel, now);
+                    }
                 }
             }
-            LocalDone::Read { order, result } => self.changes_read(*order, result, now),
+            LocalDone::Read {
+                ticket,
+                order,
+                result,
+            } => self.changes_read(ticket, *order, result, now),
             LocalDone::Page { order } => self.changes_page(*order, now),
         }
     }
 
     fn changes_read(
         &mut self,
+        ticket: JobTicket,
         order: ChangesOrder,
         result: Result<Changes, ChangesError>,
         now: Millis,
     ) {
-        let Some(reading) = self.local.reading.remove(&order.ticket) else {
+        let took = self.local.ended(ticket, now);
+        if !self.scheduler.run_is_current(order.ticket) {
+            self.local.jobs.withdraw(order.ticket);
+        }
+        let seen = match &result {
+            Ok(changes) => Ok(changes.fingerprint.clone()),
+            Err(error) => Err(error.clone()),
+        };
+        let Ended::Read { run, fate, news } = self.local.jobs.finished(ticket, seen, now) else {
             return;
         };
-        let took = now.0.saturating_sub(reading.started.0);
-        // Nobody waits for a read that was cancelled or overtaken. The scheduler queues it
-        // again if its panel still does.
-        if reading.cancel.is_cancelled() || !self.scheduler.run_is_current(order.ticket) {
-            self.local
-                .checks
-                .read(&reading.key, Err(ChangesError::Cancelled), took, now);
-            self.scheduler.apply_skipped(order.ticket, now);
+        if fate != ReadFate::Publish {
+            self.give_back(run, fate, now);
             return;
         }
+        let key = ChangesKey {
+            space: order.space.clone(),
+            panel: order.panel.clone(),
+        };
         let completion = match result {
             Ok(changes) => {
-                self.local
-                    .checks
-                    .read(&reading.key, Ok(changes.fingerprint.clone()), took, now);
                 self.local.next_read += 1;
-                let kept = Kept::new(self.local.next_read, order.base.clone(), changes);
+                let kept = Kept::new(self.local.next_read, changes);
                 let completion = self.changes_completion(&order, &kept, 0);
-                self.local.keep(reading.key, kept);
+                self.local.keep(key, kept);
                 completion
             }
             Err(error) => {
-                log_failure(&order.space, &error, took);
-                self.local
-                    .checks
-                    .read(&reading.key, Err(error.clone()), took, now);
+                if news {
+                    log_failure(&order.space, &error, took);
+                }
                 order.validation.failed(
                     self.wall.now_unix_ms(),
                     "changes_failed",
@@ -410,8 +429,8 @@ impl Server {
                 .failed(self.wall.now_unix_ms(), "changes_gone", GONE.to_owned())
         });
         self.complete_run(order.ticket, completion, now);
-        if gone && self.changes_watched(&key) {
-            self.scheduler.refresh_changed(&key.space, &key.panel, now);
+        if gone {
+            self.local.jobs.forget(&key, now);
         }
     }
 

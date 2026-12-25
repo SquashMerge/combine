@@ -49,7 +49,7 @@ mod trust;
 mod watch_pause;
 
 pub use crate::model::SelectionContext;
-pub use change_checks::{ChangeChecks, ChangesKey, CheckOrder};
+pub use change_checks::{ChangeJob, ChangeJobs, ChangesKey, Ended, JobTicket, ReadFate};
 
 pub use agent_programs::{
     agent_program, describe_refusal, dollar, events_refusal, unknown_session_refusal, AgentProgram,

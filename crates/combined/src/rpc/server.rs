@@ -8322,7 +8322,8 @@ impl Server {
                 self.pump_scheduler();
             }
             self.arm_streams();
-            if self.sync_local_changes() {
+            // A read given back unread leaves the scheduler one to dispatch.
+            while self.sync_local_changes() {
                 self.pump_scheduler();
             }
             self.arm_local_changes();
