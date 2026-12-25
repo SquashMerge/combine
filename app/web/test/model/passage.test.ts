@@ -378,6 +378,21 @@ describe('15: every match is exact', () => {
     expect(placePassage(anchor, drawn)).toMatchObject({ end: drawn.text.indexOf('item 59') + 7 });
     expect(lines(placePassage(anchor, await doc('Another.', 'Between.', 'More.', LONG)))).toEqual(['found', 3, 121]);
   });
+
+  it('nor at a text that stands inside it now and after it', async () => {
+    const items = Array.from({ length: 60 }, (_, i) => `item ${i}`);
+    const anchor = on(await note([NEAR, ...items, NEXT].join('\n\n')), 'item 0', 'item 59');
+    expect([anchor.only.gap, anchor.after]).toEqual([true, `\n${NEXT}`]);
+    const copied = await note([NEAR, ...items.slice(0, 50), NEXT, ...items.slice(50), NEXT].join('\n\n'));
+    expect(placePassage(anchor, copied)).toMatchObject({ at: 'found', first: 3, last: 121 });
+  });
+
+  it('one kept only by its start is found by what is before it when its double is removed', async () => {
+    const items = Array.from({ length: 60 }, (_, i) => `item ${i}`);
+    const anchor = on(await note([NEAR, ...items, NEXT, 'Again.', ...items, 'End.'].join('\n\n')), 'item 0', 'item 59');
+    expect([anchor.cut, anchor.only]).toEqual([true, { text: false, before: true, after: false, both: true, gap: true }]);
+    expect(placePassage(anchor, await note([NEAR, ...items, NEXT, 'Again.', 'End.'].join('\n\n')))).toMatchObject({ at: 'found', first: 3, last: 121 });
+  });
 });
 
 describe('the work a large document takes', () => {

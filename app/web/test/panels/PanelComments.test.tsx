@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import { passageAt } from '../../src/model/passage';
@@ -7,6 +7,7 @@ import type { PanelEntry } from '../../src/model/panels';
 import { MarkdownDrawing } from '../../src/panels/drawing';
 import { tint } from '../../src/panels/highlights';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
+import { usePassageComments } from '../../src/panels/usePassageComments';
 import type { ViewPanelProps } from '../../src/panels/ViewPanel';
 import { renderSource } from '../../src/renderers/lazy';
 import { type ShellThreads, ThreadStore } from '../../src/shell/usePanelThreads';
@@ -111,14 +112,15 @@ const sent = (id: string, phase: PanelRequest['phase'], anchor: PassageAnchor | 
 const draft = (id: string, anchor: PassageAnchor | PartAnchor): PanelDraft =>
   ({ id: id as DecimalU64, text: `Draft ${id}`, anchor, createdMs: 1, updatedMs: 1 });
 
+const offered: ThreadSpace = {
+  terminals: [{ id: T8, state: 'running', agent: { state: 'working', word: null, kind: null, progress: null, msg: null, app: null, turn: '1' as DecimalU64 } }],
+  agents: [{ id: T8, name: 'codex' }],
+  session: { connectionNumber: '1' as DecimalU64, instance: 'core' }, instance: 'core', lastAgent: null,
+};
+
 async function mount(source = TEXT, over: Partial<ViewPanelProps> = {}, entry: PanelEntry = listed('1')) {
   const port = new MemoryPanelPort();
   const store = new ThreadStore(port);
-  const offered: ThreadSpace = {
-    terminals: [{ id: T8, state: 'running', agent: { state: 'working', word: null, kind: null, progress: null, msg: null, app: null, turn: '1' as DecimalU64 } }],
-    agents: [{ id: T8, name: 'codex' }],
-    session: { connectionNumber: '1' as DecimalU64, instance: 'core' }, instance: 'core', lastAgent: null,
-  };
   const threads: ShellThreads = { store, space: () => offered };
   let now = { revision: 1, source };
   port.autoAnswer(() => content(String(now.revision), now.source));
@@ -847,6 +849,29 @@ describe('tinted passages', () => {
     await app.push([sent('1', 'working', await on(TEXT, 'Four'))]);
     expect(marks()).toHaveLength(1);
   });
+});
+
+it('a panel drawn anew in one commit keeps its places, as after its tile moved', async () => {
+  const store = new ThreadStore(new MemoryPanelPort());
+  const threads: ShellThreads = { store, space: () => offered };
+  const anchor = await on(TEXT, 'Four');
+  store.receive({
+    kind: 'thread', hostId: HOST, nativeSession: '1' as DecimalU64, space: '/work', panel: 'p',
+    thread: { agent: AGENT, hold: null, otherApp: null, requests: [], drafts: [draft('1', anchor)] },
+  });
+  const outcome = await renderSource('markdown', TEXT);
+  if (!outcome.ok) throw new Error(outcome.error.message);
+  const drawing = new MarkdownDrawing(outcome.fragment.firstElementChild!, outcome.lines ?? [], null, '1');
+  const Drawn = () => {
+    usePassageComments(threads, HOST, '/work', 'p', true, drawing);
+    return null;
+  };
+  const { rerender, unmount } = render(<Drawn key="left" />);
+  expect(store.place(SPACE, 'p', anchor)).toMatchObject({ at: 'here' });
+  rerender(<Drawn key="right" />);
+  expect(store.place(SPACE, 'p', anchor)).toMatchObject({ at: 'here' });
+  unmount();
+  expect(store.place(SPACE, 'p', anchor)).toBeNull();
 });
 
 it('reads no text for a panel without comments', async () => {

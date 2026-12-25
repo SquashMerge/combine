@@ -183,6 +183,19 @@ it('local lines take comments', async () => {
   expect(SUBJECT.label).toBe('local changes since origin/main (1a2b3c4)');
 });
 
+it('selected words have no button and no marks, which are for Markdown and diagrams', async () => {
+  const app = await mount([CHANGES_PANEL]);
+  app.settings();
+  await app.publish(changesAnnouncement('10'), [file(0, 8)]);
+  act(() => {
+    document.getSelection()!.selectAllChildren(row(0).querySelector('.combine-view__diff-row[data-new-line="3"]')!);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  expect(document.getSelection()!.toString()).toContain('line 3');
+  expect(document.querySelector('[class^="panel-comments"]')).toBeNull();
+  act(() => { document.getSelection()!.removeAllRanges(); });
+});
+
 it('comments follow a changing folder', async () => {
   const app = await mount([CHANGES_PANEL]);
   app.settings();

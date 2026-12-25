@@ -40,10 +40,21 @@ describe('33: the parts of a diagram', () => {
     expect([spot!.name, spot!.now]).toEqual(['group My title', null]);
   });
 
-  it('are a group by its title too, which is drawn again above an edge that runs through it', async () => {
+  it('are a group by its title too, which is drawn outside it where an edge runs through it', async () => {
     const drawing = await draw('flowchart TD\n  B --> C\n  B --> D\n  subgraph S["The server"]\n    D --> E\n  end\n  C --> D');
     expect(drawing.partAt(element(drawing, '.pele-cluster-title[data-id="S"] text'))).toEqual({ kind: 'group', id: 'S', nth: 0 });
-    expect(drawing.drawn.parts.filter(({ kind }) => kind === 'group')).toHaveLength(1);
+    expect(drawing.drawn.parts.filter(({ kind }) => kind === 'group')).toEqual([{ kind: 'group', id: 'S', text: 'The server' }]);
+  });
+
+  it('are a group without an ID whose title an edge runs through, and a comment on it stays when the edge is added', async () => {
+    const source = (edge: string) => `flowchart TD\n  A[In]${edge}\n  subgraph The server\n    B[Check] --> C[Store]\n  end`;
+    const [plain, crossed] = [await draw(source('')), await draw(source(' --> B'))];
+    expect([plain, crossed].map(({ root }) => root.querySelectorAll('.pele-cluster-title').length)).toEqual([0, 1]);
+    const server = { kind: 'group', id: 'The server', nth: 0 };
+    expect(crossed.partAt(element(crossed, '.pele-cluster rect'))).toEqual(server);
+    expect(crossed.partAt(element(crossed, '.pele-cluster-title text'))).toEqual(server);
+    const spot = crossed.find(plain.anchor({ kind: 'group', id: 'The server' })!);
+    expect([spot!.name, spot!.now]).toEqual(['group The server', null]);
   });
 
   it('are a participant once, though it is drawn twice', async () => {

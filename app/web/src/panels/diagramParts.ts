@@ -13,7 +13,7 @@ const PARTS = '.pele-node, .pele-cluster';
 const NAMELESS = '.pele-state-start, .pele-state-end, .pele-note';
 /** The number Pele gives a group without an ID. It changes when a group is added. */
 const NUMBERED = /^(subGraph|id-)\d+$/;
-/** A group's title that an edge runs through is drawn again above the edge, outside its group. */
+/** A group's title that an edge runs through is drawn above the edge, outside its group, and not in it. */
 const TITLE = '.pele-cluster-title';
 /** A participant of a sequence diagram is drawn again under it. */
 const AGAIN = 'pele-actor-footer';
@@ -35,8 +35,11 @@ const partOf = (element: Element): Element | null => element.closest(PARTS);
 const nameOf = ({ kind, id }: Named): string => `${kind} ${id}`;
 
 /** Its label, in which Pele draws each line and each change of style as a piece of its own. */
-function labelOf(part: Element): string {
-  const own = [...part.querySelectorAll('text')].filter((text) => partOf(text) === part);
+function labelOf(part: Element, titles: readonly Element[]): string {
+  const inside = [...part.querySelectorAll('text')].filter((text) => partOf(text) === part);
+  const own = inside.length > 0 || !part.matches('.pele-cluster') ? inside
+    : titles.filter((title) => title.getAttribute('data-id') === part.getAttribute('data-id'))
+      .flatMap((title) => [...title.querySelectorAll('text')]);
   const label = own.find((text) => text.matches('.pele-label, .pele-cluster-label')) ?? own[0];
   if (label === undefined) return '';
   const pieces = label.children.length === 0 ? [label.textContent ?? '']
@@ -46,11 +49,12 @@ function labelOf(part: Element): string {
 
 function partsOf(root: Element): Map<string, Part> {
   const parts = new Map<string, Part>();
+  const titles = [...root.querySelectorAll(TITLE)];
   for (const element of root.querySelectorAll(PARTS)) {
     const given = element.getAttribute('data-id');
     if (given === null || element.matches(NAMELESS)) continue;
     const kind = element.matches('.pele-cluster') ? 'group' : 'node';
-    const label = labelOf(element);
+    const label = labelOf(element, titles);
     // A group without an ID goes by its title, which is what its source has.
     const numbered = kind === 'group' && NUMBERED.test(given);
     const id = numbered ? label : given;
