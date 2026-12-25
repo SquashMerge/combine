@@ -6,9 +6,14 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
+**Changes in rev TBD (#479, third part: the Local changes panel in the app):**
+
+- **Add a panel offers Local changes** in the Built-in group, with a line saying what it shows. It has no parameters, so it is placed at once (Navigation).
+- **A bar above the files** names what they are compared with and changes it, for every such panel of the space, and says what git is in the middle of and what isn't shown (Panels and loaders, "Local changes"). It has a Refresh button, as no other data panel has.
+
 **Changes in rev TBD (#479, second part: the daemon side of the Local changes panel):**
 
-- **A built-in panel, `combine@1/changes`,** shows what differs between a space's folder and a base commit of its repository, as a `combine/diff@1` result, and reads it again when the folder changes (Panels and loaders, "Local changes"). It needs no approval. No app offers it yet; an agent can make one.
+- **A built-in panel, `combine@1/changes`,** shows what differs between a space's folder and a base commit of its repository, as a `combine/diff@1` result, and reads it again when the folder changes (Panels and loaders, "Local changes"). It needs no approval.
 - **Wire.** `announcement` gains an optional `changes`, in protocol 24 (unreleased).
 
 **Changes from rev 179 (#368, #472: comment coverage is said, and one path twice in a diff list):**
@@ -2479,11 +2484,11 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
 
 - **Entry points.** The tile chooser's Plugin option opens the picker for its tile; nothing else does. Cancel leaves a split's empty tile.
 - **Opening.** The picker opens only from that choice, and its opener is the chooser's. It may take the keyboard focus, since the user just asked for it; nothing opens on its own, and a listing or reply arriving later never opens it or moves the focus. While it is open Cmd+K doesn't open the palette over it. It closes as a Cancel when the space changes, the layout goes offline or read-only, or the host disconnects; a reply that arrives after that is ignored.
-- **The list.** A dialog titled "Add a panel" lists the space's plugins from the `space_plugins` listing, grouped by plugin (name and description), each panel type with its title and record type. After them comes a group "Built-in" ("Panels that come with Combine") holding the Events panel ("Events", `combine/log@1`; see Space events, The Events panel).
-  - The listing doesn't carry the Built-in group. The app holds it, with the panel's own parameters, `topics` (required, 1 to 2,063 bytes of topic patterns separated by single spaces) and `keep` (an integer from 1 to 200, default 50), and a test holds the app's copy to the daemon's.
+- **The list.** A dialog titled "Add a panel" lists the space's plugins from the `space_plugins` listing, grouped by plugin (name and description), each panel type with its title and record type. After them comes a group "Built-in" ("Panels that come with Combine") holding the Events panel ("Events", `combine/log@1`; see Space events, The Events panel) and the Local changes panel ("Local changes", `combine/diff@1`, with the line "What has changed in this project's files, against a branch or commit"; see Panels and loaders, "Local changes").
+  - The listing doesn't carry the Built-in group. The app holds it, with each panel's own parameters. Local changes has none; the Events panel has `topics` (required, 1 to 2,063 bytes of topic patterns separated by single spaces) and `keep` (an integer from 1 to 200, default 50), and a test holds the app's copies to the daemon's.
   - A plugin that isn't `available`, and a skipped plugin, shows disabled with its reason as text; it stays focusable.
   - Until the listing arrives, the dialog says "Reading the space's plugins and settings…" and lists nothing.
-  - While the settings state is `loading`, it says the same and every option it lists, the Events panel included, is disabled.
+  - While the settings state is `loading`, it says the same and every option it lists, the built-in panels included, is disabled.
   - With no plugin listed, it says "No plugins installed." above the Built-in group, with an **Open Plugins** button that replaces the picker with the Plugins screen for the space's host.
   - Up and Down move between options; Enter or a click picks; Escape, Cancel and a click on the backdrop close it, and are ignored while a request is out. Tab stays in the dialog.
 - **Placing directly.** A panel type that needs no value from the user (every required parameter without a default is resolved by a space setting) is placed at once with `create_and_place`, with the type's title and no parameters, showing "Placing…". A refusal shows `Couldn't place <title>: <message>` and returns to the list.
@@ -3583,6 +3588,14 @@ The built-in Local changes panel shows what differs between the space's folder a
 - **Pages.** The daemon keeps each panel's newest read in memory, at most 12 MiB each and 48 MiB per host, the oldest going first. A page is at most 1,000 files and 983,040 bytes, and its cursor names the read, so one read's pages never mix with another's. A cursor whose read is gone fails with `The files have changed; refresh to load the first page.` and a watched panel is read again.
 - **Comments.** A comment on the panel's lines is filed under its result's `subject`, the same for every base and branch, so changing them loses no draft: `id` is the first 16 hex digits of SHA-256 of `combine@1/changes`, and `label` is such as `local changes since origin/main (1a2b3c4)`.
 - **The result** is announced with `changes`: `base` (the name compared with), `commit` (the base commit, `null` before the first commit), `branch` (`null` when detached), `doing` (`merge`, `rebase`, `cherry_pick`, `revert` or `null`), `conflicts` and `new_files_left_out`.
+- **The bar.** In the app a line at the top of the panel, above its status, reads `Compared with origin/main ▾`, `Refresh`, then the details: `1a2b3c4 · Merge under way, 2 conflicts · 204 new files not shown`. No other panel has it, a pull request's Diff included, nor has a panel whose daemon doesn't know `combine@1/changes`.
+  - **The base** is the value of `git.base` in the space's settings listing, not in the result, so the bar is there before the first result and after a failed run, when a wrong base has to be changed. Automatic is named by the result (`origin/main`), or `where the branch began` until there is one; `HEAD` is `the last commit`.
+  - **Its menu** has `Where the branch began (automatic)`, `Last commit (uncommitted changes only)` and `Another branch or commit…`. The last opens a small dialog in the panel with one text field, which keeps its text and shows the reason when a save fails. The dialog isn't modal, and a press outside closes the menu but not the dialog.
+  - **A choice** is saved with `save_setting`, `expected` being the value shown (`null` when the key isn't there). Automatic saves `""`, since a setting can't be removed. The choice that already holds saves nothing. A `setting_conflict` says that the base was changed elsewhere and what it is now. The app doesn't check the name: the daemon's `invalid_params` says what is wrong.
+  - **It is off,** with the reason beside it, while the host isn't connected and while the space's settings are loading or unusable.
+  - **The details** are the commit (`no commit yet` for `null`), what is under way with its conflicts, the new files left out, and `Only the first 2,000 files are shown` in place of the note about records when the last page is `truncated`. They are one line, cut with `…` and whole in its tooltip. In a narrow panel they take a second line, which depends on the width and the base's name and never on what they say, so a refresh doesn't move the files.
+  - **Refresh** sends the explicit refresh a View gesture sends, for the drawn result. After a failed run, Retry takes its place.
+  - The bar isn't a live region: the panel's status already announces failures. A save or a refresh that fails is an alert.
 - **Agents** make one with `create_panel` and read it again with `refresh_panel`. They aren't given its result: they have git.
 - **Logs** name the space, the git command, the time and its exit status, never a path, a file's content or git's error text. A failure is logged when it is new, not each time it repeats.
 

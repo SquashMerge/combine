@@ -2288,6 +2288,14 @@ mod tests {
         announcement.target_generation = Some(u64::MAX);
         announcement.mark = ResultMark::Stale;
         announcement.fresh_publication = false;
+        announcement.changes = Some(Box::new(ResultChanges {
+            base: "origin/main".to_string(),
+            commit: Some("1a2b3c4".repeat(5)),
+            branch: None,
+            doing: Some(GitOperation::CherryPick),
+            conflicts: 2,
+            new_files_left_out: 204,
+        }));
 
         let mut empty = retained.clone();
         empty.id = "empty".to_string();

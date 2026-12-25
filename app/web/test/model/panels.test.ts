@@ -175,6 +175,27 @@ describe('parsePanelsChanged', () => {
     for (const bad of [null, 'x', { id: 'a' }, { id: 1, label: '' }]) expect(() => parse({ subject: bad })).toThrow('subject');
   });
 
+  it('reads what a local changes result compares, absent on any other', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const changes = {
+      base: 'origin/main', commit: '1a2b3c4d', branch: 'topic', doing: 'merge', conflicts: 2, newFilesLeftOut: 204,
+    };
+    const parse = (value: unknown) => {
+      const announcement = { ...plugin.announcement, ...(value === undefined ? {} : { changes: value }) };
+      const list = parsePanelsChanged(withPlugin({ ...plugin, announcement }));
+      if (list.kind !== 'list') throw new Error('a list');
+      return list.list.panels[0]?.plugin?.announcement;
+    };
+    expect(parse(undefined)).not.toHaveProperty('changes');
+    expect(parse(changes)?.changes).toEqual(changes);
+    const first = { ...changes, commit: null, branch: null, doing: null };
+    expect(parse(first)?.changes).toEqual(first);
+    for (const doing of ['rebase', 'cherry_pick', 'revert']) expect(parse({ ...changes, doing })?.changes?.doing).toBe(doing);
+    for (const bad of [null, 'x', { ...changes, doing: 'bisect' }, { ...changes, conflicts: -1 }, { ...changes, base: null }]) {
+      expect(() => parse(bad)).toThrow();
+    }
+  });
+
   it('rejects malformed selection and publication metadata', () => {
     const { plugin, withPlugin } = pluginEvent();
     const withAnnouncement = (patch: Record<string, unknown>) =>

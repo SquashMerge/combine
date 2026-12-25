@@ -46,3 +46,29 @@ export const EVENTS_PANEL_TYPE: PanelTypeListing = {
     },
   ],
 };
+
+/** The Local changes panel's reference, in the same built-in group. */
+export const CHANGES_REFERENCE = 'combine@1/changes';
+
+/** The Local changes panel's type, as the daemon's built-in listing describes it. */
+export const CHANGES_PANEL_TYPE: PanelTypeListing = {
+  reference: CHANGES_REFERENCE,
+  panelType: 'changes',
+  title: 'Local changes',
+  produces: 'combine/diff@1',
+  params: [],
+};
+
+/** The space setting that names what every Local changes panel of the space compares with. */
+export const CHANGES_BASE_SETTING = 'git.base';
+
+/** Whether `reference` is a panel that comes with Combine, which no plugin has to provide. */
+export function isBuiltInPanel(reference: string): boolean {
+  return reference === EVENTS_REFERENCE || reference === CHANGES_REFERENCE;
+}
+
+/** What the picker says about a built-in panel whose title doesn't say enough; null for any other. */
+export function builtInDescription(reference: string): string | null {
+  return reference === CHANGES_REFERENCE
+    ? "What has changed in this project's files, against a branch or commit" : null;
+}

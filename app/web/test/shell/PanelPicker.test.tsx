@@ -204,6 +204,18 @@ describe('PanelPicker built-in Events', () => {
     expect(onPlaced).toHaveBeenCalledWith('p1');
   });
 
+  it('local_changes_says_what_it_shows_and_is_placed_at_once', async () => {
+    const { port, onPlaced } = mount(listingOf([]));
+    const changes = option(/^Local changes/);
+    expect(changes.textContent).toContain("What has changed in this project's files, against a branch or commit");
+    fireEvent.click(changes);
+    expect(port.creates).toMatchObject([
+      { hostId: HOST, space: '/work', plugin: 'combine@1/changes', params: {}, title: 'Local changes', tile: 't1' },
+    ]);
+    await act(async () => port.creates[0]?.resolve('p1'));
+    expect(onPlaced).toHaveBeenCalledWith('p1');
+  });
+
   it('events_is_disabled_while_settings_load', () => {
     mount(listingOf([], { settings: { state: 'loading', values: new Map(), reason: null } }));
     expect(disabled(option('Events combine/log@1'))).toBe(true);
@@ -325,7 +337,11 @@ describe('PanelPicker focus', () => {
     fireEvent.keyDown(dialog, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(option('Events combine/log@1'));
     fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(option(/^Local changes/));
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(option('Pull requests table'));
+    fireEvent.keyDown(dialog, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(option(/^Local changes/));
     fireEvent.keyDown(dialog, { key: 'ArrowUp' });
     expect(document.activeElement).toBe(option('Events combine/log@1'));
     fireEvent.keyDown(dialog, { key: 'ArrowUp' });

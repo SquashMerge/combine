@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
 import type { HostId } from '../model/ids';
 import type { PanelTypeListing, SettingsListing, SpacePlugins } from '../model/panels';
-import { EVENTS_REFERENCE } from '../model/builtInPanels';
+import { builtInDescription, isBuiltInPanel } from '../model/builtInPanels';
 import { builtInGroups, neededParams, pickerGroups } from '../model/pluginPicker';
 import type { PanelPort } from '../ipc/port';
 import { PanelParamsForm } from './PanelParamsForm';
@@ -48,7 +48,7 @@ function failureText(error: unknown): string {
 
 /** Where a type of the dialog's plugins stands in the latest listing: its refusal, or null when it can be placed. */
 function refusalFor(listing: SpacePlugins | null, reference: string): string | null {
-  if (reference === EVENTS_REFERENCE) return null;
+  if (isBuiltInPanel(reference)) return null;
   for (const plugin of listing?.plugins ?? []) {
     if (plugin.types.some((type) => type.reference === reference)) {
       return plugin.availability === 'available' ? null : (plugin.message ?? 'The plugin is not available.');
@@ -285,6 +285,7 @@ export function PanelPicker({
                   </p>
                 )}
                 {group.types.map((type) => {
+                  const description = builtInDescription(type.reference);
                   const blocked = waiting !== null && listing !== null && neededParams(type, listing.settings).length === 0;
                   const disabled = !group.enabled || loading || busy || blocked;
                   return (
@@ -302,6 +303,11 @@ export function PanelPicker({
                       }}
                     >
                       <span className="panel-picker-title">{type.title}</span>{' '}
+                      {description !== null && (
+                        <>
+                          <span className="panel-picker-description">{description}</span>{' '}
+                        </>
+                      )}
                       <span className="panel-picker-produces">{type.produces}</span>
                     </button>
                   );

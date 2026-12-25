@@ -1,0 +1,295 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import {
+  type PanelSummary, PanelRequestError, type ResultChanges, type ScalarValue, type SettingsListing,
+} from '../../src/model/panels';
+import type { JsonObject } from '../../src/model/records';
+import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import type { PageAttempts } from '../../src/panels/laterPages';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
+import { file } from '../support/diffPanel';
+import { CHANGES_PANEL, DIFF_KIND, changesAnnouncement, changesPage, changesSummary } from '../support/localChanges';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+
+const HOST = 'host-1' as HostId;
+const SPACE = '/work';
+const NATIVE = '7' as DecimalU64;
+
+const settings = (base?: ScalarValue): SettingsListing => ({
+  state: 'loaded', values: new Map(base === undefined ? [] : [['git.base', base]]), reason: null,
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  forgetPanelView(HOST, SPACE, CHANGES_PANEL);
+});
+
+function mount(first: { summary: PanelSummary; settings?: SettingsListing | null; connected?: boolean }) {
+  const port = new MemoryPanelPort();
+  let shown = { settings: settings() as SettingsListing | null, connected: true, ...first };
+  const pageAttempts: PageAttempts = {
+    canAuto: () => false, startAuto: () => false, startButton: () => true, isLive: () => true,
+    currentFirstPage: () => shown.summary.plugin?.announcement ?? null,
+  } as unknown as PageAttempts;
+  const element = () => {
+    const props: DataPanelProps = {
+      hostId: HOST, space: SPACE, panelId: CHANGES_PANEL, focused: false, session: 1, nativeSession: NATIVE, port,
+      pageAttempts, connected: shown.connected, settings: shown.settings, storedView: null, now: () => 2_000,
+      entry: { kind: 'listed', summary: shown.summary },
+    };
+    return <DataPanel {...props} />;
+  };
+  const rendered = render(element());
+  return {
+    port,
+    show(next: Partial<typeof shown>) {
+      shown = { ...shown, ...next };
+      rendered.rerender(element());
+    },
+    async pull(records: JsonObject[], truncated = false) {
+      await waitFor(() => expect(port.resultSends.length).toBeGreaterThan(0));
+      const send = port.resultSends.at(-1)!;
+      await act(async () => send.resolve(changesPage(SPACE, send.resultId, records, truncated)));
+      await act(async () => port.kindSends.at(-1)?.resolve(DIFF_KIND));
+    },
+  };
+}
+
+async function drawn(changes: Partial<ResultChanges> = {}, base?: ScalarValue, records = [file(1, 5)], truncated = false) {
+  const panel = mount({ summary: changesSummary(changesAnnouncement('10', changes)), settings: settings(base) });
+  await panel.pull(records, truncated);
+  return panel;
+}
+
+const failed = (code: string, message: string): PanelSummary => {
+  const summary = changesSummary(null, { state: 'failed', error: { code, message } as PanelSummary['error'] });
+  return { ...summary, plugin: { ...summary.plugin!, failedGeneration: '1' as DecimalU64 } };
+};
+
+const bar = () => screen.getByTestId('changes-bar');
+const base = () => within(bar()).getByRole('button', { name: /^Compared with/ });
+const details = () => bar().querySelector('.changes-details')?.textContent;
+const item = (name: string | RegExp) => screen.getByRole('menuitemradio', { name });
+const off = (element: HTMLElement) => element.getAttribute('aria-disabled') === 'true';
+const field = () => screen.getByRole<HTMLInputElement>('textbox', { name: 'Compare with a branch, tag or commit' });
+
+function openDialog(typed?: string) {
+  fireEvent.click(base());
+  fireEvent.click(item('Another branch or commit…'));
+  if (typed !== undefined) fireEvent.change(field(), { target: { value: typed } });
+}
+
+describe('the bar says what is compared', () => {
+  it.each<[string, Partial<ResultChanges>, ScalarValue | undefined, string, string]>([
+    ['automatic', {}, undefined, 'origin/main', '1a2b3c4'],
+    ['automatic, saved as empty', {}, '', 'origin/main', '1a2b3c4'],
+    ['automatic with only the last commit to go by', { base: 'HEAD' }, undefined, 'the last commit', '1a2b3c4'],
+    ['last commit', { base: 'HEAD' }, 'HEAD', 'the last commit', '1a2b3c4'],
+    ['a typed branch', { base: 'release/2' }, 'release/2', 'release/2', '1a2b3c4'],
+    ['no commit yet', { base: 'HEAD', commit: null }, undefined, 'the last commit', 'no commit yet'],
+    ['a merge', { doing: 'merge', conflicts: 2 }, undefined, 'origin/main', '1a2b3c4 · Merge under way, 2 conflicts'],
+    ['one conflict', { doing: 'rebase', conflicts: 1 }, undefined, 'origin/main', '1a2b3c4 · Rebase under way, 1 conflict'],
+    ['a cherry-pick', { doing: 'cherry_pick' }, undefined, 'origin/main', '1a2b3c4 · Cherry-pick under way'],
+    ['a revert', { doing: 'revert' }, undefined, 'origin/main', '1a2b3c4 · Revert under way'],
+    ['conflicts alone', { conflicts: 3 }, undefined, 'origin/main', '1a2b3c4 · 3 conflicts'],
+    ['files left out', { newFilesLeftOut: 1204 }, undefined, 'origin/main', '1a2b3c4 · 1,204 new files not shown'],
+    ['one left out', { newFilesLeftOut: 1 }, undefined, 'origin/main', '1a2b3c4 · 1 new file not shown'],
+  ])('%s', async (_name, changes, value, name, said) => {
+    await drawn(changes, value);
+    expect(base().textContent).toBe(`Compared with ${name}`);
+    expect(details()).toBe(said);
+    expect(bar().querySelector('[aria-live], [role="status"]')).toBeNull();
+  });
+
+  it('nothing changed, under the bar', async () => {
+    await drawn({}, undefined, []);
+    expect(details()).toBe('1a2b3c4');
+    expect(screen.getByText('No changed files.')).toBeTruthy();
+  });
+
+  it('files cut for their number, in place of the note about records', async () => {
+    await drawn({}, undefined, [file(1, 5), file(2, 5)], true);
+    expect(details()).toBe('1a2b3c4 · Only the first 2 files are shown');
+    expect(screen.queryByText(/Showing the first/)).toBeNull();
+  });
+
+  it('before the first result', () => {
+    mount({ summary: changesSummary(null) });
+    expect(base().textContent).toBe('Compared with where the branch began');
+    expect(details()).toBeUndefined();
+    expect(within(bar()).queryByRole('button', { name: 'Refresh' })).toBeNull();
+  });
+
+  it('not on a pull request Diff panel, nor where the daemon has no such panel', async () => {
+    const summary = changesSummary(changesAnnouncement('10'));
+    const panel = mount({ summary: { ...summary, plugin: { ...summary.plugin!, reference: 'github@1/pr-diff' } } });
+    await panel.pull([file(1, 5)]);
+    expect(screen.queryByTestId('changes-bar')).toBeNull();
+    panel.show({ summary: failed('plugin_missing', 'not installed') });
+    expect(screen.getByText('Plugin missing')).toBeTruthy();
+    expect(screen.queryByTestId('changes-bar')).toBeNull();
+  });
+});
+
+describe('a base is chosen and saved', () => {
+  it('each entry of the menu, with the value shown as expected', async () => {
+    const panel = await drawn();
+    base().focus();
+    fireEvent.click(base());
+    expect(document.activeElement).toBe(item(/automatic/));
+    expect(screen.getAllByRole('menuitemradio').map((each) => [each.textContent, each.getAttribute('aria-checked')])).toEqual([
+      ['Where the branch began (automatic)', 'true'],
+      ['Last commit (uncommitted changes only)', 'false'],
+      ['Another branch or commit…', 'false'],
+    ]);
+    fireEvent.click(item(/Last commit/));
+    expect(panel.port.saves).toMatchObject([{ hostId: HOST, space: SPACE, key: 'git.base', value: 'HEAD', expected: null }]);
+    await act(async () => panel.port.saves[0]!.resolve({ approved: true }));
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(base());
+    // The host hasn't listed the settings again yet: the choice shows, and is what the next one expects.
+    expect(base().textContent).toBe('Compared with the last commit');
+
+    openDialog('  release/2 ');
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+    expect(panel.port.saves[1]).toMatchObject({ value: 'release/2', expected: 'HEAD' });
+    await act(async () => panel.port.saves[1]!.resolve({ approved: true }));
+    panel.show({ settings: settings('release/2') });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(base().textContent).toBe('Compared with release/2');
+
+    fireEvent.click(base());
+    expect(document.activeElement).toBe(item('Another branch or commit…'));
+    fireEvent.click(item(/automatic/));
+    expect(panel.port.saves[2]).toMatchObject({ value: '', expected: 'release/2' });
+  });
+
+  it('nothing for the choice that already holds', async () => {
+    const panel = await drawn();
+    fireEvent.click(base());
+    fireEvent.click(item(/automatic/));
+    expect(panel.port.saves).toEqual([]);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('with the keyboard', async () => {
+    await drawn();
+    fireEvent.click(base());
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(item('Another branch or commit…'));
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(item(/Last commit/));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(base());
+    openDialog();
+    expect(document.activeElement).toBe(field());
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(base());
+  });
+
+  it('a press elsewhere closes the menu and leaves the focus there', async () => {
+    await drawn();
+    fireEvent.click(base());
+    const elsewhere = document.body.appendChild(document.createElement('button'));
+    fireEvent.pointerDown(elsewhere);
+    elsewhere.focus();
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
+  });
+
+  it('a conflict says so and shows the newer value', async () => {
+    const panel = await drawn();
+    fireEvent.click(base());
+    fireEvent.click(item(/Last commit/));
+    await act(async () => panel.port.saves[0]!.reject(new PanelRequestError('setting_conflict', 'changed')));
+    expect(screen.getByRole('alert').textContent).toBe("The base was changed elsewhere, so yours wasn't saved.");
+    panel.show({ settings: settings('release/2') });
+    expect(base().textContent).toBe('Compared with release/2');
+    expect(screen.getByRole('alert').textContent)
+      .toBe("The base was changed elsewhere, so yours wasn't saved. It is now release/2.");
+    fireEvent.click(base());
+    fireEvent.click(item(/Last commit/));
+    expect(panel.port.saves[1]).toMatchObject({ value: 'HEAD', expected: 'release/2' });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('a refused save keeps what was typed and gives the reason', async () => {
+    const panel = await drawn();
+    openDialog('release/2');
+    fireEvent.submit(screen.getByRole('dialog'));
+    await act(async () => panel.port.saves[0]!.reject(new PanelRequestError('read_only', "Combine can't write here")));
+    expect(field().value).toBe('release/2');
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't change what is compared: Combine can't write here");
+    expect(base().textContent).toBe('Compared with origin/main');
+    fireEvent.submit(screen.getByRole('dialog'));
+    expect(panel.port.saves).toHaveLength(2);
+  });
+
+  it('an empty name saves nothing', async () => {
+    const panel = await drawn();
+    openDialog('   ');
+    expect(off(screen.getByRole('button', { name: 'Compare' }))).toBe(true);
+    fireEvent.submit(screen.getByRole('dialog'));
+    expect(panel.port.saves).toEqual([]);
+  });
+
+  it.each<[string, { connected?: boolean; settings?: SettingsListing | null }, string]>([
+    ['offline', { connected: false, settings: null }, "This host isn't connected"],
+    ['settings not listed', { settings: null }, "Reading the space's settings…"],
+    ['settings loading', { settings: { state: 'loading', values: new Map(), reason: null } }, "Reading the space's settings…"],
+    ['settings unusable', { settings: { state: 'unusable', values: new Map(), reason: 'line 3 is not JSON' } },
+      "The space's settings can't be used: line 3 is not JSON"],
+  ])('off, with the reason: %s', async (_name, state, reason) => {
+    const panel = await drawn();
+    openDialog('release/2');
+    panel.show(state);
+    expect(field().value).toBe('release/2');
+    fireEvent.submit(screen.getByRole('dialog'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(off(base())).toBe(true);
+    expect(document.getElementById(base().getAttribute('aria-describedby')!)!.textContent).toBe(reason);
+    fireEvent.click(base());
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(panel.port.saves).toEqual([]);
+  });
+});
+
+describe('a wrong base can be put right', () => {
+  it.each([
+    ['an unknown base', 'failed', 'There is no branch or commit "gone" here.', 'gone'],
+    ['a base that is no name', 'invalid_params', 'the setting git.base is not a branch or commit', '--output=x'],
+    ['a setting that is no text', 'invalid_params', 'the setting git.base must be a string', 5],
+  ])('%s', async (_name, code, message, value) => {
+    const panel = mount({ summary: failed(code, message), settings: settings(value) });
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(base().textContent).toBe(`Compared with ${value}`);
+    fireEvent.click(base());
+    fireEvent.click(item('Another branch or commit…'));
+    expect(field().value).toBe(String(value));
+    fireEvent.change(field(), { target: { value: 'main' } });
+    fireEvent.submit(screen.getByRole('dialog'));
+    expect(panel.port.saves).toMatchObject([{ value: 'main', expected: value }]);
+  });
+});
+
+describe('Refresh', () => {
+  it('reads at once, and says why when it can\'t', async () => {
+    const panel = await drawn();
+    const refresh = within(bar()).getByRole('button', { name: 'Refresh' });
+    refresh.focus();
+    fireEvent.click(refresh);
+    expect(panel.port.refreshRequests).toMatchObject([{ panel: CHANGES_PANEL, resultId: '10', provenance: 'gesture' }]);
+    await act(async () => panel.port.refreshRequests[0]!.reject(new PanelRequestError('busy', 'The host is busy')));
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't refresh: The host is busy");
+    expect(document.activeElement).toBe(refresh);
+    panel.show({ connected: false, settings: null });
+    fireEvent.click(refresh);
+    expect(panel.port.refreshRequests).toHaveLength(1);
+  });
+});
