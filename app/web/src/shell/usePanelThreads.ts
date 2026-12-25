@@ -302,6 +302,12 @@ export class ThreadStore implements ThreadControls {
     return entry.open || entry.expanded;
   }
 
+  /** Whether the panel's thread has something to draw: its box, its list or its closed line. */
+  draws(space: SpaceKey, panel: string): boolean {
+    const { thread } = this.entry(space, panel);
+    return this.busy(space, panel) || (thread !== null && thread.requests.length + thread.drafts.length > 0);
+  }
+
   /** The removed panel whose text is kept in `tile`, if any. */
   goneIn(space: SpaceKey, tile: string): string | null {
     return this.gone(space, (drawn) => drawn === tile);

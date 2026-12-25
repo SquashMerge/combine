@@ -464,6 +464,20 @@ describe('hidden buttons and the records modal', () => {
     expect(declarations('.records-modal-body .combine-records')).toMatchObject({ flex: '0 1 auto', height: 'auto' });
   });
 
+  it('in a short window the modal gives way by its body, then the thread’s list, and keeps the box and footer', () => {
+    expect(declarations('.records-modal')).toMatchObject({
+      display: 'flex', 'flex-direction': 'column', 'max-height': '80vh',
+    });
+    expect(declarations('.records-modal-body')).toMatchObject({ flex: '1 1 auto', 'min-height': 'min(240px, 30vh)' });
+    expect(declarations('.records-modal > .request-thread')).toMatchObject({ flex: '0 1 auto', 'min-height': '0' });
+    expect(declarations('.records-modal > .request-thread .request-list')).toMatchObject({
+      'min-height': '0', 'max-height': '24vh',
+    });
+    for (const kept of ['.request-line', '.request-box', '.records-modal-footer']) {
+      expect(declarations(kept).flex).toBe('none');
+    }
+  });
+
   it('a long error in the modal wraps and scrolls, and the buttons keep their room', () => {
     expect(declarations('.records-modal-notes')).toMatchObject({
       'min-width': '0',

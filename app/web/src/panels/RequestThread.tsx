@@ -12,6 +12,7 @@ import {
   useLayoutEffect,
   useReducer,
   useRef,
+  useState,
   useSyncExternalStore,
 } from 'react';
 import type { DecimalU64, TermId } from '../model/ids';
@@ -353,6 +354,8 @@ interface RowProps extends Shown {
 const SETTLE_MS = 500;
 /** How long after the user's own call settles the change it made to a request may still be drawn. */
 const OWN_MS = 1_000;
+/** Stands for the request being asked among those the user acted on. */
+const NEW_ROW = 'new';
 
 /** Where each row button is on screen, by request and action. */
 function placesOf(list: Element): Map<string, string> {
@@ -518,13 +521,15 @@ interface BoxProps extends AskProps {
   sendHint: string;
   /** An answer to `request` is out. */
   onAnswerSent: (request: string, call: Promise<boolean>) => void;
+  /** A new request is on its way. */
+  onAsked: (call: Promise<boolean>) => void;
   /** The focus was in the box as it went. */
   onLeftFocused: (owner: Element | null) => void;
   /** For a removed panel: closes what is left of it, where no modal footer does. */
   onDiscard: (() => void) | undefined;
 }
 
-function Box({ threads, space, panel, title, entry, offered, offline, sendHint, onAnswerSent, onLeftFocused, onDiscard }: BoxProps) {
+function Box({ threads, space, panel, title, entry, offered, offline, sendHint, onAnswerSent, onAsked, onLeftFocused, onDiscard }: BoxProps) {
   const { store } = threads;
   const field = useRef<HTMLTextAreaElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -575,6 +580,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
     }
     const call = store.send(space, panel, terminal, offered.session);
     if (replyTo !== null) onAnswerSent(replyTo, call);
+    else onAsked(call);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || composing(event)) return;
@@ -607,9 +613,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
       />
       {gone ? (
         <div className="request-buttons">
-          <button type="button" onClick={() => copy(draft)}>
-            Copy text
-          </button>
+          <CopyText text={draft} />
           {onDiscard !== undefined && (
             <button type="button" onClick={onDiscard}>
               Close
@@ -700,7 +704,28 @@ export function focusText(field: HTMLTextAreaElement, on: Pick<CommentBox, 'id' 
   if (on !== null && on.id === null && on.anchor.about !== undefined && field.value === ADDRESS_TEXT) field.select();
 }
 
-const copy = (text: string): void => void navigator.clipboard?.writeText(text).catch(() => undefined);
+/** Copies `text`, and says that it did or why it didn't, until the text changes. */
+function CopyText({ text }: { text: string }) {
+  const [copied, setCopied] = useState<{ text: string; said: string } | null>(null);
+  const copy = async (): Promise<void> => {
+    let said = 'Copied';
+    try {
+      if (navigator.clipboard === undefined) throw new Error('there is no clipboard here');
+      await navigator.clipboard.writeText(text);
+    } catch (cause) {
+      said = `Couldn't copy: ${cause instanceof Error ? cause.message : String(cause)}`;
+    }
+    setCopied({ text, said });
+  };
+  return (
+    <>
+      <button type="button" onClick={() => void copy()}>
+        Copy text
+      </button>
+      <span aria-live="polite" className="request-note">{copied?.text === text ? copied.said : ''}</span>
+    </>
+  );
+}
 
 /** The text kept of a removed panel, in one line, where another panel's thread is open. */
 export function RemovedText({ threads, space, panel }: AskProps) {
@@ -708,9 +733,7 @@ export function RemovedText({ threads, space, panel }: AskProps) {
   return (
     <div className="request-removed" data-testid="removed-text">
       <span className="request-note">Text for a removed panel</span>
-      <button type="button" onClick={() => copy(draftOf(entry))}>
-        Copy text
-      </button>
+      <CopyText text={draftOf(entry)} />
       <button
         type="button"
         onClick={(event) => {
@@ -867,7 +890,10 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   };
   const changed = [...new Set([...rowsNow.keys(), ...drawnRows.current.keys()])]
     .filter((id) => rowsNow.get(id) !== drawnRows.current.get(id));
-  const asked = changed.every((id) => (own.current.get(id)?.until ?? 0) >= Date.now());
+  // A request the user is just asking has no number yet: its push may come before the reply.
+  const added = changed.filter((id) => !drawnRows.current.has(id));
+  const expected = (id: string): boolean => (own.current.get(id)?.until ?? 0) >= Date.now();
+  const asked = changed.every((id) => expected(id) || (added.includes(id) && expected(NEW_ROW)));
   // Buttons the user's own change brings, such as a list just opened, didn't move under the pointer.
   if (changed.length > 0 && !asked && drawnUserState.current === userState && section.current !== null) {
     places.current = placesOf(section.current);
@@ -875,6 +901,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
   useLayoutEffect(() => {
     drawnRows.current = rowsNow;
     for (const id of changed) own.current.delete(id);
+    if (added.length > 0) own.current.delete(NEW_ROW);
     const before = places.current;
     places.current = null;
     if (before !== null && section.current !== null) {
@@ -1105,6 +1132,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
           offline={offline}
           sendHint={sendHint}
           onAnswerSent={expectChange}
+          onAsked={(call) => expectChange(NEW_ROW, call)}
           onDiscard={asks ? undefined : () => {
             const owner = section.current === null ? null : ownerOf(section.current);
             store.discard(space, panel);
