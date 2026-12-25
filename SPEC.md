@@ -1,4 +1,4 @@
-# Combine — Spec (rev 183)
+# Combine — Spec (rev 184)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev TBD (#501: Mermaid diagrams in a Markdown panel):**
+**Changes from rev 183 (#501: Mermaid diagrams in a Markdown panel):**
 
 - **A fenced `mermaid` block** of a Markdown panel, a file panel too, is drawn as a diagram, with a button to its source and back (Renderer contract, Diagrams in a document). One that can't be drawn stays code, with the reason and the document's line. Markdown in a data panel keeps it as code.
 - **The document's text doesn't change.** Comments, find and the reading position go on working with the block's source, whether it is drawn or not (View panel host).
