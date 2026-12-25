@@ -369,7 +369,7 @@ fn list_kinds_lists_built_ins_first_then_plugin_kinds_with_every_field(era: Era)
         assert_eq!(entry["kind_hash"], source.kind.kind_hash());
         assert_eq!(entry["contract_hash"], source.kind.contract_hash());
     }
-    assert!(entries[..6]
+    assert!(entries[..7]
         .iter()
         .all(|entry| entry["availability"] == "built_in" && entry["plugin"] == "combine"));
     let entry_text = |index: usize| -> String {
@@ -379,7 +379,7 @@ fn list_kinds_lists_built_ins_first_then_plugin_kinds_with_every_field(era: Era)
         text[start..].to_owned()
     };
     assert!(is_ascending(&positions(
-        &entry_text(6),
+        &entry_text(7),
         &[
             "kind",
             "plugin",
@@ -394,18 +394,18 @@ fn list_kinds_lists_built_ins_first_then_plugin_kinds_with_every_field(era: Era)
             "availability"
         ]
     )));
-    let board = &entries[6];
+    let board = &entries[7];
     assert_eq!(board["kind"], "acme@1/board");
     assert_eq!(board["description"], "The board");
     assert_eq!(board["sets"], "selected_board");
     assert_eq!(board["reads"], "selected_issue");
     assert_eq!(board["availability"], "available");
-    let plain = &entries[7];
+    let plain = &entries[8];
     assert_eq!(plain["description"], Value::Null);
     assert_eq!(plain["sets"], Value::Null);
     assert_eq!(plain["reads"], Value::Null);
     assert_eq!(plain["availability"], "lockfile_mismatch");
-    assert_eq!(entries[8]["availability"], "lockfile_unusable");
+    assert_eq!(entries[9]["availability"], "lockfile_unusable");
 }
 
 both_eras!(list_kinds_lists_built_ins_first_then_plugin_kinds_with_every_field);
@@ -572,7 +572,7 @@ fn big_kind(description_bytes: usize, name: &str) -> String {
 fn the_list_stays_under_768_kib_and_keeps_the_built_ins(era: Era) {
     let mut kinds = built_ins();
     let built_in_count = kinds.len();
-    assert_eq!(built_in_count, 6);
+    assert_eq!(built_in_count, 7);
     for index in 0..20 {
         let name = format!("kind-{index:02}");
         kinds.push(listed(
@@ -750,10 +750,10 @@ fn list_kinds_and_get_kind_answer_through_the_channel(era: Era) {
         entry_of(body, "acme@1/board").is_some()
     });
     let entries = listed["kinds"].as_array().unwrap();
-    assert!(entries[..6]
+    assert!(entries[..7]
         .iter()
         .all(|entry| entry["availability"] == "built_in"));
-    assert!(entries[6..]
+    assert!(entries[7..]
         .iter()
         .all(|entry| entry["plugin"] != "combine"));
     assert_eq!(

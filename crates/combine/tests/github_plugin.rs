@@ -75,6 +75,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     assert_eq!(
         stored.manifest.capabilities,
         [
+            PR_SOURCES[0],
             DETAIL_SOURCE,
             "github-issues",
             "github-issues-assigned",
@@ -82,10 +83,10 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
             "github-issues-repo",
             "github-issues-unassigned",
             "github-issues-unassigned-repo",
-            PR_SOURCES[0],
             PR_SOURCES[1],
             PR_SOURCES[2],
             PR_SOURCES[3],
+            PR_SOURCES[4],
             "github-prs",
             "github-prs-assigned",
             "github-prs-assigned-repo",
