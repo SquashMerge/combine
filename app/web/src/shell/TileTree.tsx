@@ -351,9 +351,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   // A removed panel whose typed text this tile keeps.
   const gonePanel = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () =>
     node.type === 'tile' && rest.space != null ? (rest.threads?.store.goneIn(rest.space, node.id) ?? '') : '');
-  const shownBusy = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () => {
+  const shownDrawn = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () => {
     const panel = node.type === 'tile' && rest.space != null ? shownPanel(node, rest.activeTabs) : null;
-    return panel !== null && (rest.threads?.store.busy(rest.space!, panel) ?? false);
+    return panel !== null && (rest.threads?.store.draws(rest.space!, panel) ?? false);
   });
   if (node.type === 'split') {
     return <SplitView node={node} closable={closable} openTabs={openTabs} {...rest} />;
@@ -416,13 +416,13 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
       ? { threads, space, panel: active }
       : null;
   // The text of a removed panel stays in the tile until the user closes it, as a line above the
-  // shown panel's thread while that one is open.
+  // shown panel's thread where that one has something to show.
   const kept = gonePanel !== '' && threads !== undefined && space !== null
     ? { threads, space, panel: gonePanel }
     : null;
-  // Above the live thread while that one is busy, or is of a panel made again under the same ID.
+  // Above the live thread while that one draws, or is of a panel made again under the same ID.
   const again = kept !== null && active === panelOfName(kept.panel) && panelEntry(list, active).kind === 'listed';
-  const aside = kept !== null && (shownBusy || again) ? kept : null;
+  const aside = kept !== null && (shownDrawn || again) ? kept : null;
   const drawn = aside === null ? (kept ?? threaded) : threaded;
   const source = drag.drag?.source;
   const tileDragged = source?.kind === 'tile' && source.tile === node.id;

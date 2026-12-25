@@ -19,7 +19,7 @@ use crate::core::{
     hold, keyed, oldest_queued, other_program, release, remove, respond, restore_thread,
     rewrite_draft, send_drafts, sent_differs, take_prompt, DeliveryFacts, DeliveryView, Hold,
     HoldFacts, Keyed, PanelApiError, PromptStart, Responded, Response, SendOutcome, SendTicket,
-    ThreadRefusal,
+    ThreadRefusal, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
@@ -115,19 +115,10 @@ impl Server {
     pub(super) fn pump_threads(&mut self) {
         self.watch_thread_terminals();
         // First: a workspace panel may already hold the ID of an ended scratch panel.
-        self.drop_ended_scratch();
+        self.drop_left_over();
         let idle = self.panel_lane_idle();
         if idle {
-            let gone: Vec<ThreadKey> = self
-                .threads
-                .threads
-                .keys()
-                .filter(|(space, panel)| self.panels.presence(space, panel) == PanelPresence::Gone)
-                .cloned()
-                .collect();
-            for key in gone {
-                self.drop_thread(&key);
-            }
+            self.hide_gone_threads();
         }
         if self.threads.threads.is_empty() {
             return;
@@ -137,6 +128,7 @@ impl Server {
             .threads
             .threads
             .iter()
+            .filter(|(_, thread)| thread.hidden_ms.is_none())
             .filter_map(|(key, thread)| Some((oldest_queued(thread)?, key.clone())))
             .collect();
         order.sort_unstable();
@@ -169,6 +161,66 @@ impl Server {
                 self.send_thread(&key);
                 view = self.delivery.view();
             }
+        }
+    }
+
+    /// Hides the thread of a panel that is gone, shows it again once the panel is back, and
+    /// deletes it after a day, or when too many are hidden.
+    fn hide_gone_threads(&mut self) {
+        let now = self.wall.now_unix_ms();
+        let mut moved = Vec::new();
+        let mut expired = Vec::new();
+        // Those with nothing but a binding go first when there are too many, then the oldest.
+        let mut hidden = Vec::new();
+        for (key, thread) in &self.threads.threads {
+            let empty = thread.requests.is_empty() && thread.drafts.is_empty();
+            match (self.panels.presence(&key.0, &key.1), thread.hidden_ms) {
+                (PanelPresence::Shown, Some(_)) => moved.push((key.clone(), None)),
+                // Hidden while the clock was ahead: its day starts over from now.
+                (_, Some(since)) if since > now => {
+                    moved.push((key.clone(), Some(now)));
+                    hidden.push((!empty, now, key.clone()));
+                }
+                (PanelPresence::Gone, None) => {
+                    moved.push((key.clone(), Some(now)));
+                    hidden.push((!empty, now, key.clone()));
+                }
+                (PanelPresence::Gone, Some(since))
+                    if now.saturating_sub(since) >= HIDDEN_THREAD_MS =>
+                {
+                    expired.push(key.clone());
+                }
+                (_, Some(since)) => hidden.push((!empty, since, key.clone())),
+                _ => {}
+            }
+        }
+        for (key, hidden_ms) in moved {
+            let Some(mut thread) = self.threads.threads.get(&key).cloned() else {
+                continue;
+            };
+            thread.hidden_ms = hidden_ms;
+            self.threads.holds.remove(&key);
+            self.keep_thread(thread);
+        }
+        hidden.sort();
+        let over = hidden.len().saturating_sub(HIDDEN_THREADS_MAX);
+        expired.extend(hidden.into_iter().take(over).map(|(_, _, key)| key));
+        for key in expired {
+            self.drop_thread(&key);
+        }
+    }
+
+    fn hidden(&self, key: &ThreadKey) -> bool {
+        self.threads
+            .threads
+            .get(key)
+            .is_some_and(|thread| thread.hidden_ms.is_some())
+    }
+
+    /// A panel an agent removes takes its hidden thread with it.
+    pub(super) fn drop_hidden_thread(&mut self, key: &ThreadKey) {
+        if self.hidden(key) {
+            self.drop_thread(key);
         }
     }
 
@@ -242,6 +294,7 @@ impl Server {
         let agent = thread
             .agent
             .as_ref()
+            .filter(|_| thread.hidden_ms.is_none())
             .filter(|agent| agent.instance == self.backend_instance())?;
         match self.terminals.terminal_agent(self.bound_terminal(thread)?) {
             Some(status) => other_program(agent, status).map(str::to_owned),
@@ -393,18 +446,33 @@ impl Server {
         self.thread_changed(&key);
     }
 
-    fn drop_ended_scratch(&mut self) {
-        for key in self.panels.take_ended_scratch() {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) fn test_hide_thread(&mut self, space: &SpaceId, panel: &str) {
+        let mut thread = Thread::new(space.clone(), panel.to_owned());
+        thread.hidden_ms = Some(self.wall.now_unix_ms());
+        self.keep_thread(thread);
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) fn test_has_thread(&self, space: &SpaceId, panel: &str) -> bool {
+        self.threads
+            .threads
+            .contains_key(&(space.clone(), panel.to_owned()))
+    }
+
+    /// Drops the threads of panels removed for good, and what a new panel finds under its ID.
+    fn drop_left_over(&mut self) {
+        let ended = self.panels.take_ended();
+        for key in ended.into_iter().chain(self.panels.take_made()) {
             self.drop_thread(&key);
         }
     }
 
     /// Starts the thread of a panel just made, bound to the agent that made it when a prompt
-    /// can be typed into it. Anything left under the ID was another panel's.
+    /// can be typed into it.
     pub(super) fn start_thread(&mut self, key: ThreadKey, creator: Option<TermId>) {
-        // An ended scratch panel of this ID must not take the new thread with it.
-        self.drop_ended_scratch();
-        self.drop_thread(&key);
+        // What the ID's earlier panel left goes first, so that it doesn't take this one too.
+        self.drop_left_over();
         let Some(agent) = creator.and_then(|terminal| self.thread_agent(&key.0, terminal).ok())
         else {
             return;
@@ -422,6 +490,11 @@ impl Server {
         args: RespondArgs,
     ) -> Result<Responded, RespondError> {
         let key = (space, args.panel);
+        if self.hidden(&key) && self.panels.presence(&key.0, &key.1) != PanelPresence::Shown {
+            return Err(RespondError::Panel(PanelApiError::UnknownPanel {
+                id: key.1,
+            }));
+        }
         let by = args.by.map(|terminal| ThreadAgent {
             instance: self.backend_instance(),
             app: self
@@ -493,9 +566,9 @@ impl Server {
         let keys: Vec<ThreadKey> = self
             .threads
             .threads
-            .keys()
-            .filter(|key| key.0 == *space)
-            .cloned()
+            .iter()
+            .filter(|(key, thread)| key.0 == *space && thread.hidden_ms.is_none())
+            .map(|(key, _)| key.clone())
             .collect();
         if let Some(state) = self.conns.get_mut(&conn) {
             state.threads_out.extend(keys);
@@ -516,7 +589,9 @@ impl Server {
         let instance = self.backend_instance();
         owed.into_iter()
             .map(|key| {
-                let thread = self.threads.threads.get(key).map(|thread| {
+                let thread = self.threads.threads.get(key);
+                let shown = thread.filter(|thread| thread.hidden_ms.is_none());
+                let thread = shown.map(|thread| {
                     let hold = self.thread_hold(key, &view);
                     wire_thread(thread, hold, self.other_app(thread), &instance)
                 });

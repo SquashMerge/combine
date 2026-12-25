@@ -17,6 +17,10 @@ pub struct Thread {
     /// Comments not sent yet. They are never typed and no agent can answer them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drafts: Vec<Draft>,
+    /// When its panel was found gone. A hidden thread isn't pushed, typed or answered; it is
+    /// shown again if the panel comes back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_ms: Option<u64>,
 }
 
 impl Thread {
@@ -27,6 +31,7 @@ impl Thread {
             agent: None,
             requests: Vec::new(),
             drafts: Vec::new(),
+            hidden_ms: None,
         }
     }
 }

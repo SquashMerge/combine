@@ -398,6 +398,13 @@ describe('the records modal with its box open', () => {
     expect(screen.queryByTestId('thread-send')).toBeNull();
     fireEvent.click(within(dialog()).getByRole('button', { name: 'Copy text' }));
     expect(written).toEqual(['Half a sen']);
+    await act(async () => {});
+    expect(within(dialog()).getByText('Copied').getAttribute('aria-live')).toBe('polite');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: () => Promise.reject(new Error('not allowed')) },
+    });
+    await act(async () => { fireEvent.click(within(dialog()).getByRole('button', { name: 'Copy text' })); });
+    expect(within(dialog()).getByText("Couldn't copy: not allowed")).toBeTruthy();
     // A new panel under the same ID waits its turn, and starts empty.
     fireEvent.click(within(dialog()).getByRole('button', { name: 'Close' }));
     await act(async () => {});
@@ -638,6 +645,25 @@ describe('kept text beside another panel’s open thread', () => {
     fireEvent.click(within(screen.getByTestId('removed-text')).getByRole('button', { name: 'Discard' }));
     expect(screen.queryByTestId('removed-text')).toBeNull();
     expect(field()).toBe(box);
+  });
+
+  it('stays above the line of a panel with requests of its own as its box closes', async () => {
+    const app = await mountApp();
+    ask();
+    type('old draft');
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    await panelTab('p2');
+    ask();
+    type('Why?');
+    cmdEnter();
+    await act(async () => app.panels.threadRequests[0]?.resolve('1' as DecimalU64));
+    act(() => app.panels.emit({
+      kind: 'thread', nativeSession: '1' as DecimalU64, hostId: HOST_A, space: ALPHA, panel: 'p2', thread: thread(),
+    }));
+    await remove(app);
+    fireEvent.keyDown(field(), { key: 'Escape' });
+    expect(screen.getByTestId('removed-text').textContent).toContain('Text for a removed panel');
+    expect(screen.getByTestId('thread-summary')).toBeTruthy();
   });
 
   it('takes the thread’s place only while no box is open there, so Ask stays live', async () => {

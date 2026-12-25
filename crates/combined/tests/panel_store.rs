@@ -5279,7 +5279,7 @@ impl Rig {
     }
 
     fn ended(&mut self) -> Vec<(SpaceId, String)> {
-        self.store.take_ended_scratch()
+        self.store.take_ended()
     }
 }
 

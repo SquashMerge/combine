@@ -14,9 +14,10 @@ use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, Files, FollowedFile, GetPanel, GetPanelResult,
     ListFiles, OpenFile, Panel, PanelPart, PanelState, PanelSummary, Panels, RequestId,
 };
+use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{PanelCreate, LAYOUT_FILE};
-use combined::model::{FollowedPath, PanelBody};
-use combined::ports::StoreError;
+use combined::model::{FollowedPath, PanelBody, Thread};
+use combined::ports::{StoreError, ThreadStore, WallClock};
 use daemon_support::{wait_until, WireClient};
 use panel_support::{markdown, named, next_panels, watch_panels, PanelRig, ANSWER_WAIT};
 use serde_json::Value;
@@ -487,6 +488,40 @@ fn opening_an_open_file_moves_nothing() {
     wait_tiles(&rig, &[], &[&id]);
     assert_eq!(rig.write_count(LAYOUT_FILE), writes);
     assert_eq!(rig.list_ids(), [id]);
+}
+
+#[test]
+fn an_opened_file_drops_the_hidden_thread_under_its_id() {
+    let (mut rig, client) = opener();
+    drop(client);
+    assert!(rig.server.shutdown().is_none());
+    // A restarted daemon numbers from its next block of IDs: a thread hidden under each.
+    let block = 1_u64 << 20;
+    let left: Vec<String> = (block + 1..=block + 60)
+        .map(|n| format!("panel-{n}"))
+        .collect();
+    let threads = rig.dir.path().join("p/data/threads");
+    let store = FsThreadStore::new(threads.clone());
+    for panel in &left {
+        let mut thread = Thread::new(rig.space.clone(), panel.clone());
+        thread.hidden_ms = Some(rig.wall.now_unix_ms());
+        store.put(&thread);
+    }
+    drop(store);
+    rig.restart();
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+
+    send_open(&rig, &mut client, 5, PLAN, Some("side"));
+    let id = opened(&client, 5).unwrap();
+
+    assert!(left.contains(&id), "{id} isn't in the seeded IDs");
+    assert!(wait_until(ANSWER_WAIT, || FsThreadStore::new(
+        threads.clone()
+    )
+    .load()
+    .iter()
+    .all(|thread| thread.panel != id)));
 }
 
 #[test]

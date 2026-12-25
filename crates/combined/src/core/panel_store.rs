@@ -531,6 +531,8 @@ struct ScratchGlobal {
     failures: Vec<DeleteFailure>,
     /// The scratch panels that ended for good since the server last asked.
     ended: Vec<(SpaceId, String)>,
+    /// The panels made since the server last asked.
+    made: Vec<(SpaceId, String)>,
 }
 
 impl ScratchGlobal {
@@ -2027,6 +2029,7 @@ impl SpaceState {
                 self.folders.remove(id);
                 self.on_disk.remove(id);
                 self.skipped.remove(id);
+                out.scratch.ended.push((self.id.clone(), id.to_owned()));
                 self.list(out);
             }
             SaveEnd::Conflict { .. } => {
@@ -3023,6 +3026,12 @@ impl PanelStore {
             })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
+        if let Ok(outcome) = &result {
+            if outcome.created {
+                let made = (space.clone(), outcome.view.id.clone());
+                self.out.scratch.made.push(made);
+            }
+        }
         result
     }
 
@@ -3578,10 +3587,16 @@ impl PanelStore {
         std::mem::take(&mut self.out.scratch.failures)
     }
 
-    /// The scratch panels whose end became final since the last call: a close or remove whose
-    /// delete is done, an expiry, and a close during a pin that didn't work. A workspace panel
-    /// may hold the ID of one.
-    pub fn take_ended_scratch(&mut self) -> Vec<(SpaceId, String)> {
+    /// The panels made since the last call, by any create. Whatever the server still holds
+    /// under one of their IDs was another panel's.
+    pub fn take_made(&mut self) -> Vec<(SpaceId, String)> {
+        std::mem::take(&mut self.out.scratch.made)
+    }
+
+    /// The panels removed for good since the last call: a remove whose delete is done, and a
+    /// scratch panel's close, expiry, or close during a pin that didn't work. A workspace panel
+    /// may hold the ID of an ended scratch panel. A folder that only disappeared isn't one.
+    pub fn take_ended(&mut self) -> Vec<(SpaceId, String)> {
         std::mem::take(&mut self.out.scratch.ended)
     }
 

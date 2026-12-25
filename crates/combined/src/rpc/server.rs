@@ -7280,6 +7280,9 @@ impl Server {
             }
             PanelCall::Remove { space, id, reply } => {
                 let result = self.panels.remove(&space, &id, now);
+                if matches!(result, Ok(_) | Err(PanelApiError::UnknownPanel { .. })) {
+                    self.drop_hidden_thread(&(space.clone(), id.clone()));
+                }
                 if result.is_ok() {
                     self.removals.push((space.clone(), id));
                 }
@@ -17178,6 +17181,26 @@ mod tests {
                             .all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
                     }
                 });
+        }
+
+        #[tokio::test]
+        async fn a_new_panel_drops_the_hidden_thread_under_its_id() {
+            for route in [CreateRoute::Mcp, CreateRoute::Picker] {
+                let mut rig = Rig::new().await;
+                let conn = rig.connect();
+                rig.watch(conn, 1);
+                rig.ready();
+                // The daemon's next panel takes one of these IDs.
+                let next = rig.server.driver.core().high_water();
+                let left: Vec<String> = (next..next + 8).map(|n| format!("panel-{n}")).collect();
+                for panel in &left {
+                    rig.server.test_hide_thread(&rig.space, panel);
+                }
+                let id = rig.create(route, conn, "focus@1/log").unwrap();
+                assert!(left.contains(&id), "{route:?}: {id} isn't in {left:?}");
+                rig.server.pump_threads();
+                assert!(!rig.server.test_has_thread(&rig.space, &id), "{route:?}");
+            }
         }
 
         #[tokio::test]

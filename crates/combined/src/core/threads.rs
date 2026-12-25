@@ -15,6 +15,10 @@ use crate::model::{
     Said, Thread, ThreadAgent, ThreadMessage,
 };
 
+/// How long the thread of a panel that disappeared is kept, hidden.
+pub const HIDDEN_THREAD_MS: u64 = 24 * 60 * 60 * 1_000;
+/// The most threads kept hidden.
+pub const HIDDEN_THREADS_MAX: usize = 64;
 pub const REQUEST_TEXT_MAX_BYTES: usize = 8_192;
 pub const OPEN_REQUESTS_MAX: usize = 50;
 pub const DRAFTS_MAX: usize = 50;
@@ -45,6 +49,9 @@ pub const THREAD_MAX_BYTES: usize = 131_072;
 /// the user's new text. With [`THREAD_MAX_BYTES`] of drafts beside them it still fits one frame
 /// and the thread's file.
 pub const THREAD_AGENT_MAX_BYTES: usize = 6 * THREAD_MAX_BYTES;
+/// What an answer to an agent's question has above [`THREAD_MAX_BYTES`], so that a full thread's
+/// questions can still be answered.
+const USER_ANSWER_RESERVE_BYTES: usize = 32_768;
 /// What is left of an agent's earlier reply that made way.
 const REPLY_CUT: &str = "[cut]";
 /// A message queued this long ago is no longer sent without asking.
@@ -274,7 +281,7 @@ pub fn add_request(
         anchor: None,
         key,
     });
-    commit_user(thread, next, &[id])
+    commit_user(thread, next, &[id], THREAD_MAX_BYTES)
 }
 
 /// A new comment, kept unsent under `id`.
@@ -591,7 +598,12 @@ pub fn answer_question(
     request.messages.push(queued(text, now_ms));
     request.phase = RequestPhase::Open;
     request.updated_ms = now_ms;
-    commit_user(thread, next, &[id])
+    commit_user(
+        thread,
+        next,
+        &[id],
+        THREAD_MAX_BYTES + USER_ANSWER_RESERVE_BYTES,
+    )
 }
 
 /// The user's pick of an agent, which releases every queued message, and queues again the last
@@ -985,9 +997,14 @@ fn commit(thread: &mut Thread, mut next: Thread, keep: &[u64]) {
 }
 
 /// Keeps `next`, which adds a request or an answer of the user's, while the user's own text is
-/// within [`THREAD_MAX_BYTES`] and everything within [`THREAD_AGENT_MAX_BYTES`].
-fn commit_user(thread: &mut Thread, mut next: Thread, keep: &[u64]) -> Result<(), ThreadRefusal> {
-    if !fit_agents_room(&mut next, keep) || user_size(&next, false) > THREAD_MAX_BYTES {
+/// within `max` and everything within [`THREAD_AGENT_MAX_BYTES`].
+fn commit_user(
+    thread: &mut Thread,
+    mut next: Thread,
+    keep: &[u64],
+    max: usize,
+) -> Result<(), ThreadRefusal> {
+    if !fit_agents_room(&mut next, keep) || user_size(&next, false) > max {
         return Err(ThreadRefusal::ThreadFull);
     }
     *thread = next;

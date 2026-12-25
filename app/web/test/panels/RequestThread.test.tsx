@@ -1122,6 +1122,19 @@ describe('the click guard', () => {
     expect(app.port.threadActions).toHaveLength(0);
   });
 
+  it('takes a quick click on a row one’s own new request moved, drawn before its reply', async () => {
+    const app = start();
+    app.push(thread(sent()));
+    show();
+    ask();
+    type('three');
+    cmdEnter();
+    app.push(thread([...sent(), of('3', 'open', [user('sent', 'three')])]));
+    await act(async () => app.port.threadRequests[0]?.resolve('3' as DecimalU64));
+    press(2);
+    expect(app.port.threadActions).toHaveLength(1);
+  });
+
   it('holds back another request’s change while an action is out', async () => {
     const app = start();
     app.push(thread([...sent(), replied('3')]));

@@ -23,10 +23,11 @@ use combine_protocol::{
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
     add_request, finish_send, respond, take_prompt, DeliveryLimits, PanelCreate, Response,
-    ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, SCRATCH_TTL_MS, WATCH_GRACE,
+    ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    SCRATCH_TTL_MS, WATCH_GRACE,
 };
 use combined::model::{AgentState, AgentStatus, PanelBody, SpaceId, TermGroup, Thread};
-use combined::ports::{StoreError, ThreadStore};
+use combined::ports::{StoreError, ThreadStore, WallClock};
 use combined::rpc::ServeOptions;
 use combined::testing::{
     FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, MemoryFileStore, WireClient, ANSWER_WAIT,
@@ -1153,6 +1154,8 @@ fn a_thread_goes_only_with_its_panel() {
     window.removed("removed");
     rig.server.wall.advance(SCRATCH_TTL_MS);
     window.removed("expired");
+    // Deleted at once, not hidden.
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 1));
     assert!(
         window.threads[PANEL].is_some(),
         "a closed panel keeps its thread"
@@ -1244,8 +1247,126 @@ fn a_panel_removed_while_down_takes_its_queue() {
     }
     rig.report(&rig.term, AgentState::Idle);
     rig.server.restart();
+    let mut window = rig.window();
+    std::thread::sleep(QUIET);
+    while let Some(message) = window.client.recv_within(QUIET) {
+        window.take(message);
+    }
+    // All three are gone, so they are hidden: pushed as none, and kept.
+    assert!(window.threads.values().all(Option::is_none));
+    assert_eq!(thread_files(&rig.threads_dir()), 3);
+    rig.server.wall.advance(HIDDEN_THREAD_MS);
     assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
     rig.stays_at(0);
+}
+
+/// Deletes the panel's files and has the daemon read that.
+fn lose_folder(rig: &mut Rig) {
+    rig.stop();
+    for file in ["panel.json", "content.md"] {
+        rig.store
+            .remove_quiet(&rig.home, &format!("panels/{PANEL}/{file}"));
+    }
+    rig.server.restart();
+}
+
+#[test]
+fn a_thread_hides_with_its_panel_and_comes_back_with_it() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    let draft = window.draft(PANEL, "note");
+    lose_folder(&mut rig);
+    rig.report(&rig.term, AgentState::Idle);
+    std::thread::sleep(QUIET);
+    rig.stays_at(0);
+
+    // Part of a day on, and across another restart, it is still there.
+    rig.server.wall.advance(HIDDEN_THREAD_MS - 60_000);
+    rig.stop();
+    rig.server.restart();
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+    rig.stays_at(0);
+
+    rig.stop();
+    rig.write_panel(PANEL, "one");
+    rig.server.restart();
+    let mut window = rig.window();
+    let thread = window.delivered(PANEL, &[Sent]);
+    assert_eq!(drafts(&thread), [(draft, "note")]);
+    rig.stays_at(1);
+    line(&rig.prompts()[0], id, "why?");
+    // Shown again, the day no longer counts.
+    rig.server.wall.advance(HIDDEN_THREAD_MS);
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+}
+
+#[test]
+fn past_the_cap_hidden_threads_with_nothing_go_first_then_the_oldest() {
+    let mut rig = rig();
+    rig.stop();
+    rig.server.wall.advance(1_000);
+    let now = rig.server.wall.now_unix_ms();
+    let gone = |at: usize| {
+        let mut thread = Thread::new(rig.home.clone(), format!("gone-{at}"));
+        thread.hidden_ms = Some(now - 1_000 + at as u64);
+        thread
+    };
+    // The two oldest hold a request; of the rest, which hold nothing, the oldest two go.
+    for at in 0..HIDDEN_THREADS_MAX + 2 {
+        let mut thread = gone(at);
+        if at < 2 {
+            add_request(&mut thread, at as u64 + 1, "why?", None, None, now).unwrap();
+        }
+        rig.seed(&thread);
+    }
+    rig.server.restart();
+    let dir = rig.threads_dir();
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&dir) == HIDDEN_THREADS_MAX));
+    let left: Vec<String> = FsThreadStore::new(dir)
+        .load()
+        .into_iter()
+        .map(|thread| thread.panel)
+        .collect();
+    for (at, kept) in [(0, true), (1, true), (2, false), (3, false), (4, true)] {
+        assert_eq!(left.contains(&format!("gone-{at}")), kept, "{at}");
+    }
+}
+
+#[test]
+fn a_thread_hidden_while_the_clock_was_ahead_is_kept_only_a_day() {
+    let mut rig = rig();
+    rig.stop();
+    let now = rig.server.wall.now_unix_ms();
+    let mut thread = Thread::new(rig.home.clone(), "gone".to_owned());
+    thread.hidden_ms = Some(now + 10 * HIDDEN_THREAD_MS);
+    rig.seed(&thread);
+    rig.server.restart();
+    let dir = rig.threads_dir();
+    assert!(wait_until(ANSWER_WAIT, || FsThreadStore::new(dir.clone())
+        .load()
+        .iter()
+        .any(|thread| thread.hidden_ms == Some(now))));
+    rig.server.wall.advance(HIDDEN_THREAD_MS);
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&dir) == 0));
+}
+
+#[test]
+fn removing_a_hidden_panel_deletes_its_thread() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Blocked);
+    let mut window = rig.window();
+    window.ask(PANEL, "why?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    lose_folder(&mut rig);
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+    let _ = rig.server.panels.remove(&rig.home, PANEL);
+    assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
 }
 
 /// The thread files written whole. The writer's temp file ends in no `.json`.
@@ -1461,6 +1582,10 @@ fn a_panel_deleted_while_its_space_rests_takes_its_queue() {
     rig.stays_at(0);
     assert_eq!(thread_files(&rig.threads_dir()), 1);
     rig.come_back();
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_files(&rig.threads_dir()), 1);
+    rig.stays_at(0);
+    rig.server.wall.advance(HIDDEN_THREAD_MS);
     assert!(wait_until(ANSWER_WAIT, || thread_files(&rig.threads_dir()) == 0));
     rig.stays_at(0);
 }

@@ -672,6 +672,24 @@ fn respond_stays_in_its_space() {
 }
 
 #[test]
+fn a_hidden_panel_cant_be_answered() {
+    let mut rig = rig();
+    let (window, ids) = rig.sent(1);
+    drop(window);
+    assert!(rig.server.server.shutdown().is_none());
+    for file in ["panel.json", "content.md"] {
+        rig.store
+            .remove_quiet(&rig.server.space, &format!("panels/{PANEL}/{file}"));
+    }
+    rig.server.restart();
+    let mut agent = rig.channel(&rig.term);
+    assert_eq!(
+        refused(&mut agent, PANEL, &ids, "done").code(),
+        "unknown_panel"
+    );
+}
+
+#[test]
 fn an_answer_names_only_a_proven_agent() {
     let rig = rig();
     let (mut window, ids) = rig.sent(1);
