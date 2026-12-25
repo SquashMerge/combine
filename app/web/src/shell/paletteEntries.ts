@@ -3,6 +3,7 @@ import type { HostView, HostsSnapshot, SessionView, SpaceView } from '../model/h
 import type { HostId, TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
 import type { ClosedPanel, PanelSummary } from '../model/panels';
+import { viewKind } from '../model/records';
 import {
   type ActionSession,
   type SubscriptionTarget,
@@ -150,7 +151,10 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
         action: { kind: 'pin-panel', space, panel: focused.panel },
       });
     }
-    if (summary?.renderer === 'records' && summary.plugin?.kind != null && (summary.plugin.announcement?.records ?? 0) > 0) {
+    const result = summary?.plugin?.announcement;
+    // A static panel's list entry doesn't say what it draws.
+    if (summary?.renderer === 'records' && (summary.plugin == null
+      || (result != null && result.records > 0 && viewKind(result.recordType) !== 'chart'))) {
       entries.push({
         id: `show-fields:${key}:${focused.panel}`,
         group: GROUP_PANEL_ACTION,

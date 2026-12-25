@@ -2,10 +2,11 @@
  * All of one record of a data panel, over the panel's content. It opens only when the user asks, never
  * takes the focus, and follows the row the user goes to.
  */
-import { type CSSProperties, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type CSSProperties, type RefObject, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
 import { type ShownRecord, findRecord, recordAt, recordName } from '../model/recordFields';
 import type { JsonObject } from '../model/records';
+import { type PlainRecords, plainRecords } from '../renderers/records/plainRecords';
 import { focusGivenBack, viewElementIsLive } from '../renderers/view/viewEvents';
 import { RecordFields } from './RecordFields';
 import { attachRenderedLinks } from './renderedLinks';
@@ -19,7 +20,8 @@ const EDGE = 4;
 export interface SheetRecords {
   recordType: string;
   records: readonly unknown[];
-  keys: readonly (string | null)[] | undefined;
+  keys?: readonly (string | null)[] | undefined;
+  log?: PlainRecords['log'];
 }
 
 const openers = new WeakMap<Element, () => void>();
@@ -29,9 +31,9 @@ export function showActiveRecord(panel: Element | null): void {
   if (panel !== null) openers.get(panel)?.();
 }
 
-const rowOf = (element: Element | null): HTMLElement | null => element?.closest<HTMLElement>('[data-view-at]') ?? null;
+const rowOf = (element: Element | null): HTMLElement | null => element?.closest<HTMLElement>('[data-view-at], .records-log-line') ?? null;
 /** The record of the result a row belongs to: `/3` and `/3/comments/1` are both of record 3. */
-const indexOf = (row: HTMLElement): number => Number(/^\/(\d+)(?:\/|$)/.exec(row.dataset['viewAt'] ?? '')?.[1] ?? Number.NaN);
+const indexOf = (row: HTMLElement): number => row.matches('.records-log-line') ? [...row.parentElement!.children].indexOf(row) : Number(/^\/(\d+)(?:\/|$)/.exec(row.dataset['viewAt'] ?? '')?.[1] ?? Number.NaN);
 
 /** What takes typed keys or a menu of its own inside a panel. */
 const keepsKeys = (element: Element, scope: Element): boolean => {
@@ -68,11 +70,13 @@ interface Menu {
   y: number;
 }
 
-export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
+export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
   /** The panel's own element, which this comes right after. */
   panel: RefObject<HTMLElement | null>;
-  /** Null when the panel shows no records. */
-  shown: SheetRecords | null;
+  /** What the panel's View draws, null without one. */
+  view: SheetRecords | null;
+  /** The content drawn without a View, null while it isn't shown. */
+  plain: RefObject<HTMLElement | null> | null;
   nowMs: number;
   openUrlPort: OpenUrlPort;
 }) {
@@ -82,10 +86,25 @@ export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
   /** What had the focus last in the panel or the popup it is in, outside the sheet. */
   const place = useRef<HTMLElement | null>(null);
   const layer = useRef<HTMLDivElement>(null);
+  /** The reader stepped to the line, so it is scrolled into sight. */
+  const stepped = useRef(false);
+
+  // A table or a log without a View changes by itself, so it is asked, and watched while the sheet is open.
+  const read = (): SheetRecords | null => view ?? (plain?.current == null ? null : plainRecords(plain.current));
+  const shown = view ?? (sheet === null && menu === null ? null : read());
+  const [, changed] = useReducer((count: number) => count + 1, 0);
+  const watches = view === null && sheet !== null;
+  useEffect(() => {
+    const element = plain?.current;
+    if (!watches || element == null || typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(changed);
+    observer.observe(element, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [plain, watches]);
 
   // The same record among newer ones, or the last there was of it.
   const found = sheet === null || shown === null || shown.recordType !== sheet.recordType ? null
-    : findRecord(shown.records, shown.keys, sheet.at);
+    : findRecord(shown.records, shown.keys, sheet.at, shown.log !== undefined);
   const closes = sheet !== null && shown?.recordType !== sheet.recordType;
   if (closes) setSheet(null);
   else if (sheet !== null && found !== null && (found.record !== sheet.at.record || found.index !== sheet.at.index)) {
@@ -94,29 +113,33 @@ export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
   if (menu !== null && (shown === null || shown.records[menu.at.index] !== menu.at.record)) setMenu(null);
 
   const drawn = useRef<SheetRecords | null>(null);
-  const latest = useRef({ shown, sheet, found });
-  latest.current = { shown, sheet, found };
+  const latest = useRef({ view, read, sheet, found });
+  latest.current = { view, read, sheet, found };
   /** The place of the open sheet's record, null when it is gone. It outlives the sheet, which gives the focus back. */
   const index = useRef<number | null>(null);
   if (sheet !== null) index.current = found?.index ?? null;
   // Runs after the panel's own drawing, so that `drawn` is behind `latest` while rows move in it.
-  useLayoutEffect(() => { drawn.current = shown; });
+  useLayoutEffect(() => { drawn.current = view; });
 
   const scope = useCallback((): HTMLElement | null =>
     panel.current?.closest<HTMLElement>('[role="dialog"]') ?? panel.current, [panel]);
   const open = useCallback((at: ShownRecord) => {
-    const type = latest.current.shown?.recordType;
+    const shown = latest.current.read();
+    const type = shown?.recordType;
+    // Else the line the reader chose goes from under them.
+    shown?.log?.pause();
     // A popup has the focus before this can hear of it.
     const now = document.activeElement;
     if (place.current === null && now instanceof HTMLElement && scope()?.contains(now) === true) place.current = now;
     if (type !== undefined) setSheet((before) => ({ at, recordType: type, opening: (before?.opening ?? 0) + 1 }));
   }, [scope]);
-  /** The record at an element, or the only one there is. */
+  /** The record at an element, in a log the newest line in sight, or the only one there is. */
   const recordOf = useCallback((element: Element | null): ShownRecord | null => {
-    const { shown } = latest.current;
+    const shown = latest.current.read();
     if (shown === null) return null;
     const row = rowOf(element);
     if (row !== null && panel.current?.contains(row) === true) return recordAt(shown.records, shown.keys, indexOf(row));
+    if (shown.log !== undefined) return recordAt(shown.records, shown.keys, shown.log.newest());
     return shown.records.length === 1 ? recordAt(shown.records, shown.keys, 0) : null;
   }, [panel]);
 
@@ -179,17 +202,27 @@ export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
       const { sheet, found } = latest.current;
       if (sheet === null || row === null || !element.contains(row)) return;
       const at = recordOf(row);
-      if (at !== null && (at.index !== sheet.at.index || found === null)) open(at);
+      if (at === null) return;
+      const { view, read } = latest.current;
+      const same = view !== null ? found : findRecord(read()?.records ?? [], read()?.keys, sheet.at);
+      if (at.index !== same?.index) open(at);
     };
     // A click on the row that has the focus already: it took the focus as the sheet's record went. The
     // View can keep a click for itself, so this hears it before.
     const clicked = (event: MouseEvent) => follow(rowOf(event.target as Element));
+    /** A table without a View moves its focus as it draws, which only what the user does tells from a step. */
+    let acting = false;
+    const acts = () => {
+      acting = true;
+      setTimeout(() => { acting = false; }, 0);
+    };
     const focused = (event: FocusEvent) => {
       const target = event.target as HTMLElement;
       if (layer.current?.contains(target) === true || scope()?.contains(target) !== true || target.closest('[role="menu"]') !== null) return;
       place.current = target;
       // A row the panel focused itself, as it drew newer records, isn't one the user went to.
-      if (focusGivenBack() === null && drawn.current === latest.current.shown) follow(rowOf(target));
+      const { view } = latest.current;
+      if (view === null ? acting : focusGivenBack() === null && drawn.current === view) follow(rowOf(target));
     };
     // The webview selects the word under a right-click before it asks for a menu, so what the user had
     // selected is known only as the button goes down.
@@ -211,6 +244,7 @@ export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
     document.addEventListener('keydown', escape, true);
     document.addEventListener('keydown', key);
     document.addEventListener('focusin', focused);
+    for (const type of ['keydown', 'mousedown']) element.addEventListener(type, acts, true);
     element.addEventListener('click', clicked, true);
     element.addEventListener('mousedown', pressed, true);
     element.addEventListener('contextmenu', context);
@@ -219,16 +253,32 @@ export function RecordSheet({ panel, shown, nowMs, openUrlPort }: {
       document.removeEventListener('keydown', escape, true);
       document.removeEventListener('keydown', key);
       document.removeEventListener('focusin', focused);
+      for (const type of ['keydown', 'mousedown']) element.removeEventListener(type, acts, true);
       element.removeEventListener('click', clicked, true);
       element.removeEventListener('mousedown', pressed, true);
       element.removeEventListener('contextmenu', context);
     };
   }, [open, panel, recordOf, scope]);
 
+  // A log's line has no focus to show which one it is.
+  const log = closes ? undefined : shown?.log;
+  const line = found?.index ?? null;
+  const opening = sheet?.opening;
+  useLayoutEffect(() => { log?.mark(line, stepped.current); stepped.current = false; });
+  useLayoutEffect(() => () => {
+    if (opening !== undefined) latest.current.read()?.log?.mark(null, false);
+  }, [opening]);
+  const step = (by: number) => {
+    const at = shown === null || line === null ? null : recordAt(shown.records, shown.keys, line + by);
+    if (at === null) return;
+    stepped.current = true;
+    open(at);
+  };
   return (
     <>
       {sheet !== null && !closes && (
-        <Sheet {...sheet} gone={found === null} panel={panel} layer={layer} place={place} nowMs={nowMs}
+        <Sheet {...sheet} step={log === undefined || shown === null ? null : { by: step, first: (line ?? 0) <= 0, last: line === null || line >= shown.records.length - 1 }}
+          gone={found === null} panel={panel} layer={layer} place={place} nowMs={nowMs}
           openUrlPort={openUrlPort} giveBack={giveBack} onClose={() => setSheet(null)} />
       )}
       {menu !== null && (
@@ -257,10 +307,12 @@ interface Box {
   top: boolean;
 }
 
-function Sheet({ at, recordType, opening, gone, panel, layer, place, nowMs, openUrlPort, giveBack, onClose }: {
+function Sheet({ at, recordType, opening, step, gone, panel, layer, place, nowMs, openUrlPort, giveBack, onClose }: {
   at: ShownRecord;
   recordType: string;
   opening: number;
+  /** To the lines beside it, for a log alone, where the arrows scroll. */
+  step: { by: (lines: number) => void; first: boolean; last: boolean } | null;
   gone: boolean;
   panel: RefObject<HTMLElement | null>;
   layer: RefObject<HTMLDivElement | null>;
@@ -281,7 +333,8 @@ function Sheet({ at, recordType, opening, gone, panel, layer, place, nowMs, open
     const start = Math.min(Math.max(outer.top, content?.top ?? outer.top), outer.bottom);
     const height = outer.bottom - start;
     const wide = outer.width >= WIDE;
-    const line = place.current !== null && rowOf(place.current) !== null ? place.current.getBoundingClientRect() : null;
+    const at = rowOf(place.current) !== null ? place.current : element.querySelector('.records-log-line[aria-current]');
+    const line = at?.getBoundingClientRect() ?? null;
     // The sheet takes one half, and the row is in the half its first line is mostly in.
     const top = !wide && line !== null && line.top + Math.min(line.height, LINE) / 2 > start + height / 2;
     setBox((before) => before?.wide === wide && before.height === height && before.top === top ? before : { wide, height, top });
@@ -322,6 +375,12 @@ function Sheet({ at, recordType, opening, gone, panel, layer, place, nowMs, open
               if (event.detail < 2) void copyJson(record).then((said) => setCopied({ record, said }));
             }}>Copy as JSON</button>
             <button type="button" onClick={onClose}>Close</button>
+            {step !== null && (
+              <span className="record-sheet-steps">
+                <button type="button" aria-disabled={step.first} onClick={() => step.by(-1)}>Previous</button>
+                <button type="button" aria-disabled={step.last} onClick={() => step.by(1)}>Next</button>
+              </span>
+            )}
             <span className="record-word" aria-live="polite">{copied?.record === at.record ? copied.said : ''}</span>
           </span>
         </header>

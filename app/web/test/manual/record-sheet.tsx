@@ -1,5 +1,5 @@
 /**
- * All fields of a record in a real layout engine: `?view=table`, `diffs` or `detail`, `&light`, `&open` for
+ * All fields of a record in a real layout engine: `?view=table`, `diffs`, `detail`, `rows` or `log`, `&light`, `&open` for
  * the second row's sheet, and `&menu`. Real keys and clicks can be sent to it, which jsdom has none of.
  */
 import { createRoot } from 'react-dom/client';
@@ -32,8 +32,14 @@ const SCENES = {
   table: { kind: listKind, records: Array.from({ length: 60 }, (_, at) => issue(at + 1)) },
   diffs: { kind: diffKind, records: files(6, 40).map((file) => ({ ...file, status: 'Modified', binary: false, additions: 4, deletions: 4, truncated: false })) },
   detail: { kind: detailKind, records: [DETAIL] },
+  rows: { kind: null, type: 'combine/row@1', records: Array.from({ length: 40 }, (_, at) => ({
+    key: `job-${at + 1}`, url: `https://ci.example/jobs/${at + 1}`, cells: { name: NAMES[at % NAMES.length]!, minutes: at % 9 } })) },
+  log: { kind: null, type: 'combine/log@1', records: Array.from({ length: 200 }, (_, at) => ({
+    at: new Date(Date.UTC(2026, 11, 20, 9, 0, at)).toISOString(), level: at % 17 === 0 ? 'warn' : 'info', source: 'worker-2',
+    text: `Imported file ${at + 1} of 200`, ext: { acme: { pid: 4100 + at, duration_ms: at * 3 } } })) },
 };
-const { kind, records } = SCENES[(query.get('view') ?? 'table') as keyof typeof SCENES] as { kind: { record: string }; records: JsonObject[] };
+const { kind, type, records } = SCENES[(query.get('view') ?? 'table') as keyof typeof SCENES] as { kind: { record: string } | null; type?: string; records: JsonObject[] };
+const recordType = kind?.record ?? type!;
 
 if (query.has('light')) {
   const light = { '--ink': '#ffffff', '--surface': '#f6f6fa', '--raised': '#e9e9f1', '--text': '#1b1c24', '--text-muted': '#565869',
@@ -45,8 +51,8 @@ const HASH = 'ab'.repeat(32);
 const port = new MemoryPanelPort();
 const entry: PanelEntry = { kind: 'listed', summary: {
   id: 'p', title: 'Issues', renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null, lifetime: 'persistent',
-  plugin: { reference: 'acme@1/items', kind: { id: 'acme/items', hash: HASH }, refresh: { policy: 'manual', intervalSecs: null }, manifestHash: 'm',
-    announcement: { resultId: '1' as DecimalU64, generation: '1' as DecimalU64, descriptorHash: 'h', recordType: kind.record, bytes: 9,
+  plugin: { reference: 'acme@1/items', kind: kind === null ? null : { id: 'acme/items', hash: HASH }, refresh: { policy: 'manual', intervalSecs: null }, manifestHash: 'm',
+    announcement: { resultId: '1' as DecimalU64, generation: '1' as DecimalU64, descriptorHash: 'h', recordType, bytes: 9,
       records: records.length, errors: 0, recordsCapped: false, asOfMs: Date.now(), finishedMs: Date.now(), mark: 'current' } },
 } };
 const pause = (ms: number) => new Promise((done) => { setTimeout(done, ms); });
@@ -67,11 +73,13 @@ createRoot(document.getElementById('root')!).render(
 );
 await pause(200);
 port.resultSends[0]!.resolve({
-  space: '/work', panel: 'p', resultId: '1' as DecimalU64, descriptorHash: 'h', kindHash: HASH, descriptor: parseDescriptor({ record_type: kind.record })!,
+  space: '/work', panel: 'p', resultId: '1' as DecimalU64, descriptorHash: 'h', kindHash: kind === null ? null : HASH,
+  descriptor: parseDescriptor({ record_type: recordType, ...(type === 'combine/row@1' ? { columns: [
+    { id: 'name', label: 'Job', type: 'text' }, { id: 'minutes', label: 'Minutes', type: 'number' }] } : {}) })!,
   result: parseResult({ records, page: { next_cursor: null, truncated: false } })!, appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
 });
 await pause(200);
-port.kindSends[0]!.resolve(kind as unknown as JsonObject);
+if (kind !== null) port.kindSends[0]!.resolve(kind as unknown as JsonObject);
 await pause(500);
 if (query.has('open')) {
   document.querySelector<HTMLElement>(`[data-view-at="/${query.get('open') || 1}"]`)?.focus();

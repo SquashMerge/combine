@@ -104,12 +104,14 @@ export function recordAt(records: readonly unknown[], keys: readonly (string | n
 /**
  * Where a record is among newer ones, or null when it isn't there or can't be told. It goes by the
  * panel's key, then by a `ref`, `key` or `path` no other record has. Without one, only an equal record
- * in the same place is the same.
+ * in the same place is the same, or an equal one anywhere when `moves`, as a log's lines do.
  */
 export function findRecord(
-  records: readonly unknown[], keys: readonly (string | null)[] | undefined, shown: ShownRecord,
+  records: readonly unknown[], keys: readonly (string | null)[] | undefined, shown: ShownRecord, moves = false,
 ): ShownRecord | null {
   if (records[shown.index] === shown.record) return recordAt(records, keys, shown.index);
+  const moved = moves ? records.indexOf(shown.record) : -1;
+  if (moved >= 0) return recordAt(records, keys, moved);
   if (shown.key !== null && keys !== undefined) {
     const at = keys.indexOf(shown.key);
     return at < 0 ? null : recordAt(records, keys, at);
@@ -119,5 +121,7 @@ export function findRecord(
     const found = records.flatMap((record, at) => identity(record) === wanted ? [at] : []);
     if (found.length < 2) return found[0] === undefined ? null : recordAt(records, keys, found[0]);
   }
-  return JSON.stringify(records[shown.index]) === JSON.stringify(shown.record) ? recordAt(records, keys, shown.index) : null;
+  const text = JSON.stringify(shown.record);
+  if (JSON.stringify(records[shown.index]) === text) return recordAt(records, keys, shown.index);
+  return moves ? recordAt(records, keys, records.findIndex((record) => JSON.stringify(record) === text)) : null;
 }

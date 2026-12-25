@@ -356,6 +356,11 @@
   align-items: baseline;
 }
 
+/* The line whose fields are shown beside the log. */
+.records-log-line[aria-current] {
+  background: var(--selection);
+}
+
 .records-log-time {
   flex: none;
   color: var(--text-muted);

@@ -460,4 +460,26 @@ describe('RecordsModal requests', () => {
     expect(button('Close anyway')).toBeNull();
     app.unmount();
   });
+
+  it('188: Cmd+I in it shows all of a record, Escape closes only that, and it takes no key from outside', async () => {
+    vi.stubGlobal('navigator', Object.create(navigator, { platform: { value: 'MacIntel' } }));
+    const outside = document.body.appendChild(document.createElement('textarea'));
+    const { port, onClose } = mount();
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    const records = ['one', 'two'].map((name) => ({ key: name, cells: { name } }));
+    act(() => port.sends[0]?.resolve({ ...tableContent('3'), result: parseResult({ type: 'combine/row@1', records }) }));
+    const row = await screen.findByText('two');
+    const sheet = () => screen.queryByTestId('record-sheet');
+    fireEvent.keyDown(outside, { key: 'i', metaKey: true });
+    expect(sheet()).toBeNull();
+    act(() => row.closest<HTMLElement>('[role="row"]')!.focus());
+    fireEvent.keyDown(document.activeElement!, { key: 'i', metaKey: true });
+    expect(sheet()?.textContent).toContain('two');
+    fireEvent.keyDown(outside, { key: 'Escape' });
+    expect(sheet()).not.toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect([sheet(), screen.queryByRole('dialog') === null, onClose.mock.calls.length]).toEqual([null, false, 0]);
+    outside.remove();
+    vi.unstubAllGlobals();
+  });
 });

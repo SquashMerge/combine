@@ -1321,7 +1321,7 @@ function DataPanelInstance({
         data-greyed={shown == null && view.greyed ? 'true' : undefined}
       />
     </section>
-    <RecordSheet panel={section} shown={inSheet} nowMs={nowMs} openUrlPort={openUrlPort ?? INERT_OPEN_URL} />
+    <RecordSheet panel={section} view={inSheet} plain={shown == null && view.content ? content : null} nowMs={nowMs} openUrlPort={openUrlPort ?? INERT_OPEN_URL} />
     </>
   );
 }

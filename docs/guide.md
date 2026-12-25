@@ -144,7 +144,7 @@ Records tables and kind View tables support:
 
 ### Seeing all of a record
 
-A panel shows only some of what its source sent. To see every field of one record, focus its row and press `Cmd+I` (macOS) or `Ctrl+I` (Linux), or right-click the row and choose **Show all fields**. It works on lists, on the files of a diff, in detail panels and popups, and as **Show all fields** in the command palette. For a plugin's author it answers "did my loader send it?".
+A panel shows only some of what its source sent. To see every field of one record, focus its row and press `Cmd+I` (macOS) or `Ctrl+I` (Linux), or right-click the row and choose **Show all fields**. It works on tables and lists, on the files of a diff, on a log's lines, in detail panels and popups, and as **Show all fields** in the command palette. For a plugin's author it answers "did my loader send it?".
 
 - **Moving on:** the sheet stays open while you move through the rows, and shows the one you are on. `Tab` goes into it.
 - **Closing:** press `Escape`, `Cmd+I` / `Ctrl+I` again, or **Close**.
@@ -153,7 +153,7 @@ A panel shows only some of what its source sent. To see every field of one recor
 - **Names and values** are the source's own, and nothing is hidden, so look at who sees your screen when a source sends something private.
 - **Numbers:** a whole number above 9,007,199,254,740,991 is shown rounded, and names that are whole numbers come first. A source that needs such an ID should send it as text.
 
-Records tables without a View, logs and charts don't have it.
+In a log, `Cmd+I` / `Ctrl+I` takes the newest line in sight and pauses the log. **Previous** and **Next** go through the lines. Press **Resume** in the log's toolbar to follow it again. Charts don't have it.
 
 *All of a record comes with the release after 0.1.0.*
 
@@ -442,7 +442,7 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables, type-ahead also matches the first visible text column; in View lists, the first text in each item) |
 | **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |
 | **View tables & lists** | `Escape` | Clear the selection, where the View supports clearing it |
-| **Panels a View draws** | `Cmd+I` (macOS) / `Ctrl+I` (Linux), `Escape` | Show all fields of the focused record; close them |
+| **Data panels** | `Cmd+I` (macOS) / `Ctrl+I` (Linux), `Escape` | Show all fields of the focused record; close them |
 | **Tables** | `Cmd+C` / `Ctrl+C` | Copy the focused row's visible columns (tab-separated) |
 | **Diffs** | `←` / `→` on a file, or `Enter` / `Space` | Fold or unfold the file |
 | **Diffs** | `V` on a file | Mark the file viewed, or not |

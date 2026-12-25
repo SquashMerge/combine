@@ -172,3 +172,9 @@
   color: var(--danger);
   overflow-wrap: anywhere;
 }
+
+/* Previous and Next stay side by side when the buttons wrap. */
+.record-sheet-steps {
+  display: inline-flex;
+  gap: 8px;
+}

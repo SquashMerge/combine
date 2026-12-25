@@ -3,6 +3,7 @@ import { LogPause } from '../../model/logPause';
 import { BARE_ENVELOPE_BYTES, LogRetention, recordBytes } from '../../model/logRetention';
 import type { JsonObject } from '../../model/records';
 import { el, stateNode } from './dom';
+import { registerPlainRecords } from './plainRecords';
 
 /** Within this many pixels of the end, the log is following its tail. */
 const TAIL_SLACK = 4;
@@ -12,10 +13,13 @@ function pausedLabel(newLines: number): string {
   return newLines > 0 ? `Paused · ${newLines} new · Resume` : 'Paused · Resume';
 }
 
+const recordOfLine = new WeakMap<Element, JsonObject>();
+
 /** One row of a log. */
 export function lineRow(record: JsonObject): HTMLElement {
   const line = logLine(record);
   const row = el('div', 'records-log-line');
+  recordOfLine.set(row, record);
   const time = el('span', 'records-log-time', line.time);
   time.title = line.title;
   row.append(time);
@@ -39,6 +43,7 @@ export function drawLog(
   records: readonly JsonObject[],
   panelPause?: LogPause<DocumentFragment>,
   envelope: number = BARE_ENVELOPE_BYTES,
+  recordType = 'combine/log@1',
 ): HTMLElement {
   const pause = panelPause ?? new LogPause<DocumentFragment>();
   const root = el('div', 'records-log');
@@ -125,11 +130,17 @@ export function drawLog(
   // A resize clamps the scroll position to the new end and fires `scroll` too, but moving up; only
   // a scroll down to the end is the user's way back to the tail.
   let lastTop = 0;
+  let revealing = false;
   scroller.addEventListener('scroll', () => {
     const top = scroller.scrollTop;
     const distance = scroller.scrollHeight - scroller.clientHeight - top;
     const movedDown = top > lastTop;
     lastTop = top;
+    // Scrolled to show a line: the end of the log then isn't the user's way back to the tail.
+    if (revealing) {
+      revealing = false;
+      return;
+    }
     if (distance > TAIL_SLACK) {
       if (userScrolling) pause.pause();
       else if (!pause.isPaused) toEnd();
@@ -153,5 +164,31 @@ export function drawLog(
   }
 
   root.append(toolbar, scroller);
+  registerPlainRecords(root, () => ({
+    recordType,
+    records: [...scroller.children].map((line) => recordOfLine.get(line)!),
+    log: {
+      pause: () => pause.pause(),
+      newest() {
+        const { bottom } = scroller.getBoundingClientRect();
+        for (let at = scroller.childElementCount - 1; at >= 0; at -= 1) {
+          if (scroller.children[at]!.getBoundingClientRect().top < bottom) return at;
+        }
+        return -1;
+      },
+      mark(index, reveal) {
+        for (const line of scroller.querySelectorAll('[aria-current]')) line.removeAttribute('aria-current');
+        const line = index === null ? undefined : scroller.children[index];
+        if (line === undefined) return;
+        line.setAttribute('aria-current', 'true');
+        if (!reveal) return;
+        const [view, box] = [scroller.getBoundingClientRect(), line.getBoundingClientRect()];
+        const by = box.top < view.top ? box.top - view.top : Math.max(0, box.bottom - view.bottom);
+        const before = scroller.scrollTop;
+        scroller.scrollTop += by;
+        revealing = scroller.scrollTop !== before;
+      },
+    },
+  }));
   return root;
 }

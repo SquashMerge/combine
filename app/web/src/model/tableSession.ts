@@ -13,6 +13,8 @@ export interface TableDraw {
   /** Each row's identity (`rowIdentities`). */
   keys: readonly string[];
   nowMs: number;
+  /** The records behind the rows, in their order, when the table is a panel's whole content. */
+  source?: { recordType: string; records: readonly JsonObject[] };
   /** Where the table keeps how it was left, for the kind this was drawn with. */
   memory?: SiteAccess;
 }

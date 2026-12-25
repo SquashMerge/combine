@@ -7,7 +7,7 @@ import { spaceKeyId } from '../../src/model/space';
 import type { LayoutNode } from '../../src/model/layout';
 import { hasMoveTarget } from '../../src/model/tileDrop';
 import type { ActionSession } from '../../src/model/terminalActions';
-import type { PanelState, PanelSummary, PluginPanel, ResultAnnouncement } from '../../src/model/panels';
+import type { PanelState, PanelSummary, ResultAnnouncement } from '../../src/model/panels';
 import {
   type PalettePanels,
   buildPaletteEntries,
@@ -400,17 +400,18 @@ describe('paletteEntries', () => {
       expect(kinds).not.toContain('pin-panel');
     });
 
-    it('offers Show all fields for a panel a View draws records of', () => {
-      const plugin = (records: number, kind: PluginPanel['kind'] = { id: 'acme/items', hash: 'h' }): PanelSummary => ({
+    it('offers Show all fields for a panel of records, but no chart', () => {
+      const plugin = (records: number, recordType = 'acme/item@1'): PanelSummary => ({
         ...summary('notes', 'Notes'), renderer: 'records',
-        plugin: { reference: 'acme@1/items', kind, manifestHash: 'm', refresh: null,
-          announcement: { records } as unknown as ResultAnnouncement },
+        plugin: { reference: 'acme@1/items', kind: null, manifestHash: 'm', refresh: null,
+          announcement: { records, recordType } as unknown as ResultAnnouncement },
       });
       const offered = (panel: PanelSummary) => buildPaletteEntries(sample(), panels({
         panels: [panel], focused: { tile: 'tile-1', panel: 'notes' },
       })).filter((e) => e.action.kind === 'show-fields').map((e) => [e.label, e.detail, e.action]);
       expect(offered(plugin(2))).toEqual([['Show all fields', 'Notes in alpha', { kind: 'show-fields', space: alpha, panel: 'notes' }]]);
-      expect([offered(plugin(0)), offered(plugin(2, null)), offered(summary('notes', 'Notes'))]).toEqual([[], [], []]);
+      expect([offered(plugin(0)), offered(plugin(2, 'combine/series@1')), offered(summary('notes', 'Notes'))]).toEqual([[], [], []]);
+      expect(offered({ ...summary('notes', 'Notes'), renderer: 'records' })).toHaveLength(1);
     });
 
     it('offers Close panel for a focused tab missing from the list', () => {

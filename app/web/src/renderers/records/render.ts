@@ -68,6 +68,7 @@ export async function renderRecords(
           onOpen: options.onOpen,
           nowMs: options.nowMs,
           keys: rowIdentities(result.records, rows),
+          source: { recordType: descriptor.recordType, records: result.records },
           session: options.table,
           ...(options.memory === undefined ? {} : { memory: options.memory }),
           ...(options.status === undefined ? {} : { status: options.status }),
@@ -75,7 +76,7 @@ export async function renderRecords(
         break;
       }
       case 'log':
-        content = drawLog(result.records, options.logPause, result.envelopeBytes);
+        content = drawLog(result.records, options.logPause, result.envelopeBytes, descriptor.recordType);
         break;
       case 'chart':
         content = drawChart(descriptor.xAxis, result.records);
