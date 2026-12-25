@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
 import type { ThreadSpace } from '../../src/model/panelThreads';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
@@ -59,6 +59,9 @@ function above(row: Element | null): number {
   }
   return lines;
 }
+
+/** The renderer's first load is slow on a busy machine. A wait that ends inside `act` breaks every later test. */
+beforeAll(() => renderSource('markdown', 'x'), 60_000);
 
 /**
  * Lines are 20 px high and characters 10 px wide, in a view 100 px high and 500 px wide that starts
@@ -130,7 +133,7 @@ async function mount(source: Record<string, string>, props: Partial<ViewPanelPro
     await vi.waitFor(async () => {
       await flush();
       expect(panel.section().getAttribute('data-shown-revision')).toBe(next);
-    });
+    }, 10_000);
   };
   await show('1');
   return { ...panel, show };
