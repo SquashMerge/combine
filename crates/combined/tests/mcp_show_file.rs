@@ -11,7 +11,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use combine_protocol::PanelState;
+use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{LayoutTiming, LAYOUT_FILE};
+use combined::model::Thread;
+use combined::ports::{ThreadStore, WallClock};
 use combined::testing::ANSWER_WAIT;
 use daemon_support::wait_until;
 use mcp_era::Era;
@@ -121,6 +124,49 @@ fn a_file_is_shown_and_followed() {
     assert_eq!(status["state"], "validated");
     let listed = ok(wire.tool("list_panels", json!({})));
     assert_eq!(listed["panels"][0]["file"], file);
+}
+
+#[test]
+fn a_new_file_panel_drops_the_hidden_thread_under_its_id() {
+    let (mut rig, mut wire) = rig_and_wire();
+    let number = |made: &Value| -> u64 {
+        let id = made["panel"].as_str().unwrap();
+        id.strip_prefix("panel-").unwrap().parse().unwrap()
+    };
+    fs::write(PathBuf::from(&rig.space.0).join("first.md"), "first").unwrap();
+    let show = json!({"path": "first.md", "placement": "main"});
+    let first = number(&ok(wire.tool("show_file", show)));
+    drop(wire);
+    assert!(rig.server.shutdown().is_none());
+    // A thread hidden under each ID the next panel may take.
+    let threads = rig.dir.path().join("p/data/threads");
+    let store = FsThreadStore::new(threads.clone());
+    // A restarted daemon numbers from its next block of IDs.
+    let block = 1_u64 << 20;
+    let left: Vec<u64> = (block + 1..=block + 60).collect();
+    for n in &left {
+        let mut thread = Thread::new(rig.space.clone(), format!("panel-{n}"));
+        thread.hidden_ms = Some(rig.wall.now_unix_ms());
+        store.put(&thread);
+    }
+    drop(store);
+    rig.restart();
+    let mut wire = agent(&rig);
+
+    let show = json!({"path": PLAN, "placement": "side"});
+    let made = number(&ok(wire.tool("show_file", show)));
+
+    assert!(
+        left.contains(&made),
+        "panel-{made} isn't after panel-{first}"
+    );
+    let panel = format!("panel-{made}");
+    assert!(wait_until(ANSWER_WAIT, || FsThreadStore::new(
+        threads.clone()
+    )
+    .load()
+    .iter()
+    .all(|thread| thread.panel != panel)));
 }
 
 /// Matrix row 40.
