@@ -1,4 +1,4 @@
-//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the agent inbox, the thread store, the local changes of a repository and the monotonic clock.
+//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the project files, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the agent inbox, the thread store, the local changes of a repository and the monotonic clock.
 
 mod agent_inbox;
 mod backend;
@@ -15,6 +15,7 @@ mod mcp;
 mod monotonic;
 mod plugin_host;
 mod project_dirs;
+mod project_files;
 mod scratch_store;
 mod settings_watch;
 mod source_runner;
@@ -71,6 +72,10 @@ pub use mcp::{
 pub use monotonic::Monotonic;
 pub use plugin_host::{NoPluginHost, PluginHost, PluginHostError};
 pub use project_dirs::{DirRefusal, ProjectDirs};
+pub use project_files::{
+    FileList, FileProblem, FollowedChange, FollowedText, ProjectFiles, FILE_LIST_ENTRIES_MAX,
+    FILE_LIST_MAX, FILE_LIST_MAX_BYTES,
+};
 pub use scratch_store::{ScratchDir, ScratchListing, ScratchStore};
 pub use settings_watch::{
     McpDefinition, McpGrant, McpGrants, NoSettings, SettingsSnapshot, SettingsState, SettingsWatch,
