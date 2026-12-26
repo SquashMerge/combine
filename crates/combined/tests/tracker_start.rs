@@ -24,7 +24,8 @@ use combined::mcp_server::{RespondArgs, RespondError};
 use combined::model::{AgentState, AgentStatus, ItemStatus, SpaceId, TermGroup};
 use combined::rpc::ServeOptions;
 use combined::testing::{
-    FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, MemoryFileStore, WireClient, ANSWER_WAIT,
+    FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, HeldReceipts, MemoryFileStore,
+    WireClient, ANSWER_WAIT,
 };
 use daemon_support::wait_until;
 use panel_support::{markdown, named, watch_panels, PanelServer, PanelServerConfig, StallingStore};
@@ -67,6 +68,14 @@ fn rig() -> Rig {
 }
 
 fn rig_typing(prompt_delivery: bool) -> Rig {
+    rig_with(prompt_delivery, None)
+}
+
+fn rig_holding(receipts: HeldReceipts) -> Rig {
+    rig_with(true, Some(receipts))
+}
+
+fn rig_with(prompt_delivery: bool, receipts: Option<HeldReceipts>) -> Rig {
     let store = Arc::new(MemoryFileStore::new());
     let stall = Arc::new(StallingStore::new(Arc::clone(&store)));
     let unused = Arc::new(FakeMonotonic::new(1_000));
@@ -87,6 +96,7 @@ fn rig_typing(prompt_delivery: bool) -> Rig {
         },
         served: Some(stall.clone()),
         unused_clock: Some(unused.clone()),
+        receipts,
         ..PanelServerConfig::default()
     };
     let mut server = PanelServer::start_with_backend(config, backend);
@@ -306,7 +316,24 @@ impl Window {
 
     fn start(&mut self, item: u64, terminal: &TermId) -> Answer {
         let terminal = terminal.clone();
-        self.act(item, ItemAction::Start { terminal })
+        self.act(
+            item,
+            ItemAction::Start {
+                terminal,
+                postponed_until_ms: None,
+            },
+        )
+    }
+
+    fn start_seen(&mut self, item: u64, terminal: &TermId, until_ms: u64) -> Answer {
+        let terminal = terminal.clone();
+        self.act(
+            item,
+            ItemAction::Start {
+                terminal,
+                postponed_until_ms: Some(until_ms),
+            },
+        )
     }
 
     fn wait(&mut self, id: u64, until: impl Fn(Option<&PanelThread>) -> bool) {
@@ -490,12 +517,17 @@ fn start_needs_a_todo_and_its_owner() {
 #[test]
 fn a_waiting_start_is_withdrawn() {
     type Withdraw = fn(&Rig, &mut Window, u64);
-    let ways: [Withdraw; 5] = [
+    let ways: [Withdraw; 6] = [
         |rig, _, id| rig.update(&rig.term, id, status(ItemStatus::InProgress)),
         |rig, _, id| rig.update(&rig.term, id, status(ItemStatus::Done)),
         |rig, _, id| rig.remove(id),
         |_, window, id| window.act(id, ItemAction::Done).unwrap(),
         |_, window, id| window.act(id, ItemAction::DropStart).unwrap(),
+        |_, window, id| {
+            // Also with a time that has passed: what was pressed is what counts.
+            let postpone = ItemAction::Postpone { until_ms: 1 };
+            window.act(id, postpone).unwrap();
+        },
     ];
     let rig = rig();
     let mut window = rig.window();
@@ -513,6 +545,25 @@ fn a_waiting_start_is_withdrawn() {
         rig.stays_at(0);
         assert!(wait_until(ANSWER_WAIT, || rig.thread_files() == 0));
     }
+}
+
+#[test]
+fn a_start_of_an_item_that_is_due_brings_it_back() {
+    let rig = rig();
+    let mut window = rig.window();
+    let id = rig.add();
+    let postpone = ItemAction::Postpone { until_ms: 1 };
+    window.act(id, postpone).unwrap();
+    // A Start that didn't see the time is one from before it: it mustn't undo the Postpone.
+    assert_eq!(
+        window.start(id, &rig.term),
+        refused("The item was postponed meanwhile")
+    );
+    rig.stays_at(0);
+    window.start_seen(id, &rig.term, 1).unwrap();
+    assert!(wait_until(ANSWER_WAIT, || rig.prompts().len() == 1));
+    let mut known = window.items.iter();
+    assert!(known.any(|item| item.id == id && item.postponed_until_ms.is_none()));
 }
 
 #[test]
@@ -833,4 +884,83 @@ fn a_start_without_its_item_is_dropped() {
     rig.server.restart();
     assert!(wait_until(ANSWER_WAIT, || rig.thread_files() == 0));
     rig.stays_at(0);
+}
+
+/// The ways a Start is withdrawn while its send waits for the thread store.
+#[test]
+fn a_late_receipt_types_no_withdrawn_start() {
+    for way in ["postpone", "done", "drop_start", "remove"] {
+        let receipts = HeldReceipts::default();
+        let rig = rig_holding(receipts.clone());
+        let mut window = rig.window();
+        let id = rig.add();
+        receipts.hold();
+        window.start(id, &rig.term).unwrap();
+        window.delivered(id, Sending);
+        match way {
+            "postpone" => {
+                let until_ms = 9_000_000_000_000;
+                window.act(id, ItemAction::Postpone { until_ms }).unwrap();
+            }
+            "done" => window.act(id, ItemAction::Done).unwrap(),
+            "drop_start" => window.act(id, ItemAction::DropStart).unwrap(),
+            _ => rig.remove(id),
+        }
+        receipts.release();
+        rig.stays_at(0);
+
+        // The terminal is free for the next one.
+        let next = rig.add();
+        window.start(next, &rig.term).unwrap();
+        window.delivered(next, Sent);
+        rig.typed(&[line(next)]);
+    }
+}
+
+#[test]
+fn a_start_that_is_being_typed_stays_on_a_postponed_item() {
+    let rig = rig();
+    let mut window = rig.window();
+    let id = rig.add();
+    let hold = rig.server.control.hold_sends();
+    window.start(id, &rig.term).unwrap();
+    assert!(wait_until(ANSWER_WAIT, || rig.prompts().len() == 1));
+    let until_ms = 9_000_000_000_000;
+    window.act(id, ItemAction::Postpone { until_ms }).unwrap();
+    hold.release();
+    window.delivered(id, Sent);
+    let mut known = window.items.iter();
+    assert!(known.any(|item| item.id == id && item.postponed_until_ms == Some(until_ms)));
+}
+
+/// A send of the item's earlier Start, still out, says nothing about the one that replaced it.
+#[test]
+fn a_postpone_withdraws_the_current_start_beside_an_older_send() {
+    let receipts = HeldReceipts::default();
+    let rig = rig_holding(receipts.clone());
+    let mut first_app = rig.window();
+    let mut second_app = rig.window();
+    let id = rig.add();
+    let hold = rig.server.control.hold_sends();
+    first_app.start(id, &rig.term).unwrap();
+    assert!(wait_until(ANSWER_WAIT, || rig.prompts().len() == 1));
+
+    // Its terminal runs another program now, so the next agent to touch the item owns it.
+    rig.set(&rig.term, "another", AgentState::Idle);
+    let second = rig.agent();
+    rig.update(&second, id, status(ItemStatus::Todo));
+    first_app.dropped(id);
+    second_app.dropped(id);
+    receipts.hold();
+    second_app.start(id, &second).unwrap();
+    second_app.delivered(id, Sending);
+
+    let until_ms = 9_000_000_000_000;
+    first_app
+        .act(id, ItemAction::Postpone { until_ms })
+        .unwrap();
+    receipts.release();
+    hold.release();
+    rig.stays_at(1);
+    second_app.dropped(id);
 }

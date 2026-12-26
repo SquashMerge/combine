@@ -547,7 +547,15 @@ mod tests {
         assert_eq!(
             build(json!({ "type": "start", "terminal": "hc:t8" })),
             expected(ItemAction::Start {
-                terminal: TermId("hc:t8".to_string())
+                terminal: TermId("hc:t8".to_string()),
+                postponed_until_ms: None,
+            })
+        );
+        assert_eq!(
+            build(json!({ "type": "start", "terminal": "hc:t8", "postponed_until_ms": 7 })),
+            expected(ItemAction::Start {
+                terminal: TermId("hc:t8".to_string()),
+                postponed_until_ms: Some(7),
             })
         );
         assert_eq!(
@@ -558,6 +566,14 @@ mod tests {
         assert_eq!(
             build(json!({ "type": "reopen" })),
             expected(ItemAction::Reopen)
+        );
+        assert_eq!(
+            build(json!({ "type": "postpone", "until_ms": 7 })),
+            expected(ItemAction::Postpone { until_ms: 7 })
+        );
+        assert_eq!(
+            build(json!({ "type": "bring_back" })),
+            expected(ItemAction::BringBack)
         );
     }
 

@@ -22,11 +22,12 @@ Combine puts all of your machines in one window. The left column is the **rail**
 
 Agents can leave you a note of what they need: a decision, a review, or work they suggest. Combine lists these for all your hosts in the **Tracker**, at the bottom of the rail above **Settings**. It appears with the first item. The number beside its name is how many items wait for you.
 
-- **Groups:** **Waiting for you** and **To do** are open at first; **In progress**, **Blocked** and **Done** are closed. Click a group's name to open or close it.
+- **Groups:** **Waiting for you** and **To do** are open at first; **In progress**, **Blocked**, **Postponed** and **Done** are closed. Click a group's name to open or close it.
 - **Read an item:** click its title for the details. Links open in your browser.
 - **Go to the agent:** click the line under the title. It shows the agent's terminal, or the space if the terminal is gone. Nothing is sent.
 - **Start** (on a to-do) tells the agent to begin. The row then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
 - **Done** closes an item, and **Reopen** in the **Done** group brings it back.
+- **Postpone** puts an item away until later: in 1 hour, tomorrow or Monday at 9:00, or a date and time of your own, at most a year ahead. It waits in **Postponed**, isn't counted in the list or on the dock icon, and returns by itself at its time, without a sound or a notice. **Bring back** returns it at once. Questions can't be postponed.
 - **In a tile:** click a tile's `+` and pick **Tracker**, or run **Show the tracker here** in the command palette, to have the list beside your terminals. Above it, **Show** picks all items, those of this space, or those of the selected agent, the one whose terminal is active. The rail always lists all.
 
 A new item never takes the keyboard, opens anything or moves the row you are pointing at. While your pointer is in the rail the list keeps its size: scroll it to see what has come in, or move the pointer away.

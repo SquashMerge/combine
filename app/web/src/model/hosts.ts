@@ -103,6 +103,8 @@ export interface TrackerItem {
   /** Since when it has its status. */
   statusMs: number;
   doneBy: 'agent' | 'user' | null;
+  /** Until when the user has put it off, also once that time has passed. */
+  postponedUntilMs: number | null;
   /** The user's Start of the item, while it has one. */
   start: PanelThread | null;
 }
@@ -302,6 +304,10 @@ function oneOf<T extends string>(words: readonly T[], value: unknown, what: stri
   return word;
 }
 
+/** A time a date can hold, or none: an odd one never costs the item its row. */
+const shownTime = (value: unknown): number | null =>
+  typeof value === 'number' && value >= 0 && value <= 8_640_000_000_000_000 ? value : null;
+
 function timeMs(value: unknown, what: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     throw new ModelError(`${what} must be a time in milliseconds`);
@@ -333,6 +339,7 @@ function parseItem(value: unknown): TrackerItem {
     checkedMs: timeMs(r['checkedMs'], 'item.checkedMs'),
     statusMs: timeMs(r['statusMs'], 'item.statusMs'),
     doneBy: r['doneBy'] === null ? null : oneOf(['agent', 'user'], r['doneBy'], 'item.doneBy'),
+    postponedUntilMs: shownTime(r['postponedUntilMs']),
     start: r['start'] === null ? null : parsePanelThread(r['start']),
   };
 }

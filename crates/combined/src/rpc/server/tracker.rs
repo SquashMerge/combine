@@ -63,11 +63,14 @@ impl KeptTracker {
         space: &SpaceId,
         id: u64,
         agent: Option<&ThreadAgent>,
+        told: bool,
     ) -> bool {
         self.tracker.items().iter().any(|item| {
             item.id == id
                 && item.space == *space
                 && item.status == ItemStatus::Todo
+                // A postponed item keeps only a Start that has nothing left to type.
+                && (told || item.postponed_until_ms.is_none())
                 && item.owner.is_some()
                 && item.owner.as_ref() == agent
         })
@@ -206,10 +209,19 @@ impl Server {
                 .change(|tracker| tracker.reopen(item, now_ms))
                 .map(drop)
                 .map_err(refused),
-            ItemAction::Start { terminal } => self.start_item(item, terminal),
+            ItemAction::Start {
+                terminal,
+                postponed_until_ms,
+            } => self.start_item(item, terminal, postponed_until_ms),
             ItemAction::DropStart => self
                 .listed(item)
                 .map(|known| self.drop_start(item, &known.space)),
+            ItemAction::Postpone { until_ms } => self
+                .tracker
+                .change(|tracker| tracker.postpone(item, until_ms, now_ms))
+                .map_err(refused)
+                .map(|known| self.withdraw_start(item, &known.space)),
+            ItemAction::BringBack => self.bring_back(item, now_ms),
         };
         let answer = match done {
             Ok(()) => DaemonMessage::ItemSet(ItemSet { request, item }),
@@ -223,6 +235,13 @@ impl Server {
         self.queue_terminal_out(conn, answer);
     }
 
+    fn bring_back(&mut self, id: u64, now_ms: u64) -> Result<(), Refusal> {
+        self.tracker
+            .change(|tracker| tracker.bring_back(id, now_ms))
+            .map(drop)
+            .map_err(refused)
+    }
+
     fn listed(&self, id: u64) -> Result<TrackerItem, Refusal> {
         let mut items = self.tracker.tracker.items().iter();
         items
@@ -232,11 +251,18 @@ impl Server {
     }
 
     /// Only the owner is told, and only while it is the agent the user saw in `terminal`.
-    fn start_item(&mut self, id: u64, terminal: TermId) -> Result<(), Refusal> {
+    fn start_item(&mut self, id: u64, terminal: TermId, seen: Option<u64>) -> Result<(), Refusal> {
         let item = self.listed(id)?;
         let refused = |why: &str| (ErrorCode::InvalidRequest, why.to_owned());
         if item.status != ItemStatus::Todo {
             return Err(refused("The item isn't a to-do any more"));
+        }
+        // A Start from before a Postpone mustn't undo it.
+        if item
+            .postponed_until_ms
+            .is_some_and(|until| seen != Some(until))
+        {
+            return Err(refused("The item was postponed meanwhile"));
         }
         let changed = || refused("The item's agent has changed");
         let owner = item
@@ -247,6 +273,8 @@ impl Server {
         if agent != owner {
             return Err(changed());
         }
+        // One that is due can be started; the daemon doesn't know which are.
+        self.bring_back(id, self.wall.now_unix_ms())?;
         self.press_start(id, &item.space, owner)
     }
 }
@@ -262,6 +290,7 @@ fn told(item: TrackerItem, caller: Option<&ThreadAgent>) -> AgentItem {
 fn refused(refusal: TrackerRefusal) -> Refusal {
     let why = match refusal {
         TrackerRefusal::UnknownItem(_) => "That item isn't on the list any more".to_owned(),
+        TrackerRefusal::ItemDone(_) => "That item is done already".to_owned(),
         other => other.to_string(),
     };
     (ErrorCode::InvalidRequest, why)
@@ -319,6 +348,7 @@ fn wire_item(
         written_ms: item.written_ms,
         checked_ms: item.checked_ms,
         status_ms: item.status_ms,
+        postponed_until_ms: item.postponed_until_ms,
         done_by: item.done.map(|done| match done.by {
             DoneBy::Agent => wire::ItemDoneBy::Agent,
             DoneBy::User => wire::ItemDoneBy::User,
@@ -380,6 +410,7 @@ mod tests {
                 written_ms: u64::MAX,
                 checked_ms: u64::MAX,
                 status_ms: u64::MAX,
+                postponed_until_ms: None,
                 done: done.then_some(ItemDone {
                     by: DoneBy::Agent,
                     before: ItemStatus::Todo,
@@ -412,6 +443,7 @@ mod tests {
             .into_iter()
             .map(|mut item| {
                 item.owner = Some(owner.clone());
+                item.postponed_until_ms = item.done.is_none().then_some(u64::MAX);
                 let start = item.done.is_none().then(&start);
                 wire_item(&item, Some(Presence::OtherProgram), start)
             })

@@ -24,6 +24,7 @@ export function item(id: number, patch: Partial<TrackerItem> = {}): TrackerItem 
     checkedMs: NOW - 12 * MINUTE,
     statusMs: NOW - 120 * MINUTE + id,
     doneBy: null,
+    postponedUntilMs: null,
     start: null,
     ...patch,
   };

@@ -4,16 +4,16 @@
  */
 import { memo, useId, useLayoutEffect, useMemo, useRef } from 'react';
 import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
-import type { HostView, ItemStatus, TerminalSummary } from '../model/hosts';
+import type { HostView, TerminalSummary } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, spaceKeyId } from '../model/space';
-import { type IdleSince, type QuestionRow, type TrackerFilter, emptyText, filterTracker } from '../model/tracker';
+import { type GroupKey, type IdleSince, type QuestionRow, type TrackerFilter, emptyText, filterTracker } from '../model/tracker';
 import { TrackerList } from './TrackerList';
 import { release } from './trackerHold';
 import { useTrackerView } from './useTrackerView';
 import './tracker.css';
 
-const OPEN_IN_TILE: ReadonlySet<ItemStatus> = new Set<ItemStatus>(['waiting_on_operator', 'todo', 'in_progress', 'blocked']);
+const OPEN_IN_TILE: ReadonlySet<GroupKey> = new Set<GroupKey>(['waiting_on_operator', 'todo', 'in_progress', 'blocked']);
 
 const FILTERS: readonly { value: TrackerFilter; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -24,7 +24,7 @@ const FILTERS: readonly { value: TrackerFilter; label: string }[] = [
 /** What the user chose for the Tracker's tiles. */
 export interface TrackerTileState {
   filter: TrackerFilter;
-  folds: ReadonlyMap<ItemStatus, boolean>;
+  folds: ReadonlyMap<GroupKey, boolean>;
 }
 
 export const TRACKER_TILE_STATE: TrackerTileState = { filter: 'all', folds: new Map() };
@@ -127,6 +127,7 @@ export const TrackerTile = memo(function TrackerTile({
           onFold={(status, open) => onState((current) => ({ ...current, folds: new Map(current.folds).set(status, open) }))}
           scroller={scroller}
           header={scroller}
+          now={now}
         />
       </div>
     </div>

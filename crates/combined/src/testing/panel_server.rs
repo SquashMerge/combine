@@ -6,8 +6,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use futures::channel::oneshot;
+use futures::future::{BoxFuture, FutureExt};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, HostId, McpCaller, McpOpen, RequestId, TermId, WatchTerminals,
@@ -26,11 +29,11 @@ use crate::core::{
     DeliveryView, EventRead, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
 };
 use crate::mcp_server::McpAudit;
-use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
+use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec, Thread};
 use crate::ports::{
     AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, LocalChanges,
     Monotonic, NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PluginHost, ScratchStore,
-    SettingsWatch, StreamRunner, TerminalBackend,
+    SettingsWatch, StreamRunner, TerminalBackend, ThreadStore,
 };
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
 use crate::testing::FakeLocalChanges;
@@ -99,6 +102,66 @@ pub struct PanelServerConfig {
     pub agent_inbox: Option<Arc<dyn AgentInbox>>,
     /// Times how long a space has been unused; `None` is the server's own clock.
     pub unused_clock: Option<Arc<dyn Monotonic>>,
+    /// Holds back the thread store's word that messages are on disk.
+    pub receipts: Option<HeldReceipts>,
+}
+
+/// The receipts of the thread store, which a test can hold back: a send types only once its
+/// own has come.
+#[derive(Clone, Default)]
+pub struct HeldReceipts(Arc<Mutex<Option<Vec<oneshot::Sender<()>>>>>);
+
+impl HeldReceipts {
+    /// Holds back every receipt asked for from now on.
+    pub fn hold(&self) {
+        self.asked().get_or_insert_with(Vec::new);
+    }
+
+    /// Lets the held ones come, and stops holding.
+    pub fn release(&self) {
+        for held in self.asked().take().into_iter().flatten() {
+            let _ = held.send(());
+        }
+    }
+
+    fn asked(&self) -> MutexGuard<'_, Option<Vec<oneshot::Sender<()>>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct HeldThreads {
+    inner: FsThreadStore,
+    receipts: HeldReceipts,
+}
+
+impl ThreadStore for HeldThreads {
+    fn load(&self) -> Vec<Thread> {
+        self.inner.load()
+    }
+
+    fn put(&self, thread: &Thread) {
+        self.inner.put(thread);
+    }
+
+    fn remove(&self, space: &SpaceId, panel: &str) {
+        self.inner.remove(space, panel);
+    }
+
+    fn stored(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, bool> {
+        let stored = self.inner.stored(space, panel);
+        let Some(held) = self.receipts.asked().as_mut().map(|held| {
+            let (release, released) = oneshot::channel();
+            held.push(release);
+            released
+        }) else {
+            return stored;
+        };
+        held.then(|_| stored).boxed()
+    }
+
+    fn recovered(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, ()> {
+        self.inner.recovered(space, panel)
+    }
 }
 
 impl Default for PanelServerConfig {
@@ -122,6 +185,7 @@ impl Default for PanelServerConfig {
             plugin_host: None,
             agent_inbox: None,
             unused_clock: None,
+            receipts: None,
         }
     }
 }
@@ -477,6 +541,7 @@ fn launch_server(
     let plugin_host = config.plugin_host.clone();
     let agent_inbox = config.agent_inbox.clone();
     let unused_clock = config.unused_clock.clone();
+    let receipts = config.receipts.clone();
     let wall = fixtures.wall.clone();
     let scratch = fixtures.scratch.clone();
     let timing = config.timing;
@@ -522,7 +587,14 @@ fn launch_server(
             .unwrap();
             parts.caller_identity = Some(callers);
             parts.local_changes = local_changes;
-            parts.threads = Arc::new(FsThreadStore::new(threads));
+            let threads = FsThreadStore::new(threads);
+            parts.threads = match receipts {
+                Some(receipts) => Arc::new(HeldThreads {
+                    inner: threads,
+                    receipts,
+                }),
+                None => Arc::new(threads),
+            };
             parts.tracker = Arc::new(FsTrackerStore::new(tracker));
             parts.mcp_audit = audit;
             if let Some(clock) = unused_clock {

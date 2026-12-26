@@ -42,7 +42,8 @@ pub use host_trust::FixedHostTrust;
 pub use loader_engine::{HeldLoaderEngine, HeldRun, ScriptedLinesEngine};
 pub use local_changes::{changed_file, BaseAsk, FakeLocalChanges};
 pub use panel_server::{
-    launch, AuditLog, PanelServer, PanelServerConfig, TestDiagramCheck, START_WALL_MS, TEST_TIMING,
+    launch, AuditLog, HeldReceipts, PanelServer, PanelServerConfig, TestDiagramCheck,
+    START_WALL_MS, TEST_TIMING,
 };
 pub use scratch_dir::{
     check_in_scratch, fresh_dir, wait_until, work_dir, write_executable, ShortTempDir,

@@ -156,6 +156,7 @@ fn an_item_is_added() {
             written_ms: 1_000,
             checked_ms: 1_000,
             status_ms: 1_000,
+            postponed_until_ms: None,
             done: None,
         }
     );
@@ -444,6 +445,7 @@ fn done_and_reopened() {
             let expected = TrackerItem {
                 status: before,
                 status_ms: 1_002,
+                postponed_until_ms: None,
                 done: None,
                 ..done
             };

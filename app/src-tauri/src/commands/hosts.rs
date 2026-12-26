@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::hosts::dock::{badge_count, run_dock};
+use crate::hosts::dock::{badge_count, run_dock, Wanted};
 use crate::hosts::model::HostsSnapshot;
 use crate::hosts::service::{HostsService, SnapshotSink};
 
@@ -18,7 +18,7 @@ pub const HOSTS_EVENT: &str = "hosts-changed";
 /// `publish` runs under the registry lock, so it only sends.
 pub struct TauriSink {
     app: AppHandle,
-    dock: mpsc::Sender<u32>,
+    dock: mpsc::Sender<Wanted>,
 }
 
 impl SnapshotSink for TauriSink {
@@ -32,7 +32,7 @@ impl SnapshotSink for TauriSink {
 
 /// Sets the dock badge from the counts `publish` sends, through [`run_dock`]'s limiter, on the
 /// app's main thread. Exits when the sink is dropped, or once the main thread is gone.
-fn dock_loop(app: AppHandle, counts: mpsc::Receiver<u32>) {
+fn dock_loop(app: AppHandle, counts: mpsc::Receiver<Wanted>) {
     run_dock(&counts, |count| {
         let main = app.clone();
         let sent = app

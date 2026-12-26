@@ -581,6 +581,7 @@ mod tests {
             checked_ms: 1,
             status_ms: 1,
             done_by: None,
+            postponed_until_ms: None,
             start: None,
         };
         let hosts = vec![host("a", Some(HOST_A)), host("b", Some(HOST_B))];

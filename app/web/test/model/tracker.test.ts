@@ -25,6 +25,7 @@ function item(id: string, patch: Partial<TrackerItem> = {}): TrackerItem {
     checkedMs: NOW - 12 * MINUTE,
     statusMs: NOW - 120 * MINUTE,
     doneBy: null,
+    postponedUntilMs: null,
     start: null,
     ...patch,
   };
@@ -85,8 +86,16 @@ describe('the list is read', () => {
     const items = fixtureItems();
     spoil(items[1]);
     const read = snapshotWith(items);
-    expect(read?.tracker?.map(({ title }) => title)).toEqual(['Review the retry change before I merge', 'Pick a name']);
+    expect(read?.tracker?.map(({ title }) => title)).toEqual(['Review the retry change before I merge', 'Pick a name', 'Renew the certificate']);
     expect(read?.spaces).toHaveLength(1);
+  });
+
+  it.each(['soon', -1, 8_640_000_000_000_001, Number.MAX_VALUE])('keeps an item whose postponement is %s, as one with none', (odd) => {
+    const items = fixtureItems();
+    items[1].postponedUntilMs = odd;
+    const read = snapshotWith(items);
+    expect(read?.tracker).toHaveLength(items.length);
+    expect(read?.tracker?.[1]?.postponedUntilMs).toBeNull();
   });
 });
 

@@ -2,7 +2,6 @@
 //! typed or handed to an agent's inbox, and the check of a session's inbox before its
 //! subscription is made. What each result does is `core::event_delivery`'s.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use combine_protocol::TermId;
@@ -99,7 +98,11 @@ impl Server {
                                 "the request couldn't be stored".to_owned(),
                             )));
                         }
-                        gate.typing.store(true, Ordering::SeqCst);
+                        if !gate.typing.begin() {
+                            return DeliveryResult::Typed(Err(BackendError::InvalidRequest(
+                                "the request was withdrawn".to_owned(),
+                            )));
+                        }
                     }
                     DeliveryResult::Typed(backend.send_prompt(&terminal, &text).await)
                 }
