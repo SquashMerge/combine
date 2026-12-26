@@ -4,8 +4,9 @@ of a report (summary.py).
     python3 -I -B tools/trellis-check/test_ci_check.py
 
 Each case runs the real ci-check.sh against a stand-in `trellis` that plays back a sequence of
-answers (stdout, stderr, exit status), and a stand-in `sleep` that returns at once. The two
-typed cold-start answers are trellis 0.2.2's own output, captured on a slowed cold daemon.
+answers (stdout, stderr, exit status, and the seconds it took, if any), with stand-ins for
+`sleep` and `date` that share a clock of their own, so that nothing really waits. The
+typed cold-start answers are trellis's own output, captured on a cold daemon.
 """
 
 from __future__ import annotations
@@ -32,10 +33,10 @@ summary_spec = importlib.util.spec_from_file_location("summary", HERE / "summary
 summary = importlib.util.module_from_spec(summary_spec)
 summary_spec.loader.exec_module(summary)
 
-# Captured from trellis 0.2.2 (`trellis rules check --format json`, the release binary CI
-# installs) against a cold daemon of its own, slowed by pausing it with SIGSTOP/SIGCONT. Each
-# had empty stdout and exit status 1.
-# The first index outlasted the CLI's 90 s wait:
+# Captured from trellis's release binaries (`trellis rules check --format json`) against a cold
+# daemon of its own. Each had empty stdout and exit status 1.
+# The first index outlasted the CLI's 90 s wait (0.2.2, slowed by pausing it with
+# SIGSTOP/SIGCONT; 0.2.4's source has the same text):
 INDEX_NOT_READY = (
     b"trellis: indexing this checkout (0s elapsed, waiting up to 90s)\n"
     b"trellis: indexing this checkout (51s elapsed, waiting up to 90s)\n"
@@ -44,9 +45,32 @@ INDEX_NOT_READY = (
     b"indexing continues in the daemon, retry shortly\n"
 )
 # The daemon paused during the architecture build, and again past the CLI's 60 s reply bound;
-# both answered the bare code:
+# both answered the bare code (0.2.2):
 DEADLINE_EXCEEDED = b"Error: deadline_exceeded\n"
-# A checkout ten times this one's size, unpaused: a typed failure that is not retried.
+# This checkout with no index yet (0.2.4, unpaused); the second call passed:
+COLD_DEADLINE_EXCEEDED = (
+    b"trellis: indexing this checkout (0s elapsed, waiting up to 90s)\n"
+    b"trellis: indexing this checkout (10s elapsed, waiting up to 90s)\n"
+    b"trellis: indexing this checkout (20s elapsed, waiting up to 90s)\n"
+    b"Error: deadline_exceeded\n"
+)
+# The first run after an upgrade that changed the index's format, which the self-hosted runner
+# keeps between jobs. The progress lines are captured (0.2.4 over 0.2.2's index, a run that then
+# passed); the last line is the one trellis's source gives when the wait runs out.
+RECREATING_INDEX = (
+    b"trellis: recreating index after upgrade (0s elapsed, waiting up to 90s)\n"
+    b"trellis: recreating index after upgrade (10s elapsed, waiting up to 90s)\n"
+    b"Error: index_not_ready: recreating index after upgrade; "
+    b"indexing continues in the daemon, retry shortly\n"
+)
+# The retry after an index_not_ready, 20 s later (a cold factory verify on a loaded machine): the
+# index was being written.
+REBUILD_IN_PROGRESS = (
+    b"Error: rebuild_in_progress: a publication of 1337 documents has locked the index for 40 s; "
+    b"retry after it commits\n"
+)
+# A typed failure that is not retried: 0.2.2's cap on the source of a large checkout, which
+# 0.2.4 no longer has.
 BOUNDED_WORK = (
     b"trellis: indexing this checkout (0s elapsed, waiting up to 90s)\n"
     b"Error: bounded_work: architecture source\n"
@@ -91,6 +115,8 @@ WRONG_CODE_IN_REPORT = (
 WRONG_CODE_ON_STDERR = ("", b"Error: invalid_request: the index_not_ready flag is unknown\n", 1)
 UNTYPED_STDERR = ("", b"Error: failed to open /tmp/deadline_exceeded/config\n", 1)
 NOT_READY = ("", INDEX_NOT_READY, 1)
+RECREATING = ("", RECREATING_INDEX, 1)
+LOCKED = ("", REBUILD_IN_PROGRESS, 1)
 BUILDING = ("", DEADLINE_EXCEEDED, 1)
 BUILDING_WITH_MESSAGE = ("", DEADLINE_EXCEEDED_WITH_MESSAGE, 1)
 OTHER_TYPED_CODE = ("", BOUNDED_WORK, 1)
@@ -98,34 +124,45 @@ OTHER_TYPED_CODE = ("", BOUNDED_WORK, 1)
 STUB_TRELLIS = """#!/bin/sh
 n=$(cat "$STUB/count"); n=$((n + 1)); echo "$n" >"$STUB/count"
 [ -f "$STUB/$n.code" ] || n=$(cat "$STUB/last")
+echo $(($(cat "$STUB/clock") + $(cat "$STUB/$n.took"))) >"$STUB/clock"
 cat "$STUB/$n.out"
 cat "$STUB/$n.err" >&2
 exit "$(cat "$STUB/$n.code")"
 """
+STUB_SLEEP = """#!/bin/sh
+echo $(($(cat "$STUB/clock") + $1 + $(cat "$STUB/oversleep"))) >"$STUB/clock"
+"""
+STUB_DATE = """#!/bin/sh
+[ "$*" = +%s ] && cat "$STUB/clock"
+"""
 
 
-def run_ci_check(answers: list[tuple[str, bytes, int]]) -> tuple[int, int, str]:
+def run_ci_check(answers: list[tuple], oversleep: int = 0) -> tuple[int, int, str]:
     """Runs ci-check.sh over `answers` (the last one repeats). Returns (status, calls, stderr)."""
-    status, calls, _stdout, stderr = run_ci_check_output(answers)
+    status, calls, _stdout, stderr = run_ci_check_output(answers, oversleep)
     return status, calls, stderr
 
 
-def run_ci_check_output(answers: list[tuple[str, bytes, int]]) -> tuple[int, int, str, str]:
+def run_ci_check_output(answers: list[tuple], oversleep: int = 0) -> tuple[int, int, str, str]:
     """[`run_ci_check`], with stdout too: (status, calls, stdout, stderr)."""
     with tempfile.TemporaryDirectory() as scratch:
         stub = Path(scratch) / "stub"
         bin_dir = Path(scratch) / "bin"
         stub.mkdir()
         bin_dir.mkdir()
-        for index, (out, err, code) in enumerate(answers, start=1):
+        for index, (out, err, code, *took) in enumerate(answers, start=1):
             (stub / f"{index}.out").write_text(out)
             (stub / f"{index}.err").write_bytes(err)
             (stub / f"{index}.code").write_text(str(code))
+            (stub / f"{index}.took").write_text(str(sum(took)))
         (stub / "last").write_text(str(len(answers)))
         (stub / "count").write_text("0")
+        (stub / "clock").write_text("1000")
+        (stub / "oversleep").write_text(str(oversleep))
         (bin_dir / "trellis").write_text(STUB_TRELLIS)
-        (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n")
-        for tool in ("trellis", "sleep"):
+        (bin_dir / "sleep").write_text(STUB_SLEEP)
+        (bin_dir / "date").write_text(STUB_DATE)
+        for tool in ("trellis", "sleep", "date"):
             (bin_dir / tool).chmod(0o755)
         env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", STUB=str(stub), TMPDIR=scratch)
         done = subprocess.run(["sh", str(CI_CHECK)], cwd=scratch, env=env, capture_output=True, timeout=60)
@@ -150,22 +187,42 @@ class RetryLoop(unittest.TestCase):
         self.check([SUCCESS], 0, 1)
 
     def test_index_not_ready_then_success_passes(self):
-        stderr = self.check([NOT_READY, SUCCESS], 0, 2)
-        self.assertIn("trellis answered index_not_ready (attempt 1 of 4)", stderr)
+        stderr = self.check([(*NOT_READY, 90), SUCCESS], 0, 2)
+        self.assertIn("trellis answered index_not_ready after 90 s; retrying in 20 s", stderr)
 
     def test_deadline_exceeded_then_success_passes(self):
         stderr = self.check([BUILDING, SUCCESS], 0, 2)
-        self.assertIn("trellis answered deadline_exceeded (attempt 1 of 4)", stderr)
+        self.assertIn("trellis answered deadline_exceeded after 0 s", stderr)
 
-    def test_both_codes_then_success_passes(self):
-        self.check([NOT_READY, BUILDING, BUILDING_WITH_MESSAGE, SUCCESS], 0, 4)
+    def test_an_index_recreated_after_an_upgrade_then_success_passes(self):
+        stderr = self.check([RECREATING, SUCCESS], 0, 2)
+        self.assertIn("trellis answered index_not_ready after 0 s", stderr)
 
-    def test_persistent_index_not_ready_stops_at_four(self):
-        stderr = self.check([NOT_READY], 1, 4)
-        self.assertIn("still building after 4 attempts", stderr)
+    def test_every_code_then_success_passes(self):
+        self.check([NOT_READY, LOCKED, BUILDING, BUILDING_WITH_MESSAGE, SUCCESS], 0, 5)
 
-    def test_persistent_deadline_exceeded_stops_at_four(self):
-        self.check([BUILDING], 1, 4)
+    def test_a_slow_first_index_gets_the_time_it_needs(self):
+        # The index takes over 90 s, stays locked for another minute, then the build is slow.
+        locked = [(*LOCKED, 10)] * 3
+        self.check([(*NOT_READY, 90), *locked, (*BUILDING, 30), (*SUCCESS, 30)], 0, 6)
+
+    def test_retries_stop_after_seven_minutes(self):
+        # Calls start 20 s after the last answer, the latest at 420 s.
+        for answer, took, calls, elapsed in (
+            (NOT_READY, 90, 4, 420),
+            (LOCKED, 10, 15, 430),
+            (BUILDING, 0, 22, 420),
+        ):
+            with self.subTest(answer=answer):
+                stderr = self.check([(*answer, took)], 1, calls)
+                self.assertIn(f"still building after {elapsed} s", stderr)
+
+    def test_no_attempt_starts_after_a_sleep_that_ran_past_the_limit(self):
+        for oversleep, status, calls in ((400, 0, 2), (401, 1, 1)):
+            with self.subTest(oversleep=oversleep):
+                got = run_ci_check([NOT_READY, SUCCESS], oversleep)
+                self.assertEqual(got[:2], (status, calls), got[2])
+        self.assertIn("still building after 421 s", got[2])
 
     def test_another_typed_code_fails_at_once(self):
         self.check([OTHER_TYPED_CODE, SUCCESS], 1, 1)
@@ -206,7 +263,10 @@ class Classify(unittest.TestCase):
 
     def test_the_captured_answers_are_retried(self):
         self.assertEqual(self.code(1, b"", INDEX_NOT_READY), "index_not_ready")
+        self.assertEqual(self.code(1, b"", RECREATING_INDEX), "index_not_ready")
         self.assertEqual(self.code(1, b"", DEADLINE_EXCEEDED), "deadline_exceeded")
+        self.assertEqual(self.code(1, b"", REBUILD_IN_PROGRESS), "rebuild_in_progress")
+        self.assertEqual(self.code(1, b"", COLD_DEADLINE_EXCEEDED), "deadline_exceeded")
         self.assertEqual(self.code(1, b"", DEADLINE_EXCEEDED_WITH_MESSAGE), "deadline_exceeded")
         self.assertIsNone(self.code(1, b"", BOUNDED_WORK))
 
@@ -221,6 +281,7 @@ class Classify(unittest.TestCase):
             b"Error:  deadline_exceeded\n",
             b"Error: deadline_exceeded:no space\n",
             b"Error: deadline_exceeded\nCaused by: something\n",
+            b"trellis: recreating something else (0s elapsed, waiting up to 90s)\nError: deadline_exceeded\n",
         ):
             with self.subTest(stderr=stderr):
                 self.assertIsNone(self.code(1, b"", stderr))
@@ -237,7 +298,7 @@ class Classify(unittest.TestCase):
             self.assertEqual(classify.main(["classify.py", "x", "a", "b"]), 2)
 
 
-# The shape of trellis 0.2.2's report, cut down: the fields summary.py reads.
+# The shape of trellis 0.2.4's report, cut down: the fields summary.py reads.
 FULL_REPORT = {
     "catchingUp": False,
     "payload": {

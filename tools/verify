@@ -75,8 +75,8 @@ python3 -I -B tools/trellis-check/test_ci_check.py
 if command -v trellis >/dev/null 2>&1 &&
   { [ "${CI:-}" = true ] || [ "${COMBINE_VERIFY_COLD_TRELLIS:-}" = 1 ]; }; then
   # A cold daemon (a CI runner, or the factory verify's fresh checkout, which sets
-  # COMBINE_VERIFY_COLD_TRELLIS=1) can answer index_not_ready or deadline_exceeded at first;
-  # ci-check.sh retries exactly those, and fails at once on anything else.
+  # COMBINE_VERIFY_COLD_TRELLIS=1) can answer that it is still building at first;
+  # ci-check.sh retries exactly those answers, and fails at once on anything else.
   sh tools/trellis-check/ci-check.sh
 elif command -v trellis >/dev/null 2>&1; then
   # Only trellis's exit status passes or fails the step. The summary (counts, and the files in
