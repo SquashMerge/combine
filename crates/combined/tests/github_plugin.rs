@@ -733,12 +733,11 @@ impl WallClock for FixedClock {
 struct Scripted {
     calls: Mutex<Vec<CliCall>>,
     answer: Mutex<Option<CliAnswer>>,
-    /// How long the next answer takes.
+    /// How long the next answer really takes.
     delay: Mutex<Duration>,
     /// Calls to the review source, and its answers. With none left it knows of no reviews.
     review_calls: Mutex<Vec<Value>>,
     reviews: Mutex<VecDeque<CliAnswer>>,
-    review_delay: Mutex<Duration>,
 }
 
 /// The review source's answer about the pull request `url` names.
@@ -768,7 +767,6 @@ impl CliSources for Scripted {
         if call.label == REVIEW_SOURCE {
             let slots: Value = serde_json::from_str(call.args.as_deref().unwrap()).unwrap();
             self.review_calls.lock().unwrap().push(slots.clone());
-            std::thread::sleep(std::mem::take(&mut *self.review_delay.lock().unwrap()));
             let answer = self.reviews.lock().unwrap().pop_front();
             return answer.unwrap_or_else(|| no_reviews(&slots));
         }
@@ -818,7 +816,51 @@ impl Executed {
     }
 }
 
+/// The clock a loader reads with `Date.now()`. It stands still but for what is set here, so that
+/// no test depends on how fast the machine is.
+#[derive(Clone, Copy, Default)]
+struct RunClock {
+    /// How long each call of the panel's own source takes, in milliseconds.
+    source: u64,
+    /// The same for the review source.
+    reviews: u64,
+    /// How far every reading moves it.
+    step: u64,
+}
+
+impl RunClock {
+    /// `loader` with this clock in place of the real one.
+    fn wind(self, loader: &str) -> String {
+        const ENTRY: &str = "export default async function load(ctx) {";
+        assert_eq!(loader.matches(ENTRY).count(), 1);
+        let Self {
+            source,
+            reviews,
+            step,
+        } = self;
+        loader.replacen(ENTRY, "async function load(ctx) {", 1)
+            + &format!(
+                r#"
+let elapsed = 0;
+class Date extends globalThis.Date {{
+  static now() {{
+    return elapsed += {step};
+  }}
+}}
+export default (ctx) => load(Object.create(ctx, {{ cli: {{ value: {{
+  async run(label, args) {{
+    elapsed += label === "{REVIEW_SOURCE}" ? {reviews} : {source};
+    return ctx.cli.run(label, args);
+  }},
+}} }} }}));
+"#
+            )
+    }
+}
+
 struct Fixture {
+    /// `None` leaves a loader the real clock.
+    clock: Option<RunClock>,
     store: HostTrustSnapshot,
     kinds: KindIndex,
     sources: Arc<Scripted>,
@@ -830,15 +872,29 @@ impl Fixture {
         let store = install(plugin_files());
         let sources = Arc::new(Scripted::default());
         let engine = QuickJsLoaderEngine::start_with_sources(
-            LoaderLimits::default(),
+            // More than a real run gets, so that a slow machine can't end one early. The loaders'
+            // own time limits are tested with `RunClock`.
+            LoaderLimits {
+                time_limit: Duration::from_secs(60),
+                ..LoaderLimits::default()
+            },
             Arc::new(FixedClock),
             sources.clone(),
         );
         Self {
+            clock: Some(RunClock::default()),
             store,
             kinds: KindIndex::new(),
             sources,
             engine,
+        }
+    }
+
+    /// What runs for `loader`: one that times itself gets this fixture's clock.
+    fn source(&self, loader: &str) -> String {
+        match self.clock {
+            Some(clock) if loader.contains("Date.now()") => clock.wind(loader),
+            _ => loader.to_owned(),
         }
     }
 
@@ -910,7 +966,7 @@ impl Fixture {
                 SpaceId(SPACE.to_owned()),
                 LoaderRequest {
                     page,
-                    source: plugin.loaders[&panel.loader].to_string(),
+                    source: self.source(&plugin.loaders[&panel.loader]),
                     params,
                     selection,
                     allowed_cli: Some(plugin.manifest.capabilities.clone()),
@@ -1101,7 +1157,7 @@ impl Fixture {
                 order.space.clone(),
                 ScheduledLoaderRequest {
                     loader: LoaderRequest {
-                        source: order.loader.to_string(),
+                        source: self.source(&order.loader),
                         params: order.params.clone(),
                         page,
                         selection,
@@ -5432,91 +5488,128 @@ async fn a_failed_review_source_leaves_the_diff() {
     }
 }
 
+const LATE: &str = "Reviewers' comments: gh didn't answer in time";
+
+/// A fixture whose sources take so many milliseconds of the loader's own clock.
+fn slow(source: u64, reviews: u64) -> Fixture {
+    Fixture {
+        clock: Some(RunClock {
+            source,
+            reviews,
+            step: 0,
+        }),
+        ..Fixture::new()
+    }
+}
+
 #[tokio::test]
 async fn slow_threads_never_cost_the_diff() {
-    let late = "Reviewers' comments: gh didn't answer in time";
+    // The loaders leave the threads and reviews out after 7 s, for the sake of a run's last 3 s.
+    assert_eq!(LoaderLimits::default().time_limit, Duration::from_secs(10));
     let patch = added_diff("file", "new");
-    // A patch that took over 5 s: the threads aren't asked for. This also shows that the clock a
-    // loader reads moves while it waits.
-    let slow_patch = async {
-        let fixture = Fixture::new();
-        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(5_100);
-        let result = fixture.reviewed_diff(&patch, [shipped_threads()]).await;
-        without_reviews(&result, "source_timeout", late);
-        assert!(fixture.review_calls().is_empty());
-    };
+    // A patch that took 5 s: the threads aren't asked for.
+    let fixture = slow(5_000, 0);
+    let result = fixture.reviewed_diff(&patch, [shipped_threads()]).await;
+    without_reviews(&result, "source_timeout", LATE);
+    assert!(fixture.review_calls().is_empty());
     // Both slow: the patch just in time, then threads that use up their own 4 s.
-    let both_slow = async {
-        let fixture = Fixture::new();
-        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(4_500);
-        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(4_000);
-        let timeout = refused_review(CliErrorCode::SourceTimeout, "a timeout");
-        let result = fixture.reviewed_diff(&patch, [timeout]).await;
-        without_reviews(&result, "source_timeout", late);
-        assert_eq!(fixture.review_calls().len(), 1);
-    };
+    let fixture = slow(4_999, 4_000);
+    let timeout = refused_review(CliErrorCode::SourceTimeout, "a timeout");
+    let result = fixture.reviewed_diff(&patch, [timeout]).await;
+    without_reviews(&result, "source_timeout", LATE);
+    assert_eq!(fixture.review_calls().len(), 1);
     // A too large answer that came late isn't asked for again.
-    let late_retry = async {
-        let fixture = Fixture::new();
-        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(2_600);
-        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(2_600);
-        let result = fixture.reviewed_diff(&patch, [too_large()]).await;
-        without_reviews(
-            &result,
-            "source_failed",
-            "Reviewers' comments: github-pr-review: the command wrote more than 2000000 bytes; its output was refused",
-        );
-        assert_eq!(fixture.review_calls().len(), 1);
-    };
-    // Large threads that arrive late are left out: attaching them could take the rest of the run.
-    let page = five_files()[..4].concat() + &added_diff("f-4", &"x".repeat(194_000));
-    let nodes = || {
-        let nodes = (0..100).map(|n| thread(n, &format!("f-{}", n % 5), 10, &"y".repeat(1_500)));
-        nodes.collect::<Vec<_>>()
-    };
-    let late_answer = async {
-        let fixture = Fixture::new();
-        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(3_500);
-        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(3_900);
-        let answer = threads_answer(100, nodes());
-        let result = fixture.reviewed_diff(&page, [answer]).await;
-        assert!(without_reviews(&result, "source_timeout", late).len() >= 4);
-    };
-    // Just in time, they are attached or not, but never at the diff's cost.
-    let barely = async {
-        let fixture = Fixture::new();
-        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(3_000);
-        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(3_300);
-        let answer = threads_answer(100, nodes());
-        let result = fixture.reviewed_diff(&page, [answer]).await;
-        assert!(result.0.valid().records.len() >= 4);
-        assert_eq!(result.1, Some(LoaderViewVerdict::Passed));
-    };
-    let detail = || gh_json(PR_DETAIL.source, &pr_export("acme/space-repo"));
-    let slow_detail = async {
-        let fixture = Fixture::new();
-        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(5_100);
-        let result = fixture.reviewed(PR_DETAIL, None, detail(), []).await;
-        without_reviews(&result, "source_timeout", late);
-        assert!(fixture.review_calls().is_empty());
-    };
-    let late_reviews = async {
-        let fixture = Fixture::new();
-        *fixture.sources.delay.lock().unwrap() = Duration::from_millis(3_500);
-        *fixture.sources.review_delay.lock().unwrap() = Duration::from_millis(3_900);
-        let answer = fixture_answer(include_str!("fixtures/github-reviews/reviews.json"));
-        let result = fixture.reviewed(PR_DETAIL, None, detail(), [answer]).await;
-        without_reviews(&result, "source_timeout", late);
-    };
-    tokio::join!(
-        slow_patch,
-        both_slow,
-        late_retry,
-        late_answer,
-        barely,
-        slow_detail,
-        late_reviews
+    let fixture = slow(2_600, 2_600);
+    let result = fixture.reviewed_diff(&patch, [too_large()]).await;
+    without_reviews(
+        &result,
+        "source_failed",
+        "Reviewers' comments: github-pr-review: the command wrote more than 2000000 bytes; its output was refused",
     );
+    assert_eq!(fixture.review_calls().len(), 1);
+
+    let detail = || gh_json(PR_DETAIL.source, &pr_export("acme/space-repo"));
+    let fixture = slow(5_000, 0);
+    let result = fixture.reviewed(PR_DETAIL, None, detail(), []).await;
+    without_reviews(&result, "source_timeout", LATE);
+    assert!(fixture.review_calls().is_empty());
+    // Late reviews leave the details as they are without any; 1 ms earlier they are in them.
+    let whole = Fixture::new().reviewed(PR_DETAIL, None, detail(), []).await;
+    // More reviews than were loaded, so there is a total to leave out too.
+    let mut data: Value =
+        serde_json::from_str(include_str!("fixtures/github-reviews/reviews.json")).unwrap();
+    data["data"]["repository"]["pullRequest"]["reviews"]["totalCount"] = json!(63);
+    let answer = || gh_json(REVIEW_SOURCE, &data);
+    let late = slow(3_500, 3_500)
+        .reviewed(PR_DETAIL, None, detail(), [answer()])
+        .await;
+    assert_eq!(
+        without_reviews(&late, "source_timeout", LATE),
+        passed(&whole).records.as_slice()
+    );
+    // The same 1 ms before the reviews would no longer be asked for.
+    for (source, reviews) in [(3_500, 3_499), (4_999, 0)] {
+        let result = slow(source, reviews)
+            .reviewed(PR_DETAIL, None, detail(), [answer()])
+            .await;
+        let record = &passed(&result).records[0];
+        assert!(!record["reviews"].as_array().unwrap().is_empty());
+        assert!(record["reviews_total"].is_u64());
+    }
+}
+
+/// Reading and attaching large threads could take the rest of the run, so the loader gives up at
+/// 7 s, wherever it is. The page then has every file, and none keeps the threads it had got.
+#[tokio::test]
+async fn threads_that_come_late_leave_the_whole_diff() {
+    let page = five_files()[..4].concat() + &added_diff("f-4", &"x".repeat(194_000));
+    let nodes = (0..100)
+        .map(|n| thread(n, &format!("f-{}", n % 5), 10, &"y".repeat(1_500)))
+        .collect::<Vec<_>>();
+    let answer = || threads_answer(100, nodes.clone());
+    // In time, the threads take the room of the last two files, which go to the next page.
+    let result = slow(3_500, 3_499).reviewed_diff(&page, [answer()]).await;
+    let records = &passed(&result).records;
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().all(|r| r.get("threads").is_some()));
+    assert!(result.0.envelope()["page"]["next_cursor"].is_string());
+    // Every reading takes 1 ms here, so 7 s strike `left` readings after the answer: as it comes,
+    // while the threads are read, while they are attached, and at the last look.
+    for left in [1, 50, 105, 108, 109] {
+        let fixture = Fixture {
+            clock: Some(RunClock {
+                source: 3_500,
+                reviews: 3_500 - left,
+                step: 1,
+            }),
+            ..Fixture::new()
+        };
+        let result = fixture.reviewed_diff(&page, [answer()]).await;
+        if left == 109 {
+            // The last look was still in time.
+            assert_eq!(passed(&result).records.len(), 3);
+            continue;
+        }
+        let records = without_reviews(&result, "source_timeout", LATE);
+        assert_eq!(records.len(), 5, "{left}");
+        assert!(result.0.envelope()["page"]["next_cursor"].is_null());
+    }
+}
+
+/// The same with the real clock, which moves while a loader waits. A slow machine only makes the
+/// patch later still.
+#[tokio::test]
+async fn a_really_slow_patch_asks_for_no_threads() {
+    let fixture = Fixture {
+        clock: None,
+        ..Fixture::new()
+    };
+    *fixture.sources.delay.lock().unwrap() = Duration::from_millis(5_100);
+    let result = fixture
+        .reviewed_diff(&added_diff("file", "new"), [shipped_threads()])
+        .await;
+    without_reviews(&result, "source_timeout", LATE);
+    assert!(fixture.review_calls().is_empty());
 }
 
 #[tokio::test]
@@ -5689,6 +5782,15 @@ fn the_review_slots_take_only_names() {
     assert_eq!(entry.output, Some(OutputFormat::Json));
     assert_eq!((entry.timeout_ms, entry.ttl_ms), (Some(4000), Some(0)));
     assert!(entry.env.is_empty() && entry.mode.is_none());
+    // The guided setup declares the sources from this file instead. A run that starts
+    // its last review call just before 5 s still ends within its 10 s.
+    let shipped: Value = serde_json::from_str(file_text("sources.json").as_ref()).unwrap();
+    for label in [REVIEW_SOURCE, BRANCH_SOURCE] {
+        let mut entries = shipped["cli"].as_array().unwrap().iter();
+        let entry = entries.find(|entry| entry["label"] == label).unwrap();
+        assert_eq!(entry["timeout_ms"], 4000, "{label}");
+        assert_eq!(settings.entry(label).unwrap().timeout_ms, Some(4000));
+    }
     let query = entry
         .args
         .iter()
@@ -6361,6 +6463,26 @@ async fn branch_reviews_say_how_many_threads_there_are_when_not_all_were_loaded(
         json!({"total": 130, "loaded": 2})
     );
     assert_eq!(valid.records[1]["threads"].get("all"), None);
+}
+
+#[tokio::test]
+async fn a_slow_branch_lookup_asks_for_no_threads() {
+    let threads = || threads_answer(1, vec![thread(1, "src/a.rs", 1, "Why?")]);
+    let fixture = slow(5_000, 0);
+    let result = fixture
+        .branch_review(branch_pull("OPEN"), [threads()])
+        .await;
+    assert!(result.valid().records.is_empty());
+    assert_eq!(
+        result.valid().errors,
+        [json!({"source": REVIEW_SOURCE, "code": "source_timeout", "message": LATE})]
+    );
+    assert!(fixture.review_calls().is_empty());
+    let result = slow(4_999, 0)
+        .branch_review(branch_pull("OPEN"), [threads()])
+        .await;
+    assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+    assert_eq!(thread_ids(&result.valid().records[0]), ["T_1"]);
 }
 
 #[tokio::test]

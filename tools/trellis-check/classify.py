@@ -2,12 +2,13 @@
 
     python3 -I -B tools/trellis-check/classify.py <exit-status> <stdout-file> <stderr-file>
 
-Exits 0, printing the code, when the failure is trellis 0.2.2's typed cold-start answer:
-`index_not_ready` (the first index outlasted the CLI's 90 s wait) or `deadline_exceeded` (the
-architecture build outlasted its 30 s wait, or the reply its bound). Exits 1, saying why on
-stderr, for anything else, so the caller fails at once.
+Exits 0, printing the code, when the failure is trellis 0.2.4's typed cold-start answer:
+`index_not_ready` (the first index outlasted the CLI's 90 s wait), `rebuild_in_progress` (the
+index is locked while it is written) or `deadline_exceeded` (the architecture build outlasted
+its 30 s wait, or the reply its bound). Exits 1, saying why on stderr, for anything else, so the
+caller fails at once.
 
-Those two arrive as a daemon reply whose `error` is a string, which the CLI turns into its
+Those arrive as a daemon reply whose `error` is a string, which the CLI turns into its
 error before printing anything: stdout is empty, the process exits 1, and stderr ends with
 `Error: <code>` or `Error: <code>: <message>`, after at most the CLI's own progress lines.
 A deviation or an evaluation error prints the JSON report first, so any stdout is not
@@ -21,9 +22,13 @@ import re
 import sys
 from pathlib import Path
 
-RETRYABLE = ("index_not_ready", "deadline_exceeded")
+RETRYABLE = ("index_not_ready", "rebuild_in_progress", "deadline_exceeded")
 ERROR_LINE = re.compile(r"Error: (?P<code>[a-z_]+)(?:: .*)?")
-PROGRESS_LINE = re.compile(r"trellis: indexing this checkout \(\d+s elapsed, waiting up to \d+s\)")
+# "recreating …" is the first run after an upgrade that changed the index's format.
+PROGRESS_LINE = re.compile(
+    r"trellis: (?:indexing this checkout|recreating index after upgrade)"
+    r" \(\d+s elapsed, waiting up to \d+s\)"
+)
 
 
 def classify(status: int, stdout: bytes, stderr: bytes) -> tuple[str | None, str]:

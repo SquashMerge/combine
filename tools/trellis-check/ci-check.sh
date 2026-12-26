@@ -3,19 +3,22 @@
 # checkout (COMBINE_VERIFY_COLD_TRELLIS=1), run from the checkout root.
 #
 # A CI runner or a fresh checkout starts the trellis daemon cold, so this checkout's first index
-# and architecture build can outlast the CLI's own waits (90 s and 30 s). trellis then answers
-# with a typed index_not_ready or deadline_exceeded, keeps building, and answers a retry.
-# classify.py recognises exactly those two; this retries them, at most 4 attempts in all. A
+# and architecture build can outlast the CLI's own waits (90 s and 30 s), and the index can be
+# locked while it is written. trellis then answers with a typed index_not_ready,
+# deadline_exceeded or rebuild_in_progress, keeps building, and answers a retry. classify.py
+# recognises exactly those three; this retries them every 20 s and starts no new attempt after 7 minutes. It counts
+# time, not attempts, since such an answer can take 90 s or, from a locked index, 10 s. A
 # deviation and every other failure fail at once with trellis's exit status, as they do locally.
 # A report trellis printed is summarized (summary.py); the summary never changes the exit status.
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-attempts=4
+limit=420
+pause=20
 dir=$(mktemp -d "${TMPDIR:-/tmp}/combine-trellis.XXXXXX") || exit 1
 trap 'rm -rf "$dir"' EXIT
 
-attempt=1
+start=$(date +%s)
 while :; do
   status=0
   trellis rules check --format json >"$dir/report.json" 2>"$dir/stderr" || status=$?
@@ -31,11 +34,14 @@ while :; do
     fi
     exit "$status"
   fi
-  if [ "$attempt" -ge "$attempts" ]; then
-    echo "verify: trellis was still building after $attempts attempts" >&2
-    exit "$status"
+  elapsed=$(($(date +%s) - start))
+  if [ $((elapsed + pause)) -le "$limit" ]; then
+    echo "verify: trellis answered $code after $elapsed s; retrying in $pause s" >&2
+    sleep "$pause"
+    # A Mac that slept or was overloaded can come back much later.
+    elapsed=$(($(date +%s) - start))
+    [ "$elapsed" -gt "$limit" ] || continue
   fi
-  echo "verify: trellis answered $code (attempt $attempt of $attempts); retrying in 20 s" >&2
-  attempt=$((attempt + 1))
-  sleep 20
+  echo "verify: trellis was still building after $elapsed s ($code)" >&2
+  exit "$status"
 done
