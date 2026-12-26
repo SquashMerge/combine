@@ -48,6 +48,13 @@ export interface FileBasePart {
   result: Exclude<BaseVersion, { type: 'text' }> | { type: 'text'; blob: string; part: string; next: number | null };
 }
 
+/** The lines a permalink names, from `first` up to `last` of which `lines` may hold only the start, or why there are none. */
+export type SnippetResult =
+  | { type: 'lines'; first: number; last: number; from: 'project' | 'github'; lines: string[] }
+  /** `message` is a sentence for the user. */
+  /** `target` is the plugin whose sources the user has yet to approve. */
+  | { type: 'problem'; code: string; message: string; target?: PluginTarget };
+
 /** A project's Markdown files, by path in the project; `truncated` when a bound left files out, or may have. */
 export interface ProjectFiles {
   files: string[];
@@ -336,6 +343,7 @@ export type PanelsChanged =
   | { kind: 'created'; hostId: string; request: DecimalU64; space: string; panel: string }
   | ({ kind: 'files'; hostId: string; request: DecimalU64; space: string } & ProjectFiles)
   | ({ kind: 'file_base'; hostId: string; request: DecimalU64 } & FileBasePart)
+  | { kind: 'snippet'; hostId: string; request: DecimalU64; result: SnippetResult }
   | { kind: 'setting_saved'; hostId: string; request: DecimalU64; space: string; key: string; approved: boolean }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | {
@@ -1315,6 +1323,13 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         commit: r['commit'] === null ? null : str(r['commit'], 'panels event.commit'),
         result: parseBaseResult(r['result']),
       };
+    case 'snippet':
+      return {
+        kind: 'snippet',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        result: parseSnippetResult(r['result']),
+      };
     case 'setting_saved':
       return {
         kind: 'setting_saved',
@@ -1395,7 +1410,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     }
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "file_base", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "file_base", "snippet", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
   }
 }
 
@@ -1403,6 +1418,38 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
 function partOffset(value: unknown, at: string): number {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
   throw new Error(`${at}: expected a byte offset`);
+}
+
+function parseSnippetResult(value: unknown): SnippetResult {
+  const at = 'panels event.result';
+  const r = asRecord(value, at);
+  const line = (name: string): number => {
+    const found = r[name];
+    if (typeof found === 'number' && Number.isSafeInteger(found) && found > 0) return found;
+    throw new ModelError(`${at}.${name} must be a line number`);
+  };
+  switch (r['type']) {
+    case 'lines': {
+      const from = r['from'];
+      if (from !== 'project' && from !== 'github') throw new ModelError(`${at}.from must be "project" or "github"`);
+      return {
+        type: 'lines',
+        first: line('first'),
+        last: line('last'),
+        from,
+        lines: array(r['lines'], `${at}.lines`).map((text, i) => str(text, `${at}.lines[${String(i)}]`)),
+      };
+    }
+    case 'problem':
+      return {
+        type: 'problem',
+        code: str(r['code'], `${at}.code`),
+        message: str(r['message'], `${at}.message`),
+        ...(r['target'] === undefined ? {} : { target: parsePluginTarget(r['target']) }),
+      };
+    default:
+      throw new ModelError(`${at}.type must be "lines" or "problem"`);
+  }
 }
 
 function parseBaseResult(value: unknown): FileBasePart['result'] {
@@ -1599,6 +1646,13 @@ export class PanelReplies {
   async waitFileBase(hostId: HostId | string, request: DecimalU64, timeoutMs: number): Promise<FileBasePart> {
     const event = await this.waitEvent(hostId, request, timeoutMs, FILE_BASE_TIMEOUT_MS);
     if (event.kind === 'file_base') return { path: event.path, base: event.base, commit: event.commit, result: event.result };
+    throw unexpectedReply();
+  }
+
+  /** Resolves with the answer to a `get_snippet`, which waits its turn at the host's git as a `get_file_base` does. */
+  async waitSnippet(hostId: HostId | string, request: DecimalU64): Promise<SnippetResult> {
+    const event = await this.waitEvent(hostId, request, FILE_BASE_TIMEOUT_MS, FILE_BASE_TIMEOUT_MS);
+    if (event.kind === 'snippet') return event.result;
     throw unexpectedReply();
   }
 

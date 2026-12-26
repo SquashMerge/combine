@@ -556,6 +556,47 @@
       "output": "json",
       "timeout_ms": 4000,
       "ttl_ms": 0
+    },
+    {
+      "label": "github-file",
+      "program": "gh",
+      "args": [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.com",
+        "-f",
+        "query=query($owner: String!, $name: String!, $oid: GitObjectID!, $path: String!) { repository(owner: $owner, name: $name, followRenames: false) { object(oid: $oid) { ... on Commit { file(path: $path) { object { ... on Blob { text byteSize isBinary isTruncated } } } } } } }",
+        "-f",
+        "{owner}",
+        "-f",
+        "{name}",
+        "-f",
+        "{oid}",
+        "-f",
+        "{path}"
+      ],
+      "slots": {
+        "owner": {
+          "type": "string",
+          "pattern": "owner=[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "name=([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        },
+        "oid": {
+          "type": "string",
+          "pattern": "oid=[0-9a-f]{40}"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "path=[^/\\x00-\\x1f\\x7f][^\\x00-\\x1f\\x7f]*"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 3600000
     }
   ],
   "mcp": []

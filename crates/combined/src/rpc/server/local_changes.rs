@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::file_base::{BaseCall, BaseLook};
+use super::snippet::{PanelLinksKept, SnippetCall, SnippetFetch, SnippetLook};
 use super::Server;
 use crate::core::{
     BaseTicket, ChangeJob, ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, Ended, JobTicket,
@@ -38,9 +39,13 @@ pub(super) enum LocalDone {
         result: Result<Changes, ChangesError>,
     },
     /// A later page, answered from the kept read.
-    Page { order: Box<ChangesOrder> },
+    Page {
+        order: Box<ChangesOrder>,
+    },
     /// A file as the base has it.
     Base(Box<BaseLook>),
+    Snippet(Box<SnippetLook>),
+    Github(Box<SnippetFetch>),
 }
 
 /// The git running for the job `ticket`.
@@ -132,6 +137,14 @@ pub(super) struct LocalLane {
     /// The `get_file_base` requests git hasn't answered.
     pub(super) bases: BTreeMap<BaseTicket, BaseCall>,
     pub(super) next_base: u64,
+    /// The `get_snippet` requests git hasn't answered. Their looks take turns with the bases'
+    /// under one kind of ticket.
+    pub(super) snippets: BTreeMap<BaseTicket, SnippetCall>,
+    pub(super) links: PanelLinksKept,
+    /// The last failure of a snippet's look in each space, while it lasts.
+    pub(super) snippet_failures: BTreeMap<SpaceId, ChangesError>,
+    /// The ones git couldn't answer, while the file source is asked. They hold no turn of git's.
+    pub(super) fetching: BTreeMap<BaseTicket, SnippetCall>,
     /// The ones that wait for their space's settings.json to be read, in the order they came.
     pub(super) unsettled_bases: Vec<BaseCall>,
     /// How the last look at a file of each watched space failed.
@@ -153,6 +166,10 @@ impl LocalLane {
             next_read: 0,
             bases: BTreeMap::new(),
             next_base: 0,
+            snippets: BTreeMap::new(),
+            links: PanelLinksKept::default(),
+            snippet_failures: BTreeMap::new(),
+            fetching: BTreeMap::new(),
             unsettled_bases: Vec::new(),
             base_failures: BTreeMap::new(),
             done,
@@ -260,6 +277,7 @@ impl Server {
             .asked_behind(self.scheduler.asked_read_waits());
 
         self.sort_bases(now);
+        self.sort_snippets();
 
         let mut gave_back = false;
         while let Some(job) = self.local.jobs.next(now) {
@@ -387,6 +405,8 @@ impl Server {
             } => self.changes_read(ticket, *order, result, now),
             LocalDone::Page { order } => self.changes_page(*order, now),
             LocalDone::Base(look) => self.base_looked(*look, now),
+            LocalDone::Snippet(look) => self.snippet_looked(*look, now),
+            LocalDone::Github(fetch) => self.snippet_fetched(*fetch),
         }
     }
 

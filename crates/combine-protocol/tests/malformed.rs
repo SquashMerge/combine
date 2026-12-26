@@ -263,6 +263,7 @@ fn v5_message_types_keep_their_direction() {
         "open_file",
         "list_files",
         "get_file_base",
+        "get_snippet",
         "save_setting",
         "end_subscription",
     ] {
@@ -288,6 +289,7 @@ fn v5_message_types_keep_their_direction() {
         "panel_created",
         "files",
         "file_base",
+        "snippet",
         "setting_saved",
         "space_plugins",
         "subscription_ended",

@@ -15,13 +15,13 @@ use combined::adapters::sources::CliRunner;
 use combined::core::{
     check_plugin, check_plugin_kinds, check_result, check_value, creation_approval,
     finish_scheduled_run, format_rfc3339_ms, kind_descriptor, panel_descriptor, resolve,
-    resolve_panel_kinds, resolve_params, ConnectionId, EventBus, ExecutionManifest, IdSource,
-    KindIndex, LockInput, ManifestRead, NonNullSelectionValue, PagingMode, PanelFolder, PanelKinds,
-    PanelRead, PanelStore, ParamLevel, ParamResolution, Problem, ProblemCode, RecordTypeRegistry,
-    Resolved, ResultOutcome, ResultShape, RunDescriptor, RunFailure, RunOrder, RunReport,
-    ScheduledPreparation, Scheduler, SchedulerEffect, SchedulerSettings, SelectionOperation,
-    SelectionStore, SettingsInput, SourceBroker, SourceParts, TrustView, ValidResult, PANEL_FILE,
-    RECORD_MAX_BYTES, RESULT_MAX_BYTES,
+    resolve_panel_kinds, resolve_params, snippet_entry, ConnectionId, EventBus, ExecutionManifest,
+    IdSource, KindIndex, LockInput, ManifestRead, NonNullSelectionValue, PagingMode, PanelFolder,
+    PanelKinds, PanelRead, PanelStore, ParamLevel, ParamResolution, Problem, ProblemCode,
+    RecordTypeRegistry, Resolved, ResultOutcome, ResultShape, RunDescriptor, RunFailure, RunOrder,
+    RunReport, ScheduledPreparation, Scheduler, SchedulerEffect, SchedulerSettings,
+    SelectionOperation, SelectionStore, SettingsInput, SourceBroker, SourceParts, TrustView,
+    ValidResult, PANEL_FILE, RECORD_MAX_BYTES, RESULT_MAX_BYTES, SNIPPET_SOURCE,
 };
 use combined::model::{
     check_loader_files, parse_host_settings, parse_plugin_lock, parse_plugin_manifest,
@@ -36,7 +36,7 @@ use combined::ports::{
     ScheduledLoaderRequest, ScheduledViewOutcome, SourceCatalog, TraceOutcome, WallClock,
 };
 use combined::testing::{
-    write_executable, FakeSourceRunner, FixedSettings, NoMcpRunner, ShortTempDir,
+    approve_all, write_executable, FakeSourceRunner, FixedSettings, NoMcpRunner, ShortTempDir,
 };
 use combined::wiring::clock::MonotonicClock;
 use serde_json::{json, Value};
@@ -268,9 +268,13 @@ fn github_allowlist_preserves_g1_and_resolves_the_detail_entry() {
     }
     assert_eq!(old.entries().len(), 14);
     assert_eq!(found.len(), 14);
-    assert_eq!(settings.entries().len(), 20);
+    assert_eq!(settings.entries().len(), 21);
     found.insert(DETAIL_SOURCE.to_owned());
     found.insert(REVIEW_SOURCE.to_owned());
+    // The daemon calls it itself, and only as it was built to: see `snippet_wire.rs`.
+    found.insert(SNIPPET_SOURCE.to_owned());
+    let approved = parse_host_settings(&approve_all(allowlist(&file_text("README.md")))).unwrap();
+    assert!(snippet_entry(&approved).is_some());
     let detail = settings.entry(DETAIL_SOURCE).unwrap();
     for fill in PR_FILLS {
         let entry = settings.entry(fill.source).unwrap();
@@ -520,7 +524,7 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
     let installed = &fixture.store.plugins[0];
     let manifest = &installed.approved.as_ref().unwrap().manifest;
     assert_eq!(manifest.name, "github");
-    assert_eq!(manifest.release.to_string(), "2.3.0");
+    assert_eq!(manifest.release.to_string(), "2.4.0");
     assert!(manifest.kinds.is_empty());
     assert_eq!(
         manifest
@@ -689,8 +693,8 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
             ("2.1.0", installed.install.hash.as_str(), false),
             ("2.2.0", installed.install.hash.as_str(), false),
             ("2.2.1", installed.install.hash.as_str(), false),
-            ("2.3.0", &"0".repeat(64), false),
-            ("2.3.0", installed.install.hash.as_str(), true),
+            ("2.4.0", &"0".repeat(64), false),
+            ("2.4.0", installed.install.hash.as_str(), true),
         ] {
             let pin =
                 json!({"version": 1, "plugins": {"github": {"release": release, "hash": hash}}});
@@ -2448,7 +2452,7 @@ async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_mani
     let old_install = &old.plugins[0].install;
     let new_install = &fixture.store.plugins[0].install;
     assert_eq!(old_install.release.to_string(), "2.0.0");
-    assert_eq!(new_install.release.to_string(), "2.3.0");
+    assert_eq!(new_install.release.to_string(), "2.4.0");
     assert_ne!(old_install.hash, new_install.hash);
 
     let pin = |install: &PluginInstall| {
@@ -2498,6 +2502,7 @@ async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_mani
             label != DETAIL_SOURCE
                 && label != REVIEW_SOURCE
                 && label != BRANCH_SOURCE
+                && label != SNIPPET_SOURCE
                 && !PR_FILLS.iter().any(|fill| label == fill.source)
         });
         assert_eq!(previous, expected, "{panel}");

@@ -38,7 +38,8 @@ pub use caller_identity::CallerIdentity;
 pub use change_signal::{ChangeListener, ChangeSignal, Changed};
 pub use cli_sources::{
     CacheState, CatalogEntry, CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue,
-    NoCliSources, SourceCatalog, StreamRefusal, StreamSpec, NOT_APPROVED, RUN_MARGIN_MS,
+    NoCliSources, ReplyCheck, SourceCatalog, StreamRefusal, StreamSpec, NOT_APPROVED,
+    RUN_MARGIN_MS,
 };
 pub use diagram_check::{
     BlockAnswer, BlockCheck, BlockLimits, BlockReply, DiagramCheck, DiagramCheckError,
@@ -64,7 +65,7 @@ pub use loader_engine::{
 };
 #[cfg(feature = "test-support")]
 pub use loader_engine::{LoaderEmitProbe, LoaderMailbox};
-pub use local_changes::{BaseProblem, BaseVersion, Cancel, FileBase, LocalChanges};
+pub use local_changes::{BaseProblem, BaseVersion, Cancel, CommitFile, FileBase, LocalChanges};
 pub use mcp::{
     ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal, McpExecution,
     McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,

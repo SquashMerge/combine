@@ -184,6 +184,9 @@ impl Server {
 
     /// Runs git for the request `base`, which [`Server::sort_bases`] has just passed.
     pub(super) fn look_at_base(&mut self, ticket: JobTicket, base: BaseTicket, now: Millis) {
+        if self.local.snippets.contains_key(&base) {
+            return self.look_at_snippet(ticket, base, now);
+        }
         let call = self.local.bases.get(&base);
         let asked = call.and_then(|call| Some((call, self.base_target(call).ok()?)));
         let Some((call, target)) = asked else {

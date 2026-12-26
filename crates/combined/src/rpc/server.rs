@@ -84,7 +84,7 @@ use crate::model::{
     SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
-    space_management_refused, AgentInbox, BackendResult, CallerIdentity, DiagramCheck,
+    space_management_refused, AgentInbox, BackendResult, CallerIdentity, CliSources, DiagramCheck,
     DiagramCheckError, DiagramVerdict, FileChange, FileMark, FollowedChange, HostDirectories,
     HostTrust, HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
     LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
@@ -119,6 +119,7 @@ mod prompt;
 mod questions;
 mod reviews;
 mod same_file;
+mod snippet;
 mod streams;
 mod subscription;
 mod threads;
@@ -1733,6 +1734,8 @@ struct Server {
     paste_names: u64,
     next_detail: u64,
     host_trust: Arc<dyn HostTrust>,
+    /// The sources this loop calls itself (`server/snippet.rs`).
+    sources: Arc<dyn CliSources>,
     applied_host_trust: Option<HostTrustSnapshot>,
     /// Serializes private write entry with trust revalidation, not with the trust write itself.
     detail_approval_claim: Arc<Mutex<()>>,
@@ -1939,6 +1942,7 @@ pub async fn serve_watched(
         streams,
         plugin_host,
         agent_inbox,
+        sources,
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
@@ -2047,6 +2051,7 @@ pub async fn serve_watched(
         paste_names: 0,
         next_detail: 1,
         host_trust,
+        sources,
         applied_host_trust: None,
         detail_approval_claim: Arc::default(),
         panel_turn_open: false,
@@ -3928,6 +3933,7 @@ impl Server {
                     ClientMessage::OpenFile(open) => self.open_file(conn, open),
                     ClientMessage::ListFiles(list) => self.list_files(conn, list),
                     ClientMessage::GetFileBase(get) => self.get_file_base(conn, get),
+                    ClientMessage::GetSnippet(get) => self.get_snippet(conn, get),
                     ClientMessage::SaveSetting(save) => self.save_setting(conn, save),
                     ClientMessage::ClosePanel(ClosePanel {
                         request,
@@ -6151,7 +6157,7 @@ impl Server {
                 .iter()
                 .filter(|answer| answer.conn == conn)
                 .count();
-        unread + waiting + running + self.file_bases_held(conn)
+        unread + waiting + running + self.file_bases_held(conn) + self.snippets_held(conn)
     }
 
     fn run_client_panel_call(&mut self, call: ClientPanelCall) {
