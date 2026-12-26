@@ -1,5 +1,6 @@
 import type { HostId } from '../model/ids';
 import { matchBlocks, successor } from '../model/blockDiff';
+import { wordsOf } from './figure';
 
 /** How long a changed block stays marked. */
 export const CHANGED_MS = 2_000;
@@ -71,13 +72,13 @@ function keyOf(block: Element): string {
   return `<li>${own.join('\n')}`;
 }
 
-/** What a block says, without its nested items and its task box: what tells an edit from another block. */
+/** What a block says, without its nested items, its task box and its figure: what tells an edit from another block. */
 function textOf(block: Element): string {
-  if (block.nodeName !== 'LI') return block.textContent ?? '';
+  if (block.nodeName !== 'LI') return wordsOf(block);
   const parts = [...block.childNodes].filter((node) => !isList(node)).flatMap((node) =>
     node.nodeName === 'P' ? [...node.childNodes] : [node]);
   return parts.filter((node) => !(node instanceof Element && node.classList.contains('combine-task')))
-    .map((node) => node.textContent ?? '').join('').trim();
+    .map(wordsOf).join('').trim();
 }
 
 /** Puts `next` into `wrapper`, leaving each top-level block that is the same in place, node and all. */
@@ -136,9 +137,10 @@ export class MarkdownReader {
 
   /**
    * Draws a rendered revision of the project file `path`, or of the panel's own content. One that
-   * isn't Markdown is only put in the page. Another file than the last one starts at its top.
+   * isn't Markdown is only put in the page. Another file than the last one starts at its top. `lay` adds
+   * to the document on screen what its blocks aren't told apart by, before the reader's place is found.
    */
-  draw(fragment: DocumentFragment, path: string | null = null): void {
+  draw(fragment: DocumentFragment, path: string | null = null, lay: (root: Element) => void = () => {}): void {
     if (path !== this.path) {
       this.clear();
       this.path = path;
@@ -160,6 +162,7 @@ export class MarkdownReader {
       this.host.replaceChildren(fragment);
       this.wrapper = next;
       this.blocks = nextBlocks;
+      lay(next);
       this.resized?.observe(next);
       this.start = this.startOf(next);
       this.place = null;
@@ -175,6 +178,7 @@ export class MarkdownReader {
       const old = this.blocks;
       patch(this.wrapper, this.topKeys, [...next.children], topKeys);
       this.blocks = blocksOf(this.wrapper);
+      lay(this.wrapper);
       if (from !== null) this.carry(from, matches);
       this.mark(old, matches);
       // Where the document no longer reaches, the view is where the browser left it.
@@ -182,6 +186,28 @@ export class MarkdownReader {
     }
     this.topKeys = topKeys;
     this.keys = keys;
+    this.save();
+  }
+
+  /** The block on screen that is the same as this top-level one of the next drawing of `path`, and so will stay. */
+  same(block: Element, path: string | null): Element | null {
+    if (this.wrapper === null || path !== this.path) return null;
+    return this.wrapper.children[this.topKeys.indexOf(block.outerHTML)] ?? null;
+  }
+
+  /** Makes a change of the document's height, and keeps the reader's place through it. */
+  change(make: () => void): void {
+    this.follow();
+    const block = this.place === null ? undefined : this.blocks[this.place.block];
+    const before = block?.getBoundingClientRect().height ?? 0;
+    const whole = this.wrapper?.getBoundingClientRect().height ?? 0;
+    make();
+    const after = block?.getBoundingClientRect().height ?? 0;
+    // As for an edited block: one that got shorter than what is scrolled past ends at the edge.
+    if (this.place !== null && after < before) this.place = { ...this.place, offset: Math.max(this.place.offset, -after) };
+    // A place out of reach for another reason is kept, as `draw` does: when the document comes back, the
+    // margin below it for the comments' marks comes only with the next commit.
+    if (!this.settle() && (this.wrapper?.getBoundingClientRect().height ?? 0) < whole) this.read();
     this.save();
   }
 

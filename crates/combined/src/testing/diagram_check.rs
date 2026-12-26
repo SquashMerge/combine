@@ -1,15 +1,20 @@
 #![cfg(feature = "test-support")]
-//! A scripted [`DiagramCheck`], for tests of what runs on top of validation. It applies no caps,
-//! runs no threads and reads no clock.
+//! A scripted [`DiagramCheck`], for tests of what runs on top of validation. It applies no caps
+//! and reads no clock. Only a held block has a thread, which waits for its hold.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use tokio::sync::watch;
 
-use crate::ports::{DiagramCheck, DiagramCheckError, DiagramVerdict};
+use crate::ports::{
+    BlockAnswer, BlockCheck, BlockReply, DiagramCheck, DiagramCheckError, DiagramVerdict,
+};
+
+/// The SVG a scripted block is drawn as, unless the test says otherwise.
+const BLOCK_SVG_CHARS: usize = 1_000;
 
 /// What a scripted check answers.
 pub type FakeAnswer = Result<DiagramVerdict, DiagramCheckError>;
@@ -19,6 +24,8 @@ struct FakeState {
     answers: HashMap<String, FakeAnswer>,
     holds: HashMap<String, watch::Receiver<bool>>,
     calls: Vec<String>,
+    blocks: Vec<BlockCheck>,
+    block_svg_chars: usize,
 }
 
 /// A [`DiagramCheck`] that answers from a script and records what it was asked.
@@ -52,6 +59,8 @@ impl FakeDiagramCheck {
                 answers: HashMap::new(),
                 holds: HashMap::new(),
                 calls: Vec::new(),
+                blocks: Vec::new(),
+                block_svg_chars: BLOCK_SVG_CHARS,
             }),
             in_flight: AtomicUsize::new(0),
             peak_in_flight: AtomicUsize::new(0),
@@ -77,6 +86,16 @@ impl FakeDiagramCheck {
         let (hold, receiver) = FakeHold::pair();
         self.state().holds.insert(source.to_owned(), receiver);
         hold
+    }
+
+    /// Blocks that can be drawn are drawn as this much SVG.
+    pub fn draw_blocks_as(&self, svg_chars: usize) {
+        self.state().block_svg_chars = svg_chars;
+    }
+
+    /// Every block checked so far, in call order. They aren't among [`FakeDiagramCheck::calls`].
+    pub fn blocks(&self) -> Vec<BlockCheck> {
+        self.state().blocks.clone()
     }
 
     /// Every source checked so far, in call order.
@@ -140,6 +159,29 @@ impl DiagramCheck for FakeDiagramCheck {
         }
         let state = self.state();
         state.answers.get(source).unwrap_or(&state.default).clone()
+    }
+
+    fn check_block(&self, block: BlockCheck) -> BlockReply {
+        let (reply, answer) = mpsc::channel();
+        let mut state = self.state();
+        let svg_chars = state.block_svg_chars;
+        let scripted = state.answers.get(&block.source).unwrap_or(&state.default);
+        let scripted = scripted.clone().map(|verdict| match verdict {
+            DiagramVerdict::Validated | DiagramVerdict::ValidatedParserOnly => {
+                BlockAnswer::Drawn { svg_chars }
+            }
+            DiagramVerdict::Failed(failure) => BlockAnswer::Failed(failure),
+        });
+        let hold = state.holds.get(&block.source).cloned();
+        state.blocks.push(block);
+        match hold {
+            None => drop(reply.send(scripted)),
+            Some(mut released) => drop(std::thread::spawn(move || {
+                let _ = futures::executor::block_on(released.wait_for(|released| *released));
+                let _ = reply.send(scripted);
+            })),
+        }
+        answer
     }
 }
 

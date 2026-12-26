@@ -2,18 +2,23 @@
 //! JS engine.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::oneshot;
 
 use super::engine::{self, Request};
-use crate::ports::{DiagramCheck, DiagramCheckError, DiagramFailure, DiagramVerdict, FailureCode};
+use crate::ports::{
+    BlockCheck, BlockReply, DiagramCheck, DiagramCheckError, DiagramFailure, DiagramVerdict,
+    FailureCode,
+};
 
 /// SPEC.md's "Mermaid source size", 200 KiB.
 pub const MAX_SOURCE_BYTES: usize = 204_800;
 /// How long one check may run before it is stopped.
 pub const TIME_LIMIT: Duration = Duration::from_secs(10);
+/// How long one block of a document may run: a diagram panel's check waits that long for it.
+pub const BLOCK_TIME_LIMIT: Duration = Duration::from_secs(1);
 /// The engine heap's cap. It is the heap, not the process.
 pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -77,8 +82,8 @@ impl Warmup {
 
 impl PeleDiagramCheck {
     /// Spawns the engine thread, which builds the warm runtime (Pele evaluated once) and then
-    /// serves checks in order. Returns at once; checks sent before the warm-up finishes wait for
-    /// it. The queue is unbounded: callers bound their own concurrency.
+    /// serves checks in order, a document's blocks last. Returns at once; checks sent before the
+    /// warm-up finishes wait for it. The queue is unbounded: callers bound their own concurrency.
     pub fn start(limits: DiagramLimits) -> (PeleDiagramCheck, Warmup) {
         let (requests, inbox) = mpsc::channel();
         let (warmed, warmup) = oneshot::channel();
@@ -151,5 +156,25 @@ impl DiagramCheck for PeleDiagramCheck {
             })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
+    }
+
+    fn check_block(&self, block: BlockCheck) -> BlockReply {
+        let (reply, answer) = mpsc::channel();
+        match &self.refused {
+            Some(reason) => {
+                let _ = reply.send(Err(DiagramCheckError::Unavailable(reason.clone())));
+            }
+            // A stopped thread drops the request, and the reply with it.
+            None => {
+                let until = Instant::now() + block.within;
+                let request = Request::Block {
+                    block,
+                    until,
+                    reply,
+                };
+                drop(self.requests.send(request));
+            }
+        }
+        answer
     }
 }

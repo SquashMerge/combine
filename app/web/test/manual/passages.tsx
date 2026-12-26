@@ -67,6 +67,16 @@ const FLOW = `flowchart TD
   end
   C --> D`;
 
+const chart = (...rows: string[]) => ['```mermaid', ...rows, '```'].join('\n');
+const ORDER = chart('flowchart TD', '  A[Order comes in] --> B{In stock?}', '  B -->|yes| C[Pack it]', '  B -->|no| D[Bake tonight]', '  D --> C', '  C --> E[Van leaves]');
+const WIDE = chart('flowchart LR', ...['Mix', 'Knead', 'Rest an hour', 'Shape', 'Rest again', 'Score', 'Bake', 'Cool', 'Slice', 'Pack'].map((step, i, all) => `  s${i}[${step}]${i + 1 < all.length ? ` --> s${i + 1}` : ''}`));
+const BROKEN = chart('sequenceDiagram', '  Shop->>Bakery: 40 loaves', '  Bakery->>');
+const HIGH = chart('flowchart TD', ...Array.from({ length: 14 }, (_, i) => `  t${i}[Task ${i + 1}] --> t${i + 1}[Task ${i + 2}]`));
+const MANY = chart('flowchart TD', `  ${Array.from({ length: 23 }, (_, i) => `a${i}`).join(' & ')} --> ${Array.from({ length: 22 }, (_, i) => `b${i}`).join(' & ')}`);
+const NOTE = ['# The bakery round', 'An order is packed the same day when the loaf is on the shelf.', ORDER,
+  'The van leaves at six. Later orders wait for the next one.', '- The dough takes a day.', WIDE, 'Below the wide one.', BROKEN, 'Below the broken one.', MANY,
+  ...Array.from({ length: 12 }, (_, i) => `Remark ${i + 1} on the round, which nobody has to read.`)].join('\n\n');
+
 const port = {
   fetchPanel: async () => ({
     space: '/s', id: 'p', revision: String(revision) as DecimalU64, renderer, source, state: 'validated', error: null,
@@ -87,6 +97,7 @@ let source = '';
 let renderer: 'markdown' | 'mermaid' = 'markdown';
 let revision = 0;
 let height: number | string = '100vh';
+let away = false;
 const root = createRoot(document.getElementById('root')!);
 const panel = () => document.querySelector('.view-panel') as HTMLElement;
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
@@ -100,11 +111,11 @@ function draw(): void {
       <div className="tile-bar"><div role="tablist"><button type="button" role="tab" aria-selected>Plan</button></div>
         <AskButton threads={threads} space={SPACE} panel="p" /></div>
       <div className="tile-body">
-        <ViewPanel hostId={HOST} space="/s" panelId="p" focused session={1} connected port={port} threads={threads}
+        {!away && <ViewPanel hostId={HOST} space="/s" panelId="p" focused session={1} connected port={port} threads={threads}
           listenForShortcut={listenForShortcut} entry={{ kind: 'listed', summary: {
             id: 'p', title: null, renderer, revision: String(revision) as DecimalU64, state: 'validated',
             error: null, createdBy: null, lifetime: 'persistent', file: { path: FILE },
-          } }} />
+          } }} />}
       </div>
       <RequestThread threads={threads} space={SPACE} panel="p" title="Plan" offline={null} sendHint="⌘↵ to send" />
     </div>,
@@ -198,6 +209,19 @@ async function picture(name: string): Promise<void> {
       await show(FLOW.replace('Wait twice as long', 'Wait up to a minute').replace(/ {2}subgraph[^]*end\n/, ''), 'mermaid');
       await press(marks()[1]!);
     }
+    return;
+  }
+  if (name.startsWith('note')) {
+    await show(NOTE);
+    if (name === 'note-source') await press(panel().querySelectorAll('.combine-figure-source')[0]!);
+    if (name === 'note-limits') panel().scrollTop = panel().querySelectorAll<HTMLElement>('pre')[1]!.offsetTop - 60;
+    if (name === 'note-comments') {
+      await push([sent('1', 'waiting', await on(NOTE, 'Bake tonight'), 'Who bakes on Sunday?', agent('question', 'The same team, or a stand-in?')),
+        sent('2', 'done', await on(NOTE, 'leaves at six'), 'Say from where.', agent('done', 'It does now.'))]);
+      await press(marks()[0]!);
+    }
+    if (name === 'note-find') await find('Pack');
+    await frame();
     return;
   }
   await show(PLAN);
@@ -392,7 +416,17 @@ if (QUERY.has('live')) {
   // For real mouse and wheel events, which only a program outside the page can send.
   document.getElementById('result')!.style.display = 'none';
   Object.assign(window, { live: {
-    PLAN, LONG, FLOW, onParts, on, push, sent, draft, agent, comments, find, show, marks, card, panel,
+    PLAN, LONG, FLOW, NOTE, ORDER, WIDE, BROKEN, HIGH, MANY, onParts, select, frame, wait, all, revision: () => revision, on, push, sent, draft, agent, comments, find, show, marks, card, panel,
+    /** Another tab, and back. */
+    async tabs() {
+      away = true;
+      draw();
+      await wait(60);
+      away = false;
+      draw();
+      while (panel()?.dataset.shownRevision !== String(revision)) await wait(5);
+      await wait(400);
+    },
     async set(next: number) { height = next; draw(); await frame(); },
     /** The middle of the first or the last character of some drawn text. */
     at(words: string, end = false): string {

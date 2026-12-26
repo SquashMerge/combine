@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { CHANGED_CLASS, CHANGED_MS, keepMarkdownPlaces, MarkdownReader } from '../../src/panels/markdownReader';
 import { renderMarkdown } from '../../src/renderers/markdown/render';
+import { putFigure } from '../support/figure';
 
 const HOST = 'host-1' as HostId;
 const LINE = 20;
@@ -19,13 +20,15 @@ let scroller: HTMLElement;
 let host: HTMLElement;
 /** The height of a status line above the document. */
 let above = 0;
+/** The margin below the document. */
+let below = 0;
 let height = VIEW;
 let scrollTop = 0;
 /** How far a trackpad's bounce holds the view past its end, or below 0 its start. */
 let bounce = 0;
 
 const leaves = () => [...host.querySelectorAll(LEAVES)].filter((el) => el.parentElement?.closest('li') === null || el.nodeName === 'LI');
-const total = () => above + leaves().reduce((sum, el) => sum + ownHeight(el), 0);
+const total = () => above + leaves().reduce((sum, el) => sum + ownHeight(el), 0) + below;
 const clamp = (value: number) => Math.max(0, Math.min(value, total() - height));
 function topOf(el: Element): number {
   let y = above;
@@ -76,6 +79,7 @@ const marked = () => [...host.querySelectorAll(`.${CHANGED_CLASS}`)].map((el) =>
 const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}`);
 
 beforeEach(() => {
+  below = 0;
   above = 0;
   bounce = 0;
   height = VIEW;
@@ -154,6 +158,124 @@ describe('a newer revision', () => {
     scroll(3 * LINE + 400);
     await draw(reader, [...lines(1, 3), 'a long one', ...lines(5, 20)]);
     expect(at('line 5')).toBe(0);
+  });
+
+  it.each([['on its own', ''], ['in an item', '- ']])('501: stays with an edited Mermaid block %s, whose labels aren’t its words', async (_name, item) => {
+    const chart = (label: string) => `${item}\`\`\`mermaid\nA[${label}] --> B[Stay]\n\`\`\``.replaceAll('\n', `\n${' '.repeat(item.length)}`);
+    const reader = mount();
+    await draw(reader, [chart('Load'), ...lines(1, 20)]);
+    const pre = host.querySelector('pre') as Element;
+    putFigure(pre);
+    pre.querySelector('svg')!.textContent = 'Labels in another order, and many more of them than there are words in the source.';
+    vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function (this: Element) {
+      if (this === scroller) return new DOMRect(0, 0, 100, height);
+      return new DOMRect(0, (this.matches('.combine-markdown') ? above : topOf(this)) - scroller.scrollTop, 100, LINE);
+    });
+    scroll(7);
+    // The first block is gone from its place, so only its words tell which one it is now.
+    await draw(reader, ['Something else that is new here', 'And another one', chart('Load it'), ...lines(1, 20)]);
+    const now = host.querySelector(item === '' ? 'pre' : 'li') as Element;
+    expect(topOf(now) - scroller.scrollTop).toBe(-7);
+  });
+
+  describe('501: a figure is laid over a block', () => {
+    const code = (words: string) => `\`\`\`mermaid\n${words}\n\`\`\``;
+    /** Gives each block a drawing `high` lines high. */
+    const laid = (high: number) => (root: Element) => { for (const pre of root.querySelectorAll('pre')) figure(pre, high); };
+    const figure = (pre: Element, high: number) => {
+      putFigure(pre);
+      pre.querySelector('.combine-figure')!.textContent = `×${high}`;
+    };
+    const drawWith = async (reader: MarkdownReader, source: string[], lay: (root: Element) => void) => {
+      const outcome = await renderMarkdown(source.join('\n\n'));
+      if (!outcome.ok) throw new Error(outcome.error.message);
+      reader.draw(outcome.fragment, null, lay);
+    };
+    const place = () => topOf(host.querySelector('pre')!) - scroller.scrollTop;
+
+    it('10: before the place is found, so a drawing at the top edge keeps it through an edit', async () => {
+      const reader = mount();
+      await drawWith(reader, ['a', code('One'), ...lines(1, 20)], laid(8));
+      scroll(6 * LINE);
+      expect(place()).toBe(-5 * LINE);
+      await drawWith(reader, ['a', code('One two'), ...lines(1, 20)], laid(8));
+      expect(place()).toBe(-5 * LINE);
+      await drawWith(reader, ['new', 'a', code('One two'), ...lines(1, 20)], laid(8));
+      expect(place()).toBe(-5 * LINE);
+      expect([...host.querySelectorAll(`.${CHANGED_CLASS}`)].map((block) => block.nodeName)).toEqual(['P', 'PRE']);
+      scroll(0);
+      await drawWith(reader, ['newer', 'a', code('One three'), ...lines(1, 20)], laid(3));
+      expect(scroller.scrollTop).toBe(0);
+    });
+
+    it('10: and after the blocks were told apart, so it is no change of its own', async () => {
+      const reader = mount();
+      await drawWith(reader, ['a', code('One')], laid(2));
+      const pre = host.querySelector('pre');
+      await drawWith(reader, ['a', code('One')], laid(4));
+      expect(host.querySelector('pre')).toBe(pre);
+      expect(host.querySelector(`.${CHANGED_CLASS}`)).toBeNull();
+      const { outerHTML } = (await renderMarkdown(code('One')) as { fragment: DocumentFragment }).fragment.querySelector('pre')!;
+      const same = document.createElement('div');
+      same.innerHTML = outerHTML;
+      expect([reader.same(same.firstElementChild!, null), reader.same(same.firstElementChild!, 'other.md'), reader.same(same, null)]).toEqual([pre, null, null]);
+    });
+
+    it('11: a late one above, below and at the edge leaves the reader’s place', async () => {
+      const reader = mount();
+      await draw(reader, [code('x ×6'), ...lines(1, 20)]);
+      scroll(8 * LINE);
+      const line = at('line 3');
+      reader.change(() => figure(host.querySelector('pre')!, 2));
+      expect(at('line 3')).toBe(line);
+      // Into the block, and it gets higher.
+      scroll(LINE);
+      reader.change(() => figure(host.querySelector('pre')!, 9));
+      expect(place()).toBe(-LINE);
+      // Shorter than what is scrolled past: what is below it is at the edge, not further up.
+      scroll(5 * LINE);
+      reader.change(() => figure(host.querySelector('pre')!, 3));
+      expect(at('line 1')).toBe(0);
+      expect(place()).toBe(-3 * LINE);
+    });
+
+    it.each([['without a Mermaid block', []], ['with one', [code('One')]]])('18: a place at the end is kept until the margin below the document is there, %s', async (_name, block) => {
+      const source = [...block, ...lines(1, 20)];
+      below = 24;
+      const reader = mount();
+      await drawWith(reader, source, laid(4));
+      scroll(1e6);
+      const end = scroller.scrollTop;
+      below = 0;
+      const again = mount();
+      await drawWith(again, source, laid(4));
+      again.change(() => {});
+      expect(scroller.scrollTop).toBe(end - 24);
+      below = 24;
+      again.commit();
+      expect(scroller.scrollTop).toBe(end);
+    });
+
+    it('11: a late one that makes the document too short for the place leaves the view where it is', async () => {
+      const reader = mount();
+      await draw(reader, [...lines(1, 6), code('x ×9')]);
+      scroll(1e6);
+      reader.change(() => figure(host.querySelector('pre')!, 1));
+      const top = scroller.scrollTop;
+      expect(top).toBe(2 * LINE);
+      // It gets longer again, and the view doesn't jump back.
+      reader.change(() => figure(host.querySelector('pre')!, 9));
+      expect(scroller.scrollTop).toBe(top);
+    });
+
+    it('18: a scroll whose event hasn’t come is taken before the change', async () => {
+      const reader = mount();
+      await draw(reader, [code('x ×6'), ...lines(1, 20)]);
+      scroll(10 * LINE, false);
+      const line = at('line 5');
+      reader.change(() => figure(host.querySelector('pre')!, 2));
+      expect(at('line 5')).toBe(line);
+    });
   });
 
   it('starts at the top when nothing of the old one is left', async () => {

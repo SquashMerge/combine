@@ -5,6 +5,7 @@ import { passageAt } from '../../src/model/passage';
 import type { PanelDraft, PanelRequest, PanelThread, PartAnchor, PassageAnchor, ThreadMessage, ThreadSpace } from '../../src/model/panelThreads';
 import type { PanelEntry } from '../../src/model/panels';
 import { MarkdownDrawing } from '../../src/panels/drawing';
+import { FIGURE_EVENT } from '../../src/panels/figure';
 import { tint } from '../../src/panels/highlights';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import { usePassageComments } from '../../src/panels/usePassageComments';
@@ -12,8 +13,26 @@ import type { ViewPanelProps } from '../../src/panels/ViewPanel';
 import { renderSource } from '../../src/renderers/lazy';
 import { type ShellThreads, ThreadStore } from '../../src/shell/usePanelThreads';
 import { stubCanvas } from '../support/canvas';
+import { FIGURE_STATES, putFigure } from '../support/figure';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
+
+/** Blocks get their figures by hand here, but for a test that asks for the real ones. */
+const real = vi.hoisted(() => ({ diagrams: false }));
+vi.mock('../../src/panels/noteDiagrams', async (original) => {
+  const { NoteDiagrams, ...rest } = await original<typeof import('../../src/panels/noteDiagrams')>();
+  return {
+    ...rest,
+    NoteDiagrams: class extends NoteDiagrams {
+      override lay(...laid: Parameters<InstanceType<typeof NoteDiagrams>['lay']>): void {
+        if (real.diagrams) super.lay(...laid);
+      }
+      override async prepare(...asked: Parameters<InstanceType<typeof NoteDiagrams>['prepare']>): Promise<void> {
+        if (real.diagrams) await super.prepare(...asked);
+      }
+    },
+  };
+});
 
 const LINE = 20;
 const VIEW = 200;
@@ -77,6 +96,8 @@ beforeEach(() => {
     return at < 0 ? rect(0, TOP - scrollTop, 500, pageHeight()) : rect(0, TOP + at * LINE - scrollTop, 500, LINE);
   });
   Range.prototype.getBoundingClientRect = function (this: Range) {
+    // Hidden text has no box.
+    if (this.startContainer.parentElement!.closest('pre[data-drawn]') !== null) return rect(0, 0, 0, 0);
     const [at, end] = [this.startContainer, this.endContainer].map((node) => rows().indexOf(node.parentElement!.closest('p, h1, li, pre, tr')!)) as [number, number];
     return rect(this.startOffset * 10, TOP + at * LINE - scrollTop, this.toString().length * 10, (end - at + 1) * LINE);
   };
@@ -128,7 +149,7 @@ async function mount(source = TEXT, over: Partial<ViewPanelProps> = {}, entry: P
   const drawn = () => vi.waitFor(async () => {
     await flush();
     expect(panel.section().getAttribute('data-shown-revision')).toBe(String(now.revision));
-  });
+  }, 10_000);
   await drawn();
   return {
     port, store, panel,
@@ -326,6 +347,162 @@ describe('18, 20: the button on a selection', () => {
     expect(app.store.place(SPACE, 'p', await on(TEXT, 'Four', 'docs/plan.md'))).toMatchObject({ at: 'here', start: 5 });
     select(text('One'), 0, text('One'), 3);
     expect(add()).not.toBeNull();
+  });
+});
+
+describe('501: a document with Mermaid blocks', () => {
+  const CHART = '```mermaid\nflowchart TD\n  A[One two] --> B\n```';
+  const NOTE = ['Above it.', CHART, 'Below it.', 'One two three.'].join('\n\n');
+  const pres = () => [...document.querySelectorAll('pre')];
+  const put = (state: (typeof FIGURE_STATES)[number] = 'drawn') => act(() => { for (const pre of pres()) putFigure(pre, state); });
+  const outlined = () => [...document.querySelectorAll<HTMLElement>('.panel-comments-outline')].map(({ style, dataset }) => [(Number.parseInt(style.top, 10) - 4) / LINE, dataset.look]);
+  /** What the button would comment on, by pressing it. */
+  const picked = (app: Awaited<ReturnType<typeof mount>>) => {
+    if (add() === null) return null;
+    click(add()!);
+    const { anchor } = app.entry().comment!;
+    act(() => { app.store.leave(SPACE, 'p', null); });
+    return (anchor as PassageAnchor).text;
+  };
+
+  it('2: comments before, after, in and across a block keep their places in all it can show', async () => {
+    const app = await mount(NOTE);
+    const [before, inside, across, after] = await Promise.all(['Above it', 'A[One', 'it.\nflowchart TD\n  A[One two] --> B\n\nBelow', 'Below it'].map((words) => on(NOTE, words)));
+    const all = [before, inside, across, after].map((anchor, i) => draft(String(i + 1), anchor!));
+    await app.push([], all);
+    const places = () => all.map(({ anchor }) => app.store.place(SPACE, 'p', anchor));
+    const before_ = places();
+    expect(before_.map((place) => place?.at)).toEqual(['here', 'here', 'here', 'here']);
+    for (const state of FIGURE_STATES) {
+      put(state);
+      expect([state, places(), tops()]).toEqual([state, before_, [0, 1, 2]]);
+      // A new revision looks for them again.
+      await app.revise(`${NOTE}\n\n${state}`);
+      put(state);
+      expect([state, places()]).toEqual([state, before_]);
+    }
+  });
+
+  it('3: words of the text that a label has too are never placed on the diagram', async () => {
+    const app = await mount(NOTE);
+    put();
+    const words = await on(NOTE, 'One two', null);
+    // The ones in the text, not those in the source.
+    const outcome = await renderSource('markdown', NOTE);
+    if (!outcome.ok) throw new Error(outcome.error.message);
+    const { drawn } = new MarkdownDrawing(document.querySelector('.combine-markdown')!, outcome.lines!, null, '');
+    const at = drawn!.text.lastIndexOf('One two');
+    const text = passageAt(drawn!, at, at + 7)!;
+    expect(words.only.text).toBe(false);
+    await app.push([], [draft('1', text)]);
+    expect(app.store.place(SPACE, 'p', text)).toMatchObject({ at: 'here', start: 10 });
+    await app.revise(NOTE.replace('One two three.', 'Four five six.'));
+    put();
+    expect(app.store.place(SPACE, 'p', text)?.at).not.toBe('here');
+    expect(tops()).not.toContain(1);
+  });
+
+  it.each([
+    ['across it', 'Above', 0, 'Below', 5, 'Above it.\nflowchart TD\n  A[One two] --> B\n\nBelow'],
+    // A triple click above it ends at the start of what is below.
+    ['from above it to the start of what is below', 'Above', 0, 'Below', 0, 'Above it.'],
+    ['from the end of what is above it', 'Above', 9, 'Below', 5, 'Below'],
+    ['of the block alone', 'Above', 9, 'Below', 0, null],
+  ])('4: a selection %s', async (_name, from, start, to, end, words) => {
+    const app = await mount(NOTE);
+    put();
+    select(text(from), start, text(to), end);
+    expect(picked(app)).toBe(words);
+  });
+
+  it('4: a selection that ends or starts in the drawing, and one over what is shown as source', async () => {
+    const app = await mount(NOTE);
+    put();
+    const label = pres()[0]!.querySelector('text')!.firstChild!;
+    select(text('Above'), 6, label, 3);
+    expect(picked(app)).toBe('it.');
+    select(label, 3, text('Below'), 5);
+    expect(picked(app)).toBe('Below');
+    put('source');
+    select(text('Above'), 6, text('Below'), 0);
+    expect(picked(app)).toBe('it.\nflowchart TD\n  A[One two] --> B');
+  });
+
+  it('4: two blocks in a row at the end are cut off together, and are nothing on their own', async () => {
+    const app = await mount(['Above it.', CHART, CHART].join('\n\n'));
+    put();
+    select(text('Above'), 0, document.querySelector('.panel-comments')!, 0);
+    expect(picked(app)).toBe('Above it.');
+    select(pres()[0]!, 0, document.querySelector('.panel-comments')!, 0);
+    expect(add()).toBeNull();
+  });
+
+  it('4: the button is under what is left of the selection', async () => {
+    await mount(NOTE);
+    put();
+    select(text('Above'), 0, text('Below'), 0);
+    expect(add()!.style.top).toBe(`${LINE + 4}px`);
+  });
+
+  it('5: a comment on hidden source has its mark beside the drawing and an outline, and is tinted when the source shows', async () => {
+    const app = await mount(NOTE);
+    await app.push([], [draft('1', await on(NOTE, 'A[One')), draft('2', await on(NOTE, 'Below'))]);
+    put('code');
+    expect(outlined()).toEqual([]);
+    put();
+    expect([tops(), outlined()]).toEqual([[1, 2], [[1, 'comment']]]);
+    expect(tinted()).toEqual(['A[One', 'Below']);
+    click(marks()[0]!);
+    expect(outlined()).toEqual([[1, 'picked']]);
+    put('source');
+    expect([tops(), outlined()]).toEqual([[1, 2], []]);
+    put();
+    expect(outlined()).toEqual([[1, 'picked']]);
+  });
+
+  it('4: the button goes when a drawing comes over what is selected', async () => {
+    await mount(NOTE);
+    put('source');
+    const code = pres()[0]!.querySelector('code')!.firstChild!;
+    select(code, 0, code, 9);
+    expect(add()).not.toBeNull();
+    put();
+    expect(add()).toBeNull();
+  });
+
+  it('4: a figure that comes right after a revision is shown finds the button at the new drawing', async () => {
+    const order: string[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      observe(): void { order.push('later'); }
+      unobserve(): void {}
+      disconnect(): void {}
+    });
+    const app = await mount(NOTE);
+    select(text('Above'), 0, text('Above'), 5);
+    const root = document.querySelector('.combine-markdown')!;
+    const listen = root.addEventListener.bind(root);
+    vi.spyOn(root, 'addEventListener').mockImplementation(((type: string, ...rest: [EventListener]) => {
+      if (type === FIGURE_EVENT) order.push('figure');
+      listen(type, ...rest);
+    }) as never);
+    order.length = 0;
+    await app.revise(`${NOTE}\n\nMore.`);
+    // It listens in the commit itself. The size is watched after it, which can be after the first figure.
+    expect(order.slice(0, 2)).toEqual(['figure', 'later']);
+  });
+
+  it('5: the block’s own button shows the source and the tint, and the drawing and the outline again', async () => {
+    real.diagrams = true;
+    const app = await mount(NOTE);
+    real.diagrams = false;
+    await vi.waitFor(() => expect(pres()[0]!.hasAttribute('data-drawn')).toBe(true), 10_000);
+    await app.push([], [draft('1', await on(NOTE, 'A[One'))]);
+    expect(outlined()).toEqual([[1, 'comment']]);
+    const button = pres()[0]!.querySelector('button')!;
+    click(button);
+    expect(outlined()).toEqual([]);
+    click(button);
+    expect(outlined()).toEqual([[1, 'comment']]);
   });
 });
 

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
@@ -19,6 +20,7 @@ use super::era::{Caching, Era};
 use super::jsonrpc::{
     clip, error_reply, fits, present, quoted, result_reply, INTERNAL_ERROR, SERDE_TEXT_MAX,
 };
+use super::note_diagrams::{check_note, ChannelClosed, NoteDiagrams};
 use super::{tool_error_code, McpServer};
 use crate::core::{
     canonical_json, check_mcp_emit, check_patterns, events_refusal, finish_lines_run, finish_run,
@@ -87,6 +89,7 @@ const PLACEMENT_NOTE: &str =
     "the panel isn't in a tile now; the user can show it from the command palette";
 /// For a file panel that was open already, when the call named no tile.
 const FILE_UNPLACED_NOTE: &str = "The panel is open but in no tile. Pass placement to show it.";
+const FILE_UNREAD_NOTE: &str = "The file is still being read, so this says nothing of what is in it now. Call show_file again.";
 const TILES_NOTE: &str = "Combine doesn't know which tab a user is looking at, and a window can show another panel of a tile than the one listed. Ask the user where to put a panel, then pass that tile's ID as placement.";
 const KINDS_LOADING: &str =
     "this space's plugin lockfile or this host's plugins are still being read; try again";
@@ -449,6 +452,12 @@ struct PanelResult<'a> {
     /// Set only by a create whose panel ended up in no tile.
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_note: Option<&'static str>,
+    /// Set only by `show_file`, when the file wasn't read in time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_note: Option<&'static str>,
+    /// Set only by the waiting tools, for a Markdown panel with Mermaid blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagrams: Option<&'a NoteDiagrams>,
 }
 
 /// The project file a file panel shows, and why its text may be old.
@@ -665,6 +674,15 @@ fn state_name(state: PanelState) -> &'static str {
 struct Shown {
     view: PanelView,
     scheduled: Option<PluginPanelStatus>,
+    /// Its file wasn't read in time.
+    unread: bool,
+}
+
+/// How the wait for a followed file's read ended.
+enum FileRead {
+    Ended,
+    Late,
+    ChannelClosed,
 }
 
 impl Shown {
@@ -672,6 +690,19 @@ impl Shown {
         Shown {
             view,
             scheduled: None,
+            unread: false,
+        }
+    }
+
+    /// A file panel whose file is still being read: what was found in the earlier text, or why
+    /// there was none, may not hold any more.
+    fn unread(mut view: PanelView) -> Shown {
+        view.state = PanelState::Validating;
+        view.error = None;
+        view.followed_problem = None;
+        Shown {
+            unread: true,
+            ..Shown::of(view)
         }
     }
 
@@ -697,7 +728,10 @@ fn shown(api: &dyn PanelApi, view: PanelView) -> Result<Shown, PanelApiError> {
         .plugin_panels()?
         .into_iter()
         .find(|status| status.panel == view.id);
-    Ok(Shown { view, scheduled })
+    Ok(Shown {
+        scheduled,
+        ..Shown::of(view)
+    })
 }
 
 fn outcome_name(outcome: RunOutcome) -> &'static str {
@@ -830,6 +864,7 @@ fn panel_json(
     renders: Option<&[ClientRender]>,
     manifest: bool,
     placement_note: Option<&'static str>,
+    diagrams: Option<&NoteDiagrams>,
 ) -> String {
     let view = &shown.view;
     let render_status = renders.map(|renders| {
@@ -868,6 +903,8 @@ fn panel_json(
             },
             render_status,
             placement_note,
+            file_note: shown.unread.then_some(FILE_UNREAD_NOTE),
+            diagrams,
         }),
         PanelBody::Plugin(file) => {
             let scheduled = shown.scheduled.as_ref();
@@ -911,9 +948,14 @@ struct Reply {
 }
 
 impl Reply {
-    fn panel(shown: &Shown, superseded: bool, placement_note: Option<&'static str>) -> Reply {
+    fn panel(
+        shown: &Shown,
+        superseded: bool,
+        placement_note: Option<&'static str>,
+        diagrams: Option<&NoteDiagrams>,
+    ) -> Reply {
         Reply {
-            text: panel_json(shown, superseded, None, false, placement_note),
+            text: panel_json(shown, superseded, None, false, placement_note, diagrams),
             is_error: false,
         }
     }
@@ -1035,7 +1077,10 @@ fn entry_of(shown: &Shown) -> Entry {
 }
 
 fn answered(shown: &Shown, superseded: bool) -> Outcome {
-    (Some(Reply::panel(shown, superseded, None)), entry_of(shown))
+    (
+        Some(Reply::panel(shown, superseded, None, None)),
+        entry_of(shown),
+    )
 }
 
 fn interrupted(shown: &Shown) -> Outcome {
@@ -1991,7 +2036,22 @@ impl McpServer {
         let creator = self.proven_terminal();
         let create = || api.create_by(request.clone(), creator.clone());
         match self.past_first_read(closed, create) {
-            Some(Ok(view)) => self.wait(view, unplaced_note, api, closed),
+            Some(Ok(view)) => {
+                let deadline = Instant::now() + self.options.wait;
+                if !matches!(request.body, PanelBody::File(_)) {
+                    return self.wait(view, unplaced_note, api, deadline, closed);
+                }
+                // A panel that was open shows what the last reported change left: the file is
+                // read now, so that the answer is about what is on disk.
+                match self.await_read(&view.id, api, deadline, closed) {
+                    FileRead::Ended => match api.status(&view.id) {
+                        Ok(view) => self.wait(view, unplaced_note, api, deadline, closed),
+                        Err(error) => refused(ToolError::api(&error), Some(view.id)),
+                    },
+                    FileRead::Late => answered(&Shown::unread(view), false),
+                    FileRead::ChannelClosed => interrupted(&Shown::of(view)),
+                }
+            }
             Some(Err(error)) => refused(ToolError::api(&error), named),
             None => {
                 let entry = Entry {
@@ -1999,6 +2059,28 @@ impl McpServer {
                     end: End::Error(tool_error_code(&PanelApiError::LayoutLoading)),
                 };
                 (None, entry)
+            }
+        }
+    }
+
+    /// Waits until `deadline` for the panel's file to be read again.
+    fn await_read(
+        &self,
+        id: &str,
+        api: &dyn PanelApi,
+        deadline: Instant,
+        closed: &AtomicBool,
+    ) -> FileRead {
+        let ended = api.read_file(id);
+        loop {
+            if closed.load(Ordering::SeqCst) {
+                return FileRead::ChannelClosed;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match ended.recv_timeout(self.options.poll.min(left)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return FileRead::Ended,
+                Err(RecvTimeoutError::Timeout) if left.is_zero() => return FileRead::Late,
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
@@ -2046,7 +2128,10 @@ impl McpServer {
             title: args.title,
         };
         match api.update(&panel, update) {
-            Ok(view) => self.wait(view, None, api, closed),
+            Ok(view) => {
+                let deadline = Instant::now() + self.options.wait;
+                self.wait(view, None, api, deadline, closed)
+            }
             Err(error) => refused(ToolError::api(&error), Some(panel)),
         }
     }
@@ -2054,24 +2139,49 @@ impl McpServer {
     /// Reads the panel again at once, then every poll, until its state isn't `validating` or the
     /// wait is over. The first read is what makes the answer true when the call gave way to an
     /// outside edit. The closed flag is checked only between panel calls. The answer carries
-    /// `unplaced_note` when the panel isn't in a tile.
+    /// `unplaced_note` when the panel isn't in a tile, and for a Markdown panel what is left of the
+    /// wait goes to its Mermaid blocks.
     fn wait(
         &self,
         first: PanelView,
         unplaced_note: Option<&'static str>,
         api: &dyn PanelApi,
+        deadline: Instant,
         closed: &AtomicBool,
     ) -> Outcome {
         let (id, revision) = (first.id.clone(), first.revision);
-        let deadline = Instant::now() + self.options.wait;
         let mut last = Shown::of(first);
-        let answered = |seen: &Shown, superseded| {
+        let answered = |mut seen: Shown, mut superseded| {
+            let mut diagrams = None;
+            if seen.view.file.body.renderer() == Some(Renderer::Markdown) {
+                // The text and the revision it belongs to: the panel may have moved on since.
+                if let Ok((view, text)) = api.content(&seen.view.id) {
+                    superseded = view.revision != revision;
+                    // An outside edit may have made it another kind of panel meanwhile.
+                    let note = view.file.body.renderer() == Some(Renderer::Markdown);
+                    seen = match shown(api, view) {
+                        Ok(seen) => seen,
+                        Err(error) => {
+                            return refused(ToolError::api(&error), Some(seen.view.id.clone()))
+                        }
+                    };
+                    if note {
+                        match check_note(&text, api, deadline, self.options.poll, closed) {
+                            Ok(found) => diagrams = found,
+                            Err(ChannelClosed) => return interrupted(&seen),
+                        }
+                    }
+                }
+            }
             let note = unplaced_note.filter(|_| {
                 let placed = || api.is_placed(&seen.view.id);
                 seen.state() != PanelState::Removed
                     && matches!(self.past_first_read(closed, placed), Some(Ok(false)))
             });
-            (Some(Reply::panel(seen, superseded, note)), entry_of(seen))
+            (
+                Some(Reply::panel(&seen, superseded, note, diagrams.as_ref())),
+                entry_of(&seen),
+            )
         };
         loop {
             if closed.load(Ordering::SeqCst) {
@@ -2082,11 +2192,11 @@ impl McpServer {
                 Err(error) => return refused(ToolError::api(&error), Some(id)),
             };
             if seen.view.revision != revision {
-                return answered(&seen, true);
+                return answered(seen, true);
             }
             let now = Instant::now();
             if seen.state() != PanelState::Validating || now >= deadline {
-                return answered(&seen, false);
+                return answered(seen, false);
             }
             last = seen;
             if closed.load(Ordering::SeqCst) {
@@ -2163,11 +2273,18 @@ impl McpServer {
             .reply(),
             Ok(status) => {
                 let seen = Shown {
-                    view: status.view,
                     scheduled: status.scheduled,
+                    ..Shown::of(status.view)
                 };
                 Reply {
-                    text: panel_json(&seen, status.superseded, Some(&status.renders), true, None),
+                    text: panel_json(
+                        &seen,
+                        status.superseded,
+                        Some(&status.renders),
+                        true,
+                        None,
+                        None,
+                    ),
                     is_error: false,
                 }
             }
@@ -2203,13 +2320,13 @@ impl McpServer {
             .iter()
             .map(|view| {
                 let seen = Shown {
-                    view: (*view).clone(),
                     scheduled: scheduled
                         .iter()
                         .find(|status| status.panel == view.id)
                         .cloned(),
+                    ..Shown::of((*view).clone())
                 };
-                panel_json(&seen, false, None, false, None)
+                panel_json(&seen, false, None, false, None, None)
             })
             .collect();
         let skipped = to_json(&list.skipped);

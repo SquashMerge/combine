@@ -3422,6 +3422,14 @@ impl PanelStore {
         }
     }
 
+    /// Asks for the file a live panel follows to be read now. Whether a read is on its way; its
+    /// result comes back through [`PanelStore::apply_followed`].
+    pub fn read_followed_now(&mut self, space: &SpaceId, id: &str) -> bool {
+        let asked = self.in_space(space, |state, out| state.read_followed_now(out, id));
+        self.finish();
+        asked.unwrap_or(false)
+    }
+
     /// What a [`PanelEffect::ReadFollowed`] found. Dropped when the panel follows another file by
     /// now.
     pub fn apply_followed(

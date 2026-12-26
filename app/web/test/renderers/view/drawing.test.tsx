@@ -932,3 +932,10 @@ it('leaves a sibling table and its focused open controls usable through pending 
   expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.getByText('Recovery without Markdown')).toBeTruthy();
 });
+
+it('501, 19: Markdown in a data panel keeps a Mermaid block as code', async () => {
+  const { container } = render(show({ node: 'markdown', value: '```mermaid\nflowchart TD\n  A --> B\n```' }));
+  await waitFor(() => expect(container.querySelector('pre > code.language-mermaid')).not.toBeNull());
+  await act(async () => { await new Promise((done) => { setTimeout(done, 20); }); });
+  expect(container.querySelector('svg, .combine-figure')).toBeNull();
+});

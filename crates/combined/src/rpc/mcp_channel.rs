@@ -30,7 +30,8 @@ use crate::mcp_server::{
 };
 use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId, SpaceLayout};
 use crate::ports::{
-    LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
+    BlockCheck, BlockReply, DiagramCheck, LoaderEngine, LoaderEngineError, LoaderRequest,
+    LoaderRun, SourceCatalog, WallClock,
 };
 
 /// The server loop's end of a channel. Dropping it closes the channel.
@@ -283,6 +284,7 @@ pub(super) struct ChannelStart {
     pub inbox: Sender<ConnEvent>,
     pub audit: Arc<dyn McpAudit>,
     pub loader: Arc<dyn LoaderEngine>,
+    pub diagram_check: Arc<dyn DiagramCheck>,
     /// Stamps `run_loader`'s sample lines with when they were read.
     pub wall: Arc<dyn WallClock>,
     pub options: McpOptions,
@@ -305,6 +307,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         inbox,
         audit,
         loader,
+        diagram_check,
         wall,
         options,
         events,
@@ -336,6 +339,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 conn,
                 handle: panels,
                 loader,
+                diagram_check,
                 wall,
                 events_enrolled: Cell::new(false),
                 #[cfg(feature = "test-support")]
@@ -423,6 +427,7 @@ struct SpacePanels {
     conn: ConnectionId,
     handle: PanelHandle,
     loader: Arc<dyn LoaderEngine>,
+    diagram_check: Arc<dyn DiagramCheck>,
     wall: Arc<dyn WallClock>,
     events_enrolled: Cell<bool>,
     #[cfg(feature = "test-support")]
@@ -496,6 +501,10 @@ impl PanelApi for SpacePanels {
 
     fn status(&self, id: &str) -> Result<PanelView, PanelApiError> {
         self.handle.status(&self.space.get(), id)
+    }
+
+    fn read_file(&self, id: &str) -> std::sync::mpsc::Receiver<()> {
+        self.handle.read_file(&self.space.get(), id)
     }
 
     fn list(&self) -> Result<PanelList, PanelApiError> {
@@ -598,6 +607,14 @@ impl PanelApi for SpacePanels {
 
     fn refresh(&self, panel: &str) -> Result<Refreshed, RefreshRefusal> {
         self.handle.refresh(&self.space.get(), panel)
+    }
+
+    fn content(&self, id: &str) -> Result<(PanelView, String), PanelApiError> {
+        self.handle.get(&self.space.get(), id)
+    }
+
+    fn check_block(&self, block: BlockCheck) -> BlockReply {
+        self.diagram_check.check_block(block)
     }
 
     /// Blocks the tool thread, never the server loop.

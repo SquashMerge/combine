@@ -96,7 +96,7 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | Type | How it's created | What it draws |
 | --- | --- | --- |
 | **Mermaid diagram** | Agent (`show_diagram` or `create_panel`) or `.workspace/panels/` | Mermaid 12.1.0 diagrams rendered with Pele, checked headless by the daemon before display |
-| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with tables, read-only task lists (`- [x]`), clickable `http(s)` URLs and syntax-highlighted fenced code blocks |
+| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with tables, read-only task lists (`- [x]`), clickable `http(s)` URLs, syntax-highlighted fenced code blocks, and `mermaid` blocks drawn as diagrams |
 | **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
@@ -104,6 +104,8 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | **Local changes** | Panel picker (**Built-in → Local changes**) or `create_panel` with `combine@1/changes` | The diff of the project's files against a branch or commit, read by the daemon with `git`; needs no approval |
 
 When an agent updates a Markdown note, the block you are reading stays where it is, and the blocks that changed get a bar on their left for 2 seconds. A note you left at the top stays at the top. Switch tabs or spaces and come back, and the note is where you left it, until you quit the app.
+
+A fenced code block with the language `mermaid` is drawn as a diagram, in a note and in a project file. Press **Source** above it to see its code, and **Diagram** to go back. A diagram wider than the tile shrinks a little, and then scrolls sideways. If one can't be drawn, the note shows its code with the reason and the line to fix. A very large diagram, or a note with more than 50, also stays code and says why: ask the agent for a Mermaid panel instead.
 
 To open a Markdown file of your project, run **Open file…** from the command palette. Type part of its name and press `Enter`, or type a path that isn't in the list, such as one in a hidden folder. The file opens in the focused tile; if it is open already, Combine shows it where it is.
 
@@ -114,7 +116,7 @@ To comment on a Markdown note or a project file, select some of its text and pre
 - **Marks:** a mark at the right edge of the note stands for each comment: a bubble while it is open, `?` when the agent is waiting for your answer, and a tick once it is finished. Comments that start on the same line share a mark that shows how many there are.
 - **The answer:** click a mark to open its card, with your words, the agent's last answer, and buttons to edit, send, answer or drop the comment. `Escape` closes the card. The card lies over the text, and an answer that arrives never moves the note.
 - **When the text changes:** a comment moves with its words. If they were rewritten, the card says **Changed since** and shows what they were. If they can't be found any more, the comment has no mark and is only in the list under the panel, marked **No longer in the text**.
-- **Diagrams:** in a Mermaid diagram, click a node or a group and press **Comment**. Its marks and cards work the same way. Arrows, notes and nodes that are links can't be commented on by themselves; use **Ask about this panel** for those, or if you don't use a mouse.
+- **Diagrams:** in a Mermaid diagram, click a node or a group and press **Comment**. Its marks and cards work the same way. Arrows, notes and nodes that are links can't be commented on by themselves; use **Ask about this panel** for those, or if you don't use a mouse. In a note's diagram, press **Source** and select its code instead.
 
 ### Seeing local changes
 

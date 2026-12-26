@@ -2,6 +2,8 @@
 //! client attached (SPEC.md, Feedback).
 
 use std::fmt;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -124,6 +126,41 @@ impl fmt::Display for DiagramCheckError {
 
 impl std::error::Error for DiagramCheckError {}
 
+/// What one diagram inside a document may be, less than a panel's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockLimits {
+    pub source_bytes: u32,
+    pub edges: u32,
+    /// The drawing's SVG, in UTF-16 code units.
+    pub svg_chars: u32,
+}
+
+/// A check of one Mermaid block of a document.
+#[derive(Debug, Clone)]
+pub struct BlockCheck {
+    pub source: String,
+    pub limits: BlockLimits,
+    /// How long from now the answer is wanted.
+    pub within: Duration,
+}
+
+/// What became of a [`BlockCheck`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockAnswer {
+    /// The diagram can be drawn, as this many UTF-16 code units of SVG.
+    Drawn {
+        svg_chars: usize,
+    },
+    Failed(DiagramFailure),
+    /// The check was stopped, or never started, for want of time or memory. It says nothing about
+    /// the diagram.
+    Unfinished,
+}
+
+/// Where the answer to a [`BlockCheck`] arrives. It hangs up without one when the engine's thread
+/// has stopped.
+pub type BlockReply = mpsc::Receiver<Result<BlockAnswer, DiagramCheckError>>;
+
 /// Checks Mermaid source headlessly. The loader adapter implements it; `testing::FakeDiagramCheck`
 /// scripts it for tests.
 #[async_trait]
@@ -132,4 +169,8 @@ pub trait DiagramCheck: Send + Sync {
     /// [`FailureCode::TooLarge`] before any engine runs. The calling thread is never blocked:
     /// the engine runs elsewhere and the future waits for it.
     async fn check(&self, source: &str) -> Result<DiagramVerdict, DiagramCheckError>;
+
+    /// Checks one block of a document, behind every waiting [`DiagramCheck::check`] and in a
+    /// shorter time than one of those has. Returns at once.
+    fn check_block(&self, block: BlockCheck) -> BlockReply;
 }

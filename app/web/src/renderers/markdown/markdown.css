@@ -80,13 +80,13 @@
   box-shadow: inset 3px 0 0 var(--purple);
 }
 
-.combine-markdown [data-combine-open-url] {
+.combine-markdown [data-combine-open-url]:not(svg *) {
   color: var(--lavender);
   text-decoration: underline;
   cursor: pointer;
 }
 
-.combine-markdown [data-combine-open-url]:focus-visible {
+.combine-markdown [data-combine-open-url]:not(svg *):focus-visible {
   outline: 2px solid var(--lavender);
   outline-offset: 2px;
 }

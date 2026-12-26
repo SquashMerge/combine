@@ -112,3 +112,56 @@
   background-color: var(--purple);
   color: var(--ink);
 }
+
+/* Wide code scrolls sideways on its own below a figure, whose button and words stay. */
+.combine-figure ~ code {
+  display: block;
+  overflow-x: auto;
+}
+
+/*
+ * A Mermaid block that is drawn. Its source stays in the page, hidden, as it is what the document says.
+ * On the figure alone, WebKit would paint the ends of a selection in the block's own padding.
+ */
+.combine-markdown pre[data-drawn] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.combine-markdown pre[data-drawn] > code {
+  display: none;
+}
+
+.combine-markdown pre[data-drawn][data-find] {
+  outline: 2px solid var(--selection);
+  outline-offset: 2px;
+}
+
+.combine-markdown pre[data-drawn][data-find='current'] {
+  outline-color: var(--purple);
+}
+
+/* The drawing scrolls sideways on its own, so that its button stays. */
+.combine-figure {
+  font-family: var(--font-ui);
+  white-space: normal;
+}
+
+.combine-figure > .combine-mermaid {
+  overflow-x: auto;
+  background: none;
+}
+
+.combine-markdown pre:not([data-drawn]) > .combine-figure > .combine-mermaid {
+  display: none;
+}
+
+.combine-figure-note {
+  margin-bottom: 8px;
+  color: var(--text-muted);
+}
+
+.combine-figure-source {
+  display: block;
+  margin: 0 0 4px auto;
+}

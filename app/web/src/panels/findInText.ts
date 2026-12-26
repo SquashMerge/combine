@@ -1,6 +1,7 @@
 import { matchBlocks, successor } from '../model/blockDiff';
 import type { DrawnNote } from '../model/passage';
 import type { BlockLines } from '../model/render';
+import { isFigure } from './figure';
 
 /** The most matches found at once. */
 export const MATCH_LIMIT = 1_000;
@@ -19,7 +20,8 @@ interface Segment {
  * The text a Markdown drawing shows, folded for matching. A line break stands between two blocks
  * and at each break drawn inside one. Every other white space is a space, and a run of it is one
  * outside code blocks, as it is drawn, so a search text, which holds no line break, never matches
- * across blocks. A letter with its accents is one character however it was written.
+ * across blocks. A letter with its accents is one character however it was written. A Mermaid block is
+ * its source, whether that is drawn or not.
  */
 export interface DrawnText {
   text: string;
@@ -37,7 +39,7 @@ const BLOCKS = new Set([
   'BLOCKQUOTE', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'LI', 'OL', 'P', 'PRE',
   'TABLE', 'TBODY', 'TD', 'TH', 'THEAD', 'TR', 'UL',
 ]);
-export const isBlock = (node: Node | null): boolean => node !== null && BLOCKS.has(node.nodeName);
+export const isBlock = (node: Node | null): boolean => node !== null && BLOCKS.has(node.nodeName) && !isFigure(node);
 
 /** Lower case with every offset kept: a character whose lower case has another length stays as it is. */
 export function fold(text: string): string {
@@ -120,6 +122,7 @@ export function drawnText(root: Element): DrawnText {
   };
   const visit = (parent: Node): void => {
     for (let node = parent.firstChild; node !== null; node = node.nextSibling) {
+      if (isFigure(node)) continue;
       if (node.nodeType === Node.TEXT_NODE) addText(node as Text);
       else if (node.nodeName === 'BR') breakLine();
       else if (isBlock(node)) {

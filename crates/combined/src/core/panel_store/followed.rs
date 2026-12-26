@@ -137,6 +137,18 @@ impl SpaceState {
         });
     }
 
+    /// Asks for a live file panel's file to be read now, whether or not a change was reported.
+    /// Whether there is such a read to wait for.
+    pub(super) fn read_followed_now(&mut self, out: &mut Out, id: &str) -> bool {
+        let Some(rec) = self.records.get(id).filter(|rec| rec.live_path().is_some()) else {
+            return false;
+        };
+        if !rec.follow.reading {
+            self.read_followed(out, id);
+        }
+        true
+    }
+
     /// The file `path` may have changed.
     pub(super) fn followed_changed(&mut self, path: &FollowedPath, now: Millis) {
         for rec in self.records.values_mut() {

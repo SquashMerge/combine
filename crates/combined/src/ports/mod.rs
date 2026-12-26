@@ -41,7 +41,8 @@ pub use cli_sources::{
     NoCliSources, SourceCatalog, StreamRefusal, StreamSpec, NOT_APPROVED, RUN_MARGIN_MS,
 };
 pub use diagram_check::{
-    DiagramCheck, DiagramCheckError, DiagramFailure, DiagramVerdict, FailureCode,
+    BlockAnswer, BlockCheck, BlockLimits, BlockReply, DiagramCheck, DiagramCheckError,
+    DiagramFailure, DiagramVerdict, FailureCode,
 };
 pub use file_store::{
     valid_store_path, DirListing, EntryKind, FileChange, FileMark, FileStore, ListedEntry,

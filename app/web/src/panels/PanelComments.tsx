@@ -4,11 +4,11 @@ import {
 } from 'react';
 import { flushSync } from 'react-dom';
 import type { DecimalU64 } from '../model/ids';
-import { trimmed } from '../model/passage';
 import type { CardAction } from '../renderers/view/diffComments';
 import { CommentBody } from '../renderers/view/CommentBody';
 import { DiagramDrawing, type PickedPart } from './diagramParts';
 import { MarkdownDrawing } from './drawing';
+import { FIGURE_EVENT } from './figure';
 import { offsetOf, rangeOf } from './findInText';
 import { tint } from './highlights';
 import { focusFallback, ownerOf, Quote } from './RequestThread';
@@ -35,7 +35,7 @@ interface CardPlace {
   top: number;
 }
 
-/** A box around a part of a diagram, which has no text to tint. */
+/** A box around a part of a diagram, or around one that hides text: there is none to tint. */
 interface Outline {
   top: number;
   left: number;
@@ -189,6 +189,12 @@ export function PanelComments({ drawing, scroller, comments }: {
     resized.observe(scroller.current);
     return () => resized.disconnect();
   }, [drawing.root, scroller]);
+  // A layout effect, as a figure can come right after the commit that shows the document.
+  useLayoutEffect(() => {
+    const changed = () => flushSync(() => settle.current());
+    drawing.root.addEventListener(FIGURE_EVENT, changed);
+    return () => drawing.root.removeEventListener(FIGURE_EVENT, changed);
+  }, [drawing.root]);
 
   // A wide table scrolls the whole document sideways. The marks stay at the view's edge.
   useLayoutEffect(() => {
@@ -539,15 +545,15 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
     if (!root.contains(range.startContainer) || drawn === null) return null;
     const past = !root.contains(range.endContainer);
     if (past && !endsWith(layer.current?.parentElement, range)) return null;
-    const [start, end] = trimmed(drawn.text, offsetOf(text, range.startContainer, range.startOffset),
+    const [start, end] = drawing.selected(offsetOf(text, range.startContainer, range.startOffset),
       past ? drawn.text.length : offsetOf(text, range.endContainer, range.endOffset));
     const page = layer.current?.getBoundingClientRect();
     const around = scroller.current;
     if (start >= end || page === undefined || around === null) return null;
-    const [first, last] = [start, end - 1].map((at) => drawing.character(at)?.getBoundingClientRect());
+    const [first, last] = [start, end - 1].map((at) => drawing.boxAt(at));
     // All of it: beside the last cell of a row, another one can go on further down.
     const box = rangeOf(text, start, end).getBoundingClientRect();
-    return first === undefined || last === undefined ? null
+    return first == null || last == null ? null
       : { start, end, aim: aimAt(box, first.left, last.right, page, around, pointer.current) };
   }, [drawing, layer, scroller]);
   const update = useCallback(() => {
@@ -594,6 +600,10 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
     resized.observe(scroller.current);
     return () => resized.disconnect();
   }, [drawing.root, scroller, update]);
+  useLayoutEffect(() => {
+    drawing.root.addEventListener(FIGURE_EVENT, update);
+    return () => drawing.root.removeEventListener(FIGURE_EVENT, update);
+  }, [drawing.root, update]);
 
   // With Shift the user extends the selection, to text that can lie under the button.
   const [extending, setExtending] = useState(false);

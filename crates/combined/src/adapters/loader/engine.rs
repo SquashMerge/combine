@@ -2,8 +2,9 @@
 //! a check, and the loop that serves requests. With loader_isolate.rs, one of the two files that name
 //! the JS engine.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -12,11 +13,13 @@ use rquickjs::convert::Coerced;
 use rquickjs::{Context, Ctx, Error, Exception, FromJs, Function, Object, Runtime, Value};
 use tokio::sync::oneshot;
 
-use super::diagram_check::{DiagramLimits, EngineStats};
+use super::diagram_check::{DiagramLimits, EngineStats, BLOCK_TIME_LIMIT};
 use super::pele::{
     self, Ending, Thrown, ENTRY_POINT, PELE_BUNDLE, PELE_MAX_EDGES, PELE_OUTPUT_LIMIT,
 };
-use crate::ports::{DiagramCheckError, DiagramVerdict};
+use crate::ports::{
+    BlockAnswer, BlockCheck, BlockLimits, DiagramCheckError, DiagramVerdict, FailureCode,
+};
 
 /// How deep JS may recurse before QuickJS throws a `RangeError`.
 pub(super) const JS_STACK_LIMIT: usize = 1024 * 1024;
@@ -28,6 +31,11 @@ pub(super) enum Request {
     Check {
         source: String,
         reply: oneshot::Sender<Result<DiagramVerdict, DiagramCheckError>>,
+    },
+    Block {
+        block: BlockCheck,
+        until: Instant,
+        reply: Sender<Result<BlockAnswer, DiagramCheckError>>,
     },
     Stats {
         reply: oneshot::Sender<Result<EngineStats, DiagramCheckError>>,
@@ -52,7 +60,8 @@ struct EngineState {
 }
 
 /// Runs on the engine thread: builds the warm runtime, reports it on `warmed`, then serves
-/// `requests` in order until the channel closes.
+/// `requests` until the channel closes: in order, but a document's block only when nothing else
+/// waits, so a document with many never keeps a diagram panel waiting for more than one.
 pub(super) fn serve(
     limits: DiagramLimits,
     requests: Receiver<Request>,
@@ -64,8 +73,31 @@ pub(super) fn serve(
         Some(_) => Ok(()),
         None => Err(state.unavailable()),
     });
-    while let Ok(request) = requests.recv() {
+    let mut waiting = VecDeque::new();
+    loop {
+        if waiting.is_empty() {
+            match requests.recv() {
+                Ok(request) => waiting.push_back(request),
+                Err(_) => return,
+            }
+        }
+        waiting.extend(requests.try_iter());
+        let next = waiting
+            .iter()
+            .position(|request| !matches!(request, Request::Block { .. }))
+            .unwrap_or(0);
+        let Some(request) = waiting.remove(next) else {
+            continue;
+        };
         match request {
+            Request::Block {
+                block,
+                until,
+                reply,
+            } => {
+                let _ = reply.send(state.check_block(&block, until));
+                state.rebuild_if_needed();
+            }
             Request::Check { source, reply } => {
                 let _ = reply.send(state.check(&source));
                 state.rebuild_if_needed();
@@ -187,18 +219,18 @@ fn thrown_from<'js>(value: Value<'js>) -> Thrown {
     thrown
 }
 
-fn call_pele<'js>(ctx: &Ctx<'js>, source: &str, limits: &DiagramLimits) -> rquickjs::Result<()> {
+fn call_pele<'js>(
+    ctx: &Ctx<'js>,
+    source: &str,
+    limits: &BlockLimits,
+) -> rquickjs::Result<Object<'js>> {
     let pele: Object = ctx.globals().get("pele")?;
     let entry: Function = pele.get(ENTRY_POINT)?;
     let options = Object::new(ctx.clone())?;
-    options.set(
-        "limit",
-        u32::try_from(limits.max_source_bytes).unwrap_or(u32::MAX),
-    )?;
-    options.set("maxEdges", PELE_MAX_EDGES)?;
-    options.set("outputLimit", PELE_OUTPUT_LIMIT)?;
-    let _: Value = entry.call((source, options))?;
-    Ok(())
+    options.set("limit", limits.source_bytes)?;
+    options.set("maxEdges", limits.edges)?;
+    options.set("outputLimit", limits.svg_chars)?;
+    entry.call((source, options))
 }
 
 impl EngineState {
@@ -236,7 +268,44 @@ impl EngineState {
 
     fn check(&mut self, source: &str) -> Result<DiagramVerdict, DiagramCheckError> {
         let limits = self.limits;
-        self.run_capped(source, |ctx| call_pele(ctx, source, &limits))
+        let panel = BlockLimits {
+            source_bytes: u32::try_from(limits.max_source_bytes).unwrap_or(u32::MAX),
+            edges: PELE_MAX_EDGES,
+            svg_chars: PELE_OUTPUT_LIMIT,
+        };
+        self.run_capped(source, &limits, |ctx| {
+            call_pele(ctx, source, &panel).map(drop)
+        })
+    }
+
+    fn check_block(
+        &mut self,
+        block: &BlockCheck,
+        until: Instant,
+    ) -> Result<BlockAnswer, DiagramCheckError> {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(BlockAnswer::Unfinished);
+        }
+        let limits = DiagramLimits {
+            time_limit: self.limits.time_limit.min(BLOCK_TIME_LIMIT).min(left),
+            ..self.limits
+        };
+        let mut svg_chars = 0;
+        let verdict = self.run_capped(&block.source, &limits, |ctx| {
+            let drawn = call_pele(ctx, &block.source, &block.limits)?;
+            svg_chars = drawn.get::<_, String>("svg")?.encode_utf16().count();
+            Ok(())
+        })?;
+        Ok(match verdict {
+            DiagramVerdict::Validated | DiagramVerdict::ValidatedParserOnly => {
+                BlockAnswer::Drawn { svg_chars }
+            }
+            DiagramVerdict::Failed(failure) => match failure.code {
+                FailureCode::TimeLimit | FailureCode::MemoryLimit => BlockAnswer::Unfinished,
+                _ => BlockAnswer::Failed(failure),
+            },
+        })
     }
 
     /// Runs `body` under the time and memory caps and classifies how it ended. A runtime that
@@ -244,6 +313,7 @@ impl EngineState {
     fn run_capped(
         &mut self,
         source: &str,
+        limits: &DiagramLimits,
         body: impl FnOnce(&Ctx<'_>) -> rquickjs::Result<()>,
     ) -> Result<DiagramVerdict, DiagramCheckError> {
         self.rebuild_if_needed();
@@ -251,7 +321,7 @@ impl EngineState {
             return Err(self.unavailable());
         };
         engine.interrupted.store(false, Ordering::Relaxed);
-        let allowed = u64::try_from(self.limits.time_limit.as_nanos()).unwrap_or(u64::MAX);
+        let allowed = u64::try_from(limits.time_limit.as_nanos()).unwrap_or(u64::MAX);
         let due = u64::try_from(engine.origin.elapsed().as_nanos())
             .unwrap_or(u64::MAX)
             .saturating_add(allowed)
@@ -268,13 +338,13 @@ impl EngineState {
         engine.deadline.store(0, Ordering::Relaxed);
         let malloc = usize::try_from(engine.rt.memory_usage().malloc_size).unwrap_or(0);
         let thrown = thrown.map(|thrown| Thrown {
-            heap_near_limit: malloc + OOM_MARGIN >= self.limits.memory_limit,
+            heap_near_limit: malloc + OOM_MARGIN >= limits.memory_limit,
             ..thrown
         });
         self.heap_after_last_check = Some(malloc as u64);
         engine.rt.run_gc();
         let interrupted = engine.interrupted.load(Ordering::Relaxed);
-        match pele::classify(thrown.as_ref(), interrupted, &self.limits, source) {
+        match pele::classify(thrown.as_ref(), interrupted, limits, source) {
             Ending::Keep(verdict) => Ok(verdict),
             Ending::Discard(answer) => {
                 self.engine = None;
@@ -302,7 +372,6 @@ mod tests {
 
     use super::super::serial;
     use super::*;
-    use crate::ports::FailureCode;
 
     const TINY_CLASS: &str = "classDiagram\n  class Animal\n  class Dog\n  Animal <|-- Dog\n";
 
@@ -311,6 +380,16 @@ mod tests {
         state.rebuild_if_needed();
         assert!(state.engine.is_some(), "{:?}", state.last_build_error);
         state
+    }
+
+    impl EngineState {
+        fn capped(
+            &mut self,
+            body: impl FnOnce(&Ctx<'_>) -> rquickjs::Result<()>,
+        ) -> Result<DiagramVerdict, DiagramCheckError> {
+            let limits = self.limits;
+            self.run_capped("", &limits, body)
+        }
     }
 
     fn failure(answer: Result<DiagramVerdict, DiagramCheckError>) -> crate::ports::DiagramFailure {
@@ -329,7 +408,7 @@ mod tests {
         });
         for _ in 0..3 {
             let started = Instant::now();
-            let answer = state.run_capped("", |ctx| ctx.eval::<(), _>("(()=>{for(;;){}})()"));
+            let answer = state.capped(|ctx| ctx.eval::<(), _>("(()=>{for(;;){}})()"));
             assert!(started.elapsed() < Duration::from_secs(2));
             let failure = failure(answer);
             assert_eq!(failure.code, FailureCode::TimeLimit);
@@ -349,7 +428,7 @@ mod tests {
         let _serial = serial();
         let mut state = warm(DiagramLimits::default());
         for _ in 0..3 {
-            let answer = state.run_capped("", |ctx| {
+            let answer = state.capped(|ctx| {
                 ctx.eval::<(), _>("(()=>{const a=[];for(;;)a.push(new Array(1e5).fill(0))})()")
             });
             let failure = failure(answer);
@@ -365,13 +444,75 @@ mod tests {
         assert_eq!(state.builds, 4);
     }
 
+    fn block(source: &str) -> BlockCheck {
+        BlockCheck {
+            source: source.to_owned(),
+            limits: BlockLimits {
+                source_bytes: 204_800,
+                edges: 500,
+                svg_chars: 500_000,
+            },
+            within: Duration::from_secs(600),
+        }
+    }
+
+    #[test]
+    fn a_waiting_block_lets_everything_else_go_first() {
+        let _serial = serial();
+        let (requests, inbox) = std::sync::mpsc::channel();
+        let (block_reply, drawn) = std::sync::mpsc::channel();
+        let (stats_reply, mut stats) = oneshot::channel();
+        let until = Instant::now() + Duration::from_secs(600);
+        let block = block(TINY_CLASS);
+        let reply = block_reply;
+        assert!(requests
+            .send(Request::Block {
+                block,
+                until,
+                reply
+            })
+            .is_ok());
+        let reply = stats_reply;
+        assert!(requests.send(Request::Stats { reply }).is_ok());
+        drop(requests);
+        let (warmed, _warmup) = oneshot::channel();
+
+        serve(DiagramLimits::default(), inbox, warmed);
+
+        // The stats came second and saw no check before them.
+        let stats = stats.try_recv().unwrap().unwrap();
+        assert_eq!(stats.heap_after_last_check, None);
+        assert!(matches!(drawn.recv(), Ok(Ok(BlockAnswer::Drawn { .. }))));
+    }
+
+    #[test]
+    fn a_block_out_of_time_is_unfinished() {
+        let _serial = serial();
+        let mut state = warm(DiagramLimits {
+            time_limit: Duration::from_millis(1),
+            ..DiagramLimits::default()
+        });
+        let now = Instant::now();
+        // Too late to start: the runtime isn't touched.
+        assert_eq!(
+            state.check_block(&block(TINY_CLASS), now),
+            Ok(BlockAnswer::Unfinished)
+        );
+        assert!(state.engine.is_some() && state.heap_after_last_check.is_none());
+        let long = format!("flowchart TD\n{}", "a --> b\n".repeat(400));
+        assert_eq!(
+            state.check_block(&block(&long), now + Duration::from_secs(600)),
+            Ok(BlockAnswer::Unfinished)
+        );
+        assert!(state.engine.is_none());
+    }
+
     #[test]
     fn deep_recursion_is_a_limit_and_the_runtime_is_rebuilt() {
         let _serial = serial();
         let mut state = warm(DiagramLimits::default());
-        let answer = state.run_capped("", |ctx| {
-            ctx.eval::<(), _>("function f(n){return n?f(n-1)+1:0};f(1e6)")
-        });
+        let answer =
+            state.capped(|ctx| ctx.eval::<(), _>("function f(n){return n?f(n-1)+1:0};f(1e6)"));
         let failure = failure(answer);
         assert_eq!(failure.code, FailureCode::Limit);
         assert_eq!(
@@ -387,7 +528,7 @@ mod tests {
     fn a_non_pele_throw_is_no_verdict_and_the_runtime_is_rebuilt() {
         let _serial = serial();
         let mut state = warm(DiagramLimits::default());
-        let answer = state.run_capped("", |ctx| ctx.eval::<(), _>("throw new TypeError(\"boom\")"));
+        let answer = state.capped(|ctx| ctx.eval::<(), _>("throw new TypeError(\"boom\")"));
         assert_eq!(
             answer,
             Err(DiagramCheckError::NoVerdict("TypeError: boom".to_owned()))
@@ -401,10 +542,10 @@ mod tests {
     fn a_thrown_null_is_a_memory_limit_and_a_thrown_string_is_not() {
         let _serial = serial();
         let mut state = warm(DiagramLimits::default());
-        let answer = state.run_capped("", |ctx| ctx.eval::<(), _>("throw null"));
+        let answer = state.capped(|ctx| ctx.eval::<(), _>("throw null"));
         assert_eq!(failure(answer).code, FailureCode::MemoryLimit);
         state.rebuild_if_needed();
-        let answer = state.run_capped("", |ctx| ctx.eval::<(), _>("throw \"null\""));
+        let answer = state.capped(|ctx| ctx.eval::<(), _>("throw \"null\""));
         assert_eq!(answer, Err(DiagramCheckError::NoVerdict("null".to_owned())));
     }
 
