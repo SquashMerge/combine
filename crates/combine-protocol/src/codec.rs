@@ -7,16 +7,17 @@ use serde::{Deserialize, Deserializer};
 use crate::client::{
     validate_selection_key, Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel,
     CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, Focus, GetExecutionManifest,
-    GetKind, GetPanel, GetPanelResult, Hello, ImageData, Input, ListFiles, ListTemplates, McpOpen,
-    MutateLayout, OpenFile, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
-    RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting, SendPrompt,
-    SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    GetFileBase, GetKind, GetPanel, GetPanelResult, Hello, ImageData, Input, ListFiles,
+    ListTemplates, McpOpen, MutateLayout, OpenFile, PasteImage, PinPanel, RemoveTerminal,
+    ReopenPanel, ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume,
+    SaveSetting, SendPrompt, SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout,
+    WatchTerminals,
 };
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, EventEmitted, ExecutionManifest, Facts,
-    Files, Gap, ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, PageRequested, Panel,
-    PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested, PanelReopened,
-    PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
+    FileBase, Files, Gap, ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, PageRequested,
+    Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested,
+    PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
     SelectionCleared, SelectionSet, SettingSaved, Spawned, Started, SubscriptionEnded, Templates,
     TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
@@ -254,6 +255,7 @@ impl sealed::Sealed for ClientMessage {
                     "create_and_place" => Self::CreateAndPlace(parse::<CreateAndPlace>(text)?),
                     "open_file" => Self::OpenFile(parse::<OpenFile>(text)?),
                     "list_files" => Self::ListFiles(parse::<ListFiles>(text)?),
+                    "get_file_base" => Self::GetFileBase(parse::<GetFileBase>(text)?),
                     "save_setting" => Self::SaveSetting(parse::<SaveSetting>(text)?),
                     "set_selection" => Self::SetSelection(SetSelection::decode(text)?),
                     "select_detail_row" => {
@@ -386,6 +388,7 @@ impl sealed::Sealed for DaemonMessage {
                     "panel_approved" => Self::PanelApproved(parse::<PanelApproved>(text)?),
                     "panel_created" => Self::PanelCreated(parse::<PanelCreated>(text)?),
                     "files" => Self::Files(parse::<Files>(text)?),
+                    "file_base" => Self::FileBase(parse::<FileBase>(text)?),
                     "setting_saved" => Self::SettingSaved(parse::<SettingSaved>(text)?),
                     "selection_set" => Self::SelectionSet(SelectionSet::decode(text)?),
                     "detail_row_selected" => {

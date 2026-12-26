@@ -40,14 +40,14 @@ mod threads;
 mod tracker;
 
 pub use client::{
-    Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
-    CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, EventPayload, Focus,
-    GetExecutionManifest, GetKind, GetPanel, GetPanelResult, Hello, ImageData, ImageFormat, Input,
-    ListFiles, ListTemplates, McpOpen, MutateLayout, OpenFile, PanelPart, PanelRefreshProvenance,
-    PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage,
-    RequestPanelRefresh, Resize, Resume, SaveSetting, SelectionJson, SelectionReason, SendPrompt,
-    SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
-    MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
+    Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, BasePart, ClientMessage,
+    ClosePanel, CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, EventPayload,
+    Focus, GetExecutionManifest, GetFileBase, GetKind, GetPanel, GetPanelResult, Hello, ImageData,
+    ImageFormat, Input, ListFiles, ListTemplates, McpOpen, MutateLayout, OpenFile, PanelPart,
+    PanelRefreshProvenance, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
+    RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting, SelectionJson,
+    SelectionReason, SendPrompt, SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout,
+    WatchLayout, WatchTerminals, MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
 };
 pub use client::{
     RelatedDetailList, RelatedDetailLocator, RetireDetailModal, SelectDetailRow,
@@ -56,10 +56,10 @@ pub use client::{
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, EventCursor,
-    EventEmitted, ExecutionManifest, Facts, Fidelity, Files, Gap, ImagePasted, Kind,
-    KindDefinition, Layout, Lost, McpOpened, Ownership, PageRefusalCode, PageRequested,
-    PageRequestedOutcome, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-    PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult,
+    EventEmitted, ExecutionManifest, Facts, Fidelity, FileBase, FileBaseResult, Files, Gap,
+    ImagePasted, Kind, KindDefinition, Layout, Lost, McpOpened, Ownership, PageRefusalCode,
+    PageRequested, PageRequestedOutcome, Panel, PanelApproved, PanelClosed, PanelCreated,
+    PanelPinned, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult,
     PanelResultAppend, Panels, PromptOutcome, PromptSent, Resized, Resumed, Resynced,
     SelectionClearReason, SelectionCleared, SelectionRefusalCode, SelectionSet,
     SelectionSetOutcome, SettingSaved, Spawned, Started, SubscriptionEnded, Templates,

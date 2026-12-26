@@ -578,6 +578,13 @@ impl Core {
                 Some(list.request),
                 None,
             ),
+            ClientMessage::GetFileBase(get) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(get.request),
+                None,
+            ),
             ClientMessage::SaveSetting(save) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

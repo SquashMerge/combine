@@ -63,6 +63,7 @@ macro_rules! with_commands {
             panels::create_and_place,
             panels::open_file,
             panels::list_files,
+            panels::get_file_base,
             panels::save_setting,
             panels::set_selection,
             panels::detail_modal_call,

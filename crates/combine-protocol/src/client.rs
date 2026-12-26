@@ -291,6 +291,31 @@ pub struct ListFiles {
     pub space: String,
 }
 
+/// Asks for the text a file panel's file has at the base commit its space compares with
+/// (`git.base`). `known` is a blob the client has: the answer is then `same` if it is still that
+/// one. `from` asks for a later part of a text, and `known` is then ignored. The daemon answers
+/// `file_base` carrying this `request`, or an `error` with `unknown_space`, `unknown_panel` or
+/// `invalid_request` (a space the connection doesn't watch, a panel that is closed or shows no
+/// project file, 4 of these requests unanswered, or a `from` that is no place in the text).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetFileBase {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<BasePart>,
+}
+
+/// Where a part of a text at the base starts: the blob being read and the byte `offset` its last
+/// part gave as `next`. The answer is the first part of the current blob when that is another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasePart {
+    pub blob: String,
+    pub offset: u32,
+}
+
 /// Saves one space setting, compare before replace. `expected` is the value the client showed
 /// for `key`, or `null` when the key was absent: the daemon refuses with `setting_conflict` when
 /// the file holds another. The daemon answers `setting_saved` carrying this `request` once the
@@ -1120,6 +1145,7 @@ pub enum ClientMessage {
     CreateAndPlace(CreateAndPlace),
     OpenFile(OpenFile),
     ListFiles(ListFiles),
+    GetFileBase(GetFileBase),
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
     SelectDetailRow(SelectDetailRow),
@@ -1183,6 +1209,7 @@ impl ClientMessage {
             Self::CreateAndPlace(_) => "create_and_place",
             Self::OpenFile(_) => "open_file",
             Self::ListFiles(_) => "list_files",
+            Self::GetFileBase(_) => "get_file_base",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
             Self::SelectDetailRow(_) | Self::SelectRelatedDetail(_) => "select_detail_row",

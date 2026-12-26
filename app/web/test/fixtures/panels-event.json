@@ -482,6 +482,15 @@
     ],
     "truncated": true
   },
+  "fileBase": {
+    "kind": "file_base", "hostId": "host-1", "request": "21", "base": "origin/main",
+    "commit": "9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c",
+    "result": { "type": "text", "blob": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f", "part": "# Plan\n", "next": 7 }
+  },
+  "fileBaseProblem": {
+    "kind": "file_base", "hostId": "host-1", "request": "22", "base": null, "commit": null,
+    "result": { "type": "problem", "code": "changes_failed", "message": "This folder isn't in a git repository." }
+  },
   "settingSaved": {
     "kind": "setting_saved",
     "hostId": "host-1",

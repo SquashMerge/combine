@@ -4,16 +4,16 @@
 use std::collections::BTreeMap;
 
 use combine_protocol::{
-    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, FollowedFile,
-    GitOperation, ManifestParam, Panel, PanelError, PanelLifetime, PanelPart, PanelPinned,
-    PanelRefresh, PanelResult, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing,
-    ParamSource, ParamType, PluginAvailability, PluginEntry, PluginPanel, PluginScope, RefreshKind,
-    Renderer, RequestId, ResultAnnouncement, ResultChanges, ResultJson, ResultMark, ScalarValue,
-    SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat,
-    WireMessage, MAX_FRAME_LEN,
+    BasePart, ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, FileBase,
+    FileBaseResult, FollowedFile, GitOperation, ManifestParam, Panel, PanelError, PanelLifetime,
+    PanelPart, PanelPinned, PanelRefresh, PanelResult, PanelState, PanelSummary, PanelTypeListing,
+    Panels, ParamListing, ParamSource, ParamType, PluginAvailability, PluginEntry, PluginPanel,
+    PluginScope, RefreshKind, Renderer, RequestId, ResultAnnouncement, ResultChanges, ResultJson,
+    ResultMark, ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin,
+    SpacePlugins, StringFormat, WireMessage, MAX_FRAME_LEN,
 };
 
-use crate::core::panel_file::panel_reply_len;
+use crate::core::panel_file::{frame_len, panel_reply_len};
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
 use crate::core::params::ParamLevel;
 use crate::core::plugin_listing::{
@@ -28,8 +28,9 @@ use crate::model::{
     cut_json, HostSettings, Lifetime, Operation, PanelBody, ParamFormat, ParamKind, ParamProperty,
     RefreshPolicy, Scope, SpaceId,
 };
+use crate::ports::{BaseVersion, FileBase as FoundBase};
 
-/// Why a `get_panel`'s `from` is refused.
+/// Why the `from` of a `get_panel` or a `get_file_base` is refused.
 pub const PART_REFUSED: &str = "the part doesn't start at a character";
 /// The `error` of a `panels` message for a space whose panels aren't read yet.
 pub const PANELS_LOADING: &str = "the space's panels are loading";
@@ -419,6 +420,55 @@ pub fn panel_part(
         result: None,
         next: u32::try_from(end).ok().filter(|_| end < source.len()),
     })
+}
+
+/// The `file_base` reply for what git found: of a text the part that `from` asks for, cut at a
+/// character so the reply fits one frame. When `from` is of another blob, the first part of this
+/// one. Nothing is kept between parts. The refusal says why `from` is no place in the text.
+pub fn file_base_reply(
+    request: RequestId,
+    found: FoundBase,
+    from: Option<&BasePart>,
+) -> Result<FileBase, &'static str> {
+    let mut reply = FileBase {
+        request,
+        base: None,
+        commit: found.base_commit,
+        result: FileBaseResult::Same,
+    };
+    reply.result = match found.version {
+        BaseVersion::Same => FileBaseResult::Same,
+        BaseVersion::Absent => FileBaseResult::Absent,
+        BaseVersion::Refused(problem) => FileBaseResult::Problem {
+            code: problem.code().to_owned(),
+            message: problem.message(&found.base_name),
+        },
+        BaseVersion::Text { blob, text } => {
+            let start = from
+                .filter(|from| from.blob == blob)
+                .map_or(0, |from| from.offset as usize);
+            let rest = text.get(start..).ok_or(PART_REFUSED)?;
+            let empty = DaemonMessage::FileBase(FileBase {
+                base: Some(found.base_name.clone()),
+                result: FileBaseResult::Text {
+                    blob: blob.clone(),
+                    part: String::new(),
+                    next: Some(u32::MAX),
+                },
+                ..reply.clone()
+            });
+            let envelope = frame_len(&empty);
+            let part = cut_json(rest, (MAX_FRAME_LEN as usize).saturating_sub(envelope));
+            let end = start + part.len();
+            FileBaseResult::Text {
+                blob,
+                part,
+                next: u32::try_from(end).ok().filter(|_| end < text.len()),
+            }
+        }
+    };
+    reply.base = Some(found.base_name);
+    Ok(reply)
 }
 
 /// The `panel_result` for the panel's last good result: its text exactly as the loader returned it,

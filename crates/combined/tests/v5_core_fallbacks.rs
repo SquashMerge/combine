@@ -408,6 +408,16 @@ fn create_open_list_and_save_requests_get_invalid_request_from_core() {
             error(PANEL, 43),
         ),
         (
+            wire::ClientMessage::GetFileBase(wire::GetFileBase {
+                request: wire::RequestId(45),
+                space: "/work/repo".to_string(),
+                panel: "plan".to_string(),
+                known: None,
+                from: None,
+            }),
+            error(PANEL, 45),
+        ),
+        (
             wire::ClientMessage::ListFiles(wire::ListFiles {
                 request: wire::RequestId(44),
                 space: "/work/repo".to_string(),

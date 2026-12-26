@@ -1,5 +1,6 @@
 //! Local changes panels: the checks of the watched ones, the reads the scheduler asks for, and
-//! the newest read of each, kept for its later pages. Git runs off the server loop.
+//! the newest read of each, kept for its later pages. Git runs off the server loop, one job at a
+//! time with the looks at single files (`file_base.rs`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -7,10 +8,11 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use super::file_base::{BaseCall, BaseLook};
 use super::Server;
 use crate::core::{
-    ChangeJob, ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, Ended, JobTicket, ReadFate,
-    RecordTypeRegistry, RunTicket, ValidatedScheduledCompletion,
+    BaseTicket, ChangeJob, ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, Ended, JobTicket,
+    ReadFate, RecordTypeRegistry, RunTicket, ValidatedScheduledCompletion,
 };
 use crate::model::{Changes, ChangesError, Fingerprint, Millis, PanelId, SpaceId};
 use crate::ports::{Cancel, LoaderOutput, LoaderRun, LocalChanges, Trace};
@@ -37,6 +39,8 @@ pub(super) enum LocalDone {
     },
     /// A later page, answered from the kept read.
     Page { order: Box<ChangesOrder> },
+    /// A file as the base has it.
+    Base(Box<BaseLook>),
 }
 
 /// The git running for the job `ticket`.
@@ -118,14 +122,19 @@ impl Kept {
 
 /// The server's state for local changes panels.
 pub(super) struct LocalLane {
-    port: Arc<dyn LocalChanges>,
-    jobs: ChangeJobs,
+    pub(super) port: Arc<dyn LocalChanges>,
+    pub(super) jobs: ChangeJobs,
     git: Option<Git>,
     /// The reads the scheduler ordered that haven't ended.
     orders: BTreeMap<RunTicket, Box<ChangesOrder>>,
     kept: BTreeMap<ChangesKey, Kept>,
     next_read: u64,
-    done: mpsc::UnboundedSender<LocalDone>,
+    /// The `get_file_base` requests git hasn't answered.
+    pub(super) bases: BTreeMap<BaseTicket, BaseCall>,
+    pub(super) next_base: u64,
+    /// How the last look at a file of each space failed.
+    pub(super) base_failures: BTreeMap<SpaceId, ChangesError>,
+    pub(super) done: mpsc::UnboundedSender<LocalDone>,
 }
 
 impl LocalLane {
@@ -140,12 +149,15 @@ impl LocalLane {
             orders: BTreeMap::new(),
             kept: BTreeMap::new(),
             next_read: 0,
+            bases: BTreeMap::new(),
+            next_base: 0,
+            base_failures: BTreeMap::new(),
             done,
         }
     }
 
     /// The handle that stops the git of the job `ticket`.
-    fn started(&mut self, ticket: JobTicket, now: Millis) -> Cancel {
+    pub(super) fn started(&mut self, ticket: JobTicket, now: Millis) -> Cancel {
         let cancel = Cancel::default();
         self.git = Some(Git {
             ticket,
@@ -156,7 +168,7 @@ impl LocalLane {
     }
 
     /// The git of the job `ticket` has ended; how long it took.
-    fn ended(&mut self, ticket: JobTicket, now: Millis) -> u64 {
+    pub(super) fn ended(&mut self, ticket: JobTicket, now: Millis) -> u64 {
         self.git
             .take_if(|git| git.ticket == ticket)
             .map_or(0, |git| now.0.saturating_sub(git.started.0))
@@ -186,7 +198,7 @@ impl LocalLane {
 }
 
 /// Git's own error text and the paths are never logged.
-fn log_failure(space: &SpaceId, error: &ChangesError, took_ms: u64) {
+pub(super) fn log_failure(space: &SpaceId, error: &ChangesError, took_ms: u64) {
     match error {
         ChangesError::Failed { command, status } => eprintln!(
             "combined: local changes space={:?} command={command} status={status:?} ms={took_ms}",
@@ -244,6 +256,8 @@ impl Server {
             .jobs
             .asked_behind(self.scheduler.asked_read_waits());
 
+        self.drop_unwanted_bases();
+
         let mut gave_back = false;
         while let Some(job) = self.local.jobs.next(now) {
             match job {
@@ -280,6 +294,7 @@ impl Server {
                         });
                     });
                 }
+                ChangeJob::Base { ticket, base } => self.look_at_base(ticket, base, now),
                 ChangeJob::Abandon { run, fate } => {
                     self.local.orders.remove(&run);
                     self.give_back(run, fate, now);
@@ -367,6 +382,7 @@ impl Server {
                 result,
             } => self.changes_read(ticket, *order, result, now),
             LocalDone::Page { order } => self.changes_page(*order, now),
+            LocalDone::Base(look) => self.base_looked(*look, now),
         }
     }
 

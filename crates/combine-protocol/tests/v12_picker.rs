@@ -156,6 +156,7 @@ fn the_client_has_three_new_requests() {
                     "plugin_management",
                     "open_file",
                     "list_files",
+                    "get_file_base",
                 ]
                 .contains(name)
         })

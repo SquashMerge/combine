@@ -409,7 +409,12 @@ pub fn panel_reply_len(space: &SpaceId, id: &str, renderer: Renderer, source: &s
         result,
         next: None,
     });
-    match reply.encode() {
+    frame_len(&reply)
+}
+
+/// The bytes of `message` in its frame, or past every limit when it can't be encoded.
+pub fn frame_len(message: &DaemonMessage) -> usize {
+    match message.encode() {
         Ok(frame) => frame.len().saturating_sub(4),
         Err(EncodeError::FrameTooLarge { length, .. }) => length,
         Err(EncodeError::SeqOverflow | EncodeError::Json { .. }) => usize::MAX,

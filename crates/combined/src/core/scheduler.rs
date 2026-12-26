@@ -1918,6 +1918,36 @@ fn not_a_base(value: &Value) -> String {
     format!("{shown} isn't a branch or commit.")
 }
 
+/// What the space compares with: its `git.base`, `None` for the automatic one.
+fn changes_base(settings: SettingsInput<'_>) -> Result<Option<BaseName>, Problem> {
+    let typed = match settings {
+        SettingsInput::Loaded(loaded) => loaded.values.get(BASE_SETTING),
+        _ => None,
+    };
+    let resolution = match resolve_params(&changes_base_schema(), &BTreeMap::new(), settings) {
+        Ok(resolution) => resolution,
+        Err(mut problem) => {
+            if let Some(value) = typed.filter(|_| problem.code == ProblemCode::InvalidParams) {
+                problem.message = not_a_base(value);
+            }
+            return Err(problem);
+        }
+    };
+    let text = resolution
+        .params
+        .iter()
+        .find(|param| param.name == "base")
+        .and_then(|param| param.value.as_str())
+        .unwrap_or_default();
+    BaseName::parse(text).map_err(|NotABase| Problem {
+        code: ProblemCode::InvalidParams,
+        message: not_a_base(&Value::from(text)),
+        param: None,
+        level: Some(ParamLevel::Setting),
+        setting: Some(BASE_SETTING.to_owned()),
+    })
+}
+
 fn evaluate_changes(
     file: &PluginPanelFile,
     settings: SettingsInput<'_>,
@@ -1932,36 +1962,9 @@ fn evaluate_changes(
     ) {
         return stopped(problem);
     }
-    let typed = match settings {
-        SettingsInput::Loaded(loaded) => loaded.values.get(BASE_SETTING),
-        _ => None,
-    };
-    let resolution = match resolve_params(&changes_base_schema(), &BTreeMap::new(), settings) {
-        Ok(resolution) => resolution,
-        Err(mut problem) => {
-            if let Some(value) = typed.filter(|_| problem.code == ProblemCode::InvalidParams) {
-                problem.message = not_a_base(value);
-            }
-            return stopped(problem);
-        }
-    };
-    let text = resolution
-        .params
-        .iter()
-        .find(|param| param.name == "base")
-        .and_then(|param| param.value.as_str())
-        .unwrap_or_default();
-    let base = match BaseName::parse(text) {
+    let base = match changes_base(settings) {
         Ok(base) => base,
-        Err(NotABase) => {
-            return stopped(Problem {
-                code: ProblemCode::InvalidParams,
-                message: not_a_base(&Value::from(text)),
-                param: None,
-                level: Some(ParamLevel::Setting),
-                setting: Some(BASE_SETTING.to_owned()),
-            });
-        }
+        Err(problem) => return stopped(problem),
     };
     let Some(kind) = kinds.built_in(1, "diff") else {
         return stopped(Problem::new(
@@ -1969,7 +1972,7 @@ fn evaluate_changes(
             "the built-in diff kind isn't available".to_owned(),
         ));
     };
-    let digest = changes_digest(text);
+    let digest = changes_digest(base.as_ref().map_or("", BaseName::as_str));
     Evaluation {
         pending: false,
         facts,
@@ -4285,6 +4288,14 @@ impl Scheduler {
                 }
             })
         })
+    }
+
+    /// What the space compares with, or what the user reads when its setting names nothing.
+    pub fn changes_base(&self, space: &SpaceId) -> Result<Option<BaseName>, String> {
+        let Some(sp) = self.spaces.get(space) else {
+            return Ok(None);
+        };
+        changes_base(settings_input(&sp.settings)).map_err(|problem| problem.message)
     }
 
     /// Whether a run is still the one its panel waits for.
