@@ -7,7 +7,7 @@ import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
 import type { HostView, ItemStatus, TerminalSummary } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, spaceKeyId } from '../model/space';
-import { type IdleSince, type TrackerFilter, emptyText, filterTracker } from '../model/tracker';
+import { type IdleSince, type QuestionRow, type TrackerFilter, emptyText, filterTracker } from '../model/tracker';
 import { TrackerList } from './TrackerList';
 import { release } from './trackerHold';
 import { useTrackerView } from './useTrackerView';
@@ -61,6 +61,8 @@ interface TrackerTileProps {
   openUrlPort: OpenUrlPort;
   onShowTerminal: (space: SpaceKey, terminal: TermId) => void;
   onShowSpace: (space: SpaceKey) => void;
+  onShowQuestion: (row: QuestionRow) => void;
+  goneQuestion?: string | null | undefined;
   state: TrackerTileState;
   onState: (change: (state: TrackerTileState) => TrackerTileState) => void;
   idleSince?: IdleSince | undefined;
@@ -68,7 +70,7 @@ interface TrackerTileProps {
 }
 
 export const TrackerTile = memo(function TrackerTile({
-  hosts, space, selected, port, openUrlPort, onShowTerminal, onShowSpace, state, onState, idleSince, now,
+  hosts, space, selected, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, state, onState, idleSince, now,
 }: TrackerTileProps) {
   const id = useId();
   const { filter, folds } = state;
@@ -90,8 +92,8 @@ export const TrackerTile = memo(function TrackerTile({
       className="tracker-tile"
       onClickCapture={(event) => stopSecondHalf(event.currentTarget, event.nativeEvent)}
       onClick={(event) => {
-        // What the line shows takes the tile focus: this tile must not take it back.
-        if (event.target instanceof Element && event.target.closest('button.tracker-line') !== null) event.stopPropagation();
+        // What the line or a question shows takes the tile focus: this tile must not take it back.
+        if (event.target instanceof Element && event.target.closest('button.tracker-line, button.tracker-question') !== null) event.stopPropagation();
       }}
     >
       <div className="tracker-filter">
@@ -118,6 +120,8 @@ export const TrackerTile = memo(function TrackerTile({
           openUrlPort={openUrlPort}
           onShowTerminal={onShowTerminal}
           onShowSpace={onShowSpace}
+          onShowQuestion={onShowQuestion}
+          goneQuestion={goneQuestion}
           openAtFirst={OPEN_IN_TILE}
           folds={folds}
           onFold={(status, open) => onState((current) => ({ ...current, folds: new Map(current.folds).set(status, open) }))}

@@ -495,6 +495,8 @@ interface PendingRail {
   collapsed?: boolean;
 }
 
+const NOT_YET = () => {};
+
 export function App({
   port,
   clientStatePort,
@@ -3055,6 +3057,7 @@ export function App({
     openUrlPort,
     onShowTerminal: openFromTracker,
     onShowSpace: selectSpaceFromRail,
+    onShowQuestion: NOT_YET,
     idleSince: threads?.idleSince,
     now,
   };

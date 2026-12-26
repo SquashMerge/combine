@@ -3,7 +3,7 @@
  * Nothing here draws or acts. An item's title is one safe line; its detail and links are an
  * agent's text, so a link's words are made here, from its address.
  */
-import type { HostView, ItemStatus, SpaceView, TerminalSummary, TrackerItem } from './hosts';
+import type { HostView, ItemStatus, Question, SpaceView, TerminalSummary, TrackerItem } from './hosts';
 import { type HostId, type TermId, compareDecimalU64 } from './ids';
 import { type RequestView, appName, isUnfinished, requestView } from './panelThreads';
 import { agoText } from './records';
@@ -59,13 +59,39 @@ export interface TrackerRow {
   started: StartView | null;
 }
 
+/** A question an agent waits for the user with, on a panel (#503). A press goes to the panel. */
+export interface QuestionRow {
+  key: string;
+  hostId: HostId;
+  question: Question;
+  /** Set while the host isn't connected: the row is dimmed, can't be pressed and doesn't count. */
+  offline: string | null;
+  /** `Question on <panel>`, the space, the host when there are several, the agent and the age. */
+  line: string[];
+}
+
+export type TrackerEntry = TrackerRow | QuestionRow;
+
+export const isQuestion = (entry: TrackerEntry): entry is QuestionRow => 'question' in entry;
+
+export const itemRows = (rows: readonly TrackerEntry[]): TrackerRow[] =>
+  rows.filter((entry): entry is TrackerRow => !isQuestion(entry));
+
+export interface TrackerGroup {
+  status: ItemStatus;
+  label: string;
+  /** Can be more than the rows, as a host sends only so many questions, or fewer, offline. */
+  count: number;
+  rows: TrackerEntry[];
+}
+
 export interface TrackerView {
   /** A line for each host whose newest list couldn't be sent: what shows of it is old. */
   unsent: { hostId: HostId | null; text: string }[];
   /** How many items wait for the user, on the hosts that are there: the Dock counts the same. */
   waiting: number;
   /** Without the empty ones. */
-  groups: { status: ItemStatus; label: string; rows: TrackerRow[] }[];
+  groups: TrackerGroup[];
 }
 
 /** Since when a terminal's agent is idle for this item's Start, as the app saw it; `undefined` if it isn't. */
@@ -99,7 +125,7 @@ const STATE_WORDS = {
 } as const;
 
 /** The item's agent in words, and whether it is there to be told something. */
-function ownerView(listed: Listed, { owner }: TrackerItem): { text: string; here: TerminalSummary | null } {
+function ownerView(listed: Listed, { owner }: Pick<TrackerItem, 'owner'>): { text: string; here: TerminalSummary | null } {
   if (owner === null) return { text: 'agent unknown', here: null };
   const name = appName(owner);
   const gone = { text: `${name} is gone`, here: null };
@@ -218,8 +244,31 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
   };
 }
 
+export const questionKey = (hostId: HostId, { space, panel, request }: Question): string =>
+  JSON.stringify([hostId, space, panel, request]);
+
+function questionRow(host: HostView, listed: Listed, hostId: HostId, question: Question, several: boolean, nowMs: number): QuestionRow {
+  const space = listed.spaces.get(question.space)?.name ?? folderName(question.space);
+  return {
+    key: questionKey(hostId, question),
+    hostId,
+    question,
+    offline: actionSessionOf(host) === null ? `${host.name} is offline` : null,
+    line: [
+      `Question on ${question.title ?? question.panel}`,
+      space,
+      ...(several ? [host.name] : []),
+      ownerView(listed, { owner: question.agent }).text,
+      agoText(question.askedMs, nowMs).replace(/ ago$/, ''),
+    ],
+  };
+}
+
+const sinceMs = (entry: TrackerEntry): number => (isQuestion(entry) ? entry.question.askedMs : entry.item.statusMs);
+const groupOf = (entry: TrackerEntry): ItemStatus => (isQuestion(entry) ? 'waiting_on_operator' : entry.item.status);
+
 /**
- * Every host's items in their groups. In a group the one that has had its status longest comes
+ * Every host's items in their groups, with the questions among those waiting for the user. In a group the one that has had its status longest comes
  * first, so a new one goes to the end and no row moves under the pointer.
  */
 export function trackerView(
@@ -228,24 +277,37 @@ export function trackerView(
   idleSince: IdleSince = () => undefined,
 ): TrackerView {
   const several = hosts.length > 1;
-  const rows = hosts.flatMap((host) => {
+  const rows = hosts.flatMap((host): TrackerEntry[] => {
     const { hostId } = host;
     if (hostId === null) return [];
     const items = host.tracker ?? [];
-    if (items.length === 0) return [];
+    const questions = host.questions ?? [];
+    if (items.length === 0 && questions.length === 0) return [];
     const listed = listedOf(host);
     const own = items.map((item) => rowOf(host, listed, hostId, item, several, nowMs, idleSince));
-    return own.sort((a, b) => compareDecimalU64(a.item.id, b.item.id));
+    own.sort((a, b) => compareDecimalU64(a.item.id, b.item.id));
+    return [...own, ...questions.map((question) => questionRow(host, listed, hostId, question, several, nowMs))];
   });
   // The sort is stable: equal times stay in the order of hosts, then of IDs.
-  rows.sort((a, b) => a.item.statusMs - b.item.statusMs);
-  const groups = GROUPS.map((group) => ({ ...group, rows: rows.filter((row) => row.item.status === group.status) }));
+  rows.sort((a, b) => sinceMs(a) - sinceMs(b));
+  const unlisted = hosts.reduce((sum, host) => (actionSessionOf(host) === null ? sum
+    : sum + Math.max(0, (host.questionsTotal ?? 0) - (host.questions?.length ?? 0))), 0);
+  const groups = GROUPS.map((group) => {
+    const own = rows.filter((row) => groupOf(row) === group.status);
+    const more = group.status === 'waiting_on_operator' ? unlisted : 0;
+    return { ...group, count: countOf(own) + more, rows: own };
+  });
+  const waiting = groups.find((group) => group.status === 'waiting_on_operator')!;
   return {
     unsent: hosts.filter((host) => host.trackerUnsent === true).map(unsentText),
-    waiting: rows.filter((row) => row.offline === null && row.item.status === 'waiting_on_operator').length,
+    waiting: waiting.count - waiting.rows.filter((row) => !isQuestion(row) && row.offline !== null).length,
     groups: groups.filter((group) => group.rows.length > 0),
   };
 }
+
+/** The items of an offline host stay in their group's number; its questions don't. */
+const countOf = (rows: readonly TrackerEntry[]): number =>
+  rows.filter((row) => !isQuestion(row) || row.offline === null).length;
 
 const UNSENT = "The newest list couldn't be sent, so this may be old";
 
@@ -266,13 +328,18 @@ export interface TrackerSelection {
 /** The view with only the filter's rows. `waiting` stays: the filter doesn't change what waits. */
 export function filterTracker(view: TrackerView, filter: TrackerFilter, { space, agent }: TrackerSelection): TrackerView {
   if (filter === 'all') return view;
-  const shown = ({ hostId, item: { space: path, owner } }: TrackerRow): boolean => {
+  const shown = (row: TrackerEntry): boolean => {
+    const { hostId } = row;
+    const [path, owner] = isQuestion(row) ? [row.question.space, row.question.agent] : [row.item.space, row.item.owner];
     if (hostId !== space.hostId) return false;
     if (filter === 'space') return path === space.path;
     // A terminal ID of an agent that is gone may be another program's by now.
     return owner !== null && owner.terminal === agent && (owner.presence === 'here' || owner.presence === 'moved');
   };
-  const groups = view.groups.map((group) => ({ ...group, rows: group.rows.filter(shown) }));
+  const groups = view.groups.map((group) => {
+    const rows = group.rows.filter(shown);
+    return { ...group, count: countOf(rows), rows };
+  });
   return {
     ...view,
     unsent: view.unsent.filter(({ hostId }) => hostId === space.hostId),

@@ -9,7 +9,7 @@ import type { ItemStatus } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
 import type { ItemAction } from '../model/terminalActions';
-import type { TrackerRow, TrackerView } from '../model/tracker';
+import { type QuestionRow, type TrackerRow, type TrackerView, isQuestion, itemRows } from '../model/tracker';
 import { TrackerDetail } from '../panels/TrackerDetail';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { type Places, type SectionBefore, hold, placeIn, placesOf, release, reveal, rowRead } from './trackerHold';
@@ -36,6 +36,9 @@ export interface TrackerListProps {
   openUrlPort: OpenUrlPort;
   onShowTerminal: (space: SpaceKey, terminal: TermId) => void;
   onShowSpace: (space: SpaceKey) => void;
+  onShowQuestion: (row: QuestionRow) => void;
+  /** The key of a question pressed whose panel turned out to be gone. */
+  goneQuestion?: string | null | undefined;
   /** The groups shown open until the user folds them; the rail's without it. */
   openAtFirst?: ReadonlySet<ItemStatus>;
   /** The groups the user has opened or closed. */
@@ -100,14 +103,14 @@ const onlySet = (all: ReadonlySet<string>, keys: ReadonlySet<string>): ReadonlyS
 const onlyMap = <T,>(all: ReadonlyMap<string, T>, keys: ReadonlySet<string>): ReadonlyMap<string, T> =>
   [...all.keys()].every((key) => keys.has(key)) ? all : new Map([...all].filter(([key]) => keys.has(key)));
 
-export function TrackerList({ view, all = view, port, openUrlPort, onShowTerminal, onShowSpace, openAtFirst = OPEN_IN_RAIL, folds, onFold, scroller, section, header }: TrackerListProps) {
+export function TrackerList({ view, all = view, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, openAtFirst = OPEN_IN_RAIL, folds, onFold, scroller, section, header }: TrackerListProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
   const list = useRef<HTMLDivElement>(null);
   const calls = useRef(0);
   const newestOf = useRef<ReadonlyMap<string, Newest>>(new Map());
   // What the user opened or pressed goes with its item: an ID may come again for another one.
-  const items = useMemo(() => new Map(all.groups.flatMap(({ rows }) => rows.map((row) => [row.key, row.item] as const))), [all]);
+  const items = useMemo(() => new Map(all.groups.flatMap(({ rows }) => itemRows(rows).map((row) => [row.key, row.item] as const))), [all]);
   const keys = useMemo(() => new Set(items.keys()), [items]);
   const [known, setKnown] = useState(keys);
   if (known !== keys) {
@@ -185,7 +188,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
     const rows = rowsOf(groupOf(element, focus.group));
     const still = rows.find((row) => row.dataset['place'] === focus.row);
     if (still !== undefined) {
-      still.querySelector<HTMLElement>('.tracker-title')?.focus();
+      still.querySelector<HTMLElement>('.tracker-title, .tracker-question')?.focus();
       return;
     }
     const at = focus.rows.indexOf(focus.row ?? '');
@@ -372,19 +375,21 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
       }}
     >
       <BeforeUpdate read={read} after={after} />
-      {view.groups.map(({ status, label, rows }) => (
+      {view.groups.map(({ status, label, count, rows }) => (
         <Group
           key={status}
           status={status}
           label={label}
-          count={rows.length}
+          count={count}
           open={shownOpen(status)}
           onToggle={() => {
             growing.current = status;
             onFold(status, !shownOpen(status));
           }}
         >
-          {rows.map((row) => (
+          {rows.map((row) => (isQuestion(row) ? (
+            <Question key={row.key} row={row} gone={row.key === goneQuestion} onShow={() => onShowQuestion(row)} />
+          ) : (
             <Row
               key={row.key}
               row={row}
@@ -408,7 +413,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
               onBefore={beforeDetail}
               onDrawn={drawn}
             />
-          ))}
+          )))}
         </Group>
       ))}
     </div>
@@ -528,6 +533,33 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
           {item.detail !== null && <TrackerDetail text={item.detail} openUrlPort={linkPort} onBefore={onBefore} onDrawn={detailDrawn} />}
         </div>
       )}
+    </li>
+  );
+}
+
+/** A question an agent waits with (#503): the whole row goes to its panel. */
+function Question({ row, gone, onShow }: { row: QuestionRow; gone: boolean; onShow: () => void }) {
+  const { offline } = row;
+  return (
+    <li className="tracker-row" data-place={row.key} data-dimmed={offline === null ? undefined : 'true'}>
+      <button
+        type="button"
+        className="tracker-question"
+        // aria-disabled, so that the row under the user's key keeps the focus as its host drops.
+        aria-disabled={offline === null ? undefined : 'true'}
+        title={offline ?? undefined}
+        onKeyDown={noRepeat}
+        onClick={() => {
+          if (offline === null) onShow();
+        }}
+      >
+        <span className="tracker-question-text">{row.question.text}</span>
+        <span className="tracker-line">
+          {row.line.slice(0, -1).join(' · ')} <span className="tracker-age">· {row.line.at(-1)}</span>
+        </span>
+        {offline !== null && <span className="visually-hidden">{offline}</span>}
+      </button>
+      {gone && <p className="tracker-error" role="alert">This panel isn't there any more</p>}
     </li>
   );
 }

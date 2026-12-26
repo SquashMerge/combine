@@ -35,7 +35,7 @@ import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, agent, space, terminal } from '../support/snapshots';
-import { AGENT, MINUTE, NOW, OWNER, WIDGETS, item, startOf, trackerHost } from '../support/trackerItems';
+import { AGENT, MINUTE, NOW, OWNER, WIDGETS, item, question, startOf, trackerHost } from '../support/trackerItems';
 
 const QUERY = new URLSearchParams(location.search);
 const LONG = 'Decide whether the retry change goes in before the release, or waits until the loader tests that fail now and then have been split and run twenty times';
@@ -59,6 +59,16 @@ const MANY = [
 ];
 const SCENES: Record<string, { items: TrackerItem[]; patch?: Partial<HostView>; hosts?: boolean; open?: string[]; fail?: string }> = {
   empty: { items: [] },
+  questions: {
+    items: MANY.slice(0, 2),
+    patch: {
+      questions: [
+        question(1, { text: 'Should the retry change go in before the release, or wait for the loader tests?', agent: claude }),
+        question(2, { panel: 'plan', title: null, text: LONG.repeat(2), agent: claude, askedMs: NOW - 3 * MINUTE }),
+      ],
+      questionsTotal: 2,
+    },
+  },
   one: { items: ONE },
   open: { items: ONE, open: [ONE[0]!.title] },
   many: { items: MANY },
@@ -99,7 +109,7 @@ function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false)
         snapshot={{ revision: '1' as never, config: { path: '/cfg/hosts.json', error: null }, hosts }}
         selected={SPACES[0]!.key} port={hostsPort} onSelect={select} onSelectTerminal={none} onToggleAllSpaces={none} onOpenSettings={none}
         tracker={(
-          <TrackerSection hosts={hosts} port={port} openUrlPort={open} onShowTerminal={none} onShowSpace={none} now={() => NOW} />
+          <TrackerSection hosts={hosts} port={port} openUrlPort={open} onShowTerminal={none} onShowSpace={none} onShowQuestion={none} now={() => NOW} />
         )}
       />
     </div>,
@@ -115,7 +125,7 @@ function drawTile(items: TrackerItem[], width: number, height: number, state: Tr
       <div className="tile-body">
         <TrackerTile
           hosts={hosts} space={SPACES[0]!.key} selected={TERMINALS[0]!} port={port} openUrlPort={open}
-          onShowTerminal={none} onShowSpace={none} state={state} onState={(change) => again(change(state))} now={() => NOW}
+          onShowTerminal={none} onShowSpace={none} onShowQuestion={none} state={state} onState={(change) => again(change(state))} now={() => NOW}
         />
       </div>
     </div>,

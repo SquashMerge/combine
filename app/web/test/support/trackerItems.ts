@@ -1,4 +1,4 @@
-import type { HostView, TrackerItem } from '../../src/model/hosts';
+import type { HostView, Question, TrackerItem } from '../../src/model/hosts';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { PanelRequest, PanelThread } from '../../src/model/panelThreads';
 import { HOST_A, agent, host, space, terminal } from './snapshots';
@@ -25,6 +25,21 @@ export function item(id: number, patch: Partial<TrackerItem> = {}): TrackerItem 
     statusMs: NOW - 120 * MINUTE + id,
     doneBy: null,
     start: null,
+    ...patch,
+  };
+}
+
+/** A question of the agent of the first host's space, as old as `item(number)` in its status. */
+export function question(number: number, patch: Partial<Question> = {}): Question {
+  return {
+    space: WIDGETS,
+    panel: 'notes',
+    request: String(number) as DecimalU64,
+    title: 'Release notes',
+    text: `Question ${number}`,
+    askedMs: NOW - 120 * MINUTE + number,
+    agent: OWNER,
+    closed: false,
     ...patch,
   };
 }

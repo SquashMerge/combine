@@ -8,7 +8,7 @@ import { reveal, scrollFor } from '../../src/shell/trackerHold';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { HOST_A, HOST_B, agent, space, terminal } from '../support/snapshots';
-import { AGENT, NOW, OWNER, WIDGETS, codex, item, startOf, trackerHost } from '../support/trackerItems';
+import { AGENT, NOW, OWNER, WIDGETS, codex, item, question, startOf, trackerHost } from '../support/trackerItems';
 
 vi.mock('../../src/shell/trackerHold', async (load) => {
   const real = await load<typeof import('../../src/shell/trackerHold')>();
@@ -22,6 +22,7 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
   const pages = new MemoryOpenUrlPort();
   const showTerminal = vi.fn();
   const showSpace = vi.fn();
+  const showQuestion = vi.fn();
   let idleSince: (() => number | undefined) | undefined;
   const section = (hosts: HostView[], before: ReactNode = null) => (
     <>{before}<TrackerSection
@@ -30,6 +31,7 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
       openUrlPort={pages}
       onShowTerminal={showTerminal}
       onShowSpace={showSpace}
+      onShowQuestion={showQuestion}
       idleSince={idleSince}
       now={() => NOW}
     /></>
@@ -37,7 +39,7 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
   const view = render(section([trackerHost(tracker, patch)]));
   const hosts = (next: HostView[], before?: ReactNode) => view.rerender(section(next, before));
   return {
-    actions, pages, showTerminal, showSpace, hosts,
+    actions, pages, showTerminal, showSpace, showQuestion, hosts,
     push: (next: TrackerItem[], over: Partial<HostView> = {}) => hosts([trackerHost(next, over)]),
     idle: (since: number) => { idleSince = () => since; },
   };
@@ -223,7 +225,7 @@ describe('start says what happens', () => {
       render(
         <TrackerSection
           hosts={[trackerHost([typed])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} idleSince={since} now={Date.now}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} idleSince={since} now={Date.now}
         />,
       );
       expect(row('Item 1').textContent).toContain('Sent to codex');
@@ -436,7 +438,7 @@ describe('the second half of a double click', () => {
         <button type="button" onClick={chosen}>space</button>
         <TrackerSection
           hosts={[trackerHost([item(1)])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} now={() => NOW}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} now={() => NOW}
         />
       </nav>,
     );
@@ -719,7 +721,7 @@ describe('the section keeps its height while the user is in the rail', () => {
         <button type="button">space</button>
         <TrackerSection
           hosts={[trackerHost(items)]} port={port} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} now={() => NOW}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} now={() => NOW}
         />
       </nav>
     );
@@ -843,5 +845,54 @@ describe('the section keeps its height while the user is in the rail', () => {
     expect(height()).toBe('150px');
     click(header());
     expect(height()).toBe('');
+  });
+});
+
+describe('a question an agent waits with (#503)', () => {
+  const asked = (patch: Partial<HostView> = {}) => ({ questions: [question(7)], questionsTotal: 1, ...patch });
+  const rowButton = () => screen.getByRole('button', { name: /^Question 7/ });
+
+  it('is a row among what waits, with its text plain and no button but itself', () => {
+    const { showQuestion } = mount([item(1)], asked({
+      questions: [question(7, { text: 'Ship <b>now</b>, or [wait](https://example.com)?' })],
+    }));
+    const found = screen.getByRole('button', { name: /^Ship <b>now<\/b>/ });
+    expect(found.textContent).toBe('Ship <b>now</b>, or [wait](https://example.com)?Question on Release notes · widgets · codex, idle · 1 h');
+    expect(within(found.closest('li')!).getAllByRole('button')).toEqual([found]);
+    expect(document.querySelector('.tracker-row b, .tracker-row a')).toBeNull();
+    expect(header().textContent).toContain('2 waiting for you');
+    expect(group('Waiting for you').textContent).toContain('(2)');
+    click(found);
+    expect(showQuestion).toHaveBeenCalledTimes(1);
+    expect(showQuestion.mock.calls[0]?.[0].question.request).toBe('7');
+  });
+
+  it('is dimmed with its reason while its host is away, cannot be pressed and does not count', () => {
+    const { showQuestion } = mount([], asked({ connection: DROPPED }));
+    expect(off(rowButton())).toBe(true);
+    expect(rowButton().title).toBe('mini is offline');
+    expect(rowButton().textContent).toContain('mini is offline');
+    expect(rowButton().closest('li')!.dataset['dimmed']).toBe('true');
+    click(rowButton());
+    expect(showQuestion).not.toHaveBeenCalled();
+    expect(header().textContent).not.toContain('waiting for you');
+    expect(group('Waiting for you').textContent).toContain('(0)');
+  });
+
+  it('is said as the number changes, and takes no focus as it arrives or goes', () => {
+    const { push } = mount([item(1)]);
+    push([item(1)], asked());
+    expect(said()).toBe('Tracker: 2 waiting for you');
+    expect(document.activeElement).toBe(document.body);
+    push([item(1)]);
+    expect(said()).toBe('Tracker: 1 waiting for you');
+    expect(screen.queryByRole('button', { name: /^Question 7/ })).toBeNull();
+  });
+
+  it('gives the focus to the header when it was there and is answered', () => {
+    const { push } = mount([item(1)], asked());
+    act(() => rowButton().focus());
+    push([item(1)]);
+    expect(document.activeElement).toBe(header());
   });
 });

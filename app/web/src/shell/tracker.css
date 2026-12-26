@@ -161,6 +161,35 @@
   color: var(--text-muted);
 }
 
+.tracker-question {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  padding: 1px 8px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.tracker-question > span {
+  display: block;
+}
+
+.tracker-question > .tracker-question-text {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 20px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.tracker-question > .tracker-line {
+  padding: 0;
+}
+
 .tracker-unsent {
   margin: 0;
   padding: 4px 8px;
