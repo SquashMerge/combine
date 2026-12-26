@@ -72,6 +72,13 @@ const SCENES: Record<string, { items: TrackerItem[]; patch?: Partial<HostView>; 
   one: { items: ONE },
   open: { items: ONE, open: [ONE[0]!.title] },
   many: { items: MANY },
+  links: {
+    items: [
+      item(1, { title: 'Read the retry plan before I start', owner: claude, links: [...PULL, { panel: { id: 'plan', title: 'Retry plan' } }, { file: 'docs/retry.md' }] }),
+      todo(2, { links: [{ file: `docs/${'a-long-folder/'.repeat(6)}plan.md` }, { panel: { id: 'p', title: LONG } }] }),
+      todo(3, { space: '/src/removed', links: [...PULL, { file: 'docs/plan.md' }] }),
+    ],
+  },
   hosts: { items: MANY.slice(0, 2), hosts: true },
   long: { items: [item(1, { title: LONG, owner: claude, links: [...PULL, { url: `https://${'long-'.repeat(11)}name.example.com/a` }] }), todo(2, { title: 'x'.repeat(120) })] },
   gone: { items: [
@@ -115,7 +122,7 @@ function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false)
         snapshot={{ revision: '1' as never, config: { path: '/cfg/hosts.json', error: null }, hosts }}
         selected={SPACES[0]!.key} port={hostsPort} onSelect={select} onSelectTerminal={none} onToggleAllSpaces={none} onOpenSettings={none}
         tracker={(
-          <TrackerSection hosts={hosts} port={port} openUrlPort={open} onShowTerminal={none} onShowSpace={none} onShowQuestion={none} now={clock} />
+          <TrackerSection hosts={hosts} port={port} openUrlPort={open} onShowTerminal={none} onShowSpace={none} onShowQuestion={none} onShowLink={async () => "The panel \"Retry plan\" isn't there any more"} now={clock} />
         )}
       />
     </div>,
@@ -131,7 +138,7 @@ function drawTile(items: TrackerItem[], width: number, height: number, state: Tr
       <div className="tile-body">
         <TrackerTile
           hosts={hosts} space={SPACES[0]!.key} selected={TERMINALS[0]!} port={port} openUrlPort={open}
-          onShowTerminal={none} onShowSpace={none} onShowQuestion={none} state={state} onState={(change) => again(change(state))} now={() => NOW}
+          onShowTerminal={none} onShowSpace={none} onShowQuestion={none} onShowLink={async () => "The panel \"Retry plan\" isn't there any more"} state={state} onState={(change) => again(change(state))} now={() => NOW}
         />
       </div>
     </div>,

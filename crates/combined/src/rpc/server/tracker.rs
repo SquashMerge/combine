@@ -12,8 +12,8 @@ use combine_protocol::{
 use super::threads::Refusal;
 use super::{ConnState, ConnectionId, Server};
 use crate::core::{
-    other_program, AgentItem, IdSource, ItemCall, TerminalList, Tracker, TrackerCall,
-    TrackerRefusal,
+    other_program, AgentItem, IdSource, ItemCall, PanelApiError, TerminalList, Tracker,
+    TrackerCall, TrackerRefusal,
 };
 use crate::model::{DoneBy, ItemLink, ItemStatus, SpaceId, TermState, ThreadAgent, TrackerItem};
 use crate::ports::{NoTrackerStore, TrackerStore};
@@ -175,12 +175,19 @@ impl Server {
             tracker,
             terminals,
             driver,
+            panels,
             ..
         } = self;
         let item_call = ItemCall {
             space,
             caller: caller.as_ref(),
             owner_here: &|owner| presence(terminals, &instance, space, owner) == Presence::Here,
+            panel: &|id| match panels.get(space, id)? {
+                (view, _) if view.state == wire::PanelState::Removed => {
+                    Err(PanelApiError::Removed { id: view.id })
+                }
+                (view, _) => Ok(view.file.title),
+            },
             now_ms,
         };
         tracker.change(|tracker| run(tracker, driver.core_mut(), item_call))
@@ -339,7 +346,11 @@ fn wire_item(
         links: item
             .links
             .iter()
-            .map(|ItemLink::Url(url)| wire::ItemLink::Url(url.clone()))
+            .map(|link| match link.clone() {
+                ItemLink::Url(url) => wire::ItemLink::Url(url),
+                ItemLink::Panel { id, title } => wire::ItemLink::Panel { id, title },
+                ItemLink::File(path) => wire::ItemLink::File(path),
+            })
             .collect(),
         owner: item
             .owner

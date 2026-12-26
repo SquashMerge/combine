@@ -1149,6 +1149,35 @@ fn respond_refusal(error: &RespondError) -> ToolError {
     ToolError::new(code, refusal.to_string())
 }
 
+/// A link of an item as agents write and read it: `{"url": …}`, `{"panel": "<id>"}` or
+/// `{"file": "docs/plan.md"}`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentLink<T> {
+    Url(T),
+    Panel(T),
+    File(T),
+}
+
+impl<'a> AgentLink<&'a str> {
+    fn of(link: &'a ItemLink) -> Self {
+        match link {
+            ItemLink::Url(url) => AgentLink::Url(url),
+            ItemLink::Panel { id, .. } => AgentLink::Panel(id),
+            ItemLink::File(path) => AgentLink::File(path),
+        }
+    }
+}
+
+fn kept_links(links: Vec<AgentLink<String>>) -> Vec<ItemLink> {
+    let kept = links.into_iter().map(|link| match link {
+        AgentLink::Url(url) => ItemLink::Url(url),
+        AgentLink::Panel(id) => ItemLink::Panel { id, title: None },
+        AgentLink::File(path) => ItemLink::File(path),
+    });
+    kept.collect()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ItemAddArgs {
@@ -1157,7 +1186,7 @@ struct ItemAddArgs {
     #[serde(default, deserialize_with = "present")]
     detail: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    links: Option<Vec<ItemLink>>,
+    links: Option<Vec<AgentLink<String>>>,
     #[serde(default, deserialize_with = "present")]
     key: Option<String>,
 }
@@ -1173,7 +1202,7 @@ struct ItemUpdateArgs {
     #[serde(default, deserialize_with = "present")]
     detail: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
-    links: Option<Vec<ItemLink>>,
+    links: Option<Vec<AgentLink<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -1194,7 +1223,7 @@ struct ItemBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<Option<&'a str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    links: Option<&'a [ItemLink]>,
+    links: Option<Vec<AgentLink<&'a str>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     written_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1212,7 +1241,7 @@ fn item_json(AgentItem { item, mine }: &AgentItem, listed: bool) -> String {
         key: item.key.as_deref(),
         mine: *mine,
         detail: listed.then_some(item.detail.as_deref()),
-        links: listed.then_some(&item.links),
+        links: listed.then(|| item.links.iter().map(AgentLink::of).collect()),
         written_ms: listed.then_some(item.written_ms),
         checked_ms: listed.then_some(item.checked_ms),
         postponed_until_ms: item.postponed_until_ms.filter(|_| listed),
@@ -1230,7 +1259,7 @@ fn tracker_call(tool: Tool, arguments: Option<&RawValue>) -> Result<TrackerCall,
                     title: Some(args.title),
                     status: Some(args.status),
                     detail: args.detail.map(Some),
-                    links: args.links,
+                    links: args.links.map(kept_links),
                 },
             }
         }
@@ -1242,7 +1271,7 @@ fn tracker_call(tool: Tool, arguments: Option<&RawValue>) -> Result<TrackerCall,
                     title: args.title,
                     status: args.status,
                     detail: args.detail,
-                    links: args.links,
+                    links: args.links.map(kept_links),
                 },
             }
         }
@@ -1257,6 +1286,7 @@ fn tracker_refusal(refusal: &TrackerRefusal) -> ToolError {
     let full = |why: &str| ToolError::new("tracker_full", format!("{why}; {TRACKER_FULL_ADVICE}"));
     match refusal {
         TrackerRefusal::Invalid(_) => ToolError::invalid(refusal.to_string()),
+        TrackerRefusal::Panel(error) => ToolError::api(error),
         TrackerRefusal::UnknownItem(_) => ToolError::new("unknown_item", refusal.to_string()),
         TrackerRefusal::ItemDone(_) => ToolError::new("item_done", refusal.to_string()),
         TrackerRefusal::SpaceFull => full("this space has no room for another open item"),

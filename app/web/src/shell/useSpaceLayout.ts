@@ -28,7 +28,7 @@ const NOT_CONNECTED = 'not connected';
 export interface MoveResult {
   /** Runs once the daemon has applied the move, with the tab its destination tile now shows. */
   onApplied?: (shows: MovePlan['shows']) => void;
-  onRefused?: () => void;
+  onRefused?: (why: string | null) => void;
 }
 
 export interface SelectionLifecycle {
@@ -80,7 +80,7 @@ export interface SpaceLayoutView {
    */
   addPanelTo: (panel: string, tile: string, outcome?: IntentOutcome) => void;
   /** Splits the tile to the right and puts the panel in the new tile, as one batch. */
-  openBeside: (tile: string, panel: string) => void;
+  openBeside: (tile: string, panel: string, outcome?: IntentOutcome) => void;
   /**
    * Adds `next` to the tile, then removes `previous`. `outcome.onApplied` runs once the daemon has
    * applied it, and `outcome.onRefused` if it is given up on, discarded on a disconnect, or can't be sent.
@@ -89,7 +89,7 @@ export interface SpaceLayoutView {
   /** Sets the ratio of the split over the tiles; `onRefused` runs if the change is given up on. */
   setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
   /** Brings the tab to the tile, from the tile of its layout tab that holds it, else as a new one. */
-  showPanelIn: (panel: string, tile: string) => void;
+  showPanelIn: (panel: string, tile: string, outcome?: IntentOutcome) => void;
   /**
    * Drops a tab or a tile on a target, as one batch planned against the newest layout received, and
    * returns what the plan came to. A stale or too large plan sends nothing and says why. With no
@@ -607,30 +607,38 @@ export function useSpaceLayout(
   const removePanel = useCallback((panel: string, tile: string) => queue.current?.removePanel(panel, tile), []);
   const addPanelTo = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
     const current = queue.current;
-    if (current === null) outcome.onRefused?.();
+    if (current === null) outcome.onRefused?.(null);
     else current.addPanelTo(panel, tile, outcome);
   }, []);
   const openBeside = useCallback(
-    (tile: string, panel: string) => queue.current?.openBeside(tile, panel),
+    (tile: string, panel: string, outcome: IntentOutcome = {}) => {
+      const current = queue.current;
+      if (current === null) outcome.onRefused?.(null);
+      else current.openBeside(tile, panel, outcome);
+    },
     [],
   );
   const replacePanel = useCallback((previous: string, next: string, tile: string, outcome: IntentOutcome = {}) => {
     const current = queue.current;
-    if (current === null) outcome.onRefused?.();
+    if (current === null) outcome.onRefused?.(null);
     else current.replacePanel(previous, next, tile, outcome);
   }, []);
   const setRatio = useCallback(
     (leaves: string[], ratio: number, onRefused?: () => void) => queue.current?.setRatio(leaves, ratio, onRefused),
     [],
   );
-  const showPanelIn = useCallback((panel: string, tile: string) => queue.current?.showPanelIn(panel, tile), []);
+  const showPanelIn = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.showPanelIn(panel, tile, outcome);
+  }, []);
 
   const move = useCallback(
     (source: DragSource, target: DropTarget, outcome: MoveResult = {}): MoveOutcome['kind'] => {
       const current = queue.current;
       const snapshot = heldRef.current?.snapshot;
       if (current === null || snapshot === undefined) {
-        outcome.onRefused?.();
+        outcome.onRefused?.(null);
         return 'none';
       }
       const newTile = current.nextTileId();

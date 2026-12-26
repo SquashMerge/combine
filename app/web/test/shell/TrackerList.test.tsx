@@ -23,6 +23,7 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
   const showTerminal = vi.fn();
   const showSpace = vi.fn();
   const showQuestion = vi.fn();
+  const showLink = vi.fn(async (): Promise<string | null> => null);
   let idleSince: (() => number | undefined) | undefined;
   const section = (hosts: HostView[], before: ReactNode = null) => (
     <>{before}<TrackerSection
@@ -32,6 +33,7 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
       onShowTerminal={showTerminal}
       onShowSpace={showSpace}
       onShowQuestion={showQuestion}
+      onShowLink={showLink}
       idleSince={idleSince}
       now={() => NOW}
     /></>
@@ -39,7 +41,7 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
   const view = render(section([trackerHost(tracker, patch)]));
   const hosts = (next: HostView[], before?: ReactNode) => view.rerender(section(next, before));
   return {
-    actions, pages, showTerminal, showSpace, showQuestion, hosts,
+    actions, pages, showTerminal, showSpace, showQuestion, showLink, hosts,
     push: (next: TrackerItem[], over: Partial<HostView> = {}) => hosts([trackerHost(next, over)]),
     idle: (since: number) => { idleSince = () => since; },
   };
@@ -225,7 +227,7 @@ describe('start says what happens', () => {
       render(
         <TrackerSection
           hosts={[trackerHost([typed])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} idleSince={since} now={Date.now}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} onShowLink={vi.fn()} idleSince={since} now={Date.now}
         />,
       );
       expect(row('Item 1').textContent).toContain('Sent to codex');
@@ -307,6 +309,27 @@ describe('only the newest press of a row counts', () => {
     await act(async () => actions.reject('No reply'));
     await act(async () => answers[3]!());
     expect(alert()).toBe('No reply');
+  });
+
+  it('and what a link into a space ended with shows in its row, until one works', async () => {
+    const { showLink } = mount([item(1, { links: [{ file: 'docs/plan.md' }] })]);
+    showLink.mockResolvedValueOnce('This layout is read-only');
+    await act(async () => click(button('Item 1', 'docs/plan.md')));
+    expect(showLink).toHaveBeenCalledWith({ kind: 'file', space: { hostId: HOST_A, path: WIDGETS }, path: 'docs/plan.md' });
+    expect(alert()).toBe('This layout is read-only');
+    await act(async () => click(button('Item 1', 'docs/plan.md')));
+    expect(alert()).toBeUndefined();
+  });
+
+  it('and a link into a space that is offline is off, a web page not', async () => {
+    const { showLink, pages } = mount([item(1, { links: [{ file: 'a.md' }, { url: 'https://a.example/' }] })], { connection: DROPPED, spacesLive: false });
+    const link = button('Item 1', 'a.md: mini is offline');
+    expect(off(link)).toBe(true);
+    click(link);
+    click(button('Item 1', 'a.example'));
+    await settle();
+    expect(showLink).not.toHaveBeenCalled();
+    expect(pages.urls).toEqual(['https://a.example/']);
   });
 
   it('and of two pages', async () => {
@@ -438,7 +461,7 @@ describe('the second half of a double click', () => {
         <button type="button" onClick={chosen}>space</button>
         <TrackerSection
           hosts={[trackerHost([item(1)])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} now={() => NOW}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} onShowLink={vi.fn()} now={() => NOW}
         />
       </nav>,
     );
@@ -721,7 +744,7 @@ describe('the section keeps its height while the user is in the rail', () => {
         <button type="button">space</button>
         <TrackerSection
           hosts={[trackerHost(items)]} port={port} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} now={() => NOW}
+          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} onShowLink={vi.fn()} now={() => NOW}
         />
       </nav>
     );

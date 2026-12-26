@@ -9,7 +9,7 @@ import type { TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
 import { POSTPONE_CHOICES, fieldRange, isPostponed, typedUntil } from '../model/postpone';
 import type { ItemAction } from '../model/terminalActions';
-import { type GroupKey, type QuestionRow, type TrackerRow, type TrackerView, isQuestion, itemRows } from '../model/tracker';
+import { type GroupKey, type ItemLinkView, type PlaceInSpace, type QuestionRow, type TrackerRow, type TrackerView, isQuestion, itemRows } from '../model/tracker';
 import { TrackerDetail } from '../panels/TrackerDetail';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { type Places, type SectionBefore, hold, placeIn, placesOf, release, reveal, rowRead } from './trackerHold';
@@ -39,6 +39,8 @@ export interface TrackerListProps {
   onShowQuestion: (row: QuestionRow) => void;
   /** The key of a question pressed whose panel turned out to be gone. */
   goneQuestion?: string | null | undefined;
+  /** Shows a panel or a file of a space. Resolves to why it couldn't, for the row, or `null`. */
+  onShowLink: (to: PlaceInSpace) => Promise<string | null>;
   /** The groups shown open until the user folds them; the rail's without it. */
   openAtFirst?: ReadonlySet<GroupKey>;
   /** The groups the user has opened or closed. */
@@ -118,7 +120,7 @@ const onlySet = (all: ReadonlySet<string>, keys: ReadonlySet<string>): ReadonlyS
 const onlyMap = <T,>(all: ReadonlyMap<string, T>, keys: ReadonlySet<string>): ReadonlyMap<string, T> =>
   [...all.keys()].every((key) => keys.has(key)) ? all : new Map([...all].filter(([key]) => keys.has(key)));
 
-export function TrackerList({ view, all = view, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, openAtFirst = OPEN_IN_RAIL, now: clock = Date.now, folds, onFold, scroller, section, header }: TrackerListProps) {
+export function TrackerList({ view, all = view, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, onShowLink, openAtFirst = OPEN_IN_RAIL, now: clock = Date.now, folds, onFold, scroller, section, header }: TrackerListProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
   // The row whose times to postpone to are shown, and what is typed for one of its own.
@@ -365,12 +367,13 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
     );
   };
 
-  const openPage = async (row: TrackerRow, address: string): Promise<void> => {
+  const follow = async (row: TrackerRow, to: ItemLinkView['to']): Promise<void> => {
     calls.current += 1;
     const call = calls.current;
     newestOf.current = new Map(newestOf.current).set(row.key, { act: 0, out: false, ...newestOf.current.get(row.key), page: call });
-    const opened = await openUrlPort.openUrl(address);
-    const failed = opened === false ? "Couldn't open the page in the browser." : null;
+    let failed: string | null;
+    if (to.kind !== 'page') failed = await onShowLink(to);
+    else failed = (await openUrlPort.openUrl(to.address)) === false ? "Couldn't open the page in the browser." : null;
     const newest = newestOf.current.get(row.key);
     if (newest?.page !== call || newest.out || newest.act > call) return;
     if (now.current.items.get(row.key)?.statusMs !== row.item.statusMs) return;
@@ -441,7 +444,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
                 growing.current = row.key;
                 setChoosing(next === null ? null : { key: row.key, ...next });
               }}
-              onOpenPage={(address) => openPage(row, address)}
+              onFollow={(to) => follow(row, to)}
               onBefore={beforeDetail}
               onDrawn={drawn}
             />
@@ -483,7 +486,7 @@ interface RowProps {
   onToggle: () => void;
   onShow: () => void;
   onAct: (action: ItemAction, keyed: boolean) => void;
-  onOpenPage: (address: string) => Promise<void>;
+  onFollow: (to: ItemLinkView['to']) => Promise<void>;
   onBefore: () => void;
   onDrawn: (place: string) => void;
   now: () => number;
@@ -497,19 +500,19 @@ interface Choosing {
   refused: string | null;
 }
 
-function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, onDrawn, now, choosing, onChoosing }: RowProps) {
+function Row({ row, open, press, onToggle, onShow, onAct, onFollow, onBefore, onDrawn, now, choosing, onChoosing }: RowProps) {
   const { item, started, actionsOff, offline } = row;
   const id = useId();
   const busy = press?.out === true;
   const terminal = item.owner?.terminal;
   // The newest of what a link in the detail needs, behind a port that stays the same.
-  const page = useRef(onOpenPage);
-  page.current = onOpenPage;
+  const newestFollow = useRef(onFollow);
+  newestFollow.current = onFollow;
   const postponeButton = useRef<HTMLButtonElement>(null);
   const shown = canPostpone(row) ? choosing : null;
   // Only the press that opens the choices moves the focus to them, not a row drawn anew.
   const pressed = useRef(false);
-  const linkPort = useMemo<OpenUrlPort>(() => ({ openUrl: (url) => page.current(url) }), []);
+  const linkPort = useMemo<OpenUrlPort>(() => ({ openUrl: (address) => newestFollow.current({ kind: 'page', address }) }), []);
   const key = row.key;
   const detailDrawn = useCallback(() => onDrawn(key), [key, onDrawn]);
 
@@ -568,8 +571,20 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
         </p>
       )}
       <div className="tracker-buttons">
-        {row.links.map(({ text, address }, index) => (
-          <button key={`${index} ${address}`} type="button" className="tracker-link" title={address} onClick={() => void onOpenPage(address)}>
+        {row.links.map(({ text, title, to, off }, index) => (
+          <button
+            key={`${index} ${title}`}
+            type="button"
+            className="tracker-link"
+            data-leads={to.kind === 'page' ? undefined : 'in'}
+            aria-disabled={off === null ? undefined : 'true'}
+            aria-label={off === null ? undefined : `${text}: ${off}`}
+            title={off ?? title}
+            onKeyDown={to.kind === 'page' ? undefined : noRepeat}
+            onClick={() => {
+              if (off === null) void onFollow(to);
+            }}
+          >
             {text}
           </button>
         ))}

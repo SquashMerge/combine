@@ -2,9 +2,9 @@
 
 use combine_protocol::TermId;
 use combined::core::{
-    decode_items, encode_items, IdSource, ItemCall, ItemFields, Tracker, TrackerRefusal,
-    DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS, OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX,
-    TRACKER_MAX_BYTES,
+    decode_items, encode_items, IdSource, ItemCall, ItemFields, PanelApiError, Tracker,
+    TrackerRefusal, DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS, OPEN_ITEMS_HOST_MAX,
+    OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
 };
 use combined::model::{DoneBy, ItemDone, ItemLink, ItemStatus, SpaceId, ThreadAgent, TrackerItem};
 use ItemStatus::{Blocked, Done, InProgress, Todo, WaitingOnOperator};
@@ -51,6 +51,16 @@ fn url(address: &str) -> ItemLink {
     ItemLink::Url(address.to_owned())
 }
 
+fn panel_title(id: &str) -> Result<Option<String>, PanelApiError> {
+    match id {
+        "plan" => Ok(Some(format!(" The\n\u{202e}plan {}", "x".repeat(300)))),
+        "blank" => Ok(Some("\u{200b}".to_owned())),
+        "bare" => Ok(None),
+        "soon" => Err(PanelApiError::SpaceLoading),
+        _ => Err(PanelApiError::UnknownPanel { id: id.to_owned() }),
+    }
+}
+
 /// A tracker, its IDs and a clock. Calls come from no proven agent unless one is named.
 struct Rig {
     tracker: Tracker,
@@ -81,6 +91,7 @@ impl Rig {
             space,
             caller,
             owner_here: &|_| owner_here,
+            panel: &panel_title,
             now_ms: self.now,
         };
         run(&mut self.tracker, call, &mut self.ids)
@@ -813,4 +824,126 @@ fn the_file_reads_back() {
         let why = decode_items(text.replace(from, to).as_bytes()).unwrap_err();
         assert!(!why.contains("One"), "{why}");
     }
+}
+
+#[test]
+fn links_lead_to_panels_and_markdown_files_of_the_space() {
+    let mut rig = Rig::new();
+    let mut linked = |link: ItemLink| {
+        let given = ItemFields {
+            links: Some(vec![url("https://e.com"), link]),
+            ..fields("t", Todo)
+        };
+        rig.add_in("/p", None, given)
+            .map(|item| item.links[1].clone())
+    };
+    let panel = |id: &str, title: Option<&str>| ItemLink::Panel {
+        id: id.to_owned(),
+        title: title.map(str::to_owned),
+    };
+    let file = |path: &str| ItemLink::File(path.to_owned());
+
+    // The title is the panel's, whatever came with the link.
+    let ItemLink::Panel { id, title } = linked(panel("plan", Some("Mine"))).unwrap() else {
+        panic!("not a panel");
+    };
+    let title = title.unwrap();
+    assert_eq!((id.as_str(), title.len()), ("plan", 200));
+    assert!(title.starts_with("The plan xxx") && title.ends_with('…'));
+    for untitled in ["bare", "blank"] {
+        assert_eq!(
+            linked(panel(untitled, Some("Mine"))),
+            Ok(panel(untitled, None))
+        );
+    }
+    for (id, why) in [
+        ("soon", PanelApiError::SpaceLoading),
+        ("other", PanelApiError::UnknownPanel { id: "other".into() }),
+    ] {
+        assert_eq!(linked(panel(id, None)), Err(TrackerRefusal::Panel(why)));
+    }
+
+    for path in ["docs/plan.md", "./docs/plan.md", "/p/docs/plan.md"] {
+        assert_eq!(linked(file(path)), Ok(file("docs/plan.md")));
+    }
+    let markdown_only =
+        "link 2: only .md and .markdown files can be linked; name another file in the detail";
+    let outside = "link 2: the path leads outside the project";
+    for (path, why) in [
+        ("src/main.rs", markdown_only),
+        ("/p/Makefile", markdown_only),
+        ("../plan.md", outside),
+        ("/q/plan.md", outside),
+        ("/plan.md", outside),
+        (".git/plan.md", "link 2: the path leads into .git"),
+        ("", "link 2: the path isn't valid: it is empty"),
+    ] {
+        assert_eq!(
+            linked(file(path)),
+            Err(TrackerRefusal::Invalid(why.to_owned())),
+            "{path}"
+        );
+    }
+
+    // What can't be an ID is refused before it is looked up, and isn't repeated.
+    for (id, why) in [
+        (
+            "x".repeat(256),
+            "link 2: a panel ID can be at most 255 bytes",
+        ),
+        (String::new(), "link 2: an ID can't be empty"),
+        (
+            "a/b".to_owned(),
+            "link 2: it can't contain / or start with .",
+        ),
+        (
+            "a\nb".to_owned(),
+            "link 2: an ID can't contain control characters",
+        ),
+    ] {
+        assert_eq!(
+            linked(panel(&id, None)),
+            Err(TrackerRefusal::Invalid(why.to_owned()))
+        );
+    }
+
+    // They are kept as they are, and a change that names no links leaves them.
+    linked(panel("plan", None)).unwrap();
+    linked(file("a.md")).unwrap();
+    let kept = decode_items(&encode_items(rig.tracker.items())).unwrap();
+    assert_eq!(kept, rig.tracker.items());
+}
+
+/// An agent that repeats its calls gets the finished item, also once a panel it linked to is gone.
+#[test]
+fn a_finished_item_is_answered_without_a_look_at_its_panels() {
+    let mut rig = Rig::new();
+    let linking = |id: &str, status| ItemFields {
+        links: Some(vec![ItemLink::Panel {
+            id: id.to_owned(),
+            title: None,
+        }]),
+        ..fields("t", status)
+    };
+    let id = rig
+        .add_in("/p", Some("k"), linking("plan", Todo))
+        .unwrap()
+        .id;
+    let gone = PanelApiError::UnknownPanel { id: "gone".into() };
+    let refused = Err(TrackerRefusal::Panel(gone));
+    assert_eq!(
+        rig.add_in("/p", Some("k"), linking("gone", Todo)),
+        refused.clone()
+    );
+    assert_eq!(rig.update(id, linking("gone", Done)), refused);
+
+    let done = rig.finish(id).unwrap();
+    assert_eq!(
+        rig.add_in("/p", Some("k"), linking("gone", Todo)),
+        Ok(done.clone())
+    );
+    assert_eq!(rig.update(id, linking("gone", Done)), Ok(done));
+    // One with a fault of its own is still refused.
+    let broken = rig.add_in("/p", Some("k"), linking("a/b", Todo));
+    assert!(matches!(broken, Err(TrackerRefusal::Invalid(_))));
 }

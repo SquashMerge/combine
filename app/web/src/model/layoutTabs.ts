@@ -1,6 +1,8 @@
 import type { ClientSpaceState } from './clientState';
-import { dictGet, dictWith, emptyDict } from './dict';
-import { type LayoutTab, firstTileId, layoutTiles, tabOfTile, tileHolding } from './layout';
+import { dictGet, dictWith, dictWithout, emptyDict } from './dict';
+import {
+  type LayoutTab, allTiles, firstTileId, layoutTiles, newlyActiveTiles, shownPanel, tabOfTile, tileHolding,
+} from './layout';
 import { ACTIVE_TERMINAL_TAB, TRACKER_TAB, isTerminalTab } from './terminalTabs';
 
 /** The layout tab a space showed last in this run of the app, and the order the tabs were in then. */
@@ -69,6 +71,40 @@ export function withFocusedTile(
   }
   if (panel === undefined || dictGet(next.activeTabs, tile) === panel) return next;
   return { ...next, activeTabs: dictWith(next.activeTabs, tile, panel) };
+}
+
+/** The state with what each of `tiles` shows in `tabs` stored as the user's choice. */
+export function withShownKept(
+  state: ClientSpaceState, tabs: readonly LayoutTab[], tiles: Iterable<string> = allTiles(tabs).keys(),
+): ClientSpaceState {
+  const held = allTiles(tabs);
+  let { activeTabs } = state;
+  for (const id of tiles) {
+    const tile = held.get(id);
+    const chosen = dictGet(activeTabs, id);
+    if (tile === undefined || (chosen !== undefined && tile.panels.includes(chosen))) continue;
+    const shown = shownPanel({ id, ...tile }, emptyDict());
+    if (shown !== null) activeTabs = dictWith(activeTabs, id, shown);
+  }
+  return activeTabs === state.activeTabs ? state : { ...state, activeTabs };
+}
+
+/**
+ * The state as the layout goes from `before` to `next`: a panel the daemon put in front of a tile
+ * replaces the tab the user had chosen there. With `holdBack` it stays behind what the tile shows, and
+ * only a tile left with nothing else shows it.
+ */
+export function withArrivals(
+  state: ClientSpaceState, before: readonly LayoutTab[], next: readonly LayoutTab[], holdBack: boolean,
+): ClientSpaceState {
+  const named = newlyActiveTiles(before, next);
+  const kept = holdBack ? withShownKept(state, before, named) : state;
+  const tiles = allTiles(next);
+  const cleared = named.filter((id) => {
+    const shown = dictGet(kept.activeTabs, id);
+    return shown !== undefined && !(holdBack && tiles.get(id)?.panels.includes(shown) === true);
+  });
+  return cleared.length === 0 ? kept : { ...kept, activeTabs: dictWithout(kept.activeTabs, cleared) };
 }
 
 /**

@@ -60,7 +60,8 @@ interface TileChooserProps {
   tracker?: ChooserOption;
   /** Tracker was chosen, and the focus is out of the dialog: the caller places it and closes the chooser. */
   onTracker?: () => void;
-  onSpawned: (terminal: TermId, instance: string | null) => void;
+  /** `stands`: the tile was in the shown layout tab for as long as the start was out. */
+  onSpawned: (terminal: TermId, instance: string | null, stands: boolean) => void;
   /** The space's terminals for the Herdr step's Existing terminals, from the newest snapshot and layout. */
   existing: readonly ExistingTerminalRow[];
   /**
@@ -286,6 +287,10 @@ export function TileChooser({
   if (shown.enabled) lastRecipient.current = shown;
 
   const busy = starting || sending;
+  // Set for good once the tile left the shown layout tab with a request out: coming back is no choice.
+  const movedOn = useRef(false);
+  if (!busy) movedOn.current = false;
+  else if (left) movedOn.current = true;
   const herdr = herdrOption(spawnPort !== undefined);
   const describe: DescribeOption =
     promptPort === undefined ? { enabled: false, reason: NO_PROMPT_PORT } : shown;
@@ -698,7 +703,7 @@ export function TileChooser({
               setStarting(out);
               setSpawnFailure(error);
             }}
-            onSpawned={onSpawned}
+            onSpawned={(terminal, instance) => onSpawned(terminal, instance, !movedOn.current)}
             existing={existing}
             onPickExisting={onPickExisting}
           />

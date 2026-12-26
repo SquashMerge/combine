@@ -166,6 +166,26 @@ describe('App open file', () => {
     await waitFor(() => expect(picker()).toBeNull());
   });
 
+  it('a_layout_tab_chosen_while_it_waits_stands_after_the_reply', async () => {
+    const { panelPort, layoutPort } = await setup();
+    const tabsWith = (root: LayoutNode, held: string[]) => [
+      { ...oneTab(root)[0]!, id: 'main' },
+      { id: 'other', name: 'Other', root: { type: 'tile', id: 't9', panels: held, active: 'p9' } as LayoutNode },
+    ];
+    act(() => layoutPort.push(HOST_A, { ...newer(twoTiles), tabs: tabsWith(twoTiles, ['p9', 'plan']) }));
+    await openPicker(panelPort);
+    pickPlan();
+    fireEvent.click(screen.getByRole('tab', { name: 'Other' }), { detail: 1 });
+    await waitFor(() => expect(picker()).toBeNull());
+    const focus = document.activeElement;
+    await act(async () => panelPort.opens[0]?.resolve('plan'));
+    act(() => layoutPort.push(HOST_A, { ...newer(twoTiles), layoutRevision: '3' as DecimalU64, tabs: tabsWith(withPlan('t1'), ['p9', 'plan']) }));
+    await act(async () => {});
+    expect(focusedTile()).toBe('t9');
+    expect(tile('t9').getByRole('tab', { selected: true }).getAttribute('data-panel-id')).toBe('p9');
+    expect(document.activeElement).toBe(focus);
+  });
+
   it('a_refused_open_keeps_the_dialog_with_its_message', async () => {
     const { panelPort } = await setup();
     await openPicker(panelPort);

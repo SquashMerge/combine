@@ -72,11 +72,20 @@ pub enum DoneBy {
     User,
 }
 
-/// Where an item leads, written as `{"url": "https://…"}`.
+/// Where an item leads, written as `{"url": "https://…"}`, `{"panel": {"id": …, "title": …}}` or
+/// `{"file": "docs/plan.md"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemLink {
     Url(String),
+    /// A panel of the item's space. The title is as it was when the link was given: a client has
+    /// no panel list of the spaces it doesn't show.
+    Panel {
+        id: String,
+        title: Option<String>,
+    },
+    /// A Markdown file of the space's folder, as a file panel names it.
+    File(String),
 }
 
 /// A stored time no client's date can hold is dropped, so it never hides the item.

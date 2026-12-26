@@ -16,6 +16,8 @@ import { useGlobalShortcut } from './useGlobalShortcut';
 
 interface CommandPaletteProps extends PaletteHandlers {
   snapshot: HostsSnapshot;
+  /** Runs before each chosen entry does. */
+  onChoose?: (action: PaletteAction) => void;
   panels?: PalettePanels | null;
   /** The space Add terminal can open for (selected, host connected), or null. */
   addTerminal?: SpaceKey | null;
@@ -40,6 +42,7 @@ function PaletteDialog({
   terminalActions = null,
   spaceOrders = NO_ORDERS,
   onClose,
+  onChoose,
   ...handlers
 }: PaletteDialogProps) {
   const [query, setQuery] = useState('');
@@ -103,6 +106,7 @@ function PaletteDialog({
         event.preventDefault();
         const entry = results[active];
         if (entry === undefined) return;
+        onChoose?.(entry.action);
         runPaletteAction(entry.action, handlers, 'key');
         onClose();
         return;
@@ -154,6 +158,7 @@ function PaletteDialog({
                 const press = pressed.current;
                 pressed.current = null;
                 const action = press?.option === event.currentTarget ? press.action : entry.action;
+                onChoose?.(action);
                 runPaletteAction(action, handlers, 'pointer');
                 onClose();
               }}

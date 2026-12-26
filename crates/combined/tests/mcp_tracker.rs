@@ -141,6 +141,12 @@ fn ok(wire: &mut McpWire, tool: &str, arguments: Value) -> Value {
     answered.body
 }
 
+/// A call of a panel tool, whose answers name no space.
+fn panel(wire: &mut McpWire, tool: &str, arguments: Value) {
+    let answered = wire.tool(tool, arguments);
+    assert!(!answered.is_error, "{tool}: {}", answered.body);
+}
+
 /// The item a call answers with.
 fn item(wire: &mut McpWire, tool: &str, arguments: Value) -> Value {
     ok(wire, tool, arguments)["item"].clone()
@@ -424,10 +430,21 @@ fn the_schemas_say_what_is_taken() {
     let rig = rig();
     let mut wire = rig.channel(&rig.term);
     let tools = wire.call("tools/list", json!({}))["result"]["tools"].clone();
-    let schema = |name: &str| {
+    // A link has one of three forms, which `Schema` can't say: one schema for each. No value mixes them.
+    let schemas = |name: &str| -> Vec<Schema> {
         let mut tools = tools.as_array().unwrap().iter();
         let tool = tools.find(|tool| tool["name"] == name).unwrap();
-        Schema::from_value(tool["inputSchema"].clone()).unwrap()
+        let whole = tool["inputSchema"].clone();
+        let forms = whole["properties"]["links"]["items"]["anyOf"].clone();
+        let of_form = |form: &Value| {
+            let mut one = whole.clone();
+            one["properties"]["links"]["items"] = form.clone();
+            Schema::from_value(one).unwrap()
+        };
+        match forms.as_array() {
+            Some(forms) => forms.iter().map(of_form).collect(),
+            None => vec![Schema::from_value(whole).unwrap()],
+        }
     };
     let id = add(&mut wire, "To change", "todo");
     let link = json!({"url": "https://example.com"});
@@ -454,6 +471,14 @@ fn the_schemas_say_what_is_taken() {
         json!([{}]),
         json!([{"url": null}]),
         json!([{"url": "https://example.com", "title": "x"}]),
+        json!([{"file": "docs/plan.md"}]),
+        json!([{"file": null}]),
+        json!([{"file": "docs/plan.md", "url": "https://example.com"}]),
+        // Of a panel that isn't there, which is no fault of the form.
+        json!([{"panel": "plan"}]),
+        json!([{"panel": 1}]),
+        json!([{"panel": {"id": "plan", "title": "x"}}]),
+        json!([{"folder": "docs"}]),
         // Last, as it finishes the item.
         json!("done"),
     ];
@@ -468,11 +493,13 @@ fn the_schemas_say_what_is_taken() {
         ("tracker_list", &json!({})),
     ];
     for (tool, whole) in cases {
-        let schema = schema(tool);
+        let schemas = schemas(tool);
         let mut same = |arguments: &Value| {
             let answered = wire.tool(tool, arguments.clone());
             let taken = !answered.is_error || answered.code() != "invalid_arguments";
-            let allowed = schema.validate(arguments).is_ok();
+            let allowed = schemas
+                .iter()
+                .any(|schema| schema.validate(arguments).is_ok());
             assert_eq!(allowed, taken, "{tool} {arguments}: {}", answered.body);
             if tool == "tracker_add" && taken && answered.body["item"]["key"].is_null() {
                 wire.tool(
@@ -680,7 +707,7 @@ fn no_text_in_the_logs() {
         "title": "secret title",
         "status": "todo",
         "detail": "secret detail",
-        "links": [{"url": "https://example.com/secret-link"}],
+        "links": [{"url": "https://example.com/secret-link"}, {"file": "docs/secret.md"}],
         "key": "secret key",
     });
     let id = item(&mut wire, "tracker_add", words.clone())["id"].clone();
@@ -762,4 +789,90 @@ fn a_postponed_item_says_until_when() {
     // The answer of a change doesn't carry it, as it doesn't the other times.
     let changed = item(&mut wire, "tracker_update", json!({"item": id}));
     assert!(changed.get("postponed_until_ms").is_none());
+}
+
+#[test]
+fn links_into_the_space_are_checked() {
+    let rig = rig();
+    let mut wire = rig.channel(&rig.term);
+    let mut window = rig.window();
+    let made = json!({"renderer": "markdown", "content": "# Plan", "id": "plan",
+                      "title": "The plan", "placement": "main"});
+    panel(&mut wire, "create_panel", made);
+    let links =
+        json!([{"panel": "plan"}, {"file": "./docs/plan.md"}, {"url": "https://example.com"}]);
+    let new = json!({"title": "Read the plan", "status": "todo", "links": links});
+    let id = item(&mut wire, "tracker_add", new)["id"].as_u64().unwrap();
+
+    // Agents read what they may write, and the user sees the panel's title.
+    let agents =
+        json!([{"panel": "plan"}, {"file": "docs/plan.md"}, {"url": "https://example.com"}]);
+    assert_eq!(listed(&mut wire)[0]["links"], agents);
+    let shown = window.wait(id, |_| true).links;
+    let plan = combine_protocol::ItemLink::Panel {
+        id: "plan".to_owned(),
+        title: Some("The plan".to_owned()),
+    };
+    let file = combine_protocol::ItemLink::File("docs/plan.md".to_owned());
+    assert_eq!(shown[..2], [plan, file]);
+
+    let mut refused = |link: Value| {
+        let change = json!({"item": id, "links": [link]});
+        let answered = wire.tool("tracker_update", change);
+        let error = &answered.body["error"];
+        (
+            answered.code().to_owned(),
+            error["message"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (code, message) = refused(json!({"panel": "other"}));
+    assert_eq!(code, "unknown_panel", "{message}");
+    // The longest ID there can be fits the answer, and a longer one isn't in it.
+    let longest = "\"".repeat(255);
+    let (code, message) = refused(json!({ "panel": longest }));
+    assert_eq!(code, "unknown_panel");
+    assert!(message.contains(&longest));
+    for longer in [256, 60_000] {
+        let (code, message) = refused(json!({"panel": "\"".repeat(longer)}));
+        assert_eq!(code, "invalid_arguments");
+        assert_eq!(message, "link 1: a panel ID can be at most 255 bytes");
+    }
+    let (code, message) = refused(json!({"file": "src/main.rs"}));
+    assert_eq!(code, "invalid_arguments");
+    assert_eq!(
+        message,
+        "link 1: only .md and .markdown files can be linked; name another file in the detail"
+    );
+    for outside in ["../plan.md", "/etc/plan.md"] {
+        let (code, message) = refused(json!({ "file": outside }));
+        assert_eq!(code, "invalid_arguments");
+        assert_eq!(message, "link 1: the path leads outside the project");
+    }
+
+    // One that goes later stays in the item, and can't be linked anew.
+    panel(&mut wire, "remove_panel", json!({"panel": "plan"}));
+    assert_eq!(listed(&mut wire)[0]["links"], agents);
+    let answered = wire.tool("tracker_update", json!({"item": id, "links": agents}));
+    assert_eq!(answered.code(), "removed", "{}", answered.body);
+    item(
+        &mut wire,
+        "tracker_update",
+        json!({"item": id, "status": "in_progress"}),
+    );
+
+    // Another project's panels aren't this one's.
+    let elsewhere = rig.agent();
+    rig.move_to(&elsewhere, &format!("{}-other", rig.server.space.0));
+    let mut other = rig.channel(&elsewhere);
+    let kept =
+        json!({"renderer": "markdown", "content": "# Kept", "id": "kept", "placement": "main"});
+    panel(&mut wire, "create_panel", kept);
+    let new = json!({"title": "Of the other", "status": "todo", "links": [{"panel": "kept"}]});
+    assert!(["unknown_panel", "space_loading"].contains(&code_of(&mut other, new.clone()).as_str()));
+    assert!(wait_until(ANSWER_WAIT, || code_of(&mut other, new.clone())
+        == "unknown_panel"));
+}
+
+fn code_of(wire: &mut McpWire, new: Value) -> String {
+    code(wire, "tracker_add", new)
 }

@@ -39,7 +39,7 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
       <input aria-label="elsewhere" />
       <TrackerSection
         hosts={[trackerHost(next, over)]} port={actions} openUrlPort={new MemoryOpenUrlPort()}
-        onShowTerminal={nothing} onShowSpace={nothing} onShowQuestion={nothing} now={now}
+        onShowTerminal={nothing} onShowSpace={nothing} onShowQuestion={nothing} onShowLink={async () => null} now={now}
       />
     </>
   );
