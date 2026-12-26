@@ -3211,8 +3211,9 @@ export function App({
                   <>
                     <button type="button" data-testid="space-new" onClick={(event) =>
                       openManagement('new', defaultManagementHost(), event.currentTarget)}>New space…</button>
-                    <button ref={managementTrigger} type="button" data-testid="space-manage" onClick={(event) =>
-                      openManagement('manage', defaultManagementHost(), event.currentTarget)}>Manage spaces…</button>
+                    <button ref={managementTrigger} type="button" data-testid="space-manage"
+                      aria-label="Manage spaces…" title="Manage spaces…" onClick={(event) =>
+                        openManagement('manage', defaultManagementHost(), event.currentTarget)}>Manage…</button>
                   </>
                 )}
                 {pluginManagementPort !== undefined && (
