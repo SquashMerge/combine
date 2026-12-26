@@ -454,7 +454,7 @@ describe('createTauriPanelPort', () => {
     const reply = (id: string, result: Result) => emit({ ...fixture.fileBase, request: id, result });
     const asked = () => invoke.mock.calls.filter(([command]) => command === 'get_file_base').map(([, args]) => args);
     const never = new AbortController().signal;
-    const at = { base: 'origin/main', commit: '9c'.repeat(20) };
+    const at = { path: 'docs/plan.md', base: 'origin/main', commit: '9c'.repeat(20) };
 
     /** Answers each `get_file_base` with the next of `results`. */
     function serve(results: Result[]): void {
@@ -509,6 +509,7 @@ describe('createTauriPanelPort', () => {
         return '22';
       });
       await expect(createTauriPanelPort().fetchFileBase(host, '/work', 'plan', null, never)).resolves.toEqual({
+        path: 'docs/plan.md',
         base: null,
         commit: null,
         version: { type: 'problem', code: 'changes_failed', message: "This folder isn't in a git repository." },

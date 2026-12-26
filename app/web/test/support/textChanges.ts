@@ -55,7 +55,7 @@ export const textOf = (root: Element) => {
 /** Has a mounted file panel show what changed since `before`; `null` turns that off. */
 export function compareWith(port: MemoryPanelPort, before: string | null): void {
   act(() => {
-    if (before !== null) port.autoBase = () => ({ base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'text', blob: before, text: before } });
+    if (before !== null) port.autoBase = () => ({ path: 'docs/plan.md', base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'text', blob: before, text: before } });
     showFileChanges(HOST, '/work', 'p', before !== null);
   });
 }

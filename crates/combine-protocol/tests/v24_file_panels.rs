@@ -164,7 +164,7 @@ fn a_file_at_the_base_is_one_of_four_answers() {
             other => panic!("{result}: {other:?}"),
         }
     }
-    for field in ["request", "base", "commit", "result"] {
+    for field in ["request", "path", "base", "commit", "result"] {
         assert!(decode_daemon(&patched(&base, &format!("/{field}"), None)).is_err());
     }
 }

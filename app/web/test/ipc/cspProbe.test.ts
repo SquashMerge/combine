@@ -185,7 +185,7 @@ describe('withCspProbe', () => {
     const asked = port.fetchFileBase(host, '/work', 'plan', '1f', signal);
     expect(inner.bases).toMatchObject([{ hostId: host, space: '/work', panel: 'plan', known: '1f' }]);
     expect(inner.bases[0]!.signal).toBe(signal);
-    const found: FileBase = { base: 'main', commit: null, version: { type: 'absent' } };
+    const found: FileBase = { path: 'docs/plan.md', base: 'main', commit: null, version: { type: 'absent' } };
     inner.bases[0]!.resolve(found);
     await expect(asked).resolves.toEqual(found);
   });

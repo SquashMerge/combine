@@ -226,11 +226,11 @@ export function createTauriPanelPort(): PanelPort {
       if (left <= 0) throw noReply(FILE_BASE_TIMEOUT_MS);
       const args = { hostId, space, panel, known: from === null ? known : null, from };
       const id: DecimalU64 = await send(GET_FILE_BASE_COMMAND, hostId, args);
-      const { base, commit, result } = await replies.waitFileBase(hostId, id, left);
-      if (result.type !== 'text') return { base, commit, version: result };
+      const { path, base, commit, result } = await replies.waitFileBase(hostId, id, left);
+      if (result.type !== 'text') return { path, base, commit, version: result };
       const at: number = result.blob === from?.blob ? from.offset : 0;
       text = at === 0 ? result.part : text + result.part;
-      if (result.next === null) return { base, commit, version: { type: 'text', blob: result.blob, text } };
+      if (result.next === null) return { path, base, commit, version: { type: 'text', blob: result.blob, text } };
       if (result.next <= at) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
       from = { blob: result.blob, offset: result.next };
     }

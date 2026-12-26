@@ -3510,6 +3510,7 @@ mod tests {
         );
         let found = FileBase {
             request: RequestId(24),
+            path: "docs/plan.md".to_string(),
             base: Some("origin/main".to_string()),
             commit: Some("ab".repeat(20)),
             result: FileBaseResult::Same,

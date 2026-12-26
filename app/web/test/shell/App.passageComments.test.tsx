@@ -286,7 +286,7 @@ describe('comments on a Markdown panel in the window', () => {
 
 it('380, 23: Changes is in the bar of a tile that shows a project file, and is off again for one that was removed', async () => {
   const app = await mount();
-  app.daemon.autoBase = () => ({ base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'text', blob: 'b', text: `Gone.\n\n${TEXT}` } });
+  app.daemon.autoBase = () => ({ path: 'docs/plan.md', base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'text', blob: 'b', text: `Gone.\n\n${TEXT}` } });
   const bar = () => screen.queryByTestId('changes-bar');
   expect(bar()).toBeNull();
   await click(button('Changes'));

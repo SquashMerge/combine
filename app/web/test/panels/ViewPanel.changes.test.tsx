@@ -48,8 +48,8 @@ afterEach(() => {
 
 const lines = (...own: string[]) => [...own, ...Array.from({ length: 20 }, (_, i) => `line ${i + 1}`)].join('\n\n');
 const settings = (base = ''): SettingsListing => ({ state: 'loaded', reason: null, values: new Map([['git.base', base]]) } as unknown as SettingsListing);
-const text = (of: string, base = 'origin/main'): FileBase => ({ base, commit: '9c1185a5c5e9', version: { type: 'text', blob: `blob of ${of}`, text: of } });
-const same: FileBase = { base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'same' } };
+const text = (of: string, base = 'origin/main', path = 'docs/plan.md'): FileBase => ({ path, base, commit: '9c1185a5c5e9', version: { type: 'text', blob: `blob of ${of}`, text: of } });
+const same: FileBase = { path: 'docs/plan.md', base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'same' } };
 
 const pass = async (ms = 0) => {
   for (let i = 0; i < 8; i += 1) await act(() => vi.advanceTimersByTimeAsync(i === 0 ? ms : 0));
@@ -188,8 +188,25 @@ describe('380, 21: only the newest pair', () => {
     await answer(text('zero\n\none\n\ntwo'), 1);
     expect(gone()).toEqual([]);
     expect(port.bases.at(-1)!.known).toBeNull();
-    await answer(text('gone\n\nof the other'));
+    await answer(text('gone\n\nof the other', 'origin/main', 'docs/other.md'));
     expect(gone()).toEqual(['gone']);
+  });
+
+  it('leaves an answer about a file the list doesn’t name yet, and keeps what it has', async () => {
+    const { answer, save, port } = await mount('one\n\ntwo');
+    await turn(true);
+    const other = text('of the other then', 'origin/main', 'docs/other.md');
+    await answer(other);
+    expect([gone(), details()]).toEqual([[], 'Reading…']);
+    await pass(5_000);
+    await answer(text('zero\n\none\n\ntwo'));
+    await pass(5_000);
+    await answer({ ...other, version: { type: 'absent' } });
+    expect([gone(), sentence(), details()]).toEqual([['zero'], null, '9c1185a · 1 change']);
+    await save('of the other now', 'docs/other.md');
+    expect(port.bases.at(-1)!.known).toBeNull();
+    await answer(other);
+    expect(document.querySelector('.combine-markdown')!.textContent).toContain('then');
   });
 
   it('stops asking when the panel closes', async () => {
@@ -240,6 +257,22 @@ describe('380, 22 and 25: asking again', () => {
     expect(asked()).toBe(1);
     await pass(1);
     expect(asked()).toBe(2);
+  });
+
+  it('asks again after 5 s when the host only waited for the settings', async () => {
+    const { answer, asked } = await mount('one\n\ntwo');
+    const unread: FileBase = { path: 'docs/plan.md', base: null, commit: null, version: { type: 'problem', code: 'settings_unread', message: "The space's settings are still being read." } };
+    await turn(true);
+    await pass(5_000);
+    await answer(unread);
+    expect(sentence()).toBe("The space's settings are still being read.");
+    await pass(5_000);
+    expect(asked()).toBe(2);
+    await answer(text('zero\n\none\n\ntwo'));
+    expect([gone(), sentence()]).toEqual([['zero'], null]);
+    await pass(5_000);
+    await answer(unread);
+    expect([gone(), sentence(), details()]).toEqual([['zero'], null, '9c1185a · 1 change']);
   });
 
   it('asks nothing while it is off, for a note, or while the window can’t be seen', async () => {
@@ -377,7 +410,7 @@ describe('380, 26: from change to change', () => {
 
 describe('380: what can’t be marked', () => {
   const problem = (code: string, message: string, over: Partial<FileBase> = {}): FileBase =>
-    ({ base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'problem', code, message }, ...over });
+    ({ path: 'docs/plan.md', base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'problem', code, message }, ...over });
 
   it.each<[string, FileBase, string, string | null, string?]>([
     ['a file the base has not', { ...same, version: { type: 'absent' } }, "This file isn't in origin/main, so there is nothing to compare it with.", '9c1185a'],

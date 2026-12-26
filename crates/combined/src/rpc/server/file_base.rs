@@ -45,10 +45,10 @@ pub(super) struct BaseLook {
 /// Why git isn't asked.
 enum NoLook {
     Refused(ErrorCode, String),
-    /// The space's setting names nothing to compare with.
-    Setting(String),
-    /// The space's settings are being read, so what to compare with isn't known.
-    Unsettled,
+    /// The space's setting names nothing to compare the file with.
+    Setting(FollowedPath, String),
+    /// The space's settings are being read, so what to compare the file with isn't known.
+    Unsettled(FollowedPath),
 }
 
 impl Server {
@@ -69,13 +69,13 @@ impl Server {
     fn place_base(&mut self, mut call: BaseCall, now: Millis) {
         match self.base_target(&call) {
             Ok(_) => self.order_base(call),
-            Err(NoLook::Unsettled) => {
+            Err(NoLook::Unsettled(path)) => {
                 let until = Millis(now.0.saturating_add(SETTINGS_WAIT.0));
                 // Set once, so settings that change again and again can't hold it for good.
                 if *call.settled_by.get_or_insert(until) > now {
                     self.local.unsettled_bases.push(call);
                 } else {
-                    self.answer_unlooked(&call, NoLook::Unsettled);
+                    self.answer_unlooked(&call, NoLook::Unsettled(path));
                 }
             }
             Err(why) => self.answer_unlooked(&call, why),
@@ -128,13 +128,12 @@ impl Server {
             return Err(refused(&why));
         };
         if self.scheduler.settings_reading(&space) {
-            return Err(NoLook::Unsettled);
+            return Err(NoLook::Unsettled(path));
         }
-        let base = self.scheduler.changes_base(&space);
-        Ok(BaseTarget {
-            path,
-            base: base.map_err(NoLook::Setting)?,
-        })
+        match self.scheduler.changes_base(&space) {
+            Ok(base) => Ok(BaseTarget { path, base }),
+            Err(why) => Err(NoLook::Setting(path, why)),
+        }
     }
 
     fn answer_unlooked(&mut self, call: &BaseCall, why: NoLook) {
@@ -142,12 +141,12 @@ impl Server {
             NoLook::Refused(code, message) => {
                 self.refuse_request(call.conn, call.get.request, code, message);
             }
-            NoLook::Setting(message) => {
-                self.answer_base(call, problem(call, None, "invalid_params", message));
+            NoLook::Setting(path, message) => {
+                self.answer_base(call, problem(call, &path, None, "invalid_params", message));
             }
-            NoLook::Unsettled => {
+            NoLook::Unsettled(path) => {
                 let why = "The space's settings are still being read.".to_owned();
-                self.answer_base(call, problem(call, None, "changes_failed", why));
+                self.answer_base(call, problem(call, &path, None, "settings_unread", why));
             }
         }
     }
@@ -231,7 +230,7 @@ impl Server {
         match look.result {
             Ok(found) => {
                 self.local.base_failures.remove(&space);
-                match file_base_reply(request, found, call.get.from.as_ref()) {
+                match file_base_reply(request, &look.target.path, found, call.get.from.as_ref()) {
                     Ok(answer) => self.answer_base(&call, answer),
                     Err(why) => {
                         let why = why.to_owned();
@@ -241,7 +240,13 @@ impl Server {
             }
             Err(error) => {
                 let base = look.target.base.map(|base| base.as_str().to_owned());
-                let answer = problem(&call, base, "changes_failed", error.to_string());
+                let answer = problem(
+                    &call,
+                    &look.target.path,
+                    base,
+                    "changes_failed",
+                    error.to_string(),
+                );
                 self.answer_base(&call, answer);
                 // The app asks again and again, so a failure is logged as it begins.
                 if self.local.base_failures.get(&space) != Some(&error) {
@@ -253,9 +258,16 @@ impl Server {
     }
 }
 
-fn problem(call: &BaseCall, base: Option<String>, code: &str, message: String) -> FileBase {
+fn problem(
+    call: &BaseCall,
+    path: &FollowedPath,
+    base: Option<String>,
+    code: &str,
+    message: String,
+) -> FileBase {
     FileBase {
         request: call.get.request,
+        path: path.as_str().to_owned(),
         base,
         commit: None,
         result: FileBaseResult::Problem {

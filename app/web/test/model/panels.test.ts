@@ -357,7 +357,7 @@ describe('parsePanelsChanged', () => {
   });
 
   it('parses_a_file_at_the_base', () => {
-    const at = { kind: 'file_base', hostId: 'host-1', request: '21', base: 'origin/main', commit: '9c'.repeat(20) };
+    const at = { kind: 'file_base', hostId: 'host-1', request: '21', path: 'docs/plan.md', base: 'origin/main', commit: '9c'.repeat(20) };
     const blob = '1f'.repeat(20);
     expect(parsePanelsChanged(fixture.fileBase)).toEqual({ ...at, result: { type: 'text', blob, part: '# Plan\n', next: 7 } });
     const parse = (result: object) => parsePanelsChanged({ ...fixture.fileBase, result });
