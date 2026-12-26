@@ -153,6 +153,7 @@ import {
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
 import { TrackerSection } from './TrackerSection';
+import { useQuestionPress } from './useQuestionPress';
 import { TRACKER_TILE_STATE, TrackerTile } from './TrackerTile';
 import {
   type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceNotice,
@@ -494,8 +495,6 @@ interface PendingRail {
   move?: { shown: readonly string[]; authoritative: boolean };
   collapsed?: boolean;
 }
-
-const NOT_YET = () => {};
 
 export function App({
   port,
@@ -2728,6 +2727,16 @@ export function App({
     };
   }, [selected, shownLayout, shownLayoutTab, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, hasTracker, terminalTabs]);
 
+  // Counts the records panels the user asked the modal for, so that the queue is made anew.
+  const [modalAsked, setModalAsked] = useState(0);
+  // The newest first-seen is the one the modal shows, once it is free.
+  const askModal = (space: SpaceKey, panel: string) => {
+    const id = spaceKeyId(space);
+    closedWithTab.current.get(id)?.closed.delete(panel);
+    const seen = firstSeen.current.get(id);
+    seen?.set(panel, Math.max(now(), ...seen.values()) + 1);
+    setModalAsked((asked) => asked + 1);
+  };
   const modalQueue = useMemo(() => {
     if (selectedId === null || shownLayout === null) return [];
     let tabMemory = closedWithTab.current.get(selectedId);
@@ -2755,7 +2764,7 @@ export function App({
       }
     }
     return recordsModalQueue(panelList, inLayout, seen);
-  }, [selectedId, shownLayout, layout.panels?.authoritative, panelList, now]);
+  }, [selectedId, shownLayout, layout.panels?.authoritative, panelList, now, modalAsked]);
   // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
   // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
   const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;
@@ -2792,6 +2801,21 @@ export function App({
   if (selected !== null && selectedId !== null && modalPanel !== null && !goneShown) {
     modalHeld.current.set(selectedId, modalPanel);
   }
+  const questionPress = useQuestionPress({
+    selectedRef,
+    endChoices: endTabChoices,
+    selectSpace,
+    threads,
+    live: layout.snapshot === null || shownLayoutTab === null || panelList === null
+      || layout.panels?.connected !== true || !layout.panels.authoritative
+      ? null
+      : { tabs: layout.snapshot.tabs, shown: shownLayoutTab, panels: panelList, readOnly: layout.snapshot.readOnly },
+    focusedTile: restoredTiles?.focusedTile ?? null,
+    modalPanel: modalPanel?.id ?? null,
+    showPanel,
+    reopenPanel,
+    askModal,
+  });
 
   const modalOpen =
     detail !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
@@ -3057,7 +3081,8 @@ export function App({
     openUrlPort,
     onShowTerminal: openFromTracker,
     onShowSpace: selectSpaceFromRail,
-    onShowQuestion: NOT_YET,
+    onShowQuestion: questionPress.press,
+    goneQuestion: questionPress.gone,
     idleSince: threads?.idleSince,
     now,
   };
