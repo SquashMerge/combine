@@ -363,6 +363,8 @@ function parseQuestion(value: unknown): Question {
   };
 }
 
+const parseCount = (value: unknown): number => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : 0);
+
 /** As `parseTracker`: one question that can't be read is left out. */
 function parseQuestions(value: unknown): Question[] {
   if (!Array.isArray(value)) return [];
@@ -389,7 +391,7 @@ function parseHost(value: unknown, what: string): HostView {
     tracker: parseTracker(r['tracker']),
     trackerUnsent: r['trackerUnsent'] === true,
     questions: parseQuestions(r['questions']),
-    questionsTotal: typeof r['questionsTotal'] === 'number' ? r['questionsTotal'] : 0,
+    questionsTotal: parseCount(r['questionsTotal']),
   };
   if (host.hostId === null && host.spaces.length > 0) {
     throw new ModelError(`${what} has spaces but no hostId`);

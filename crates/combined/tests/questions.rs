@@ -1,8 +1,8 @@
 //! Which requests are questions that wait for the user, and the one line each is listed with.
 
 use combined::core::{
-    add_request, finish_send, open_questions, respond, short_line, take_prompt, OpenQuestion,
-    Response, ResponsePhase, SendOutcome,
+    add_request, finish_send, open_questions, question_title, respond, short_line, take_prompt,
+    OpenQuestion, Response, ResponsePhase, SendOutcome,
 };
 use combined::model::{SpaceId, Thread};
 
@@ -47,6 +47,21 @@ fn only_a_request_that_waits_for_the_user_is_a_question() {
             text: "First?".to_owned(),
             asked_ms: 20
         }]
+    );
+}
+
+#[test]
+fn a_title_with_nothing_to_see_is_none() {
+    assert_eq!(
+        question_title("  Release\u{202e}notes "),
+        Some("Release notes".into())
+    );
+    for blank in ["", "   ", "\u{202e}\u{2066}", "\u{200b}\u{feff}\n"] {
+        assert_eq!(question_title(blank), None, "{blank:?}");
+    }
+    assert_eq!(
+        question_title(&"x".repeat(300)).map(|title| title.len()),
+        Some(200)
     );
 }
 

@@ -475,3 +475,12 @@ describe('questions of agents (#503)', () => {
     expect(space.waiting).toBe(101);
   });
 });
+
+it('takes a number of questions that is no count as none', () => {
+  const read = (questionsTotal: unknown) => {
+    const json = JSON.parse(JSON.stringify(loadFixtureSnapshot()));
+    json.hosts[0].questionsTotal = questionsTotal;
+    return parseHostsSnapshot(json).hosts[0]?.questionsTotal;
+  };
+  expect([101, 0, -1, 1.5, 2 ** 53, '3', null].map(read)).toEqual([101, 0, 0, 0, 0, 0, 0]);
+});

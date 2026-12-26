@@ -482,7 +482,7 @@ fn checked(mut fields: ItemFields) -> Result<ItemFields, TrackerRefusal> {
 }
 
 /// Whether the text has a character one can see.
-fn shows(text: &str) -> bool {
+pub(super) fn shows(text: &str) -> bool {
     static SEEN: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"[^\s\p{Cf}\p{Default_Ignorable_Code_Point}\x{2800}]").ok());
     SEEN.as_ref().is_none_or(|seen| seen.is_match(text))

@@ -1173,6 +1173,7 @@ fn fit_agents_room(thread: &mut Thread, keep: &[u64]) -> bool {
 /// The size of the thread without what the agent wrote, counting its drafts only with `drafts`.
 fn user_size(thread: &Thread, drafts: bool) -> usize {
     let mut own = thread.clone();
+    own.title = None;
     if !drafts {
         own.drafts.clear();
     }

@@ -177,7 +177,7 @@ pub use plugins::{
     PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use questions::{
-    open_questions, short_line, OpenQuestion, QUESTIONS_MAX, QUESTION_TEXT_BYTES,
+    open_questions, question_title, short_line, OpenQuestion, QUESTIONS_MAX, QUESTION_TEXT_BYTES,
     QUESTION_TITLE_BYTES,
 };
 pub use records::{

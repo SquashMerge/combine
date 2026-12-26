@@ -1,7 +1,8 @@
 //! The questions that wait for the user: the requests an agent answered with `needs-reply` and the
 //! user hasn't answered (SPEC.md, "Questions").
 
-use crate::model::{ReplyKind, RequestPhase, Thread, ThreadMessage};
+use super::tracker::shows;
+use crate::model::{is_bidi, ReplyKind, RequestPhase, Thread, ThreadMessage};
 
 /// The questions one message carries at most.
 pub const QUESTIONS_MAX: usize = 100;
@@ -43,6 +44,13 @@ pub fn open_questions(thread: &Thread) -> impl Iterator<Item = OpenQuestion> + '
                 asked_ms,
             })
         })
+}
+
+/// A panel's title as it is kept and listed: one line of at most `QUESTION_TITLE_BYTES`, or
+/// `None` when it has nothing one can see.
+pub fn question_title(title: &str) -> Option<String> {
+    let line = short_line(&title.replace(is_bidi, " "), QUESTION_TITLE_BYTES);
+    shows(&line).then_some(line)
 }
 
 /// `text` as one line of at most `max` bytes: each run of white space and control characters is

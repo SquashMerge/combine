@@ -5,7 +5,7 @@ use combine_protocol::{self as wire, DaemonMessage, WireMessage as _};
 
 use super::tracker::{presence, wire_owner};
 use super::{ConnState, Server};
-use crate::core::{open_questions, short_line, QUESTIONS_MAX, QUESTION_TITLE_BYTES};
+use crate::core::{open_questions, question_title, started_item, QUESTIONS_MAX};
 use crate::model::PanelPresence;
 
 /// The questions as the last pass found them.
@@ -49,7 +49,8 @@ fn fitted(total: u64, mut questions: Vec<wire::Question>) -> DaemonMessage {
 
 impl Server {
     /// Lists the questions anew, once in each settle pass. A thread of a hidden panel or of a
-    /// space the terminal list lacks is left out: nobody could answer it.
+    /// space the terminal list lacks is left out: nobody could answer it. So is the thread of a
+    /// Tracker item's Start, which is no panel's.
     pub(super) fn pump_questions(&mut self) {
         let instance = self.backend_instance();
         let mut waiting: Vec<_> = self
@@ -57,6 +58,7 @@ impl Server {
             .all()
             .filter(|(key, thread)| {
                 thread.hidden_ms.is_none()
+                    && started_item(&key.1).is_none()
                     && self.terminals.space_listed(&key.0)
                     && self.panels.presence(&key.0, &key.1) != PanelPresence::Gone
             })
@@ -77,7 +79,7 @@ impl Server {
                     space: space.0.clone(),
                     panel: panel.clone(),
                     request: asked.request,
-                    title: title.map(|title| short_line(&title, QUESTION_TITLE_BYTES)),
+                    title: title.as_deref().and_then(question_title),
                     text: asked.text,
                     asked_ms: asked.asked_ms,
                     agent: thread.agent.as_ref().map(|agent| {
@@ -100,7 +102,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::QUESTION_TEXT_BYTES;
+    use crate::core::{QUESTION_TEXT_BYTES, QUESTION_TITLE_BYTES};
     use combine_protocol::{TermId, MAX_FRAME_LEN};
 
     /// Paths that take twice their length on the wire: what doesn't fit is left out, and counted.
