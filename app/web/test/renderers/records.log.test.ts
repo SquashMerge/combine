@@ -263,6 +263,21 @@ describe('the log, appended to', () => {
     expect([pause.isPaused, scroller.scrollTop]).toEqual([false, end()]);
   });
 
+  it('goes on through a swipe that is mostly sideways, also as it drifts up', async () => {
+    const { pause, scroller, line } = await running();
+    for (const deltaX of [-30, 30]) {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaX, deltaY: -10 }));
+      expect(pause.isPaused).toBe(false);
+      // The scroll the swipe sets off, when a line has just come and the log isn't at its end yet.
+      scroller.scrollTop -= 100;
+      scroller.dispatchEvent(new Event('scroll'));
+      expect(pause.isPaused).toBe(false);
+      line();
+    }
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaX: 10, deltaY: -30 }));
+    expect(pause.isPaused).toBe(true);
+  });
+
   it('has nothing above to scroll to while its lines fit', async () => {
     const { root, pause } = await drawWithPause(2);
     root.querySelector('[role="log"]')!.dispatchEvent(new WheelEvent('wheel', { deltaY: -30 }));

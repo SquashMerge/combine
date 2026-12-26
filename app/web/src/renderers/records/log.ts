@@ -86,9 +86,11 @@ export function drawLog(
     userScrolling = false;
     scrollItself(scroller.scrollHeight);
   };
+  // A swipe along a long line is rarely level: what goes more sideways than up or down isn't a way off the tail.
+  const sideways = (event: Event): boolean => event instanceof WheelEvent && Math.abs(event.deltaX) > Math.abs(event.deltaY);
   for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
-    scroller.addEventListener(type, () => {
-      userScrolling = true;
+    scroller.addEventListener(type, (event) => {
+      if (!sideways(event)) userScrolling = true;
     }, { passive: true });
   }
   const fromEnd = (): number => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
@@ -106,7 +108,7 @@ export function drawLog(
     if (pausedByScroll && pause.isPaused && fromEnd() <= TAIL_SLACK) pause.resume();
   };
   scroller.addEventListener('wheel', (event) => {
-    if (event.ctrlKey) return;
+    if (event.ctrlKey || sideways(event)) return;
     if (event.deltaY < 0) scrollsUp();
     else if (event.deltaY > 0) scrollsDown();
   }, { passive: true });
