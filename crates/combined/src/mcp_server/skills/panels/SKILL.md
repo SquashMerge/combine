@@ -78,7 +78,7 @@ create_panel {"plugin": "combine@1/changes", "placement": "main"}
 
 ## Show recent events
 
-`create_panel` with `plugin` `combine@1/events` makes a built-in Events panel: a log of the latest space events. It runs no loader and needs no approval. Its `params` are `topics`, a string of 1 to 16 topic patterns separated by single spaces, and `keep`, how many events to show (1 to 200, default 50). It re-reads the events when one is admitted. An event that matches while a projection is in flight can leave the view behind until another event is admitted or `refresh_panel` re-projects it. See `skill://combine/space-events/SKILL.md`.
+`create_panel` with `plugin` `combine@1/events` makes a built-in Events panel: a log of the latest space events. It runs no loader and needs no approval. Its `params` are `topics`, a string of 1 to 16 topic patterns separated by single spaces, and `keep`, how many events to show (1 to 200, default 50). It follows new events; one that comes during a read can be missing until the next one or a `refresh_panel`. See `skill://combine/space-events/SKILL.md`.
 
 After the user said where:
 
@@ -167,7 +167,7 @@ Panels from different plugins can follow the selection keys their panel types re
 ## List and remove
 
 - `list_tiles` lists this space's layout tabs in order and the tiles of each, with each tile's ID, place, share of the tab and shown panel, so you can turn the user's answer into a `placement`. It can't tell which tab a user is looking at.
-- `list_panels` lists this space's panels sorted by id. The reply has `count`, `skipped` (folders under `.workspace/panels` that hold no usable panel, with reasons), `truncated` (the first panels by id are listed when they don't all fit one reply) and `dropped` (set when layout changes were dropped because the layout was edited outside Combine).
+- `list_panels` lists this space's panels sorted by id. The reply has `count`, `skipped` (folders there without a usable panel, with reasons), `truncated` (set when they don't all fit one reply) and `dropped` (set when layout changes were dropped because the layout was edited outside Combine).
 - `remove_panel` with `panel` deletes the panel's files, or its scratch data, and takes its tab out of the layout.
 - If the panel's files changed outside Combine since the daemon last read them, nothing is deleted and the call fails with the error code `remove_conflict`, which carries the panel's current id, revision and state. Look at the files or at `panel_status`, then remove it again if you still want to.
 - A removed id answers `removed` until the daemon restarts.
