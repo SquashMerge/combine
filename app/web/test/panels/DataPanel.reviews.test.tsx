@@ -24,8 +24,12 @@ const HANDLE = '@reviews/branch';
 const KIND_HASH = 'b4'.repeat(32);
 const TYPE = 'github@2/branch-review';
 
-const settings = (chosen?: ScalarValue): SettingsListing => ({
-  state: 'loaded', values: new Map(chosen === undefined ? [] : [['git.reviews', chosen]]), reason: null,
+const settings = (chosen?: ScalarValue, base?: string): SettingsListing => ({
+  state: 'loaded', reason: null,
+  values: new Map<string, ScalarValue>([
+    ...(chosen === undefined ? [] : [['git.reviews', chosen] as const]),
+    ...(base === undefined ? [] : [['git.base', base] as const]),
+  ]),
 });
 
 const entry = (name: string, title: string, fills = 'combine@1/branch-review'): PluginEntry => ({
@@ -79,6 +83,9 @@ interface Shown {
   branch: string;
   prefix: string;
   localId: string;
+  /** `git.base`, and the base the result names. */
+  base: string | undefined;
+  compared: string;
 }
 
 function mount(over: Partial<Shown> = {}, truncated = false) {
@@ -88,7 +95,7 @@ function mount(over: Partial<Shown> = {}, truncated = false) {
   const approve = vi.fn();
   let shown: Shown = {
     chosen: TYPE, announced: null, plugins: listed(entry('github', 'Branch reviews')), connected: true,
-    branch: 'topic', prefix: '', localId: '10', ...over,
+    branch: 'topic', prefix: '', localId: '10', base: undefined, compared: 'origin/main', ...over,
   };
   let summary = changesSummary(changesAnnouncement('10'));
   const pageAttempts = {
@@ -97,11 +104,11 @@ function mount(over: Partial<Shown> = {}, truncated = false) {
   } as unknown as PageAttempts;
   const element = () => {
     summary = changesSummary(changesAnnouncement(shown.localId, {
-      branch: shown.branch, ...(shown.prefix === '' ? {} : { prefix: shown.prefix }),
+      branch: shown.branch, base: shown.compared, ...(shown.prefix === '' ? {} : { prefix: shown.prefix }),
     }));
     const props: DataPanelProps = {
       hostId: HOST, space: SPACE, panelId: CHANGES_PANEL, focused: false, session: 1, nativeSession: '7' as DecimalU64,
-      port, pageAttempts, connected: shown.connected, settings: shown.connected ? settings(shown.chosen) : null, storedView: null,
+      port, pageAttempts, connected: shown.connected, settings: shown.connected ? settings(shown.chosen, shown.base) : null, storedView: null,
       now: () => 2_000, openUrlPort: opened, onReviewApprove: approve,
       reviews: { announced: shown.announced, plugins: shown.connected ? shown.plugins : null },
       entry: { kind: 'listed', summary },
@@ -231,6 +238,15 @@ describe('the bar\'s menus and focus', () => {
     button('Review and approve').focus();
     panel.show({ announced: view(null) });
     expect(document.activeElement).toBe(button('Reviews: reading…'));
+  });
+
+  it.each(['Branch reviews (github)', 'Off'])('gives the focus to Reviews when the host goes with it on %s', async (name) => {
+    const panel = await drawn();
+    fireEvent.click(button(/^Reviews:/));
+    screen.getByRole('menuitemradio', { name }).focus();
+    panel.show({ connected: false });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(button(/^Reviews:/));
   });
 
   it('drops the refusal once the setting changes again', async () => {
@@ -382,6 +398,87 @@ describe('the threads follow the view', () => {
     panel.show({ announced: view('40') });
     await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
     expect(card()).toBeTruthy();
+  });
+
+  it('the new branch\'s reviews that come before its changes wait for them', async () => {
+    const panel = await drawn();
+    panel.show({ branch: 'next', localId: '11' });
+    panel.show({ announced: view(null) });
+    panel.show({ announced: view('40') });
+    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
+    // The old branch's changes are still the ones drawn.
+    expect(card()).toBeNull();
+    expect(button('Reviews: reading…')).toBeTruthy();
+    const send = await waitFor(() => {
+      const found = panel.port.resultSends.find(({ resultId }) => resultId === '11');
+      expect(found).toBeDefined();
+      return found!;
+    });
+    await act(async () => send.resolve(changesPage(SPACE, send.resultId, [file(1, 20)])));
+    await waitFor(() => expect(card()).toBeTruthy());
+    expect(button('Reviews: 1 open')).toBeTruthy();
+    expect(panel.sends()).toHaveLength(2);
+  });
+
+  it('a host that is back keeps them until the view has a result, without a blink', async () => {
+    const panel = await drawn();
+    const before = card();
+    panel.show({ connected: false, announced: null });
+    for (const announced of [null, view(null)]) {
+      panel.show({ connected: true, announced });
+      expect(card()).toBe(before);
+      expect(button('Reviews: 1 open')).toBeTruthy();
+    }
+    panel.show({ announced: view('30') });
+    expect(card()).toBe(before);
+    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'), on('b', 'line 8'))]);
+    expect(button('Reviews: 2 open')).toBeTruthy();
+    // From here a new view takes them at once again.
+    panel.show({ announced: view(null) });
+    expect(card()).toBeNull();
+  });
+
+  it.each([
+    ['an unapproved view', view(null, { state: 'untrusted' })],
+    ['a view that failed', view(null, { state: 'failed', error: { code: 'x', message: 'no', line: null, column: null, snippet: null } })],
+  ] as const)('a host that is back with %s takes them', async (_, announced) => {
+    const panel = await drawn();
+    panel.show({ connected: false, announced: null });
+    panel.show({ connected: true, announced });
+    expect(card()).toBeNull();
+  });
+
+  it.each([
+    ['automatic', undefined, 'origin/main', true],
+    ['automatic, with only `HEAD` to compare with', '', 'HEAD', false],
+    ['the last commit', 'HEAD', 'HEAD', false],
+    ['one before it', 'HEAD~1', 'HEAD~1', false],
+    ['the branch\'s own remote', 'origin/topic', 'origin/topic', false],
+    ['a commit', '1a2b3c4', '1a2b3c4', false],
+  ] as const)('where the base is %s, a line added here counts as theirs: %s', async (_, base, compared, counts) => {
+    const panel = mount({ announced: view('20'), base, compared });
+    await panel.local([{ path: 'src/file-1.ts', patch: '@@ -6,3 +6,4 @@\n line 6\n+line 7\n line 8\n line 9\n' }]);
+    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
+    expect(screen.queryByText('Not in these changes') === null).toBe(counts);
+  });
+
+  it('a result drawn when the base turns automatic is still held to the named one', async () => {
+    const added = [{ path: 'src/file-1.ts', patch: '@@ -6,3 +6,4 @@\n line 6\n+line 7\n line 8\n line 9\n' }];
+    const panel = mount({ announced: view('20'), base: 'v1', compared: 'v1' });
+    await panel.local(added);
+    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
+    panel.show({ base: '' });
+    expect(screen.getByText('Not in these changes')).toBeTruthy();
+    panel.show({ connected: false });
+    expect(screen.getByText('Not in these changes')).toBeTruthy();
+    panel.show({ connected: true, localId: '11', compared: 'origin/main' });
+    const send = await waitFor(() => {
+      const found = panel.port.resultSends.find(({ resultId }) => resultId === '11');
+      expect(found).toBeDefined();
+      return found!;
+    });
+    await act(async () => send.resolve(changesPage(SPACE, send.resultId, added)));
+    await waitFor(() => expect(screen.queryByText('Not in these changes')).toBeNull());
   });
 
   it('counts the threads outside the folder, and says when those loaded aren\'t all', async () => {

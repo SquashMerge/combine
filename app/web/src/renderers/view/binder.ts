@@ -416,8 +416,8 @@ export interface BoundThreads {
    * Set by the app, never bound: the threads are another diff's than this one, and `absent` says why
    * a file that is there only for them has no patch.
    */
-  /** `committed`: the local changes are those since the last commit, or since one before it. */
-  local?: { absent?: 'unchanged' | 'unseen'; committed?: boolean };
+  /** `strict`: the local changes' base may already hold what the reviewers saw added. */
+  local?: { absent?: 'unchanged' | 'unseen'; strict?: boolean };
 }
 
 export interface BoundDiff {

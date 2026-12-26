@@ -935,10 +935,22 @@ function DataPanelInstance({
   const chosenReviews = !changesBar ? ''
     : settings === null || settings.state === 'loading' ? null : String(settings.values.get(REVIEWS_SETTING) ?? '');
   const compared = view.content ? drawn?.announcement.changes : undefined;
-  const branch = useBranchReviews(
-    port, hostId, space, reviews?.announced ?? null, connected, chosenReviews,
-    { branch: compared?.branch, prefix: compared?.prefix ?? '', base: compared?.base },
-  );
+  // Only the automatic base surely holds nothing of the pull request. The setting is remembered
+  // while it is unknown, and a result drawn when it turned automatic may still be a named base's.
+  const baseSetting = settings === null || settings.state === 'loading' ? null
+    : String(settings.values.get(CHANGES_BASE_SETTING) ?? '');
+  const [lastBase, setLastBase] = useState<{ value: string | null; outdated: DecimalU64 | undefined }>(
+    { value: null, outdated: undefined });
+  if (baseSetting !== null && lastBase.value !== baseSetting) {
+    const fromNamed = baseSetting === '' && lastBase.value !== null;
+    setLastBase({ value: baseSetting, outdated: fromNamed ? drawn?.resultId : undefined });
+  }
+  const automatic = lastBase.value === '' && (lastBase.outdated === undefined || lastBase.outdated !== drawn?.resultId);
+  const branch = useBranchReviews(port, hostId, space, reviews?.announced ?? null, connected, chosenReviews, {
+    branch: compared?.branch, listedBranch: listed?.changes?.branch, prefix: compared?.prefix ?? '',
+    // The automatic base is `HEAD` where there is nothing else to compare with.
+    strict: !automatic || compared?.base === 'HEAD',
+  });
   // Whether a file that isn't among those drawn is known not to have changed.
   const everyFile = pages?.more !== true && pages?.missing !== true && pages?.truncated !== true
     && drawn?.view?.content.result.page?.truncated !== true;

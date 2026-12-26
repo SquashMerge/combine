@@ -83,12 +83,12 @@ describe('a thread is where its whole quote is, once, on its side', () => {
     expect(listedAs([hers], fixed)).toEqual(['local']);
   });
 
-  it('since the last commit, only a block of unchanged lines is the one they saw', () => {
+  it('with a base that may hold their lines, only a block of unchanged lines is the one they saw', () => {
     const added = '@@ -1,2 +1,4 @@\n one\n+two\n+three\n four\n';
     const hers = on('a', ['three'], { end: 3 }, ['one', 'two']);
-    const since = (committed: boolean) => {
+    const since = (strict: boolean) => {
       const tree = joinReviews(bound(LOCAL, [{ path: 'src/a.ts', patch: added }]),
-        bound(BRANCH, [theirs('src/a.ts', hers)]), true, committed);
+        bound(BRANCH, [theirs('src/a.ts', hers)]), true, strict);
       return placeThreads(tree?.node === 'list' ? tree.items[0]!.item as BoundDiff : null!);
     };
     expect(since(false).placed.map(({ end }) => end)).toEqual([3]);

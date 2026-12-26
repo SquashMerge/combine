@@ -83,16 +83,16 @@ function sideText(node: BoundDiff, side: Side): SideText {
  * stand with it, exactly once and near the pull request's line. Blank and bracket-only lines prove
  * nothing, and in a file that is cut off the same may stand again in what isn't shown.
  *
- * Since the last commit, what the reviewers saw added is committed: a line shown as added is another.
+ * With a base that may already hold what the reviewers saw added, a line shown as added is another.
  */
 function findQuote(
   node: BoundDiff, { side, end: now, was }: BoundThread, text: () => SideText,
 ): { section: number; start: number; end: number } | null {
   const quoted = was?.lines ?? [];
   const before = was?.before ?? [];
-  const committed = node.threads?.local?.committed === true;
+  const strict = node.threads?.local?.strict === true;
   // A line the pull request removed is gone from the last commit too.
-  if (committed && side === 'old' && quoted.some(({ changed }) => changed)) return null;
+  if (strict && side === 'old' && quoted.some(({ changed }) => changed)) return null;
   if (node.truncated === true || quoted.length === 0 || quoted.some(({ cut }) => cut)
     || quoted.every((line) => line.text.trim() === '') || !before.some((line) => /[\p{L}\p{N}]/u.test(line.text))) return null;
   const block = [...before, ...quoted].map((line) => ({ text: bare(line.text), cut: line.cut }));
@@ -107,7 +107,7 @@ function findQuote(
       line.cut ? lines[from + i]!.text.startsWith(line.text) : lines[from + i]!.text === line.text))) continue;
     const [start, end] = [lines[offset]!.n, lines[from + block.length - 1]!.n];
     if (found !== null || start === null || end === null) return null;
-    if (committed && lines.slice(from, from + block.length).some((line) => line.changed)) return null;
+    if (strict && lines.slice(from, from + block.length).some((line) => line.changed)) return null;
     found = { section, start, end };
   }
   return found !== null && Math.abs(found.end - (now ?? was!.end)) <= NEAR ? found : null;
@@ -312,7 +312,7 @@ export function inFolder(reviews: BoundNode | null, prefix: string): { tree: Bou
  * of diffs is left as it is.
  */
 export function joinReviews(
-  tree: BoundNode | null, reviews: BoundNode | null, complete: boolean, committed = false,
+  tree: BoundNode | null, reviews: BoundNode | null, complete: boolean, strict = false,
 ): BoundNode | null {
   const left = threadsByPath(reviews);
   if (left.size === 0 || (tree !== null && tree.node !== 'list' && tree.node !== 'empty')) return tree;
@@ -336,7 +336,7 @@ export function joinReviews(
         ...(before.all === undefined ? {} : { all: before.all }),
       };
     }
-    return threads === undefined ? entry : { ...entry, item: { ...item, threads: { ...threads, local: committed ? { committed } : {} } } };
+    return threads === undefined ? entry : { ...entry, item: { ...item, threads: { ...threads, local: strict ? { strict } : {} } } };
   });
   for (const [path, { threads }] of left) {
     items.push({

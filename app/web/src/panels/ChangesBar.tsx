@@ -248,10 +248,13 @@ export function ChangesBar({
   useEffect(() => {
     if (blocked === null) return;
     if (open === 'menu') close();
-    if (asking !== null) closeAsking();
+    if (asking === null) return;
+    // The plugins' choices go with the host, and one that had the focus has left it on the page.
+    const lost = asking === 'types' && document.activeElement === document.body;
+    closeAsking();
+    if (lost) reviewsButton.current?.focus();
   }, [blocked, open, asking]);
 
-  // Refresh gives way to Retry when a read fails: the focus goes there, not to the page.
   // Review and approve goes once the view is approved: the focus goes to Reviews.
   const lostApprove = useRef(false);
   const approveButton = useCallback((node: HTMLButtonElement | null) => {
@@ -265,6 +268,7 @@ export function ChangesBar({
     lostApprove.current = false;
     reviewsButton.current?.focus();
   });
+  // Refresh gives way to Retry when a read fails: the focus goes there, not to the page.
   const refreshButton = useCallback((node: HTMLButtonElement | null) => {
     if (node === null) return;
     return () => {

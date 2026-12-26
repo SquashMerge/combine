@@ -63,27 +63,31 @@ interface Held extends Read {
   hostId: HostId;
   space: string;
   reference: string;
-  /** Undefined while no local changes are drawn to name it. */
+  /** The one the local changes were last read on when the view was; undefined before a read of them. */
   branch: string | null | undefined;
+  /** The host has been away since: they stay until the new watch has a result or says why not. */
+  away: boolean;
 }
 
 /** The local changes the threads go on; no `branch` while none are drawn. */
 export interface LocalFolder {
   branch: string | null | undefined;
+  /** The branch of the newest read, which may not be drawn yet. The view is run for it. */
+  listedBranch: string | null | undefined;
   prefix: string;
-  /** What they are compared with. */
-  base: string | undefined;
+  /** What they are compared with may already hold what the reviewers saw. */
+  strict: boolean;
 }
 
 /**
  * `chosen` is the view the space names for Reviews, empty while it is off or the panel has no bar,
  * and null while the settings aren't known. Only the threads of that view, this space and the branch
- * checked out are drawn. They stay while the host is away, as the diff does, and go when a read of
- * them fails.
+ * drawn are drawn. They stay while the host is away, as the diff does, and until the view has a new
+ * result once it is back. A read of them that fails takes them.
  */
 export function useBranchReviews(
   port: ReviewsPort, hostId: HostId, space: string, announced: ChangesReviews | null, connected: boolean,
-  chosen: string | null, { branch, prefix, base }: LocalFolder,
+  chosen: string | null, { branch, listedBranch, prefix, strict }: LocalFolder,
 ): {
   join: ((complete: boolean) => (tree: BoundNode | null) => BoundNode | null) | undefined;
   state: ReviewsState | null;
@@ -102,29 +106,34 @@ export function useBranchReviews(
   const off = chosen === '';
   const gone = held !== null && (off || held.hostId !== hostId || held.space !== space
     || (chosen !== null && held.reference !== chosen)
-    || (connected && (resultId === null || failed || unreadable || held.reference !== reference)));
+    || (connected && (failed || unreadable || view?.state === 'untrusted'
+      || (resultId === null && !held.away) || (held.reference !== reference && !(held.away && reference === null)))));
   if (gone) setHeld(null);
-  else if (held !== null && held.branch === undefined && branch !== undefined) setHeld({ ...held, branch });
+  else if (held !== null && !connected && !held.away) setHeld({ ...held, away: true });
+  else if (held !== null && held.branch === undefined && listedBranch !== undefined) {
+    setHeld({ ...held, branch: listedBranch });
+  }
 
-  const checkedOut = useRef(branch);
+  const readOn = useRef(listedBranch);
   useLayoutEffect(() => {
-    checkedOut.current = branch;
-  }, [branch]);
+    readOn.current = listedBranch;
+  }, [listedBranch]);
 
   useEffect(() => {
     if (off || !connected || failed || resultId === null || kind === null || reference === null) return;
     let wanted = true;
-    const on = checkedOut.current;
+    const on = readOn.current;
     read(port, hostId, space, resultId, kind).then(
       (next) => {
         if (!wanted) return;
         setUnread(null);
         setHeld((old) => {
           const same = old !== null && old.text === next.text;
-          if (same && old.hostId === hostId && old.space === space && old.reference === reference && old.branch === on) {
+          if (same && old.hostId === hostId && old.space === space && old.reference === reference && old.branch === on
+            && !old.away) {
             return old;
           }
-          return { ...next, tree: same ? old.tree : next.tree, hostId, space, reference, branch: on };
+          return { ...next, tree: same ? old.tree : next.tree, hostId, space, reference, branch: on, away: false };
         });
       },
       (cause: unknown) => {
@@ -138,11 +147,9 @@ export function useBranchReviews(
     ? null : held;
   const raw = drawn?.tree ?? null;
   const folder = useMemo(() => inFolder(raw, prefix), [raw, prefix]);
-  // `HEAD`, however it is written: the last commit, or one before it.
-  const committed = base !== undefined && /^(HEAD|@)($|[~^])/.test(base);
   const join = useCallback(
-    (complete: boolean) => (own: BoundNode | null) => joinReviews(own, folder.tree, complete, committed),
-    [committed, folder],
+    (complete: boolean) => (own: BoundNode | null) => joinReviews(own, folder.tree, complete, strict),
+    [folder, strict],
   );
 
   const shown = (): ReviewsState => {
@@ -158,7 +165,7 @@ export function useBranchReviews(
     if (off || (chosen === null && held === null && announced === null)) return null;
     if (!connected) return drawn === null ? { kind: 'reading' } : shown();
     if (announced?.error != null) return { kind: 'failed', reason: announced.error.message };
-    if (view === null) return { kind: 'reading' };
+    if (view === null) return drawn === null ? { kind: 'reading' } : shown();
     if (view.state === 'untrusted') return { kind: 'approval' };
     if (view.error !== null) return { kind: 'failed', reason: view.error.message };
     if (unreadable) return { kind: 'failed', reason: unread.reason };
