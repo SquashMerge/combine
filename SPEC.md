@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes in rev TBD (#488: reviewers' comments in Local changes; #424: Linear's timeout; #504: comments when the base moves):**
+**Changes from rev 185 (#488: reviewers' comments in Local changes; #424: Linear's timeout; #504: comments when the base moves):**
 
 - **Branch reviews.** GitHub gains the panel type `branch-review`, which shows the review threads of the open pull request of the branch checked out in the space's folder, filling the built-in kind `combine@1/branch-review` (Selected PR panels). It is what fills Reviews in Local changes; the type can also be opened alone.
 - **One new source**, `github-branch-pr` (`gh pr status`), read-only. The other definitions stay as they are.
