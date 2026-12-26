@@ -285,7 +285,9 @@
             "node": "section",
             "title": "Body",
             "collapsible": false,
-            "children": [{ "node": "markdown", "text": "Issue **body**" }]
+            "children": [
+              { "node": "markdown", "text": "Issue **body**", "about": { "part": "description", "id": null, "author": null, "url": "https://github.com/acme/widget/issues/17" } }
+            ]
           },
           {
             "node": "section",
@@ -313,7 +315,11 @@
                             { "label": "Created", "value": { "node": "time", "format": "datetime", "text": "2026-01-02 02:03" } }
                           ]
                         },
-                        { "node": "markdown", "text": "**Works**" }
+                        {
+                          "node": "markdown",
+                          "text": "**Works**",
+                          "about": { "part": "comment", "id": null, "author": "lin", "url": null }
+                        }
                       ]
                     }
                   }
@@ -504,7 +510,9 @@
             "node": "section",
             "title": "Body",
             "collapsible": false,
-            "children": [{ "node": "markdown", "text": "Issue **body**" }]
+            "children": [
+              { "node": "markdown", "text": "Issue **body**", "about": { "part": "description", "id": null, "author": null, "url": "https://github.com/acme/widget/issues/17" } }
+            ]
           },
           {
             "node": "section",
@@ -922,7 +930,9 @@
             "node": "section",
             "title": "Body",
             "collapsible": false,
-            "children": [{ "node": "markdown", "text": "PR **body**" }]
+            "children": [
+              { "node": "markdown", "text": "PR **body**", "about": { "part": "description", "id": null, "author": "ada", "url": "https://github.com/acme/widget/pull/42" } }
+            ]
           },
           {
             "node": "section",
@@ -947,7 +957,11 @@
                             { "label": "URL", "value": { "node": "link", "label": "Open in browser", "url": "https://github.com/acme/widget/pull/42#pullrequestreview-1" } }
                           ]
                         },
-                        { "node": "markdown", "text": "One **question**" }
+                        {
+                          "node": "markdown",
+                          "text": "One **question**",
+                          "about": { "part": "review", "id": "https://github.com/acme/widget/pull/42#pullrequestreview-1", "author": "lin", "url": "https://github.com/acme/widget/pull/42#pullrequestreview-1" }
+                        }
                       ]
                     }
                   }
@@ -976,7 +990,11 @@
                             { "label": "Created", "value": { "node": "time", "format": "datetime", "text": "2026-01-02 02:03" } }
                           ]
                         },
-                        { "node": "markdown", "text": "**Works**" }
+                        {
+                          "node": "markdown",
+                          "text": "**Works**",
+                          "about": { "part": "comment", "id": null, "author": "lin", "url": null }
+                        }
                       ]
                     }
                   }

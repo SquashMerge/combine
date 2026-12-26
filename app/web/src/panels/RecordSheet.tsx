@@ -385,7 +385,7 @@ function Sheet({ at, recordType, opening, step, gone, panel, layer, inSight, mar
     const whole = element.getBoundingClientRect();
     const frame = frameOf(element)?.getBoundingClientRect() ?? whole;
     const outer = { width: whole.width, top: Math.max(whole.top, frame.top), bottom: Math.min(whole.bottom, frame.bottom) };
-    const content = element.querySelector(':scope > .data-panel-content:not([hidden])');
+    const content = element.querySelector(':scope > .data-panel-content:not([hidden]), :scope > .data-panel-page > .data-panel-content:not([hidden])');
     // Below a log's own toolbar, which resumes it.
     const room = (content?.querySelector('.records-log-scroller') ?? content)?.getBoundingClientRect();
     const start = Math.min(Math.max(outer.top, room?.top ?? outer.top), outer.bottom);

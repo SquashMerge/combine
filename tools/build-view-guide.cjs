@@ -119,12 +119,14 @@ function renderGuide() {
       '- Omitted controls do not bind their `label` or `tooltip`. GitHub issue and pull request Refs require `github.com`, and Linear issue Refs require `linear.app`. Jira issue configuration and final Ref admission are checked by the daemon.',
       '- When offering both actions for an entry, use two sibling `link` pieces with distinct labels so it is clear which opens the browser and which opens the related detail.',
       '- `diff` draws one file’s unified patch. `patch` expects a string (absent or null gives no patch text). `truncated` shows the file marker only when it resolves to boolean `true`; it is not the result’s `page.truncated`. `path` (with `old_path`, `status`, `additions`, `deletions` and `binary`) draws the file header. `threads` binds the file’s review threads, the object of `combine/diff@1`’s `threads`, and draws each under its line, or at the top of the file when the diff doesn’t have that line.',
+      `- \`markdown\`’s \`about\` says which text of an issue or a pull request it draws, so that the user can comment on a passage of it. Its \`part\` is one of ${names(schema.TEXT_PARTS)}. \`id\` points at the source’s own ID of a comment or a review, a string that stays the same between loads; without one, or with one that another text has too, that text takes no comments. A description has no \`id\`. \`author\` and \`url\` (https) go to the agent with the comment. The kind must follow a selection: a record that no selection was loaded for takes no comments.`,
       tooltip,
     ].filter(Boolean).join('\n'),
     '## Collections and fields',
     table(['Object', 'Required', 'Optional'], [
       ['Column', ...memberCells(schema.COLUMN_MEMBERS, { filter: binder.DEFAULT_FILTER })],
       ['Field', ...memberCells(schema.FIELD_MEMBERS)],
+      ['`about`', ...memberCells(schema.ABOUT_MEMBERS)],
     ]),
     [
       '- `columns` is a list of column objects; `fields` is a list of field objects. Labels are literal. These lists and `children` may be empty.',

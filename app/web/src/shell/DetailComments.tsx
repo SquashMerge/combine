@@ -1,15 +1,15 @@
 /**
- * The comments made on a popup's diff: the strip under the popup's tabs, with their list, the box
+ * The comments made in a popup, on its diff and on its record's texts: the strip under the popup's tabs, with their list, the box
  * and Send, and the line that keeps them at hand in their space once the popup is gone. Nothing
  * here takes the focus but by the user's own key or click.
  */
 import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import { aboutLabel, commentLabel, type DiffSubject, linesLabel } from '../model/panelThreads';
+import { aboutLabel, commentLabel, type DiffSubject, linesLabel, type PopupAnchor, unquotable } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
 import { AgentSelect, composing, picked, Place, RowButton, focusText } from '../panels/RequestThread';
 import { focusPicked } from '../renderers/view/diffPick';
 import {
-  countOf, type DetailBox, type DetailCommentsOffer, type DetailEntry, type DetailKey, unquotable, unsent, useDetailEntry,
+  countOf, type DetailBox, type DetailCommentsOffer, type DetailEntry, type DetailKey, unsent, useDetailEntry,
 } from './useDetailComments';
 
 const whole = (entry: DetailEntry): DetailEntry => entry;
@@ -39,9 +39,11 @@ interface StripProps {
   hidden?: boolean;
   /** Where the focus goes when nothing is left here. */
   next?: () => HTMLElement | null | undefined;
+  /** What opens the popup's tab that draws such places, if it has one. */
+  openTab?: (type: PopupAnchor['type']) => (() => void) | undefined;
 }
 
-export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
+export function CommentStrip({ offer, at, hidden = false, next, openTab }: StripProps) {
   const { store } = offer;
   const entry = useDetailEntry(offer, at, whole);
   const { drafts, box, expanded, out, unsure, said, scrollTo } = entry;
@@ -60,11 +62,12 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
   // A newer diff may move the rows under the pointer. The user's own changes and tabs don't count.
   const places = rows.map(({ anchor }) => store.place(at, anchor));
   const seen = JSON.stringify(places.map((place) => place?.at));
-  const drawn = places[0] != null;
+  // Another tab draws other comments, which moves none.
+  const drawn = [...new Set(rows.flatMap(({ anchor }, at) => (places[at] == null ? [] : [anchor.type])))].sort().join();
   const before = useRef({ seen, drafts, drawn });
   const movedAt = useRef(-Infinity);
   useLayoutEffect(() => {
-    if (drawn && before.current.drawn && before.current.seen !== seen && before.current.drafts === drafts) movedAt.current = Date.now();
+    if (drawn !== '' && before.current.drawn === drawn && before.current.seen !== seen && before.current.drafts === drafts) movedAt.current = Date.now();
     before.current = { seen, drafts, drawn };
   }, [drafts, drawn, seen]);
   const justMoved = () => Date.now() - movedAt.current < SETTLE_MS;
@@ -83,7 +86,7 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
     const from = box === null ? boxBefore.current : null;
     const row = deleted.current;
     const dialog = root.current?.closest('.detail-modal');
-    if (from !== null && dialog && focusPicked(dialog, from.anchor, from.by)) return null;
+    if (from?.anchor.type === 'diff' && dialog && focusPicked(dialog, from.anchor, from.by)) return null;
     const closes = [...list.current?.querySelectorAll<HTMLElement>('.request-close') ?? []];
     return (row === null ? undefined : closes[Math.min(row, closes.length - 1)])
       ?? root.current?.querySelector<HTMLElement>('button[aria-expanded]') ?? next?.();
@@ -98,7 +101,7 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
   const says = count > 0 || said !== null || out;
   const full = popup || expanded;
   return (
-    <section ref={root} className="detail-comments" data-testid="detail-comments" data-own-keys={box === null ? undefined : 'inside'} aria-label={`Comments on ${at.subject.label || 'the diff'}`}
+    <section ref={root} className="detail-comments" data-testid="detail-comments" data-own-keys={box === null ? undefined : 'inside'} aria-label={`Comments on ${at.subject.label || 'this detail'}`}
       hidden={hidden || (!says && box === null)}
       onKeyDown={(event) => {
         // In the popup the dialog's own Escape does this, wherever the focus is.
@@ -142,7 +145,11 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
         <ul ref={list} className="request-list" aria-label="Comments">
           {rows.map(({ id, anchor, text }, index) => (
             <li key={id} className="request-row" data-request={id} data-testid="detail-draft">
-              <Place anchor={anchor} place={places[index]!} quoted onGo={(to) => store.goTo(at, anchor, to)} />
+              <Place anchor={anchor} place={places[index]!} quoted away={places[index] === null && openTab?.(anchor.type) !== undefined}
+                onGo={(to) => {
+                  store.goTo(at, anchor, to);
+                  if (places[index] === null) openTab?.(anchor.type)?.();
+                }} />
               <p className="request-message">{text}</p>
               <div className="request-buttons">
                 <RowButton id={`${id}:edit`} label="Edit" blocked={out} justMoved={justMoved}
@@ -171,7 +178,7 @@ function Box({ offer: { store }, at, box, wantsFocus }: {
     if (field.current !== null) focusText(field.current, box);
     store.focused(at);
   }, [at, box, store, wantsFocus]);
-  const refused = unquotable(box);
+  const refused = unquotable(box.anchor);
   const empty = refused || box.text.trim() === '';
   const about = aboutLabel(box.anchor);
   return (
@@ -235,7 +242,7 @@ export function CloseQuestion({ count, unsure, onKeep, onDiscard }: {
   );
 }
 
-/** The comments of the space's popups that are gone, one line for each diff. */
+/** The comments of the space's popups that are gone, one line for each subject. */
 export function LeftComments({ offer, space }: { offer: DetailCommentsOffer; space: SpaceKey }) {
   const { store } = offer;
   const root = useRef<HTMLDivElement>(null);

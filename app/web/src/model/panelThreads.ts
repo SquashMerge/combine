@@ -88,6 +88,24 @@ export interface DiffAnchor {
   about?: AboutThread;
 }
 
+const TEXT_PARTS = ['description', 'comment', 'review'] as const;
+
+/** One of the texts of an issue or a pull request, as its source names it. */
+export interface TextName {
+  part: (typeof TEXT_PARTS)[number];
+  /** The source's own ID of a comment or a review; `null` for the description. */
+  id: string | null;
+  /** Who wrote it, where that is known. */
+  author: string | null;
+  url: string | null;
+}
+
+/** The text of a record that a passage is in. */
+export interface ItemText extends TextName {
+  /** The selection the record was loaded for. */
+  subject: DiffSubject;
+}
+
 /** A passage as it is drawn, with the source lines it comes from. */
 export interface PassageAnchor {
   type: 'passage';
@@ -105,6 +123,10 @@ export interface PassageAnchor {
   only: Only;
   /** It wasn't found when the comment was sent. */
   lost: boolean;
+  /** It was one or more whole blocks of prose. */
+  whole?: true;
+  /** Set when it is in a text of a record, whose lines `start` and `end` are. */
+  of?: ItemText;
 }
 
 /**
@@ -319,6 +341,18 @@ function parseOnly(value: unknown, what: string): Only {
   };
 }
 
+function parseItemText(value: unknown, what: string): ItemText {
+  const r = asRecord(value, what);
+  const text = (name: string) => (r[name] === null ? null : str(r[name], `${what}.${name}`));
+  return {
+    subject: parseDiffSubject(r['subject'], `${what}.subject`),
+    part: word(TEXT_PARTS, r['part'], `${what}.part`),
+    id: text('id'),
+    author: text('author'),
+    url: text('url'),
+  };
+}
+
 function parseNoteBlock(value: unknown, what: string): NoteBlockAnchor {
   const r = asRecord(value, what);
   return {
@@ -359,6 +393,8 @@ function parseAnchor(value: unknown, what: string): CommentAnchor {
     after: str(r['after'], `${what}.after`),
     only: parseOnly(r['only'], `${what}.only`),
     lost,
+    ...(r['whole'] === undefined || !flag(r['whole'], `${what}.whole`) ? {} : { whole: true }),
+    ...(r['of'] === undefined ? {} : { of: parseItemText(r['of'], `${what}.of`) }),
   };
 }
 
@@ -779,7 +815,8 @@ export interface ThreadSpace {
  * Where what a comment is on is in the panel as it is drawn now. `start` and `end` are there where
  * its lines are, which may be elsewhere than they were. A passage is `changed` when other words
  * stand between its neighbours, and a passage or a part `lost` when it isn't found. A part is `undrawn`
- * while the block it is in, which is another than it was, can't be drawn.
+ * while the block it is in, which is another than it was, can't be drawn. `gone` and `unloaded` are said
+ * of the file of a diff, or of the text of a record.
  */
 export interface CommentPlace {
   at: 'here' | 'moved' | 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated' | 'changed' | 'lost' | 'undrawn';
@@ -850,8 +887,16 @@ export const removedName = (panel: string, removal: number): string => `${panel}
 /** The panel ID in a name from `removedName`, or the ID given. */
 export const panelOfName = (name: string): string => name.split('\u0000')[0]!;
 
+/** A text of a record, as the user knows it. */
+export const textName = ({ part, author }: Pick<TextName, 'part' | 'author'>): string =>
+  (part === 'description' ? 'the description' : author === null ? `a ${part}` : `${author}'s ${part}`);
+
 /** What a comment is on, as the box and the list name it. */
 export function linesLabel(anchor: CommentAnchor): string {
+  if (anchor.type === 'passage' && anchor.of !== undefined) {
+    const name = textName(anchor.of);
+    return anchor.of.part !== 'description' && anchor.of.author !== null ? name : name.replace(/^./, (first) => first.toUpperCase());
+  }
   if (anchor.type === 'part') {
     const { kind, id, text } = anchor;
     return `${kind === 'node' ? 'Node' : 'Group'} ${id}${text === '' ? '' : `, "${text.replaceAll('\n', ' ')}"`}`;
@@ -866,10 +911,12 @@ export function linesLabel(anchor: CommentAnchor): string {
 export type CommentReach = (anchor: CommentAnchor, to?: 'thread') => void;
 
 /** Names what a comment's anchor is in, so that comments on something else are told apart. */
-export function subjectOf(anchor: DiffAnchor | Pick<PassageAnchor, 'type' | 'file'> | Pick<PartAnchor, 'type' | 'note'>): string {
+export function subjectOf(anchor: DiffAnchor | Pick<PassageAnchor, 'type' | 'file' | 'of'> | Pick<PartAnchor, 'type' | 'note'>): string {
   switch (anchor.type) {
     case 'diff': return `diff:${anchor.subject?.id ?? ''}`;
-    case 'passage': return anchor.file === null ? 'note' : `file:${anchor.file}`;
+    case 'passage':
+      if (anchor.of !== undefined) return `text:${anchor.of.subject.id}`;
+      return anchor.file === null ? 'note' : `file:${anchor.file}`;
     case 'part': return anchor.note === undefined ? 'diagram' : subjectOf({ type: 'passage', file: anchor.note.file });
   }
 }
@@ -880,7 +927,7 @@ const fileLabel = (file: string | null): string => (file === null ? "In this pan
 export function subjectLabel(anchor: CommentAnchor): string {
   switch (anchor.type) {
     case 'diff': return anchor.subject?.label || 'Another diff';
-    case 'passage': return fileLabel(anchor.file);
+    case 'passage': return anchor.of === undefined ? fileLabel(anchor.file) : anchor.of.subject.label || 'Another record';
     case 'part': return anchor.note === undefined ? 'In an earlier diagram' : fileLabel(anchor.note.file);
   }
 }
@@ -901,7 +948,7 @@ export const commentLabel = (anchor: CommentAnchor): string =>
   [`Comment on ${namesPath(anchor) ? linesLabel(anchor) : lowerFirst(linesLabel(anchor))}`, aboutLabel(anchor)?.replace('About', 'about')].filter(Boolean).join(', ');
 
 const namesPath = (anchor: CommentAnchor): boolean =>
-  anchor.type === 'diff' || (anchor.type === 'passage' && anchor.file !== null);
+  anchor.type === 'diff' || (anchor.type === 'passage' && (anchor.of === undefined ? anchor.file !== null : anchor.of.author !== null));
 
 /** Whether Shift-click leaves the box's lines as they are: a saved draft's, and those of a review thread. */
 export const linesFixed = (box: Pick<CommentBox, 'id' | 'anchor'> | null | undefined): boolean =>
@@ -918,8 +965,16 @@ export function sameAnchor(a: CommentAnchor, b: CommentAnchor): boolean {
       && a.note?.file === b.note?.file && a.note?.hash === b.note?.hash
       && a.note?.before === b.note?.before && a.note?.after === b.note?.after;
   }
-  return b.type === 'passage' && a.file === b.file && a.text === b.text && a.before === b.before && a.after === b.after;
+  return b.type === 'passage' && a.file === b.file && a.text === b.text && a.before === b.before && a.after === b.after
+    && a.of?.subject.id === b.of?.subject.id && sameText(a.of, b.of);
 }
+
+/** What a comment made in a detail popup is on: lines of the diff, or a passage of one of the record's texts. */
+export type PopupAnchor = DiffAnchor | PassageAnchor;
+
+/** Whether both name the same text of one record. Its author and its link say nothing about that. */
+export const sameText = (a: Pick<TextName, 'part' | 'id'> | undefined, b: Pick<TextName, 'part' | 'id'> | undefined): boolean =>
+  a?.part === b?.part && a?.id === b?.id;
 
 /**
  * Two review threads on the same lines are told apart, and the user's own comment from both. The

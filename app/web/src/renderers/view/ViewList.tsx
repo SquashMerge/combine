@@ -30,6 +30,7 @@ import {
 import { normalizeViewKey } from './viewInteraction';
 import type { SelectionValue } from './viewInteraction';
 import { ViewSitesContext } from './viewSites';
+import { ViewTextsContext } from './viewTexts';
 import type { FocusPlace } from './viewSites';
 
 const ESTIMATE = 28;
@@ -295,6 +296,10 @@ const foldsFrom = (kept: DiffView | undefined): DiffFolds => ({
 const linePlace = ({ id, side, n, section, offset, card }: LinePlace): LinePlace =>
   ({ id, side, n, section, offset, ...(card === undefined ? {} : { card }) });
 
+/** Whether a row draws a text that can be commented on. */
+const hasText = (node: BoundNode): boolean => (node.node === 'markdown' ? node.about !== undefined
+  : (node.node === 'stack' || node.node === 'row' || node.node === 'section') && node.children.some(hasText));
+
 export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd }: {
   /** The list's node path in the View, which names what the panel keeps for it. */
   path?: string;
@@ -312,6 +317,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const diffs = useMemo(
     () => diffRows(items, path), [items, path],
   );
+  const texts = useContext(ViewTextsContext);
+  const drawsTexts = useMemo(() => texts !== undefined && items.some(({ item }) => hasText(item)), [items, texts]);
   const repeats = useMemo(() => repeatsIn(diffs), [diffs]);
   const drawsDiffs = diffs.some((found) => found.length > 0);
   const files = useMemo(() => items.map(({ item }) => fileNodeOf(item)), [items]);
@@ -425,7 +432,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     : lowerBound(offsets, top + geometry.height) + OVERSCAN);
   const mounted = Array.from({ length: to - from }, (_, index) => from + index);
   // Rows outside the window that stay mounted: the active one, and those holding a selection's ends.
-  const held = useSelectionEnds(viewport, 'data-view-index', drawsDiffs);
+  const held = useSelectionEnds(viewport, 'data-view-index', drawsDiffs || drawsTexts);
   useCopiedList(viewport, items);
   for (const index of [activeIndex, ...held]) {
     if (index < items.length && (index < from || index >= to) && !mounted.includes(index)) mounted.push(index);
@@ -1527,6 +1534,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const bringThread = useCallback((link: string) => toThread.current(link), []);
   const offerReach = fill ? comments?.reach : undefined;
   useLayoutEffect(() => offerReach?.((anchor, to) => reach.current(anchor, to)), [offerReach]);
+
+  const toRow = useRef((_index: number) => {});
+  useLayoutEffect(() => {
+    toRow.current = (index) => {
+      if (viewport.current !== null) revealRow(viewport.current, index);
+    };
+  });
+  useLayoutEffect(() => (drawsTexts ? texts?.list(path, (index) => toRow.current(index)) : undefined), [drawsTexts, path, texts]);
 
   // One set of functions, so a draw that changes nothing the tree shows doesn't draw it.
   const treeActs = useRef({ show: showFile, view: markFromTree });

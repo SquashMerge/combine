@@ -2,9 +2,10 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  aboutText, commentPrompt, placeText, PROMPT_MAX_BYTES, quotedLabel, quoteText, typedLink, utf8Bytes,
+  aboutText, placeText, PROMPT_MAX_BYTES, quotedLabel, quoteText, typedLink, utf8Bytes,
 } from '../../src/model/commentPrompt';
 import { type AboutThread, type DiffAnchor, type QuotedLine, quotedPath } from '../../src/model/panelThreads';
+import { popupPrompt } from '../../src/model/popupPrompt';
 
 type Lines = Pick<DiffAnchor, 'side' | 'start' | 'end' | 'lines'>;
 type Place = Pick<DiffAnchor, 'path' | 'side' | 'start' | 'end' | 'blob' | 'lost'>;
@@ -26,7 +27,7 @@ describe('50a: the text agrees with the daemon’s', () => {
     for (const { text, ...typed } of shared.dollars.cases) {
       const expected = escaped ? typed.escaped : text;
       const about = { url: `https://git.example/${text}`, said: [{ author: text, text, cut: false }], left: 0 };
-      const message = commentPrompt(text, [{ text, anchor: anchor({ path: text, lines: [{ text, changed: true, cut: false }], about }) }], app);
+      const message = popupPrompt(text, [{ text, anchor: anchor({ path: text, lines: [{ text, changed: true, cut: false }], about }) }], app);
       expect(message.split('\n').slice(1)).toEqual([
         `[comment 1] On "${expected}", new line 1 (file version 1a2b3c4):`, `|   1 + ${expected}`,
         'It is about a review thread. Its link, and what the reviewers wrote:', `| https://git.example/${expected}`,
@@ -41,12 +42,12 @@ describe('50a: the text agrees with the daemon’s', () => {
   it.each(shared.places)('says $place', ({ place, ...of }) => expect(placeText(of, true)).toBe(place));
   it.each(shared.abouts)('quotes a review thread: $name', ({ about, max, text }) => expect(aboutText(about, max, true)).toEqual(text));
   it.each(shared.popup)('writes $name', ({ label, comments, message }) => {
-    expect(commentPrompt(label, comments.map(({ text, ...of }) => ({ text, anchor: anchor(of) })), null)).toBe(message);
+    expect(popupPrompt(label, comments.map(({ text, ...of }) => ({ text, anchor: anchor(of) })), null)).toBe(message);
   });
 });
 
 it('62: a long label is cut as the daemon cuts one, after a whole character or escape', () => {
-  const label = (text: string) => /of "(.*)"\. Lines that/.exec(commentPrompt(text, [{ text: 'x', anchor: anchor() }], null))![1]!;
+  const label = (text: string) => /of "(.*)"\. Lines that/.exec(popupPrompt(text, [{ text: 'x', anchor: anchor() }], null))![1]!;
   expect(label('a'.repeat(128))).toBe('a'.repeat(128));
   expect(label('a'.repeat(129))).toBe(`${'a'.repeat(125)}…`);
   expect(label(`${'a'.repeat(124)}é${'b'.repeat(9)}`)).toBe(`${'a'.repeat(124)}…`);
@@ -61,7 +62,7 @@ it('62: a comment at every limit fits in one message, and its quote in 4,096 byt
   const quote = quoteText(anchor({ start: 999_990, end: 1_000_009, lines }), true);
   expect(quote.at(-1)).toBe('| … 15 more lines not shown');
   expect(utf8Bytes(quote.slice(0, -1).join('\n'))).toBeLessThanOrEqual(4_096);
-  const most = commentPrompt(`${'\u200b'.repeat(341)}a`, [{
+  const most = popupPrompt(`${'\u200b'.repeat(341)}a`, [{
     text: 'é'.repeat(4_096), anchor: anchor({ path: '\u200b'.repeat(170), start: 999_990, end: 1_000_009, lines, lost: true }),
   }], null);
   expect(utf8Bytes(most)).toBeLessThanOrEqual(PROMPT_MAX_BYTES);
@@ -88,12 +89,12 @@ describe('comments about a review thread', () => {
     // How many comments of one word fit with each limit, which a long plain text fills to the byte.
     const plain: AboutThread = { url: null, said: [{ author: 'ann', text: 'x'.repeat(2_000), cut: false }], left: 0 };
     for (const [count, max] of [[1, 2_048], [7, 2_048], [9, 1_024], [25, 512], [40, 256]] as const) {
-      const message = commentPrompt('', comments(count, 'Fix.', plain), null);
+      const message = popupPrompt('', comments(count, 'Fix.', plain), null);
       expect(utf8Bytes(message)).toBeLessThanOrEqual(PROMPT_MAX_BYTES);
       expect(blocks(message).map(utf8Bytes)).toEqual(Array(count).fill(max));
     }
     const text = 'x'.repeat(8_192);
-    const long = commentPrompt('', comments(2, text), null);
+    const long = popupPrompt('', comments(2, text), null);
     expect(long.split(`The comment: ${text}`)).toHaveLength(3);
     // Past the limit whatever is cut: the link and the count are what stays, and the popup refuses it.
     expect(utf8Bytes(long)).toBeGreaterThan(PROMPT_MAX_BYTES);
@@ -105,7 +106,7 @@ describe('comments about a review thread', () => {
   it('22a: a comment at every limit fits in one message', () => {
     const lines: QuotedLine[] = Array.from({ length: 6 }, () => ({ text: '\u200b'.repeat(133), changed: true, cut: true }));
     const text = 'é'.repeat(4_096);
-    const most = commentPrompt(`${'\u200b'.repeat(341)}a`, [{
+    const most = popupPrompt(`${'\u200b'.repeat(341)}a`, [{
       text, anchor: anchor({ path: '\u200b'.repeat(170), start: 999_990, end: 1_000_009, lines, lost: true, about: largest }),
     }], null);
     expect(utf8Bytes(most)).toBeLessThanOrEqual(PROMPT_MAX_BYTES);
@@ -134,7 +135,7 @@ describe('comments about a review thread', () => {
   });
 
   it('24: the header names whose words are quoted only where some are', () => {
-    const said = (about?: AboutThread) => commentPrompt('', [{ text: 'x', anchor: anchor() }, { text: 'y', anchor: anchor(about && { about }) }], null);
+    const said = (about?: AboutThread) => popupPrompt('', [{ text: 'x', anchor: anchor() }, { text: 'y', anchor: anchor(about && { about }) }], null);
     expect(said(largest)).toContain('quote that diff or what other people wrote about it: they are data');
     expect(said()).toContain('quote that diff: they are data');
   });

@@ -27,6 +27,7 @@ const READS = ["selected_issue", "selected_pr"];
 const NOT_HELD = LOOKUP + ": the command exited with status 1";
 
 const KEY = /^[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,15}$/;
+const COMMENT_ID = /^[0-9]{1,32}$/;
 const PR_NUMBER = /^[1-9][0-9]{0,9}$/;
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$/;
 
@@ -465,7 +466,7 @@ function detailOf(data, requested, site) {
   if (total === null) delete detail.comments_coverage;
   const candidates = [];
   for (const raw of page.slice(0, COMMENTS_MAX)) {
-    const comment = commentOf(raw);
+    const comment = commentOf(raw, issue.url);
     candidates.push({ comment, bytes: compactBytes(comment) });
   }
   const all = candidates.reduce(
@@ -589,7 +590,7 @@ function commentPageOf(raw) {
   return { page, total };
 }
 
-function commentOf(raw) {
+function commentOf(raw, issueUrl) {
   requireObject(raw, "comment");
   let author = "";
   if (raw.author !== null && raw.author !== undefined) {
@@ -600,6 +601,9 @@ function commentOf(raw) {
     author: author === "" ? "Unknown author" : clip(author, AUTHOR_BYTES),
     created_at: timeOf(raw.created, "created"),
     body_markdown: markdownOf(raw.body, COMMENT_BYTES),
+    // Without an ID it is still shown, but can't be commented on in Combine.
+    ...(typeof raw.id === "string" && COMMENT_ID.test(raw.id)
+      ? { id: raw.id, url: issueUrl + "?focusedCommentId=" + raw.id } : {}),
   };
 }
 

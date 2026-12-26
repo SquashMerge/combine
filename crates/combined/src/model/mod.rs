@@ -85,9 +85,9 @@ pub use terminal::{
     GROUP_KEY_MAX_BYTES,
 };
 pub use thread::{
-    AboutThread, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, NoteBlock, Only,
-    PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
-    RequestOrigin, RequestPhase, Said, Subject, Thread, ThreadAgent, ThreadMessage,
+    AboutThread, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, ItemText, NoteBlock,
+    Only, PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
+    RequestOrigin, RequestPhase, Said, Subject, TextPart, Thread, ThreadAgent, ThreadMessage,
 };
 pub use time::Millis;
 pub use tracker::{DoneBy, ItemDone, ItemLink, ItemStatus, TrackerItem};

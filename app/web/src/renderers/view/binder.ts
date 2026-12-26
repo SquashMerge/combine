@@ -434,6 +434,16 @@ export interface BoundDiff {
   on?: BoundOn;
 }
 
+export type TextPart = 'description' | 'comment' | 'review';
+
+/** Which text of an issue or a pull request a `markdown` node draws. `null` where the record doesn't say. */
+export interface BoundAbout {
+  part: TextPart;
+  id: string | null;
+  author: string | null;
+  url: string | null;
+}
+
 export type BoundNode = (
   | { node: 'stack' | 'row'; children: BoundNode[]; on?: BoundOn }
   | {
@@ -447,7 +457,7 @@ export type BoundNode = (
   | { node: 'list'; paging: Paging; items: BoundItem[] }
   | { node: 'table'; paging: Paging; columns: BoundColumn[]; rows: BoundRow[] }
   | { node: 'fields'; fields: { label: string; value: BoundNode }[]; on?: BoundOn }
-  | { node: 'markdown'; text: string; on?: BoundOn }
+  | { node: 'markdown'; text: string; about?: BoundAbout; on?: BoundOn }
   | BoundDiff
   | { node: 'text' | 'badge'; text: string; tone: Tone; on?: BoundOn }
   | { node: 'chips'; texts: string[]; on?: BoundOn }
@@ -959,7 +969,7 @@ function bindTime(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
   return withTooltip(withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
 }
 
-/** An optional `diff` member's value. Absent and null are both `undefined`. */
+/** The value at an optional pointer. Absent and null are both `undefined`. */
 function diffValue<T>(
   run: Run,
   ctx: Context,
@@ -974,6 +984,14 @@ function diffValue<T>(
   if (value === undefined || value === null) return undefined;
   if (!accepts(value)) throw stop([...ctx.path, ...tokens], message);
   return value;
+}
+
+function bindAbout(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundAbout | undefined {
+  const about = member(node, 'about');
+  if (about === undefined) return undefined;
+  const from = needObject(about);
+  const text = (name: string) => diffValue(run, ctx, from, name, isText, 'must be a string or null') ?? null;
+  return { part: needString(from, 'part') as TextPart, id: text('id'), author: text('author'), url: text('url') };
 }
 
 function isText(value: unknown): value is string {
@@ -1268,7 +1286,8 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
     case 'markdown': {
       const text = bindText(run, ctx, needString(node, 'value'));
       const tooltip = bindTooltip(run, ctx, node);
-      return withTooltip(withOn({ node: 'markdown', text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
+      const about = bindAbout(run, ctx, node);
+      return withTooltip(withOn({ node: 'markdown', text, ...(about === undefined ? {} : { about }) }, bindOn(run, ctx, member(node, 'on'))), tooltip);
     }
     case 'diff':
       return bindDiff(run, ctx, node);

@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AboutThread, Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend,
-    ErrorCode, NoteBlock, Only, OwnerPresence, PanelThread, PanelThreadAction, PartAnchor,
-    PartKind, PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId, Said,
-    SavePanelDraft, SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold,
-    ThreadMessage, ThreadPhase, WatchTerminals,
+    ErrorCode, ItemText, NoteBlock, Only, OwnerPresence, PanelThread, PanelThreadAction,
+    PartAnchor, PartKind, PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId,
+    Said, SavePanelDraft, SendPanelRequest, Subject, TermId, TextPart, ThreadAction,
+    ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase, WatchTerminals,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -1906,6 +1906,24 @@ fn passage() -> PassageAnchor {
             gap: true,
         },
         lost: false,
+        whole: true,
+        of: None,
+    }
+}
+
+fn passage_of_text() -> PassageAnchor {
+    PassageAnchor {
+        of: Some(ItemText {
+            subject: Subject {
+                id: "0123456789abcdef".to_owned(),
+                label: "acme/widgets#12".to_owned(),
+            },
+            part: TextPart::Comment,
+            id: Some("IC_1".to_owned()),
+            author: Some("ann".to_owned()),
+            url: Some("https://example.com/1".to_owned()),
+        }),
+        ..passage()
     }
 }
 
@@ -2007,6 +2025,62 @@ fn a_held_passage_keeps_its_place() {
     rig.stays_at(1);
 }
 
+/// Every part of a text comes back as it was saved, also after a restart, and the agent gets it.
+#[test]
+fn a_passage_of_an_issues_text_is_typed_with_its_author() {
+    let mut rig = rig();
+    rig.set(&rig.term, AgentState::Idle);
+    let mut window = rig.window();
+    let mut review = passage_of_text();
+    let of = review.of.as_mut().unwrap();
+    (of.part, of.author, of.url) = (TextPart::Review, None, None);
+    let mut description = passage_of_text();
+    let of = description.of.as_mut().unwrap();
+    (of.part, of.id, of.author) = (TextPart::Description, None, None);
+    let anchors = [passage_of_text(), review, description].map(Anchor::Passage);
+    let ids: Vec<u64> = anchors
+        .iter()
+        .map(|anchor| {
+            window
+                .save(PANEL, None, Some(anchor.clone()), "Say how long.")
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let thread = window.wait(PANEL, |thread| thread.drafts.len() == 3);
+    for (draft, anchor) in thread.drafts.iter().zip(&anchors) {
+        assert_eq!(draft.anchor, *anchor);
+    }
+    drop(window);
+    rig.server.restart();
+    let mut window = rig.window();
+    let thread = window.wait(PANEL, |thread| thread.drafts.len() == 3);
+    for (draft, anchor) in thread.drafts.iter().zip(&anchors) {
+        assert_eq!(draft.anchor, *anchor);
+    }
+    let action = ThreadAction::SendDrafts {
+        drafts: vec![DraftSend {
+            id: ids[0],
+            place: DraftPlace::Lost,
+        }],
+        terminal: Some(rig.term.clone()),
+    };
+    window.act(PANEL, action).unwrap();
+    window.delivered(PANEL, &[Sent]);
+    let typed = format!(
+        "\n[request {}] A comment on a passage of a comment on \"acme/widgets#12\", as it was when \
+         the user wrote this; the text has changed since. Its link, and what its author wrote:\n\
+         | https://example.com/1\n\
+         | \"ann\": We wait twice as long.\n\
+         | (after \"Try again. \")\n\
+         The comment: Say how long.",
+        ids[0]
+    );
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].text.ends_with(&typed), "{}", prompts[0].text);
+}
+
 #[test]
 fn a_bad_passage_is_refused() {
     let rig = rig();
@@ -2019,7 +2093,11 @@ fn a_bad_passage_is_refused() {
         file: Some("../plan.md".to_owned()),
         ..passage()
     });
-    for anchor in [blank, outside] {
+    let of_both = Anchor::Passage(PassageAnchor {
+        file: Some("docs/plan.md".to_owned()),
+        ..passage_of_text()
+    });
+    for anchor in [blank, outside, of_both] {
         let (code, _) = window.save(PANEL, None, Some(anchor), "why?").unwrap_err();
         assert_eq!(code, ErrorCode::InvalidRequest);
     }

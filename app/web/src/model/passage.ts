@@ -10,14 +10,10 @@ export const TEXT_MAX_BYTES = 2_000;
 const TEXT_MAX_LINES = 40;
 const NEIGHBOUR_CHARACTERS = 60;
 
-/** The shortest neighbour that can tell a place without the other one. */
+/** The shortest text that can tell a place on its own: one neighbour, or a block that was moved. */
 const TELLING_CHARACTERS = 20;
 /** The farthest apart the neighbours of a rewritten passage are. */
 const CHANGED_MAX_CHARACTERS = 4_000;
-/** The farthest a passage kept only by its start is looked for its end. */
-const CUT_MAX_CHARACTERS = 20_000;
-/** The most places of a neighbour that are looked at for a rewritten passage. */
-const NEIGHBOUR_MAX_PLACES = 1_000;
 
 /** A block of a note, by its offsets in the text and its source lines. Those of code are the code's. */
 export interface NoteBlock {
@@ -26,6 +22,8 @@ export interface NoteBlock {
   first: number;
   last: number;
   code: boolean;
+  /** A cell of a table. */
+  cell: boolean;
 }
 
 /** A Markdown document as it is drawn: a line break between two blocks, and any other run of white space one space. */
@@ -63,7 +61,8 @@ export interface PassageRange {
 export type PassagePlace =
   /** `changed`: these words stand now where it was, or none do. */
   | ({ at: 'found' | 'changed' } & PassageRange)
-  | { at: 'lost' | 'other' };
+  | { at: 'lost' }
+  | { at: 'other' };
 
 export type PartPlace =
   /** `diagram`: which one of a document. `text` is `null` for a part of a block that isn't drawn now, but is the one it was. */
@@ -159,12 +158,16 @@ export function passageAt(note: DrawnNote, from: number, to: number): PassageAnc
       // What follows one kept only by its start doesn't touch it.
       after: once(text, words.cut ? kept : kept + words.after),
       both: single(between(words, text)) !== undefined,
-      gap: words.cut ? tells(words.after) && single(places(text, words.after)) === end : gapOf(words, text) !== undefined,
+      gap: (words.cut || neighbour(text, words.before) !== undefined) && neighbour(text, words.after) !== undefined,
     },
+    ...(isWhole(note, start, end) ? { whole: true } : {}),
   };
 }
 
-const tells = (neighbour: string): boolean => [...neighbour].length >= TELLING_CHARACTERS;
+const tells = (text: string): boolean => [...text].length >= TELLING_CHARACTERS;
+
+/** The only place of a neighbour that tells one. */
+const neighbour = (text: string, words: string): number | undefined => (tells(words) ? single(places(text, words)) : undefined);
 
 /** The places where the passage has both its neighbours. An empty one is an end of the document. */
 function* between(
@@ -179,86 +182,97 @@ function* between(
   else for (const at of places(all, whole)) yield at + before.length;
 }
 
+/** Whether no word goes on over `at`. An apostrophe between letters is in one. */
+const parted = (text: string, at: number): boolean =>
+  !(/[\p{L}\p{M}\p{N}_]['’]?$/u.test(text.slice(Math.max(0, at - 3), at)) && /^['’]?[\p{L}\p{M}\p{N}_]/u.test(text.slice(at, at + 3)));
+
+const startsLine = (text: string, at: number): boolean => at === 0 || text[at - 1] === '\n';
+const endsLine = (text: string, at: number): boolean => at === text.length || text[at] === '\n';
+
+/** Whether this is one or more whole blocks of prose: a cell or a line of code says too little of where it is. */
+function isWhole({ text, blocks }: DrawnNote, from: number, to: number): boolean {
+  // A line break inside a block is none between two.
+  const breaks = (at: number): boolean => blocks.some(({ start, end }) => start === at + 1 || end === at || end === at + 1);
+  return startsLine(text, from) && endsLine(text, to) && (from === 0 || breaks(from - 1)) && (to === text.length || breaks(to))
+    && !blocks.some(({ start, end, code, cell }) => (code || cell) && start < to && from < end);
+}
+
+/** Where the passage's words stand as whole blocks. */
+function* blocksOf({ text }: PassageAnchor, note: DrawnNote): Generator<number> {
+  for (const at of places(note.text, text)) if (isWhole(note, at, at + text.length)) yield at;
+}
+
 /**
- * Where the passage's words stand, by what is around them. Where the picked one of several was
- * removed, one left can have come to stand beside its neighbour. So what stood in several places and
- * stands in one now is no proof.
+ * Where the passage is found: with both its neighbours or, if its words stood once when it was picked,
+ * with one that tells or moved as whole blocks. What stood in several places is no proof where one is
+ * left or was moved: that can be another one than was picked. `null` when the words stand where it may
+ * be but isn't known to be, `undefined` when they don't.
  */
-function wordsAt(anchor: PassageAnchor, { text: all }: DrawnNote): number | undefined {
-  const { text, before, after, cut, only } = anchor;
-  const left = before + text;
-  const right = cut ? text : text + after;
+function wordsAt(anchor: PassageAnchor, note: DrawnNote): number | null | undefined {
+  const { text: all } = note;
+  const { text, before, after, cut, only, whole } = anchor;
   const both = single(between(anchor, all));
   if (both !== undefined) {
     // No neighbour is an end of the document, which no other place shares.
-    return only.both && (before === '' || only.before || !once(all, left))
-      && (cut || after === '' || only.after || !once(all, right)) ? both : undefined;
+    return only.both && (before === '' || only.before || !once(all, before + text))
+      && (cut || after === '' || only.after || !once(all, text + after)) ? both : null;
   }
-  if (only.text || !once(all, text)) {
-    const byBefore = only.before && tells(before) ? single(places(all, left)) : undefined;
-    const byAfter = !cut && only.after && tells(after) ? single(places(all, right)) : undefined;
-    if (byBefore !== undefined && byAfter !== undefined) return undefined;
-    if (byBefore !== undefined) return byBefore + before.length;
-    if (byAfter !== undefined) return byAfter;
+  if (cut) return undefined;
+  const at = only.text ? single(places(all, text)) : undefined;
+  if (at !== undefined) {
+    const end = at + text.length;
+    // On the side that changed it still ends where a line does, if it did, and where a word does otherwise.
+    const left = neighbour(all, before);
+    if (left !== undefined && left + before.length === at && (endsLine(after, 0) ? endsLine : parted)(all, end)) return at;
+    if (neighbour(all, after) === end && (startsLine(before, before.length) ? startsLine : parted)(all, at)) return at;
   }
-  return only.text ? single(places(all, text)) : undefined;
+  if (!whole) return undefined;
+  const moved = single(blocksOf(anchor, note));
+  if (moved !== undefined && only.text && tells(text)) return moved;
+  return blocksOf(anchor, note).next().done ? undefined : null;
 }
 
-/** Where a passage kept only by its start ends: at what stood after it, else as many lines on as it had. */
-function cutRange({ start, end, text, after, only }: PassageAnchor, note: DrawnNote, at: number): PassageRange {
+/** Where a passage kept only by its start ends: at the only place of what stood after it. */
+function cutRange({ start, end, text, after, only }: PassageAnchor, note: DrawnNote, at: number): PassageRange | undefined {
   const from = at + text.length;
-  // A short one was all there was up to the document's end.
-  const next = tells(after) ? note.text.indexOf(after, from)
-    : note.text.endsWith(after) ? note.text.length - after.length : -1;
-  if (next >= from && next - from <= CUT_MAX_CHARACTERS) {
-    const to = rangeAt(note, at, next);
-    // One that stood elsewhere too can be another passage's now, and text can be new at the document's end.
-    if ((only.gap && once(note.text, after)) || to.last - to.first === end - start) return to;
-  }
-  const range = rangeAt(note, at, from);
-  const bottom = note.blocks.at(-1)?.last ?? range.last;
-  return { ...range, last: Math.max(range.last, Math.min(range.first + end - start, bottom)) };
+  const rest = note.text.slice(from);
+  // A short one was all there was up to the document's end, and is only there.
+  const to = tells(after) ? single(places(rest, after)) : rest.endsWith(after) ? rest.length - after.length : undefined;
+  if (to === undefined) return undefined;
+  const range = rangeAt(note, at, from + to);
+  // One that stood elsewhere too can be another passage's now, and text can be new at the document's end.
+  return only.gap || range.last - range.first === end - start ? range : undefined;
 }
 
-/** The only place between two neighbours that tell one, near each other; its white space too. */
-function gapOf({ before, after }: Pick<PassageAnchor, 'before' | 'after'>, text: string): [start: number, end: number] | undefined {
-  if (!tells(before) || !tells(after)) return undefined;
-  // With the passage gone, one break or space is left of the two that were around it.
-  const joined = before.at(-1) === after[0] && isSpace(after, 0) ? 1 : 0;
-  let gap: [start: number, end: number] | undefined;
-  let looked = 0;
-  for (const at of places(text, before)) {
-    if ((looked += 1) > NEIGHBOUR_MAX_PLACES) return undefined;
-    const start = at + before.length;
-    const near = text.slice(start - joined, start + CHANGED_MAX_CHARACTERS + after.length);
-    for (const end of places(near, after)) {
-      if (gap !== undefined) return undefined;
-      gap = [start, Math.max(start, start - joined + end)];
-    }
-  }
-  return gap;
-}
-
-/** What stands between the neighbours of a passage that isn't there any more. */
-function rewritten(anchor: PassageAnchor, note: DrawnNote): PassageRange | undefined {
+/** What stands now between the neighbours of a passage that isn't there any more. */
+function rewritten({ before, after, cut, only }: PassageAnchor, note: DrawnNote): PassageRange | undefined {
   const { text } = note;
   // Rows with the same text around each look alike: with this one removed, the next would be its place.
-  const gap = anchor.only.gap ? gapOf(anchor, text) : undefined;
-  // The old words between them are another passage's: this one's place would have been found.
-  if (gap === undefined || text.slice(...gap).includes(anchor.text)) return undefined;
-  const [start, end] = trimmed(text, ...gap);
-  return start === end ? rangeAt(note, gap[0], gap[0]) : rangeAt(note, start, end);
+  if (cut || !only.gap) return undefined;
+  const [left, right] = [neighbour(text, before), neighbour(text, after)];
+  if (left === undefined || right === undefined) return undefined;
+  const from = left + before.length;
+  if (right < from || right - from > CHANGED_MAX_CHARACTERS) return undefined;
+  const [start, end] = trimmed(text, from, right);
+  return start === end ? undefined : rangeAt(note, start, end);
 }
 
 /** Where a passage is in what the panel draws now. */
 export function placePassage(anchor: PassageAnchor, drawn: DrawnNote | DrawnDiagram): PassagePlace {
-  if (drawn.type !== 'passage' || drawn.file !== anchor.file) return { at: 'other' };
+  if (drawn.type !== 'passage' || drawn.file !== anchor.file || anchor.of !== undefined) return { at: 'other' };
+  return placeWords(anchor, drawn);
+}
+
+/** The same in a document that is known to be the passage's own. */
+export function placeWords(anchor: PassageAnchor, drawn: DrawnNote): Exclude<PassagePlace, { at: 'other' }> {
   const at = wordsAt(anchor, drawn);
-  if (at !== undefined) {
-    return { at: 'found', ...(anchor.cut ? cutRange(anchor, drawn, at) : rangeAt(drawn, at, at + anchor.text.length)) };
+  if (at === undefined) {
+    const range = rewritten(anchor, drawn);
+    return range === undefined ? { at: 'lost' } : { at: 'changed', ...range };
   }
-  const gap = anchor.cut ? undefined : rewritten(anchor, drawn);
-  return gap === undefined ? { at: 'lost' } : { at: 'changed', ...gap };
+  const range = at === null ? undefined
+    : anchor.cut ? cutRange(anchor, drawn, at) : rangeAt(drawn, at, at + anchor.text.length);
+  return range === undefined ? { at: 'lost' } : { at: 'found', ...range };
 }
 
 /** 16 hex digits that tell one source from another. Nothing depends on them being hard to forge. */

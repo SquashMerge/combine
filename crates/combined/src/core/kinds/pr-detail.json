@@ -23,7 +23,9 @@
         "node": "section",
         "title": "Body",
         "collapsible": false,
-        "children": [{ "node": "markdown", "value": "/body_markdown" }]
+        "children": [
+          { "node": "markdown", "value": "/body_markdown", "about": { "part": "description", "author": "/pull_request/author", "url": "/pull_request/url" } }
+        ]
       },
       {
         "node": "section",
@@ -45,7 +47,11 @@
                     { "label": "URL", "value": { "node": "link", "label": "Open in browser", "url": "/url" } }
                   ]
                 },
-                { "node": "markdown", "value": "/body_markdown" }
+                {
+                  "node": "markdown",
+                  "value": "/body_markdown",
+                  "about": { "part": "review", "id": "/url", "author": "/author", "url": "/url" }
+                }
               ]
             },
             "empty": { "node": "empty", "text": "No reviews shown." }
@@ -70,7 +76,11 @@
                     { "label": "Created", "value": { "node": "time", "value": "/created_at", "format": "datetime" } }
                   ]
                 },
-                { "node": "markdown", "value": "/body_markdown" }
+                {
+                  "node": "markdown",
+                  "value": "/body_markdown",
+                  "about": { "part": "comment", "id": "/id", "author": "/author", "url": "/url" }
+                }
               ]
             },
             "empty": { "node": "empty", "text": "No comments." }

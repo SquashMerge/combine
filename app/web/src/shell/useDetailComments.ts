@@ -1,35 +1,38 @@
 /**
- * Comments made on a diff in a detail popup (#382). There is no panel behind them, so the app keeps
- * them itself, by host, space and what the diff is of: neither a tab nor the popup ending drops
- * one. Only Delete, Discard and a send that arrived take a comment away.
+ * Comments made in a detail popup, on its diff (#382) and on the texts of its record (#515). There is no
+ * panel behind them, so the app keeps them itself, by host, space and what the popup shows: neither a tab
+ * nor the popup ending drops one. Only Delete, Discard and a send that arrived take a comment away.
  *
- * It is a store the drawn parts subscribe to, so that a keystroke in the box redraws no diff.
+ * It is a store the drawn parts subscribe to, so that a keystroke in the box redraws no diff or text.
  */
 import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { PromptPort } from '../ipc/port';
-import { commentPrompt, PROMPT_MAX_BYTES, utf8Bytes } from '../model/commentPrompt';
+import { PROMPT_MAX_BYTES, utf8Bytes } from '../model/commentPrompt';
 import type { DecimalU64 } from '../model/ids';
 import {
-  ADDRESS_TEXT, type CommentPlace, type DiffAnchor, type DiffSubject, linesFixed, linesLabel, pathTooLong, type PickedBy, REQUEST_MAX_BYTES,
-  sameLines, type ThreadChoice, type ThreadSpace,
+  ADDRESS_TEXT, type CommentPlace, type DiffAnchor, type DiffSubject, linesFixed, linesLabel, type PassageAnchor, type PickedBy,
+  type PopupAnchor, REQUEST_MAX_BYTES, sameAnchor, type ThreadChoice, type ThreadSpace,
 } from '../model/panelThreads';
+import { popupPrompt } from '../model/popupPrompt';
 import type { SpaceKey } from '../model/space';
 import { TerminalActionError } from '../model/terminalActions';
+import type { Drawing as DrawnTexts } from '../panels/drawing';
 import { picked, startingChoice } from '../panels/RequestThread';
+import type { DrawnAnchor, TextComments } from '../panels/usePassageComments';
 import {
-  type CardAction, type DiffCard, type DiffComments, type DrawnDiff, type GoTo, type Picking, placeInList,
+  type CardAction, type CommentCard, type DiffComments, type DrawnDiff, type GoTo, type Picking, placeInList,
 } from '../renderers/view/diffComments';
-import { draftPlace, sameDiff, type ShellThreads } from './usePanelThreads';
+import { draftPlace, type Drawing, recordDrawing, sameDiff, type ShellThreads } from './usePanelThreads';
 
 export interface DetailDraft {
   id: DecimalU64;
-  anchor: DiffAnchor;
+  anchor: PopupAnchor;
   text: string;
 }
 
 /** The box, on a new comment or with `id` on that draft. */
 export interface DetailBox {
-  anchor: DiffAnchor;
+  anchor: PopupAnchor;
   id: DecimalU64 | null;
   by: PickedBy;
   text: string;
@@ -37,7 +40,7 @@ export interface DetailBox {
   opened?: string;
 }
 
-/** The comments on one diff. */
+/** The comments on what one popup shows. */
 export interface DetailEntry {
   drafts: readonly DetailDraft[];
   box: DetailBox | null;
@@ -54,7 +57,7 @@ export interface DetailEntry {
   unsure: string | null;
   /** What came of the last send. */
   said: { text: string; refused: boolean } | null;
-  /** Counts the diffs drawn, for where the comments are in them. */
+  /** Counts what was drawn, for where the comments are in it. */
   drawn: number;
 }
 
@@ -95,7 +98,7 @@ export interface SendPlan {
   problem: string | null;
 }
 
-/** A diff's comments, by where they were made. */
+/** Comments, by where they were made: `subject` is what the popup shows. */
 export interface DetailKey {
   space: SpaceKey;
   subject: DiffSubject;
@@ -106,13 +109,19 @@ const keyOf = ({ space, subject }: DetailKey): string => JSON.stringify([space.h
 export class DetailCommentStore {
   private readonly entries = new Map<string, { key: DetailKey; entry: DetailEntry }>();
   private readonly listeners = new Set<() => void>();
-  /** How many popups show each diff. */
+  /** How many popups show each subject. */
   private readonly popups = new Map<string, number>();
   private readonly diffs = new Map<string, DrawnDiff>();
   /** The files of the diff drawn last, whose order the comments keep once it is gone. */
   private readonly files = new Map<string, readonly string[]>();
+  private readonly texts = new Map<string, Drawing>();
+  /** The texts drawn last, whose order the comments keep too. */
+  private readonly lastTexts = new Map<string, Drawing>();
   private readonly places = new WeakMap<DiffAnchor, { diff: DrawnDiff; place: CommentPlace }>();
   private readonly reaches = new Map<string, GoTo>();
+  private readonly textReaches = new Map<string, (anchor: PassageAnchor) => void>();
+  /** Where the user goes once another tab has drawn it. */
+  private going: { id: string; go: () => void } | null = null;
   private made = 0;
 
   constructor(private readonly port: PromptPort) {}
@@ -135,11 +144,12 @@ export class DetailCommentStore {
     if (entry.drafts.length === 0 && entry.box === null && !this.popups.has(id)) {
       this.entries.delete(id);
       if (!this.diffs.has(id)) this.files.delete(id);
+      if (!this.texts.has(id)) this.lastTexts.delete(id);
     } else this.entries.set(id, { key, entry });
     for (const listener of this.listeners) listener();
   }
 
-  /** The diffs of the space with comments that no popup shows, in one text. */
+  /** The subjects of the space with comments that no popup shows, in one text. */
   leftIn({ hostId, path }: SpaceKey): string {
     return JSON.stringify([...this.entries].flatMap(([id, { key, entry }]) => (
       key.space.hostId === hostId && key.space.path === path && !this.popups.has(id) && entry.drafts.length > 0
@@ -151,7 +161,7 @@ export class DetailCommentStore {
 
   unsureInAll = (): boolean => [...this.entries.values()].some(({ entry }) => entry.unsure !== null);
 
-  /** A popup shows this diff's comments until the returned call, which makes a draft of the box's text. */
+  /** A popup shows these comments until the returned call, which makes a draft of the box's text. */
   show(key: DetailKey): () => void {
     const id = keyOf(key);
     this.popups.set(id, (this.popups.get(id) ?? 0) + 1);
@@ -160,6 +170,7 @@ export class DetailCommentStore {
       const left = this.popups.get(id)! - 1;
       if (left > 0) this.popups.set(id, left);
       else this.popups.delete(id);
+      this.stay(key);
       this.leave(key);
       this.change(key, () => ({ expanded: false, scrollTo: null }));
     };
@@ -175,10 +186,27 @@ export class DetailCommentStore {
       this.files.set(id, [...drawn.files].map(({ path }) => path ?? ''));
     }
     this.change(key, ({ drawn: count }) => ({ drawn: count + 1 }));
+    this.arrive(id);
   }
 
-  /** Where the lines are in the diff drawn now, or `null` while none is. */
-  place(key: DetailKey, anchor: DiffAnchor): CommentPlace | null {
+  /** The same of the record's texts. `name` is another one for each drawing of them. */
+  reportTexts(key: DetailKey, name: string, drawn: DrawnTexts['drawn']): void {
+    const id = keyOf(key);
+    if (drawn?.type !== 'texts') {
+      if (!this.texts.delete(id)) return;
+    } else {
+      if (this.texts.get(id)?.key === name) return;
+      const drawing = recordDrawing(drawn, name);
+      this.texts.set(id, drawing);
+      this.lastTexts.set(id, drawing);
+    }
+    this.change(key, ({ drawn: count }) => ({ drawn: count + 1 }));
+    this.arrive(id);
+  }
+
+  /** Where the lines or the words are in what is drawn now, or `null` while that has none of their kind. */
+  place(key: DetailKey, anchor: PopupAnchor): CommentPlace | null {
+    if (anchor.type === 'passage') return this.texts.get(keyOf(key))?.place(anchor) ?? null;
     const diff = this.diffs.get(keyOf(key));
     if (diff === undefined) return null;
     const known = this.places.get(anchor);
@@ -191,31 +219,69 @@ export class DetailCommentStore {
   reach(key: DetailKey, go: GoTo): () => void {
     const id = keyOf(key);
     this.reaches.set(id, go);
+    this.arrive(id);
     return () => {
       if (this.reaches.get(id) === go) this.reaches.delete(id);
     };
   }
 
-  goTo(key: DetailKey, anchor: DiffAnchor, to?: 'thread'): void {
-    this.reaches.get(keyOf(key))?.(anchor, to);
+  reachText(key: DetailKey, go: (anchor: PassageAnchor) => void): () => void {
+    const id = keyOf(key);
+    this.textReaches.set(id, go);
+    this.arrive(id);
+    return () => {
+      if (this.textReaches.get(id) === go) this.textReaches.delete(id);
+    };
   }
 
-  /** In the order of the diff. */
+  /** Goes there now, or once the tab that draws it has. */
+  goTo(key: DetailKey, anchor: PopupAnchor, to?: 'thread'): void {
+    const id = keyOf(key);
+    this.going = {
+      id,
+      go: () => {
+        if (this.place(key, anchor) === null) return;
+        const reach = anchor.type === 'passage' ? this.textReaches.get(id) : this.reaches.get(id);
+        if (reach === undefined) return;
+        this.going = null;
+        if (anchor.type === 'passage') this.textReaches.get(id)!(anchor);
+        else this.reaches.get(id)!(anchor, to);
+      },
+    };
+    this.going.go();
+  }
+
+  /** The user went elsewhere meanwhile. */
+  stay(key: DetailKey): void {
+    if (this.going?.id === keyOf(key)) this.going = null;
+  }
+
+  /** What was just drawn is on its way into the page, and can only be scrolled to there. */
+  private arrive(id: string): void {
+    const { going } = this;
+    if (going?.id === id) setTimeout(() => { if (this.going === going) going.go(); }, 0);
+  }
+
+  /** Those on the texts in their order, then those on the diff in its own. */
   sorted<T extends Pick<DetailDraft, 'id' | 'anchor'>>(key: DetailKey, drafts: readonly T[]): T[] {
     const files = this.files.get(keyOf(key)) ?? [];
-    const file = ({ anchor }: T): number => {
+    const texts = this.lastTexts.get(keyOf(key));
+    const rank = ({ anchor }: T): [group: number, start: number] => {
+      if (anchor.type === 'passage') return [-1, texts?.rank(anchor) ?? 0];
       const at = files.indexOf(anchor.path);
-      return at === -1 ? files.length : at;
+      return [at === -1 ? files.length : at, anchor.start];
     };
-    return [...drafts].sort((a, b) => file(a) - file(b) || a.anchor.start - b.anchor.start || Number(a.id) - Number(b.id));
+    return drafts.map((draft) => ({ draft, rank: rank(draft) }))
+      .sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || Number(a.draft.id) - Number(b.draft.id))
+      .map(({ draft }) => draft);
   }
 
-  /** The box goes to lines just picked, a new one with `text`. Its text on other lines becomes a draft first. */
-  pick(key: DetailKey, anchor: DiffAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice, text = ''): void {
+  /** The box goes to what was just picked, a new one with `text`. Its text on other lines becomes a draft first. */
+  pick(key: DetailKey, anchor: PopupAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice, text = ''): void {
     const { box, out } = this.entry(key);
     if (out) return;
     // Lines made longer or shorter are the same comment, and so is the same pick again.
-    if (box !== null && ((extended && !linesFixed(box)) || sameLines(box.anchor, anchor))) {
+    if (box !== null && ((extended && !linesFixed(box)) || sameAnchor(box.anchor, anchor))) {
       this.change(key, () => ({ box: box.id === null ? { ...box, anchor, by } : { ...box, by }, wantsFocus: true }));
       return;
     }
@@ -299,8 +365,13 @@ export class DetailCommentStore {
     // No thread is behind a popup, so no program is known to have taken a bound agent's place.
     const terminal = picked(entry.choice, space, null);
     const diff = this.diffs.get(keyOf(key));
+    const texts = this.texts.get(keyOf(key));
     const app = space.terminals.find(({ id }) => id === terminal)?.agent?.app ?? null;
-    const message = commentPrompt(key.subject.label, drafts.map(({ anchor, text }) => {
+    const message = popupPrompt(key.subject.label, drafts.map(({ anchor, text }) => {
+      if (anchor.type === 'passage') {
+        const place = texts?.draftPlace(anchor);
+        return { text, anchor: { ...anchor, ...(place?.type === 'at' ? { start: place.start, end: place.end } : {}), lost: place?.type === 'lost' } };
+      }
       const place = draftPlace(anchor, diff);
       return { text, anchor: place.type === 'at' ? { ...anchor, ...place, type: 'diff' } : { ...anchor, lost: place.type === 'lost' } };
     }), app);
@@ -362,29 +433,39 @@ export function useDetailComments(port: PromptPort | undefined, threads: ShellTh
 
 const nothing = (): (() => void) => () => {};
 
-/** Part of a diff's entry, redrawing the caller when that part changes. */
+/** Part of an entry, redrawing the caller when that part changes. */
 export function useDetailEntry<T>(offer: DetailCommentsOffer | undefined, key: DetailKey | null, read: (entry: DetailEntry) => T): T {
   return useSyncExternalStore(offer?.store.subscribe ?? nothing, () => read(offer === undefined || key === null ? EMPTY : offer.store.entry(key)));
 }
 
-const cards = new WeakMap<DetailDraft, [DiffCard, DiffCard]>();
+const cards = new WeakMap<DetailDraft, [CommentCard, CommentCard]>();
 /** The same object for as long as the draft is, so that only a changed comment is drawn again. */
-function cardOf(draft: DetailDraft, unsure: boolean): DiffCard {
+function cardOf<A extends PopupAnchor>(draft: DetailDraft & { anchor: A }, unsure: boolean): CommentCard<A> {
   let both = cards.get(draft);
   if (both === undefined) {
-    const card: DiffCard = {
+    const card: CommentCard = {
       ...draft, label: 'Not sent', said: null, note: null, finished: false, waiting: false,
       buttons: [{ action: 'edit', label: 'Edit' }, { action: 'remove', label: 'Delete' }],
     };
     cards.set(draft, both = [card, { ...card, label: 'May have been sent' }]);
   }
-  return both[Number(unsure)]!;
+  return both[Number(unsure)]! as CommentCard<A>;
 }
 
-/** What lets the popup's diff be commented on. `onTouch` is told of a pick and of a card's button. */
-export function useDetailDiff(offer: DetailCommentsOffer | undefined, key: DetailKey | null, onTouch: () => void): DiffComments | undefined {
+const onDiff = (draft: DetailDraft): draft is DetailDraft & { anchor: DiffAnchor } => draft.anchor.type === 'diff';
+const onText = (draft: DetailDraft): draft is DetailDraft & { anchor: PassageAnchor } => draft.anchor.type === 'passage';
+
+/** What a popup's diff and its texts can be commented on with. */
+export interface PopupComments {
+  diff: DiffComments | undefined;
+  texts: TextComments | undefined;
+}
+
+/** What lets what the popup draws be commented on. `onTouch` is told of a pick and of a card's button. */
+export function usePopupComments(offer: DetailCommentsOffer | undefined, key: DetailKey | null, onTouch: () => void): PopupComments {
   const drafts = useDetailEntry(offer, key, (entry) => entry.drafts);
   const anchor = useDetailEntry(offer, key, ({ box }) => box?.anchor);
+  const id = useDetailEntry(offer, key, ({ box }) => box?.id ?? null);
   const fixed = useDetailEntry(offer, key, ({ box }) => linesFixed(box));
   const out = useDetailEntry(offer, key, (entry) => entry.out);
   const unsure = useDetailEntry(offer, key, (entry) => entry.unsure !== null);
@@ -397,35 +478,54 @@ export function useDetailDiff(offer: DetailCommentsOffer | undefined, key: Detai
   const does = useMemo(() => {
     if (store === undefined || key === null) return undefined;
     const start = () => startingChoice(null, latest.current!.space(key.space));
+    const act = (id: DecimalU64, action: CardAction) => {
+      touch.current();
+      if (action === 'edit') store.edit(key, id, start());
+      else if (action === 'remove') store.remove(key, id);
+      else if (action === 'show') store.showRow(key, id);
+    };
     return {
-      pick: (lines: DiffAnchor, how: Picking) => {
-        touch.current();
-        store.pick(key, lines, how.by, how.extended, start());
+      diff: {
+        pick: (lines: DiffAnchor, how: Picking) => {
+          touch.current();
+          store.pick(key, lines, how.by, how.extended, start());
+        },
+        address: (lines: DiffAnchor, by: Picking['by']) => {
+          touch.current();
+          store.pick(key, lines, by, false, start(), ADDRESS_TEXT);
+        },
+        report: (drawn: DrawnDiff | null) => store.report(key, drawn),
+        reach: (go: GoTo) => store.reach(key, go),
+        act,
       },
-      address: (lines: DiffAnchor, by: Picking['by']) => {
-        touch.current();
-        store.pick(key, lines, by, false, start(), ADDRESS_TEXT);
-      },
-      report: (drawn: DrawnDiff | null) => store.report(key, drawn),
-      reach: (go: GoTo) => store.reach(key, go),
-      act: (id: DecimalU64, action: CardAction) => {
-        touch.current();
-        if (action === 'edit') store.edit(key, id, start());
-        else if (action === 'remove') store.remove(key, id);
-        else if (action === 'show') store.showRow(key, id);
+      texts: {
+        pick: (words: DrawnAnchor, by: Picking['by']) => {
+          if (words.type !== 'passage') return;
+          touch.current();
+          store.pick(key, words, by, false, start());
+        },
+        report: (name: string, drawn: DrawnTexts['drawn']) => store.reportTexts(key, name, drawn),
+        reach: (go: (anchor: DrawnAnchor) => void) => store.reachText(key, go),
+        act,
       },
     };
   }, [key, store]);
-  return useMemo((): DiffComments | undefined => (does === undefined || key === null ? undefined : {
-    ...does,
+  const diff = useMemo((): DiffComments | undefined => (does === undefined || key === null ? undefined : {
+    ...does.diff,
     subject: key.subject,
-    picked: anchor === undefined ? null : { anchor, fixed },
-    pick: out ? undefined : does.pick,
-    address: does.address,
-    cards: drafts.map((draft) => cardOf(draft, unsure)),
+    picked: anchor?.type === 'diff' ? { anchor, fixed } : null,
+    pick: out ? undefined : does.diff.pick,
+    cards: drafts.filter(onDiff).map((draft) => cardOf(draft, unsure)),
     cardsOff: out,
   }), [anchor, does, drafts, fixed, key, out, unsure]);
+  const texts = useMemo((): TextComments | undefined => (does === undefined ? undefined : {
+    ...does.texts,
+    picked: anchor?.type === 'passage' ? anchor : null,
+    editing: id,
+    pick: out ? undefined : does.texts.pick,
+    cards: drafts.filter(onText).map((draft) => cardOf(draft, unsure)),
+    commented: anchor !== undefined || drafts.length > 0,
+    off: out,
+  }), [anchor, does, drafts, id, out, unsure]);
+  return { diff, texts };
 }
-
-/** Whether the box takes no text, since the file's path is too long to quote. */
-export const unquotable = (box: DetailBox): boolean => pathTooLong(box.anchor.path);

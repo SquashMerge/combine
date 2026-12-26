@@ -8,6 +8,7 @@
 import { EMIT_PAYLOAD_BYTES, EMIT_PAYLOAD_DEPTH, formatPointer, parseBinding, parsePointer, serializeEmitPayload } from './binder';
 import type { BoundNode, ViewError } from './binder';
 import {
+  ABOUT_MEMBERS,
   ACTIONS,
   COLUMN_MEMBERS,
   FIELD_MEMBERS,
@@ -23,6 +24,7 @@ import {
   RESERVED_ACTION_SLOTS,
   RESERVED_MEMBERS,
   STATE_KEY,
+  TEXT_PARTS,
   TIME_FORMATS,
   TONES,
   UNSUPPORTED_NODES,
@@ -187,6 +189,16 @@ function checkValue(
       return;
     case 'on':
       checkOn(out, value, path);
+      return;
+    case 'about':
+      if (!isPlain(value)) {
+        fail(out, path, 'must be an object');
+        return;
+      }
+      checkMembers(out, value, path, ABOUT_MEMBERS, { phrase: 'about', inItem: false, reserved: false });
+      if (typeof value.part === 'string' && !TEXT_PARTS.has(value.part)) {
+        fail(out, [...path, 'part'], 'must be "description", "comment" or "review"');
+      }
       return;
   }
 }

@@ -97,6 +97,20 @@
   color: var(--danger);
 }
 
+/* Around what is drawn, for the comments on its texts. Without any it takes no part in the layout. */
+.data-panel-page {
+  display: contents;
+}
+
+/* The margin of the marks, as beside a panel's document, and room for the button under the last line. */
+.data-panel-page[data-comments] {
+  position: relative;
+  display: block;
+  flex: none;
+  padding-right: 48px;
+  padding-bottom: 24px;
+}
+
 .data-panel-content {
   flex: 1 1 auto;
   min-height: 0;

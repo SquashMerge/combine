@@ -1,7 +1,7 @@
 //! The request threads of panels (version 24): what the user asks about a panel, the agent's
 //! answers and why a request waits. Request numbers come from the daemon.
 
-use crate::codec::deserialize_present;
+use crate::codec::{deserialize_present, is_false};
 use serde::{Deserialize, Serialize};
 
 use crate::{RequestId, TermId};
@@ -87,6 +87,9 @@ struct FlatAnchor {
     before: Option<String>,
     after: Option<String>,
     only: Option<Only>,
+    #[serde(default)]
+    whole: bool,
+    of: Option<ItemText>,
     kind: Option<PartKind>,
     id: Option<String>,
     note: Option<NoteBlock>,
@@ -120,6 +123,8 @@ impl TryFrom<FlatAnchor> for Anchor {
                 after: flat.after.ok_or("missing field `after`")?,
                 only: flat.only.ok_or("missing field `only`")?,
                 lost,
+                whole: flat.whole,
+                of: flat.of,
             }),
             AnchorTag::Part => Anchor::Part(PartAnchor {
                 kind: flat.kind.ok_or("missing field `kind`")?,
@@ -154,8 +159,8 @@ pub struct DiffAnchor {
     pub about: Option<AboutThread>,
 }
 
-/// A passage of a panel's Markdown as it is drawn, with the source lines it comes from, `start` to
-/// `end` inclusive.
+/// A passage of a panel's Markdown as it is drawn, or of one of the texts of the record it shows,
+/// with the source lines it comes from, `start` to `end` inclusive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassageAnchor {
     /// The project file the panel shows, as its `panels` entry has it. `null` for Markdown of the
@@ -173,6 +178,38 @@ pub struct PassageAnchor {
     pub only: Only,
     /// It wasn't found when the comment was sent. A client sends `false`.
     pub lost: bool,
+    /// It was one or more whole blocks of prose, with no table cell or code in it, so it can be found
+    /// where they were moved. Left out when it wasn't.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub whole: bool,
+    /// Set when the text is one of a record's, which `start` and `end` then count the lines of, and
+    /// left out otherwise. `file` is `null` with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<ItemText>,
+}
+
+/// One of the texts of an issue or a pull request, which other people may have written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemText {
+    /// The selection the record was loaded for.
+    pub subject: Subject,
+    pub part: TextPart,
+    /// The source's own ID of a comment or a review. `null` for the description.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub id: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub author: Option<String>,
+    /// It starts with `https://`.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextPart {
+    Description,
+    Comment,
+    Review,
 }
 
 /// What stood in one place only when a passage was picked: its text, that text after `before`, that

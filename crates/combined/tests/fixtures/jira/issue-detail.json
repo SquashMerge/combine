@@ -174,8 +174,8 @@
                 },
                 "created": "2026-03-02T10:00:00.000Z",
                 "updated": "2026-03-02T10:00:00.000Z",
-                "id": "1",
-                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "id": "2",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/2",
                 "body": {
                   "type": "doc",
                   "version": 1,
@@ -229,12 +229,16 @@
           {
             "author": "Grace Sample",
             "created_at": "2026-03-01T09:15:00.000-08:00",
-            "body_markdown": "Looks **good**"
+            "body_markdown": "Looks **good**",
+            "id": "1",
+            "url": "https://acme.atlassian.net/browse/PROJ-45?focusedCommentId=1"
           },
           {
             "author": "Ada Example",
             "created_at": "2026-03-02T10:00:00.000Z",
-            "body_markdown": "Thanks"
+            "body_markdown": "Thanks",
+            "id": "2",
+            "url": "https://acme.atlassian.net/browse/PROJ-45?focusedCommentId=2"
           }
         ],
         "comments_coverage": "All comments shown"
@@ -354,8 +358,8 @@
                 },
                 "created": "2026-03-02T10:00:00.000+0100",
                 "updated": "2026-03-02T10:00:00.000+0100",
-                "id": "1",
-                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "id": "2",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/2",
                 "body": {
                   "type": "doc",
                   "version": 1,
@@ -383,8 +387,8 @@
                 },
                 "created": "2026-03-03T10:00:00.000+0100",
                 "updated": "2026-03-03T10:00:00.000+0100",
-                "id": "1",
-                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "id": "3",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/3",
                 "body": {
                   "type": "doc",
                   "version": 1,
@@ -432,17 +436,23 @@
           {
             "author": "Ada Example",
             "created_at": "2026-03-01T10:00:00.000+01:00",
-            "body_markdown": "Note 1"
+            "body_markdown": "Note 1",
+            "id": "1",
+            "url": "https://acme.atlassian.net/browse/PROJ-47?focusedCommentId=1"
           },
           {
             "author": "Ada Example",
             "created_at": "2026-03-02T10:00:00.000+01:00",
-            "body_markdown": "Note 2"
+            "body_markdown": "Note 2",
+            "id": "2",
+            "url": "https://acme.atlassian.net/browse/PROJ-47?focusedCommentId=2"
           },
           {
             "author": "Ada Example",
             "created_at": "2026-03-03T10:00:00.000+01:00",
-            "body_markdown": "Note 3"
+            "body_markdown": "Note 3",
+            "id": "3",
+            "url": "https://acme.atlassian.net/browse/PROJ-47?focusedCommentId=3"
           }
         ],
         "comments_total": 120
@@ -605,8 +615,8 @@
                 },
                 "created": "2026-03-01T09:16:00.000Z",
                 "updated": "2026-03-01T09:16:00.000Z",
-                "id": "1",
-                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "id": "2",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/2",
                 "body": {
                   "type": "doc",
                   "version": 1,
@@ -652,12 +662,16 @@
           {
             "author": "Unknown author",
             "created_at": "2026-03-01T09:15:00.000Z",
-            "body_markdown": "a"
+            "body_markdown": "a",
+            "id": "1",
+            "url": "https://acme.atlassian.net/browse/PROJ-49?focusedCommentId=1"
           },
           {
             "author": "Unknown author",
             "created_at": "2026-03-01T09:16:00.000Z",
-            "body_markdown": "b"
+            "body_markdown": "b",
+            "id": "2",
+            "url": "https://acme.atlassian.net/browse/PROJ-49?focusedCommentId=2"
           }
         ],
         "comments_coverage": "All comments shown"
@@ -733,7 +747,9 @@
           {
             "author": "Ada Example",
             "created_at": "2026-03-01T09:15:00.000Z",
-            "body_markdown": ""
+            "body_markdown": "",
+            "id": "1",
+            "url": "https://acme.atlassian.net/browse/PROJ-50?focusedCommentId=1"
           }
         ],
         "comments_coverage": "All comments shown"

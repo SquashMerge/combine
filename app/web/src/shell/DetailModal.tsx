@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { DetailPanelPort, OpenUrlPort } from '../ipc/port';
 import { parseDecimalU64 } from '../model/ids';
-import type { DiffSubject } from '../model/panelThreads';
+import type { DiffSubject, PopupAnchor } from '../model/panelThreads';
 import type { DetailScope, DetailView, PanelEntry } from '../model/panels';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import { createPageAttempts } from '../panels/laterPages';
@@ -11,7 +11,7 @@ import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { ApproveSheet, trapDialogTab } from './ApproveSheet';
 import { CloseQuestion, CommentStrip } from './DetailComments';
 import { giveFocusTo } from './dialogFocus';
-import { type DetailCommentsOffer, type DetailKey, unsent, useDetailDiff, useDetailEntry } from './useDetailComments';
+import { type DetailCommentsOffer, type DetailKey, unsent, useDetailEntry, usePopupComments } from './useDetailComments';
 
 interface DetailModalProps {
   scope: DetailScope;
@@ -64,16 +64,21 @@ function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, comment
     },
     () => latest.current?.plugin.announcement ?? null,
   ), []);
-  const diff = useDetailDiff(
+  const { diff, texts } = usePopupComments(
     comments, view.plugin.announcement?.subject?.id === commentKey?.subject.id ? commentKey : null, onTouch,
   );
   return <DataPanel
     hostId={scope.hostId} space={scope.space} panelId={view.panel} nativeSession={scope.nativeSession}
     session={0} entry={viewEntry(view)} port={port} focused connected privateView pageAttempts={attempts}
-    comments={diff} relatedDetail={relatedDetail} {...(onReviewSources === undefined ? {} : { onReviewSources })}
+    comments={diff} textComments={texts} relatedDetail={relatedDetail} {...(onReviewSources === undefined ? {} : { onReviewSources })}
     onReviewPrivateApprove={onReviewPrivateApprove} {...(openUrlPort === undefined ? {} : { openUrlPort })}
   />;
 }
+
+/** What the comments on it are on, by the kind that draws it. */
+const DRAWS: Readonly<Record<string, PopupAnchor['type']>> = {
+  'combine/issue-detail': 'passage', 'combine/pr-detail': 'passage', 'combine/diff': 'diff',
+};
 
 export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, comments, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
@@ -166,7 +171,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
   function moveTab(event: KeyboardEvent<HTMLButtonElement>, at: number) {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      if (!event.repeat && !event.nativeEvent.isComposing) setIndex(at);
+      if (!event.repeat && !event.nativeEvent.isComposing) choose(at);
       return;
     }
     const next = event.key === 'ArrowRight' ? (at + 1) % tabs.length
@@ -177,6 +182,21 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
     setTabStop(next);
     buttons.current[next]?.focus();
   }
+
+  const open = (at: number): void => {
+    setTabStop(at);
+    setIndex(at);
+  };
+  /** The user's own choice of a tab, which a place still to come from the list doesn't change again. */
+  function choose(at: number): void {
+    if (commentKey !== null) store?.stay(commentKey);
+    open(at);
+  }
+  /** Opens the tab where a comment's place is, if there is one. */
+  const openTab = (type: PopupAnchor['type']): (() => void) | undefined => {
+    const at = views.findIndex(({ plugin }) => DRAWS[plugin.kind?.id ?? ''] === type);
+    return at < 0 ? undefined : () => open(at);
+  };
 
   const view = views[index];
   return (
@@ -232,7 +252,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
                   type="button" role="tab" id={`${id}-tab-${at}`} aria-controls={`${id}-view-${at}`}
                   aria-selected={at === index} tabIndex={at === tabStop ? 0 : -1}
                   onKeyDown={(event) => moveTab(event, at)}
-                  onClick={() => { setTabStop(at); setIndex(at); }}
+                  onClick={() => choose(at)}
                 >
                   {pr.current ? ['Detail', 'Checks', 'Diff'][at] : tab}
                 </button>
@@ -254,7 +274,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
             </div>
           ))}
           {comments !== undefined && commentKey !== null && (
-            <CommentStrip offer={comments} at={commentKey} hidden={asking} next={() => heading.current} />
+            <CommentStrip offer={comments} at={commentKey} hidden={asking} next={() => heading.current} openTab={openTab} />
           )}
           {asking && <CloseQuestion count={count} unsure={unsure} onKeep={keepOpen} onDiscard={() => {
             store?.discard(commentKey!);

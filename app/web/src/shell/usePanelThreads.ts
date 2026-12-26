@@ -41,6 +41,7 @@ import {
   isUnfinished,
   removedName,
 } from '../model/panelThreads';
+import { type DrawnTexts, type ItemPlace, placeInTexts } from '../model/itemTexts';
 import { type DrawnDiagram, type DrawnNote, type PassagePlace, placePart, placePassage } from '../model/passage';
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
@@ -88,7 +89,7 @@ export const sameDiff = (a: DrawnDiff, b: DrawnDiff): boolean => {
 };
 
 /** What a panel draws, as its comments need it: which are on it, and where. */
-interface Drawing {
+export interface Drawing {
   /** Of the comments it can have, as `subjectOf` names it. */
   subject: string;
   /** Another one when what is drawn changed. */
@@ -169,6 +170,38 @@ function textDrawing(drawn: DrawnNote | DrawnDiagram, key: string): Drawing {
       // A part of a Mermaid panel has no lines to name.
       if ((at !== 'here' && at !== 'undrawn') || start === undefined || end === undefined) return UNCHECKED;
       if (label !== undefined) return { type: 'relabelled', start, end };
+      return { type: 'at', start, end, section: 0, blob: null };
+    },
+  };
+}
+
+/** The texts of a record. Places and draft places are of a passage in its own text. */
+export function recordDrawing(drawn: DrawnTexts, key: string): Drawing {
+  /** Each is looked for once in a drawing. */
+  const found = new WeakMap<CommentAnchor, ItemPlace>();
+  const placeOfPassage = (anchor: CommentAnchor): ItemPlace => {
+    if (anchor.type !== 'passage') return { at: 'other' };
+    let place = found.get(anchor);
+    if (place === undefined) found.set(anchor, place = placeInTexts(anchor, drawn));
+    return place;
+  };
+  return {
+    subject: `text:${drawn.subject.id}`,
+    key,
+    place(anchor) {
+      const place = placeOfPassage(anchor);
+      if (!('first' in place)) return { at: place.at };
+      return { at: place.at === 'found' ? 'here' : 'changed', start: place.first, end: place.last };
+    },
+    rank(anchor) {
+      const place = placeOfPassage(anchor);
+      if (!('text' in place)) return LAST;
+      return place.text * 1e9 + ('first' in place ? place.start : 1e9 - 1);
+    },
+    draftPlace(anchor) {
+      const { at, start, end } = this.place(anchor);
+      if (at === 'lost' || at === 'changed' || at === 'gone') return { type: 'lost' };
+      if (at !== 'here' || start === undefined || end === undefined) return UNCHECKED;
       return { type: 'at', start, end, section: 0, blob: null };
     },
   };
@@ -493,13 +526,13 @@ export class ThreadStore implements ThreadControls {
   }
 
   /**
-   * The Markdown or the diagram the panel draws now, or `null` once it draws none. `key` names what is
+   * The Markdown, the diagram or the record's texts the panel draws now, or `null` once it draws none. `key` names what is
    * shown and its revision: the same one again changes nothing.
    */
-  reportText(space: SpaceKey, panel: string, key: string, drawn: DrawnNote | DrawnDiagram | null): void {
+  reportText(space: SpaceKey, panel: string, key: string, drawn: DrawnNote | DrawnDiagram | DrawnTexts | null): void {
     const before = this.drawings.get(keyOf(space, panel))?.key;
     if (drawn !== null) {
-      if (before !== key) this.draw(space, panel, textDrawing(drawn, key));
+      if (before !== key) this.draw(space, panel, drawn.type === 'texts' ? recordDrawing(drawn, key) : textDrawing(drawn, key));
     } else if (typeof before === 'string') this.draw(space, panel, null);
   }
 

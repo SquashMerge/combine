@@ -38,7 +38,13 @@
         "children": [
           {
             "node": "markdown",
-            "value": "{/body:truncate(200)}"
+            "value": "{/body:truncate(200)}",
+            "about": {
+              "part": "comment",
+              "id": "/id",
+              "author": "/author",
+              "url": "/url"
+            }
           },
           {
             "node": "chips",

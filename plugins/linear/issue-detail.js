@@ -6,6 +6,13 @@ const LIST_COMMENTS = "list_comments";
 const FETCH_COMMENTS = 100;
 const SHOW_COMMENTS = 20;
 const DETAIL_MAX = 256 * 1024;
+// A comment's link, at most as long as Combine types one. Any other that the record's check might
+// refuse is left out: it must not cost the user the whole detail.
+const LINK_MAX = 300;
+const LINK_REST = /^(?:[A-Za-z0-9._~\/?#=&+:@!$'()*,;-]|%[A-Fa-f0-9]{2})+$/;
+const LINK_START = "https://linear.app/";
+/** With this the largest detail is 214 KiB, so nothing else in it needs a cut. */
+const TIME_MAX = 64;
 
 export default async function load(ctx) {
   const { workspace, team } = ctx.params;
@@ -40,7 +47,7 @@ export default async function load(ctx) {
     const payload = payloadOf(await ctx.mcp.call("linear", LIST_COMMENTS, {
       issueId: selected.id, limit: FETCH_COMMENTS, orderBy: "createdAt",
     }));
-    const discussion = commentsOf(payload);
+    const discussion = commentsOf(payload, issue.url);
     const detail = { issue, body_markdown, ...discussion };
     if (utf8Bytes(JSON.stringify(detail)) > DETAIL_MAX) throw new Malformed();
     return ok(TYPE, [detail]);
@@ -60,7 +67,7 @@ function selectionOf(ctx) {
   }
 }
 
-function commentsOf({ comments, hasNextPage, cursor, totalCount }) {
+function commentsOf({ comments, hasNextPage, cursor, totalCount }, issueUrl) {
   if (!Array.isArray(comments) || comments.length > FETCH_COMMENTS
       || typeof hasNextPage !== "boolean") {
     throw new Malformed();
@@ -81,8 +88,13 @@ function commentsOf({ comments, hasNextPage, cursor, totalCount }) {
     const comment = object(raw);
     const record = {
       author: cut(object(comment.author).name, 256, true),
-      created_at: dateTime(comment.createdAt),
+      created_at: dateTime(boundedString(comment.createdAt, TIME_MAX)),
       body_markdown: cut(comment.body, 8 * 1024),
+      // Linear's docs don't show the reply. Without an ID a comment can't be commented on in Combine.
+      ...(matches(UUID, comment.id) ? { id: comment.id.toLowerCase() } : {}),
+      // Nor do they show a link of its own: without one, an agent that is asked about it gets the issue's.
+      ...linkOf(issueUrl),
+      ...linkOf(comment.url),
     };
     if (shown.length < SHOW_COMMENTS) shown.push(record);
   }
@@ -93,6 +105,13 @@ function commentsOf({ comments, hasNextPage, cursor, totalCount }) {
     return { comments: shown, comments_total: hasNextPage ? totalCount : count };
   }
   return { comments: shown, comments_coverage: "All comments shown" };
+}
+
+function linkOf(value) {
+  if (typeof value !== "string" || value.length > LINK_MAX) return {};
+  const rest = value.slice(LINK_START.length);
+  return value.slice(0, LINK_START.length).toLowerCase() === LINK_START && LINK_REST.test(rest)
+    ? { url: LINK_START + rest } : {};
 }
 
 function failed(tool, error) {

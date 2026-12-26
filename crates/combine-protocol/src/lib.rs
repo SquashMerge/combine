@@ -122,11 +122,11 @@ pub use terminals::{
     SubscriptionDelivery, TerminalInfo, TerminalState,
 };
 pub use threads::{
-    AboutThread, Anchor, DiffAnchor, DiffSide, DraftPlace, DraftSend, NoteBlock, Only, PanelThread,
-    PanelThreadAction, PanelThreadDone, PanelThreadPush, PartAnchor, PartKind, PassageAnchor,
-    QuotedLine, Said, SavePanelDraft, SendPanelRequest, Subject, ThreadAction, ThreadAgent,
-    ThreadDelivery, ThreadDraft, ThreadHold, ThreadMessage, ThreadOrigin, ThreadPhase,
-    ThreadReplyKind, ThreadRequest,
+    AboutThread, Anchor, DiffAnchor, DiffSide, DraftPlace, DraftSend, ItemText, NoteBlock, Only,
+    PanelThread, PanelThreadAction, PanelThreadDone, PanelThreadPush, PartAnchor, PartKind,
+    PassageAnchor, QuotedLine, Said, SavePanelDraft, SendPanelRequest, Subject, TextPart,
+    ThreadAction, ThreadAgent, ThreadDelivery, ThreadDraft, ThreadHold, ThreadMessage,
+    ThreadOrigin, ThreadPhase, ThreadReplyKind, ThreadRequest,
 };
 pub use tracker::{
     ActOnItem, ItemAction, ItemDoneBy, ItemLink, ItemOwner, ItemSet, ItemStatus, OwnerPresence,

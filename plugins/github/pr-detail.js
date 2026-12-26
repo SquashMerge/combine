@@ -6,6 +6,13 @@ const SITE = "github.com";
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$/;
 const PR_URL = /^https:\/\/([A-Za-z.]+)\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)$/;
 const PR_BYTES = 8192;
+// What a comment is known by. One without them is still shown, but can't be commented on in Combine.
+const COMMENT_ID = /^[A-Za-z0-9_=-]{1,512}$/;
+// A comment's link, at most as long as Combine types one. Any other that the record's check might
+// refuse is left out: it must not cost the user the whole detail.
+const LINK_MAX = 300;
+const LINK_REST = /^(?:[A-Za-z0-9._~\/?#=&+:@!$'()*,;-]|%[A-Fa-f0-9]{2})+$/;
+const LINK_START = "https://github.com/";
 const DETAIL_BYTES = 262144;
 const REVIEWS_SOURCE = "github-pr-review";
 const REVIEWS_MAX = 50;
@@ -148,7 +155,7 @@ function detailOf(data, scope, id, reviewed) {
     const authorFits = prefixEnd(author, 4096) === author.length;
     const bodyFits = prefixEnd(body, 16384) === body.length;
     if (authorFits && bodyFits && candidates.length < 100) {
-      candidates.push({ author, created_at, body_markdown: body });
+      candidates.push({ author, created_at, body_markdown: body, ...namesOf(entry) });
     }
   }
 
@@ -168,6 +175,20 @@ function detailOf(data, scope, id, reviewed) {
     detail.comments.push(comment);
   }
   return detail;
+}
+
+function namesOf({ id, url }) {
+  return {
+    ...(typeof id === "string" && COMMENT_ID.test(id) ? { id } : {}),
+    ...linkOf(url),
+  };
+}
+
+function linkOf(value) {
+  if (typeof value !== "string" || value.length > LINK_MAX) return {};
+  const rest = value.slice(LINK_START.length);
+  return value.slice(0, LINK_START.length).toLowerCase() === LINK_START && LINK_REST.test(rest)
+    ? { url: LINK_START + rest } : {};
 }
 
 function pullOf(data, scope, id) {

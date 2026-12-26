@@ -2979,6 +2979,71 @@ fn assert_detail_error(result: &Executed, code: &str, message: &str) {
     assert_eq!(&valid.errors, errors.as_array().unwrap());
 }
 
+/// gh gives every comment an ID and a link, but one without a usable one is shown all the same.
+#[tokio::test]
+async fn github_details_name_their_comments() {
+    let fixture = Fixture::new();
+    let link = "https://github.com/acme/space-repo/issues/42#issuecomment-7";
+    let named = |id: Value, url: Value| {
+        let mut comment = gh_comment("octocat", DETAIL_UPDATED, "body");
+        (comment["id"], comment["url"]) = (id, url);
+        comment
+    };
+    let comments = json!([
+        named(json!("IC_kwDO-1_a="), json!(link)),
+        named(json!("IC_2"), json!("https://example.com/1")),
+        named(json!(3), json!("https://github.com/a b")),
+        named(json!(""), json!("http://github.com/acme")),
+        named(json!("x".repeat(513)), Value::Null),
+        named(
+            json!("a\nb"),
+            json!(format!("https://github.com/{}", "a".repeat(1025)))
+        ),
+        gh_comment("octocat", DETAIL_UPDATED, "body"),
+        // The record's check refuses the first and takes the second only in lower case.
+        named(json!("IC_8"), json!(format!("{link}%"))),
+        named(
+            json!("IC_9"),
+            json!(link.replace("https://github", "HTTPS://GitHub"))
+        )
+    ]);
+    let plain = || detail_comment("octocat", DETAIL_UPDATED, "body");
+    let mut whole = plain();
+    (whole["id"], whole["url"]) = (json!("IC_kwDO-1_a="), json!(link));
+    let mut no_link = plain();
+    no_link["id"] = json!("IC_2");
+    let mut broken = plain();
+    broken["id"] = json!("IC_8");
+    let mut loud = whole.clone();
+    loud["id"] = json!("IC_9");
+    let expected = json!([
+        whole,
+        no_link,
+        plain(),
+        plain(),
+        plain(),
+        plain(),
+        plain(),
+        broken,
+        loud
+    ]);
+
+    let mut issue = gh_detail();
+    issue["comments"] = comments.clone();
+    let result = fixture
+        .selected_detail(gh_json(DETAIL_SOURCE, &issue))
+        .await;
+    assert_eq!(detail_record(&result)["comments"], expected);
+
+    let order = fixture.pr_order(&SpaceId(SPACE.into()), PR_DETAIL);
+    let mut pull = pr_export("Acme/Space-Repo");
+    pull["comments"] = comments;
+    let observation = fixture
+        .pr_reply(&order, None, Some(gh_json(PR_DETAIL.source, &pull)))
+        .await;
+    assert_eq!(passed(&observation).records[0]["comments"], expected);
+}
+
 #[tokio::test]
 async fn github_issue_detail_omits_individually_oversized_comments() {
     let fixture = Fixture::new();

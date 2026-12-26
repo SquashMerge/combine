@@ -7,6 +7,8 @@ use combine_protocol::*;
 use common::{client_detail, control_frame, daemon_detail, decode_client, decode_daemon};
 
 const PASSAGE: &str = r#"{"type":"passage","file":"docs/plan.md","start":41,"end":43,"text":"We wait.","cut":false,"before":"again. ","after":" The cap","only":{"text":true,"before":true,"after":true,"both":true,"gap":true},"lost":false}"#;
+/// A passage of a comment on an issue.
+const TEXT: &str = r#"{"type":"passage","file":null,"start":41,"end":43,"text":"We wait.","cut":false,"before":"again. ","after":" The cap","only":{"text":true,"before":true,"after":true,"both":true,"gap":true},"lost":false,"of":{"subject":{"id":"0123456789abcdef","label":"acme/widgets#12"},"part":"comment","id":"IC_1","author":"ann","url":"https://example.com/1"}}"#;
 const PART: &str =
     r#"{"type":"part","kind":"group","id":"B","text":"Retry?","cut":true,"lost":false}"#;
 const NOTE: &str = r#"{"type":"part","kind":"group","id":"B","text":"Retry?","cut":true,"lost":false,"note":{"file":null,"start":12,"end":30,"hash":"0123456789abcdef","before":"a","after":"","once":true,"between":false,"alone":true,"relabelled":false}}"#;
@@ -30,6 +32,28 @@ fn passage() -> Anchor {
             gap: true,
         },
         lost: false,
+        whole: false,
+        of: None,
+    })
+}
+
+fn passage_of(part: TextPart, id: Option<&str>, author: Option<&str>, url: Option<&str>) -> Anchor {
+    let Anchor::Passage(passage) = passage() else {
+        unreachable!();
+    };
+    Anchor::Passage(PassageAnchor {
+        file: None,
+        of: Some(ItemText {
+            subject: Subject {
+                id: "0123456789abcdef".into(),
+                label: "acme/widgets#12".into(),
+            },
+            part,
+            id: id.map(Into::into),
+            author: author.map(Into::into),
+            url: url.map(Into::into),
+        }),
+        ..passage
     })
 }
 
@@ -87,7 +111,30 @@ fn passages_and_parts_cross_the_wire_as_their_json() {
         file: None,
         ..of_file
     });
+    let named = r#""part":"comment","id":"IC_1","author":"ann","url":"https://example.com/1""#;
+    let unnamed = |part: &str| {
+        let bare = format!(r#""part":"{part}","id":null,"author":null,"url":null"#);
+        TEXT.replace(named, &bare)
+    };
+    let (description, review) = (unnamed("description"), unnamed("review"));
     for (json, anchor) in [
+        (
+            TEXT,
+            passage_of(
+                TextPart::Comment,
+                Some("IC_1"),
+                Some("ann"),
+                Some("https://example.com/1"),
+            ),
+        ),
+        (
+            description.as_str(),
+            passage_of(TextPart::Description, None, None, None),
+        ),
+        (
+            review.as_str(),
+            passage_of(TextPart::Review, None, None, None),
+        ),
         (PASSAGE, passage()),
         (own.as_str(), of_panel),
         (PART, part()),
@@ -131,6 +178,19 @@ fn an_anchor_names_every_field_of_its_kind() {
             ],
         ),
         (
+            TEXT,
+            vec![
+                (
+                    r#""subject":{"id":"0123456789abcdef","label":"acme/widgets#12"},"#,
+                    "subject",
+                ),
+                (r#""part":"comment","#, "part"),
+                (r#""id":"IC_1","#, "id"),
+                (r#""author":"ann","#, "author"),
+                (r#","url":"https://example.com/1""#, "url"),
+            ],
+        ),
+        (
             PART,
             vec![
                 (r#""kind":"group","#, "kind"),
@@ -170,6 +230,20 @@ fn an_anchor_names_every_field_of_its_kind() {
     }
     let line = PART.replace(r#""kind":"group""#, r#""kind":"edge""#);
     assert!(client_detail(&NEW.replace("ANCHOR", &line)).contains("unknown variant"));
+}
+
+#[test]
+fn a_passage_says_when_it_was_whole_blocks() {
+    let Anchor::Passage(passage) = passage() else {
+        unreachable!();
+    };
+    let whole = Anchor::Passage(PassageAnchor {
+        whole: true,
+        ..passage
+    });
+    let json = PASSAGE.replace(r#""lost":false"#, r#""lost":false,"whole":true"#);
+    assert_eq!(serde_json::to_string(&whole).unwrap(), json);
+    assert_eq!(serde_json::from_str::<Anchor>(&json).unwrap(), whole);
 }
 
 #[test]

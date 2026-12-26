@@ -6,6 +6,7 @@ import type { ViewPaging } from '../renderers/view/LoadMore';
 import { View, type ViewProps, type ViewReadiness } from '../renderers/view/View';
 import type { ViewInteraction, ViewVisibilityActions } from '../renderers/view/viewInteraction';
 import type { ViewSites } from '../renderers/view/viewSites';
+import { type ViewTexts, ViewTextsContext } from '../renderers/view/viewTexts';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
 import { attachRenderedLinks } from './renderedLinks';
 import { createViewActionDispatcher } from './viewActionDispatcher';
@@ -23,7 +24,7 @@ export interface KindViewActions {
 }
 
 export function KindResultView({
-  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, comments, join,
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, comments, texts, join,
 }: {
   draw: KindDraw;
   preparing: boolean;
@@ -39,6 +40,8 @@ export function KindResultView({
   sites?: ViewSites;
   /** Given to the draw on screen alone, so that only its diff is reported and commented on. */
   comments?: DiffComments | undefined;
+  /** Given as `comments` is: what holds the texts of its record that can be commented on. */
+  texts?: ViewTexts | undefined;
   join?: ViewProps['join'];
 }) {
   const content = useRef<HTMLDivElement>(null);
@@ -123,6 +126,7 @@ export function KindResultView({
       inert={preparing}
     >
       <DiffCommentsContext.Provider value={comments}>
+      <ViewTextsContext.Provider value={texts}>
         <View
           view={draw.kind.definition.view}
           join={join}
@@ -136,6 +140,7 @@ export function KindResultView({
           paging={paging}
           sites={sites}
         />
+      </ViewTextsContext.Provider>
       </DiffCommentsContext.Provider>
     </div>
   );
