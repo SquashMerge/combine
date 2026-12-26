@@ -218,13 +218,16 @@ pub struct ParamListing {
 
 /// One panel type of a plugin. `reference` is `<plugin>@<major>/<panel type>`, the string a
 /// `create_and_place` names it by; `params` is sorted by `name`. For a panel type that fills a
-/// kind, `produces` is the kind's record type (the kind reference when the kind doesn't resolve).
+/// kind, `produces` is the kind's record type (the kind reference when the kind doesn't resolve),
+/// and `fills` the kind reference as the type names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelTypeListing {
     pub reference: String,
     pub panel_type: String,
     pub title: String,
     pub produces: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fills: Option<String>,
     pub params: Vec<ParamListing>,
 }
 

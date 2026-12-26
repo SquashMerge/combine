@@ -4,12 +4,14 @@ const TYPE = "combine/diff@1";
 const SOURCE = "github-pr-diff";
 const SITE = "github.com";
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$/;
+const PULL_URL = /^https:\/\/([A-Za-z.]+)\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)$/;
 const HEADER = "diff --git ";
 const PATCH_BYTES = 196608;
 const RECORD_BYTES = 262144;
 const RESULT_BYTES = 983040;
 const MAX_FILES = 1000;
 const THREADS_SOURCE = "github-pr-review";
+const BRANCH_SOURCE = "github-branch-pr";
 // A file's threads take at most this, and never more than its record leaves beside the patch.
 const THREADS_BYTES = 60000;
 const THREADS_KEY_BYTES = ',"threads":'.length;
@@ -22,6 +24,7 @@ const COMMENTS_MAX = 10;
 const COMMENT_BYTES = 4000;
 const AUTHOR_BYTES = 256;
 const QUOTE_LINES = 20;
+const CONTEXT_LINES = 3;
 const QUOTE_LINE_BYTES = 400;
 const QUOTE_BYTES = 2000;
 // Git's SHA-1 and SHA-256 object IDs for the empty blob.
@@ -37,6 +40,8 @@ const MORE_BYTES = compactBytes(pageOf([], ANY_CURSOR));
 
 export default async function load(ctx) {
   const started = Date.now();
+  // This loader also fills `branch-review`, whose kind has no paging, so its ctx has no page.
+  if (!("page" in ctx)) return branchReview(ctx, started);
   const selected = selectionOf(ctx);
   if (selected === null) return pageOf([], null);
   const { scope, id } = selected;
@@ -76,6 +81,41 @@ export default async function load(ctx) {
   } catch (error) {
     for (const record of page.records) delete record.threads;
     return fitted(page, [], [threadsFailure(error)]);
+  }
+}
+
+// The review threads of the open pull request of the branch checked out in the space's folder:
+// records for the files with threads, without their patches. `gh` finds the pull request. The
+// kind has no paging, so the result has no page.
+async function branchReview(ctx, started) {
+  let status;
+  try {
+    status = await ctx.cli.run(BRANCH_SOURCE, {});
+  } catch (error) {
+    if (error?.name !== "SourceError" || error.code === "not_approved") throw error;
+    const { code, message } = problemOf(error, "gh couldn't find the branch's pull request");
+    return ok(TYPE, [], { errors: [{ source: BRANCH_SOURCE, code, message }] });
+  }
+  let match;
+  try {
+    const pull = object(status).currentBranch ?? null;
+    if (pull === null || object(pull).state !== "OPEN") return ok(TYPE, []);
+    match = PULL_URL.exec(string(pull.url));
+    requireDiff(match !== null && asciiEquals(match[1], SITE) && SCOPE.test(match[2]));
+    requireDiff(pull.number === Number(match[3]));
+  } catch (error) {
+    if (!(error instanceof Malformed)) throw error;
+    const message = "gh pr status returned unusable data, or a pull request that isn't on github.com.";
+    return ok(TYPE, [], { errors: [{ source: BRANCH_SOURCE, code: "source_failed", message }] });
+  }
+  try {
+    const connection = await reviewOf(ctx, match[2].toLowerCase(), match[3], started);
+    const files = { records: [], sizes: [], paths: new Set(), moved: new Map(), first: 0, next: null };
+    const result = ok(TYPE, withThreads(files, threadsOf(connection, () => {}), () => {}).records);
+    requireDiff(ctx.check(result) === null);
+    return result;
+  } catch (error) {
+    return ok(TYPE, [], { errors: [threadsFailure(error)] });
   }
 }
 
@@ -539,7 +579,7 @@ function isTooLarge(error) {
 }
 
 function isSelected(url, scope, id) {
-  const match = /^https:\/\/([A-Za-z.]+)\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)$/.exec(string(url));
+  const match = PULL_URL.exec(string(url));
   return match !== null && asciiEquals(match[1], SITE) && match[2].toLowerCase() === scope && match[3] === id;
 }
 
@@ -618,18 +658,33 @@ function quoteOf(hunk, side, crossed, { originalLine, originalStartLine }) {
     count = crossed ? QUOTE_LINES : Math.max(originalLine - originalStartLine + 1, 1);
   }
   const quoted = [];
+  const before = [];
   let left = QUOTE_BYTES;
-  for (let at = last; at >= from && quoted.length < Math.min(count, QUOTE_LINES); at -= 1) {
+  let at = last;
+  for (; at >= from && quoted.length < Math.min(count, QUOTE_LINES); at -= 1) {
     if (!/^[ +-]/.test(lines[at])) break;
     if (lines[at][0] === other) continue;
-    const whole = lines[at].slice(1).replace(/\r$/, "");
-    const text = cutText(whole, QUOTE_LINE_BYTES);
-    left -= escapedLength(text);
+    const line = quotedLine(lines[at]);
+    left -= escapedLength(line.text);
     if (left < 0) break;
-    quoted.push({ text, changed: /^[+-]/.test(lines[at]), cut: text.length < whole.length });
+    quoted.push(line);
+  }
+  // The lines just above, on the same side: a reader tells the quote from its twins by them.
+  for (; at >= 1 && before.length < CONTEXT_LINES && left >= 0; at -= 1) {
+    if (!/^[ +-]/.test(lines[at])) break;
+    if (lines[at][0] === other) continue;
+    const line = quotedLine(lines[at]);
+    left -= escapedLength(line.text);
+    if (left >= 0) before.push(line);
   }
   const start = originalLine - quoted.length + 1;
-  return start < 1 ? null : { start, end: originalLine, lines: quoted.reverse() };
+  return start < 1 ? null : { start, end: originalLine, lines: quoted.reverse(), before: before.reverse() };
+}
+
+function quotedLine(line) {
+  const whole = line.slice(1).replace(/\r$/, "");
+  const text = cutText(whole, QUOTE_LINE_BYTES);
+  return { text, changed: /^[+-]/.test(line), cut: text.length < whole.length };
 }
 
 // Where a range that starts on the other side starts in the hunk, by that side's own numbers.
@@ -662,17 +717,25 @@ function withThreads(page, { threads, total }, inTime) {
     record.threads = threadsWithin(items, RECORD_BYTES - page.sizes[index], index ? undefined : all);
   });
   const extras = [];
+  // With no file of a patch to say it on, the first record of an absent one gives the whole count.
+  let unsaid = page.records.length === 0 ? all : undefined;
   for (const [path, items] of byPath) {
-    if (!page.paths.has(path)) extras.push((room) => (inTime(), absentFile(path, items, room)));
+    if (page.paths.has(path)) continue;
+    extras.push((room) => {
+      inTime();
+      const record = absentFile(path, items, room, unsaid);
+      if (record !== null) unsaid = undefined;
+      return record;
+    });
   }
   return fitted(page, extras);
 }
 
 // A file that isn't in the patch: no patch text, only the threads that fit. Null if none does.
-function absentFile(path, items, room) {
+function absentFile(path, items, room, all) {
   if (path === "" || path.includes("\0") || escapedLength(path) > 4096) return null;
   const record = { path, status: "Modified", binary: false, additions: 0, deletions: 0, patch: "", truncated: false };
-  record.threads = threadsWithin(items, room - compactBytes(record));
+  record.threads = threadsWithin(items, room - compactBytes(record), all);
   return record.threads.items.length === 0 ? null : record;
 }
 

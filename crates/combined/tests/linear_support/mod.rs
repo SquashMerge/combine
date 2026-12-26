@@ -185,6 +185,13 @@ pub struct Rig {
     runtime: Runtime,
 }
 
+/// The `timeout_ms` of the server definition the plugin ships.
+pub fn shipped_timeout() -> u64 {
+    let sources = include_str!("../../../../plugins/linear/sources.json");
+    let sources: Value = serde_json::from_str(sources).unwrap();
+    sources["mcp"][0]["server"]["timeout_ms"].as_u64().unwrap()
+}
+
 impl Rig {
     pub fn start(values: Value) -> Self {
         let runtime = Builder::new_multi_thread()
@@ -270,7 +277,7 @@ impl Rig {
             _config,
             runtime,
         };
-        rig.grant(&["list_issues"], 2250, false, false);
+        rig.grant(&["list_issues"], shipped_timeout(), false, false);
         rig
     }
 

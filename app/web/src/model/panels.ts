@@ -85,6 +85,8 @@ export interface ResultChanges {
   doing: GitOperation | null;
   conflicts: number;
   newFilesLeftOut: number;
+  /** The space's folder inside the repository, ending in `/`; absent at its top. */
+  prefix?: string;
 }
 
 /** The most later pages the daemon announces for a result. */
@@ -249,6 +251,8 @@ export interface PanelTypeListing {
   panelType: string;
   title: string;
   produces: string;
+  /** The kind the type fills; absent for one that draws its records itself. */
+  fills?: string;
   params: ParamListing[];
 }
 
@@ -304,6 +308,7 @@ export type PanelsChanged =
   | { kind: 'approved'; hostId: string; request: DecimalU64; space: string; panel: string; manifestHash: string }
   | { kind: 'closed' | 'pinned' | 'reopened'; hostId: string; request: DecimalU64; space: string; panel: string }
   | { kind: 'space_plugins'; hostId: string; request: DecimalU64 | null; plugins: SpacePlugins }
+  | { kind: 'changes_reviews'; hostId: string; nativeSession: DecimalU64; reviews: ChangesReviews }
   | { kind: 'created'; hostId: string; request: DecimalU64; space: string; panel: string }
   | ({ kind: 'files'; hostId: string; request: DecimalU64; space: string } & ProjectFiles)
   | { kind: 'setting_saved'; hostId: string; request: DecimalU64; space: string; key: string; approved: boolean }
@@ -405,6 +410,14 @@ export interface RelatedDetailSource {
   layoutTab?: string;
 }
 
+/** What fills Reviews beside the Local changes panels of a space. Without a view or an error there is none. */
+export interface ChangesReviews {
+  space: string;
+  view: DetailView | null;
+  /** `git.reviews` names nothing that could be run. */
+  error: PanelError | null;
+}
+
 export interface DetailView {
   panel: string;
   title: string;
@@ -466,6 +479,17 @@ export function parseDetailEvent(value: unknown): Omit<DetailScope, 'hostId'> & 
   };
 }
 
+function parseDetailView(value: unknown): DetailView {
+  const view = asRecord(value, 'detail view');
+  detailFields(view, 'panel', 'title', 'state', 'error', 'plugin');
+  const plugin = parsePlugin(view.plugin, 'detail plugin');
+  if (plugin === null) throw new ModelError('invalid detail view');
+  return {
+    panel: str(view.panel, 'detail panel'), plugin, title: str(view.title, 'detail title'),
+    state: panelState(view.state, 'detail state'), error: parseError(view.error, 'detail error'),
+  };
+}
+
 function parseDetailBody(e: Record<string, unknown>): DetailEvent {
   if (e.type === 'admission') {
     detailFields(e, 'type', 'mutation', 'request', 'detailOutcome');
@@ -480,14 +504,10 @@ function parseDetailBody(e: Record<string, unknown>): DetailEvent {
     const views = array(e.views, 'detail views');
     if (views.length > 3) throw new ModelError('too many detail views');
     return { type: 'state', views: views.map((value) => {
-      const view = asRecord(value, 'detail view');
-      detailFields(view, 'panel', 'title', 'state', 'error', 'plugin');
-      const panel = str(view.panel, 'detail panel');
-      const plugin = parsePlugin(view.plugin, 'detail plugin');
-      if (plugin === null || handles.has(panel)) throw new ModelError('invalid detail view');
-      handles.add(panel);
-      return { panel, plugin, title: str(view.title, 'detail title'), state: panelState(view.state, 'detail state'),
-        error: parseError(view.error, 'detail error') };
+      const view = parseDetailView(value);
+      if (handles.has(view.panel)) throw new ModelError('invalid detail view');
+      handles.add(view.panel);
+      return view;
     }) };
   }
   if (e.type !== 'error' && e.type !== 'reply') throw new ModelError('invalid detail event type');
@@ -628,7 +648,7 @@ export function isRelatedSelectionKey(key: string): boolean {
   return key === 'selected_issue' || key === 'selected_pr';
 }
 
-export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' }>;
+export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
 
 /** What the host sends for a space whose panels it has not read yet. */
 export const PANELS_LOADING = "the space's panels are loading";
@@ -801,6 +821,7 @@ function parseChanges(value: unknown, what: string): ResultChanges {
     doing: doing as GitOperation | null,
     conflicts: count(r['conflicts'], `${what}.conflicts`),
     newFilesLeftOut: count(r['newFilesLeftOut'], `${what}.newFilesLeftOut`),
+    ...(r['prefix'] === undefined ? {} : { prefix: str(r['prefix'], `${what}.prefix`) }),
   };
 }
 
@@ -1098,6 +1119,7 @@ function parsePanelType(value: unknown, what: string): PanelTypeListing {
     panelType: str(r['panelType'], `${what}.panelType`),
     title: str(r['title'], `${what}.title`),
     produces: str(r['produces'], `${what}.produces`),
+    ...(r['fills'] === undefined ? {} : { fills: str(r['fills'], `${what}.fills`) }),
     params: array(r['params'], `${what}.params`).map((p, i) =>
       parseParamListing(p, `${what}.params[${i}]`),
     ),
@@ -1199,6 +1221,17 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         request: parseDecimalU64(r['request']),
         hash: r['hash'],
         definitionJson: r['definitionJson'],
+      };
+    case 'changes_reviews':
+      return {
+        kind: 'changes_reviews',
+        hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
+        reviews: {
+          space: str(r['space'], 'panels event.space'),
+          view: r['view'] === null ? null : parseDetailView(r['view']),
+          error: parseError(r['error'], 'panels event.error'),
+        },
       };
     case 'manifest':
       return {
@@ -1330,7 +1363,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     }
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "setting_saved", "error", "append" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
   }
 }
 
@@ -1405,7 +1438,7 @@ export const PANEL_FETCH_TIMEOUT_MS = 30_000;
 export const PAGE_REQUEST_TIMEOUT_MS = 120_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
-type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' }>;
+type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
 
 interface PendingWait {
   hostId: string;
@@ -1559,7 +1592,7 @@ export class PanelReplies {
   }
 
   onEvent(event: PanelsChanged): void {
-    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'selection_reply' || event.kind === 'selection_cleared' || event.kind === 'thread') return;
+    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'selection_reply' || event.kind === 'selection_cleared' || event.kind === 'thread' || event.kind === 'changes_reviews') return;
     if (event.kind === 'disconnected') {
       for (const [key, wait] of [...this.pending]) {
         if (wait.hostId !== event.hostId) continue;

@@ -95,7 +95,7 @@ fn a_panels_entry_with_an_announcement_round_trips() {
 
 #[test]
 fn a_local_changes_announcement_round_trips() {
-    let changes = r#"{"base":"origin/main","commit":null,"branch":"topic","doing":"cherry_pick","conflicts":2,"new_files_left_out":1}"#;
+    let changes = r#"{"base":"origin/main","commit":null,"branch":"topic","doing":"cherry_pick","conflicts":2,"new_files_left_out":1,"prefix":"app/"}"#;
     let entry = PLUGIN_ENTRY.replace(
         r#""mark":"current""#,
         &format!(r#""mark":"current","changes":{changes}"#),
@@ -111,6 +111,7 @@ fn a_local_changes_announcement_round_trips() {
         doing: Some(GitOperation::CherryPick),
         conflicts: 2,
         new_files_left_out: 1,
+        prefix: "app/".to_string(),
     }));
     assert_eq!(panels.panels, vec![expected]);
     let again = DaemonMessage::Panels(panels).encode().unwrap();

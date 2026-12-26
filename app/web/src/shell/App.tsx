@@ -3187,6 +3187,7 @@ export function App({
           panels={layout.panels}
           pageAttempts={layout.pageAttempts}
           settings={layout.plugins?.settings ?? null}
+          reviews={{ announced: layout.reviews, plugins: layout.plugins }}
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}

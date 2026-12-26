@@ -688,6 +688,7 @@ fn worktrees_and_subfolders_read_their_own() {
     assert_eq!(paths(&changes), ["f"]);
     assert_eq!(changes.head.branch.as_deref(), Some("other"));
     assert_eq!(paths(&scratch.read()), ["g"]);
+    assert_eq!(scratch.read().head.prefix, "");
 
     scratch.write("a:b/inside", "changed\n");
     scratch.write("a:b/new", "n\n");
@@ -696,6 +697,7 @@ fn worktrees_and_subfolders_read_their_own() {
     for folder in [scratch.repo.join("a:b"), linked.join("a:b")] {
         let changes = scratch.read_folder(&folder, "").unwrap();
         assert_eq!(paths(&changes), ["inside", "new"], "{}", folder.display());
+        assert_eq!(changes.head.prefix, "a:b/", "{}", folder.display());
     }
     fs::set_permissions(
         scratch.repo.join("a:b/inside"),

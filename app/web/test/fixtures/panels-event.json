@@ -23,6 +23,16 @@
     "kind": "selection_cleared", "hostId": "host-1", "nativeSession": "1",
     "space": "/work", "key": "selected_issue", "reason": "no_setter"
   },
+  "changesReviews": {
+    "kind": "changes_reviews", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+    "view": {
+      "panel": "@reviews/branch", "title": "Reviews", "state": "untrusted", "error": null,
+      "plugin": {
+        "reference": "github@2/branch-review", "kind": null, "refresh": null, "manifestHash": null, "announcement": null
+      }
+    },
+    "error": null
+  },
   "list": {
     "kind": "list",
     "nativeSession": "1",
@@ -244,7 +254,8 @@
                 "branch": null,
                 "doing": "cherry_pick",
                 "conflicts": 2,
-                "newFilesLeftOut": 204
+                "newFilesLeftOut": 204,
+                "prefix": "app/"
               }
             }
           }

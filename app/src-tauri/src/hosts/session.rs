@@ -36,6 +36,7 @@ pub trait LayoutSink: Send + Sync {
             SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
             SessionPanels::SelectionReply { .. }
             | SessionPanels::SelectionCleared(_)
+            | SessionPanels::Reviews(_)
             | SessionPanels::DetailSelection { .. }
             | SessionPanels::Detail(_)
             | SessionPanels::Thread(_) => {}
@@ -491,6 +492,15 @@ impl SessionPhase for LivePhase {
                                     host_id,
                                     native_session,
                                     SessionPanels::SelectionCleared(clear),
+                                )
+                            });
+                        }
+                        DaemonMessage::ChangesReviews(reviews) => {
+                            registration.notify(|| {
+                                events.session_panels(
+                                    host_id,
+                                    native_session,
+                                    SessionPanels::Reviews(reviews),
                                 )
                             });
                         }
@@ -1034,6 +1044,11 @@ mod tests {
                 key: "selected_issue".into(),
                 reason: combine_protocol::SelectionClearReason::NoSetter,
             }),
+            DaemonMessage::ChangesReviews(Box::new(combine_protocol::ChangesReviews {
+                space: "/background".into(),
+                view: None,
+                error: None,
+            })),
         ];
         for message in &messages {
             write_message(&mut old.daemon, message).unwrap();
@@ -1049,7 +1064,7 @@ mod tests {
         }
         assert_eq!(end_session(current), SessionEnd::Closed);
         let events: Vec<_> = rx.try_iter().collect();
-        assert_eq!(events.len(), 6);
+        assert_eq!(events.len(), 7);
         assert!(events
             .iter()
             .all(|(host, session, _)| host == &host_id(HOST_A) && *session == 2));
@@ -1064,8 +1079,11 @@ mod tests {
         ));
         assert!(matches!(&events[3].2, SessionPanels::Append(_)));
         assert!(matches!(&events[4].2, SessionPanels::SelectionCleared(_)));
+        assert!(
+            matches!(&events[5].2, SessionPanels::Reviews(reviews) if reviews.space == "/background")
+        );
         assert!(matches!(
-            &events[5].2,
+            &events[6].2,
             SessionPanels::Reply(PanelReply::Disconnected)
         ));
     }

@@ -565,6 +565,7 @@ fn listed_type() -> ListedType {
         panel_type: "issues".to_owned(),
         title: panel.title.clone(),
         produces: panel.produces.clone().unwrap_or_default(),
+        fills: None,
         params: panel.params.clone(),
     }
 }

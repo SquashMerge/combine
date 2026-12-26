@@ -82,7 +82,7 @@ export function draftPlace(anchor: DiffAnchor, diff: DrawnDiff | undefined): Dra
 export const sameDiff = (a: DrawnDiff, b: DrawnDiff): boolean => {
   const [was, is] = [[...a.files], [...b.files]];
   const threads = [...b.threads ?? []];
-  return a.subject?.id === b.subject?.id && a.complete === b.complete
+  return a.subject?.id === b.subject?.id && a.subject?.label === b.subject?.label && a.complete === b.complete
     && (a.threads?.size ?? 0) === threads.length && threads.every((link) => a.threads!.has(link)) && was.length === is.length
     && was.every((file, at) => file.path === is[at]!.path && file.patch === is[at]!.patch);
 };

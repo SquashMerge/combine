@@ -456,6 +456,7 @@ impl GitLocalChanges {
             base_commit: None,
             doing,
             conflicts: status.conflicts,
+            prefix: lossy(&repository.prefix),
         };
         for part in [&head.branch, &head.commit, &other] {
             hash.update(part.as_deref().unwrap_or_default());

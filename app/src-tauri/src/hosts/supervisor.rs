@@ -145,6 +145,7 @@ pub trait HostEvents: Send + Sync {
             SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
             SessionPanels::SelectionReply { .. }
             | SessionPanels::SelectionCleared(_)
+            | SessionPanels::Reviews(_)
             | SessionPanels::DetailSelection { .. }
             | SessionPanels::Detail(_)
             | SessionPanels::Thread(_) => {}

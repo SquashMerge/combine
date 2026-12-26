@@ -4,7 +4,7 @@ import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import type { BoundDiff } from './binder';
 import { commentsLabel } from './diffComments';
 import type { FileCards } from './diffComments';
-import { CHEVRON_FOLDED, CHEVRON_OPEN, CommentCount, countsOf, DiffIcon, fileLabel, isAbsent, isRename, isViewed, ReviewCount, ViewedIcon } from './diffList';
+import { absentText, CHEVRON_FOLDED, CHEVRON_OPEN, CommentCount, countsOf, DiffIcon, fileLabel, isAbsent, isRename, isViewed, ReviewCount, ViewedIcon } from './diffList';
 import { treeRows } from './diffTreeRows';
 import type { TreeRow } from './diffTreeRows';
 import { openThreads, reviewsLabel } from './reviewThreads';
@@ -46,7 +46,7 @@ const Row = memo(function Row({ row, at, node, current, viewed, active, comments
   const absent = node !== undefined && isAbsent(node);
   const open = node === undefined ? 0 : openThreads(node);
   const title = folder !== null ? folder.path : node === undefined ? undefined : [
-    node.path, absent ? 'Not in the diff any more'
+    node.path, absent ? absentText(node!)
       : [node.status, isRename(node) ? `from ${node.old_path}` : undefined].filter(Boolean).join(' '),
   ].filter(Boolean).join('\n');
   return (

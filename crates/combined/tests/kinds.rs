@@ -701,8 +701,10 @@ fn starter_kinds_keep_their_record_selection_and_paging_contracts() {
     enum Selection {
         Reads(&'static str),
         Sets(&'static str),
+        None,
     }
     let cases = [
+        ("branch-review", RecordType::Diff, Selection::None, None),
         (
             "checks",
             RecordType::Check,
@@ -760,8 +762,13 @@ fn starter_kinds_keep_their_record_selection_and_paging_contracts() {
             "{name}"
         );
 
+        if matches!(selection, Selection::None) {
+            assert!(kind.selection().is_none(), "{name}");
+            continue;
+        }
         let actual = kind.selection().expect("a starter kind selection contract");
         match selection {
+            Selection::None => unreachable!("handled above"),
             Selection::Reads(key) => {
                 assert_eq!(actual.reads(), Some(key), "{name}");
                 assert_eq!((actual.sets(), actual.value()), (None, None), "{name}");

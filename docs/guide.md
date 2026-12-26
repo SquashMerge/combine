@@ -130,6 +130,8 @@ The line at the top says what the files are compared with. Press it to choose:
 
 The choice is the space setting `git.base`, so every Local changes panel of the space follows it. Next to it you see the commit, a merge or rebase under way with its conflicts, and how many files aren't shown. Combine only reads the repository: it never writes to it, and runs none of its hooks or filters.
 
+**Reviews** in that line puts the review comments on your branch's open pull request on the files here. Press it, and approve it the first time; the menu on it turns it off again. A comment sits under the lines it was written on if they are here exactly once, together with the lines just above them and near the same place; otherwise it is at the top of its file, with its code, as **Not in these changes**. With a base you chose yourself, none of those lines may be one the changes add or remove. In a folder below the top of the repository, comments on other folders are counted in the line and not shown. **Address this** works as on a pull request's diff. The panel type behind it, GitHub's **Branch reviews**, can also be opened on its own. The choice is the space setting `git.reviews`.
+
 *Local changes come with the release after 0.1.0.*
 
 ### Working with tables
@@ -203,7 +205,7 @@ Each file has a header with its path, status and line counts. It stays at the to
   - **Under its lines:** each comment sits under the lines it is about, with where it stands and what the agent answered. You can edit, send, answer or drop it there. **Show all** opens the list under the panel, which has the whole text.
   - **Counts:** a file's header and its row in the tree show how many comments aren't finished. A `?` means the agent is waiting for your answer. A folded file stays folded.
   - **Going to one:** in the list, click a comment's file and lines to see them in the diff.
-  - **When the code changes:** a comment moves with its lines. If they are gone, it sits under the file's header with the code it was about, marked **Outdated**. Once it is finished too, it is only in the list.
+  - **When the code changes:** a comment moves with its lines. If they are gone, it sits under the file's header with the code it was about, marked **Outdated**. In **Local changes** the same happens when the files are compared with another commit than before, as after you commit, and the file was edited since. Once it is finished too, it is only in the list.
 - **Reviewers' comments:** the diff of a GitHub pull request shows what its reviewers wrote on lines, as **Review** with the reviewer's name. Combine only reads them.
   - **Under its line:** you see the first comment and the latest reply. **Show all** opens the whole thread, and **Open in browser** goes to it. A resolved thread is one line; click it to open it.
   - **Address this:** hands the thread to an agent. It opens the comment box on the thread's lines with `Address this comment.` in it, which you can replace; **Add comment** keeps it, and leaving it as it is keeps nothing. The agent gets the reviewers' words as a quote. Your comment sits under the thread and says whose comment it is about; click that to go to the thread. The agent answers in Combine, and replies on GitHub only if you ask it to.

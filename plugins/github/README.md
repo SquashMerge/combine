@@ -2,7 +2,7 @@
 
 On the host that will run the panels, install `gh`, sign in with `gh auth login`, then run `combine plugin setup github` from your terminal. Review the bundled release and its GitHub CLI definitions. Setup installs or updates the host plugin and grants only the new or changed source definitions you accept. Set `github.repo` if needed, then place the panels and review any first-use approvals separately.
 
-A first-party Combine plugin with seven panel types: three tables for a space's GitHub repository, a detail panel for the selected GitHub.com issue, and three panels for the selected GitHub.com pull request. Each one runs `gh`, the GitHub CLI, on the space's host and refreshes every 60 seconds.
+A first-party Combine plugin with eight panel types: three tables for a space's GitHub repository, a detail panel for the selected GitHub.com issue, three panels for the selected GitHub.com pull request, and the source of Reviews in Local changes: the review threads of your own branch's pull request. Each one runs `gh`, the GitHub CLI, on the space's host and refreshes every 60 seconds.
 
 | Panel type | Reference | Shows | Fields |
 | --- | --- | --- | --- |
@@ -13,6 +13,7 @@ A first-party Combine plugin with seven panel types: three tables for a space's 
 | `pr-detail` | `github@2/pr-detail` | The selected GitHub.com pull request | Pull request fields, Markdown body, reviews and comments |
 | `checks` | `github@2/checks` | Checks on the selected PR | Name, State, Subject, Finished |
 | `diff` | `github@2/diff` | Changed files on the selected PR | Per-file patch, with its review threads in the data; Load more for additional files |
+| `branch-review` | `github@2/branch-review` | The review threads of the open pull request of the branch checked out in the space's folder | Threads under their file, without patches |
 
 Issues, Pull requests and Issue detail fill the shared `combine@1/issue-list`, `combine@1/pr-list` and `combine@1/issue-detail` kinds. Clicking a list row selects the issue (`selected_issue`) or pull request (`selected_pr`) for other panels; the GitHub URL stays in the record but the row doesn't open it. Assignees and Labels appear as chips. Action runs has no kind or paging, opens its rows on GitHub and fetches at most 50 runs.
 
@@ -58,6 +59,7 @@ Place any of these panels independently. They fill `combine@1/pr-detail`, `combi
 Diff and Pull request detail ask a second source, `github-pr-review`, for what reviewers wrote: one read-only GraphQL query with fixed words, which can't change anything on GitHub. The plugin never posts, replies or resolves there. The words come from anyone who can comment on the pull request, so treat them as untrusted.
 
 - **Diff** puts each review thread in the record of its file: the lines it is about, whether it is resolved or outdated, and up to ten comments (the first and the latest nine). Combine draws each under its line, or at the top of its file when the diff no longer has that line. **Address this** hands one to an agent. It asks for the latest 100 threads, or 30 if that answer is too large. A thread of a renamed file goes to the new path; files that are no longer in the diff come after the last file, without a patch. Threads never shorten a patch: they get at most 60,000 bytes of a file's record, and then lose replies, resolved threads first, then whole threads, resolved and oldest first. Totals say how many there are.
+- **Branch reviews** is what fills Reviews in the Local changes panel with the same threads for the branch you have checked out; opened alone it lists them without the pull request's diff: a second source, `github-branch-pr` (`gh pr status`), finds the branch's open pull request, forks included. Without one, or when it is merged or closed, the panel is empty. It follows a branch switch at its next refresh. It takes no parameter and needs no selection.
 - **Pull request detail** lists the latest 50 reviews with their verdict and text, oldest first. A review with only line comments, no verdict and no text, is left out.
 - A deleted account shows as `ghost`. A comment the project hid comes without its text, and a comment or review you haven't submitted yet is left out.
 - If the source isn't approved, fails or is slow, the diff and the details still show, and a note says what is missing. Each request costs one point of GitHub's 5,000 an hour.
@@ -104,7 +106,7 @@ You need `gh` installed and signed in on each host whose spaces show these panel
 
 Add these entries to the `cli` list of the host's `settings.json` (in the folder of the daemon's `daemon.json`, usually `~/.config/combine/settings.json`). Before approval, change each `program` to the actual absolute path of `gh` on that host. Run `which gh` to find it: the example uses `/opt/homebrew/bin/gh` (Apple silicon with Homebrew); an Intel Mac may use `/usr/local/bin/gh`. The selection panels use the verified version above.
 
-The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively; Pull request detail and Diff also use `github-pr-review` for the reviews and review threads, and show the rest without it. The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
+The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively; Pull request detail and Diff also use `github-pr-review` for the reviews and review threads, and show the rest without it; Branch reviews uses `github-branch-pr` and `github-pr-review`. The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
 
 ```json
 {
@@ -362,12 +364,21 @@ The default entries are `github-issues`, `github-prs` and `github-runs` for the 
       "output": "json",
       "timeout_ms": 4000,
       "ttl_ms": 0
+    },
+    {
+      "label": "github-branch-pr",
+      "program": "/opt/homebrew/bin/gh",
+      "args": ["pr", "status", "--json", "number,url,state"],
+      "slots": {},
+      "output": "json",
+      "timeout_ms": 4000,
+      "ttl_ms": 0
     }
   ]
 }
 ```
 
-For a fresh install, add these nineteen entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
+For a fresh install, add these twenty entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
 
 ### 2. Approve the entries
 
@@ -382,6 +393,7 @@ combine approvals approve github-pr-detail
 combine approvals approve github-pr-checks
 combine approvals approve github-pr-diff
 combine approvals approve github-pr-review
+combine approvals approve github-branch-pr
 # only if a panel sets a repository:
 combine approvals approve github-issues-repo
 combine approvals approve github-prs-repo
@@ -410,7 +422,7 @@ From a checkout of this repository:
 combine plugin install plugins/github
 ```
 
-It shows every file with its SHA-256, the seven panel types and the nineteen CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
+It shows every file with its SHA-256, the eight panel types and the twenty CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
 
 ### 4. Add the panels
 
@@ -422,7 +434,7 @@ Placing a panel from the picker approves its new execution manifest only when ev
 
 After upgrading Combine, rerun `combine plugin setup github`. With GitHub 2.3.0, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
 
-2.3.0 adds one source, `github-pr-review`, and changes none of the other eighteen, so their approvals stay valid: setup asks for the new one only. It needs the Combine daemon it ships with, since an older one refuses a diff with review threads. Setup installs the matching release; take care only when you install this folder by hand.
+2.3.0 adds two sources, `github-pr-review` and `github-branch-pr`, and changes none of the other eighteen, so their approvals stay valid: setup asks for the new ones only. It needs the Combine daemon it ships with, since an older one refuses a diff with review threads. Setup installs the matching release; take care only when you install this folder by hand.
 
 ## Historical: upgrading from 2.1.0 to 2.2.0
 

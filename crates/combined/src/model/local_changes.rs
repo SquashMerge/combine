@@ -64,6 +64,9 @@ pub struct ChangesHead {
     pub base_commit: Option<String>,
     pub doing: Option<Operation>,
     pub conflicts: u64,
+    /// The folder's path inside the repository, ending in `/`; empty at its top. The files' paths
+    /// start below it.
+    pub prefix: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

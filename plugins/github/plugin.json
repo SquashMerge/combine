@@ -23,7 +23,8 @@
       "github-pr-detail",
       "github-pr-checks",
       "github-pr-diff",
-      "github-pr-review"
+      "github-pr-review",
+      "github-branch-pr"
     ]
   },
   "panels": {
@@ -112,6 +113,12 @@
     "diff": {
       "title": "Diff",
       "kind": "combine@1/diff",
+      "loader": "diff.js",
+      "refresh": { "interval_secs": 60 }
+    },
+    "branch-review": {
+      "title": "Branch reviews",
+      "kind": "combine@1/branch-review",
       "loader": "diff.js",
       "refresh": { "interval_secs": 60 }
     },

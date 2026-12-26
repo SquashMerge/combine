@@ -1,5 +1,5 @@
 /** Where the threads of a diff's reviewers are drawn, and what they add up to. No words of theirs are read here. */
-import type { BoundDiff, BoundThread } from './binder';
+import type { BoundDiff, BoundNode, BoundThread } from './binder';
 import { parsedFile } from './diffList';
 import { QUOTE_ON_CARD, sideLines } from './diffComments';
 import type { PlacedCard } from './diffComments';
@@ -16,8 +16,11 @@ export interface PlacedThread {
 /** A thread at the top of its file. */
 export interface ListedThread {
   thread: BoundThread;
-  /** `file`: it is on the whole file. `hidden`: its line isn't in the diff as drawn, or has another text. */
-  why: 'outdated' | 'file' | 'hidden';
+  /**
+   * `file`: it is on the whole file. `hidden`: its line isn't in the diff as drawn, or has another text.
+   * `local`: what it was written on isn't found once in the local changes.
+   */
+  why: 'outdated' | 'file' | 'hidden' | 'local';
 }
 
 /** The threads of one file, both in the order they were started. */
@@ -48,6 +51,68 @@ const bare = (text: string): string => text.replace(/\r$/, '');
 
 const placedIn = new WeakMap<BoundDiff, FileThreads>();
 
+/** How far from the pull request's line a quote may be found. */
+const NEAR = 20;
+
+interface SideText {
+  hunks: { section: number; lines: { n: number | null; text: string; changed: boolean }[] }[];
+  /** Where each text stands, as hunk and line. */
+  at: Map<string, [number, number][]>;
+}
+
+/** The lines of one side of the file, indexed by their text once for all its threads. */
+function sideText(node: BoundDiff, side: Side): SideText {
+  const text: SideText = { hunks: [], at: new Map() };
+  for (const [section, { hunks }] of parsedFile(node).sections.entries()) {
+    for (const hunk of hunks) {
+      const lines = sideLines(hunk, side).map(({ line, changed }) => ({ n: line.n, text: bare(line.text), changed }));
+      const index = text.hunks.push({ section, lines }) - 1;
+      lines.forEach((line, offset) => {
+        const found = text.at.get(line.text);
+        if (found === undefined) text.at.set(line.text, [[index, offset]]);
+        else found.push([index, offset]);
+      });
+    }
+  }
+  return text;
+}
+
+/**
+ * Where the thread's quote is on its side of the local changes. A line alone is often another
+ * line's twin, above all once it has been fixed, so the lines before it in the reviewer's hunk must
+ * stand with it, exactly once and near the pull request's line. Blank and bracket-only lines prove
+ * nothing, and in a file that is cut off the same may stand again in what isn't shown.
+ *
+ * With a base that may already hold what the reviewers saw added, a line shown as added is another.
+ */
+function findQuote(
+  node: BoundDiff, { side, end: now, was }: BoundThread, text: () => SideText,
+): { section: number; start: number; end: number } | null {
+  const quoted = was?.lines ?? [];
+  const before = was?.before ?? [];
+  const strict = node.threads?.local?.strict === true;
+  // A line the pull request removed is gone from the last commit too.
+  if (strict && side === 'old' && quoted.some(({ changed }) => changed)) return null;
+  if (node.truncated === true || quoted.length === 0 || quoted.some(({ cut }) => cut)
+    || quoted.every((line) => line.text.trim() === '') || !before.some((line) => /[\p{L}\p{N}]/u.test(line.text))) return null;
+  const block = [...before, ...quoted].map((line) => ({ text: bare(line.text), cut: line.cut }));
+  const { hunks, at } = text();
+  // A quoted line is whole, so the index has it.
+  const anchor = before.length;
+  let found: { section: number; start: number; end: number } | null = null;
+  for (const [index, offset] of at.get(block[anchor]!.text) ?? []) {
+    const { section, lines } = hunks[index]!;
+    const from = offset - anchor;
+    if (from < 0 || from + block.length > lines.length || !block.every((line, i) => (
+      line.cut ? lines[from + i]!.text.startsWith(line.text) : lines[from + i]!.text === line.text))) continue;
+    const [start, end] = [lines[offset]!.n, lines[from + block.length - 1]!.n];
+    if (found !== null || start === null || end === null) return null;
+    if (strict && lines.slice(from, from + block.length).some((line) => line.changed)) return null;
+    found = { section, start, end };
+  }
+  return found !== null && Math.abs(found.end - (now ?? was!.end)) <= NEAR ? found : null;
+}
+
 /**
  * Where each thread of the file goes. One is under its line only if the line drawn there still has
  * the text it was written on: the threads and the diff are asked for one after the other, and a push
@@ -61,8 +126,23 @@ export function placeThreads(node: BoundDiff): FileThreads {
   const placed: PlacedThread[] = [];
   const listed: ListedThread[] = [];
   const sides = new Map<Side, ReturnType<typeof linesOf>>();
+  const texts = new Map<Side, SideText>();
   for (const thread of items) {
     const { side, end, was, outdated } = thread;
+    if (node.threads?.local !== undefined) {
+      const at = was === undefined ? null : findQuote(node, thread, () => {
+        let text = texts.get(side);
+        if (text === undefined) texts.set(side, text = sideText(node, side));
+        return text;
+      });
+      if (at === null) listed.push({ thread, why: was === undefined ? 'file' : 'local' });
+      else {
+        // Numbered as the lines it was found on, which is what a comment on it is for.
+        const here = { ...thread, start: at.start, end: at.end, was: { ...was!, start: at.start, end: at.end } };
+        placed.push({ thread: here, side, section: at.section, end: at.end });
+      }
+      continue;
+    }
     if (outdated || end === undefined) {
       listed.push({ thread, why: outdated ? 'outdated' : 'file' });
       continue;
@@ -146,7 +226,7 @@ export const threadsHeight = (node: BoundDiff): number =>
     + (leftOut(node) > 0 ? 26 : 0);
 
 /** What a file's height is kept by, of its threads. Their words are measured. */
-export const threadStates = (node: BoundDiff): unknown => node.threads === undefined ? null : [leftOut(node),
+export const threadStates = (node: BoundDiff): unknown => node.threads === undefined ? null : [leftOut(node), node.threads.local,
   node.threads.items.map(({ id, resolved, outdated, comments_total }) => [id, resolved, outdated, comments_total])];
 
 /** What the toolbar says of a diff's threads. */
@@ -183,4 +263,86 @@ export function reviewsOf(files: readonly (BoundDiff | null)[], complete: boolea
     open, total, partial: !complete, url: url?.replace(/#.*$/s, ''),
     loaded: complete ? loaded : Math.max(loaded, all?.loaded ?? 0),
   };
+}
+
+/** The threads of another diff of these files, by path. */
+function threadsByPath(tree: BoundNode | null): Map<string, BoundDiff> {
+  const files = new Map<string, BoundDiff>();
+  if (tree?.node !== 'list') return files;
+  for (const { item } of tree.items) {
+    if (item.node === 'diff' && item.path && item.threads !== undefined && item.threads.items.length > 0
+      && !files.has(item.path)) files.set(item.path, item);
+  }
+  return files;
+}
+
+/**
+ * The reviewers' threads of the files in `prefix`, their paths relative to it as the local changes'
+ * are, and how many open ones are on files outside it.
+ */
+export function inFolder(reviews: BoundNode | null, prefix: string): { tree: BoundNode | null; outside: number } {
+  if (prefix === '' || reviews?.node !== 'list') return { tree: reviews, outside: 0 };
+  const inside: (typeof reviews.items)[number][] = [];
+  let outside = 0;
+  let gone = 0;
+  let all: { total: number; loaded: number } | undefined;
+  for (const entry of reviews.items) {
+    const { item } = entry;
+    if (item.node !== 'diff') continue;
+    all = item.threads?.all ?? all;
+    if (item.path?.startsWith(prefix)) inside.push({ ...entry, item: { ...item, path: item.path.slice(prefix.length) } });
+    else {
+      outside += openThreads(item);
+      gone += item.threads?.total ?? 0;
+    }
+  }
+  // The count of the whole pull request is on one record, which may be one of those outside.
+  const first = inside[0];
+  if (all !== undefined && first?.item.node === 'diff' && first.item.threads !== undefined) {
+    const counted = { total: Math.max(0, all.total - gone), loaded: Math.max(0, all.loaded - gone) };
+    inside[0] = { ...first, item: { ...first.item, threads: { ...first.item.threads, all: counted } } };
+  }
+  return { tree: { ...reviews, items: inside }, outside };
+}
+
+/**
+ * The local changes with the reviewers' threads of the branch's pull request on their files. A file
+ * with threads and no local change gets an entry of its own after them. `complete`: every file that
+ * changed is in `tree`, so one that isn't there didn't change. A View that draws anything but a list
+ * of diffs is left as it is.
+ */
+export function joinReviews(
+  tree: BoundNode | null, reviews: BoundNode | null, complete: boolean, strict = false,
+): BoundNode | null {
+  const left = threadsByPath(reviews);
+  if (left.size === 0 || (tree !== null && tree.node !== 'list' && tree.node !== 'empty')) return tree;
+  const own = tree?.node === 'list' ? tree.items : [];
+  if (!own.every(({ item }) => item.node === 'diff')) return tree;
+  const taken = own.map((entry) => {
+    const { path } = entry.item as BoundDiff;
+    const found = path ? left.get(path) : undefined;
+    if (found !== undefined) left.delete(path!);
+    return found?.threads;
+  });
+  const items = own.map((entry, index) => {
+    const item = entry.item as BoundDiff;
+    let threads = taken[index];
+    // The reviewers know a file renamed here by its old path.
+    const before = item.status === 'Renamed' && item.old_path ? left.get(item.old_path)?.threads : undefined;
+    if (before !== undefined) {
+      left.delete(item.old_path!);
+      threads = threads === undefined ? before : {
+        ...threads, items: [...threads.items, ...before.items], total: threads.total + before.total,
+        ...(before.all === undefined ? {} : { all: before.all }),
+      };
+    }
+    return threads === undefined ? entry : { ...entry, item: { ...item, threads: { ...threads, local: strict ? { strict } : {} } } };
+  });
+  for (const [path, { threads }] of left) {
+    items.push({
+      at: `/reviews${items.length}`,
+      item: { node: 'diff', patch: '', path, threads: { ...threads!, local: { absent: complete ? 'unchanged' : 'unseen' } } },
+    });
+  }
+  return { node: 'list', paging: tree?.node === 'list' ? tree.paging : 'button', items };
 }

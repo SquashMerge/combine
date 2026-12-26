@@ -25,6 +25,8 @@ import './view.css';
 
 export interface ViewProps {
   view: unknown;
+  /** Adds to the bound tree what the View's own records don't say. */
+  join?: ((tree: BoundNode | null) => BoundNode | null) | undefined;
   records: readonly unknown[];
   nowMs: number;
   zone: Zone;
@@ -206,7 +208,7 @@ function diagnostic(error: ViewError): Diagnostic {
 }
 
 export function View({
-  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, sites,
+  view, join, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, sites,
 }: ViewProps) {
   useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
@@ -214,7 +216,9 @@ export function View({
     () => errors.length === 0 ? bindView(view, records, { now_ms: nowMs, zone }, true) : null,
     [errors, view, records, nowMs, zone],
   );
-  const tree = bound?.ok ? bound.tree : null;
+  const own = bound?.ok ? bound.tree : null;
+  // What another result adds to this one. Readiness and what is loaded are of the View's own.
+  const tree = useMemo(() => (join === undefined || !bound?.ok ? own : join(own)), [bound, join, own]);
   const inputs = useMemo(() => inputsOf(tree), [tree]);
   const table = useTableFactory(inputs.table !== null);
   const markdown = useMarkdown(inputs.markdown);

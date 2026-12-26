@@ -864,11 +864,15 @@ export function sameAnchor(a: CommentAnchor, b: CommentAnchor): boolean {
   return b.type === 'passage' && a.file === b.file && a.text === b.text && a.before === b.before && a.after === b.after;
 }
 
-/** Two review threads on the same lines are told apart, and the user's own comment from both. */
+/**
+ * Two review threads on the same lines are told apart, and the user's own comment from both. The
+ * same numbers in another version of the file, or without one against another base, are other lines.
+ */
 export const sameLines = (a: DiffAnchor, b: DiffAnchor): boolean =>
   a.path === b.path && a.side === b.side && a.section === b.section && a.start === b.start && a.end === b.end
   && a.subject?.id === b.subject?.id && (a.about === undefined) === (b.about === undefined)
-  && a.about?.url === b.about?.url;
+  && a.about?.url === b.about?.url
+  && (a.about !== undefined || (a.blob === b.blob && (a.blob !== null || a.subject?.label === b.subject?.label)));
 
 /** The most bytes a path takes once quoted; a comment on a longer one is refused. */
 export const PATH_QUOTED_MAX_BYTES = 1_024;

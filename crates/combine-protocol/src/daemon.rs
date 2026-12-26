@@ -598,6 +598,18 @@ impl DetailRowSelected {
     }
 }
 
+/// What fills Reviews beside the Local changes panels of the watched space, sent after each watch
+/// that has one and on each change. Without a `view` or an `error` there is none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangesReviews {
+    pub space: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub view: Option<crate::panels::DetailModalView>,
+    /// `git.reviews` names nothing that could be run.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub error: Option<crate::panels::PanelError>,
+}
+
 /// A complete owner-only snapshot. Empty `views` retires the activation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DetailModalState {
@@ -1159,6 +1171,7 @@ pub enum DaemonMessage {
     SelectionSet(SelectionSet),
     DetailRowSelected(DetailRowSelected),
     DetailModalState(DetailModalState),
+    ChangesReviews(Box<ChangesReviews>),
     SelectionCleared(SelectionCleared),
     PageRequested(PageRequested),
     PanelRefreshRequested(PanelRefreshRequested),
@@ -1218,6 +1231,7 @@ impl DaemonMessage {
             Self::SelectionSet(_) => "selection_set",
             Self::DetailRowSelected(_) => "detail_row_selected",
             Self::DetailModalState(_) => "detail_modal_state",
+            Self::ChangesReviews(_) => "changes_reviews",
             Self::SelectionCleared(_) => "selection_cleared",
             Self::PageRequested(_) => "page_requested",
             Self::PanelRefreshRequested(_) => "panel_refresh_requested",

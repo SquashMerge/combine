@@ -105,6 +105,15 @@ describe('createTauriPanelPort', () => {
     expect(order).toEqual(['listen:panels-changed', 'listen-resolved']);
   });
 
+  it('delivers what the host says of the view behind Reviews', async () => {
+    const port = createTauriPanelPort();
+    const seen: PanelsEvent[] = [];
+    await port.onPanelsEvent((event) => seen.push(event));
+    emit(fixture.changesReviews);
+    expect(seen).toMatchObject([{ kind: 'changes_reviews', reviews: { space: '/work', error: null,
+      view: { panel: '@reviews/branch', state: 'untrusted' } } }]);
+  });
+
   it('stops delivering after unsubscribe', async () => {
     const port = createTauriPanelPort();
     const seen: PanelsEvent[] = [];

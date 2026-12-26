@@ -32,6 +32,7 @@ pub fn space_plugins() -> SpacePlugins {
                     panel_type: s("issue-list"),
                     title: s("Issues"),
                     produces: s("combine/issue@1"),
+                    fills: None,
                     params: vec![
                         ParamListing {
                             name: s("limit"),
@@ -1130,6 +1131,17 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"panel_closed","request":13,"space":"/Users/me/src/trellis","panel":"scratch-1"}"#,
+            ),
+        ),
+        (
+            "changes_reviews",
+            DaemonMessage::ChangesReviews(Box::new(ChangesReviews {
+                space: s(SPACE),
+                view: None,
+                error: None,
+            })),
+            control_frame(
+                r#"{"type":"changes_reviews","space":"/Users/me/src/trellis","view":null,"error":null}"#,
             ),
         ),
         (

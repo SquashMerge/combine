@@ -14,6 +14,8 @@ struct State {
     /// Moves on with every edit, so a check tells them apart.
     version: u64,
     files: Vec<ChangedFile>,
+    /// The branch switched to, in place of `work`.
+    branch: Option<String>,
     failure: Option<ChangesError>,
     read_failure: Option<ChangesError>,
     held: bool,
@@ -56,6 +58,13 @@ impl FakeLocalChanges {
         state.version += 1;
         state.files = files;
         state.failure = None;
+    }
+
+    /// Another branch is checked out, its files the same.
+    pub fn switch(&self, branch: &str) {
+        let mut state = self.state();
+        state.version += 1;
+        state.branch = Some(branch.to_owned());
     }
 
     pub fn fail(&self, error: ChangesError) {
@@ -122,7 +131,8 @@ impl LocalChanges for FakeLocalChanges {
             Some(error) => Err(error.clone()),
             None => Ok(Changes {
                 head: ChangesHead {
-                    branch: Some("work".to_owned()),
+                    prefix: String::new(),
+                    branch: Some(state.branch.clone().unwrap_or_else(|| "work".to_owned())),
                     commit: Some("1".repeat(40)),
                     base_name: base.unwrap_or_else(|| "origin/main".to_owned()),
                     base_commit: Some("2".repeat(40)),

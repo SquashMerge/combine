@@ -3,7 +3,7 @@ import type { OpenUrlPort } from '../ipc/port';
 import { type DiffComments, DiffCommentsContext } from '../renderers/view/diffComments';
 import { fillsPanel } from '../renderers/view/diffList';
 import type { ViewPaging } from '../renderers/view/LoadMore';
-import { View, type ViewReadiness } from '../renderers/view/View';
+import { View, type ViewProps, type ViewReadiness } from '../renderers/view/View';
 import type { ViewInteraction, ViewVisibilityActions } from '../renderers/view/viewInteraction';
 import type { ViewSites } from '../renderers/view/viewSites';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
@@ -23,7 +23,7 @@ export interface KindViewActions {
 }
 
 export function KindResultView({
-  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, comments,
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, comments, join,
 }: {
   draw: KindDraw;
   preparing: boolean;
@@ -39,6 +39,7 @@ export function KindResultView({
   sites?: ViewSites;
   /** Given to the draw on screen alone, so that only its diff is reported and commented on. */
   comments?: DiffComments | undefined;
+  join?: ViewProps['join'];
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -124,6 +125,7 @@ export function KindResultView({
       <DiffCommentsContext.Provider value={comments}>
         <View
           view={draw.kind.definition.view}
+          join={join}
           records={records ?? draw.content.result.records}
           nowMs={nowMs}
           zone={localZone}

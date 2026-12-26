@@ -183,6 +183,8 @@ pub struct PluginPanel {
 
 pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";
 pub const DETAIL_TITLE_MAX: usize = 128;
+/// The private view of a space's reviews. It has a slash, so no panel folder can have the name.
+pub const REVIEWS_HANDLE: &str = "@reviews/branch";
 
 /// A private View identity: positive daemon serial and a zero-based slot.
 pub fn detail_handle_parts(handle: &str) -> Option<(u64, usize)> {

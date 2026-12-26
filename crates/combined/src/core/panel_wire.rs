@@ -202,6 +202,7 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
                 }),
                 conflicts: changes.head.conflicts,
                 new_files_left_out: changes.new_files_left_out,
+                prefix: changes.head.prefix.clone(),
             })
         }),
         later_pages: result.later_pages.clone(),
@@ -656,6 +657,7 @@ fn type_listing(listed: &ListedType) -> PanelTypeListing {
         panel_type: listed.panel_type.clone(),
         title: listed.title.clone(),
         produces: listed.produces.clone(),
+        fills: listed.fills.clone(),
         params: listed
             .params
             .properties
@@ -673,6 +675,7 @@ pub fn events_type_listing() -> PanelTypeListing {
         panel_type: "events".to_owned(),
         title: "Events".to_owned(),
         produces: "combine/log@1".to_owned(),
+        fills: None,
         params: events_param_schema(),
     })
 }
@@ -685,6 +688,7 @@ pub fn changes_type_listing() -> PanelTypeListing {
         panel_type: "changes".to_owned(),
         title: "Local changes".to_owned(),
         produces: "combine/diff@1".to_owned(),
+        fills: None,
         params: ParamSchema::default(),
     })
 }

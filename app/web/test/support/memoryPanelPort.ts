@@ -605,6 +605,7 @@ export type PanelsFixture = Record<
   | 'selectionRefused'
   | 'selectionUnavailable'
   | 'selectionCleared'
+  | 'changesReviews'
   | 'list'
   | 'push'
   | 'plugins'

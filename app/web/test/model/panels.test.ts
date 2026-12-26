@@ -178,7 +178,7 @@ describe('parsePanelsChanged', () => {
   it('reads what a local changes result compares, absent on any other', () => {
     const { plugin, withPlugin } = pluginEvent();
     const changes = {
-      base: 'origin/main', commit: '1a2b3c4d', branch: 'topic', doing: 'merge', conflicts: 2, newFilesLeftOut: 204,
+      base: 'origin/main', commit: '1a2b3c4d', branch: 'topic', doing: 'merge', conflicts: 2, newFilesLeftOut: 204, prefix: 'app/',
     };
     const parse = (value: unknown) => {
       const announcement = { ...plugin.announcement, ...(value === undefined ? {} : { changes: value }) };
@@ -363,6 +363,7 @@ describe('parsePanelsChanged', () => {
       'selectionRefused',
       'selectionUnavailable',
       'selectionCleared',
+      'changesReviews',
       'list',
       'push',
       'plugins',

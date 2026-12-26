@@ -134,6 +134,12 @@ export type SeenLine = Omit<Reading, 'index' | 'rowOffset' | 'at'>;
 export const isAbsent = (node: BoundDiff): boolean =>
   Boolean(node.path) && node.patch === '' && (node.threads?.total ?? 0) > 0 && node.truncated !== true && node.binary !== true;
 
+/** What the header of a file that is there only for its threads says in place of its counts. */
+export const absentText = (node: BoundDiff): string => {
+  const why = node.threads?.local?.absent;
+  return why === 'unchanged' ? 'No changes here' : why === 'unseen' ? 'Not among the files shown' : 'Not in the diff any more';
+};
+
 const parsed = new WeakMap<BoundDiff, DiffFile>();
 
 export function parsedFile(node: BoundDiff): DiffFile {
@@ -268,7 +274,7 @@ export function patchLabel(node: BoundDiff): string {
 
 export function fileLabel(node: BoundDiff, folded: boolean, viewed = false, name = node.path, comments?: string): string {
   const { additions, deletions } = countsOf(node);
-  const parts = isAbsent(node) ? [name, 'not in the diff any more', comments, folded ? 'folded' : undefined] : [
+  const parts = isAbsent(node) ? [name, absentText(node).toLowerCase(), comments, folded ? 'folded' : undefined] : [
     name,
     [node.status?.toLowerCase(), isRename(node) ? `from ${node.old_path}` : undefined].filter(Boolean).join(' '),
     additions === undefined ? undefined : `${additions} added`,

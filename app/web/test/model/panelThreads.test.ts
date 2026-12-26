@@ -258,6 +258,19 @@ it('tells comments on two review threads of the same lines apart', () => {
   expect(sameLines(on(null), on(null))).toBe(true);
 });
 
+it('takes the same numbers in another version of the file, or against another base, for other lines', () => {
+  const own: DiffAnchor = {
+    type: 'diff', path: 'a.ts', side: 'new', section: 0, start: 3, end: 3, blob: 'aaaaaaa', lines: [], lost: false,
+    subject: { id: 'local', label: 'local changes since HEAD (1111111)' },
+  };
+  const since = { ...own, subject: { id: 'local', label: 'local changes since HEAD (2222222)' } };
+  expect(sameLines(own, { ...own, blob: 'bbbbbbb' })).toBe(false);
+  // The same version has the same lines, whatever it is compared with.
+  expect(sameLines(own, since)).toBe(true);
+  expect(sameLines({ ...own, blob: null }, { ...since, blob: null })).toBe(false);
+  expect(sameLines({ ...own, blob: null }, { ...own, blob: null })).toBe(true);
+});
+
 it('quotes a path as the daemon types it, so that the limit counts the same bytes', () => {
   const { paths } = JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures/diff-quotes.json'), 'utf8')) as {
     paths: { path: string; quoted: string }[];
