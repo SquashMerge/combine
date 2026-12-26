@@ -87,6 +87,10 @@ const SCENES: Record<string, { items: TrackerItem[]; patch?: Partial<HostView>; 
     patch: { connection: { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } } },
   unsent: { items: MANY.slice(0, 2), patch: { trackerUnsent: true } },
   never: { items: [], patch: { trackerUnsent: true } },
+  postponed: {
+    items: [...ONE, item(2, { title: 'Renew the certificate', owner: claude, postponedUntilMs: NOW + 26 * 60 * MINUTE }), todo(3, { postponedUntilMs: NOW + 90 * MINUTE })],
+    open: ['Postponed'],
+  },
   done: { items: [item(1, { status: 'done', doneBy: 'user', owner: claude }), item(2, { status: 'done', doneBy: 'agent', owner: claude })], open: ['Done'] },
 };
 
@@ -97,6 +101,8 @@ const hostsPort = new MemoryHostsPort({ revision: '0' as never, config: { path: 
 const none = () => {};
 
 let port: Pick<MemoryTerminalActionPort, 'actOnItem'> = actions;
+/** Stands still, but for the `postpone` scene, where an item comes due while one looks. */
+let clock = () => NOW;
 let select: (key: { path: string }) => void = none;
 let open: { openUrl: (url: string) => Promise<void | false> } = pages;
 
@@ -109,7 +115,7 @@ function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false)
         snapshot={{ revision: '1' as never, config: { path: '/cfg/hosts.json', error: null }, hosts }}
         selected={SPACES[0]!.key} port={hostsPort} onSelect={select} onSelectTerminal={none} onToggleAllSpaces={none} onOpenSettings={none}
         tracker={(
-          <TrackerSection hosts={hosts} port={port} openUrlPort={open} onShowTerminal={none} onShowSpace={none} onShowQuestion={none} now={() => NOW} />
+          <TrackerSection hosts={hosts} port={port} openUrlPort={open} onShowTerminal={none} onShowSpace={none} onShowQuestion={none} now={clock} />
         )}
       />
     </div>,
@@ -324,6 +330,7 @@ async function scene(name: string): Promise<void> {
 const few = (count: number, patch: Partial<TrackerItem> = {}) => Array.from({ length: count }, (_, n) => item(n + 1, { owner: claude, ...patch }));
 const LIVE: Record<string, TrackerItem[]> = {
   done: few(12),
+  postpone: few(3),
   three: few(3),
   start: [todo(1), todo(2)],
   late: few(12),
@@ -339,10 +346,14 @@ function live(name: string): void {
   const set = (next: TrackerItem[]) => { items = next; draw(items); };
   document.getElementById('result')!.hidden = true;
   select = ({ path }) => { log.push(`rail:${path}`); };
+  if (name === 'postpone') {
+    const from = Date.now();
+    clock = () => NOW + Date.now() - from;
+  }
   open = { openUrl: async (url) => { log.push(`url:${url}`); } };
   port = {
     actOnItem: (_host, id, action) => {
-      log.push(`${action.type}:${id}`);
+      log.push(action.type === 'postpone' ? `postpone:${id}:${Math.round((action.until_ms - clock()) / 1000)}` : `${action.type}:${id}`);
       // An answer over a slow line, and a refusal.
       if (name.startsWith('late')) return new Promise((_, refuse) => { setTimeout(() => refuse(new Error('No reply from the host within 30 s, so nothing says whether it was done')), 700); });
       return new Promise((answer) => setTimeout(() => {
@@ -350,6 +361,8 @@ function live(name: string): void {
           if (each.id !== id) return each;
           if (action.type === 'done') return { ...each, status: 'done', doneBy: 'user', statusMs: NOW };
           if (action.type === 'reopen') return { ...each, status: 'waiting_on_operator', doneBy: null, statusMs: NOW + 1 };
+          if (action.type === 'postpone') return { ...each, postponedUntilMs: action.until_ms };
+          if (action.type === 'bring_back') return { ...each, postponedUntilMs: null };
           return { ...each, start: action.type === 'start' ? startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) : null };
         }));
         answer();

@@ -66,7 +66,9 @@ export type ItemAction =
   | { type: 'start'; terminal: TermId }
   | { type: 'drop_start' }
   | { type: 'done' }
-  | { type: 'reopen' };
+  | { type: 'reopen' }
+  | { type: 'postpone'; until_ms: number }
+  | { type: 'bring_back' };
 
 export type TerminalActionEvent =
   | { kind: 'ended'; hostId: string; request: DecimalU64; space: string; terminal: TermId }

@@ -260,6 +260,45 @@
   padding: 0 10px;
 }
 
+.tracker-times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 0 0 8px;
+}
+
+.tracker-times button {
+  min-height: 24px;
+  padding: 0 10px;
+}
+
+.tracker-times > form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: 100%;
+  margin: 0;
+}
+
+.tracker-times input {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  padding: 0 6px;
+  background: var(--ink);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.tracker-times > .tracker-error {
+  width: 100%;
+  margin: 0;
+}
+
 .tracker-row > [id] {
   box-sizing: border-box;
   width: 100%;

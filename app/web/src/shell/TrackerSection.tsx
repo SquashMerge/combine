@@ -4,10 +4,10 @@
  */
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
-import type { HostView, ItemStatus } from '../model/hosts';
+import type { HostView } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
-import { type IdleSince, type QuestionRow, waitingText } from '../model/tracker';
+import { type GroupKey, type IdleSince, type QuestionRow, waitingText } from '../model/tracker';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { type ListSection, TrackerList } from './TrackerList';
 import { type SectionBefore, freeHeight, keepHeight, rowRead, sectionBefore } from './trackerHold';
@@ -32,7 +32,7 @@ export const TrackerSection = memo(function TrackerSection({
   const id = useId();
   const [folded, setFolded] = useState(false);
   // Kept here, so that a group the user closed stays closed when its last item goes and one comes.
-  const [folds, setFolds] = useState<ReadonlyMap<ItemStatus, boolean>>(new Map());
+  const [folds, setFolds] = useState<ReadonlyMap<GroupKey, boolean>>(new Map());
   const scroller = useRef<HTMLDivElement>(null);
   const header = useRef<HTMLButtonElement>(null);
   const view = useTrackerView(hosts, now, idleSince);
@@ -134,6 +134,7 @@ export const TrackerSection = memo(function TrackerSection({
             scroller={scroller}
             section={section}
             header={header}
+            now={now}
           />
         </div>
       </section>}</div>
