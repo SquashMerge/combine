@@ -19,6 +19,11 @@ function useStillToCome(times: readonly number[], now: () => number): string {
   const [looked, look] = useReducer((count: number) => count + 1, 0);
   useEffect(() => {
     if (times.length === 0) return;
+    // One may have come while this was drawn.
+    if (read() !== drawn) {
+      look();
+      return;
+    }
     const next = Math.min(DUE_LOOK_MS, ...times.map((until) => until - now()).filter((wait) => wait > 0));
     const timer = setTimeout(look, next);
     return () => clearTimeout(timer);

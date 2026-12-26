@@ -525,7 +525,10 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
         if (off !== null || busy) return;
         if (name === 'postpone') return;
         if (name !== 'start') onAct({ type: name }, event.detail === 0);
-        else if (terminal !== undefined) onAct({ type: 'start', terminal }, event.detail === 0);
+        else if (terminal !== undefined) {
+          const seen = item.postponedUntilMs ?? undefined;
+          onAct({ type: 'start', terminal, ...(seen === undefined ? {} : { postponed_until_ms: seen }) }, event.detail === 0);
+        }
       }}
     >
       {label}

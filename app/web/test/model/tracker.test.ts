@@ -81,7 +81,6 @@ describe('the list is read', () => {
     ['an unknown presence', (bad) => (bad.owner.presence = 'asleep')],
     ['a time that is none', (bad) => (bad.statusMs = '1')],
     ['an unknown doer', (bad) => (bad.doneBy = 'nobody')],
-    ['a postponement that is none', (bad) => (bad.postponedUntilMs = 'soon')],
     ['a thread that can not be read', (bad) => (bad.start.requests[0].phase = 'asleep')],
   ])('leaves out an item with %s, and keeps the others and the host', (_, spoil) => {
     const items = fixtureItems();
@@ -89,6 +88,14 @@ describe('the list is read', () => {
     const read = snapshotWith(items);
     expect(read?.tracker?.map(({ title }) => title)).toEqual(['Review the retry change before I merge', 'Pick a name', 'Renew the certificate']);
     expect(read?.spaces).toHaveLength(1);
+  });
+
+  it.each(['soon', -1, 8_640_000_000_000_001, Number.MAX_VALUE])('keeps an item whose postponement is %s, as one with none', (odd) => {
+    const items = fixtureItems();
+    items[1].postponedUntilMs = odd;
+    const read = snapshotWith(items);
+    expect(read?.tracker).toHaveLength(items.length);
+    expect(read?.tracker?.[1]?.postponedUntilMs).toBeNull();
   });
 });
 

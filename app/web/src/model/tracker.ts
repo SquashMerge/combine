@@ -232,7 +232,9 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
   const agent = ownerView(listed, item);
   const off = startOff(actionsOff, agent, appName(item.owner));
   const postponed = isPostponed(item, nowMs);
-  const started = postponed ? null : startedView(host, listed, item, off, actionsOff, nowMs, idleSince);
+  const view = startedView(host, listed, item, off, actionsOff, nowMs, idleSince);
+  // The daemon keeps a postponed item's Start only once it was typed: it is told, not sent again.
+  const started = view === null || !postponed ? view : { ...view, buttons: view.buttons.filter(({ action }) => action === 'drop_start') };
   const space = listed.spaces.get(item.space)?.name ?? folderName(item.space);
   const age = agoText(item.checkedMs, nowMs);
   return {

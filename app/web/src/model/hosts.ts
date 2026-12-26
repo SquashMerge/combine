@@ -304,6 +304,10 @@ function oneOf<T extends string>(words: readonly T[], value: unknown, what: stri
   return word;
 }
 
+/** A time a date can hold, or none: an odd one never costs the item its row. */
+const shownTime = (value: unknown): number | null =>
+  typeof value === 'number' && value >= 0 && value <= 8_640_000_000_000_000 ? value : null;
+
 function timeMs(value: unknown, what: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     throw new ModelError(`${what} must be a time in milliseconds`);
@@ -335,7 +339,7 @@ function parseItem(value: unknown): TrackerItem {
     checkedMs: timeMs(r['checkedMs'], 'item.checkedMs'),
     statusMs: timeMs(r['statusMs'], 'item.statusMs'),
     doneBy: r['doneBy'] === null ? null : oneOf(['agent', 'user'], r['doneBy'], 'item.doneBy'),
-    postponedUntilMs: r['postponedUntilMs'] === null ? null : timeMs(r['postponedUntilMs'], 'item.postponedUntilMs'),
+    postponedUntilMs: shownTime(r['postponedUntilMs']),
     start: r['start'] === null ? null : parsePanelThread(r['start']),
   };
 }

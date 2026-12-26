@@ -34,6 +34,12 @@ describe('the times offered', () => {
     for (const none of ['', 'soon']) expect(typedUntil(none, now)).toEqual({ refused: 'Enter a date and a time.' });
   });
 
+  it('refuse a time the clocks skip', () => {
+    const before = at('2026-03-01T10:00');
+    expect(typedUntil('2026-03-08T02:30', before)).toEqual({ refused: 'The clocks skip that time. Choose another.' });
+    expect(typedUntil('2026-03-08T03:30', before)).toEqual({ until: at('2026-03-08T03:30') });
+  });
+
   it('say until when, as near as it is', () => {
     const now = at('2026-03-03T10:00');
     const said = (to: string) => untilText(at(to), now);

@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
 /** #503: postponing a Tracker item. */
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { useLayoutEffect } from 'react';
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostView, TrackerItem } from '../../src/model/hosts';
 import { fieldTime } from '../../src/model/postpone';
 import { TrackerSection } from '../../src/shell/TrackerSection';
-import { DUE_LOOK_MS } from '../../src/shell/useTrackerView';
+import { DUE_LOOK_MS, useTrackerView } from '../../src/shell/useTrackerView';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
-import { NOW, item, trackerHost } from '../support/trackerItems';
+import { NOW, item, startOf, trackerHost } from '../support/trackerItems';
 
 const HOUR = 3_600_000;
 const DROPPED = { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } as const;
@@ -155,6 +156,40 @@ describe('a postponed item', () => {
     press(button('Item 1', 'Postpone'));
     expect(screen.queryByRole('group', { name: 'Postpone Item 1' })).toBeNull();
     expect(actions.itemCalls).toEqual([]);
+  });
+
+  it('is found due when its time passes between the drawing and the timer', () => {
+    let slow = false;
+    const { result, rerender } = renderHook((hosts: HostView[]) => {
+      // Runs after the drawing and before the hook's own effect.
+      useLayoutEffect(() => {
+        if (slow) clock += 2_000;
+        slow = false;
+      });
+      return useTrackerView(hosts, now);
+    }, { initialProps: [trackerHost([later(1, 1_000)])] });
+    const waiting = () => result.current.groups.find(({ status }) => status === 'waiting_on_operator')?.rows ?? [];
+    expect(waiting()).toHaveLength(0);
+    slow = true;
+    rerender([trackerHost([later(1, 1_000)])]);
+    expect(waiting()).toHaveLength(1);
+  });
+
+  it('sends the time a due item was seen with when it is started', () => {
+    const { actions } = mount([later(1, -1, { status: 'todo' }), item(2, { status: 'todo' })]);
+    for (const title of ['Item 1', 'Item 2']) press(button(title, /^Start/));
+    expect(actions.itemCalls.map((call) => call.action)).toEqual([
+      { type: 'start', terminal: 'term-8', postponed_until_ms: NOW - 1 },
+      { type: 'start', terminal: 'term-8' },
+    ]);
+  });
+
+  it('says a Start was typed, and offers none again', () => {
+    const typed = startOf({ reached: true, messages: [{ from: 'user', text: 'Start it', atMs: NOW, queuedMs: NOW, delivery: 'sending' }] });
+    mount([later(1, HOUR, { status: 'todo', start: typed })]);
+    press(group('Postponed'));
+    expect(row('Item 1').textContent).toContain('Sending');
+    expect(buttons('Item 1')).toEqual(['Bring back', 'Done']);
   });
 
   it('is brought back, and a refusal shows until the postponement changes', async () => {

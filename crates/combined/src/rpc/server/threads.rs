@@ -4,7 +4,7 @@
 //! an ID no panel can have; it reaches clients inside its item.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use combine_protocol::{
@@ -49,14 +49,47 @@ struct ThreadSend {
     messages: Vec<(u64, usize)>,
     /// Resolves once the messages are on disk as being sent; `None` once the send took it.
     stored: Option<BoxFuture<'static, bool>>,
-    /// Set as the backend is asked to type: before that, nothing was.
-    typing: Arc<AtomicBool>,
+    typing: Typing,
+}
+
+const WAITING: u8 = 0;
+const TYPING: u8 = 1;
+const WITHDRAWN: u8 = 2;
+
+/// Whether a send's prompt was handed to the backend or withdrawn: one of the two, decided once.
+#[derive(Clone, Default)]
+pub(super) struct Typing(Arc<AtomicU8>);
+
+impl Typing {
+    fn decide(&self, to: u8) -> bool {
+        self.0
+            .compare_exchange(WAITING, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Takes the prompt to be typed; `false` when it was withdrawn.
+    pub(super) fn begin(&self) -> bool {
+        self.decide(TYPING)
+    }
+
+    /// Keeps the prompt from ever being typed, unless it was handed over already.
+    fn withdraw(&self) {
+        self.decide(WITHDRAWN);
+    }
+
+    fn began(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == TYPING
+    }
+
+    fn withdrawn(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == WITHDRAWN
+    }
 }
 
 /// What a thread's send waits on before it types, and tells.
 pub(super) struct SendGate {
     pub(super) stored: BoxFuture<'static, bool>,
-    pub(super) typing: Arc<AtomicBool>,
+    pub(super) typing: Typing,
 }
 
 pub(super) struct Threads {
@@ -106,7 +139,7 @@ impl Threads {
         let send = self.sends.get_mut(&ticket)?;
         Some(SendGate {
             stored: send.stored.take()?,
-            typing: Arc::clone(&send.typing),
+            typing: send.typing.clone(),
         })
     }
 
@@ -282,9 +315,12 @@ impl Server {
         let (space, panel) = key;
         match started_item(panel) {
             Some(item)
-                if self
-                    .tracker
-                    .awaits_start(space, item, thread.agent.as_ref()) =>
+                if self.tracker.awaits_start(
+                    space,
+                    item,
+                    thread.agent.as_ref(),
+                    oldest_queued(thread).is_none(),
+                ) =>
             {
                 PanelPresence::Shown
             }
@@ -428,7 +464,7 @@ impl Server {
                 changed: false,
                 messages: batch.sends,
                 stored: Some(self.threads.store.stored(&key.0, &key.1)),
-                typing: Arc::default(),
+                typing: Typing::default(),
             },
         );
     }
@@ -442,7 +478,11 @@ impl Server {
         let Some(send) = self.threads.sends.remove(&ticket) else {
             return;
         };
-        let typing = send.typing.load(Ordering::SeqCst);
+        // Its thread was dropped, and one under the same ID now is another.
+        if send.typing.withdrawn() {
+            return;
+        }
+        let typing = send.typing.began();
         let outcome = match result {
             _ if !typing => SendOutcome::NotTyped,
             Ok(Ok(PromptOutcome::Sent { .. })) => SendOutcome::Sent,
@@ -605,6 +645,10 @@ impl Server {
     fn drop_thread(&mut self, key: &ThreadKey) {
         if self.threads.threads.remove(key).is_none() {
             return;
+        }
+        // A send of it may still wait for the store: it must not type after this.
+        for send in self.threads.sends.values().filter(|send| send.key == *key) {
+            send.typing.withdraw();
         }
         self.threads.holds.remove(key);
         self.threads.unsaved.remove(key);
@@ -978,6 +1022,27 @@ impl Server {
     /// The user withdraws a Start. What was typed stays typed.
     pub(super) fn drop_start(&mut self, item: u64, space: &SpaceId) {
         self.drop_thread(&(space.clone(), start_thread_id(item)));
+    }
+
+    /// A Postpone withdraws a Start that hasn't been handed over to be typed. One that has is
+    /// kept, so the item's row says so.
+    pub(super) fn withdraw_start(&mut self, item: u64, space: &SpaceId) {
+        let key = (space.clone(), start_thread_id(item));
+        let Some(thread) = self.threads.threads.get(&key) else {
+            return;
+        };
+        let mut sends = self.threads.sends.values().filter(|send| send.key == key);
+        let handed_over = match sends.next() {
+            // Withdrawn here, or too late for that.
+            Some(send) => {
+                send.typing.withdraw();
+                send.typing.began()
+            }
+            None => oldest_queued(thread).is_none(),
+        };
+        if !handed_over {
+            self.drop_thread(&key);
+        }
     }
 
     /// An item's Start as clients see it.
@@ -1432,7 +1497,7 @@ mod tests {
             changed: false,
             messages: vec![(1, 0)],
             stored: None,
-            typing: Arc::default(),
+            typing: Typing::default(),
         };
         rig.server.threads.sends.insert(ticket, send);
 

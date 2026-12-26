@@ -109,6 +109,20 @@ fn a_bad_file_doesnt_stop_the_daemon() {
 }
 
 #[test]
+fn a_time_no_date_holds_is_dropped_and_the_item_kept() {
+    let scratch = ShortTempDir::new();
+    let (_data, path) = data_dir(&scratch);
+    let postponed = |until_ms| TrackerItem {
+        postponed_until_ms: Some(until_ms),
+        ..item(1)
+    };
+    fs::write(&path, encode_items(&[postponed(8_640_000_000_000_001)])).unwrap();
+    assert_eq!(load(&path), (vec![item(1)], Vec::new()));
+    fs::write(&path, encode_items(&[postponed(8_640_000_000_000_000)])).unwrap();
+    assert_eq!(load(&path).0, [postponed(8_640_000_000_000_000)]);
+}
+
+#[test]
 fn saving_goes_on_once_a_symlink_is_gone() {
     let scratch = ShortTempDir::new();
     let (_data, path) = data_dir(&scratch);

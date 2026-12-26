@@ -638,6 +638,7 @@ fn a_started_item_is_worked_off() {
         item: id,
         action: ItemAction::Start {
             terminal: rig.term.clone(),
+            postponed_until_ms: None,
         },
     };
     window.client.send(&ClientMessage::ActOnItem(start));

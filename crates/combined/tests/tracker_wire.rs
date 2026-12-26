@@ -13,7 +13,7 @@ use std::time::Duration;
 use combine_protocol::{
     read_message, write_message, ActOnItem, ClientMessage, DaemonMessage, ErrorCode, ItemAction,
     ItemDoneBy, ItemOwner, ItemStatus, OwnerPresence, RequestId, TermId, TrackerItem, WatchLayout,
-    WatchTerminals,
+    WatchTerminals, MAX_TIME_MS,
 };
 use combined::adapters::fs::tracker_store::FsTrackerStore;
 use combined::core::{
@@ -485,20 +485,20 @@ fn an_item_is_postponed() {
     // A past time is stored too: what is due is the client's to say.
     assert_eq!(window.act(first, postpone(1)), Ok(first));
     until(&mut window, first, Some(1));
-    assert_eq!(window.act(first, postpone(u64::MAX)), Ok(first));
-    let list = until(&mut window, first, Some(u64::MAX));
+    assert_eq!(window.act(first, postpone(MAX_TIME_MS)), Ok(first));
+    let list = until(&mut window, first, Some(MAX_TIME_MS));
     let mut wanted = before.clone();
-    wanted[0].postponed_until_ms = Some(u64::MAX);
+    wanted[0].postponed_until_ms = Some(MAX_TIME_MS);
     assert_eq!(list, wanted, "nothing else of it changes, nor its place");
 
     // Its agent may change it, and it stays put off.
     update(&server, first, titled("First, again")).unwrap();
     window.shows(&["First, again", "Second"]);
-    until(&mut window, first, Some(u64::MAX));
+    until(&mut window, first, Some(MAX_TIME_MS));
 
     server.restart();
     let mut window = Window::open(&server.socket);
-    until(&mut window, first, Some(u64::MAX));
+    until(&mut window, first, Some(MAX_TIME_MS));
     assert_eq!(window.act(first, ItemAction::BringBack), Ok(first));
     until(&mut window, first, None);
     assert_eq!(window.act(first, ItemAction::BringBack), Ok(first));
@@ -509,7 +509,7 @@ fn an_item_is_postponed() {
         ..ItemFields::default()
     };
     for (id, by_agent) in [(first, true), (second, false)] {
-        window.act(id, postpone(u64::MAX)).unwrap();
+        window.act(id, postpone(MAX_TIME_MS)).unwrap();
         if by_agent {
             update(&server, id, done.clone()).unwrap();
         } else {
@@ -522,7 +522,7 @@ fn an_item_is_postponed() {
         let item = finished.iter().find(|item| item.id == id).unwrap();
         assert_eq!(item.postponed_until_ms, None);
         assert_eq!(
-            window.act(id, postpone(u64::MAX)),
+            window.act(id, postpone(MAX_TIME_MS)),
             Err((
                 ErrorCode::InvalidRequest,
                 "That item is done already".into()

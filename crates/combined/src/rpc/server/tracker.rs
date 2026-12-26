@@ -63,12 +63,14 @@ impl KeptTracker {
         space: &SpaceId,
         id: u64,
         agent: Option<&ThreadAgent>,
+        told: bool,
     ) -> bool {
         self.tracker.items().iter().any(|item| {
             item.id == id
                 && item.space == *space
                 && item.status == ItemStatus::Todo
-                && item.postponed_until_ms.is_none()
+                // A postponed item keeps only a Start that has nothing left to type.
+                && (told || item.postponed_until_ms.is_none())
                 && item.owner.is_some()
                 && item.owner.as_ref() == agent
         })
@@ -207,7 +209,10 @@ impl Server {
                 .change(|tracker| tracker.reopen(item, now_ms))
                 .map(drop)
                 .map_err(refused),
-            ItemAction::Start { terminal } => self.start_item(item, terminal),
+            ItemAction::Start {
+                terminal,
+                postponed_until_ms,
+            } => self.start_item(item, terminal, postponed_until_ms),
             ItemAction::DropStart => self
                 .listed(item)
                 .map(|known| self.drop_start(item, &known.space)),
@@ -215,7 +220,7 @@ impl Server {
                 .tracker
                 .change(|tracker| tracker.postpone(item, until_ms, now_ms))
                 .map_err(refused)
-                .map(|known| self.drop_start(item, &known.space)),
+                .map(|known| self.withdraw_start(item, &known.space)),
             ItemAction::BringBack => self.bring_back(item, now_ms),
         };
         let answer = match done {
@@ -246,11 +251,18 @@ impl Server {
     }
 
     /// Only the owner is told, and only while it is the agent the user saw in `terminal`.
-    fn start_item(&mut self, id: u64, terminal: TermId) -> Result<(), Refusal> {
+    fn start_item(&mut self, id: u64, terminal: TermId, seen: Option<u64>) -> Result<(), Refusal> {
         let item = self.listed(id)?;
         let refused = |why: &str| (ErrorCode::InvalidRequest, why.to_owned());
         if item.status != ItemStatus::Todo {
             return Err(refused("The item isn't a to-do any more"));
+        }
+        // A Start from before a Postpone mustn't undo it.
+        if item
+            .postponed_until_ms
+            .is_some_and(|until| seen != Some(until))
+        {
+            return Err(refused("The item was postponed meanwhile"));
         }
         let changed = || refused("The item's agent has changed");
         let owner = item
