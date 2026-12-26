@@ -6,7 +6,7 @@
 import { type Counted, counted, EDITED, likeness, matchBlocks, sharedWords } from '../model/blockDiff';
 import { differing } from '../model/sequences';
 import { OPEN_URL_ATTRIBUTE } from '../renderers/links';
-import { CHANGE_NOTE_CLASS, childrenOf, isBeside, REMOVED_CLASS, wordsOf } from './figure';
+import { boxOf as pageBoxOf, CHANGE_NOTE_CLASS, childrenOf, coverOf, isBeside, REMOVED_CLASS, wordsOf } from './figure';
 import { isBlock } from './findInText';
 import { tint } from './highlights';
 import { CHANGED_CLASS } from './markdownReader';
@@ -25,7 +25,9 @@ const CLEARLY = 0.8;
 /** How far from its place in a gap a block is looked for, in blocks. */
 const REACH = 25;
 
-const NEW = 'combine-new';
+/** On a block that is new, all of it. */
+export const NEW_CLASS = 'combine-new';
+const NEW = NEW_CLASS;
 const EDIT = 'combine-edit';
 const FORMAT = 'combine-edit--format';
 const BOX = 'combine-task--edit';
@@ -446,6 +448,29 @@ export class TextChanges {
 
   get marked(): MarkedChanges {
     return this.found;
+  }
+
+  /** Where the first change in a marked block is: its first new or old words, else all of it. */
+  placeOf(block: Element): Element | AbstractRange {
+    if (!block.classList.contains(EDIT)) return block;
+    const piece = block.querySelector(`del.${REMOVED_CLASS}`);
+    for (const { ranges } of this.done.values()) {
+      const range = ranges.find((one) => block.contains(one.startContainer));
+      if (range === undefined) continue;
+      const first = piece === null || (piece.compareDocumentPosition(range.startContainer) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
+      return first ? range : piece;
+    }
+    return piece ?? block;
+  }
+
+  /** That place on the page. Behind a drawing it is the drawing's. */
+  boxOf(block: Element): DOMRect {
+    const place = this.placeOf(block);
+    if (place instanceof Element) return pageBoxOf(coverOf(place) ?? place);
+    const range = document.createRange();
+    range.setStart(place.startContainer, place.startOffset);
+    range.setEnd(place.endContainer, place.endOffset);
+    return pageBoxOf(range);
   }
 
   /**

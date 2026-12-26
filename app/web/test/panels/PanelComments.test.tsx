@@ -15,7 +15,9 @@ import { type ShellThreads, ThreadStore } from '../../src/shell/usePanelThreads'
 import { stubCanvas } from '../support/canvas';
 import { FIGURE_STATES, putFigure } from '../support/figure';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
-import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
+import { keepFileChanges } from '../../src/panels/fileBase';
+import { compareWith } from '../support/textChanges';
+import { content, flush, followed, HOST, listed, mountPanel } from '../support/viewPanel';
 
 /** Blocks get their figures by hand here, but for a test that asks for the real ones. */
 const real = vi.hoisted(() => ({ diagrams: false }));
@@ -529,15 +531,15 @@ describe('501: comments on a part of a diagram in a document', () => {
     expect([...document.querySelectorAll('.combine-markdown pre')].map((each) => each.hasAttribute('data-drawn'))).toEqual(states);
   }, 10_000);
   type App = Awaited<ReturnType<typeof mount>>;
-  const open = async (source = PLAN, states = [true, true], over: Partial<ViewPanelProps> = {}) => {
+  const open = async (source = PLAN, states = [true, true], over: Partial<ViewPanelProps> = {}, entry?: PanelEntry) => {
     stubCanvas();
     real.diagrams = true;
-    const app = await mount(source, over);
+    const app = await mount(source, over, entry);
     await settled(states);
     return app;
   };
-  const revise = async (app: App, source: string, states: readonly boolean[]) => {
-    await app.revise(source);
+  const revise = async (app: App, source: string, states: readonly boolean[], entryOf?: typeof followed) => {
+    await app.revise(source, entryOf);
     await settled(states);
   };
   /** Picks a part, opens the box on it and closes that. */
@@ -549,7 +551,7 @@ describe('501: comments on a part of a diagram in a document', () => {
     return anchor as PartAnchor;
   };
   const place = (app: App, anchor: PartAnchor) => app.store.place(SPACE, 'p', anchor);
-  afterEach(() => { real.diagrams = false; });
+  afterEach(() => { real.diagrams = false; keepFileChanges(HOST, '/work', new Set()); });
 
   it('a click picks a node or a group of the diagram it is in, with that block’s lines', async () => {
     const app = await open();
@@ -641,9 +643,9 @@ describe('501: comments on a part of a diagram in a document', () => {
   });
 
   it('380: stays there with the marks of what changed, beside a comment on words, on and off', async () => {
-    const app = await open();
-    const words = await on(PLAN, 'How it is kept.');
-    const source = await on(PLAN, 'B{Retry?}');
+    const app = await open(PLAN, [true, true], {}, followed('1'));
+    const words = await on(PLAN, 'How it is kept.', 'docs/plan.md');
+    const source = await on(PLAN, 'B{Retry?}', 'docs/plan.md');
     const [node, group, other] = [pick(app, 0, 'B'), pick(app, 0, 'S'), pick(app, 1, 'B')];
     const all: readonly (PartAnchor | PassageAnchor)[] = [node, group, other, words, source];
     await app.push([], all.map((anchor, i) => draft(String(i + 1), anchor)));
@@ -659,7 +661,7 @@ describe('501: comments on a part of a diagram in a document', () => {
     const boxes = () => [[0, 'B'], [0, 'S'], [1, 'B']]
       .map(([nth, id]) => parts().indexOf(shown()[nth as number]!.querySelector(`[data-id="${id}"]`)!) * 2);
     for (const on of [true, false, true]) {
-      app.panel.update({ before: on ? old : null });
+      compareWith(app.port, on ? old : null);
       await vi.waitFor(async () => {
         await flush();
         expect(document.querySelectorAll('.combine-removed pre, pre.combine-removed').length > 0).toBe(on);
@@ -676,12 +678,12 @@ describe('501: comments on a part of a diagram in a document', () => {
   });
 
   it('380: moves to a drawing that comes with the marks', async () => {
-    const app = await open();
+    const app = await open(PLAN, [true, true], {}, followed('1'));
     const anchor = pick(app, 0, 'B');
     real.diagrams = false;
     await app.push([], [draft('1', anchor)]);
     const now = PLAN.replace('Retry?', 'Again?');
-    await revise(app, now, [false, true]);
+    await revise(app, now, [false, true], followed);
     expect(place(app, anchor)).toMatchObject({ at: 'undrawn' });
     const figure = document.createElement('div');
     figure.className = 'combine-figure';
@@ -689,7 +691,7 @@ describe('501: comments on a part of a diagram in a document', () => {
     // It is there before the page is told, and the marks come in between.
     pre(0).prepend(figure);
     pre(0).toggleAttribute('data-drawn', true);
-    app.panel.update({ before: PLAN });
+    compareWith(app.port, PLAN);
     await vi.waitFor(async () => { await flush(); expect(document.querySelectorAll('.combine-removed').length).toBeGreaterThan(0); });
     act(() => { pre(0).dispatchEvent(new CustomEvent(FIGURE_EVENT, { bubbles: true })); });
     expect(place(app, anchor)).toMatchObject({ at: 'here', label: 'Again?' });
@@ -739,16 +741,17 @@ describe('501: comments on a part of a diagram in a document', () => {
 
 describe('380, 15: with the marks of what changed', () => {
   const OLD = TEXT.replace('One two three.', 'Gone before.\n\nOne two and three.').replace('Seven', 'Gone after.\n\nSeven').replace('Filler 2.', 'Filler too 2.');
+  afterEach(() => keepFileChanges(HOST, '/work', new Set()));
   const gone = () => [...document.querySelectorAll('.combine-removed')].map((piece) => piece.textContent);
   /** Turned on, once the marks are there. */
   const turnOn = async (app: Awaited<ReturnType<typeof mount>>, before = OLD) => {
-    app.panel.update({ before });
+    compareWith(app.port, before);
     await vi.waitFor(async () => { await flush(); expect(gone()).not.toEqual([]); });
   };
 
   it('no comment moves, and its tint is on the same words', async () => {
-    const at = [await on(TEXT, 'Plan'), await on(TEXT, 'two three'), await on(TEXT, 'three.\nFour'), await on(TEXT, 'Filler 2.')];
-    const app = await mount();
+    const at = [await on(TEXT, 'Plan', 'docs/plan.md'), await on(TEXT, 'two three', 'docs/plan.md'), await on(TEXT, 'three.\nFour', 'docs/plan.md'), await on(TEXT, 'Filler 2.', 'docs/plan.md')];
+    const app = await mount(TEXT, {}, followed('1'));
     await app.push(at.map((anchor, i) => sent(String(i + 1), 'waiting', anchor)));
     const places = () => at.map((anchor) => app.store.place(SPACE, 'p', anchor));
     const [before, tints] = [places(), tinted()];
@@ -760,13 +763,13 @@ describe('380, 15: with the marks of what changed', () => {
     expect(tinted().map((words) => words.replace(/and |too /, ''))).toEqual(tints);
     // Each mark went down with its line.
     expect(tops()).toEqual([0, 2, 8]);
-    app.panel.update({ before: null });
+    compareWith(app.port, null);
     await flush();
     expect([gone(), places(), tinted()]).toEqual([[], before, tints]);
   });
 
   it('a selection has today\u2019s text alone, and one in what is gone has no button', async () => {
-    const app = await mount();
+    const app = await mount(TEXT, {}, followed('1'));
     await turnOn(app);
     const [before, , after] = [...document.querySelectorAll('.combine-removed')];
     const anchor = () => { click(add()!); return app.entry().comment!.anchor; };
@@ -784,11 +787,12 @@ describe('380, 15: with the marks of what changed', () => {
   });
 
   it('a newer revision is marked in the same task, and one that comes back equal has none', async () => {
-    const app = await mount(TEXT, { before: TEXT.replace('five', 'old') });
-    await vi.waitFor(async () => { await flush(); expect(gone()).toEqual(['old ']); });
-    await app.revise(TEXT.replace('two', '2'));
+    const app = await mount(TEXT, {}, followed('1'));
+    await turnOn(app, TEXT.replace('five', 'old'));
+    expect(gone()).toEqual(['old ']);
+    await app.revise(TEXT.replace('two', '2'), followed);
     expect(gone()).toEqual(['two ', 'old ']);
-    await app.revise(TEXT.replace('five', 'old'));
+    await app.revise(TEXT.replace('five', 'old'), followed);
     expect(gone()).toEqual([]);
   });
 });

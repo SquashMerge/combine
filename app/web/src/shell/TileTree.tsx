@@ -31,6 +31,7 @@ import { TerminalPanel } from '../panels/TerminalPanel';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
+import { ChangesButton } from '../panels/ChangesButton';
 import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
 import { type ShellThreads, sendHint } from './usePanelThreads';
 import { panelOfName } from '../model/panelThreads';
@@ -435,6 +436,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   const again = kept !== null && active === panelOfName(kept.panel) && panelEntry(list, active).kind === 'listed';
   const aside = kept !== null && (shownDrawn || again) ? kept : null;
   const drawn = aside === null ? (kept ?? threaded) : threaded;
+  const shownEntry = active !== null && activeEntry === null ? panelEntry(list, active) : null;
+  const fileShown = shownEntry?.kind === 'listed' && shownEntry.summary.file !== undefined;
   const source = drag.drag?.source;
   const tileDragged = source?.kind === 'tile' && source.tile === node.id;
   const tabDragged = (panel: string): true | undefined =>
@@ -561,6 +564,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           {threaded !== null && panelEntry(list, threaded.panel).kind === 'listed' && (
             <AskButton key={threaded.panel} {...threaded} disabledTitle={offlineTitle} />
           )}
+          {space !== null && active !== null && fileShown && (
+            <ChangesButton hostId={space.hostId} space={space.path} panelId={active} />
+          )}
           {panelPort !== undefined && onAddPanel !== undefined && (
             <button
               type="button"
@@ -670,6 +676,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
               />
             ) : (
               <ViewPanel key={key} {...common} listenForShortcut={listenForShortcut}
+                {...(settings === undefined ? {} : { settings })}
                 {...(threads === undefined ? {} : { threads })} />
             );
           })()

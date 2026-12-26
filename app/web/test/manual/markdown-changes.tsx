@@ -8,6 +8,8 @@ import { type AppSettings, SETTINGS_DEFAULTS } from '../../src/model/appSettings
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import { resolveLook } from '../../src/model/look';
 import type { ThreadSpace } from '../../src/model/panelThreads';
+import type { FileBase, ScalarValue, SettingsListing } from '../../src/model/panels';
+import { showFileChanges } from '../../src/panels/fileBase';
 import { drawnText } from '../../src/panels/findInText';
 import { MarkdownReader } from '../../src/panels/markdownReader';
 import { TextChanges } from '../../src/panels/textChanges';
@@ -100,11 +102,17 @@ An entirely new paragraph stands here, which nobody wrote before.
 
 ## The end`;
 
+const [base, commit] = ['origin/main', '9c1185a5c5e9'];
+const settingsOf = (value: ScalarValue): SettingsListing => ({ state: 'loaded', reason: null, values: new Map([['git.base', value]]) } as unknown as SettingsListing);
+let settings = settingsOf('');
 const port = {
   fetchPanel: async () => ({
     space: '/s', id: 'p', revision: String(revision) as DecimalU64, renderer: 'markdown', source, state: 'validated', error: null,
   }),
   reportRender: async () => true,
+  fetchFileBase: async (): Promise<FileBase> => (older === null ? { base, commit, version: { type: 'absent' } }
+    : { base, commit, version: { type: 'text', blob: older, text: older } }),
+  saveSetting: async (_host: string, _space: string, _key: string, value: ScalarValue) => { settings = settingsOf(value); draw(); return { approved: true }; },
 } as unknown as PanelPort;
 const offered: ThreadSpace = {
   terminals: [{ id: T8, state: 'running', agent: { state: 'working', word: null, kind: null, progress: null, msg: null, app: null, turn: '1' as DecimalU64 } }],
@@ -121,11 +129,11 @@ const all = (selector: string) => [...tile.querySelectorAll<HTMLElement>(selecto
 
 function draw(): void {
   flushSync(() => root.render(
-    <ViewPanel hostId={'h' as HostId} space="/s" panelId="p" focused session={1} connected port={port} threads={threads} before={older}
+    <ViewPanel hostId={'h' as HostId} space="/s" panelId="p" focused session={1} connected port={port} threads={threads}
       listenForShortcut={listenForShortcut} entry={{ kind: 'listed', summary: {
         id: 'p', title: null, renderer: 'markdown', revision: String(revision) as DecimalU64, state: 'validated',
-        error: null, createdBy: null, lifetime: 'persistent',
-      } }} />,
+        error: null, createdBy: null, lifetime: 'persistent', file: { path: 'docs/plan.md' },
+      } }} settings={settings} />,
   ));
 }
 async function show(next: string): Promise<void> {
@@ -137,8 +145,9 @@ async function show(next: string): Promise<void> {
 }
 /** Compares with another text, and waits until that is drawn. */
 async function before(text: string | null): Promise<void> {
+  flushSync(() => showFileChanges('h' as HostId, '/s', 'p', false));
   older = text;
-  draw();
+  flushSync(() => showFileChanges('h' as HostId, '/s', 'p', text !== null));
   await renderSource('markdown', text ?? '', MAX_FILE_BYTES);
   await wait(50);
   await frame();

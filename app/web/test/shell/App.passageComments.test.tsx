@@ -6,6 +6,7 @@ import type { LayoutNode } from '../../src/model/layout';
 import type { PanelDraft, PanelThread, PassageAnchor } from '../../src/model/panelThreads';
 import type { PanelContent, PanelSummary } from '../../src/model/panels';
 import type { RendererName } from '../../src/model/render';
+import { keepFileChanges } from '../../src/panels/fileBase';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -139,6 +140,7 @@ afterEach(() => {
   act(() => { document.getSelection()?.removeAllRanges(); });
   cleanup();
   keepMarkdownPlaces(HOST_A, PATH, new Set());
+  keepFileChanges(HOST_A, PATH, new Set());
   vi.restoreAllMocks();
   Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
 });
@@ -280,4 +282,26 @@ describe('comments on a Markdown panel in the window', () => {
     await app.draw({ source: TEXT });
     expect(marks()).toHaveLength(1);
   });
+});
+
+it('380, 23: Changes is in the bar of a tile that shows a project file, and is off again for one that was removed', async () => {
+  const app = await mount();
+  app.daemon.autoBase = () => ({ base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'text', blob: 'b', text: `Gone.\n\n${TEXT}` } });
+  const bar = () => screen.queryByTestId('changes-bar');
+  expect(bar()).toBeNull();
+  await click(button('Changes'));
+  await vi.waitFor(async () => { await flush(); expect(document.querySelector('.combine-removed')?.textContent).toBe('Gone.'); });
+  expect([bar()!.textContent, button('Changes').getAttribute('aria-pressed')]).toEqual([expect.stringContaining('9c1185a · 1 change'), 'true']);
+  // A panel's own text has no file in git.
+  await click(screen.getByRole('tab', { name: 'other' }));
+  expect([screen.queryByRole('button', { name: 'Changes' }), bar()]).toEqual([null, null]);
+  await click(screen.getByRole('tab', { name: 'doc' }));
+  await flush();
+  expect([bar()!.textContent, document.querySelectorAll('.combine-removed').length]).toEqual([expect.stringContaining('1 change'), 1]);
+  await app.layout([{ id: 'main', name: 'Main', root: tile('t1', ['other']) }]);
+  await app.list(['other']);
+  await app.layout();
+  await app.list();
+  expect(button('Changes').getAttribute('aria-pressed')).toBe('false');
+  expect(bar()).toBeNull();
 });

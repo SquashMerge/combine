@@ -189,6 +189,27 @@ export class MarkdownDrawing implements Drawing, Parts {
     return found === null ? null : rangeOf(this.text, ...found);
   }
 
+  /** The file's line where a piece of the page starts, or, for one that is gone from the text, the line there now. */
+  lineOf(place: Element | AbstractRange): number | null {
+    const { segments, starts, plain } = this.text;
+    const isAfter = ({ node, to }: (typeof segments)[number]): boolean => {
+      if (!(place instanceof Element) && place.startContainer === node) return to > place.startOffset;
+      const from = place instanceof Element ? place : place.startContainer;
+      return (from.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    };
+    let [low, high] = [0, segments.length];
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (isAfter(segments[middle]!)) high = middle;
+      else low = middle + 1;
+    }
+    const segment = segments[low];
+    const into = segment !== undefined && !(place instanceof Element) && place.startContainer === segment.node
+      ? Math.max(0, place.startOffset - segment.from) : 0;
+    const found = characterAt(plain, segment === undefined ? plain.length : starts[low]! + into);
+    return found === null ? null : this.anchor(...found)?.start ?? null;
+  }
+
   /** Where the character at `at` is on the page, or the drawing that hides it. */
   boxAt(at: number): DOMRect | null {
     const found = this.character(at);
