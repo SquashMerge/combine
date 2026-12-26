@@ -124,3 +124,60 @@ fn a_listing_needs_every_field() {
         assert!(decode_daemon(&patched(&base, &format!("/{field}"), None)).is_err());
     }
 }
+
+#[test]
+fn a_file_at_the_base_is_one_of_four_answers() {
+    let base = golden_json("file_base");
+    for (result, decoded) in [
+        (json!({"type": "same"}), Some(FileBaseResult::Same)),
+        (json!({"type": "absent"}), Some(FileBaseResult::Absent)),
+        (
+            json!({"type": "text", "blob": "1f", "part": ""}),
+            Some(FileBaseResult::Text {
+                blob: "1f".into(),
+                part: String::new(),
+                next: None,
+            }),
+        ),
+        (
+            json!({"type": "problem", "code": "base_link", "message": "m"}),
+            Some(FileBaseResult::Problem {
+                code: "base_link".into(),
+                message: "m".into(),
+            }),
+        ),
+        (json!({"type": "text", "part": "a"}), None),
+        (json!({"type": "text", "blob": "1f"}), None),
+        (json!({"type": "problem", "code": "base_link"}), None),
+        (json!({"type": "problem", "message": "m"}), None),
+        (json!({"type": "gone"}), None),
+        (json!({}), None),
+    ] {
+        let message = decode_daemon(&patched(&base, "/result", Some(result.clone())));
+        match (message, decoded) {
+            (Ok(DaemonMessage::FileBase(found)), Some(expected)) => {
+                assert_eq!(found.result, expected);
+                let encoded = serde_json::to_value(&found.result).unwrap();
+                assert_eq!(encoded, result);
+            }
+            (Err(_), None) => {}
+            other => panic!("{result}: {other:?}"),
+        }
+    }
+    for field in ["request", "base", "commit", "result"] {
+        assert!(decode_daemon(&patched(&base, &format!("/{field}"), None)).is_err());
+    }
+}
+
+#[test]
+fn asking_for_the_base_needs_only_the_panel() {
+    let base = golden_json("get_file_base_part");
+    for field in ["request", "space", "panel", "from/blob", "from/offset"] {
+        let without = patched(&base, &format!("/{field}"), None);
+        assert!(decode_client(&without).is_err(), "{field}");
+    }
+    match decode_client(&patched(&base, "/from", None)).unwrap() {
+        ClientMessage::GetFileBase(get) => assert_eq!((get.known, get.from), (None, None)),
+        other => panic!("expected get_file_base, got {other:?}"),
+    }
+}

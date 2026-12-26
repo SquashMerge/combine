@@ -426,6 +426,35 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             control_frame(r#"{"type":"list_files","request":27,"space":"/Users/me/src/trellis"}"#),
         ),
         (
+            "get_file_base",
+            ClientMessage::GetFileBase(GetFileBase {
+                request: RequestId(28),
+                space: s(SPACE),
+                panel: s("plan"),
+                known: Some(s("1f7a7a472abf3dd9643fd615f6da379c4acb3e3a")),
+                from: None,
+            }),
+            control_frame(
+                r#"{"type":"get_file_base","request":28,"space":"/Users/me/src/trellis","panel":"plan","known":"1f7a7a472abf3dd9643fd615f6da379c4acb3e3a"}"#,
+            ),
+        ),
+        (
+            "get_file_base_part",
+            ClientMessage::GetFileBase(GetFileBase {
+                request: RequestId(29),
+                space: s(SPACE),
+                panel: s("plan"),
+                known: None,
+                from: Some(BasePart {
+                    blob: s("1f7a7a472abf3dd9643fd615f6da379c4acb3e3a"),
+                    offset: 1_046_000,
+                }),
+            }),
+            control_frame(
+                r#"{"type":"get_file_base","request":29,"space":"/Users/me/src/trellis","panel":"plan","from":{"blob":"1f7a7a472abf3dd9643fd615f6da379c4acb3e3a","offset":1046000}}"#,
+            ),
+        ),
+        (
             "save_setting",
             ClientMessage::SaveSetting(SaveSetting {
                 request: RequestId(25),
@@ -1079,6 +1108,37 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"files","request":27,"space":"/Users/me/src/trellis","files":["README.md","docs/plan.md"],"truncated":true}"#,
+            ),
+        ),
+        (
+            "file_base",
+            DaemonMessage::FileBase(FileBase {
+                request: RequestId(28),
+                base: Some(s("origin/main")),
+                commit: Some(s("9c1185a5c5e9fc54612808977ee8f548b2258d31")),
+                result: FileBaseResult::Text {
+                    blob: s("1f7a7a472abf3dd9643fd615f6da379c4acb3e3a"),
+                    part: s("# Plan\n"),
+                    next: Some(7),
+                },
+            }),
+            control_frame(
+                r##"{"type":"file_base","request":28,"base":"origin/main","commit":"9c1185a5c5e9fc54612808977ee8f548b2258d31","result":{"type":"text","blob":"1f7a7a472abf3dd9643fd615f6da379c4acb3e3a","part":"# Plan\n","next":7}}"##,
+            ),
+        ),
+        (
+            "file_base_problem",
+            DaemonMessage::FileBase(FileBase {
+                request: RequestId(29),
+                base: None,
+                commit: None,
+                result: FileBaseResult::Problem {
+                    code: s("changes_failed"),
+                    message: s("This folder isn't in a git repository."),
+                },
+            }),
+            control_frame(
+                r#"{"type":"file_base","request":29,"base":null,"commit":null,"result":{"type":"problem","code":"changes_failed","message":"This folder isn't in a git repository."}}"#,
             ),
         ),
         (

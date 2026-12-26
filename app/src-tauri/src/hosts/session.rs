@@ -531,6 +531,9 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::Files(files) => {
                             panel_reply(PanelReply::Files(files));
                         }
+                        DaemonMessage::FileBase(found) => {
+                            panel_reply(PanelReply::FileBase(found));
+                        }
                         DaemonMessage::SettingSaved(saved) => {
                             panel_reply(PanelReply::SettingSaved(saved));
                         }
@@ -731,7 +734,9 @@ mod tests {
         PanelResultAppend, PanelState, PanelSummary, RecordsJson, Renderer, ResultDescriptor,
         ResultJson,
     };
-    use combine_protocol::{Files, PanelCreated, SettingSaved, SettingsListing, SettingsState};
+    use combine_protocol::{
+        FileBase, FileBaseResult, Files, PanelCreated, SettingSaved, SettingsListing, SettingsState,
+    };
 
     use super::super::attachments::StreamId;
     use super::super::link::{ticking_reader, Connector, Link};
@@ -3502,6 +3507,17 @@ mod tests {
         assert_eq!(
             recv(&received),
             LayoutEvent::PanelReply(host.clone(), PanelReply::Files(files))
+        );
+        let found = FileBase {
+            request: RequestId(24),
+            base: Some("origin/main".to_string()),
+            commit: Some("ab".repeat(20)),
+            result: FileBaseResult::Same,
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::FileBase(found.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host.clone(), PanelReply::FileBase(found))
         );
         let saved = SettingSaved {
             request: RequestId(22),

@@ -356,6 +356,25 @@ describe('parsePanelsChanged', () => {
     );
   });
 
+  it('parses_a_file_at_the_base', () => {
+    const at = { kind: 'file_base', hostId: 'host-1', request: '21', base: 'origin/main', commit: '9c'.repeat(20) };
+    const blob = '1f'.repeat(20);
+    expect(parsePanelsChanged(fixture.fileBase)).toEqual({ ...at, result: { type: 'text', blob, part: '# Plan\n', next: 7 } });
+    const parse = (result: object) => parsePanelsChanged({ ...fixture.fileBase, result });
+    expect(parse({ type: 'text', blob, part: '' })).toEqual({ ...at, result: { type: 'text', blob, part: '', next: null } });
+    expect(parse({ type: 'same' })).toEqual({ ...at, result: { type: 'same' } });
+    expect(parse({ type: 'absent' })).toEqual({ ...at, result: { type: 'absent' } });
+    expect(parsePanelsChanged(fixture.fileBaseProblem)).toMatchObject({
+      base: null,
+      commit: null,
+      result: { type: 'problem', code: 'changes_failed', message: "This folder isn't in a git repository." },
+    });
+    expect(() => parse({ type: 'gone' })).toThrow('panels event.result.type');
+    expect(() => parse({ type: 'text', blob, part: 'a', next: 0 })).toThrow('panels event.result.next');
+    expect(() => parse({ type: 'problem', code: 'x' })).toThrow('panels event.result.message');
+    expect(() => parsePanelsChanged({ ...fixture.fileBase, commit: 3 })).toThrow('panels event.commit');
+  });
+
   it('parses_every_kind_of_the_shared_fixture', () => {
     expect(Object.keys(fixture)).toEqual([
       'selectionApplied',
@@ -381,6 +400,8 @@ describe('parsePanelsChanged', () => {
       'reopened',
       'created',
       'files',
+      'fileBase',
+      'fileBaseProblem',
       'settingSaved',
       'spacePlugins',
       'disconnected',

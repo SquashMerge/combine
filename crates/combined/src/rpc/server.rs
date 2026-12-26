@@ -109,6 +109,7 @@ use streams::{StreamHost, StreamWake};
 use threads::{ThreadKey, Threads};
 use tracker::KeptTracker;
 
+mod file_base;
 mod image_paste;
 mod inbox;
 mod local_changes;
@@ -3922,6 +3923,7 @@ impl Server {
                     ClientMessage::CreateAndPlace(create) => self.create_and_place(conn, create),
                     ClientMessage::OpenFile(open) => self.open_file(conn, open),
                     ClientMessage::ListFiles(list) => self.list_files(conn, list),
+                    ClientMessage::GetFileBase(get) => self.get_file_base(conn, get),
                     ClientMessage::SaveSetting(save) => self.save_setting(conn, save),
                     ClientMessage::ClosePanel(ClosePanel {
                         request,
@@ -6145,7 +6147,7 @@ impl Server {
                 .iter()
                 .filter(|answer| answer.conn == conn)
                 .count();
-        unread + waiting + running
+        unread + waiting + running + self.file_bases_held(conn)
     }
 
     fn run_client_panel_call(&mut self, call: ClientPanelCall) {

@@ -402,6 +402,82 @@ pub struct Files {
     pub truncated: bool,
 }
 
+/// What a file panel's file is at the base commit, answering a `get_file_base` with that
+/// `request`. `base` is the name compared with, null when the automatic one couldn't be told, and
+/// `commit` the commit, null before the first commit and beside a problem git had. It is control
+/// traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBase {
+    pub request: RequestId,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub base: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub commit: Option<String>,
+    pub result: FileBaseResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatBaseResult")]
+pub enum FileBaseResult {
+    /// The blob the client named as `known`.
+    Same,
+    /// A part of the text. `next` is where the part after it starts, for `from`; the last part
+    /// has none.
+    Text {
+        blob: String,
+        part: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<u32>,
+    },
+    /// The base has no such file.
+    Absent,
+    /// The text can't be shown. `code` matches `[a-z][a-z0-9_]{0,63}`, and `message` is for the
+    /// user.
+    Problem { code: String, message: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BaseResultTag {
+    Same,
+    Text,
+    Absent,
+    Problem,
+}
+
+// Flat, as the thread actions are: serde's decoder for a tagged enum keeps the whole object in a
+// tree.
+#[derive(Deserialize)]
+struct FlatBaseResult {
+    #[serde(rename = "type")]
+    tag: BaseResultTag,
+    blob: Option<String>,
+    part: Option<String>,
+    next: Option<u32>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl TryFrom<FlatBaseResult> for FileBaseResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatBaseResult) -> Result<FileBaseResult, Self::Error> {
+        Ok(match flat.tag {
+            BaseResultTag::Same => FileBaseResult::Same,
+            BaseResultTag::Text => FileBaseResult::Text {
+                blob: flat.blob.ok_or("missing field `blob`")?,
+                part: flat.part.ok_or("missing field `part`")?,
+                next: flat.next,
+            },
+            BaseResultTag::Absent => FileBaseResult::Absent,
+            BaseResultTag::Problem => FileBaseResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
 /// The setting is saved, answering a `save_setting` with that `request`. `approved` is false
 /// only when the file holds the value but `trust.json` refused its approval. It is control
 /// traffic.
@@ -1167,6 +1243,7 @@ pub enum DaemonMessage {
     PanelApproved(PanelApproved),
     PanelCreated(PanelCreated),
     Files(Files),
+    FileBase(FileBase),
     SettingSaved(SettingSaved),
     SelectionSet(SelectionSet),
     DetailRowSelected(DetailRowSelected),
@@ -1228,6 +1305,7 @@ impl DaemonMessage {
             Self::PanelApproved(_) => "panel_approved",
             Self::PanelCreated(_) => "panel_created",
             Self::Files(_) => "files",
+            Self::FileBase(_) => "file_base",
             Self::SettingSaved(_) => "setting_saved",
             Self::SelectionSet(_) => "selection_set",
             Self::DetailRowSelected(_) => "detail_row_selected",

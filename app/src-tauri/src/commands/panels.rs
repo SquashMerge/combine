@@ -15,17 +15,17 @@
 //! so it keeps its indentation too. Every other text from a daemon is trimmed.
 
 use combine_protocol::{
-    ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
-    EmitEvent, ErrorCode, EventPayload, ExecutionManifest, FollowedFile, GetExecutionManifest,
-    GetKind, GetPanel, GetPanelResult, GitOperation, HostId, ListFiles, ManifestParam, OpenFile,
-    PageRefusalCode, PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime, PanelPart,
-    PanelRefresh, PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult,
-    PanelResultAppend, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType,
-    PinPanel, PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget, RecordsJson,
-    RefreshKind, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestPage,
-    RequestPanelRefresh, ResultAnnouncement, ResultChanges, ResultDescriptor, ResultJson,
-    ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, SpacePlugins, StringFormat, Subject,
+    ApprovePanel, BasePart, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams,
+    CreatedBy, EmitEvent, ErrorCode, EventPayload, ExecutionManifest, FileBaseResult, FollowedFile,
+    GetExecutionManifest, GetFileBase, GetKind, GetPanel, GetPanelResult, GitOperation, HostId,
+    ListFiles, ManifestParam, OpenFile, PageRefusalCode, PageRequestedOutcome, Panel, PanelError,
+    PanelKind, PanelLifetime, PanelPart, PanelRefresh, PanelRefreshProvenance,
+    PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend, PanelState, PanelSummary,
+    PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
+    PluginPanel, PluginScope, PluginTarget, RecordsJson, RefreshKind, RenderStatus, Renderer,
+    ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultChanges,
+    ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing,
+    SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat, Subject,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -735,6 +735,13 @@ pub enum IpcPanelsEvent {
         files: Vec<String>,
         truncated: bool,
     },
+    FileBase {
+        host_id: String,
+        request: DecimalU64,
+        base: Option<String>,
+        commit: Option<String>,
+        result: FileBaseResult,
+    },
     SettingSaved {
         host_id: String,
         request: DecimalU64,
@@ -1247,6 +1254,13 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             files: listed.files,
             truncated: listed.truncated,
         },
+        PanelReply::FileBase(found) => IpcPanelsEvent::FileBase {
+            host_id,
+            request: found.request.into(),
+            base: found.base,
+            commit: found.commit,
+            result: found.result,
+        },
         PanelReply::SettingSaved(saved) => IpcPanelsEvent::SettingSaved {
             host_id,
             request: saved.request.into(),
@@ -1578,6 +1592,39 @@ fn list_markdown(
     outbound
         .send(&HostId(host_id), RequestKind::Panel, |request| {
             ClientMessage::ListFiles(ListFiles { request, space })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+/// Where a later part of a text at the base starts, and the blob it is a part of.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpcBasePart {
+    pub blob: String,
+    pub offset: u32,
+}
+
+fn file_base(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    known: Option<String>,
+    from: Option<IpcBasePart>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::GetFileBase(GetFileBase {
+                request,
+                space,
+                panel,
+                known,
+                from: from.map(|from| BasePart {
+                    blob: from.blob,
+                    offset: from.offset,
+                }),
+            })
         })
         .map(Into::into)
         .map_err(|err| err.to_string())
@@ -2083,6 +2130,21 @@ pub fn list_files(
     list_markdown(&service.outbound(), host_id, space)
 }
 
+/// Asks a host what a file panel's file is at the commit its space compares with, or with `from`
+/// for a later part of its text. `known` is the blob the webview has. The answer arrives as a
+/// `panels-changed` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn get_file_base(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    known: Option<String>,
+    from: Option<IpcBasePart>,
+) -> Result<DecimalU64, String> {
+    file_base(&service.outbound(), host_id, space, panel, known, from)
+}
+
 /// Asks a host to save one of a space's settings, as it was shown: the daemon refuses the save if
 /// the file's value is no longer `expected` (`None` means the key is absent). The answer arrives
 /// as a `panels-changed` event; the result is the request ID it carries.
@@ -2441,6 +2503,10 @@ mod tests {
         );
         assert_eq!(contract["commands"]["openFile"], stringify!(open_file));
         assert_eq!(contract["commands"]["listFiles"], stringify!(list_files));
+        assert_eq!(
+            contract["commands"]["getFileBase"],
+            stringify!(get_file_base)
+        );
         assert_eq!(
             contract["commands"]["saveSetting"],
             stringify!(save_setting)
@@ -3135,6 +3201,39 @@ mod tests {
                 ),
             ),
             (
+                "fileBase",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::FileBase(combine_protocol::FileBase {
+                        request: RequestId(21),
+                        base: Some("origin/main".to_string()),
+                        commit: Some("9c".repeat(20)),
+                        result: FileBaseResult::Text {
+                            blob: "1f".repeat(20),
+                            part: "# Plan\n".to_string(),
+                            next: Some(7),
+                        },
+                    }),
+                ),
+            ),
+            (
+                "fileBaseProblem",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::FileBase(combine_protocol::FileBase {
+                        request: RequestId(22),
+                        base: None,
+                        commit: None,
+                        result: FileBaseResult::Problem {
+                            code: "changes_failed".to_string(),
+                            message: "This folder isn't in a git repository.".to_string(),
+                        },
+                    }),
+                ),
+            ),
+            (
                 "settingSaved",
                 reply_event(
                     &host,
@@ -3187,6 +3286,8 @@ mod tests {
                 "created",
                 "disconnected",
                 "error",
+                "fileBase",
+                "fileBaseProblem",
                 "files",
                 "kind",
                 "kindError",
@@ -3670,6 +3771,50 @@ mod tests {
             outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
             Some(RequestKind::Panel)
         );
+    }
+
+    #[test]
+    fn a_file_at_the_base_is_asked_for_as_the_contract_does() {
+        let contract = fixture("ipc-contract.json");
+        for (name, known, from) in [
+            ("getFileBaseInvoke", Some("1f".repeat(20)), None),
+            (
+                "getFileBasePartInvoke",
+                None,
+                Some(BasePart {
+                    blob: "1f".repeat(20),
+                    offset: 1_046_000,
+                }),
+            ),
+        ] {
+            let args = &contract[name]["args"];
+            let text = |field: &str| args[field].as_str().expect("text").to_string();
+            let outbound = Arc::new(Outbound::default());
+            let (rx, _registration) = registered(&outbound);
+            file_base(
+                &outbound,
+                "h".to_string(),
+                text("space"),
+                text("panel"),
+                serde_json::from_value(args["known"].clone()).expect("a blob or null"),
+                serde_json::from_value(args["from"].clone()).expect("a part or null"),
+            )
+            .expect("sent");
+            assert_eq!(
+                rx.try_recv().ok(),
+                Some(Outgoing::Message(ClientMessage::GetFileBase(GetFileBase {
+                    request: RequestId(1),
+                    space: "/work".to_string(),
+                    panel: "plan".to_string(),
+                    known,
+                    from,
+                })))
+            );
+            assert_eq!(
+                outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
+                Some(RequestKind::Panel)
+            );
+        }
     }
 
     #[test]

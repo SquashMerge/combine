@@ -18,6 +18,7 @@ import type {
   PanelRefreshRequest,
   PanelResultContent,
   PanelsEvent,
+  FileBase,
   ProjectFiles,
   RenderReport,
   ScalarValue,
@@ -270,6 +271,14 @@ export interface PanelPort {
   openFile(hostId: HostId, space: string, path: string, tile: string | null): Promise<string>;
   /** The project's Markdown files, for the user to choose from; rejects with PanelRequestError. */
   listFiles(hostId: HostId, space: string): Promise<ProjectFiles>;
+  /** What the file panel's file is at the commit its space compares with, its text whole; `same` when that is still the blob `known`. A host is asked for one at a time. Abort stops waiting and asks for no more parts; rejects with PanelRequestError. */
+  fetchFileBase(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    known: string | null,
+    signal: AbortSignal,
+  ): Promise<FileBase>;
   /** Saves a space setting, as it was shown: `expected` is the value the form saw (null for a key not set). Resolves when the daemon says it is saved, with `approved` false when its approval was not recorded; rejects with PanelRequestError (code `setting_conflict` when the file moved on, `read_only` when Combine cannot write the project's files). */
   saveSetting(
     hostId: HostId,

@@ -3,9 +3,9 @@
 use super::outbound::{DetailDelivery, PendingDraw, PendingSelection};
 use combine_protocol::{
     DaemonMessage, DetailModalView, DetailOutcome, ErrorCode, EventCursor, ExecutionManifest,
-    Files, Kind, PageRequested, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-    PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult, RequestId,
-    SelectionCleared, SelectionSetOutcome, SettingSaved,
+    FileBase, Files, Kind, PageRequested, Panel, PanelApproved, PanelClosed, PanelCreated,
+    PanelPinned, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult,
+    RequestId, SelectionCleared, SelectionSetOutcome, SettingSaved,
 };
 use serde::Serialize;
 
@@ -162,6 +162,8 @@ pub enum PanelReply {
     Created(PanelCreated),
     /// The daemon listed the project's Markdown files.
     Files(Files),
+    /// The daemon said what a file panel's file is at the base commit.
+    FileBase(FileBase),
     /// The daemon saved a space setting.
     SettingSaved(SettingSaved),
     /// The daemon stored a panel request or an action on a thread.

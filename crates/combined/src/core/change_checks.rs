@@ -1,5 +1,6 @@
 //! The git jobs of local changes panels: the checks of the watched folders and the reads the
-//! scheduler orders. Pure: the caller runs git, cancels it, and passes the time in.
+//! scheduler orders, and between them the looks at single files that clients ask for. Pure: the
+//! caller runs git, cancels it, and passes the time in.
 //!
 //! One job runs at a time, and it holds its place until the caller says its git has ended,
 //! cancelled or not. What a panel shows changes only when a read of it ends, so a change seen by
@@ -67,6 +68,10 @@ struct Retry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobTicket(u64);
 
+/// Names a client's request for a file as the base has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BaseTicket(pub u64);
+
 /// What the caller does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeJob {
@@ -78,6 +83,8 @@ pub enum ChangeJob {
     },
     /// Read for the ordered run and answer with [`ChangeJobs::finished`].
     Read { ticket: JobTicket, run: RunTicket },
+    /// Look at one file and answer with [`ChangeJobs::base_finished`].
+    Base { ticket: JobTicket, base: BaseTicket },
     /// An ordered read that is not to start.
     Abandon { run: RunTicket, fate: ReadFate },
 }
@@ -141,6 +148,7 @@ struct Read {
 enum Work {
     Check(Folder),
     Read(Read),
+    Base(BaseTicket),
 }
 
 #[derive(Debug)]
@@ -159,6 +167,10 @@ pub struct ChangeJobs {
     /// The folders some client watches.
     folders: BTreeMap<Folder, Watch>,
     reads: VecDeque<Read>,
+    /// The looks at single files that wait, in the order they were asked for.
+    bases: VecDeque<BaseTicket>,
+    /// The last job was one of `bases`.
+    base_last: bool,
     running: Option<Running>,
     next_ticket: u64,
     /// The ticket of each space's last check.
@@ -290,6 +302,7 @@ impl ChangeJobs {
                     read.watched |= now;
                     read.unwanted(now).is_some()
                 }
+                Work::Base(_) => false,
             };
         }
     }
@@ -361,6 +374,31 @@ impl ChangeJobs {
         }
     }
 
+    /// A client asks for a file as the base has it. It waits for the running job, and then
+    /// goes ahead of what else is waiting, but never twice in a row.
+    pub fn order_base(&mut self, base: BaseTicket) {
+        self.bases.push_back(base);
+    }
+
+    /// Nobody waits for `base` any more.
+    pub fn withdraw_base(&mut self, base: BaseTicket) {
+        self.bases.retain(|waiting| *waiting != base);
+        if let Some(running) = &mut self.running {
+            running.cancelled |= matches!(running.work, Work::Base(looked) if looked == base);
+        }
+    }
+
+    /// The git of the look `ticket` has ended: the request it was for, if that is still wanted.
+    pub fn base_finished(&mut self, ticket: JobTicket) -> Option<BaseTicket> {
+        let running = self
+            .running
+            .take_if(|running| running.ticket == ticket && matches!(running.work, Work::Base(_)))?;
+        match running.work {
+            Work::Base(base) if !running.cancelled => Some(base),
+            _ => None,
+        }
+    }
+
     /// The ordered reads that haven't ended.
     pub fn reads(&self) -> impl Iterator<Item = RunTicket> + '_ {
         let running = self
@@ -368,7 +406,7 @@ impl ChangeJobs {
             .iter()
             .filter_map(|running| match &running.work {
                 Work::Read(read) => Some(read),
-                Work::Check(_) => None,
+                Work::Check(_) | Work::Base(_) => None,
             });
         running.chain(&self.reads).map(|read| read.run)
     }
@@ -413,6 +451,22 @@ impl ChangeJobs {
         if self.running.is_some() {
             return None;
         }
+        let others_wait = !self.reads.is_empty() || self.due_folder(now, |_, _| true).is_some();
+        if !(self.base_last && others_wait) {
+            if let Some(base) = self.bases.pop_front() {
+                self.next_ticket += 1;
+                let ticket = JobTicket(self.next_ticket);
+                self.running = Some(Running {
+                    ticket,
+                    work: Work::Base(base),
+                    started: now,
+                    cancelled: false,
+                    in_turn: false,
+                });
+                self.base_last = true;
+                return Some(ChangeJob::Base { ticket, base });
+            }
+        }
         let owed = self.read_last.take();
         let turn = self.reads.front().and_then(|read| {
             let asked = self.asked_behind || read.asked;
@@ -452,6 +506,7 @@ impl ChangeJobs {
                 (Work::Read(read), job)
             }
         };
+        self.base_last = false;
         self.running = Some(Running {
             ticket,
             work,
@@ -478,6 +533,7 @@ impl ChangeJobs {
                 .saturating_add(pause(now.0.saturating_sub(running.started.0))),
         );
         match running.work {
+            Work::Base(_) => Ended::Stale,
             Work::Check(folder) => {
                 let mut stale = Vec::new();
                 let mut news = false;
@@ -555,7 +611,7 @@ impl ChangeJobs {
         if self.running.is_some() {
             return None;
         }
-        if !self.reads.is_empty() {
+        if !self.reads.is_empty() || !self.bases.is_empty() {
             return Some(Millis(0));
         }
         self.folders.values().map(|watch| watch.due).min()

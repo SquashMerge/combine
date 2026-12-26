@@ -22,6 +22,7 @@ import {
   type PanelResultContent,
   type PanelsChanged,
   type PanelsEvent,
+  type FileBase,
   type ProjectFiles,
   type RenderReport,
   type ScalarValue,
@@ -141,6 +142,17 @@ export interface ListSend {
   reject: (error: PanelRequestError) => void;
 }
 
+/** One `get_file_base` call, left unanswered until the test settles it. */
+export interface BaseSend {
+  hostId: HostId;
+  space: string;
+  panel: string;
+  known: string | null;
+  signal: AbortSignal;
+  resolve: (found: FileBase) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
 /** One `save_setting` call, left unanswered until the test settles it. */
 export interface SaveSend {
   hostId: HostId;
@@ -245,6 +257,7 @@ export class MemoryPanelPort implements PanelPort {
   readonly creates: CreateSend[] = [];
   readonly opens: OpenSend[] = [];
   readonly lists: ListSend[] = [];
+  readonly bases: BaseSend[] = [];
   readonly saves: SaveSend[] = [];
   readonly reports: { hostId: HostId; report: RenderReport }[] = [];
   reportResult = true;
@@ -402,6 +415,14 @@ export class MemoryPanelPort implements PanelPort {
   listFiles(hostId: HostId, space: string): Promise<ProjectFiles> {
     return new Promise<ProjectFiles>((resolve, reject) => {
       this.lists.push({ hostId, space, resolve, reject });
+    });
+  }
+
+  fetchFileBase(
+    hostId: HostId, space: string, panel: string, known: string | null, signal: AbortSignal,
+  ): Promise<FileBase> {
+    return new Promise<FileBase>((resolve, reject) => {
+      this.bases.push({ hostId, space, panel, known, signal, resolve, reject });
     });
   }
 
@@ -632,6 +653,8 @@ export type PanelsFixture = Record<
   | 'reopened'
   | 'created'
   | 'files'
+  | 'fileBase'
+  | 'fileBaseProblem'
   | 'settingSaved'
   | 'spacePlugins'
   | 'append'
