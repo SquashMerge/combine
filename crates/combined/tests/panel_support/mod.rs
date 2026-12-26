@@ -613,6 +613,11 @@ impl PanelRig {
         self.store.remove_count(&self.space, path)
     }
 
+    /// How many times a panel's text has been read for its links.
+    pub fn link_reads(&self) -> u64 {
+        self.server.stats().link_reads()
+    }
+
     pub fn connections(&self) -> usize {
         self.server.stats().connections()
     }

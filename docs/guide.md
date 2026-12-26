@@ -129,6 +129,8 @@ To see what changed in a project file, press **Changes** (the ± button) in its 
 
 *Changes in a project file come with the release after 0.1.0.*
 
+A link to lines of code shows them when it stands alone on its line or list item and is a GitHub permalink such as `https://github.com/owner/repo/blob/<full commit ID>/src/main.rs#L10-L20`. To get one, open the file on GitHub, press `y` and select the line numbers. A commit your project has is read from its own repository. For any other, the GitHub plugin asks GitHub with your `gh` login, after you approve that with the box's **Review sources** button.
+
 ### Seeing local changes
 
 Open a tile's `+` → **Plugin** → **Built-in → Local changes** to see what has changed in the project's files: committed on this branch or not, staged or not, new files included. Files that git ignores aren't shown. The panel follows the folder while you look at it, usually within a few seconds and less often in a large repository. **Refresh** reads it at once. Your place, your folds and your **Viewed** marks stay, but a file that changes loses its mark.

@@ -72,6 +72,7 @@ export function withCspProbe(port: PanelPort, win: Window = window): PanelPort {
       port.createAndPlace(hostId, space, plugin, params, title, tile),
     openFile: (hostId, space, path, tile) => port.openFile(hostId, space, path, tile),
     listFiles: (hostId, space) => port.listFiles(hostId, space),
+    fetchSnippet: (hostId, space, panel, url) => port.fetchSnippet(hostId, space, panel, url),
     fetchFileBase: (hostId, space, panel, known, signal) =>
       port.fetchFileBase(hostId, space, panel, known, signal),
     setSelection: (mutation) => port.setSelection(mutation),

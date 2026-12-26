@@ -455,6 +455,18 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             ),
         ),
         (
+            "get_snippet",
+            ClientMessage::GetSnippet(GetSnippet {
+                request: RequestId(30),
+                space: s(SPACE),
+                panel: s("plan"),
+                url: s("https://github.com/o/r/blob/9c1185a5c5e9fc54612808977ee8f548b2258d31/a.rs#L1-L2"),
+            }),
+            control_frame(
+                r#"{"type":"get_snippet","request":30,"space":"/Users/me/src/trellis","panel":"plan","url":"https://github.com/o/r/blob/9c1185a5c5e9fc54612808977ee8f548b2258d31/a.rs#L1-L2"}"#,
+            ),
+        ),
+        (
             "save_setting",
             ClientMessage::SaveSetting(SaveSetting {
                 request: RequestId(25),
@@ -1141,6 +1153,52 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"file_base","request":29,"path":"docs/plan.md","base":null,"commit":null,"result":{"type":"problem","code":"changes_failed","message":"This folder isn't in a git repository."}}"#,
+            ),
+        ),
+        (
+            "snippet",
+            DaemonMessage::Snippet(Snippet {
+                request: RequestId(30),
+                result: SnippetResult::Lines {
+                    first: 1,
+                    last: 2,
+                    from: SnippetFrom::Project,
+                    lines: vec![s("fn main() {"), s("}")],
+                },
+            }),
+            control_frame(
+                r#"{"type":"snippet","request":30,"result":{"type":"lines","first":1,"last":2,"from":"project","lines":["fn main() {","}"]}}"#,
+            ),
+        ),
+        (
+            "snippet_problem",
+            DaemonMessage::Snippet(Snippet {
+                request: RequestId(31),
+                result: SnippetResult::Problem {
+                    code: s("not_in_project"),
+                    message: s("This commit isn't in this project."),
+                    target: None,
+                },
+            }),
+            control_frame(
+                r#"{"type":"snippet","request":31,"result":{"type":"problem","code":"not_in_project","message":"This commit isn't in this project."}}"#,
+            ),
+        ),
+        (
+            "snippet_review",
+            DaemonMessage::Snippet(Snippet {
+                request: RequestId(32),
+                result: SnippetResult::Problem {
+                    code: s("not_approved"),
+                    message: s("To show these lines, approve GitHub's file source."),
+                    target: Some(PluginTarget {
+                        name: s("github"),
+                        scope: PluginHome::Host {},
+                    }),
+                },
+            }),
+            control_frame(
+                r#"{"type":"snippet","request":32,"result":{"type":"problem","code":"not_approved","message":"To show these lines, approve GitHub's file source.","target":{"name":"github","scope":{"type":"host"}}}}"#,
             ),
         ),
         (

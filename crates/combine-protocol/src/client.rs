@@ -316,6 +316,19 @@ pub struct BasePart {
     pub offset: u32,
 }
 
+/// Asks for the lines a permalink in a Markdown panel names. `url` is the link as the panel draws
+/// it, and the panel's text must hold it. The daemon answers `snippet` carrying this `request`,
+/// or an `error` with `unknown_space`, `unknown_panel` or `invalid_request` (a space the
+/// connection doesn't watch, a panel that is closed, draws no Markdown or doesn't hold the link,
+/// a `url` that is no permalink, or 16 of these requests unanswered).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetSnippet {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub url: String,
+}
+
 /// Saves one space setting, compare before replace. `expected` is the value the client showed
 /// for `key`, or `null` when the key was absent: the daemon refuses with `setting_conflict` when
 /// the file holds another. The daemon answers `setting_saved` carrying this `request` once the
@@ -1146,6 +1159,7 @@ pub enum ClientMessage {
     OpenFile(OpenFile),
     ListFiles(ListFiles),
     GetFileBase(GetFileBase),
+    GetSnippet(GetSnippet),
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
     SelectDetailRow(SelectDetailRow),
@@ -1210,6 +1224,7 @@ impl ClientMessage {
             Self::OpenFile(_) => "open_file",
             Self::ListFiles(_) => "list_files",
             Self::GetFileBase(_) => "get_file_base",
+            Self::GetSnippet(_) => "get_snippet",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
             Self::SelectDetailRow(_) | Self::SelectRelatedDetail(_) => "select_detail_row",

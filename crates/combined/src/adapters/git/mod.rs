@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::model::{
     BaseName, Changes, ChangesError, ChangesHead, ContentHash, Fingerprint, FollowedPath, Operation,
 };
-use crate::ports::{Cancel, FileBase, LocalChanges};
+use crate::ports::{Cancel, CommitFile, FileBase, LocalChanges};
 
 use index::{Found, PrivateFolder};
 use parse::{is_id, lossy, Diff, Status};
@@ -663,6 +663,18 @@ impl LocalChanges for GitLocalChanges {
     ) -> Result<FileBase, ChangesError> {
         let _running = self.enter()?;
         self.file_base_within(folder, path, base, known, max_bytes, &self.limit(cancel))
+    }
+
+    fn commit_file(
+        &self,
+        folder: &str,
+        commit: &str,
+        path: &str,
+        max_bytes: usize,
+        cancel: &Cancel,
+    ) -> Result<CommitFile, ChangesError> {
+        let _running = self.enter()?;
+        self.commit_file_within(folder, commit, path, max_bytes, &self.limit(cancel))
     }
 
     fn shutdown(&self) {

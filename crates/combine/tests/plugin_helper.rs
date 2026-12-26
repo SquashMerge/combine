@@ -406,7 +406,7 @@ fn list_offers_absent_starters() {
     assert_eq!(
         list["starters"],
         json!([
-            { "name": "github", "release": "2.3.0" },
+            { "name": "github", "release": "2.4.0" },
             { "name": "jira", "release": "2.2.0" },
             { "name": "linear", "release": "1.1.0" },
         ])

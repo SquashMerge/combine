@@ -66,6 +66,8 @@ impl CliErrorCode {
 pub struct CliError {
     pub code: CliErrorCode,
     pub message: String,
+    /// The status the command exited with, when that is why it failed.
+    pub status: Option<i32>,
 }
 
 /// What a command printed.
@@ -93,6 +95,7 @@ impl CliAnswer {
             result: Err(CliError {
                 code: CliErrorCode::NotApproved,
                 message: NOT_APPROVED.to_owned(),
+                status: None,
             }),
             trace: TraceEntry::denied(TraceKind::Cli),
             fetched_unix_ms: None,
@@ -107,7 +110,11 @@ impl CliAnswer {
             TraceOutcome::Failed
         };
         CliAnswer {
-            result: Err(CliError { code, message }),
+            result: Err(CliError {
+                code,
+                message,
+                status: None,
+            }),
             trace: TraceEntry::cli(label, outcome),
             fetched_unix_ms: None,
         }
@@ -190,11 +197,22 @@ impl SourceCatalog {
     }
 }
 
+/// Whether a command's value is the reply its caller asked for.
+pub type ReplyCheck = fn(&CliValue) -> bool;
+
 /// The allowlisted commands a loader may call.
 pub trait CliSources: Send + Sync {
     /// Answers one call. Blocks the calling thread until it answers, at its deadline at the
     /// latest, except that the folder check is a blocking filesystem call that can run past it.
     fn run(&self, call: CliCall) -> CliAnswer;
+
+    /// [`CliSources::run`], refused as not approved unless the entry's definition is
+    /// `definition_hash`, for a caller that accepts only the definition it looked at. A reply
+    /// `check` refuses is a failure, never cached, and this call shares no fetch or cache with
+    /// unchecked ones. The default approves nothing.
+    fn run_pinned(&self, _call: CliCall, _definition_hash: &str, _check: ReplyCheck) -> CliAnswer {
+        CliAnswer::denied()
+    }
 
     /// The CLI sources with cache counts and the stored MCP server metadata.
     fn list_sources(&self) -> SourceCatalog;

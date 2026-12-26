@@ -1052,7 +1052,7 @@ impl SourceHost {
                 json_string(&text)
             ),
             Ok(CliValue::Json(value)) => format!(r#"{{"ok":true,"kind":"json","value":{value}}}"#),
-            Err(CliError { code, message }) => {
+            Err(CliError { code, message, .. }) => {
                 record.cli_refused_not_approved |= code == CliErrorCode::NotApproved;
                 format!(
                     r#"{{"ok":false,"code":"{}","message":{}}}"#,

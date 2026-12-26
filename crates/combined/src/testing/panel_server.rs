@@ -75,7 +75,7 @@ pub struct PanelServerConfig {
     pub diagram: TestDiagramCheck,
     /// The caps of the loader engine `run_loader` runs in.
     pub loader: LoaderLimits,
-    /// The CLI sources `ctx.cli.run` calls; `None` is an empty allowlist.
+    /// The CLI sources `ctx.cli.run` and the daemon call; `None` is an empty allowlist.
     pub sources: Option<Arc<dyn CliSources>>,
     /// The installs and approvals the run scheduler reads; `None` installs nothing and approves
     /// nothing. A restart keeps the same one.
@@ -527,6 +527,7 @@ fn launch_server(
     let diagram = config.diagram;
     let loader_limits = config.loader;
     let sources = config.sources.clone();
+    let daemon_sources = config.sources.clone();
     let host_trust = config.host_trust.clone();
     let loader_engine = config.loader_engine.clone();
     let local_changes = config
@@ -599,6 +600,9 @@ fn launch_server(
             parts.mcp_audit = audit;
             if let Some(clock) = unused_clock {
                 parts.unused_clock = clock;
+            }
+            if let Some(sources) = daemon_sources {
+                parts.sources = sources;
             }
             parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
             parts.scheduler = scheduler.unwrap_or_else(SchedulerSettings::production);

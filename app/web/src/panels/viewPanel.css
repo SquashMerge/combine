@@ -174,3 +174,74 @@
   display: block;
   margin: 0 0 4px auto;
 }
+
+/* The lines a permalink names. No part of the document's text, so never selected with it. */
+.combine-snippet {
+  margin: 6px 0;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  font-family: var(--font-ui);
+  white-space: normal;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.combine-snippet-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px 8px;
+}
+
+.combine-snippet-link {
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.combine-snippet-from,
+.combine-snippet-note {
+  color: var(--text-muted);
+}
+
+.combine-snippet-copy {
+  margin-left: auto;
+}
+
+.combine-snippet-note {
+  padding: 4px 8px;
+}
+
+.combine-snippet-act {
+  margin: 0 0 8px 8px;
+}
+
+.combine-snippet-code {
+  overflow-x: auto;
+  padding: 4px 0;
+  border-top: 1px solid var(--control-border);
+  font-family: var(--font-mono);
+  white-space: pre;
+}
+
+.combine-snippet-line {
+  min-height: 1lh;
+  padding-right: 8px;
+}
+
+.combine-snippet-line::before {
+  content: attr(data-line);
+  display: inline-block;
+  min-width: 5ch;
+  margin-right: 8px;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.combine-snippet-hidden {
+  margin: 0 1px;
+  border: 1px solid var(--control-border);
+  border-radius: 3px;
+  color: var(--text-muted);
+  font-size: 0.8em;
+}

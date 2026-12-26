@@ -17,7 +17,7 @@ use crate::ids::{
 use crate::layout::LayoutSnapshot;
 use crate::mcp::Mcp;
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
-use crate::plugin_management::PluginManagementResult;
+use crate::plugin_management::{PluginManagementResult, PluginTarget};
 use crate::plugins::SpacePlugins;
 use crate::results::{ManifestParam, RecordsJson, ResultDescriptor, ResultJson};
 use crate::space_management::SpaceManagementResult;
@@ -475,6 +475,89 @@ impl TryFrom<FlatBaseResult> for FileBaseResult {
             BaseResultTag::Problem => FileBaseResult::Problem {
                 code: flat.code.ok_or("missing field `code`")?,
                 message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
+/// The lines a permalink names, answering a `get_snippet` with that `request`. It is control
+/// traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snippet {
+    pub request: RequestId,
+    pub result: SnippetResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    try_from = "FlatSnippetResult"
+)]
+pub enum SnippetResult {
+    /// The file's lines from `first`, up to the link's `last` one or the file's. `lines` may stop
+    /// before `last`.
+    Lines {
+        first: u32,
+        last: u32,
+        from: SnippetFrom,
+        lines: Vec<String>,
+    },
+    /// The lines can't be shown. `code` matches `[a-z][a-z0-9_]{0,63}`, and `message` is for the
+    /// user. `target` is the plugin whose sources the user has yet to approve.
+    Problem {
+        code: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<PluginTarget>,
+    },
+}
+
+/// Where a snippet's lines were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnippetFrom {
+    /// The project's own commits.
+    Project,
+    /// GitHub, through the host's `gh`.
+    Github,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SnippetResultTag {
+    Lines,
+    Problem,
+}
+
+#[derive(Deserialize)]
+struct FlatSnippetResult {
+    #[serde(rename = "type")]
+    tag: SnippetResultTag,
+    first: Option<u32>,
+    last: Option<u32>,
+    from: Option<SnippetFrom>,
+    lines: Option<Vec<String>>,
+    code: Option<String>,
+    message: Option<String>,
+    target: Option<PluginTarget>,
+}
+
+impl TryFrom<FlatSnippetResult> for SnippetResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatSnippetResult) -> Result<SnippetResult, Self::Error> {
+        Ok(match flat.tag {
+            SnippetResultTag::Lines => SnippetResult::Lines {
+                first: flat.first.ok_or("missing field `first`")?,
+                last: flat.last.ok_or("missing field `last`")?,
+                from: flat.from.ok_or("missing field `from`")?,
+                lines: flat.lines.ok_or("missing field `lines`")?,
+            },
+            SnippetResultTag::Problem => SnippetResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+                target: flat.target,
             },
         })
     }
@@ -1246,6 +1329,7 @@ pub enum DaemonMessage {
     PanelCreated(PanelCreated),
     Files(Files),
     FileBase(FileBase),
+    Snippet(Snippet),
     SettingSaved(SettingSaved),
     SelectionSet(SelectionSet),
     DetailRowSelected(DetailRowSelected),
@@ -1308,6 +1392,7 @@ impl DaemonMessage {
             Self::PanelCreated(_) => "panel_created",
             Self::Files(_) => "files",
             Self::FileBase(_) => "file_base",
+            Self::Snippet(_) => "snippet",
             Self::SettingSaved(_) => "setting_saved",
             Self::SelectionSet(_) => "selection_set",
             Self::DetailRowSelected(_) => "detail_row_selected",

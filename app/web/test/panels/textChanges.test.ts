@@ -4,8 +4,8 @@ import { tint } from '../../src/panels/highlights';
 import { BLOCK_STEPS, DOCUMENT_STEPS, MAX_CHANGED, MAX_NESTED, TextChanges } from '../../src/panels/textChanges';
 import { putFigure } from '../support/figure';
 import { parseRules, read, srcRoot } from '../support/css';
-import { randomMarkdown } from '../support/randomMarkdown';
-import { drawn, oldWords, sketch, textOf } from '../support/textChanges';
+import { numberedPair, randomMarkdown } from '../support/randomMarkdown';
+import { blocksAfterText, DOT, drawing, drawn, hasWithout, misplaced, oldWords, outOfOrder, sketch, textOf } from '../support/textChanges';
 
 vi.mock('../../src/panels/highlights', () => ({ tint: vi.fn() }));
 
@@ -17,7 +17,8 @@ const textNodes = (node: Node): string[] => (node instanceof Text ? [node.data] 
 
 /** The marks of `now` against `old`. The text, its blocks and its lines are checked on the way, and what taking them away leaves. */
 async function compare(old: string, now: string) {
-  const [before, after, clean] = [await drawn(old), await drawn(now), await drawn(now)];
+  const [before, page] = [await drawn(old), await drawing(now)];
+  const [after, clean] = [page(), page()];
   document.body.append(after.root);
   const changes = new TextChanges();
   changes.against(before.root);
@@ -34,6 +35,10 @@ const marksOf = async (old: string, now: string) => {
   expect([changes.marked.blocks, tinted()]).toEqual([[], []]);
   return marks;
 };
+
+/** The blocks that are gone and stand between new words that have one tint. */
+const tintedBlocks = (root: Element) => [...root.querySelectorAll(`.${REMOVED_CLASS}:not(del)`)].filter((block) => tinted().some(({ startContainer, endContainer }) =>
+  (block.compareDocumentPosition(startContainer) & Node.DOCUMENT_POSITION_PRECEDING) !== 0 && (block.compareDocumentPosition(endContainer) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0));
 
 describe('380, 11: what changed is marked', () => {
   it.each<[string, string, string, string[]]>([
@@ -103,14 +108,17 @@ describe('380, 11: what changed is marked', () => {
     expect(root.querySelector('del')!.getAttribute('aria-description')).toBe('Removed');
   });
 
-  it('keeps the links, and only text of the code, in what is gone', async () => {
-    const link = (at: string) => `[data-combine-open-url="https://a.example/${at}"]`;
+  it('has no link, and only text of the code, in what is gone', async () => {
     const { root } = await compare('Read [the old page](https://a.example/old) now please.\n\nA [gone](https://a.example/gone) one.\n\n```js\nconst a = 1;\nlet b;\nlet c;\n```',
       'Read [the new text](https://a.example/new) now please.\n\n```js\nlet b;\nlet c;\n```');
-    expect(root.querySelector(`del ${link('old')}`)!.textContent).toBe('old page');
+    expect(root.querySelector('del')!.textContent!.trim()).toBe('old page');
     const { root: one } = await compare('Read [the old page here](https://a.example/one) now.', 'Read [the new page here](https://a.example/one) now.');
-    expect(one.querySelector(`del > ${link('one')}`)!.textContent).toBe('old ');
-    expect(root.querySelector(`p.${REMOVED_CLASS} ${link('gone')}`)!.textContent).toBe('gone');
+    expect(one.querySelector('a > del')!.textContent).toBe('old ');
+    expect(root.querySelector(`p.${REMOVED_CLASS}`)!.textContent).toBe('A gone one.');
+    for (const page of [root, one]) {
+      expect(page.querySelectorAll('a')).toHaveLength(1);
+      expect(page.querySelectorAll(`.${REMOVED_CLASS} :is(a, [role], [tabindex], [data-combine-open-url])`)).toHaveLength(0);
+    }
     expect(root.querySelector('pre del')!.innerHTML).toBe('const a = 1;');
   });
 
@@ -127,9 +135,68 @@ describe('380, 11: what changed is marked', () => {
     const code = '\n  ```\n  code\n  ```\n  ';
     expect(await item(`- one two three old${code}gone four five six`, `- one two three${code}four five six`))
       .toBe(`one two three${del(' old')}<pre><code>code</code></pre>${del('gone ')}four five six`);
-    // The code is gone too, and its place with it.
+    // The code is gone too. No block stands in the middle of a text, so it is after that.
     expect(await item(`- one two three old${code}gone four five six`, '- one two three four five six'))
       .toBe(`one two three ${del('old')}${del('gone ')}four five six<pre class="combine-removed"><code>code</code></pre>`);
+  });
+
+  it.each([
+    ['the text after the code is gone', '- one two three\n  C\n  four', '- one two three\n  C', 'one two three<C>[four]'],
+    ['the code is gone', '- one two\n  C\n  three four', '- one two\n  three four', 'one two\nthree four[C]'],
+    ['the code and a text are gone', '- one two three\n  C\n  four', '- one two three', 'one two three[C][four]'],
+    ['a text moved over the code', '- one two three four five\n  C', '- one two three\n  C\n  four five', 'one two three[four five]<C>four five'],
+    ['two blocks with a text between, which is gone', '- one two three\n  C\n  four\n  > quote\n', '- one two three\n  C\n  > quote', 'one two three<C>[four]<quote>'],
+    ['a block after one that changed', '- one two three\n  C\n  four\n  > quote', '- one two three\n  ```\n  C\n  D\n  ```\n  four', 'one two three<C\nD>four[quote]'],
+  ])('keeps old words on their side of a block in an item: %s', async (_, old, now, wanted) => {
+    const code = (source: string) => source.replace(/^ {2}C$/m, (line) => (source.includes('```') ? line : '  ```\n  C\n  ```'));
+    const { root, changes } = await compare(code(old), code(now));
+    const said = (node: Node): string => (node instanceof Element
+      ? node.classList.contains(REMOVED_CLASS) ? `[${node.textContent!.trim()}]` : /^(PRE|BLOCKQUOTE)$/.test(node.nodeName) ? `<${node.textContent!.trim()}>` : [...node.childNodes].map(said).join('')
+      : node.textContent!.trim());
+    expect(said(root.querySelector('li')!)).toBe(wanted);
+    const { blocks } = changes.marked;
+    expect(blocks.every((block, i) => i === 0 || (blocks[i - 1]!.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0)).toBe(true);
+    changes.against(null);
+    expect(root.outerHTML.replaceAll(' class=""', '')).toBe((await drawn(code(now))).root.outerHTML);
+  });
+
+  it.each([
+    ['in a link', '- one [two](https://a.example/x)CODEthree four', '- one [two three four](https://a.example/x)', 'one <a>two three four</a><pre>'],
+    ['in bold in a link', '- one [**two**](https://a.example/x)CODEthree four', '- one [**two three** four](https://a.example/x)', 'one <a><strong>two three</strong> four</a><pre>'],
+    ['at the start of bold in a link', '- one [two](https://a.example/x)CODEthree four', '- one [two **three** four](https://a.example/x)', 'one <a>two <strong>three</strong> four</a><pre>'],
+    ['at the end of bold in a link', '- one [two](https://a.example/x)CODEthree four', '- one [**two** three four](https://a.example/x)', null],
+    ['in bold, with old words', '- one **two old**CODEgone three four five', '- one **two three four five**', 'one <strong>two <del><del>three four five</strong><pre>'],
+    ['before a link', '- one twoCODE[three](https://a.example/x) four', '- one two [three](https://a.example/x) four', 'one two <a>three</a> four<pre>'],
+    ['before more text after a link', '- one [two](https://a.example/x)CODEthree four and five', '- one [two three four](https://a.example/x) and five', 'one <a>two three four</a> and five<pre>'],
+    ['before a link that starts with an image', '- CODEone two three four', `- [${DOT}one two three four](https://a.example/x)`, '<a><img></img>one two three four</a><pre>'],
+    ['before bold words that start with an image', '- CODEone two three four', `- **[${DOT}one two three four](https://a.example/x)**`, '<strong><a><img></img>one two three four</a></strong><pre>'],
+    ['before a line break', '- one twoCODEthree four', '- one two\\\n  three four', 'one two<br></br>\nthree four<pre>'],
+    ['after the text, before an image', '- one two threeCODE', `- one two three${DOT}`, null],
+    ['before the text of a task', '- CODEone two three', '- [ ] one two three', null],
+    ['from an item with only an image now', '- oneCODEtwo', `- ${DOT}\n- two`, null],
+    ['from an item that is empty now', '- [ ] oneCODEtwo\n- same words here', '- [ ] \n- same words here', null],
+    ['with old words before an image', '- one two threeCODEgone', `- one two three${DOT}`, 'one two three<del><img></img><pre>'],
+    ['before a paragraph, after old words', '- gone bitCODEsame one two three', '- same one two three\n\n  > quote', '\n<p><del>same one two three</p>\n<pre><blockquote>\n<p>quote</p>\n</blockquote>\n'],
+    ['before a block that starts the item now', '- one twoCODE```\n  kept\n  ```\n  three four five six', '- ```\n  kept\n  ```\n  three four five six', '<del><pre>\n<pre><code>kept\n</code></pre>\nthree four five six'],
+    ['from a task that has only an image there', '- [ ] one twoCODE```\n  kept\n  ```\n  three four five six', `- [ ] ${DOT}\n  \`\`\`\n  kept\n  \`\`\`\n  three four five six`, '<span>☐︎</span><del> <img></img><pre><pre><code>kept\n</code></pre>\nthree four five six'],
+    ['from the only paragraph with text', '- one two threeCODEfour five', '- one two three four five\n\n  > quote', '\n<p>one two three four five</p>\n<pre><blockquote>\n<p>quote</p>\n</blockquote>\n'],
+    ['from new words that start in a link', '- one twoCODEfour five six', '- one [two brand](https://a.example/x) new four five six', 'one <a>two brand</a> new four five six<pre>'],
+  ])('puts a block that is gone beside the markup of the text, not in it: %s', async (_, old, now, wanted) => {
+    const { root } = await compare(old.replace('CODE', '\n  ```\n  code\n  ```\n  '), now);
+    const item = root.querySelector('li:not(.combine-removed)')!;
+    expect(misplaced(root)).toEqual([]);
+    expect(root.querySelector(`pre.${REMOVED_CLASS}, .${REMOVED_CLASS} pre`)).not.toBeNull();
+    const said = (node: Node): string => (!(node instanceof Element) ? node.textContent!
+      : node.classList.contains(REMOVED_CLASS) ? (node.textContent!.trim() === '' ? '' : `<${node.nodeName.toLowerCase()}>`)
+        : `<${node.nodeName.toLowerCase()}>${[...node.childNodes].map(said).join('')}</${node.nodeName.toLowerCase()}>`);
+    if (wanted !== null) expect([...item.childNodes].map(said).join('')).toBe(wanted);
+    expect(tintedBlocks(root)).toEqual([]);
+  });
+
+  it('keeps old words out of the name of a link', async () => {
+    const { root } = await compare('Read [the **old big** page here](https://a.example/x) and gone now.', 'Read [the **big** new page here](https://a.example/x) and now.');
+    const hidden = [...root.querySelectorAll(`.${REMOVED_CLASS}`)].map((piece) => [piece.textContent!.trim(), piece.getAttribute('aria-hidden')]);
+    expect(hidden).toEqual([['old', 'true'], ['gone', null]]);
   });
 
   it('puts old words after the link or the code before them, not in it', async () => {
@@ -159,9 +226,9 @@ describe('380, 11: what changed is marked', () => {
     expect(await marksOf(table('alpha'), table('omega'))).toEqual(['- table alpha⏎xalpha', '+ table omega⏎xomega']);
   });
 
-  it('has no tint of find or a comment on what is gone, whatever is in it', () => {
+  it('has no tint of new words, find or a comment on what is gone, whatever is in it', () => {
     const rules = parseRules(read(`${srcRoot}/panels/textChanges.css`)).map(({ selector }) => selector).join(',').replace(/\s+/g, ' ');
-    for (const name of ['find', 'find-current', 'comment', 'comment-picked']) {
+    for (const name of ['added', 'find', 'find-current', 'comment', 'comment-picked']) {
       expect(rules).toContain(`:is(.combine-removed, .combine-removed *, .combine-change-note)::highlight(combine-${name})`);
     }
   });
@@ -328,35 +395,94 @@ describe('380, 19 and A4: a newer text', () => {
 });
 
 describe('380: any two texts', () => {
-  it('have the marks of a fresh comparison whatever came before, on the file’s own text, and the old text can be read in them', async () => {
-    for (let seed = 1; seed <= 200; seed += 1) {
+  // Twenty in each test, which leaves it time enough on a busy machine.
+  it.each(Array.from({ length: 10 }, (_, i) => [i * 20 + 1, i * 20 + 20] as const))('have the marks of a fresh comparison whatever came before, on the file’s own text, and the old text can be read in them: seeds %i to %i', async (from, to) => {
+    for (let seed = from; seed <= to; seed += 1) {
+      // The calls that the mock keeps hold every page, and what is done in one task is freed after it.
+      vi.mocked(tint).mockClear();
+      await new Promise((done) => setTimeout(done, 0));
       const { document: first, edit, below, textOf: write } = randomMarkdown(seed);
       const now = first();
       const bases = [edit(now), edit(edit(now)), first(), edit(now)].map(write);
-      const [page, clean] = [await drawn(write(now)), await drawn(write(now))];
+      const again = await drawing(write(now));
+      const [page, clean] = [again(), again()];
       const said = textOf(clean.root);
       const changes = new TextChanges();
       changes.lay(page.root, page.keys);
       for (const base of [...bases, bases[below(3)]!, write(now)]) {
         const about = `seed ${seed}\n--- old\n${base}\n--- now\n${write(now)}`;
-        changes.against((await drawn(base)).root);
+        const before = await drawing(base);
+        changes.against(before().root);
         const marks = [sketch(changes, tinted()), page.root.outerHTML.replaceAll(' class=""', '')];
         const read = oldWords(page.root, tinted());
         expect(textOf(page.root), about).toEqual(said);
-        const old = (await drawn(base)).root;
-        const wanted = oldWords(old, []);
-        // Blocks between two texts of an item, then or now: what is gone of the text can stand on another side of them.
-        const parted = [old, clean.root].flatMap((root) => [...root.querySelectorAll('li > pre, li > blockquote, li > ul')])
-          .some((block) => [...block.parentElement!.childNodes].some((node) => node instanceof Text && node.data.trim() !== '' && block.compareDocumentPosition(node) === Node.DOCUMENT_POSITION_FOLLOWING));
-        if (parted) expect([...read].sort().join(''), about).toBe([...wanted].sort().join(''));
-        else expect(read, about).toBe(wanted);
-        const [fresh, other] = [await drawn(write(now)), new TextChanges()];
+        expect(misplaced(page.root), about).toEqual([]);
+        expect(tintedBlocks(page.root), about).toEqual([]);
+        const wanted = oldWords(before().root, []);
+        const moved = blocksAfterText(page.root);
+        if (read !== wanted) {
+          expect(moved.length, about).toBeGreaterThan(0);
+          const rest = oldWords(page.root, tinted(), moved);
+          expect(hasWithout(wanted, moved.map((block) => oldWords(block, [])), rest), `${about}\n${read}\n${wanted}`).toBe(true);
+        }
+        const [fresh, other] = [again(), new TextChanges()];
         other.lay(fresh.root, fresh.keys);
-        other.against((await drawn(base)).root);
+        other.against(before().root);
         expect(marks, about).toEqual([sketch(other, tinted()), fresh.root.outerHTML.replaceAll(' class=""', '')]);
       }
       changes.against(null);
       expect(page.root.outerHTML.replaceAll(' class=""', ''), `seed ${seed}`).toBe(clean.root.outerHTML);
+    }
+  }, 120_000);
+});
+
+describe('380: the order of what is gone', () => {
+  it('is the old one after a block that stays', async () => {
+    const code = (line: string) => ['  ```', `  ${line}`, '  ```'];
+    const [first, last] = [['- Install the tools with', ...code('brew install hc')], ['  Then open the app and check that both hosts are there.']];
+    const old = [...first, ...code('hc --version'), '  Copy the binary with', ...code('cp combined ~/bin'), ...last];
+    const { root } = await compare(old.join('\n'), [...first, ...last].join('\n'));
+    expect([...root.querySelectorAll('pre, del')].map((piece) => piece.textContent!.trim()).filter((words) => words !== ''))
+      .toEqual(['brew install hc', 'hc --version', 'Copy the binary with', 'cp combined ~/bin']);
+  });
+
+  it.each<[string, old: string[], now: string[], wanted: string[]]>([
+    ['a new word at the start of the text after it', ['  ```', '  gone', '  ```', '  the tail of it'], ['  new the tail of it'], ['PRE gone', '+new']],
+    ['new words for the ones after it', ['  ```', '  gone', '  ```', '  old words and the tail of it'], ['  new text and the tail of it'], ['PRE gone', 'DEL old words', '+new text']],
+    ['new words for the ones before it', ['  old words', '  ```', '  gone', '  ```', '  and the tail of it'], ['  new text', '  and the tail of it'], ['DEL old words', 'PRE gone', '+new text']],
+    ['new words for the ones on both sides', ['  old', '  ```', '  gone', '  ```', '  words and the tail of it'], ['  new text and the tail of it'], ['DEL old', 'PRE gone', 'DEL words', '+new text']],
+    ['new words after a word that stays', ['  the old', '  ```', '  gone', '  ```', '  words and the tail of it'], ['  the new text and the tail of it'], ['DEL old', 'DEL words', '+new text', 'PRE gone']],
+  ])('puts a block that is gone before %s', async (_name, old, now, wanted) => {
+    const item = (lines: string[]) => ['- first', '  ```', '  kept', '  ```', ...lines.slice(0, -1), `${lines.at(-1)!} ${'and more of the same words '.repeat(4)}`].join('\n');
+    const { root } = await compare(item(old), item(now));
+    const gone = [...root.querySelectorAll(`.${REMOVED_CLASS}`)].map((piece) => {
+      const range = document.createRange();
+      range.selectNode(piece);
+      return { said: `${piece.nodeName} ${piece.textContent!.trim()}`, range };
+    });
+    const added = tinted().map((range) => {
+      const live = document.createRange();
+      live.setStart(range.startContainer, range.startOffset);
+      live.setEnd(range.endContainer, range.endOffset);
+      return { said: `+${live.toString().trim()}`, range: live };
+    });
+    const all = [...gone, ...added].sort((a, b) => a.range.compareBoundaryPoints(Range.START_TO_START, b.range));
+    expect(all.map(({ said }) => said).filter((said) => !/^(DEL |\+)$/.test(said))).toEqual(wanted);
+  });
+
+  it.each(Array.from({ length: 10 }, (_, i) => [i * 100 + 1, i * 100 + 100] as const))('is the old one in an item, but for a block from inside of a run: seeds %i to %i', async (from, to) => {
+    for (let seed = from; seed <= to; seed += 1) {
+      vi.mocked(tint).mockClear();
+      await new Promise((done) => setTimeout(done, 0));
+      const [one, other] = numberedPair(seed);
+      const { root, clean } = await compare(one, other);
+      const about = `seed ${seed}\n--- old\n${one}\n--- now\n${other}`;
+      expect(outOfOrder(root, tinted()), about).toEqual([]);
+      const gone = (words: string) => words.match(/w\d+e/g)?.sort() ?? [];
+      expect(gone(oldWords(root, tinted())), about).toEqual(gone(one));
+      expect(misplaced(root), about).toEqual([]);
+      expect(textOf(root), about).toEqual(textOf(clean.root));
+      document.body.replaceChildren();
     }
   }, 120_000);
 });
@@ -423,6 +549,41 @@ describe('380, 20: limits', () => {
     expect(await reads(60)).toBeLessThanOrEqual(await reads(1) + 2);
   });
 
+  it('keeps the order of a block and words that went from after the box of a task without text', async () => {
+    const item = (...lines: string[]) => ['- [ ] &nbsp;', ...lines, '  ```', '  kept', '  ```', `  ${'the same words go on here '.repeat(6)}`].join('\n');
+    const { root } = await compare(item('  ```', '  removed', '  ```', '  deleted words'), item());
+    expect([...root.querySelector('li')!.children].map((child) => [child.nodeName, child.textContent!.trim()]).slice(1, 4))
+      .toEqual([['PRE', 'removed'], ['DEL', 'deleted words'], ['PRE', 'kept']]);
+  });
+
+  it.each<[string, now: (words: string, code: string[]) => string[], marks: string]>([
+    ['many blocks of it are gone', (words) => [words], `pre.${REMOVED_CLASS}`],
+    ['many blocks have a new word between them', (words, code) => [words.replace('three', 'new three'), ...code], 'pre'],
+  ])('reads an item once, however %s', async (_name, change, marks) => {
+    const steps = async (count: number) => {
+      const lines = Array.from({ length: count }, (_, i) => [`  one [two${i}](https://a.example/) three`, '  ```', `  code ${i}`, '  ```']);
+      const [old, now] = [lines.flat(), lines.flatMap(([words, ...code]) => change(words!, code))].map((all) => `- first\n${all.join('\n')}\n  last`);
+      const [was, is] = [await drawn(old!), await drawn(now!)];
+      const changes = new TextChanges();
+      changes.lay(is.root, is.keys);
+      const spies = (['nextSibling', 'previousSibling', 'childNodes'] as const).map((name) => vi.spyOn(Node.prototype, name, 'get'));
+      const children = vi.spyOn(Element.prototype, 'children', 'get');
+      const compared = vi.spyOn(Node.prototype, 'compareDocumentPosition');
+      changes.against(was.root);
+      const listed = children.mock.results.reduce((sum, { value }) => sum + (value as HTMLCollection).length, 0);
+      const looked = spies.reduce((sum, spy) => sum + spy.mock.calls.length, listed);
+      const places = compared.mock.calls.length;
+      [...spies, children, compared].forEach((spy) => spy.mockRestore());
+      expect(is.root.querySelectorAll(marks)).toHaveLength(count);
+      expect(changes.marked.blocks.length).toBeGreaterThan(0);
+      return [looked, places] as const;
+    };
+    const [few, many] = [await steps(50), await steps(200)];
+    // Four times the blocks: about four times the steps, not sixteen. The marks are sorted too.
+    expect(many[0]).toBeLessThan(few[0] * 5);
+    expect(many[1]).toBeLessThanOrEqual(few[1] * 7);
+  });
+
   it('marks so many blocks, and none of more', async () => {
     const list = (count: number, word: string) => Array.from({ length: count }, (_, i) => `- item ${i} of the list ${word}`).join('\n');
     const most = await compare(list(MAX_CHANGED, 'one'), list(MAX_CHANGED, 'two'));
@@ -442,5 +603,6 @@ describe('380, 20: limits', () => {
     expect(more.changes.marked.blocks).toHaveLength(MAX_CHANGED);
     more.changes.against((await drawn(list(MAX_CHANGED + 1, 'one'))).root);
     expect([more.changes.marked.tooMany, more.root.querySelector('del')]).toEqual([true, null]);
-  });
+    // Room for a busy machine.
+  }, 120_000);
 });

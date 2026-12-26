@@ -19,6 +19,7 @@ import type {
   PanelResultContent,
   PanelsEvent,
   FileBase,
+  SnippetResult,
   ProjectFiles,
   RenderReport,
   ScalarValue,
@@ -271,6 +272,8 @@ export interface PanelPort {
   openFile(hostId: HostId, space: string, path: string, tile: string | null): Promise<string>;
   /** The project's Markdown files, for the user to choose from; rejects with PanelRequestError. */
   listFiles(hostId: HostId, space: string): Promise<ProjectFiles>;
+  /** The lines the permalink `url` in a Markdown panel names. */
+  fetchSnippet(hostId: HostId, space: string, panel: string, url: string): Promise<SnippetResult>;
   /** What the file panel's file is at the commit its space compares with, its text whole; `same` when that is still the blob `known`. A host is asked for one at a time. Abort stops waiting and asks for no more parts; rejects with PanelRequestError. */
   fetchFileBase(
     hostId: HostId,

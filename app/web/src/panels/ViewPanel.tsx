@@ -5,6 +5,7 @@ import type { HostId } from '../model/ids';
 import type { PanelEntry, SettingsListing } from '../model/panels';
 import { CHANGES_BASE_SETTING } from '../model/builtInPanels';
 import type { PanelThreads } from '../model/panelThreads';
+import type { PluginTarget } from '../model/pluginManagement';
 import type { RenderOutcome, RendererName } from '../model/render';
 import { drawDiagram, renderSource } from '../renderers/lazy';
 import { MAX_FILE_BYTES } from '../renderers/outcome';
@@ -17,6 +18,7 @@ import { FindBar, type ListenForShortcut } from './FindBar';
 import { MarkdownReader } from './markdownReader';
 import { MarkedTextView } from './MarkedTextView';
 import { NoteDiagrams } from './noteDiagrams';
+import { NoteSnippets } from './noteSnippets';
 import { PanelComments } from './PanelComments';
 import { attachRenderedLinks } from './renderedLinks';
 import { forgetPanelView } from './panelViewMemory';
@@ -44,6 +46,8 @@ export interface ViewPanelProps {
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
   listenForShortcut: ListenForShortcut;
+  /** Asked for by the Review sources button of a permalink's box. */
+  onReviewSources?: (target: PluginTarget, invoker: HTMLButtonElement) => void;
   /** The request threads; without them nothing can be commented on. */
   threads?: PanelThreads<TextThreads>;
   /** The space's settings as the host last listed them, which name what a file is compared with; null until it has. */
@@ -68,6 +72,7 @@ export function ViewPanel({
   port,
   openUrlPort,
   listenForShortcut,
+  onReviewSources,
   threads,
   settings = null,
   render = renderSource,
@@ -78,6 +83,7 @@ export function ViewPanel({
   const content = useRef<HTMLDivElement>(null);
   const reader = useRef<MarkdownReader | null>(null);
   const diagrams = useRef<NoteDiagrams | null>(null);
+  const snippets = useRef<NoteSnippets | null>(null);
   const changes = useRef<TextChanges | null>(null);
   /** What the document is compared with, what it was drawn from, and what came of it. */
   const compared = useRef<{ of: string; problem: string | null } | null>(null);
@@ -90,8 +96,8 @@ export function ViewPanel({
   /** The document or the diagram on screen. A Markdown document is one element through all its revisions. */
   const [drawing, setDrawing] = useState<MarkdownDrawing | DiagramDrawing | null>(null);
   // Held in refs so the dispatcher stays one function for the panel's lifetime.
-  const live = useRef({ hostId, space, panelId, port, render });
-  live.current = { hostId, space, panelId, port, render };
+  const live = useRef({ hostId, space, panelId, port, render, onReviewSources });
+  live.current = { hostId, space, panelId, port, render, onReviewSources };
 
   const countMarks = useCallback(() => {
     const [now, against] = [changes.current, compared.current];
@@ -164,6 +170,7 @@ export function ViewPanel({
           return;
         case 'clear':
           diagrams.current?.stop();
+          snippets.current?.stop();
           changes.current?.forget();
           reader.current?.clear();
           setDrawing(null);
@@ -171,12 +178,16 @@ export function ViewPanel({
         case 'show': {
           const { fragment, lines = [] } = effect;
           diagrams.current?.stop();
+          let markdown = false;
           if (fragment === null) reader.current?.clear();
           else reader.current?.draw(fragment, current.current.path, (root, keys) => {
+            markdown = true;
             diagrams.current?.lay(root, lines);
             changes.current?.lay(root, keys);
+            snippets.current?.lay(root);
           });
           source.current = rendering.current;
+          if (!markdown) snippets.current?.stop();
           const drawn = content.current?.firstElementChild ?? null;
           if (drawn?.classList.contains('combine-markdown') !== true) changes.current?.forget();
           const { path, drawn: revision } = current.current;
@@ -197,11 +208,19 @@ export function ViewPanel({
     reader.current = drawn;
     const figures = new NoteDiagrams(drawDiagram, (change) => drawn.change(change));
     diagrams.current = figures;
+    const boxes = new NoteSnippets(
+      (url) => live.current.port.fetchSnippet(hostId, space, panelId, url),
+      (change) => drawn.change(change),
+      (target, invoker) => live.current.onReviewSources?.(target, invoker),
+    );
+    snippets.current = boxes;
     const marks = new TextChanges();
     changes.current = marks;
     return () => {
       figures.stop();
       diagrams.current = null;
+      boxes.stop();
+      snippets.current = null;
       marks.forget();
       changes.current = null;
       drawn.dispose();
@@ -259,6 +278,11 @@ export function ViewPanel({
   }, [dispatch, entry, session, connected, focused]);
 
   useEffect(() => () => dispatch({ kind: 'unmount' }), [dispatch]);
+
+  // What a lost connection kept from being asked.
+  useEffect(() => {
+    if (connected) snippets.current?.again();
+  }, [connected, session]);
 
   // A drawn revision of a Markdown or Mermaid body is a committed draw of no kind: the View tables
   // the panel drew as a records panel lose what they kept (SPEC.md, Refresh in place).

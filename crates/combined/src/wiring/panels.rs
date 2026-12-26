@@ -72,7 +72,7 @@ pub fn default_parts() -> PanelParts {
 use crate::model::{BaseName, Changes, ChangesError, Fingerprint, FollowedPath};
 #[cfg(not(feature = "test-support"))]
 use crate::ports::{
-    Cancel, FileBase, ScratchDir, ScratchListing, StoreError, StoredFile, WriteOutcome,
+    Cancel, CommitFile, FileBase, ScratchDir, ScratchListing, StoreError, StoredFile, WriteOutcome,
 };
 
 /// A scratch store that holds nothing and refuses every write.
@@ -161,6 +161,17 @@ impl LocalChanges for NoLocalChanges {
         _max_bytes: usize,
         _cancel: &Cancel,
     ) -> Result<FileBase, ChangesError> {
+        Err(ChangesError::NoGit)
+    }
+
+    fn commit_file(
+        &self,
+        _folder: &str,
+        _commit: &str,
+        _path: &str,
+        _max_bytes: usize,
+        _cancel: &Cancel,
+    ) -> Result<CommitFile, ChangesError> {
         Err(ChangesError::NoGit)
     }
 

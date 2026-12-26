@@ -8,7 +8,7 @@ use crate::model::{
     BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, ChangesHead, Fingerprint,
     FollowedPath,
 };
-use crate::ports::{BaseVersion, Cancel, FileBase, LocalChanges};
+use crate::ports::{BaseVersion, Cancel, CommitFile, FileBase, LocalChanges};
 
 /// One file asked for as the base has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +37,7 @@ struct State {
     /// What a file is in the base, `None` for no file.
     in_base: Option<BaseVersion>,
     asks: Vec<BaseAsk>,
+    commit_looks: usize,
 }
 
 #[derive(Default)]
@@ -98,6 +99,11 @@ impl FakeLocalChanges {
     pub fn release(&self) {
         self.state().held = false;
         self.released.notify_all();
+    }
+
+    /// How many times a commit's file has been looked for.
+    pub fn commit_looks(&self) -> usize {
+        self.state().commit_looks
     }
 
     pub fn checks(&self) -> usize {
@@ -227,6 +233,21 @@ impl LocalChanges for FakeLocalChanges {
                 version,
             }),
         }
+    }
+
+    fn commit_file(
+        &self,
+        _folder: &str,
+        _commit: &str,
+        _path: &str,
+        _max_bytes: usize,
+        cancel: &Cancel,
+    ) -> Result<CommitFile, ChangesError> {
+        let mut state = self.state();
+        state.commit_looks += 1;
+        let stops = state.stops;
+        self.wait(state, stops, cancel)?;
+        Ok(CommitFile::NoCommit)
     }
 
     fn shutdown(&self) {

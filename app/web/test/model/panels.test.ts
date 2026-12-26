@@ -402,11 +402,25 @@ describe('parsePanelsChanged', () => {
       'files',
       'fileBase',
       'fileBaseProblem',
+      'snippet',
+      'snippetReview',
       'settingSaved',
       'spacePlugins',
       'disconnected',
       'append',
     ]);
+    expect(parsePanelsChanged(fixture.snippet)).toEqual({
+      kind: 'snippet', hostId: 'host-1', request: '23', result: { type: 'lines', first: 2, last: 3, from: 'project', lines: ['two', 'three'] },
+    });
+    const snippet = (result: object) => parsePanelsChanged({ ...fixture.snippet, result });
+    expect(snippet({ type: 'problem', code: 'c', message: 'm' })).toMatchObject({ result: { message: 'm' } });
+    expect(parsePanelsChanged(fixture.snippetReview)).toMatchObject({
+      result: { code: 'not_approved', target: { name: 'github', scope: { type: 'host' } } },
+    });
+    expect(() => snippet({ type: 'problem', code: 'c', message: 'm', target: {} })).toThrow();
+    expect(() => snippet({ type: 'lines', first: 1, last: 1, lines: [] })).toThrow('panels event.result.from');
+    expect(() => snippet({ type: 'lines', first: 0, last: 1, from: 'github', lines: [] })).toThrow('panels event.result.first');
+    expect(() => snippet({ type: 'gone' })).toThrow('panels event.result.type');
     const listed = parsePanelsChanged(fixture.list);
     expect(listed).toMatchObject({ kind: 'list', hostId: 'host-1', request: '7' });
     if (listed.kind !== 'list') throw new Error('a list');

@@ -593,6 +593,13 @@ fn decoding_stays_within_its_allocation_bounds() {
     );
     bounded::<DaemonMessage>("file_base part", &base_long, 2 * frame_cap, 2 * frame_cap);
 
+    let snippet = full_control_frame(
+        r#"{"type":"snippet","request":1,"result":{"type":"lines","first":1,"last":1,"from":"github","lines":["#,
+        |_| r#""","#.to_owned(),
+        r#"""]}"#,
+    );
+    bounded::<DaemonMessage>("snippet", &snippet, 16 * frame_cap, 32 * frame_cap);
+
     let param = r#"{"name":"p","type":"string","title":null,"description":null,"required":false,"default":null,"enum":null,"const":null,"minimum":null,"maximum":null,"min_length":null,"max_length":null,"pattern":null,"format":null,"setting":null}"#;
     let panel_type = format!(
         r#"{{"reference":"a@1/b","panel_type":"b","title":"B","produces":"combine/issue@1","params":[{param}]}}"#

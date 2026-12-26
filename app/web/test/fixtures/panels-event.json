@@ -491,6 +491,19 @@
     "kind": "file_base", "hostId": "host-1", "request": "22", "path": "docs/plan.md", "base": null, "commit": null,
     "result": { "type": "problem", "code": "changes_failed", "message": "This folder isn't in a git repository." }
   },
+  "snippet": {
+    "kind": "snippet", "hostId": "host-1", "request": "23",
+    "result": { "type": "lines", "first": 2, "last": 3, "from": "project", "lines": ["two", "three"] }
+  },
+  "snippetReview": {
+    "kind": "snippet", "hostId": "host-1", "request": "24",
+    "result": {
+      "type": "problem",
+      "code": "not_approved",
+      "message": "To show these lines, approve GitHub's file source.",
+      "target": { "name": "github", "scope": { "type": "host" } }
+    }
+  },
   "settingSaved": {
     "kind": "setting_saved",
     "hostId": "host-1",

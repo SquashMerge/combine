@@ -45,6 +45,7 @@ import {
   DETAIL_MODAL_CALL_COMMAND,
   EMIT_PANEL_EVENT_COMMAND,
   GET_FILE_BASE_COMMAND,
+  GET_SNIPPET_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
   GET_PANEL_COMMAND,
@@ -109,6 +110,8 @@ export function createTauriPanelPort(): PanelPort {
   const listings = new Map<HostId, { space: string; files: Promise<ProjectFiles> }>();
   /** The last `fetchFileBase` of each host that hasn't ended. */
   const bases = new Map<HostId, Promise<unknown>>();
+  /** The last `fetchSnippet` of each host that hasn't ended. */
+  const snippets = new Map<HostId, Promise<unknown>>();
   const listeners = new Set<(event: PanelsEvent) => void>();
   let listening: Promise<unknown> | null = null;
   // An invoke that began before a disconnect must not register a wait or take a reply in the
@@ -479,6 +482,21 @@ export function createTauriPanelPort(): PanelPort {
       asked.then(ended, ended);
       // The one behind waits for the host's answer also when this caller has stopped waiting.
       return untilAborted(asked, signal);
+    },
+    async fetchSnippet(hostId, space, panel, url) {
+      // As `fetchFileBase`: one question at a time to a host, whatever the number of panels.
+      const before = snippets.get(hostId);
+      const asked = (async () => {
+        if (before !== undefined) await before.catch(() => undefined);
+        const id = await send(GET_SNIPPET_COMMAND, hostId, { hostId, space, panel, url });
+        return replies.waitSnippet(hostId, id);
+      })();
+      snippets.set(hostId, asked);
+      const ended = () => {
+        if (snippets.get(hostId) === asked) snippets.delete(hostId);
+      };
+      asked.then(ended, ended);
+      return asked;
     },
     async saveSetting(hostId, space, key, value, expected) {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });

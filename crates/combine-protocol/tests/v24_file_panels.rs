@@ -181,3 +181,48 @@ fn asking_for_the_base_needs_only_the_panel() {
         other => panic!("expected get_file_base, got {other:?}"),
     }
 }
+
+#[test]
+fn a_snippet_is_its_lines_or_a_problem() {
+    let base = golden_json("snippet");
+    for (result, decodes) in [
+        (
+            json!({"type": "lines", "first": 1, "last": 1, "from": "github", "lines": []}),
+            true,
+        ),
+        (
+            json!({"type": "problem", "code": "c", "message": "m"}),
+            true,
+        ),
+        (
+            json!({"type": "lines", "last": 1, "from": "project", "lines": []}),
+            false,
+        ),
+        (
+            json!({"type": "lines", "first": 1, "from": "project", "lines": []}),
+            false,
+        ),
+        (
+            json!({"type": "lines", "first": 1, "last": 1, "from": "project"}),
+            false,
+        ),
+        (
+            json!({"type": "lines", "first": 1, "last": 1, "lines": []}),
+            false,
+        ),
+        (
+            json!({"type": "lines", "first": 1, "last": 1, "from": "gitlab", "lines": []}),
+            false,
+        ),
+        (json!({"type": "problem", "code": "c"}), false),
+        (json!({"type": "problem", "message": "m"}), false),
+        (json!({"type": "gone"}), false),
+    ] {
+        let message = decode_daemon(&patched(&base, "/result", Some(result.clone())));
+        assert_eq!(message.is_ok(), decodes, "{result}");
+    }
+    let base = golden_json("get_snippet");
+    for field in ["request", "space", "panel", "url"] {
+        assert!(decode_client(&patched(&base, &format!("/{field}"), None)).is_err());
+    }
+}

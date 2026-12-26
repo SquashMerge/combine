@@ -8,11 +8,13 @@ use combine_protocol::{
     FileBaseResult, FollowedFile, GitOperation, ManifestParam, Panel, PanelError, PanelLifetime,
     PanelPart, PanelPinned, PanelRefresh, PanelResult, PanelState, PanelSummary, PanelTypeListing,
     Panels, ParamListing, ParamSource, ParamType, PluginAvailability, PluginEntry, PluginPanel,
-    PluginScope, RefreshKind, Renderer, RequestId, ResultAnnouncement, ResultChanges, ResultJson,
-    ResultMark, ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin,
-    SpacePlugins, StringFormat, WireMessage, MAX_FRAME_LEN,
+    PluginScope, PluginTarget, RefreshKind, Renderer, RequestId, ResultAnnouncement, ResultChanges,
+    ResultJson, ResultMark, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
+    SkippedPlugin, Snippet, SnippetFrom, SnippetResult, SpacePlugins, StringFormat, WireMessage,
+    MAX_FRAME_LEN,
 };
 
+use super::snippet_source::{snippet_answer, SnippetAnswer};
 use crate::core::panel_file::{frame_len, panel_reply_len};
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
 use crate::core::params::ParamLevel;
@@ -26,9 +28,15 @@ use crate::core::streams::StreamResult;
 use crate::model::ParamSchema;
 use crate::model::{
     cut_json, FollowedPath, HostSettings, Lifetime, Operation, PanelBody, ParamFormat, ParamKind,
-    ParamProperty, RefreshPolicy, Scope, SpaceId,
+    ParamProperty, Permalink, RefreshPolicy, Scope, SpaceId,
 };
-use crate::ports::{BaseVersion, FileBase as FoundBase};
+use crate::ports::{
+    BaseVersion, CliError, CliErrorCode, CliValue, CommitFile, FileBase as FoundBase,
+};
+
+/// The most lines a snippet shows, and the most characters of each.
+const SNIPPET_LINES_MAX: usize = 50;
+const SNIPPET_LINE_CHARS_MAX: usize = 500;
 
 /// Why the `from` of a `get_panel` or a `get_file_base` is refused.
 pub const PART_REFUSED: &str = "the part doesn't start at a character";
@@ -471,6 +479,123 @@ pub fn file_base_reply(
     };
     reply.base = Some(found.base_name);
     Ok(reply)
+}
+
+/// The `snippet` reply for what the repository has at the link's commit and path.
+pub fn snippet_reply(request: RequestId, link: &Permalink, found: CommitFile) -> Snippet {
+    let result = match found {
+        CommitFile::Text(text) => snippet_lines(link, SnippetFrom::Project, &text),
+        CommitFile::NoCommit => snippet_problem("not_in_project", NOT_IN_PROJECT),
+        CommitFile::NoFile => {
+            snippet_problem("no_file", "The project has this commit, but no file there.")
+        }
+        CommitFile::Outside => {
+            snippet_problem("outside", "That file is outside this project's folder.")
+        }
+        CommitFile::NotText => snippet_problem("not_text", NOT_TEXT),
+        CommitFile::TooLarge => snippet_problem("too_large", "This file is too large to show."),
+    };
+    Snippet { request, result }
+}
+
+/// The reply about a commit the project doesn't have while nothing can ask GitHub for it: the
+/// app leaves such a link as it is.
+pub fn snippet_unsourced(request: RequestId) -> Snippet {
+    let result = snippet_problem("no_source", NOT_IN_PROJECT);
+    Snippet { request, result }
+}
+
+/// The reply while the user has yet to approve the file source of the plugin `target`.
+pub fn snippet_unapproved(request: RequestId, target: PluginTarget) -> Snippet {
+    let result = SnippetResult::Problem {
+        code: "not_approved".to_owned(),
+        message: "To show these lines, approve GitHub's file source.".to_owned(),
+        target: Some(target),
+    };
+    Snippet { request, result }
+}
+
+/// The reply for what GitHub's file source answered.
+pub fn github_snippet(request: RequestId, link: &Permalink, value: &CliValue) -> Snippet {
+    let result = match snippet_answer(value) {
+        None => snippet_problem("github_failed", GITHUB_FAILED),
+        Some(SnippetAnswer::Missing) => {
+            snippet_problem("no_object", "GitHub has no such commit or file there.")
+        }
+        Some(SnippetAnswer::NotText) => snippet_problem("not_text", NOT_TEXT),
+        Some(SnippetAnswer::Text {
+            text,
+            truncated: false,
+        }) => snippet_lines(link, SnippetFrom::Github, &text),
+        Some(SnippetAnswer::Text { text, .. }) => {
+            // The last line of a cut text may be cut too.
+            let whole = &text[..text.rfind('\n').map_or(0, |at| at + 1)];
+            if whole.lines().count() < link.last as usize {
+                snippet_problem("truncated", "GitHub gives only the start of this file.")
+            } else {
+                snippet_lines(link, SnippetFrom::Github, whole)
+            }
+        }
+    };
+    Snippet { request, result }
+}
+
+/// The reply for a call of GitHub's file source that gave nothing.
+pub fn github_failure(request: RequestId, error: &CliError) -> Snippet {
+    // `gh` exits with 4 when it has no login to use.
+    let result = match (error.code, error.status) {
+        (_, Some(4)) => snippet_problem("signed_out", "gh isn't signed in on this host."),
+        (CliErrorCode::SourceTimeout, _) => {
+            snippet_problem("github_timeout", "GitHub took too long.")
+        }
+        (CliErrorCode::RateLimited, _) => snippet_problem("rate_limited", "Asking again later."),
+        _ => snippet_problem("github_failed", GITHUB_FAILED),
+    };
+    Snippet { request, result }
+}
+
+const NOT_IN_PROJECT: &str = "This commit isn't in this project.";
+const NOT_TEXT: &str = "This isn't a text file.";
+const GITHUB_FAILED: &str = "GitHub didn't give this file. It may not exist, this login may not see it, or GitHub is out of reach.";
+
+fn snippet_problem(code: &str, message: &str) -> SnippetResult {
+    SnippetResult::Problem {
+        code: code.to_owned(),
+        message: message.to_owned(),
+        target: None,
+    }
+}
+
+/// The lines of `text` that `link` names, within the limits.
+fn snippet_lines(link: &Permalink, from: SnippetFrom, text: &str) -> SnippetResult {
+    let asked = (link.last - link.first) as usize + 1;
+    let lines: Vec<String> = text
+        .lines()
+        .skip(link.first as usize - 1)
+        .take(asked.min(SNIPPET_LINES_MAX))
+        .map(clipped)
+        .collect();
+    let total = text.lines().count();
+    if lines.is_empty() {
+        let plural = if total == 1 { "" } else { "s" };
+        return snippet_problem(
+            "past_end",
+            &format!("The file has only {total} line{plural}."),
+        );
+    }
+    SnippetResult::Lines {
+        first: link.first,
+        last: link.last.min(u32::try_from(total).unwrap_or(u32::MAX)),
+        from,
+        lines,
+    }
+}
+
+fn clipped(line: &str) -> String {
+    match line.char_indices().nth(SNIPPET_LINE_CHARS_MAX) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_owned(),
+    }
 }
 
 /// The `panel_result` for the panel's last good result: its text exactly as the loader returned it,

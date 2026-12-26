@@ -106,7 +106,7 @@ You need `gh` installed and signed in on each host whose spaces show these panel
 
 Add these entries to the `cli` list of the host's `settings.json` (in the folder of the daemon's `daemon.json`, usually `~/.config/combine/settings.json`). Before approval, change each `program` to the actual absolute path of `gh` on that host. Run `which gh` to find it: the example uses `/opt/homebrew/bin/gh` (Apple silicon with Homebrew); an Intel Mac may use `/usr/local/bin/gh`. The selection panels use the verified version above.
 
-The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively; Pull request detail and Diff also use `github-pr-review` for the reviews and review threads, and show the rest without it; Branch reviews uses `github-branch-pr` and `github-pr-review`. The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
+The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively; Pull request detail and Diff also use `github-pr-review` for the reviews and review threads, and show the rest without it; Branch reviews uses `github-branch-pr` and `github-pr-review`. No panel uses `github-file`: the daemon calls it for a permalink in a Markdown panel (see Lines below a permalink). The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
 
 ```json
 {
@@ -373,12 +373,53 @@ The default entries are `github-issues`, `github-prs` and `github-runs` for the 
       "output": "json",
       "timeout_ms": 4000,
       "ttl_ms": 0
+    },
+    {
+      "label": "github-file",
+      "program": "/opt/homebrew/bin/gh",
+      "args": [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.com",
+        "-f",
+        "query=query($owner: String!, $name: String!, $oid: GitObjectID!, $path: String!) { repository(owner: $owner, name: $name, followRenames: false) { object(oid: $oid) { ... on Commit { file(path: $path) { object { ... on Blob { text byteSize isBinary isTruncated } } } } } } }",
+        "-f",
+        "{owner}",
+        "-f",
+        "{name}",
+        "-f",
+        "{oid}",
+        "-f",
+        "{path}"
+      ],
+      "slots": {
+        "owner": {
+          "type": "string",
+          "pattern": "owner=[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "name=([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        },
+        "oid": {
+          "type": "string",
+          "pattern": "oid=[0-9a-f]{40}"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "path=[^/\\x00-\\x1f\\x7f][^\\x00-\\x1f\\x7f]*"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 3600000
     }
   ]
 }
 ```
 
-For a fresh install, add these twenty entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
+For a fresh install, add these twenty-one entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
 
 ### 2. Approve the entries
 
@@ -394,6 +435,8 @@ combine approvals approve github-pr-checks
 combine approvals approve github-pr-diff
 combine approvals approve github-pr-review
 combine approvals approve github-branch-pr
+# for the lines below permalinks to commits the project does not have:
+combine approvals approve github-file
 # only if a panel sets a repository:
 combine approvals approve github-issues-repo
 combine approvals approve github-prs-repo
@@ -422,7 +465,7 @@ From a checkout of this repository:
 combine plugin install plugins/github
 ```
 
-It shows every file with its SHA-256, the eight panel types and the twenty CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
+It shows every file with its SHA-256, the eight panel types and the twenty-one CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
 
 ### 4. Add the panels
 
@@ -430,11 +473,19 @@ In the app, open the panel picker (or the tile chooser's Plugin option) and pick
 
 Placing a panel from the picker approves its new execution manifest only when every space setting value it reads is one you have approved. Absent settings don't count; configured settings that lose page-size precedence or produce no Jira links still count. Otherwise the panel is untrusted until you approve its execution manifest: use **Review and approve** in its header, or `combine trust list` and `combine trust approve <manifest hash>` in your terminal. This does not approve CLI entries.
 
+## Lines below a permalink
+
+In a Markdown panel, a link to lines of a file at a full commit ID, alone in its paragraph or list item, shows those lines below it. A commit the project has is read from its own repository. For any other, the daemon calls `github-file`, one read-only GraphQL query with fixed words, and only once you have approved it: the box's **Review sources** button shows what it runs. The daemon calls the entry only while its program is `gh`, wherever it is installed, and its arguments and slots are exactly those the plugin ships, so an entry edited in any of them leaves the box asking for approval.
+
+Whoever writes a Markdown panel or a followed file chooses which file is read: with the source approved, any file on github.com that the host's `gh` login can read can appear in your window. It goes nowhere else.
+
 ## Upgrading the starter
 
-After upgrading Combine, rerun `combine plugin setup github`. With GitHub 2.3.0, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
+After upgrading Combine, rerun `combine plugin setup github`. With GitHub 2.4.0, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
 
-2.3.0 adds two sources, `github-pr-review` and `github-branch-pr`, and changes none of the other eighteen, so their approvals stay valid: setup asks for the new ones only. It needs the Combine daemon it ships with, since an older one refuses a diff with review threads. Setup installs the matching release; take care only when you install this folder by hand.
+2.4.0 adds one source, `github-file`, and changes none of the other twenty, so their approvals stay valid. It needs the Combine daemon it ships with.
+
+2.3.0 adds two sources, `github-pr-review` and `github-branch-pr`, and changes none of the other eighteen, so their approvals stay valid: setup asks for the new ones only. It needs a daemon that knows review threads, since an older one refuses a diff with them. Setup installs the matching release; take care only when you install this folder by hand.
 
 ## Historical: upgrading from 2.1.0 to 2.2.0
 
