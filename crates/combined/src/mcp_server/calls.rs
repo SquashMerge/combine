@@ -1199,6 +1199,8 @@ struct ItemBody<'a> {
     written_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checked_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postponed_until_ms: Option<u64>,
 }
 
 fn item_json(AgentItem { item, mine }: &AgentItem, listed: bool) -> String {
@@ -1213,6 +1215,7 @@ fn item_json(AgentItem { item, mine }: &AgentItem, listed: bool) -> String {
         links: listed.then_some(&item.links),
         written_ms: listed.then_some(item.written_ms),
         checked_ms: listed.then_some(item.checked_ms),
+        postponed_until_ms: item.postponed_until_ms.filter(|_| listed),
     })
 }
 

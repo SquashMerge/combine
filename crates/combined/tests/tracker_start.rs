@@ -490,12 +490,17 @@ fn start_needs_a_todo_and_its_owner() {
 #[test]
 fn a_waiting_start_is_withdrawn() {
     type Withdraw = fn(&Rig, &mut Window, u64);
-    let ways: [Withdraw; 5] = [
+    let ways: [Withdraw; 6] = [
         |rig, _, id| rig.update(&rig.term, id, status(ItemStatus::InProgress)),
         |rig, _, id| rig.update(&rig.term, id, status(ItemStatus::Done)),
         |rig, _, id| rig.remove(id),
         |_, window, id| window.act(id, ItemAction::Done).unwrap(),
         |_, window, id| window.act(id, ItemAction::DropStart).unwrap(),
+        |_, window, id| {
+            // Also with a time that has passed: what was pressed is what counts.
+            let postpone = ItemAction::Postpone { until_ms: 1 };
+            window.act(id, postpone).unwrap();
+        },
     ];
     let rig = rig();
     let mut window = rig.window();
@@ -513,6 +518,19 @@ fn a_waiting_start_is_withdrawn() {
         rig.stays_at(0);
         assert!(wait_until(ANSWER_WAIT, || rig.thread_files() == 0));
     }
+}
+
+#[test]
+fn a_start_of_an_item_that_is_due_brings_it_back() {
+    let rig = rig();
+    let mut window = rig.window();
+    let id = rig.add();
+    let postpone = ItemAction::Postpone { until_ms: 1 };
+    window.act(id, postpone).unwrap();
+    window.start(id, &rig.term).unwrap();
+    assert!(wait_until(ANSWER_WAIT, || rig.prompts().len() == 1));
+    let mut known = window.items.iter();
+    assert!(known.any(|item| item.id == id && item.postponed_until_ms.is_none()));
 }
 
 #[test]

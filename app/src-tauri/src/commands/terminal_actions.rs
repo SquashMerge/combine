@@ -559,6 +559,14 @@ mod tests {
             build(json!({ "type": "reopen" })),
             expected(ItemAction::Reopen)
         );
+        assert_eq!(
+            build(json!({ "type": "postpone", "until_ms": 7 })),
+            expected(ItemAction::Postpone { until_ms: 7 })
+        );
+        assert_eq!(
+            build(json!({ "type": "bring_back" })),
+            expected(ItemAction::BringBack)
+        );
     }
 
     /// The commands invoked through Tauri's mock runtime with the arguments the webview sends

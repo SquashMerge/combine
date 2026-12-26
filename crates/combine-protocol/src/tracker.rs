@@ -37,6 +37,10 @@ pub struct TrackerItem {
     /// Who finished it, set for the status `done`.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub done_by: Option<ItemDoneBy>,
+    /// Until when the user has put it off. A time that has passed stays here: the client decides
+    /// by its own clock what is due.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub postponed_until_ms: Option<u64>,
     /// The Start the user pressed, as the thread that carries it.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub start: Option<PanelThread>,
@@ -133,6 +137,12 @@ pub enum ItemAction {
     Done,
     /// Gives a done item the status it had before.
     Reopen,
+    /// Puts an open item off until then, and withdraws a Start that waits.
+    Postpone {
+        until_ms: u64,
+    },
+    /// Ends that at once.
+    BringBack,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +152,8 @@ enum ActionTag {
     DropStart,
     Done,
     Reopen,
+    Postpone,
+    BringBack,
 }
 
 // Flat, as the thread actions are: serde's decoder for a tagged enum keeps the whole object in a
@@ -151,6 +163,7 @@ struct FlatAction {
     #[serde(rename = "type")]
     tag: ActionTag,
     terminal: Option<TermId>,
+    until_ms: Option<u64>,
 }
 
 impl TryFrom<FlatAction> for ItemAction {
@@ -164,6 +177,10 @@ impl TryFrom<FlatAction> for ItemAction {
             ActionTag::DropStart => ItemAction::DropStart,
             ActionTag::Done => ItemAction::Done,
             ActionTag::Reopen => ItemAction::Reopen,
+            ActionTag::Postpone => ItemAction::Postpone {
+                until_ms: flat.until_ms.ok_or("missing field `until_ms`")?,
+            },
+            ActionTag::BringBack => ItemAction::BringBack,
         })
     }
 }

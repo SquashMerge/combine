@@ -198,6 +198,8 @@ pub struct TrackerItemView {
     pub checked_ms: u64,
     pub status_ms: u64,
     pub done_by: Option<ItemDoneBy>,
+    /// Until when the user has put it off, also once that time has passed.
+    pub postponed_until_ms: Option<u64>,
     /// The user's Start of the item, while it has one.
     pub start: Option<IpcPanelThread>,
 }
@@ -235,6 +237,7 @@ impl From<TrackerItem> for TrackerItemView {
             checked_ms: item.checked_ms,
             status_ms: item.status_ms,
             done_by: item.done_by,
+            postponed_until_ms: item.postponed_until_ms,
             start: item.start.map(Into::into),
         }
     }
@@ -609,6 +612,7 @@ mod tests {
             checked_ms: 1_700_000_000_000,
             status_ms: 1_700_000_000_000,
             done_by: None,
+            postponed_until_ms: None,
             start: None,
         };
         let start = PanelThread {
@@ -657,6 +661,10 @@ mod tests {
                 owner: None,
                 done_by: Some(ItemDoneBy::User),
                 ..item(7, "Pick a name", ItemStatus::Done)
+            },
+            TrackerItem {
+                postponed_until_ms: Some(1_700_086_400_000),
+                ..item(9, "Renew the certificate", ItemStatus::WaitingOnOperator)
             },
         ]
         .map(TrackerItemView::from)
@@ -720,6 +728,7 @@ mod tests {
             checked_ms: 1,
             status_ms: 1,
             done_by: None,
+            postponed_until_ms: None,
             start: None,
         });
         assert_eq!(shown.title, format!("{long} end"));

@@ -739,3 +739,26 @@ fn no_text_in_the_logs() {
         ]
     );
 }
+
+#[test]
+fn a_postponed_item_says_until_when() {
+    let rig = rig();
+    let mut wire = rig.channel(&rig.term);
+    let mut window = rig.window();
+    let id = add(&mut wire, "Renew the certificate", "waiting_on_operator");
+    window.wait(id, |_| true);
+    let postpone = ActOnItem {
+        request: RequestId(2),
+        item: id,
+        action: ItemAction::Postpone {
+            until_ms: 4_000_000_000_000,
+        },
+    };
+    window.client.send(&ClientMessage::ActOnItem(postpone));
+    window.wait(id, |item| item.postponed_until_ms.is_some());
+    let rows = listed(&mut wire);
+    assert_eq!(rows[0]["postponed_until_ms"], json!(4_000_000_000_000_u64));
+    // The answer of a change doesn't carry it, as it doesn't the other times.
+    let changed = item(&mut wire, "tracker_update", json!({"item": id}));
+    assert!(changed.get("postponed_until_ms").is_none());
+}

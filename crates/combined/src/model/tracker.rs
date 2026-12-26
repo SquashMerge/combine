@@ -32,6 +32,10 @@ pub struct TrackerItem {
     pub checked_ms: u64,
     /// Since when it has its status.
     pub status_ms: u64,
+    /// Until when the user has put an open item off, as the client gave it. The daemon never acts
+    /// on the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postponed_until_ms: Option<u64>,
     /// Set exactly while the status is `Done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<ItemDone>,

@@ -30,6 +30,7 @@ fn item(id: u64) -> TrackerItem {
         written_ms: 1,
         checked_ms: 1,
         status_ms: 1,
+        postponed_until_ms: None,
         done: None,
     }
 }

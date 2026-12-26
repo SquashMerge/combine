@@ -385,6 +385,7 @@ mod tests {
             checked_ms: 1,
             status_ms: 1,
             done_by: None,
+            postponed_until_ms: None,
             start: None,
         };
         let list = |items| DaemonMessage::Tracker(Tracker { items });

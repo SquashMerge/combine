@@ -103,6 +103,8 @@ export interface TrackerItem {
   /** Since when it has its status. */
   statusMs: number;
   doneBy: 'agent' | 'user' | null;
+  /** Until when the user has put it off, also once that time has passed. */
+  postponedUntilMs: number | null;
   /** The user's Start of the item, while it has one. */
   start: PanelThread | null;
 }
@@ -333,6 +335,7 @@ function parseItem(value: unknown): TrackerItem {
     checkedMs: timeMs(r['checkedMs'], 'item.checkedMs'),
     statusMs: timeMs(r['statusMs'], 'item.statusMs'),
     doneBy: r['doneBy'] === null ? null : oneOf(['agent', 'user'], r['doneBy'], 'item.doneBy'),
+    postponedUntilMs: r['postponedUntilMs'] === null ? null : timeMs(r['postponedUntilMs'], 'item.postponedUntilMs'),
     start: r['start'] === null ? null : parsePanelThread(r['start']),
   };
 }
