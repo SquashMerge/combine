@@ -371,7 +371,7 @@ fn settings_that_cant_be_read_hold_a_look_for_a_while() {
     assert_eq!(
         rig.answer(request).unwrap().result,
         FileBaseResult::Problem {
-            code: "changes_failed".to_owned(),
+            code: "settings_unread".to_owned(),
             message: "The space's settings are still being read.".to_owned(),
         }
     );
@@ -612,6 +612,51 @@ fn a_base_changed_meanwhile_is_looked_at_again() {
     git.release();
     assert_eq!(rig.answer(request).unwrap().base.as_deref(), Some("v1"));
     assert_eq!(git.asks(), [asked(None, None), asked(Some("v1"), None)]);
+}
+
+/// The app never compares another file with the answer, so each one says which file it is about.
+#[test]
+fn an_answer_names_the_file_the_panel_shows_by_then() {
+    let git = scripted(text("1a", "old\n"));
+    let mut rig = Rig::start(git.clone());
+    assert_eq!(rig.ask(None, None).unwrap().path, PLAN);
+    git.hold();
+    let request = rig.send("plan", None, None);
+    assert!(wait_until(ANSWER_WAIT, || git.asks().len() == 2));
+    fs::write(
+        PathBuf::from(&rig.server.space.0).join("other.md"),
+        "other\n",
+    )
+    .unwrap();
+    rig.server.store.write_outside(
+        &rig.server.space,
+        "panels/plan/panel.json",
+        json!({"version": 1, "renderer": "markdown", "file": "other.md"})
+            .to_string()
+            .into_bytes(),
+    );
+    let mut other = rig.server.client();
+    let mut watch = 0;
+    assert!(wait_until(ANSWER_WAIT, || {
+        watch += 1;
+        let (_, panels) = rewatch_panels(&mut other, &rig.server.space, watch);
+        let shown = panels.panels.iter().find(|panel| panel.id == "plan");
+        shown.and_then(|panel| Some(panel.file.as_ref()?.path == "other.md")) == Some(true)
+    }));
+    git.release();
+    // Git is asked again: nothing it said of the first file is given for the second.
+    assert_eq!(rig.answer(request).unwrap().path, "other.md");
+    let paths: Vec<_> = git.asks().into_iter().map(|ask| ask.path).collect();
+    assert_eq!(paths, [PLAN, PLAN, "other.md"]);
+
+    git.fail(ChangesError::NoRepository);
+    assert_eq!(rig.ask(None, None).unwrap().path, "other.md");
+    rig.compare_with("a b");
+    assert!(wait_until(ANSWER_WAIT, || {
+        let found = rig.ask(None, None).unwrap();
+        assert_eq!(found.path, "other.md");
+        matches!(found.result, FileBaseResult::Problem { code, .. } if code == "invalid_params")
+    }));
 }
 
 #[test]

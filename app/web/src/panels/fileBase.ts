@@ -72,6 +72,8 @@ export interface FileBaseUse {
   failed: string | null;
 }
 
+/** The host waited for the space's settings, not for git. */
+const SETTINGS_UNREAD = 'settings_unread';
 const OF_THE_BASE = new Set(['base_link', 'base_too_large', 'base_invalid_utf8', 'changes_failed', 'invalid_params']);
 
 /** What is known after an answer. A file that can't be read now says nothing new of what it was. */
@@ -79,6 +81,7 @@ function after(answer: FileBase, was: FoundBase | null, path: string, asked: str
   const { base, commit, version } = answer;
   const now = { path, base, commit, asked };
   if (version.type === 'same') return was?.version.type === 'text' ? { ...now, version: was.version } : null;
+  if (version.type === 'problem' && version.code === SETTINGS_UNREAD && was !== null) return was;
   if (version.type === 'problem' && !OF_THE_BASE.has(version.code) && was !== null && was.base === base) return { ...was, asked };
   return { ...now, version };
 }
@@ -137,12 +140,17 @@ export function useFileBase(
       running = { at };
       const started = performance.now();
       const { version } = known() ?? {};
+      let times = COST_TIMES;
       try {
         const answer = await port.fetchFileBase(hostId, space, panelId, version?.type === 'text' ? version.blob : null, stop.signal);
         if (stop.signal.aborted) return;
-        const was = known();
-        const found = after(answer, was, path, asked);
-        if (!sameFound(found, was)) write(hostId, space, panelId, found);
+        if (answer.version.type === 'problem' && answer.version.code === SETTINGS_UNREAD) times = 0;
+        // The panel can have switched files before its list says so here. Its own answer comes after that.
+        if (answer.path === path) {
+          const was = known();
+          const found = after(answer, was, path, asked);
+          if (!sameFound(found, was)) write(hostId, space, panelId, found);
+        }
         setFailed(null);
       } catch (cause) {
         if (stop.signal.aborted) return;
@@ -150,7 +158,7 @@ export function useFileBase(
       }
       running = undefined;
       if (newest.current !== at) return void ask();
-      timer = setTimeout(() => void ask(), Math.max(ASK_AGAIN_MS, COST_TIMES * (performance.now() - started)));
+      timer = setTimeout(() => void ask(), Math.max(ASK_AGAIN_MS, times * (performance.now() - started)));
     };
     // A running request is left to end: a file saved over and over would never get an answer.
     askNow.current = () => { if (running === undefined) void ask(); };

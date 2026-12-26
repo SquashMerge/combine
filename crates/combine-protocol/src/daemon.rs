@@ -403,12 +403,13 @@ pub struct Files {
 }
 
 /// What a file panel's file is at the base commit, answering a `get_file_base` with that
-/// `request`. `base` is the name compared with, null when the automatic one couldn't be told, and
+/// `request`. `path` is the file, as the panel's `file` names it. `base` is the name compared with, null when the automatic one couldn't be told, and
 /// `commit` the commit, null before the first commit and beside a problem git had. It is control
 /// traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileBase {
     pub request: RequestId,
+    pub path: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub base: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]

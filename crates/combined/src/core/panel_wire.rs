@@ -25,8 +25,8 @@ use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnou
 use crate::core::streams::StreamResult;
 use crate::model::ParamSchema;
 use crate::model::{
-    cut_json, HostSettings, Lifetime, Operation, PanelBody, ParamFormat, ParamKind, ParamProperty,
-    RefreshPolicy, Scope, SpaceId,
+    cut_json, FollowedPath, HostSettings, Lifetime, Operation, PanelBody, ParamFormat, ParamKind,
+    ParamProperty, RefreshPolicy, Scope, SpaceId,
 };
 use crate::ports::{BaseVersion, FileBase as FoundBase};
 
@@ -427,11 +427,13 @@ pub fn panel_part(
 /// one. Nothing is kept between parts. The refusal says why `from` is no place in the text.
 pub fn file_base_reply(
     request: RequestId,
+    path: &FollowedPath,
     found: FoundBase,
     from: Option<&BasePart>,
 ) -> Result<FileBase, &'static str> {
     let mut reply = FileBase {
         request,
+        path: path.as_str().to_owned(),
         base: None,
         commit: found.base_commit,
         result: FileBaseResult::Same,

@@ -1114,6 +1114,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             "file_base",
             DaemonMessage::FileBase(FileBase {
                 request: RequestId(28),
+                path: s("docs/plan.md"),
                 base: Some(s("origin/main")),
                 commit: Some(s("9c1185a5c5e9fc54612808977ee8f548b2258d31")),
                 result: FileBaseResult::Text {
@@ -1123,13 +1124,14 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 },
             }),
             control_frame(
-                r##"{"type":"file_base","request":28,"base":"origin/main","commit":"9c1185a5c5e9fc54612808977ee8f548b2258d31","result":{"type":"text","blob":"1f7a7a472abf3dd9643fd615f6da379c4acb3e3a","part":"# Plan\n","next":7}}"##,
+                r##"{"type":"file_base","request":28,"path":"docs/plan.md","base":"origin/main","commit":"9c1185a5c5e9fc54612808977ee8f548b2258d31","result":{"type":"text","blob":"1f7a7a472abf3dd9643fd615f6da379c4acb3e3a","part":"# Plan\n","next":7}}"##,
             ),
         ),
         (
             "file_base_problem",
             DaemonMessage::FileBase(FileBase {
                 request: RequestId(29),
+                path: s("docs/plan.md"),
                 base: None,
                 commit: None,
                 result: FileBaseResult::Problem {
@@ -1138,7 +1140,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 },
             }),
             control_frame(
-                r#"{"type":"file_base","request":29,"base":null,"commit":null,"result":{"type":"problem","code":"changes_failed","message":"This folder isn't in a git repository."}}"#,
+                r#"{"type":"file_base","request":29,"path":"docs/plan.md","base":null,"commit":null,"result":{"type":"problem","code":"changes_failed","message":"This folder isn't in a git repository."}}"#,
             ),
         ),
         (

@@ -587,7 +587,7 @@ fn decoding_stays_within_its_allocation_bounds() {
     bounded::<DaemonMessage>("files", &files, 16 * frame_cap, 32 * frame_cap);
 
     let base_long = one_long_value(
-        r#"{"type":"file_base","request":1,"base":"b","commit":null,"result":{"type":"text","blob":"1","part":""#,
+        r#"{"type":"file_base","request":1,"path":"a.md","base":"b","commit":null,"result":{"type":"text","blob":"1","part":""#,
         b"x",
         r#""}"#,
     );

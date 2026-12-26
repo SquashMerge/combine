@@ -110,8 +110,8 @@ const port = {
     space: '/s', id: 'p', revision: String(revision) as DecimalU64, renderer: 'markdown', source, state: 'validated', error: null,
   }),
   reportRender: async () => true,
-  fetchFileBase: async (): Promise<FileBase> => (older === null ? { base, commit, version: { type: 'absent' } }
-    : { base, commit, version: { type: 'text', blob: older, text: older } }),
+  fetchFileBase: async (): Promise<FileBase> => (older === null ? { path: 'docs/plan.md', base, commit, version: { type: 'absent' } }
+    : { path: 'docs/plan.md', base, commit, version: { type: 'text', blob: older, text: older } }),
   saveSetting: async (_host: string, _space: string, _key: string, value: ScalarValue) => { settings = settingsOf(value); draw(); return { approved: true }; },
 } as unknown as PanelPort;
 const offered: ThreadSpace = {

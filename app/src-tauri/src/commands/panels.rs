@@ -738,6 +738,7 @@ pub enum IpcPanelsEvent {
     FileBase {
         host_id: String,
         request: DecimalU64,
+        path: String,
         base: Option<String>,
         commit: Option<String>,
         result: FileBaseResult,
@@ -1257,6 +1258,7 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
         PanelReply::FileBase(found) => IpcPanelsEvent::FileBase {
             host_id,
             request: found.request.into(),
+            path: found.path,
             base: found.base,
             commit: found.commit,
             result: found.result,
@@ -3207,6 +3209,7 @@ mod tests {
                     1,
                     PanelReply::FileBase(combine_protocol::FileBase {
                         request: RequestId(21),
+                        path: "docs/plan.md".to_string(),
                         base: Some("origin/main".to_string()),
                         commit: Some("9c".repeat(20)),
                         result: FileBaseResult::Text {
@@ -3224,6 +3227,7 @@ mod tests {
                     1,
                     PanelReply::FileBase(combine_protocol::FileBase {
                         request: RequestId(22),
+                        path: "docs/plan.md".to_string(),
                         base: None,
                         commit: None,
                         result: FileBaseResult::Problem {

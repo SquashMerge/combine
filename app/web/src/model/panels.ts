@@ -32,8 +32,9 @@ export type BaseVersion =
   /** `message` is a sentence for the user. */
   | { type: 'problem'; code: string; message: string };
 
-/** `base` is the name compared with, null when the automatic one couldn't be told; `commit` is null before the first commit and beside a problem git had. */
+/** `path` is the file, as the panel's `file` names it. `base` is the name compared with, null when the automatic one couldn't be told; `commit` is null before the first commit and beside a problem git had. */
 export interface FileBase {
+  path: string;
   base: string | null;
   commit: string | null;
   version: BaseVersion;
@@ -41,6 +42,7 @@ export interface FileBase {
 
 /** One `file_base` reply: of a text the part at hand, and where the part after it starts. */
 export interface FileBasePart {
+  path: string;
   base: string | null;
   commit: string | null;
   result: Exclude<BaseVersion, { type: 'text' }> | { type: 'text'; blob: string; part: string; next: number | null };
@@ -1308,6 +1310,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         kind: 'file_base',
         hostId,
         request: parseDecimalU64(r['request']),
+        path: str(r['path'], 'panels event.path'),
         base: r['base'] === null ? null : str(r['base'], 'panels event.base'),
         commit: r['commit'] === null ? null : str(r['commit'], 'panels event.commit'),
         result: parseBaseResult(r['result']),
@@ -1595,7 +1598,7 @@ export class PanelReplies {
   /** Resolves with one part of the answer to a `get_file_base`. `timeoutMs` is what is left of the whole wait. */
   async waitFileBase(hostId: HostId | string, request: DecimalU64, timeoutMs: number): Promise<FileBasePart> {
     const event = await this.waitEvent(hostId, request, timeoutMs, FILE_BASE_TIMEOUT_MS);
-    if (event.kind === 'file_base') return { base: event.base, commit: event.commit, result: event.result };
+    if (event.kind === 'file_base') return { path: event.path, base: event.base, commit: event.commit, result: event.result };
     throw unexpectedReply();
   }
 
