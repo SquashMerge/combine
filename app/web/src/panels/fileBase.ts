@@ -12,6 +12,8 @@ import { shownError } from './dataPanelView';
 export const ASK_AGAIN_MS = 5_000;
 /** A slower answer is waited for this many times over, as the host does with its own looks at git. */
 export const COST_TIMES = 30;
+/** After a request that failed it is asked again within this time, however long that took. */
+export const FAILED_WAIT_MS = 60_000;
 
 /** What the host said last. `version` stays the same object while the text does. */
 export interface FoundBase {
@@ -20,6 +22,8 @@ export interface FoundBase {
   base: string | null;
   commit: string | null;
   version: Exclude<FileBase['version'], { type: 'same' }>;
+  /** The space's setting then, null while it wasn't known. */
+  setting: string | null;
   /** Another one after the base was set anew, so that an answer from before is known. */
   asked: string;
 }
@@ -77,17 +81,17 @@ const SETTINGS_UNREAD = 'settings_unread';
 const OF_THE_BASE = new Set(['base_link', 'base_too_large', 'base_invalid_utf8', 'changes_failed', 'invalid_params']);
 
 /** What is known after an answer. A file that can't be read now says nothing new of what it was. */
-function after(answer: FileBase, was: FoundBase | null, path: string, asked: string): FoundBase | null {
+function after(answer: FileBase, was: FoundBase | null, path: string, setting: string | null, asked: string): FoundBase | null {
   const { base, commit, version } = answer;
-  const now = { path, base, commit, asked };
+  const now = { path, base, commit, setting, asked };
   if (version.type === 'same') return was?.version.type === 'text' ? { ...now, version: was.version } : null;
   if (version.type === 'problem' && version.code === SETTINGS_UNREAD && was !== null) return was;
-  if (version.type === 'problem' && !OF_THE_BASE.has(version.code) && was !== null && was.base === base) return { ...was, asked };
+  if (version.type === 'problem' && !OF_THE_BASE.has(version.code) && was !== null && was.base === base) return { ...was, setting, asked };
   return { ...now, version };
 }
 
 const sameFound = (a: FoundBase | null, b: FoundBase | null): boolean => a === b || (a !== null && b !== null
-  && a.path === b.path && a.base === b.base && a.commit === b.commit && a.asked === b.asked
+  && a.path === b.path && a.base === b.base && a.setting === b.setting && a.commit === b.commit && a.asked === b.asked
   && (a.version === b.version || (a.version.type !== 'text' && JSON.stringify(a.version) === JSON.stringify(b.version))));
 
 /** Whether the app's window can be seen. */
@@ -121,6 +125,8 @@ export function useFileBase(
   const asking = on && connected && shown;
   const newest = useRef(revision);
   newest.current = revision;
+  const setting = useRef(base);
+  setting.current = base;
   const askNow = useRef<(() => void) | null>(null);
   useEffect(() => {
     setFailed(null);
@@ -137,28 +143,32 @@ export function useFileBase(
     const ask = async (): Promise<void> => {
       clearTimeout(timer);
       const at = newest.current;
+      const { current: of } = setting;
       running = { at };
       const started = performance.now();
       const { version } = known() ?? {};
       let times = COST_TIMES;
+      let most = Infinity;
       try {
         const answer = await port.fetchFileBase(hostId, space, panelId, version?.type === 'text' ? version.blob : null, stop.signal);
-        if (stop.signal.aborted) return;
+        // Turned off meanwhile, or the panel is gone: this answer mustn't turn it on again.
+        if (stop.signal.aborted || read(hostId, space, panelId) === undefined) return;
         if (answer.version.type === 'problem' && answer.version.code === SETTINGS_UNREAD) times = 0;
         // The panel can have switched files before its list says so here. Its own answer comes after that.
         if (answer.path === path) {
           const was = known();
-          const found = after(answer, was, path, asked);
+          const found = after(answer, was, path, of, asked);
           if (!sameFound(found, was)) write(hostId, space, panelId, found);
         }
         setFailed(null);
       } catch (cause) {
         if (stop.signal.aborted) return;
+        most = FAILED_WAIT_MS;
         setFailed(shownError(cause instanceof Error ? cause.message : String(cause)));
       }
       running = undefined;
       if (newest.current !== at) return void ask();
-      timer = setTimeout(() => void ask(), Math.max(ASK_AGAIN_MS, times * (performance.now() - started)));
+      timer = setTimeout(() => void ask(), Math.min(most, Math.max(ASK_AGAIN_MS, times * (performance.now() - started))));
     };
     // A running request is left to end: a file saved over and over would never get an answer.
     askNow.current = () => { if (running === undefined) void ask(); };

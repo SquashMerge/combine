@@ -91,10 +91,10 @@ pre[data-drawn] > .combine-change-note {
 }
 
 /* A match or a comment's passage can have old words in its middle, which are no part of it. */
-:is(.combine-removed)::highlight(combine-find),
-:is(.combine-removed)::highlight(combine-find-current),
-:is(.combine-removed)::highlight(combine-comment),
-:is(.combine-removed)::highlight(combine-comment-picked) {
+:is(.combine-removed, .combine-removed *, .combine-change-note)::highlight(combine-find),
+:is(.combine-removed, .combine-removed *, .combine-change-note)::highlight(combine-find-current),
+:is(.combine-removed, .combine-removed *, .combine-change-note)::highlight(combine-comment),
+:is(.combine-removed, .combine-removed *, .combine-change-note)::highlight(combine-comment-picked) {
   background-color: transparent;
   color: var(--diff-muted);
 }

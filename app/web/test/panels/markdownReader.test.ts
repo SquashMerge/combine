@@ -738,4 +738,14 @@ describe('380, 17 to 19: what changed since an older text', () => {
     const top = -LINE / 2;
     expect(edited.getBoundingClientRect().top).toBe(top);
   });
+
+  it('nor by a paragraph of it that is gone', async () => {
+    const { show } = await against(['- one\n\n  alpha beta gamma delta', 'x']);
+    await show(['- one', ...lines(1, 20)]);
+    expect(gone()).toContain('alpha beta gamma delta');
+    scroll(LINE / 2);
+    // The panel comes back with the marks off, and the text was edited meanwhile.
+    await draw(mount(), ['- alpha beta gamma delta\n- one!', ...lines(1, 20)]);
+    expect(blockSaying('one!').getBoundingClientRect().top).toBe(-LINE / 2);
+  });
 });

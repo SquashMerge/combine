@@ -300,6 +300,69 @@ describe('380, 22 and 25: asking again', () => {
   });
 });
 
+describe('380: turned off, and a host that fails', () => {
+  it('stays off when the answer comes just as it is turned off', async () => {
+    const { port } = await mount('one');
+    await turn(true);
+    await act(async () => {
+      port.bases[0]!.resolve(text('zero\n\none'));
+      showFileChanges(HOST, '/work', 'p', false);
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+    await pass();
+    expect([gone(), document.querySelector('.changes-bar')]).toEqual([[], null]);
+  });
+
+  it('says why another base couldn’t be read, and asks again within a minute', async () => {
+    const { panel, answer, asked } = await mount('one\n\ntwo');
+    await turn(true);
+    await answer(text('zero\n\none\n\ntwo'));
+    panel.update({ settings: settings('v1') });
+    await pass(90_000);
+    expect([details(), sentence()]).toEqual(['Reading…', null]);
+    await answer(new PanelRequestError(null, 'No reply.'));
+    expect([details(), sentence()]).toEqual([null, "Couldn't read what the file was: No reply."]);
+    await pass(59_999);
+    expect(asked()).toBe(2);
+    await pass(1);
+    expect(asked()).toBe(3);
+    await answer(text('from v1\n\none\n\ntwo', 'v1'));
+    expect([gone(), details(), sentence()]).toEqual([['from v1'], '9c1185a · 1 change', null]);
+  });
+
+  it('says so too when the setting wasn’t known at the last answer', async () => {
+    const { panel, answer } = await mount('one\n\ntwo', { settings: null });
+    await turn(true);
+    await answer(text('zero\n\none\n\ntwo'));
+    panel.update({ settings: settings('v1') });
+    await pass(5_000);
+    expect(details()).toBe('Reading…');
+    await answer(new PanelRequestError(null, 'No reply.'));
+    expect([details(), sentence()]).toEqual([null, "Couldn't read what the file was: No reply."]);
+  });
+
+  it('takes a named base for no automatic one when the setting changed while the panel was away', async () => {
+    const first = await mount('one\n\ntwo', { settings: settings('v1') });
+    await turn(true);
+    await first.answer(text('zero\n\none\n\ntwo', 'v1'));
+    first.panel.view.unmount();
+    const again = await mount('one\n\ntwo');
+    expect([button(/^Compared/).textContent, details()]).toEqual(['Compared with where the branch began', 'Reading…']);
+    await again.answer(text('zero\n\none\n\ntwo'));
+    expect([button(/^Compared/).textContent, details()]).toEqual(['Compared with origin/main', '9c1185a · 1 change']);
+  });
+
+  it('says there are no changes of the text on screen, not of one that can’t be drawn', async () => {
+    const render: typeof renderSource = async (renderer, source, max) =>
+      (source === 'bad' ? { ok: false, error: { message: 'No.' } } : renderSource(renderer, source, max)) as Awaited<ReturnType<typeof renderSource>>;
+    const { answer, save } = await mount('one', { render });
+    await turn(true);
+    await save('bad');
+    await answer(text('one'));
+    expect(details()).toBe('9c1185a · No changes');
+  });
+});
+
 describe('380, 23: the panel shown again', () => {
   it('is on, with its marks at once, in another tile too, and off once the panel was removed', async () => {
     const first = await mount('one\n\ntwo');

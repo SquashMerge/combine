@@ -30,6 +30,8 @@ export interface TextOffer {
   detail: string | null;
   /** Why nothing is marked, or what went wrong. */
   sentence: string | null;
+  /** The host didn't answer, and `sentence` says why. */
+  failed: boolean;
   /** The buttons that go from change to change. */
   move: ReactNode;
 }
@@ -196,7 +198,7 @@ export function ChangesBar({
     ...(outside > 0 ? [`${outside.toLocaleString('en-US')} more outside this folder`] : []),
     ...detailsOf(shown, firstFiles),
     // One of another base than the one named is still to come.
-    ...(file === undefined ? [] : changes !== null && shown === null ? (connected ? ['Reading…'] : [])
+    ...(file === undefined ? [] : changes !== null && shown === null ? (connected && !file.failed ? ['Reading…'] : [])
       : file.detail === null ? [] : [file.detail]),
   ];
   const said = blocked === null ? details : [blocked, ...details];
@@ -522,7 +524,7 @@ export function ChangesBar({
           {item('Off', reviews.chosen === '', () => void chooseReviews(''))}
         </div>
       )}
-      {file !== undefined && file.sentence !== null && (changes === null || shown !== null) && (
+      {file !== undefined && file.sentence !== null && (file.failed || changes === null || shown !== null) && (
         <p className="data-panel-status" role="status">{file.sentence}</p>
       )}
       {asking === 'none' && <p className="data-panel-status" role="status">{NO_REVIEW_TYPE}</p>}

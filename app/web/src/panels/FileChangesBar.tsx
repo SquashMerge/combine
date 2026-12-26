@@ -1,6 +1,7 @@
 import { type RefObject, useMemo, useRef, useState } from 'react';
 import type { HostId } from '../model/ids';
 import type { ScalarValue, SettingsListing } from '../model/panels';
+import { CHANGES_BASE_SETTING } from '../model/builtInPanels';
 import { ChangesBar, nameOf, type TextOffer } from './ChangesBar';
 import { stopFrom, stopsOf, type Stop } from './changeStops';
 import type { MarkdownDrawing } from './drawing';
@@ -48,8 +49,11 @@ export function FileChangesBar({
   const [at, setAt] = useState<{ stops: readonly Element[]; said: string } | null>(null);
   const said = at !== null && at.stops === stops ? at.said : null;
 
+  // The base was set anew while no panel asked. What an automatic one is now, only an answer says.
+  const setting = settings === null || settings.state === 'loading' ? null : String(settings.values.get(CHANGES_BASE_SETTING) ?? '');
+  const outdated = setting !== null && found !== null && found.setting !== null && found.setting !== setting;
   // Before the first commit there is no base commit either, but a file that isn't there.
-  const changes = found === null || found.base === null || (found.version.type === 'problem' && found.commit === null) ? null
+  const changes = found === null || outdated || found.base === null || (found.version.type === 'problem' && found.commit === null) ? null
     : { base: found.base, commit: found.commit, branch: null, doing: null, conflicts: 0, newFilesLeftOut: 0 };
 
   function go(step: 1 | -1) {
@@ -71,13 +75,14 @@ export function FileChangesBar({
         : now?.marked.tooMany === true ? TOO_MANY
           : now !== null && now.problem !== null ? `The version in ${nameOf(found?.base ?? '', null)} can't be shown: ${now.problem}`
             : null;
-    const reading = connected && failed === null && (version === null || (version.type === 'text' && now === null && drawing !== null));
-    const count = now === null || drawing === null || sentence !== null ? null
+    const reading = connected && failed === null && (outdated || version === null || (version.type === 'text' && now === null && drawing !== null));
+    const count = outdated || now === null || drawing === null || sentence !== null ? null
       : stops.length > 0 ? said ?? `${stops.length.toLocaleString('en-US')} ${stops.length === 1 ? 'change' : 'changes'}`
         : now.same ? 'No changes' : 'No changes in the text as shown';
     return {
       detail: reading ? 'Reading…' : count,
-      sentence: failed !== null ? `Couldn't read what the file was: ${failed}` : sentence,
+      sentence: failed !== null ? `Couldn't read what the file was: ${failed}` : outdated ? null : sentence,
+      failed: failed !== null,
     };
   })();
 
