@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AboutThread, Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend,
-    ErrorCode, Only, PanelThread, PanelThreadAction, PartAnchor, PartKind, PassageAnchor,
-    QuotedLine, Renderer, ReopenPanel, RequestId, Said, SavePanelDraft, SendPanelRequest, TermId,
-    ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
+    ErrorCode, Only, OwnerPresence, PanelThread, PanelThreadAction, PartAnchor, PartKind,
+    PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId, Said, SavePanelDraft,
+    SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
+    WatchTerminals,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -26,6 +27,7 @@ use combined::core::{
     ResponsePhase, SendOutcome, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
     SCRATCH_TTL_MS, WATCH_GRACE,
 };
+use combined::mcp_server::RespondArgs;
 use combined::model::{AgentState, AgentStatus, PanelBody, SpaceId, TermGroup, Thread};
 use combined::ports::{StoreError, ThreadStore, WallClock};
 use combined::rpc::ServeOptions;
@@ -2251,4 +2253,204 @@ fn a_new_comment_or_request_names_a_key() {
             assert_eq!(refused.0, ErrorCode::InvalidRequest, "{key:?}");
         }
     }
+}
+
+/// A window that watches terminals, and the questions it was last sent.
+struct Watcher {
+    client: WireClient,
+    questions: Option<Questions>,
+}
+
+impl Watcher {
+    /// Watches terminals: what comes before the first list of them is taken.
+    fn open(socket: &Path) -> Watcher {
+        let (mut client, _) = WireClient::open(socket);
+        client.send(&ClientMessage::WatchTerminals(WatchTerminals {
+            request: RequestId(1),
+        }));
+        let mut watcher = Watcher {
+            client,
+            questions: None,
+        };
+        while !matches!(watcher.next(), DaemonMessage::Terminals(_)) {}
+        watcher
+    }
+
+    fn next(&mut self) -> DaemonMessage {
+        let message = self.client.recv();
+        if let DaemonMessage::Questions(questions) = &message {
+            self.questions = Some(questions.clone());
+        }
+        message
+    }
+
+    fn wait(&mut self, until: impl Fn(&Questions) -> bool) -> Questions {
+        loop {
+            if let Some(questions) = self.questions.as_ref().filter(|list| until(list)) {
+                return questions.clone();
+            }
+            self.next();
+        }
+    }
+}
+
+fn asks(rig: &Rig, request: u64, text: &str) {
+    let args = RespondArgs {
+        panel: PANEL.to_owned(),
+        requests: vec![request],
+        phase: ResponsePhase::NeedsReply,
+        text: Some(text.to_owned()),
+        by: Some(rig.term.clone()),
+    };
+    rig.server.panels.respond(&rig.home, args).unwrap();
+}
+
+/// A thread with `count` questions, numbered from `first`, as a daemon left it.
+fn asked(rig: &Rig, panel: &str, first: u64, count: u64) -> Thread {
+    let mut thread = Thread::new(rig.home.clone(), panel.to_owned());
+    for id in first..first + count {
+        add_request(&mut thread, id, "why?", None, None, id).unwrap();
+        take_prompt(&mut thread, "Checks", 16_384).unwrap();
+        finish_send(&mut thread, id, 0, SendOutcome::Sent);
+        let question = Response {
+            requests: vec![id],
+            phase: ResponsePhase::NeedsReply,
+            text: Some("Which?".to_owned()),
+            by: None,
+        };
+        respond(&mut thread, &question, id).unwrap();
+    }
+    thread
+}
+
+#[test]
+fn a_question_reaches_every_watching_window_until_it_is_answered() {
+    let rig = rig();
+    let mut early = Watcher::open(&rig.server.socket);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    // A request that only waits for the agent is no question, and none was ever sent.
+    assert_eq!(early.questions, None);
+
+    asks(&rig, id, "Three\n or\u{7} five?");
+    let listed = early.wait(|list| list.total == 1);
+    let question = &listed.questions[0];
+    assert_eq!(
+        (
+            question.space.as_str(),
+            question.panel.as_str(),
+            question.request
+        ),
+        (rig.home.0.as_str(), PANEL, id)
+    );
+    assert_eq!(
+        (question.title.as_deref(), question.text.as_str()),
+        (Some("Checks"), "Three or five?")
+    );
+    assert!(!question.closed);
+    let agent = question.agent.as_ref().unwrap();
+    assert_eq!(
+        (&agent.terminal, agent.app.as_str(), agent.presence),
+        (&rig.term, APP, OwnerPresence::Here)
+    );
+
+    // Before the `terminals`, so that a window knows at its first one that it has the list.
+    let late = Watcher::open(&rig.server.socket);
+    assert_eq!(late.questions, Some(listed));
+
+    assert_eq!(window.send(PANEL, "five", None, Some(id)), Ok(None));
+    let listed = early.wait(|list| list.total == 0);
+    assert_eq!(listed.questions, []);
+}
+
+#[test]
+fn a_closed_panel_keeps_its_question() {
+    let rig = rig();
+    let mut watcher = Watcher::open(&rig.server.socket);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    asks(&rig, id, "Which?");
+    watcher.wait(|list| list.total == 1);
+
+    rig.server.panels.close(&rig.home, PANEL).unwrap();
+    watcher.wait(|list| list.total == 1 && list.questions[0].closed);
+    window.client.send(&ClientMessage::ReopenPanel(ReopenPanel {
+        request: RequestId(900),
+        space: rig.home.0.clone(),
+        panel: PANEL.to_owned(),
+        tile: None,
+    }));
+    watcher.wait(|list| list.total == 1 && !list.questions[0].closed);
+    rig.server.panels.remove(&rig.home, PANEL).unwrap();
+    watcher.wait(|list| list.total == 0);
+}
+
+#[test]
+fn a_question_of_a_hidden_panel_or_an_unlisted_space_is_left_out() {
+    let mut rig = rig();
+    let thread = asked(&rig, PANEL, 7, 1);
+    rig.stop();
+    rig.seed(&thread);
+    rig.server.restart();
+    let mut watcher = Watcher::open(&rig.server.socket);
+    watcher.wait(|list| list.total == 1);
+
+    let away = rig.folder("away");
+    rig.move_terminal(&away);
+    watcher.wait(|list| list.total == 0);
+    rig.come_back();
+    watcher.wait(|list| list.total == 1);
+
+    lose_folder(&mut rig);
+    let mut watcher = Watcher::open(&rig.server.socket);
+    std::thread::sleep(QUIET);
+    // It may have had the list before the folder was found gone.
+    while let Some(message) = watcher.client.recv_within(QUIET) {
+        if let DaemonMessage::Questions(list) = message {
+            watcher.questions = Some(list);
+        }
+    }
+    assert!(watcher.questions.is_none_or(|list| list.total == 0));
+    rig.stop();
+    rig.write_panel(PANEL, "one");
+    rig.server.restart();
+    Watcher::open(&rig.server.socket).wait(|list| list.total == 1);
+}
+
+#[test]
+fn a_restart_keeps_a_question_and_the_thread_keeps_the_panels_title() {
+    let mut rig = rig();
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    asks(&rig, id, "Which?");
+    rig.stop();
+    let stored = FsThreadStore::new(rig.threads_dir()).load();
+    assert_eq!(stored[0].title.as_deref(), Some("Checks"));
+    rig.server.restart();
+    Watcher::open(&rig.server.socket)
+        .wait(|list| list.total == 1 && list.questions[0].title.as_deref() == Some("Checks"));
+}
+
+#[test]
+fn a_hundred_of_the_oldest_questions_are_sent_and_all_are_counted() {
+    let mut rig = rig();
+    rig.create(named("second", markdown("two")));
+    let threads = [
+        asked(&rig, PANEL, 100, 50),
+        asked(&rig, "second", 1, 50),
+        asked(&rig, "third", 200, 1),
+    ];
+    rig.create(named("third", markdown("three")));
+    rig.stop();
+    threads.iter().for_each(|thread| rig.seed(thread));
+    rig.server.restart();
+
+    let listed = Watcher::open(&rig.server.socket).wait(|list| list.total == 101);
+
+    let ids: Vec<u64> = listed.questions.iter().map(|one| one.request).collect();
+    let oldest: Vec<u64> = (1..51).chain(100..150).collect();
+    assert_eq!(ids, oldest);
 }

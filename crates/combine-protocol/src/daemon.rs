@@ -24,7 +24,7 @@ use crate::space_management::SpaceManagementResult;
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
 use crate::threads::{PanelThreadDone, PanelThreadPush};
-use crate::tracker::{ItemSet, Tracker};
+use crate::tracker::{ItemSet, Questions, Tracker};
 
 /// The daemon's answer to `hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1186,6 +1186,7 @@ pub enum DaemonMessage {
     PanelThreadDone(PanelThreadDone),
     PanelThread(PanelThreadPush),
     Tracker(Tracker),
+    Questions(Questions),
     ItemSet(ItemSet),
     ImagePasted(ImagePasted),
     SubscriptionEnded(SubscriptionEnded),
@@ -1246,6 +1247,7 @@ impl DaemonMessage {
             Self::PanelThreadDone(_) => "panel_thread_done",
             Self::PanelThread(_) => "panel_thread",
             Self::Tracker(_) => "tracker",
+            Self::Questions(_) => "questions",
             Self::ItemSet(_) => "item_set",
             Self::ImagePasted(_) => "image_pasted",
             Self::SubscriptionEnded(_) => "subscription_ended",

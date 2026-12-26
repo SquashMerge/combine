@@ -34,7 +34,7 @@ use crate::space_management::{SpaceManagement, SpaceManagementResult};
 use crate::threads::{
     PanelThreadAction, PanelThreadDone, PanelThreadPush, SavePanelDraft, SendPanelRequest,
 };
-use crate::tracker::{ActOnItem, ItemSet, Tracker};
+use crate::tracker::{ActOnItem, ItemSet, Questions, Tracker};
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
@@ -418,6 +418,7 @@ impl sealed::Sealed for DaemonMessage {
                     "panel_thread_done" => Self::PanelThreadDone(parse::<PanelThreadDone>(text)?),
                     "panel_thread" => Self::PanelThread(parse::<PanelThreadPush>(text)?),
                     "tracker" => Self::Tracker(parse::<Tracker>(text)?),
+                    "questions" => Self::Questions(parse::<Questions>(text)?),
                     "item_set" => Self::ItemSet(parse::<ItemSet>(text)?),
                     "image_pasted" => Self::ImagePasted(parse::<ImagePasted>(text)?),
                     "terminal_removed" => Self::TerminalRemoved(parse::<TerminalRemoved>(text)?),

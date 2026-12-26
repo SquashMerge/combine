@@ -142,3 +142,28 @@ fn an_oversized_list_is_refused() {
     let refused = DaemonMessage::Tracker(tracker).encode();
     assert!(matches!(refused, Err(EncodeError::FrameTooLarge { .. })));
 }
+
+#[test]
+fn the_questions_round_trip() {
+    let json = r#"{"type":"questions","total":101,"questions":[{"space":"/work","panel":"plan","request":7,"title":null,"text":"Which?","asked_ms":3,"agent":{"terminal":"hc:t8","app":"codex","presence":"here"},"closed":true}]}"#;
+    let message = DaemonMessage::Questions(Questions {
+        total: 101,
+        questions: vec![Question {
+            space: "/work".into(),
+            panel: "plan".into(),
+            request: 7,
+            title: None,
+            text: "Which?".into(),
+            asked_ms: 3,
+            agent: Some(ItemOwner {
+                terminal: TermId("hc:t8".into()),
+                app: "codex".into(),
+                presence: OwnerPresence::Here,
+            }),
+            closed: true,
+        }],
+    });
+    assert_eq!(message.encode().unwrap(), control_frame(json));
+    assert_eq!(decode_daemon(json).unwrap(), message);
+    assert_eq!(message.type_name(), "questions");
+}

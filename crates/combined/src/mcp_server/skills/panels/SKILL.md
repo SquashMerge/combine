@@ -97,7 +97,7 @@ create_panel {"plugin": "combine@1/events", "params": {"topics": "agent.status a
 The user can write a request on a panel in the app. It reaches you as a prompt that starts with `[combine request]` and names the panel and the request numbers. Answer with `respond`, because the user reads the answer on the panel.
 
 - Say `start` when you begin, `progress` with a short text while you work, and `done` when you have finished, or `error` with the reason when you can't.
-- `reply` says something and keeps the request open. `needs-reply` asks the user one question about one request; the answer comes as a new prompt.
+- `reply` says something and keeps the request open. `needs-reply` asks the user one question about one request; the answer comes as a new prompt. The question is in the Tracker already: don't add an item for it with `tracker_add`.
 - The text is plain text of at most 8,192 bytes. One call can name 1 to 20 requests of one panel, and if one of them can't take it, nothing changes.
 - When the answer says a request is closed or its panel is gone, stop working on it. Leave a request that hasn't been sent to an agent alone.
 
