@@ -132,7 +132,9 @@ pub(super) struct LocalLane {
     /// The `get_file_base` requests git hasn't answered.
     pub(super) bases: BTreeMap<BaseTicket, BaseCall>,
     pub(super) next_base: u64,
-    /// How the last look at a file of each space failed.
+    /// The ones that wait for their space's settings.json to be read, in the order they came.
+    pub(super) unsettled_bases: Vec<BaseCall>,
+    /// How the last look at a file of each watched space failed.
     pub(super) base_failures: BTreeMap<SpaceId, ChangesError>,
     pub(super) done: mpsc::UnboundedSender<LocalDone>,
 }
@@ -151,6 +153,7 @@ impl LocalLane {
             next_read: 0,
             bases: BTreeMap::new(),
             next_base: 0,
+            unsettled_bases: Vec::new(),
             base_failures: BTreeMap::new(),
             done,
         }
@@ -256,7 +259,7 @@ impl Server {
             .jobs
             .asked_behind(self.scheduler.asked_read_waits());
 
-        self.drop_unwanted_bases();
+        self.sort_bases(now);
 
         let mut gave_back = false;
         while let Some(job) = self.local.jobs.next(now) {
@@ -327,7 +330,8 @@ impl Server {
     }
 
     pub(super) fn arm_local_changes(&mut self) {
-        match self.local.jobs.next_deadline() {
+        let jobs = self.local.jobs.next_deadline();
+        match jobs.into_iter().chain(self.unsettled_until()).min() {
             Some(due) => {
                 let wait = due.0.saturating_sub(self.clock.now().0);
                 self.local_timer

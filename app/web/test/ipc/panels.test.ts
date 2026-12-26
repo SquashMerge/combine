@@ -538,6 +538,31 @@ describe('createTauriPanelPort', () => {
         { status: 'fulfilled', value: { version: { type: 'absent' } } },
       ]);
     });
+
+    it('ends at once when its caller leaves, queued or asked, and the next one still waits for the host', async () => {
+      serve([]);
+      const port = createTauriPanelPort();
+      const [gone, queued] = [new AbortController(), new AbortController()];
+      const first = port.fetchFileBase(host, '/work', 'plan', null, gone.signal);
+      const second = port.fetchFileBase(host, '/work', 'notes', null, queued.signal);
+      await vi.waitFor(() => expect(asked()).toHaveLength(1));
+      queued.abort();
+      await expect(second).rejects.toMatchObject({ code: 'superseded' });
+      gone.abort();
+      await expect(first).rejects.toMatchObject({ code: 'superseded' });
+      await expect(port.fetchFileBase(host, '/work', 'plan', null, gone.signal)).rejects.toMatchObject({ code: 'superseded' });
+
+      const third = port.fetchFileBase(host, '/work', 'todo', null, never);
+      await new Promise((done) => setTimeout(done, 0));
+      expect(asked()).toHaveLength(1);
+      // The first text goes on, but nobody wants the rest of it.
+      reply('1', text('1a', 'old ', 4));
+      await vi.waitFor(() => expect(asked()).toHaveLength(2));
+      expect(asked()[1]).toMatchObject({ panel: 'todo', from: null });
+      await new Promise((done) => setTimeout(done, 0));
+      reply('2', { type: 'absent' });
+      await expect(third).resolves.toMatchObject({ version: { type: 'absent' } });
+    });
   });
 
   it('createAndPlace rejects with the daemon code of a refusal', async () => {
