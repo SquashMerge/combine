@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { PanelRequestError } from '../../src/model/panels';
@@ -133,6 +133,39 @@ describe('FilePicker typed path', () => {
 });
 
 describe('FilePicker keys', () => {
+  it('keeps_the_active_file_in_view', async () => {
+    const shown: (string | null)[] = [];
+    Element.prototype.scrollIntoView = function () {
+      shown.push(this.getAttribute('data-file-option'));
+    };
+    try {
+      await listed();
+      press('ArrowDown');
+      expect(shown).toEqual([screen.getByRole('option', { selected: true }).getAttribute('data-file-option')]);
+      screen.getByRole('listbox').scrollTop = 40;
+      type('md');
+      expect(screen.getByRole('listbox').scrollTop).toBe(0);
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
+  it('a_resting_pointer_takes_no_file_and_a_moving_one_does', async () => {
+    await listed();
+    const move = (at: number, movementY: number) => {
+      const event = createEvent.mouseMove(screen.getAllByRole('option')[at]!);
+      Object.defineProperties(event, { movementX: { value: 0 }, movementY: { value: movementY } });
+      fireEvent(screen.getAllByRole('option')[at]!, event);
+    };
+    const active = () => screen.getAllByRole('option').findIndex((option) => option.getAttribute('aria-selected') === 'true');
+    press('ArrowDown');
+    // The list scrolled under it.
+    move(0, 0);
+    expect(active()).toBe(1);
+    move(0, 1);
+    expect(active()).toBe(0);
+  });
+
   it('arrows_move_through_the_list_while_the_box_keeps_the_focus', async () => {
     const { port } = await listed();
     press('ArrowDown');

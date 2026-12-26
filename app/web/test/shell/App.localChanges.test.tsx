@@ -47,8 +47,7 @@ afterEach(() => {
 async function mount(panels: string[]) {
   const port = new MemoryPanelPort();
   const layouts = new MemoryLayoutPort();
-  let request = '0' as DecimalU64;
-  layouts.onWatch = (_host, _space, id) => { request = id; };
+  layouts.onWatch = (_host, _space, id) => { port.watchRequest = id; };
   render(<App port={new MemoryHostsPort(snapshot([host('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH, [
     terminal('term-1', 'codex', 'codex', 'running', agent('working')),
   ])], { id: 'herdr-core', instance: 'core-a' })]))}
@@ -57,7 +56,7 @@ async function mount(panels: string[]) {
   await waitFor(() => expect(layouts.calls.filter((call) => call.kind === 'watch')).toHaveLength(1));
   act(() => layouts.push(HOST_A, layoutOf(panels)));
   const list = (entries: PanelSummary[]) => act(() => port.emit({
-    kind: 'list', hostId: HOST_A, nativeSession: NATIVE, request,
+    kind: 'list', hostId: HOST_A, nativeSession: NATIVE, request: port.takeWatchRequest(),
     list: { space: PATH, panels: entries, closedPanels: [], skipped: [], error: null },
   }));
   const settings = (base?: ScalarValue) => act(() => port.emitSpacePlugins(HOST_A, {
@@ -340,9 +339,9 @@ describe('after a commit', () => {
   it('a new base with the same files is told apart too', async () => {
     const app = await mount([CHANGES_PANEL]);
     app.settings('HEAD');
+    await app.publish(changesAnnouncement('10', BEFORE), [edited]);
     app.push({ agent: null, hold: null, otherApp: null, requests: [],
       drafts: [{ id: '1' as DecimalU64, text: 'Why?', anchor, createdMs: 1, updatedMs: 1 }] });
-    await app.publish(changesAnnouncement('10', BEFORE), [edited]);
     await click(screen.getByRole('button', { name: 'Show requests' }));
     expect(listed('1').textContent).not.toContain('Outdated');
     await app.publish(changesAnnouncement('20', COMMITTED), [edited]);

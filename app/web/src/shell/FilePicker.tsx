@@ -69,6 +69,7 @@ export function FilePicker({ hostId, space, tile, opener: openerProp, port, onOp
   const id = useId();
   const dialog = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const opener = useRef<Element | null>(openerProp ?? null);
   const mounted = useRef(true);
@@ -209,6 +210,7 @@ export function FilePicker({ hostId, space, tile, opener: openerProp, port, onOp
           onChange={(event) => {
             setQuery(event.target.value);
             setIndex(0);
+            if (list.current !== null) list.current.scrollTop = 0;
             setFailure(null);
           }}
         />
@@ -225,7 +227,7 @@ export function FilePicker({ hostId, space, tile, opener: openerProp, port, onOp
         <p className="panel-picker-note file-picker-note" role="status">
           {note}
         </p>
-        <ul id={`${id}-list`} className="file-picker-list" role="listbox" aria-label="Files">
+        <ul ref={list} id={`${id}-list`} className="file-picker-list" role="listbox" aria-label="Files">
           {options.map((option, at) => (
             <li
               key={option.typed ? 'typed' : `file:${option.path}`}
@@ -234,7 +236,10 @@ export function FilePicker({ hostId, space, tile, opener: openerProp, port, onOp
               aria-selected={at === active}
               aria-disabled={opening}
               data-file-option={option.path}
-              onMouseMove={() => setIndex(at)}
+              // Rows that scroll under a resting pointer get an event too, with no movement.
+              onMouseMove={(event) => {
+                if (event.movementX !== 0 || event.movementY !== 0) setIndex(at);
+              }}
               // The press would take the focus out of the box.
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => void open(option)}

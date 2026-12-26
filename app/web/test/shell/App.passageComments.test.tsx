@@ -62,7 +62,7 @@ async function mount(first: Partial<Shown> = {}) {
     },
     async list(ids = ['doc', 'other', 'spare']) {
       act(() => daemon.emit({
-        kind: 'list', nativeSession: daemon.nativeSession, hostId: HOST_A, request: daemon.watchRequest,
+        kind: 'list', nativeSession: daemon.nativeSession, hostId: HOST_A, request: daemon.takeWatchRequest(),
         list: {
           space: PATH, closedPanels: [], skipped: [], error: null,
           panels: ids.map((id): PanelSummary => ({

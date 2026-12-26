@@ -1256,6 +1256,52 @@ describe('createXtermAdapter', () => {
       });
     }
 
+    it('a key pressed inside a split paint never gets the main screen\'s flags on the alternate one (#397)', async () => {
+      const h = make();
+      const stream = paint(1, 0);
+      for (let cut = 0; cut <= stream.length; cut += 1) {
+        await write(h.adapter, '\x1bc\x1b[>1u\x1b[?1049h');
+        await write(h.adapter, stream.slice(0, cut));
+        expect([cut, ctrlEnter(h)]).toEqual([cut, OFF]);
+        await write(h.adapter, stream.slice(cut));
+        expect([cut, ctrlEnter(h)]).toEqual([cut, OFF]);
+      }
+      // Nor on a first paint, where nothing says which screen the program is on.
+      const fresh = make();
+      await write(fresh.adapter, stream.slice(0, stream.indexOf('\x1b[?1049h')));
+      expect(ctrlEnter(fresh)).toBe(OFF);
+      h.adapter.dispose();
+      fresh.adapter.dispose();
+    });
+
+    it('typing goes on inside a paint, which ends the wait or runs into its limit (#397)', async () => {
+      const now = vi.spyOn(performance, 'now').mockReturnValue(1_000);
+      try {
+        const h = make();
+        const half = paint(1).replace('\x1b[?9001l', '');
+        await write(h.adapter, half);
+        h.inputs.length = 0;
+        for (const [, init] of KEYS) h.term().dispatchEvent(key(init));
+        expect(h.inputs).toEqual(LEGACY);
+        for (const end of ['\x1b[?9001l', '\x1b[?9001h']) {
+          await write(h.adapter, half);
+          expect(ctrlEnter(h)).toBe(OFF);
+          await write(h.adapter, end);
+          expect(ctrlEnter(h)).toBe(ON);
+        }
+        // Without an end, and with output that keeps coming.
+        await write(h.adapter, half);
+        for (const [time, sent] of [[1_499, OFF], [1_500, ON]] as const) {
+          now.mockReturnValue(time);
+          await write(h.adapter, 'more');
+          expect(ctrlEnter(h)).toBe(sent);
+        }
+        h.adapter.dispose();
+      } finally {
+        now.mockRestore();
+      }
+    });
+
     interface RawTerminal {
       write(data: string, done: () => void): void;
       buffer: { active: { getLine(y: number): { translateToString(trim: boolean): string } } };
