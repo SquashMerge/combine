@@ -222,6 +222,16 @@ describe('380, 19 and A4: a newer text', () => {
     }
   });
 
+  it('finds an edited last block however much came before it', async () => {
+    const last = 'one two three four five six seven eight nine ten';
+    const fresh = Array.from({ length: 60 }, (_, i) => `new ${i}`);
+    const { root, keys } = await drawn(['a', ...fresh, last.replace('five', '5')].join('\n\n'));
+    const changes = new TextChanges();
+    changes.against((await drawn(`a\n\n${last}`)).root);
+    changes.lay(root, keys);
+    expect(sketch(changes, []).at(-1)).toBe('* p one two three four [-five -]5 six seven eight nine ten');
+  });
+
   it('goes on marking what the document\'s steps ran out for, once an earlier block needs none', async () => {
     const half = Math.sqrt(BLOCK_STEPS);
     const words = (word: string) => Array.from({ length: half }, (_, i) => `${word}${i}`).join(' ');
