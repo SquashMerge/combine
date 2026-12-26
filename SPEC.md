@@ -1,4 +1,4 @@
-# Combine — Spec (rev 188)
+# Combine — Spec (rev 189)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev TBD (#380: what changed in a project file):**
+**Changes from rev 188 (#380: what changed in a project file):**
 
 - **Changes** in the bar of a tile that shows a project file marks in its text what changed since the commit Local changes compares with: new words tinted, old ones struck through before them, blocks that are gone back in their place (View panel host, Changes in a file panel; Renderer contract, What changed since an older text). A line above says what it is compared with, changes that, and goes from change to change.
 - **The document's text doesn't change.** Comments, find, copying and the reading position work as without the marks.

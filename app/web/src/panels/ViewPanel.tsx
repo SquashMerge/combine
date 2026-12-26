@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { HostId } from '../model/ids';
 import type { PanelEntry, SettingsListing } from '../model/panels';
@@ -140,7 +141,8 @@ export function ViewPanel({
             if (outcome.ok && root !== null) {
               await diagrams.current?.prepare(root, outcome.lines ?? [], (block) => reader.current?.same(block, path) ?? null, isWanted);
             }
-            dispatch({ kind: 'rendered', token, outcome });
+            // In one go with its drawing: a comment measured in between would look for words in texts that were cut.
+            flushSync(() => dispatch({ kind: 'rendered', token, outcome }));
           });
           return;
         }
@@ -222,8 +224,9 @@ export function ViewPanel({
     base: known ? String(settings.values.get(CHANGES_BASE_SETTING) ?? '') : null,
   });
   const before = base.on && base.found?.version.type === 'text' ? base.found.version.text : null;
-  // Before the panel's own effect, so that another file is never compared with this one's old text.
-  useEffect(() => {
+  // Before the panel's own effect, so that another file is never compared with this one's old text. In a
+  // layout effect, and at once below, as the marks cut the texts that the drawing has.
+  useLayoutEffect(() => {
     let wanted = true;
     const mark = (root: Element | null, problem: string | null = null) => {
       if (!wanted) return;
@@ -235,10 +238,10 @@ export function ViewPanel({
     if (before === null) mark(null);
     else {
       void live.current.render('markdown', before, MAX_FILE_BYTES)
-        .then((outcome) => {
+        .then((outcome) => flushSync(() => {
           if (outcome.ok) mark(outcome.fragment.firstElementChild);
           else mark(null, outcome.error.message);
-        });
+        }));
     }
     return () => { wanted = false; };
   }, [before, hostId, space, panelId, countMarks]);
