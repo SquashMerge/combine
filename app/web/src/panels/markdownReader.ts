@@ -75,7 +75,7 @@ function keyOf(block: Element): string {
 /** What a block says, without its nested items, its task box and its figure: what tells an edit from another block. */
 function textOf(block: Element): string {
   if (block.nodeName !== 'LI') return wordsOf(block);
-  const parts = [...block.childNodes].filter((node) => !isList(node)).flatMap((node) =>
+  const parts = [...block.childNodes].filter((node) => !isList(node) && !isBeside(node)).flatMap((node) =>
     node.nodeName === 'P' ? [...node.childNodes] : [node]);
   return parts.filter((node) => !isBeside(node) && !(node instanceof Element && node.classList.contains('combine-task')))
     .map(wordsOf).join('').trim();

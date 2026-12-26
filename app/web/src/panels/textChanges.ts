@@ -4,9 +4,10 @@
  * the document stays its file's own: its text, its blocks and their lines are the same with the marks.
  */
 import { type Counted, counted, EDITED, likeness, matchBlocks, sharedWords } from '../model/blockDiff';
+import { digest } from '../model/passage';
 import { differing } from '../model/sequences';
 import { OPEN_URL_ATTRIBUTE } from '../renderers/links';
-import { boxOf as pageBoxOf, CHANGE_NOTE_CLASS, childrenOf, coverOf, isBeside, REMOVED_CLASS, wordsOf } from './figure';
+import { boxOf as pageBoxOf, CHANGE_NOTE_CLASS, childrenOf, coverOf, isBeside, isMermaid, REMOVED_CLASS, wordsOf } from './figure';
 import { isBlock } from './findInText';
 import { tint } from './highlights';
 import { CHANGED_CLASS } from './markdownReader';
@@ -17,6 +18,8 @@ export const BLOCK_STEPS = 1_000_000;
 export const DOCUMENT_STEPS = 5_000_000;
 /** The most changed blocks that are marked. */
 export const MAX_CHANGED = 1_000;
+/** The most lists and quotes in each other that are looked into. One further in is shown whole, old and new. */
+export const MAX_NESTED = 10;
 
 /** What is less alike than this has one text struck out and then the other, not word by word. */
 const WORD_BY_WORD = 0.4;
@@ -32,6 +35,7 @@ const EDIT = 'combine-edit';
 const FORMAT = 'combine-edit--format';
 const BOX = 'combine-task--edit';
 const TASK = 'combine-task';
+const TICKED = 'combine-task--done';
 type Look = typeof NEW | typeof EDIT | typeof FORMAT;
 
 /** What is marked in the document. */
@@ -83,38 +87,40 @@ interface Done {
 const NOTHING: MarkedChanges = { blocks: [], tooMany: false };
 
 const isTask = (node: Node): node is Element => node instanceof Element && node.classList.contains(TASK);
-const boxOf = (item: Element): Element | null =>
-  item.querySelector(`:scope > .${TASK}, :scope > p:first-child > .${TASK}`);
 
 const TEXTS = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 /** Only blocks of one family can be the same block, edited. */
 const familyOf = ({ nodeName }: Element): string =>
   (TEXTS.has(nodeName) ? 'text' : nodeName === 'OL' ? 'UL' : nodeName);
 
-/** The text nodes of a leaf. */
-function textsOf({ block }: Leaf): Text[] {
-  const found: Text[] = [];
+/**
+ * The text nodes of a leaf, in the runs that the blocks in it part them into: an item can go on after its
+ * code. The line break beside a block is no run.
+ */
+function runsOf({ block }: Leaf): Text[][] {
+  let run: Text[] = [];
+  const runs = [run];
   const visit = (parent: Node): void => {
     for (let node = parent.firstChild; node !== null; node = node.nextSibling) {
-      if (node.nodeType === Node.TEXT_NODE) found.push(node as Text);
-      else if (!isBeside(node) && !isBlock(node) && !isTask(node)) visit(node);
+      if (node.nodeType === Node.TEXT_NODE) run.push(node as Text);
+      else if (isBeside(node) || isTask(node)) continue;
+      else if (isBlock(node)) runs.push(run = []);
+      else visit(node);
     }
   };
   visit(block);
-  return found;
+  return runs.length === 1 ? runs : runs.filter((texts) => texts.some(({ data }) => /\S/.test(data)));
 }
-const plainOf = (leaf: Leaf): string => textsOf(leaf).map((text) => text.data).join('');
+const textIn = (run: readonly Text[]): string => run.map(({ data }) => data).join('');
+const plainOf = (leaf: Leaf): string => runsOf(leaf).map(textIn).join('');
 
 /**
  * What tells a block from another: its markup, without what the panel adds to it, how its lines are
  * wrapped in the file, whether its list is spaced, and the colours of its code, which run out in a long document.
  */
-function writeKey(node: Node): string {
-  if (node.nodeType === Node.TEXT_NODE) return (node as Text).data.replace(/\s+/g, ' ');
-  if (!(node instanceof Element) || isBeside(node)) return '';
+function writeKey(node: Element): string {
   if (node.nodeName === 'PRE') return `\0PRE\x01${node.querySelector('code')?.className ?? ''}\x02${wordsOf(node)}\0`;
-  const parts = [...node.childNodes].map(writeKey);
-  if (node.nodeName === 'P' && node.parentElement?.nodeName === 'LI') return parts.join('');
+  const parts = partsOf([...node.childNodes]);
   const attributes = [...node.attributes].flatMap(({ name, value }) => {
     // The sanitizer lets no other through, so the others are the panel's.
     if (name.startsWith('data-') && name !== OPEN_URL_ATTRIBUTE) return [];
@@ -123,6 +129,31 @@ function writeKey(node: Node): string {
   });
   const inside = node.nodeName === 'LI' ? parts.map((part) => part.trim()).filter((part) => part !== '').join('\n') : parts.join('');
   return `\0${[node.nodeName, ...attributes].join('\x01')}\x02${inside}\0`;
+}
+
+/**
+ * The markup of what is in a block: each block in it, and each run of text between two of them. A block
+ * is in it by the digest of its own markup, so that one deep in others isn't written once for each.
+ */
+function partsOf(nodes: readonly Node[]): string[] {
+  const parts: string[] = [];
+  let run = '';
+  // Its texts can be cut by words that are gone, and the white space at a cut is one all the same.
+  const end = (): void => {
+    parts.push(run.replace(/\s+/g, ' '));
+    run = '';
+  };
+  for (const node of nodes) {
+    if (node.nodeType === Node.TEXT_NODE) run += (node as Text).data;
+    else if (!(node instanceof Element) || isBeside(node)) continue;
+    else if (!isBlock(node)) run += writeKey(node);
+    else {
+      end();
+      parts.push(...(node.nodeName === 'P' && node.parentElement?.nodeName === 'LI' ? partsOf([...node.childNodes]) : [digest(keyOf(node))]));
+    }
+  }
+  end();
+  return parts;
 }
 
 /** Remembers what `read` says of a block. The document's blocks never change: a newer text has new ones. */
@@ -143,14 +174,16 @@ function leadOf(item: Element): Element {
   return first?.nodeName === 'P' && plainOf({ block: item, code: false }).trim() === '' ? first : item;
 }
 /** The markup of that text. */
-const leadKeyOf = once((item) => [...leadOf(item).childNodes].filter((node) => !isBlock(node) && !isTask(node))
-  .map(writeKey).join('').trim());
+const leadKeyOf = once((item) => partsOf([...leadOf(item).childNodes].filter((node) => !isBlock(node) && !isTask(node))).join('').trim());
+/** The box of a task. */
+const boxOf = (item: Element): Element | null => childrenOf(leadOf(item)).find(isTask) ?? null;
+const isTicked = (box: Element | null): boolean => box?.classList.contains(TICKED) === true;
 
 /** What a block is known by: an item by its own text. */
 const wordsIn = once((block): Counted =>
   counted((block.nodeName === 'LI' ? plainOf({ block: leadOf(block), code: false }) : wordsOf(block)).replace(/\s+/g, ' ').trim()));
 const firstCell = once((row) => wordsOf(row.firstElementChild ?? row).trim());
-const headOf = once((table) => wordsOf(table.querySelector('tr') ?? table));
+const headOf = once((table) => wordsOf(table.querySelector('tr') ?? table).trim());
 const LISTS = new Set(['UL', 'OL', 'BLOCKQUOTE', 'TABLE']);
 
 /** How likely one block is the other, edited: from 0 to 1, and only above `EDITED`. */
@@ -158,7 +191,7 @@ function sameness(old: Element, now: Element): number {
   if (familyOf(old) !== familyOf(now)) return 0;
   // However little else of a row is the same, or of a table.
   if (now.nodeName === 'TR' && firstCell(old) !== '' && firstCell(old) === firstCell(now)) return 1;
-  if (now.nodeName === 'TABLE' && headOf(old) === headOf(now)) return 1;
+  if (now.nodeName === 'TABLE' && headOf(old) !== '' && headOf(old) === headOf(now)) return 1;
   const [a, b] = [wordsIn(old), wordsIn(now)];
   if (a.text === b.text) return 1;
   const [few, many] = [Math.min(a.words, b.words), Math.max(a.words, b.words)];
@@ -217,8 +250,17 @@ class TooMany extends Error {}
 class Comparison {
   steps = 0;
   cut = false;
+  /** How many blocks are marked by now. */
+  marked = 0;
+  private nested = 0;
 
-  constructor(private left: number) {}
+  /** For so many steps, and so many marked blocks. */
+  constructor(private left: number, private readonly room: number) {}
+
+  private mark(block: Element, look: Look): Work {
+    this.marked += 1;
+    return { do: 'mark', block, look };
+  }
 
   /** The blocks of one parent, `null` for the document's own, by their keys. */
   blocks(
@@ -227,16 +269,17 @@ class Comparison {
   ): Work[] {
     const work: Work[] = [];
     let [o, n] = [0, 0];
-    let differ = 0;
     const upTo = (oldEnd: number, nowEnd: number): void => {
-      for (; o < oldEnd; o += 1) work.push({ do: 'remove', block: old[o]!, from, before: now[n] ?? null });
-      for (; n < nowEnd; n += 1) work.push({ do: 'mark', block: now[n]!, look: NEW });
+      for (; o < oldEnd; o += 1) {
+        this.marked += 1;
+        work.push({ do: 'remove', block: old[o]!, from, before: now[n] ?? null });
+      }
+      for (; n < nowEnd; n += 1) work.push(this.mark(now[n]!, NEW));
     };
     const gap = (oldEnd: number, nowEnd: number): void => {
       if (o === oldEnd && n === nowEnd) return;
       // Each of them has a mark, or something in it has.
-      differ += Math.max(oldEnd - o, nowEnd - n);
-      if (differ > MAX_CHANGED) throw new TooMany();
+      if (this.marked + Math.max(oldEnd - o, nowEnd - n) > this.room) throw new TooMany();
       const [firstOld, firstNow] = [o, n];
       for (const [i, j] of pairUp(old.slice(o, oldEnd), now.slice(n, nowEnd))) {
         const [was, is] = [firstOld + i, firstNow + j];
@@ -261,8 +304,11 @@ class Comparison {
 
   /** One block edited into another, or `null` when it is to be shown whole, old and new. */
   pair(old: Element, now: Element): Work[] | null {
+    const { marked } = this;
     const work = this.within(old, now);
-    return work?.length === 0 ? [{ do: 'mark', block: now, look: FORMAT }] : work;
+    // What was marked in it isn't, now that it is shown whole.
+    if (work === null) this.marked = marked;
+    return work?.length === 0 ? [this.mark(now, FORMAT)] : work;
   }
 
   private inside(old: readonly Element[], now: readonly Element[], from: Element): Work[] {
@@ -273,8 +319,13 @@ class Comparison {
     switch (now.nodeName) {
       case 'UL':
       case 'OL':
-      case 'BLOCKQUOTE':
-        return this.inside(childrenOf(old), childrenOf(now), now);
+      case 'BLOCKQUOTE': {
+        if (this.nested === MAX_NESTED) return null;
+        this.nested += 1;
+        const work = this.inside(childrenOf(old), childrenOf(now), now);
+        this.nested -= 1;
+        return work;
+      }
       case 'TABLE':
         return this.table(old, now);
       case 'TR':
@@ -284,12 +335,13 @@ class Comparison {
       case 'PRE': {
         const words = this.words({ block: old, code: true }, { block: now, code: true });
         if (words === null || words.length === 0) return words;
-        const drawn = now.querySelector('code')?.classList.contains('language-mermaid') === true;
-        return [{ do: 'mark', block: now, look: EDIT }, ...words, ...(drawn ? [{ do: 'diagram' as const, pre: now }] : [])];
+        const code = now.querySelector('code');
+        const drawn = code !== null && isMermaid(code);
+        return [this.mark(now, EDIT), ...words, ...(drawn ? [{ do: 'diagram' as const, pre: now }] : [])];
       }
       default: {
         const words = this.words({ block: old, code: false }, { block: now, code: false });
-        return words === null || words.length === 0 ? words : [{ do: 'mark', block: now, look: EDIT }, ...words];
+        return words === null || words.length === 0 ? words : [this.mark(now, EDIT), ...words];
       }
     }
   }
@@ -319,7 +371,7 @@ class Comparison {
       if (found === null) return null;
       words.push(...found);
     }
-    return words.length === 0 ? [] : [{ do: 'mark', block: now, look: EDIT }, ...words];
+    return words.length === 0 ? [] : [this.mark(now, EDIT), ...words];
   }
 
   private item(old: Element, now: Element): Work[] | null {
@@ -327,10 +379,10 @@ class Comparison {
     const words = this.words({ block: oldLead, code: false }, { block: lead, code: false });
     if (words === null) return null;
     const [oldBox, box] = [boxOf(old), boxOf(now)];
-    if (box !== null && box.className !== oldBox?.className) words.push({ do: 'box', box });
+    if (box !== null && (oldBox === null || isTicked(box) !== isTicked(oldBox))) words.push({ do: 'box', box });
     const others = (item: Element, without: Element) => childrenOf(item).filter((child) => isBlock(child) && child !== without);
-    const own: Work[] = words.length > 0 ? [{ do: 'mark', block: now, look: EDIT }, ...words]
-      : leadKeyOf(old) !== leadKeyOf(now) || (oldBox === null) !== (box === null) ? [{ do: 'mark', block: now, look: FORMAT }] : [];
+    const own: Work[] = words.length > 0 ? [this.mark(now, EDIT), ...words]
+      : leadKeyOf(old) !== leadKeyOf(now) || (oldBox === null) !== (box === null) ? [this.mark(now, FORMAT)] : [];
     return [...own, ...this.inside(others(old, oldLead), others(now, lead), now)];
   }
 
@@ -339,7 +391,8 @@ class Comparison {
     const [was, is] = [plainOf(old), plainOf(now)];
     if (was === is) return [];
     const split = now.code ? LINE : TOKEN;
-    const [a, b] = [was.match(split) ?? [], is.match(split) ?? []] as [string[], string[]];
+    // Each run on its own: the line break after a block goes with no word before it.
+    const [a, b] = [old, now].map((leaf) => runsOf(leaf).flatMap((run) => textIn(run).match(split) ?? [])) as [string[], string[]];
     const [oldKeys, keys] = now.code ? [a, b] : [a, b].map((parts) => parts.map((part) => part.trimEnd())) as [string[], string[]];
     const differs = differing(oldKeys, keys, Math.min(BLOCK_STEPS, this.left));
     if (differs === null) {
@@ -376,20 +429,30 @@ class Comparison {
   }
 }
 
+/** Where each of some texts starts when they are one. */
+function startsOf(texts: readonly { length: number }[]): number[] {
+  let length = 0;
+  return texts.map((text) => (length += text.length) - text.length);
+}
+
 /** Finds places in a leaf's text among its text nodes. */
 class Places {
   readonly texts: readonly Text[];
-  private readonly starts: number[] = [];
-  readonly length: number;
+  private readonly starts: readonly number[];
+  /** Where each run of it starts. */
+  private readonly runs: readonly number[];
 
   constructor(leaf: Leaf) {
-    this.texts = textsOf(leaf);
-    let length = 0;
-    for (const text of this.texts) {
-      this.starts.push(length);
-      length += text.length;
-    }
-    this.length = length;
+    const runs = runsOf(leaf);
+    this.texts = runs.flat();
+    this.starts = startsOf(this.texts);
+    this.runs = startsOf(runs.map(textIn));
+  }
+
+  /** What is from `start` up to `end`, cut where a block is in between. */
+  within(start: number, end: number): (readonly [start: number, end: number])[] {
+    const cuts = [start, ...this.runs.filter((at) => at > start && at < end), end];
+    return cuts.slice(1).map((to, i) => [cuts[i]!, to]);
   }
 
   /** The node with the character before `at`, or with `after` the one with the character at it, and where in it. */
@@ -453,9 +516,11 @@ export class TextChanges {
   /** Where the first change in a marked block is: its first new or old words, else all of it. */
   placeOf(block: Element): Element | AbstractRange {
     if (!block.classList.contains(EDIT)) return block;
-    const piece = block.querySelector(`del.${REMOVED_CLASS}`);
+    // Not those of an item in it, which has a mark of its own.
+    const own = (node: Node) => (node instanceof Element ? node : node.parentElement)!.closest(`.${EDIT}`) === block;
+    const piece = [...block.querySelectorAll(`del.${REMOVED_CLASS}`)].find(own) ?? null;
     for (const { ranges } of this.done.values()) {
-      const range = ranges.find((one) => block.contains(one.startContainer));
+      const range = ranges.find((one) => own(one.startContainer));
       if (range === undefined) continue;
       const first = piece === null || (piece.compareDocumentPosition(range.startContainer) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
       return first ? range : piece;
@@ -538,32 +603,32 @@ export class TextChanges {
     );
     const fresh = new Map<Element, Done & { work: Work[] }>();
     let left = DOCUMENT_STEPS;
-    let count = 0;
+    const all = new Comparison(DOCUMENT_STEPS, MAX_CHANGED);
     const add = (block: Element, was: Element | null, work: Work[], steps: number, cut: boolean): void => {
-      const marks = work.filter((one) => one.do === 'mark' || one.do === 'remove').length;
-      count += marks;
       fresh.set(block, { old: was, work, steps, cut, marked: [], boxes: [], pieces: [], added: [], ranges: [] });
     };
-    const top = new Comparison(DOCUMENT_STEPS).blocks(old.blocks, blocks, root, matches, (was, is) => {
+    const top = all.blocks(old.blocks, blocks, root, matches, (was, is) => {
       const before = this.done.get(is);
       if (before?.old === was && !before.cut && before.steps <= left) {
         kept.add(is);
-        count += before.marked.length;
+        all.marked += before.marked.length;
         left -= before.steps;
         return [];
       }
-      const comparison = new Comparison(left);
+      const comparison = new Comparison(left, MAX_CHANGED - all.marked);
       const work = comparison.pair(was, is);
       left -= comparison.steps;
-      if (work !== null) add(is, was, work, comparison.steps, comparison.cut);
-      return work === null ? null : [];
+      if (work === null) return null;
+      all.marked += comparison.marked;
+      add(is, was, work, comparison.steps, comparison.cut);
+      return [];
     });
     const removed: { block: Element; before: Element | null }[] = [];
     for (const one of top) {
       if (one.do === 'remove') removed.push(one);
       else if (one.do === 'mark') add(one.block, null, [one], 0, false);
     }
-    if (count + removed.length > MAX_CHANGED) throw new TooMany();
+    if (all.marked > MAX_CHANGED) throw new TooMany();
     return { kept, fresh, removed };
   }
 
@@ -636,15 +701,22 @@ function putWords(old: Leaf, now: Leaf, edits: readonly Edit[]): Element[] {
   const pieces: Element[] = [];
   for (const { at, start, end } of [...edits].reverse()) {
     if (start === end) continue;
-    const piece = asRemoved(document.createElement('del'));
-    const words = copyWords(oldPlaces, old.block, start, end);
-    if (now.code) piece.textContent = (words.textContent ?? '').replace(/\n$/, '');
-    else piece.append(words);
-    pieces.push(piece);
+    const piece = document.createDocumentFragment();
+    // Never the block that parts two texts, which is compared on its own.
+    for (const part of oldPlaces.within(start, end)) {
+      const gone = asRemoved(document.createElement('del'));
+      const words = copyWords(oldPlaces, old.block, ...part);
+      if (now.code) gone.textContent = (words.textContent ?? '').replace(/\n$/, '');
+      else gone.append(words);
+      piece.append(gone);
+      pieces.push(gone);
+    }
     const place = places.at(at);
     if (place === null) {
       // It had words and has none now.
-      (now.code ? now.block.querySelector('code') ?? now.block : now.block).prepend(piece);
+      const box = now.code ? null : childrenOf(now.block).find(isTask);
+      if (box === undefined || box === null) (now.code ? now.block.querySelector('code') ?? now.block : now.block).prepend(piece);
+      else box.after(piece);
       continue;
     }
     const [node, offset] = place;
@@ -653,8 +725,12 @@ function putWords(old: Leaf, now: Leaf, edits: readonly Edit[]): Element[] {
       let first: ChildNode = node;
       while (!now.code && first.parentElement !== now.block && first.previousSibling === null) first = first.parentElement!;
       first.before(piece);
-    } else if (offset === node.length) node.after(piece);
-    else node.splitText(offset).before(piece);
+    } else if (offset === node.length) {
+      // After the markup of the words before, not in it.
+      let last: ChildNode = node;
+      while (!now.code && last.parentElement !== now.block && last.nextSibling === null) last = last.parentElement!;
+      last.after(piece);
+    } else node.splitText(offset).before(piece);
   }
   return pieces;
 }
@@ -663,8 +739,8 @@ function putWords(old: Leaf, now: Leaf, edits: readonly Edit[]): Element[] {
 function rangesOf(leaf: Leaf, edits: readonly Edit[]): AbstractRange[] {
   const places = new Places(leaf);
   const text = places.texts.map((node) => node.data).join('');
-  return edits.flatMap(({ at, added }) => {
-    const size = text.slice(at, at + added).trimEnd().length;
+  return edits.flatMap(({ at, added }) => places.within(at, at + added)).flatMap(([at, end]) => {
+    const size = text.slice(at, end).trimEnd().length;
     if (size === 0) return [];
     const [[startContainer, startOffset], [endContainer, endOffset]] = [places.at(at, true)!, places.at(at + size)!];
     // A range that follows the document's changes would make each of them slower.

@@ -82,6 +82,8 @@ export function ViewPanel({
   /** What the document is compared with, what it was drawn from, and what came of it. */
   const compared = useRef<{ of: string; problem: string | null } | null>(null);
   const source = useRef('');
+  /** What the newest render was started with. It may never be shown. */
+  const rendering = useRef('');
   const [marks, setMarks] = useState<ShownMarks | null>(null);
   /** The fetch whose answer the panel still wants. */
   const wanted = useRef<{ token: number; abort: () => void } | null>(null);
@@ -130,7 +132,7 @@ export function ViewPanel({
         case 'render': {
           const { token } = effect;
           const { path } = current.current;
-          source.current = effect.source;
+          rendering.current = effect.source;
           const isWanted = () => current.current.rendering?.token === token;
           void (
             path === null
@@ -174,6 +176,7 @@ export function ViewPanel({
             diagrams.current?.lay(root, lines);
             changes.current?.lay(root, keys);
           });
+          source.current = rendering.current;
           const drawn = content.current?.firstElementChild ?? null;
           if (drawn?.classList.contains('combine-markdown') !== true) changes.current?.forget();
           const { path, drawn: revision } = current.current;

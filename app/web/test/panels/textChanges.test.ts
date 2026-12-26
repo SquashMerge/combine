@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CHANGE_NOTE_CLASS, REMOVED_CLASS } from '../../src/panels/figure';
 import { tint } from '../../src/panels/highlights';
-import { BLOCK_STEPS, DOCUMENT_STEPS, MAX_CHANGED, TextChanges } from '../../src/panels/textChanges';
+import { BLOCK_STEPS, DOCUMENT_STEPS, MAX_CHANGED, MAX_NESTED, TextChanges } from '../../src/panels/textChanges';
 import { putFigure } from '../support/figure';
-import { drawn, sketch, textOf } from '../support/textChanges';
+import { parseRules, read, srcRoot } from '../support/css';
+import { randomMarkdown } from '../support/randomMarkdown';
+import { drawn, oldWords, sketch, textOf } from '../support/textChanges';
 
 vi.mock('../../src/panels/highlights', () => ({ tint: vi.fn() }));
 
@@ -66,6 +68,14 @@ describe('380, 11: what changed is marked', () => {
     ['a task in a spaced list', '- [ ] write it\n\n- [ ] test it', '- [x] write it\n\n- [ ] test it', ['* li <\u2611> write it']],
     ['an item that is a task now', '- write it', '- [ ] write it', ['* li <\u2610> write it']],
     ['an item with words for the first time', '-\n- b', '- hello there\n- b', ['- li', '+ li hello there']],
+    ['a loose item with markup, spaced now', '- one **two** three\n- b', '- one **two** three\n\n- b', []],
+    // The line break before the block is the text's, but for code.
+    ...([['  - Nested one', '\u23ce'], ['  > Quoted', '\u23ce'], ['  ```\n  code\n  ```', '']] as const).flatMap(([inside, end]): [string, string, string, string[]][] => [
+      [`the last words of an item before ${inside.trim().slice(0, 3)}`, `- It stays here for long\n${inside}`, `- It stays here for now\n${inside}`, [`* li It stays here for [-long${end}-]{+now+}`]],
+      [`the last words that went before ${inside.trim().slice(0, 3)}`, `- It stays here. No more\n${inside}`, `- It stays here.\n${inside}`, [end === '' ? '* li It stays here.[- No more-]' : `* li It stays here.${end}[-No more${end}-]`]],
+    ]),
+    ['words on both sides of the code in an item', '- one two three old\n  ```\n  code\n  ```\n  gone four five six', '- one two three\n  ```\n  code\n  ```\n  four five six',
+      ['* li one two three[- old-]⏎[-gone -]four five six']],
     ['a quoted block', '> One.\n>\n> Two is here.', '> One.\n>\n> Two was here.', ['* p Two [-is -]{+was+} here.']],
     ['rows', '| k | v |\n|---|---|\n| a | one two three |\n| b | x |', '| k | v |\n|---|---|\n| a | nothing of it |\n| c | y z |',
       ['* tr a⏎[-one two three-]{+nothing of it+}', '- tr b⏎x', '+ tr c⏎y z']],
@@ -108,6 +118,52 @@ describe('380, 11: what changed is marked', () => {
     const { root } = await compare('Old words are in this line.', '**New** words are in this line.');
     expect(root.querySelector('p')!.firstElementChild!.nodeName).toBe('DEL');
     expect(root.querySelector('strong')!.textContent).toBe('New');
+  });
+
+  it('puts old words of an item beside its text, and never a block into them', async () => {
+    const item = async (old: string, now: string) => (await compare(old, now)).root.querySelector('li')!.innerHTML.replace(/ aria-description="Removed"/g, '').replace(/\s*\n\s*/g, '');
+    const del = (words: string) => `<del class="combine-removed">${words}</del>`;
+    expect(await item('- It stays here. No more\n  - Nested', '- It stays here.\n  - Nested')).toBe(`It stays here.${del('No more')}<ul><li>Nested</li></ul>`);
+    const code = '\n  ```\n  code\n  ```\n  ';
+    expect(await item(`- one two three old${code}gone four five six`, `- one two three${code}four five six`))
+      .toBe(`one two three${del(' old')}<pre><code>code</code></pre>${del('gone ')}four five six`);
+    // The code is gone too, and its place with it.
+    expect(await item(`- one two three old${code}gone four five six`, '- one two three four five six'))
+      .toBe(`one two three ${del('old')}${del('gone ')}four five six<pre class="combine-removed"><code>code</code></pre>`);
+  });
+
+  it('puts old words after the link or the code before them, not in it', async () => {
+    const { root } = await compare('Read [Hello](https://a.example/x), all of `this`; now', 'Read [Hello](https://a.example/x)! all of `this`. now');
+    expect([...root.querySelectorAll('del')].map((piece) => [piece.textContent, piece.parentElement!.nodeName])).toEqual([[', ', 'P'], ['; ', 'P']]);
+  });
+
+  it('tints no code between two texts that are new', async () => {
+    const item = (one: string, two: string) => `- a b c d e ${one.repeat(20)}\n  \`\`\`\n  code\n  \`\`\`\n  f g h i j ${two.repeat(20)}`;
+    const { root } = await compare(item('x', 'y'), item('v', 'w'));
+    expect(root.querySelectorAll('li > del')).toHaveLength(2);
+    expect(tinted()).toHaveLength(2);
+    const pre = root.querySelector('pre')!;
+    const across = tinted().filter(({ startContainer, endContainer }) => (startContainer.compareDocumentPosition(pre) & 4) !== 0 && (pre.compareDocumentPosition(endContainer) & 4) !== 0);
+    expect(across).toEqual([]);
+  });
+
+  it('goes to an item’s own first change, not to one in it', async () => {
+    const { root, changes } = await compare('- [ ] outer\n  - inner one here', '- [x] outer\n  - inner uno here');
+    const [outer, inner] = [...root.querySelectorAll('li')];
+    expect(changes.placeOf(outer!)).toBe(outer);
+    expect((changes.placeOf(inner!) as Element).textContent).toBe('one ');
+  });
+
+  it('is not misled by two tables with empty heads', async () => {
+    const table = (cell: string) => `| | |\n|---|---|\n| ${cell} | x${cell} |`;
+    expect(await marksOf(table('alpha'), table('omega'))).toEqual(['- table alpha⏎xalpha', '+ table omega⏎xomega']);
+  });
+
+  it('has no tint of find or a comment on what is gone, whatever is in it', () => {
+    const rules = parseRules(read(`${srcRoot}/panels/textChanges.css`)).map(({ selector }) => selector).join(',').replace(/\s+/g, ' ');
+    for (const name of ['find', 'find-current', 'comment', 'comment-picked']) {
+      expect(rules).toContain(`:is(.combine-removed, .combine-removed *, .combine-change-note)::highlight(combine-${name})`);
+    }
   });
 
   it('never cuts a character in two', async () => {
@@ -160,8 +216,8 @@ describe('380, 13: what is there twice', () => {
 describe('380, 16: a diagram', () => {
   const flow = (label: string) => `\`\`\`mermaid\nflowchart TD\n  A --> B\n  B --> C[${label}]\n\`\`\``;
 
-  it.each(['code', 'drawn', 'failed', 'source'] as const)('that changed, %s', async (state) => {
-    const [old, now] = [await drawn(flow('One')), await drawn(flow('Two'))];
+  it.each([['code'], ['drawn'], ['failed'], ['source'], ['drawn', 'Mermaid']] as const)('that changed, %s %s', async (state, name: string = 'mermaid') => {
+    const [old, now] = [await drawn(flow('One').replace('mermaid', name)), await drawn(flow('Two').replace('mermaid', name))];
     document.body.append(now.root);
     const pre = now.root.querySelector('pre')!;
     putFigure(pre, state);
@@ -222,6 +278,16 @@ describe('380, 19 and A4: a newer text', () => {
     }
   });
 
+  it('is not misled by the marks it made before: a ticked box', async () => {
+    const now = await drawn('- [x] Fix the bug\n- [ ] one two');
+    const changes = new TextChanges();
+    changes.lay(now.root, now.keys);
+    changes.against((await drawn('- [ ] Fix the bug\n- [ ] one two')).root);
+    expect(sketch(changes, tinted())).toEqual(['* li <\u2611> Fix the bug']);
+    changes.against((await drawn('- [x] Fix the old bug\n- [ ] one two')).root);
+    expect(sketch(changes, tinted())).toEqual(['* li \u2611\ufe0e Fix the [-old -]bug']);
+  });
+
   it('finds an edited last block however much came before it', async () => {
     const last = 'one two three four five six seven eight nine ten';
     const fresh = Array.from({ length: 60 }, (_, i) => `new ${i}`);
@@ -261,6 +327,40 @@ describe('380, 19 and A4: a newer text', () => {
   });
 });
 
+describe('380: any two texts', () => {
+  it('have the marks of a fresh comparison whatever came before, on the file’s own text, and the old text can be read in them', async () => {
+    for (let seed = 1; seed <= 200; seed += 1) {
+      const { document: first, edit, below, textOf: write } = randomMarkdown(seed);
+      const now = first();
+      const bases = [edit(now), edit(edit(now)), first(), edit(now)].map(write);
+      const [page, clean] = [await drawn(write(now)), await drawn(write(now))];
+      const said = textOf(clean.root);
+      const changes = new TextChanges();
+      changes.lay(page.root, page.keys);
+      for (const base of [...bases, bases[below(3)]!, write(now)]) {
+        const about = `seed ${seed}\n--- old\n${base}\n--- now\n${write(now)}`;
+        changes.against((await drawn(base)).root);
+        const marks = [sketch(changes, tinted()), page.root.outerHTML.replaceAll(' class=""', '')];
+        const read = oldWords(page.root, tinted());
+        expect(textOf(page.root), about).toEqual(said);
+        const old = (await drawn(base)).root;
+        const wanted = oldWords(old, []);
+        // Blocks between two texts of an item, then or now: what is gone of the text can stand on another side of them.
+        const parted = [old, clean.root].flatMap((root) => [...root.querySelectorAll('li > pre, li > blockquote, li > ul')])
+          .some((block) => [...block.parentElement!.childNodes].some((node) => node instanceof Text && node.data.trim() !== '' && block.compareDocumentPosition(node) === Node.DOCUMENT_POSITION_FOLLOWING));
+        if (parted) expect([...read].sort().join(''), about).toBe([...wanted].sort().join(''));
+        else expect(read, about).toBe(wanted);
+        const [fresh, other] = [await drawn(write(now)), new TextChanges()];
+        other.lay(fresh.root, fresh.keys);
+        other.against((await drawn(base)).root);
+        expect(marks, about).toEqual([sketch(other, tinted()), fresh.root.outerHTML.replaceAll(' class=""', '')]);
+      }
+      changes.against(null);
+      expect(page.root.outerHTML.replaceAll(' class=""', ''), `seed ${seed}`).toBe(clean.root.outerHTML);
+    }
+  }, 120_000);
+});
+
 describe('380, 20: limits', () => {
   /** Two texts of `size` words, the first half of each unlike the other's, so that they take that half times itself. */
   const pair = (half: number, name = '') => {
@@ -290,6 +390,39 @@ describe('380, 20: limits', () => {
     expect(over.marks().at(-1)).toBe('* p One [-two -]{+2+} three four.');
   });
 
+  it.each(['', '> '])('gives up at the first list that is too much, not after the last, in %j', async (quote) => {
+    const lists = (word: string) => Array.from({ length: 8 }, (_, l) => Array.from({ length: 300 }, (_, i) => `- ${word}${l}x${i}`).join('\n')).join('\n\n---\n\n').replace(/^/gm, quote);
+    const [old, now] = [await drawn(lists('a')), await drawn(lists('b'))];
+    // Alike by their words in each list's first item.
+    for (const { root } of [old, now]) root.querySelectorAll('ul').forEach((list, i) => { list.firstElementChild!.textContent = `${'same words '.repeat(400)}${i}`; });
+    const cells = vi.spyOn(Math, 'abs');
+    const changes = new TextChanges();
+    changes.lay(now.root, [...now.root.children].map((block) => block.outerHTML));
+    changes.against(old.root);
+    const looked = cells.mock.calls.length;
+    cells.mockRestore();
+    expect(changes.marked.tooMany).toBe(true);
+    expect(looked).toBeLessThan(40_000);
+  });
+
+  it('looks into so many quotes in each other, and reads a text no more often for them', async () => {
+    const quoted = (depth: number, words: string) => `${'> '.repeat(depth)}${words}`;
+    expect(await marksOf(quoted(MAX_NESTED, 'one two three four'), quoted(MAX_NESTED, 'one 2 three four'))).toEqual(['* p one [-two -]{+2+} three four']);
+    expect(await marksOf(quoted(MAX_NESTED + 1, 'one two three four'), quoted(MAX_NESTED + 1, 'one 2 three four')))
+      .toEqual(['- blockquote one two three four', '+ blockquote one 2 three four']);
+    const reads = async (depth: number) => {
+      const [old, now] = [await drawn(quoted(depth, 'one two three four')), await drawn(quoted(depth, 'one 2 three four'))];
+      const changes = new TextChanges();
+      changes.lay(now.root, now.keys);
+      const read = vi.spyOn(CharacterData.prototype, 'data', 'get');
+      changes.against(old.root);
+      const { length } = read.mock.results.filter(({ value }) => String(value).includes('three'));
+      read.mockRestore();
+      return length;
+    };
+    expect(await reads(60)).toBeLessThanOrEqual(await reads(1) + 2);
+  });
+
   it('marks so many blocks, and none of more', async () => {
     const list = (count: number, word: string) => Array.from({ length: count }, (_, i) => `- item ${i} of the list ${word}`).join('\n');
     const most = await compare(list(MAX_CHANGED, 'one'), list(MAX_CHANGED, 'two'));
@@ -300,6 +433,10 @@ describe('380, 20: limits', () => {
     // An item isn't changed by one in it.
     const nested = (word: string) => Array.from({ length: MAX_CHANGED * 0.6 }, (_, i) => `- outer ${i}\n  - inner ${i} of it ${word}`).join('\n');
     expect((await compare(nested('one'), nested('two'))).changes.marked.blocks).toHaveLength(MAX_CHANGED * 0.6);
+    // What was marked in a table that is shown whole in the end isn't counted.
+    const table = (head: string, row = '') => `> | ${head} | same | too |\n> |---|---|---|${row}`;
+    const last = await compare(`${table('k', '\n> | a | b | c |')}\n\n${list(MAX_CHANGED - 2, 'one')}`, `${table('v')}\n\n${list(MAX_CHANGED - 2, 'two')}`);
+    expect(last.changes.marked.blocks).toHaveLength(MAX_CHANGED);
     // The marks there were go too.
     more.changes.against((await drawn(list(MAX_CHANGED, 'three'))).root);
     expect(more.changes.marked.blocks).toHaveLength(MAX_CHANGED);
