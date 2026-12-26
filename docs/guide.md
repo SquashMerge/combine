@@ -37,8 +37,8 @@ A new item never takes the keyboard, opens anything or moves the row you are poi
 Two actions in the rail manage the herdr spaces that herdr-core keeps on a connected host:
 
 - **New space…** picks a connected host, asks for a name and an existing folder on it: type an absolute path, or click **Browse** to pick one. **Create** checks the folder, adds the space and tries to start one shell in that folder. If the shell doesn't start, Combine tells you and leaves the space in place; inspect it from **Manage spaces…** to start a shell later.
-- **Manage spaces…** lists every herdr space on the host, including empty ones. **Close space…** previews every terminal session that will end — both sessions in that space and dependent sessions started from a terminal in it (with their own space names) — and closes only after you confirm. Your project files on disk are not touched.
-- If herdr-core can't confirm whether a create, start or close succeeded, Combine reports the outcome as unknown and never retries automatically. Open **Manage spaces…** and click **Refresh** to check the current list.
+- **Manage…** (Manage spaces) lists every herdr space on the host, including empty ones. **Close space…** previews every terminal session that will end — both sessions in that space and dependent sessions started from a terminal in it (with their own space names) — and closes only after you confirm. Your project files on disk are not touched.
+- If herdr-core can't confirm whether a create, start or close succeeded, Combine reports the outcome as unknown and never retries automatically. Open **Manage…** and click **Refresh** to check the current list.
 
 ## Agent terminals
 
