@@ -7,7 +7,7 @@ import type { DecimalU64 } from '../model/ids';
 import type { CardAction } from '../renderers/view/diffComments';
 import { CommentBody } from '../renderers/view/CommentBody';
 import { ignoreDoubleClick } from './doubleClick';
-import { DiagramDrawing, type PickedPart } from './diagramParts';
+import { DiagramDrawing, type Parts, type PickedPart } from './diagramParts';
 import { MarkdownDrawing } from './drawing';
 import { FIGURE_EVENT } from './figure';
 import { offsetOf, rangeOf } from './findInText';
@@ -176,7 +176,12 @@ export function PanelComments({ drawing, scroller, comments }: {
   useLayoutEffect(() => {
     const changed = () => flushSync(() => settle.current());
     drawing.root.addEventListener(FIGURE_EVENT, changed);
-    return () => drawing.root.removeEventListener(FIGURE_EVENT, changed);
+    // A wide diagram scrolls sideways under its lines.
+    drawing.root.addEventListener('scroll', changed, { capture: true, passive: true });
+    return () => {
+      drawing.root.removeEventListener(FIGURE_EVENT, changed);
+      drawing.root.removeEventListener('scroll', changed, true);
+    };
   }, [drawing.root]);
 
   // A wide table scrolls the whole document sideways. The marks stay at the view's edge.
@@ -355,9 +360,9 @@ export function PanelComments({ drawing, scroller, comments }: {
           </Fragment>
         );
       })}
-      {pick !== undefined && (drawing instanceof DiagramDrawing
-        ? <PartButton drawing={drawing} layer={layer} scroller={scroller} pick={pick} />
-        : <SelectionButton drawing={drawing} layer={layer} scroller={scroller} pick={pick} />)}
+      {pick !== undefined && <PartButton drawing={drawing} layer={layer} scroller={scroller} pick={pick} />}
+      {pick !== undefined && drawing instanceof MarkdownDrawing
+        && <SelectionButton drawing={drawing} layer={layer} scroller={scroller} pick={pick} />}
     </div>
   );
 }
@@ -613,7 +618,7 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
 }
 
 /** Outlines the part of a diagram under the pointer, and has the button beside the one that was clicked. */
-function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing>) {
+function PartButton({ drawing, layer, scroller, pick }: PickProps<Parts>) {
   const [over, setOver] = useState<PickedPart | null>(null);
   const [picked, setPicked] = useState<PickedPart | null>(null);
   const button = useRef<HTMLButtonElement>(null);
@@ -638,9 +643,22 @@ function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing
     resized.observe(scroller.current);
     return () => resized.disconnect();
   }, [drawing.root, scroller, update]);
+  useLayoutEffect(() => {
+    const { root } = drawing;
+    root.addEventListener(FIGURE_EVENT, update);
+    root.addEventListener('scroll', update, { capture: true, passive: true });
+    return () => {
+      root.removeEventListener(FIGURE_EVENT, update);
+      root.removeEventListener('scroll', update, true);
+    };
+  }, [drawing, update]);
 
   useEffect(() => {
     const { root } = drawing;
+    // A press in a document's drawing, whose labels can't be selected, leaves the page's selection.
+    const down = ({ target }: Event) => {
+      if (drawing instanceof MarkdownDrawing && drawing.holds(target)) document.getSelection()?.removeAllRanges();
+    };
     const point = ({ target }: Event) => setOver(drawing.partAt(target));
     const leave = () => setOver(null);
     const click = (event: Event) => {
@@ -651,10 +669,12 @@ function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing
       pointer.current = page === undefined ? null : { x: clientX - page.left, y: clientY - page.top };
       setPicked(drawing.partAt(target));
     };
+    root.addEventListener('mousedown', down);
     root.addEventListener('mouseover', point);
     root.addEventListener('mouseleave', leave);
     root.addEventListener('click', click);
     return () => {
+      root.removeEventListener('mousedown', down);
       root.removeEventListener('mouseover', point);
       root.removeEventListener('mouseleave', leave);
       root.removeEventListener('click', click);
@@ -663,7 +683,7 @@ function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing
   useEffect(() => {
     if (picked === null) return undefined;
     const elsewhere = ({ target }: Event) => {
-      if (target instanceof Node && (drawing.root.contains(target) || button.current?.contains(target) === true)) return;
+      if (target instanceof Node && (drawing.holds(target) || button.current?.contains(target) === true)) return;
       setPicked(null);
     };
     // After a click in the diagram the focus is nowhere.
@@ -685,7 +705,7 @@ function PartButton({ drawing, layer, scroller, pick }: PickProps<DiagramDrawing
       <Outlines of={drawn.outlines} />
       {picked !== null && drawn.button !== null && (
         <AddButton button={button} layer={layer} aim={drawn.button} over onPress={() => {
-          pick(drawing.anchor(picked), 'pointer');
+          pick(drawing.anchorOf(picked), 'pointer');
           setPicked(null);
         }} />
       )}

@@ -13,19 +13,25 @@ export function drawnPlace(anchor: PassageAnchor | PartAnchor, skills: boolean):
   const lost = (what: string) =>
     (anchor.lost ? `, as it was when the user wrote this; the ${what} has changed since` : '');
   if (anchor.type === 'part') {
-    return `${anchor.kind} ${quotedPath(anchor.id, skills)} of the diagram${lost('diagram')}`;
+    const diagram = anchor.note === undefined ? 'diagram' : `Mermaid diagram in ${sourceLines(anchor.note, skills)}`;
+    return `${anchor.kind} ${quotedPath(anchor.id, skills)} of the ${diagram}${lost('diagram')}`;
   }
-  const { file, start, end } = anchor;
-  return `${file === null ? "the panel's Markdown source" : quotedPath(file, skills)}, ${
-    start === end ? `line ${start}` : `lines ${start}-${end}`}${lost('text')}`;
+  return `${sourceLines(anchor, skills)}${lost('text')}`;
 }
+
+const sourceLines = ({ file, start, end }: Pick<PassageAnchor, 'file' | 'start' | 'end'>, skills: boolean): string =>
+  `${file === null ? "the panel's Markdown source" : quotedPath(file, skills)}, ${
+    start === end ? `line ${start}` : `lines ${start}-${end}`}`;
 
 /** The lines of a comment before the user's own words: where it points, and what it quotes. */
 export function drawnComment(anchor: PassageAnchor | PartAnchor, skills: boolean): string[] {
   const place = `A comment on ${drawnPlace(anchor, skills)}`;
-  if (anchor.type === 'part' && anchor.text === '') return [`${place}:`];
+  const relabelled = anchor.type === 'part' && !anchor.lost && anchor.note?.relabelled === true;
+  if (anchor.type === 'part' && anchor.text === '') {
+    return [`${place}${relabelled ? ', which had no label when the user wrote this and has one now' : ''}:`];
+  }
   const quote = quotedLines('| ', '\n| ', anchor, QUOTE_MAX_BYTES, skills)!;
-  if (anchor.type === 'part') return [`${place}, with the label:`, ...quote.split('\n')];
+  if (anchor.type === 'part') return [`${place}${relabelled ? ', which had this label when the user wrote this and has another now' : ', with the label'}:`, ...quote.split('\n')];
   const around = neighbours(anchor, skills);
   // The text around it is typed only where there is room for all of it.
   const room = around !== null && utf8Bytes(around) < NEIGHBOURS_MAX_BYTES

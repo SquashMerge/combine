@@ -306,6 +306,7 @@ const ELSEWHERE: Partial<Record<CommentPlace['at'], string>> = {
   hidden: 'These lines are no longer part of the diff',
   outdated: 'Outdated',
   changed: 'Changed since',
+  undrawn: "Its diagram can't be drawn now",
 };
 
 /** What it is on as the comment keeps it: the lines of a diff, or a text as it was drawn. */
@@ -370,6 +371,7 @@ export function Place({ anchor, place, quoted = false, onGo }: {
     <>
       <p className="request-place">
         {at === 'here' || at === 'moved' || at === 'hidden' || at === 'outdated' || at === 'changed'
+          || (at === 'undrawn' && place?.start !== undefined)
           ? go(label, GO_THERE[anchor.type]) : label}
         {note !== undefined && <span className="request-note">{note}</span>}
       </p>

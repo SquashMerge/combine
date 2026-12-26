@@ -151,7 +151,7 @@ export function drawnText(root: Element): DrawnText {
  */
 export function noteOf(
   drawn: DrawnText, root: Element, lines: readonly BlockLines[], file: string | null,
-): DrawnNote | null {
+): Omit<DrawnNote, 'diagrams'> | null {
   const blocks = [...drawn.blocks].filter(([node]) => node !== root);
   if (blocks.length !== lines.length) return null;
   return {

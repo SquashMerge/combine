@@ -11,8 +11,9 @@ use super::event_delivery::mention;
 use crate::core::{check_prompt_text, dollar, escape_text, Dollar};
 use crate::model::{
     AboutThread, AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft,
-    DraftPlace, FollowedPath, PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor,
-    QuotedLine, ReplyKind, RequestOrigin, RequestPhase, Said, Thread, ThreadAgent, ThreadMessage,
+    DraftPlace, FollowedPath, NoteBlock, PanelPresence, PanelRequest, PartAnchor, PartKind,
+    PassageAnchor, QuotedLine, ReplyKind, RequestOrigin, RequestPhase, Said, Thread, ThreadAgent,
+    ThreadMessage,
 };
 
 /// How long the thread of a panel that disappeared is kept, hidden.
@@ -443,7 +444,20 @@ fn same_target(one: &Anchor, other: &Anchor) -> bool {
                 == (&other.file, &other.text, &other.before, &other.after)
         }
         (Anchor::Part(one), Anchor::Part(other)) => {
+            let block = |part: &PartAnchor| {
+                part.note.as_ref().map(|note| {
+                    let NoteBlock {
+                        file,
+                        hash,
+                        before,
+                        after,
+                        ..
+                    } = note.clone();
+                    (file, hash, before, after)
+                })
+            };
             (one.kind, &one.id, &one.text) == (other.kind, &other.id, &other.text)
+                && block(one) == block(other)
         }
         _ => false,
     }
@@ -530,9 +544,15 @@ fn open_requests(thread: &Thread) -> usize {
 
 fn set_lost(anchor: &mut Anchor, now: bool) {
     match anchor {
-        Anchor::Diff(DiffAnchor { lost, .. })
-        | Anchor::Passage(PassageAnchor { lost, .. })
-        | Anchor::Part(PartAnchor { lost, .. }) => *lost = now,
+        Anchor::Diff(DiffAnchor { lost, .. }) | Anchor::Passage(PassageAnchor { lost, .. }) => {
+            *lost = now
+        }
+        Anchor::Part(part) => {
+            part.lost = now;
+            if let Some(note) = &mut part.note {
+                note.relabelled = false;
+            }
+        }
     }
 }
 
@@ -555,10 +575,17 @@ fn place_anchor(anchor: &mut Anchor, place: &DraftPlace) -> Result<(), ThreadRef
                     passage.start = *start;
                     passage.end = *end;
                 }
-                Anchor::Part(_) => {
-                    return Err(ThreadRefusal::Anchor("a part of a diagram has no lines"));
-                }
+                Anchor::Part(part) => place_note(part, *start, *end, false)?,
             }
+            check_anchor(anchor)
+        }
+        DraftPlace::Relabelled { start, end } => {
+            let Anchor::Part(part) = anchor else {
+                return Err(ThreadRefusal::Anchor(
+                    "only a part of a diagram has a label",
+                ));
+            };
+            place_note(part, *start, *end, true)?;
             check_anchor(anchor)
         }
         DraftPlace::Lost => {
@@ -567,6 +594,21 @@ fn place_anchor(anchor: &mut Anchor, place: &DraftPlace) -> Result<(), ThreadRef
         }
         DraftPlace::Unchecked => Ok(()),
     }
+}
+
+fn place_note(
+    part: &mut PartAnchor,
+    start: u64,
+    end: u64,
+    relabelled: bool,
+) -> Result<(), ThreadRefusal> {
+    let Some(note) = &mut part.note else {
+        return Err(ThreadRefusal::Anchor(
+            "a part of a Mermaid panel has no lines",
+        ));
+    };
+    (note.start, note.end, note.relabelled) = (start, end, relabelled);
+    Ok(())
 }
 
 fn check_anchor(anchor: &Anchor) -> Result<(), ThreadRefusal> {
@@ -579,27 +621,11 @@ fn check_anchor(anchor: &Anchor) -> Result<(), ThreadRefusal> {
 
 fn check_passage(passage: &PassageAnchor) -> Result<(), ThreadRefusal> {
     let refuse = |why| Err(ThreadRefusal::Anchor(why));
-    if let Some(file) = &passage.file {
-        if FollowedPath::parse(file).is_err() {
-            return refuse("the path isn't of a Markdown file in the project");
-        }
-        if quoted_path(file, Dollar::CallsSkill).len() > PATH_TYPED_MAX_BYTES {
-            return refuse("the path is too long to quote");
-        }
-    }
-    check_lines(passage.start, passage.end)?;
-    if passage.start == 0 {
-        return refuse("lines are counted from 1");
-    }
+    check_place(passage.file.as_deref(), passage.start, passage.end)?;
     if passage.text.trim().is_empty() {
         return refuse("the passage is empty");
     }
-    if [&passage.before, &passage.after]
-        .into_iter()
-        .any(|text| text.len() > NEIGHBOUR_BYTES_MAX || text.chars().count() > NEIGHBOUR_CHARS_MAX)
-    {
-        return refuse("the text around a passage is at most 60 characters and 240 bytes a side");
-    }
+    check_neighbours(&passage.before, &passage.after)?;
     let only = passage.only;
     if only.text && !(only.before && only.after) {
         return refuse("a text that stood once stood once with what is around it too");
@@ -613,12 +639,49 @@ fn check_passage(passage: &PassageAnchor) -> Result<(), ThreadRefusal> {
     check_drawn(&passage.text)
 }
 
+/// Lines of a Markdown document: of a project file, or of the panel's own.
+fn check_place(file: Option<&str>, start: u64, end: u64) -> Result<(), ThreadRefusal> {
+    let refuse = |why| Err(ThreadRefusal::Anchor(why));
+    if let Some(file) = file {
+        if FollowedPath::parse(file).is_err() {
+            return refuse("the path isn't of a Markdown file in the project");
+        }
+        if quoted_path(file, Dollar::CallsSkill).len() > PATH_TYPED_MAX_BYTES {
+            return refuse("the path is too long to quote");
+        }
+    }
+    check_lines(start, end)?;
+    if start == 0 {
+        return refuse("lines are counted from 1");
+    }
+    Ok(())
+}
+
+fn check_neighbours(before: &str, after: &str) -> Result<(), ThreadRefusal> {
+    if [before, after]
+        .into_iter()
+        .any(|text| text.len() > NEIGHBOUR_BYTES_MAX || text.chars().count() > NEIGHBOUR_CHARS_MAX)
+    {
+        return Err(ThreadRefusal::Anchor(
+            "the text around a passage is at most 60 characters and 240 bytes a side",
+        ));
+    }
+    Ok(())
+}
+
 fn check_part(part: &PartAnchor) -> Result<(), ThreadRefusal> {
     let id = quoted_path(&part.id, Dollar::CallsSkill);
     if part.id.is_empty() || id.len() > PART_ID_TYPED_MAX_BYTES {
         return Err(ThreadRefusal::Anchor(
             "the part's ID is empty or too long to quote",
         ));
+    }
+    if let Some(note) = &part.note {
+        check_place(note.file.as_deref(), note.start, note.end)?;
+        check_neighbours(&note.before, &note.after)?;
+        if note.hash.len() != 16 || !note.hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ThreadRefusal::Anchor("a block's hash is 16 hex digits"));
+        }
     }
     check_drawn(&part.text)
 }
@@ -1361,11 +1424,16 @@ fn about_quotes(anchors: &[&Anchor], alone: bool) -> String {
         return String::new();
     };
     let same = |anchor: &&Anchor| std::mem::discriminant(*anchor) == std::mem::discriminant(*first);
+    let in_note = anchors
+        .iter()
+        .any(|anchor| matches!(anchor, Anchor::Part(part) if part.note.is_some()));
     let what = match (first, alone) {
         _ if !anchors.iter().all(same) => "what the panel shows",
         (Anchor::Diff(_), _) => "lines of a diff",
         (Anchor::Passage(_), true) => "a passage of the panel",
         (Anchor::Passage(_), false) => "passages of the panel",
+        (Anchor::Part(_), true) if in_note => "a part of a diagram",
+        (Anchor::Part(_), false) if in_note => "parts of diagrams",
         (Anchor::Part(_), true) => "a part of the diagram",
         (Anchor::Part(_), false) => "parts of the diagram",
     };
@@ -1461,25 +1529,44 @@ fn quote(anchor: &Anchor, max: Room, dollar: Dollar) -> String {
             format!(":\n{lines}{}", about.unwrap_or_default())
         }
         Anchor::Passage(passage) => format!(":\n{}", passage_quote(passage, max, dollar)),
-        Anchor::Part(part) if part.text.is_empty() => ":\n".to_owned(),
+        Anchor::Part(part) if part.text.is_empty() => if relabelled(part) {
+            ", which had no label when the user wrote this and has one now:\n"
+        } else {
+            ":\n"
+        }
+        .to_owned(),
         Anchor::Part(part) => format!(
-            ", with the label:\n{}",
+            "{}:\n{}",
+            if relabelled(part) {
+                ", which had this label when the user wrote this and has another now"
+            } else {
+                ", with the label"
+            },
             drawn_quote(&part.text, part.cut, max.quote, dollar)
         ),
     }
 }
 
+fn relabelled(part: &PartAnchor) -> bool {
+    part.note.as_ref().is_some_and(|note| note.relabelled)
+}
+
 /// The file, or that it is the panel's own Markdown, and the source lines.
-fn passage_place(passage: &PassageAnchor, dollar: Dollar) -> String {
-    let mut place = passage.file.as_ref().map_or_else(
+fn note_lines(file: Option<&str>, start: u64, end: u64, dollar: Dollar) -> String {
+    let mut place = file.map_or_else(
         || "the panel's Markdown source".to_owned(),
         |file| quoted_path(file, dollar),
     );
-    if passage.start == passage.end {
-        let _ = write!(place, ", line {}", passage.start);
+    if start == end {
+        let _ = write!(place, ", line {start}");
     } else {
-        let _ = write!(place, ", lines {}-{}", passage.start, passage.end);
+        let _ = write!(place, ", lines {start}-{end}");
     }
+    place
+}
+
+fn passage_place(passage: &PassageAnchor, dollar: Dollar) -> String {
+    let mut place = note_lines(passage.file.as_deref(), passage.start, passage.end, dollar);
     if passage.lost {
         place.push_str(", as it was when the user wrote this; the text has changed since");
     }
@@ -1496,8 +1583,15 @@ fn part_place(part: &PartAnchor, dollar: Dollar) -> String {
     } else {
         ""
     };
+    let diagram = part.note.as_ref().map_or_else(
+        || "diagram".to_owned(),
+        |note| {
+            let lines = note_lines(note.file.as_deref(), note.start, note.end, dollar);
+            format!("Mermaid diagram in {lines}")
+        },
+    );
     format!(
-        "{kind} {} of the diagram{lost}",
+        "{kind} {} of the {diagram}{lost}",
         quoted_path(&part.id, dollar)
     )
 }

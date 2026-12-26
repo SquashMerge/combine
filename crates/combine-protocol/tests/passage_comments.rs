@@ -9,6 +9,7 @@ use common::{client_detail, control_frame, daemon_detail, decode_client, decode_
 const PASSAGE: &str = r#"{"type":"passage","file":"docs/plan.md","start":41,"end":43,"text":"We wait.","cut":false,"before":"again. ","after":" The cap","only":{"text":true,"before":true,"after":true,"both":true,"gap":true},"lost":false}"#;
 const PART: &str =
     r#"{"type":"part","kind":"group","id":"B","text":"Retry?","cut":true,"lost":false}"#;
+const NOTE: &str = r#"{"type":"part","kind":"group","id":"B","text":"Retry?","cut":true,"lost":false,"note":{"file":null,"start":12,"end":30,"hash":"0123456789abcdef","before":"a","after":"","once":true,"between":false,"alone":true,"relabelled":false}}"#;
 const NEW: &str = r#"{"type":"save_panel_draft","request":7,"space":"/work","panel":"plan","id":null,"anchor":ANCHOR,"text":"Why?","key":"0123456789abcdef0123456789abcdef"}"#;
 const THREAD: &str = r#"{"type":"panel_thread","space":"/work","panel":"plan","thread":{"agent":null,"hold":null,"requests":[{"id":40,"origin":"user","reached":false,"phase":"open","progress":null,"messages":[],"created_ms":1,"updated_ms":2,"anchor":ANCHOR}],"other_app":null,"drafts":[{"id":41,"text":"Why?","anchor":ANCHOR,"created_ms":3,"updated_ms":4}]}}"#;
 
@@ -39,6 +40,28 @@ fn part() -> Anchor {
         text: "Retry?".into(),
         cut: true,
         lost: false,
+        note: None,
+    })
+}
+
+fn part_of_note() -> Anchor {
+    let Anchor::Part(part) = part() else {
+        unreachable!();
+    };
+    Anchor::Part(PartAnchor {
+        note: Some(NoteBlock {
+            file: None,
+            start: 12,
+            end: 30,
+            hash: "0123456789abcdef".into(),
+            before: "a".into(),
+            after: String::new(),
+            once: true,
+            between: false,
+            alone: true,
+            relabelled: false,
+        }),
+        ..part
     })
 }
 
@@ -68,6 +91,7 @@ fn passages_and_parts_cross_the_wire_as_their_json() {
         (PASSAGE, passage()),
         (own.as_str(), of_panel),
         (PART, part()),
+        (NOTE, part_of_note()),
     ] {
         let frame = NEW.replace("ANCHOR", json);
         let message = save(anchor.clone());
@@ -114,6 +138,21 @@ fn an_anchor_names_every_field_of_its_kind() {
                 (r#""text":"Retry?","#, "text"),
                 (r#""cut":true,"#, "cut"),
                 (r#","lost":false"#, "lost"),
+            ],
+        ),
+        (
+            NOTE,
+            vec![
+                (r#""file":null,"#, "file"),
+                (r#""start":12,"#, "start"),
+                (r#""end":30,"#, "end"),
+                (r#""hash":"0123456789abcdef","#, "hash"),
+                (r#""before":"a","#, "before"),
+                (r#""after":"","#, "after"),
+                (r#""once":true,"#, "once"),
+                (r#""between":false,"#, "between"),
+                (r#""alone":true,"#, "alone"),
+                (r#","relabelled":false"#, "relabelled"),
             ],
         ),
     ] {

@@ -54,6 +54,8 @@ let cardHeight = 100;
 /** Where the parts of a diagram start, and how high each is. */
 let partTop = 0;
 let partHeight = 30;
+/** Where the box of a wide diagram ends, as it is scrolled. */
+let chartRight = 500;
 let resize: (() => void)[] = [];
 
 const rows = () => [...document.querySelectorAll('.combine-markdown :is(p, h1, li, pre, tr)')];
@@ -67,6 +69,7 @@ beforeEach(() => {
   scrollTop = 0;
   cardHeight = 100;
   [partTop, partHeight] = [0, 30];
+  chartRight = 500;
   resize = [];
   marked = new Map();
   vi.stubGlobal('CSS', { ...globalThis.CSS, highlights: marked });
@@ -90,6 +93,7 @@ beforeEach(() => {
   });
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
     if (this.matches('.view-panel')) return rect(0, TOP, 500, VIEW);
+    if (this.matches('pre .combine-mermaid')) return rect(0, TOP - scrollTop, chartRight, 100);
     const nth = parts().indexOf(this);
     if (nth >= 0) return rect(50, TOP + partTop + nth * 2 * LINE - scrollTop, 100, partHeight);
     const at = rows().indexOf(this);
@@ -488,7 +492,8 @@ describe('501: a document with Mermaid blocks', () => {
     order.length = 0;
     await app.revise(`${NOTE}\n\nMore.`);
     // It listens in the commit itself. The size is watched after it, which can be after the first figure.
-    expect(order.slice(0, 2)).toEqual(['figure', 'later']);
+    expect(order.indexOf('figure')).toBe(0);
+    expect(order.lastIndexOf('figure')).toBeLessThan(order.indexOf('later'));
   });
 
   it('5: the block’s own button shows the source and the tint, and the drawing and the outline again', async () => {
@@ -503,6 +508,177 @@ describe('501: a document with Mermaid blocks', () => {
     expect(outlined()).toEqual([]);
     click(button);
     expect(outlined()).toEqual([[1, 'comment']]);
+  });
+});
+
+describe('501: comments on a part of a diagram in a document', () => {
+  const long = (words: string) => `${words} ${'and so on '.repeat(7)}`.trim();
+  const chart = (...rows: string[]) => ['```mermaid', 'flowchart TD', ...rows, '```'].join('\n');
+  const LOAD = chart('  A[Load] --> B{Retry?}', '  subgraph S[Store]', '  B', '  end');
+  const KEEP = chart('  A[Open] --> B[Keep]');
+  const doc = (...blocks: string[]) => blocks.join('\n\n');
+  const PLAN = doc(long('Plan.'), LOAD, long('How it is kept.'), KEEP, long('The end.'));
+  const pre = (nth: number) => document.querySelectorAll('.combine-markdown pre')[nth]!;
+  const part = (nth: number, id: string) => pre(nth).querySelector(`[data-id="${id}"]`)!;
+  const inside = (nth: number, id: string) => part(nth, id).querySelector('text')!;
+  const at = (nth: number, id: string) => parts().indexOf(part(nth, id)) * 2;
+  const lines = (look: string) => [...document.querySelectorAll<HTMLElement>(`.panel-comments-outline[data-look="${look}"]`)]
+    .map(({ style }) => Number.parseInt(style.top, 10) / LINE);
+  const settled = (states: readonly boolean[]) => vi.waitFor(async () => {
+    await flush();
+    expect([...document.querySelectorAll('.combine-markdown pre')].map((each) => each.hasAttribute('data-drawn'))).toEqual(states);
+  }, 10_000);
+  type App = Awaited<ReturnType<typeof mount>>;
+  const open = async (source = PLAN, states = [true, true], over: Partial<ViewPanelProps> = {}) => {
+    stubCanvas();
+    real.diagrams = true;
+    const app = await mount(source, over);
+    await settled(states);
+    return app;
+  };
+  const revise = async (app: App, source: string, states: readonly boolean[]) => {
+    await app.revise(source);
+    await settled(states);
+  };
+  /** Picks a part, opens the box on it and closes that. */
+  const pick = (app: App, nth: number, id: string): PartAnchor => {
+    click(inside(nth, id));
+    click(add()!);
+    const { anchor } = app.entry().comment!;
+    act(() => { app.store.leave(SPACE, 'p', null); });
+    return anchor as PartAnchor;
+  };
+  const place = (app: App, anchor: PartAnchor) => app.store.place(SPACE, 'p', anchor);
+  afterEach(() => { real.diagrams = false; });
+
+  it('a click picks a node or a group of the diagram it is in, with that block’s lines', async () => {
+    const app = await open();
+    fireEvent.mouseOver(inside(1, 'B'));
+    expect([lines('over'), add()]).toEqual([[at(1, 'B')], null]);
+    fireEvent.mouseOver(block('Plan.'));
+    expect(lines('over')).toEqual([]);
+    expect(pick(app, 1, 'B')).toMatchObject({
+      type: 'part', kind: 'node', id: 'B', text: 'Keep', lost: false,
+      note: { file: null, start: 14, end: 15, once: true, between: true, alone: false, relabelled: false },
+    });
+    click(part(0, 'S').querySelector('rect')!);
+    expect(lines('picked')).toEqual([at(0, 'S')]);
+    click(add()!);
+    expect(app.entry().comment!.anchor).toMatchObject({ kind: 'group', id: 'S', note: { start: 4, end: 8, alone: true } });
+    expect(lines('picked')).toEqual([at(0, 'S')]);
+  });
+
+  it('a press in a drawing lets the selection go, and one elsewhere the picked part', async () => {
+    await open();
+    select(text('Plan.'), 0, text('Plan.'), 4);
+    expect(add()).not.toBeNull();
+    fireEvent.mouseDown(inside(0, 'A'));
+    act(() => { document.dispatchEvent(new Event('selectionchange')); });
+    fireEvent.mouseUp(inside(0, 'A'));
+    click(inside(0, 'A'));
+    expect([document.getSelection()!.isCollapsed, lines('picked')]).toEqual([true, [at(0, 'A')]]);
+    expect(document.querySelectorAll('.panel-comments-add')).toHaveLength(1);
+    // The start of another selection in the document.
+    fireEvent.mouseDown(block('Plan.'));
+    expect([add(), lines('picked')]).toEqual([null, []]);
+    // And the block's own button picks nothing.
+    click(inside(0, 'A'));
+    fireEvent.mouseDown(pre(0).querySelector('button')!);
+    click(pre(0).querySelector('button')!);
+    expect(add()).toBeNull();
+  });
+
+  it('stays on its own block when that moves, is edited or is copied, and is lost when the block goes', async () => {
+    const app = await open();
+    const anchor = pick(app, 0, 'B');
+    await app.push([], [draft('1', anchor)]);
+    expect([tops(), lines('comment')]).toEqual([[at(0, 'B')], [at(0, 'B')]]);
+    expect(place(app, anchor)).toEqual({ at: 'here', start: 4, end: 8 });
+    await revise(app, doc(long('Top.'), KEEP, long('How it loads.'), LOAD), [true, true]);
+    expect([tops(), place(app, anchor)]).toEqual([[at(1, 'B')], { at: 'here', start: 11, end: 15 }]);
+    await revise(app, PLAN.replace('Retry?', 'Again?').replace('A[Load]', 'A[Load it]'), [true, true]);
+    expect([tops(), place(app, anchor)]).toEqual([[at(0, 'B')], { at: 'here', start: 4, end: 8, label: 'Again?' }]);
+    click(marks()[0]!);
+    expect(card()!.textContent).toContain('You · node B, "Retry?"Now "Again?"Not sent');
+    await revise(app, doc(LOAD, long('A copy of it.'), PLAN), [true, true, true]);
+    expect([tops(), place(app, anchor)]).toEqual([[at(1, 'B')], { at: 'here', start: 14, end: 18 }]);
+    await revise(app, doc(long('Plan.'), long('How it is kept.'), KEEP, long('The end.')), [true]);
+    expect([marks(), place(app, anchor)]).toEqual([[], { at: 'lost' }]);
+  });
+
+  it('is at the block while that shows its source, or can’t be drawn', async () => {
+    const app = await open();
+    const anchor = pick(app, 0, 'B');
+    await app.push([], [draft('1', anchor)]);
+    const row = () => rows().indexOf(pre(0));
+    const around = () => [...document.querySelectorAll<HTMLElement>('.panel-comments-outline')].map(({ style }) => Number.parseInt(style.top, 10));
+    click(pre(0).querySelector('button')!);
+    expect([tops(), around(), place(app, anchor)]).toEqual([[row()], [row() * LINE + 4], { at: 'here', start: 4, end: 8 }]);
+    click(pre(0).querySelector('button')!);
+    expect([tops(), lines('comment')]).toEqual([[at(0, 'B')], [at(0, 'B')]]);
+    await revise(app, PLAN.replace('A[Load] -->', 'A[Load -->'), [false, true]);
+    expect([tops(), around(), place(app, anchor)]).toEqual([[row()], [row() * LINE + 4], { at: 'undrawn', start: 4, end: 8 }]);
+    await revise(app, PLAN, [true, true]);
+    expect([tops(), place(app, anchor)]).toEqual([[at(0, 'B')], { at: 'here', start: 4, end: 8 }]);
+  });
+
+  it('moves to a drawing that comes after the document', async () => {
+    const app = await open();
+    const anchor = pick(app, 0, 'B');
+    real.diagrams = false;
+    await app.push([], [draft('1', anchor)]);
+    await revise(app, PLAN.replace('Retry?', 'Again?'), [false, true]);
+    expect(place(app, anchor)).toEqual({ at: 'undrawn', start: 4, end: 8 });
+    act(() => {
+      const figure = document.createElement('div');
+      figure.className = 'combine-figure';
+      figure.innerHTML = '<div class="combine-mermaid"><svg><g class="pele-node" data-id="B"><text class="pele-label">Again?</text></g></svg></div>';
+      pre(0).prepend(figure);
+      pre(0).toggleAttribute('data-drawn', true);
+      pre(0).dispatchEvent(new CustomEvent(FIGURE_EVENT, { bubbles: true }));
+    });
+    expect([place(app, anchor), lines('comment')]).toEqual([{ at: 'here', start: 4, end: 8, label: 'Again?' }, [at(0, 'B')]]);
+  });
+
+  it('has its line only as far as a wide diagram shows it, and follows its scrolling', async () => {
+    const app = await open();
+    await app.push([], [draft('1', pick(app, 0, 'B'))]);
+    const width = () => [...document.querySelectorAll<HTMLElement>('.panel-comments-outline')].map(({ style }) => Number.parseInt(style.width, 10));
+    const scroll = (right: number) => {
+      chartRight = right;
+      fireEvent.scroll(pre(0).querySelector('.combine-mermaid')!);
+    };
+    expect(width()).toEqual([100]);
+    scroll(90);
+    expect(width()).toEqual([40]);
+    scroll(50);
+    expect([width(), marks().length]).toEqual([[], 1]);
+    scroll(500);
+    click(inside(0, 'A'));
+    expect([add() === null, width()]).toEqual([false, [100, 100]]);
+    scroll(50);
+    expect([add(), width()]).toEqual([null, []]);
+  });
+
+  it('is beside a comment on words of the same block’s source, each with its own line', async () => {
+    const app = await open();
+    const anchor = pick(app, 0, 'B');
+    await app.push([], [draft('1', anchor), draft('2', await on(PLAN, 'Retry?'))]);
+    expect(marks().flatMap((mark) => mark.dataset.commentMark!.split(' ')).sort()).toEqual(['1', '2']);
+    expect(document.querySelectorAll('.panel-comments-outline')).toHaveLength(2);
+    click(pre(0).querySelector('button')!);
+    // The words are tinted now, and the part has the whole block.
+    expect([tinted(), document.querySelectorAll('.panel-comments-outline').length]).toEqual([['Retry?'], 1]);
+  });
+
+  it('the list goes to it, in a document that is a project file too', async () => {
+    const entry = listed('1') as Extract<PanelEntry, { kind: 'listed' }>;
+    const app = await open(PLAN, [true, true], { entry: { ...entry, summary: { ...entry.summary, file: { path: 'docs/plan.md' } } } });
+    const anchor = pick(app, 1, 'B');
+    expect(anchor.note!.file).toBe('docs/plan.md');
+    partTop = 300;
+    act(() => app.store.goTo(SPACE, 'p', anchor));
+    expect(scrollTop).toBe(300 + at(1, 'B') * LINE - (VIEW - partHeight) / 2);
   });
 });
 

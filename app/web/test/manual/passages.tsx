@@ -142,7 +142,7 @@ async function on(from: string, first: string, last = first): Promise<PassageAnc
 }
 
 const diagram = () => new DiagramDrawing(panel().querySelector('.combine-mermaid')!, '');
-const part = (id: string, kind: PartAnchor['kind'] = 'node') => diagram().anchor({ kind, id })!;
+const part = (id: string, kind: PartAnchor['kind'] = 'node') => diagram().anchorOf({ kind, id })!;
 const outlines = (look: string) => all(`.panel-comments-outline[data-look="${look}"]`);
 /** The comments on the drawn diagram. */
 const onParts = () => push([
@@ -435,9 +435,13 @@ if (QUERY.has('live')) {
       const { left, width, top, height: high } = box(rangeOf(drawing.text, from, from + 1));
       return `${left + width / 2},${top + high / 2}`;
     },
-    /** The middle of the label of a part. */
-    part(id: string): string {
-      const { left, width, top, height: high } = box(panel().querySelector(`[data-id="${id}"] text`)!);
+    /** What the open box is on, and where a comment on that is now. */
+    boxOn: () => store.entry(SPACE, 'p').comment?.anchor ?? null,
+    place: (anchor: PassageAnchor | PartAnchor) => JSON.stringify(store.place(SPACE, 'p', anchor)),
+    goTo(anchor: PassageAnchor | PartAnchor) { store.goTo(SPACE, 'p', anchor); },
+    /** The middle of the label of a part, in a document's `nth` diagram. */
+    part(id: string, nth = 0): string {
+      const { left, width, top, height: high } = box((all('.combine-mermaid')[nth] ?? panel()).querySelector(`[data-id="${id}"] text`)!);
       return `${left + width / 2},${top + high / 2}`;
     },
   } });

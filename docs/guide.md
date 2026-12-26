@@ -116,7 +116,7 @@ To comment on a Markdown note or a project file, select some of its text and pre
 - **Marks:** a mark at the right edge of the note stands for each comment: a bubble while it is open, `?` when the agent is waiting for your answer, and a tick once it is finished. Comments that start on the same line share a mark that shows how many there are.
 - **The answer:** click a mark to open its card, with your words, the agent's last answer, and buttons to edit, send, answer or drop the comment. `Escape` closes the card. The card lies over the text, and an answer that arrives never moves the note.
 - **When the text changes:** a comment moves with its words. If they were rewritten, the card says **Changed since** and shows what they were. If they can't be found any more, the comment has no mark and is only in the list under the panel, marked **No longer in the text**.
-- **Diagrams:** in a Mermaid diagram, click a node or a group and press **Comment**. Its marks and cards work the same way. Arrows, notes and nodes that are links can't be commented on by themselves; use **Ask about this panel** for those, or if you don't use a mouse. In a note's diagram, press **Source** and select its code instead.
+- **Diagrams:** in a Mermaid diagram, also one in a note, click a node or a group and press **Comment**. Its marks and cards work the same way. Arrows, notes and nodes that are links can't be commented on by themselves; use **Ask about this panel** for those, or if you don't use a mouse. In a note's diagram, you can also press **Source** and select its code. The comment stays on its own diagram when the note changes. If that diagram has an error for the moment, the list says so.
 
 ### Seeing local changes
 
