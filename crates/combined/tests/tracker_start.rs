@@ -22,6 +22,7 @@ use combined::core::{
 };
 use combined::mcp_server::{RespondArgs, RespondError};
 use combined::model::{AgentState, AgentStatus, ItemStatus, SpaceId, TermGroup};
+use combined::ports::CursorRow;
 use combined::rpc::ServeOptions;
 use combined::testing::{
     FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, HeldReceipts, MemoryFileStore,
@@ -476,17 +477,17 @@ fn start_needs_a_todo_and_its_owner() {
     rig.set(&rig.term, "another", AgentState::Idle);
     window.start(id, &rig.term).unwrap_err();
     // An agent that takes no prompt is refused in Describe's words.
-    let codex = rig.terminal();
-    rig.set(&codex, "codex", AgentState::Idle);
-    let theirs = rig.add_by(Some(&codex));
+    let unknown = rig.terminal();
+    rig.set(&unknown, "another", AgentState::Idle);
+    let theirs = rig.add_by(Some(&unknown));
     window
         .client
-        .send_prompt(RequestId(50), codex.clone(), "Describe");
+        .send_prompt(RequestId(50), unknown.clone(), "Describe");
     let describe = window.answer(50).unwrap_err();
-    assert_eq!(window.start(theirs, &codex), Err(describe));
+    assert_eq!(window.start(theirs, &unknown), Err(describe));
     // Another program in the owner's terminal, one that does take prompts.
-    rig.set(&codex, APP, AgentState::Idle);
-    assert_eq!(window.start(theirs, &codex), refused(CHANGED));
+    rig.set(&unknown, APP, AgentState::Idle);
+    assert_eq!(window.start(theirs, &unknown), refused(CHANGED));
 
     rig.state(AgentState::Idle);
     rig.move_to(&rig.away());
@@ -914,6 +915,45 @@ fn a_late_receipt_types_no_withdrawn_start() {
         window.start(next, &rig.term).unwrap();
         window.delivered(next, Sent);
         rig.typed(&[line(next)]);
+    }
+}
+
+/// The same while Codex's screen is being looked at.
+#[test]
+fn a_start_withdrawn_during_the_look_is_not_typed() {
+    for way in ["postpone", "done", "drop_start", "remove"] {
+        let rig = rig();
+        rig.set(&rig.term, "codex", AgentState::Idle);
+        let empty = CursorRow {
+            column: 2,
+            text: "› Ask Codex to do anything".to_owned(),
+            dim: "Ask Codex to do anything".to_owned(),
+            above: String::new(),
+        };
+        let control = &rig.server.control;
+        control.set_cursor_row(&rig.term, Ok(Some(empty)));
+        let mut window = rig.window();
+        let id = rig.add();
+        let hold = control.hold_looks();
+        window.start(id, &rig.term).unwrap();
+        window.delivered(id, Sending);
+        assert!(wait_until(ANSWER_WAIT, || control.looks() == 1));
+        match way {
+            "postpone" => {
+                let until_ms = 9_000_000_000_000;
+                window.act(id, ItemAction::Postpone { until_ms }).unwrap();
+            }
+            "done" => window.act(id, ItemAction::Done).unwrap(),
+            "drop_start" => window.act(id, ItemAction::DropStart).unwrap(),
+            _ => rig.remove(id),
+        }
+        hold.release();
+        rig.stays_at(0);
+
+        let next = rig.add();
+        window.start(next, &rig.term).unwrap();
+        window.delivered(next, Sent);
+        rig.typed(&[format!("{}\n", line(next))]);
     }
 }
 

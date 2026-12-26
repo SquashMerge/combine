@@ -30,7 +30,7 @@ pub use agent_inbox::{AgentInbox, InboxOutcome, NoAgentInbox, NoInbox, SessionFa
 pub use backend::Half;
 pub use backend::{
     space_management_refused, AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError,
-    BackendResult, Blocked, Capabilities, DirectoryRead, HostDirectories, HostDirectory,
+    BackendResult, Blocked, Capabilities, CursorRow, DirectoryRead, HostDirectories, HostDirectory,
     PromptOutcome, PutResult, ReadHostDirectory, SpaceManagementAnswer, SpaceManagementProof,
     SpaceManagementWork, TerminalBackend,
 };

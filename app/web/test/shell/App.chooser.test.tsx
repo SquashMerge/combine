@@ -857,15 +857,17 @@ describe('App tile chooser Describe', () => {
     expect(isDisabled(within(chooser() as HTMLElement).getByRole('button', { name: 'Send' }))).toBe(true);
   });
 
-  it('an_unsubmitted_request_closes_the_chooser_and_says_so', async () => {
+  it('an_unsubmitted_request_stays_in_the_chooser_and_says_so', async () => {
     const { promptPort } = await setup();
     promptPort.setOutcome('unsubmitted');
     clickAgentTile();
     fireEvent.click(plus('t2'));
     await toDescribe();
     await send();
-    expect(chooser()).toBeNull();
-    expect(screen.getByText('Pasted into claude but not submitted: press Enter there.')).toBeTruthy();
+    expect(chooser()).not.toBeNull();
+    expect(within(chooser() as HTMLElement).getByRole('alert').textContent).toBe(
+      "Typed into claude, but no start was seen. It may still have arrived: look at its terminal.",
+    );
   });
 
   it('describe_uses_the_prompt_port_and_no_terminal_input', async () => {

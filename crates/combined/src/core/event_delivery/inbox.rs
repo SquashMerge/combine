@@ -26,6 +26,9 @@ pub enum SendTo {
 #[derive(Debug)]
 pub enum DeliveryResult {
     Typed(BackendResult<PromptOutcome>),
+    /// Nothing was typed: a prompt wouldn't have gone into the program's message box. Holds why,
+    /// for the user.
+    NotTaken(String),
     Inbox(InboxOutcome),
     /// Nothing was posted: the linked terminal runs `opencode --standalone`. Holds what a check
     /// of the session answered meanwhile, if it did.

@@ -3427,10 +3427,6 @@ export function App({
             return true;
           }}
           onSent={() => setChooser(null)}
-          onUnsubmitted={(label) => {
-            setChooser(null);
-            setPanelActionError(`Pasted into ${label} but not submitted: press Enter there.`);
-          }}
           onClose={() => setChooser(null)}
           {...(spawnPort === undefined ? {} : { spawnPort })}
           {...(promptPort === undefined ? {} : { promptPort })}

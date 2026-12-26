@@ -29,10 +29,11 @@ use combined::core::{
 };
 use combined::mcp_server::RespondArgs;
 use combined::model::{AgentState, AgentStatus, PanelBody, SpaceId, TermGroup, Thread};
-use combined::ports::{StoreError, ThreadStore, WallClock};
+use combined::ports::{CursorRow, StoreError, ThreadStore, WallClock};
 use combined::rpc::ServeOptions;
 use combined::testing::{
-    FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, MemoryFileStore, WireClient, ANSWER_WAIT,
+    FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, HeldReceipts, MemoryFileStore,
+    WireClient, ANSWER_WAIT,
 };
 use daemon_support::wait_until;
 use panel_support::{
@@ -74,6 +75,7 @@ struct Rig {
     stall: Arc<StallingStore>,
     /// Times how long a space has been unused.
     unused: Arc<FakeMonotonic>,
+    receipts: HeldReceipts,
     /// The first terminal of the project, idle. It makes the project a space.
     term: TermId,
     home: SpaceId,
@@ -87,6 +89,7 @@ fn rig_with(options: ServeOptions) -> Rig {
     let store = Arc::new(MemoryFileStore::new());
     let stall = Arc::new(StallingStore::new(Arc::clone(&store)));
     let unused = Arc::new(FakeMonotonic::new(1_000));
+    let receipts = HeldReceipts::default();
     let mut backend = FakeConfig::default();
     backend.capabilities.agent_state = true;
     backend.capabilities.prompt_delivery = true;
@@ -96,6 +99,7 @@ fn rig_with(options: ServeOptions) -> Rig {
             options,
             served: Some(stall.clone()),
             unused_clock: Some(unused.clone()),
+            receipts: Some(receipts.clone()),
             ..PanelServerConfig::default()
         },
         backend,
@@ -107,6 +111,7 @@ fn rig_with(options: ServeOptions) -> Rig {
         store,
         stall,
         unused,
+        receipts,
         term: TermId(String::new()),
         home,
     };
@@ -947,12 +952,12 @@ fn a_new_pick_takes_the_queue_along() {
 #[test]
 fn an_agent_that_takes_no_prompt_is_refused() {
     let rig = rig();
-    let codex = rig.agent(AgentState::Idle);
-    rig.set_app(&codex, "codex", AgentState::Idle);
+    let unknown = rig.agent(AgentState::Idle);
+    rig.set_app(&unknown, "another", AgentState::Idle);
     let silent = rig.server.spawn_terminal();
     rig.server.wait_terminal_in_space(&silent, &rig.home);
     let mut window = rig.window();
-    for terminal in [&codex, &silent] {
+    for terminal in [&unknown, &silent] {
         window
             .client
             .send_prompt(RequestId(900), terminal.clone(), "Describe");
@@ -972,6 +977,220 @@ fn an_agent_that_takes_no_prompt_is_refused() {
     let thread = late.held(PANEL, ThreadHold::NoAgent);
     assert_eq!(thread.requests.len(), 1);
     assert_eq!(thread.requests[0].id, id);
+}
+
+/// Codex says nothing when its menu closes, so Combine looks until the message can go.
+#[test]
+fn a_request_to_codex_waits_until_its_menu_is_closed() {
+    let rig = rig();
+    let codex = rig.agent(AgentState::Idle);
+    rig.set_app(&codex, "codex", AgentState::Idle);
+    let mut window = rig.window();
+    window.ask(PANEL, "first", Some(&codex));
+    let thread = window.held(PANEL, ThreadHold::Blocked);
+    assert_eq!(deliveries(&thread), [Queued]);
+    // Long enough for a second look, which finds the menu still open.
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(rig.prompts().is_empty());
+    let empty = CursorRow {
+        column: 2,
+        text: "› Ask Codex to do anything".to_owned(),
+        dim: "Ask Codex to do anything".to_owned(),
+        above: String::new(),
+    };
+    rig.server.control.set_cursor_row(&codex, Ok(Some(empty)));
+    window.delivered(PANEL, &[Sent]);
+    assert_eq!(rig.prompts().len(), 1);
+}
+
+/// A request dropped before its prompt is typed: during the look at Codex, or while any agent's
+/// send waits for the thread store. The others of the prompt still go.
+#[test]
+fn a_request_dropped_before_it_is_typed_is_left_out() {
+    for (app, both) in [("codex", false), ("codex", true), (APP, false), (APP, true)] {
+        let rig = rig();
+        let control = &rig.server.control;
+        rig.set_app(&rig.term, app, AgentState::Blocked);
+        let mut window = rig.window();
+        let dropped = window.ask(PANEL, "first", Some(&rig.term));
+        let other = both.then(|| window.ask(PANEL, "second", None));
+        window.held(PANEL, ThreadHold::Blocked);
+        let empty = CursorRow {
+            column: 2,
+            text: "› Ask Codex to do anything".to_owned(),
+            dim: "Ask Codex to do anything".to_owned(),
+            above: String::new(),
+        };
+        control.set_cursor_row(&rig.term, Ok(Some(empty)));
+        let look = (app == "codex").then(|| control.hold_looks());
+        if look.is_none() {
+            rig.receipts.hold();
+        }
+        rig.set_app(&rig.term, app, AgentState::Idle);
+        let sending = if both {
+            vec![Sending; 2]
+        } else {
+            vec![Sending]
+        };
+        window.delivered(PANEL, &sending);
+        if look.is_some() {
+            assert!(wait_until(ANSWER_WAIT, || control.looks() == 1));
+        }
+        window
+            .act(PANEL, ThreadAction::Close { id: dropped })
+            .unwrap();
+        match look {
+            Some(look) => look.release(),
+            None => rig.receipts.release(),
+        }
+        let Some(other) = other else {
+            rig.stays_at(0);
+            // The terminal is free for the next one.
+            let next = window.ask(PANEL, "next", None);
+            window.delivered(PANEL, &[Queued, Sent]);
+            line(&rig.prompts()[0], next, "next");
+            continue;
+        };
+        window.delivered(PANEL, &[Queued, Sent]);
+        rig.stays_at(1);
+        let prompt = &rig.prompts()[0];
+        line(prompt, other, "second");
+        assert!(prompt.text.contains("The user wrote each request below on"));
+        assert!(!prompt.text.contains("first"), "{}", prompt.text);
+    }
+}
+
+/// An agent's answer to the first copy marks the message sent, but the second copy still waits: a
+/// drop keeps it from being typed, and without one it is typed.
+#[test]
+fn a_resend_answered_before_it_is_typed_can_still_be_dropped() {
+    for (phase, drop) in [
+        (ResponsePhase::Start, true),
+        (ResponsePhase::Start, false),
+        (ResponsePhase::Done, false),
+    ] {
+        let rig = rig();
+        let mut window = rig.window();
+        let id = window.ask(PANEL, "why?", Some(&rig.term));
+        window.delivered(PANEL, &[Sent]);
+        rig.receipts.hold();
+        window.release(PANEL, &[id], &rig.term);
+        window.delivered(PANEL, &[Sending]);
+        let args = RespondArgs {
+            panel: PANEL.to_owned(),
+            requests: vec![id],
+            phase,
+            text: None,
+            by: Some(rig.term.clone()),
+        };
+        rig.server.panels.respond(&rig.home, args).unwrap();
+        window.delivered(PANEL, &[Sent]);
+        if drop {
+            window.act(PANEL, ThreadAction::Close { id }).unwrap();
+        }
+        rig.receipts.release();
+        if drop {
+            rig.stays_at(1);
+        } else {
+            assert!(wait_until(ANSWER_WAIT, || rig.prompts().len() == 2));
+            let prompts = rig.prompts();
+            assert_eq!(prompts[0].text, prompts[1].text);
+        }
+        // The terminal is free for the next one.
+        let next = window.ask(PANEL, "next", None);
+        window.delivered(PANEL, &[Sent, Sent]);
+        line(rig.prompts().last().unwrap(), next, "next");
+    }
+}
+
+/// The agent goes on with a request while the user's answer to it waits in a prompt, which marks
+/// the answer sent. Dropping the other request of that prompt leaves the answer in it.
+#[test]
+fn an_answer_marked_sent_is_typed_after_another_request_is_dropped() {
+    let rig = rig();
+    let mut window = rig.window();
+    let one = window.ask(PANEL, "first", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    asks(&rig, one, "Which?");
+    rig.set(&rig.term, AgentState::Blocked);
+    window.send(PANEL, "that one", None, Some(one)).unwrap();
+    let two = window.ask(PANEL, "second", None);
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.receipts.hold();
+    rig.set(&rig.term, AgentState::Idle);
+    window.delivered(PANEL, &[Sent, Sending, Sending]);
+
+    let args = RespondArgs {
+        panel: PANEL.to_owned(),
+        requests: vec![one],
+        phase: ResponsePhase::Reply,
+        text: Some("Still at it".to_owned()),
+        by: Some(rig.term.clone()),
+    };
+    rig.server.panels.respond(&rig.home, args).unwrap();
+    window.delivered(PANEL, &[Sent, Sent, Sending]);
+    window.act(PANEL, ThreadAction::Close { id: two }).unwrap();
+    rig.receipts.release();
+
+    window.delivered(PANEL, &[Sent, Sent, Queued]);
+    assert!(wait_until(ANSWER_WAIT, || rig.prompts().len() == 2));
+    rig.stays_at(2);
+    let text = &rig.prompts()[1].text;
+    let answer = format!("\n[request {one}, answer to the question] that one");
+    assert!(text.contains(&answer), "{text}");
+    assert!(!text.contains("second"), "{text}");
+}
+
+/// The text of two requests as the daemon types them together.
+fn both(rig: &Rig, requests: [(u64, &str); 2]) -> String {
+    let mut thread = Thread::new(rig.home.clone(), PANEL.to_owned());
+    for (id, text) in requests {
+        add_request(&mut thread, id, text, None, None, id).unwrap();
+    }
+    let most = DeliveryLimits::default().prompt_max_bytes;
+    let batch = take_prompt(&mut thread, "Checks", most).unwrap();
+    assert_eq!(batch.sends.len(), 2);
+    batch.prompt
+}
+
+/// A comment for another terminal comes while two requests wait to be typed, small ones or ones
+/// that only just fit together: they are typed as they were, where they were going.
+#[test]
+fn a_comment_for_another_terminal_changes_nothing_of_a_waiting_send() {
+    for fills in [false, true] {
+        let rig = rig();
+        let other = rig.agent(AgentState::Idle);
+        rig.set(&rig.term, AgentState::Blocked);
+        let mut window = rig.window();
+        let first = "x".repeat(if fills { 8_000 } else { 10 });
+        let one = window.ask(PANEL, &first, Some(&rig.term));
+        let most = DeliveryLimits::default().prompt_max_bytes;
+        let room = most - both(&rig, [(one, &first), (one + 1, "y")]).len();
+        // Less room is left than the words for one more comment take.
+        let second = "y".repeat(if fills { room - 9 } else { 10 });
+        let two = window.ask(PANEL, &second, None);
+        window.held(PANEL, ThreadHold::Blocked);
+        rig.receipts.hold();
+        rig.set(&rig.term, AgentState::Idle);
+        window.delivered(PANEL, &[Sending, Sending]);
+
+        let mut elsewhere = rig.window();
+        let comment = elsewhere.draft(PANEL, "over there");
+        elsewhere.send_drafts(PANEL, &[comment], Some(&other));
+        window.delivered(PANEL, &[Sending, Sending, Sending]);
+        rig.receipts.release();
+        window.delivered(PANEL, &[Sent, Sent, Sent]);
+
+        rig.stays_at(2);
+        let typed = |term: &TermId| {
+            let prompts = rig.prompts();
+            let mut at = prompts.into_iter().filter(|it| it.term == *term);
+            at.next().unwrap()
+        };
+        let text = both(&rig, [(one, &first), (two, &second)]);
+        assert_eq!(typed(&rig.term).text, text);
+        assert_eq!(comments(&typed(&other), &[comment]), [comment]);
+    }
 }
 
 #[test]

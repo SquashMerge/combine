@@ -371,9 +371,11 @@ fn a_creator_is_bound() {
     let rig = rig();
     let claude = rig.agent("claude-code");
     let antigravity = rig.agent("antigravity");
+    let codex = rig.agent("codex");
     let standalone = rig.agent("opencode");
     let channels = [
         ("claude", rig.channel(&claude), &claude),
+        ("codex", rig.channel(&codex), &codex),
         ("antigravity", rig.channel(&antigravity), &antigravity),
         (
             "standalone",
@@ -391,10 +393,10 @@ fn a_creator_is_bound() {
 fn an_unproven_creator_isnt_bound() {
     let rig = rig();
     let shared = rig.agent("opencode");
-    let codex = rig.agent("codex");
+    let unknown = rig.agent("another");
     let channels = [
         ("shared", rig.opencode(&shared, "opencode")),
-        ("codex", rig.channel(&codex)),
+        ("unknown", rig.channel(&unknown)),
         ("folder", rig.open(cwd_caller(&rig.server))),
     ];
     for (panel, mut wire) in channels {

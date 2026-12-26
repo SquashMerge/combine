@@ -236,6 +236,58 @@ pub struct HoldFacts<'a> {
 pub struct Batch {
     pub sends: Vec<(u64, usize)>,
     pub prompt: String,
+    pub parts: Parts,
+}
+
+impl Batch {
+    /// Marks the messages of `parts` as being sent.
+    fn new(thread: &mut Thread, parts: Parts) -> Batch {
+        let sends: Vec<(u64, usize)> = parts.lines.iter().map(|(message, _)| *message).collect();
+        mark_sending(thread, &sends);
+        Batch {
+            sends,
+            prompt: parts.text(),
+            parts,
+        }
+    }
+}
+
+/// A prompt in the parts it is made of, so that a message can be taken out and every other one is
+/// typed exactly as it was. What the first line says is true of any part of the messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parts {
+    header: String,
+    /// Each message, as request and message index, with all that is typed for it.
+    lines: Vec<((u64, usize), String)>,
+}
+
+impl Parts {
+    pub fn text(&self) -> String {
+        let lines = self.lines.iter().map(|(_, text)| text.as_str());
+        std::iter::once(self.header.as_str()).chain(lines).collect()
+    }
+
+    /// The request of each message.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.lines.iter().map(|((id, _), _)| *id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Without the messages of the requests that are `gone`; `None` when none is.
+    pub fn without(&self, gone: impl Fn(u64) -> bool) -> Option<Parts> {
+        self.ids().any(&gone).then(|| Parts {
+            header: self.header.clone(),
+            lines: self
+                .lines
+                .iter()
+                .filter(|((id, _), _)| !gone(*id))
+                .cloned()
+                .collect(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -1051,19 +1103,14 @@ pub fn take_prompt(thread: &mut Thread, title: &str, max_bytes: usize) -> Option
         .iter()
         .filter(|(.., position, index)| *index == 0 && thread.requests[*position].anchor.is_some())
         .count();
-    let mut sends: Vec<(u64, usize)> = Vec::new();
     // A bound agent whose terminal runs another program gets nothing typed.
     let dollar = dollar(thread.agent.as_ref().map(|agent| agent.app.as_str()));
-    let mut lines = String::new();
-    let mut prompt = String::new();
+    let mut parts = Parts::default();
+    let mut size = 0;
     let mut anchors: Vec<&Anchor> = Vec::new();
     for (.., position, index) in queue {
         let request = &thread.requests[position];
-        let mut ids: Vec<u64> = sends
-            .iter()
-            .map(|(id, _)| *id)
-            .chain([request.id])
-            .collect();
+        let mut ids: Vec<u64> = parts.ids().chain([request.id]).collect();
         ids.sort_unstable();
         ids.dedup();
         if ids.len() > PROMPT_REQUESTS_MAX {
@@ -1078,10 +1125,10 @@ pub fn take_prompt(thread: &mut Thread, title: &str, max_bytes: usize) -> Option
             queued_comments - anchors.len(),
             dollar,
         );
-        let room = max_bytes.saturating_sub(header.len() + lines.len() + 1);
+        let room = max_bytes.saturating_sub(header.len() + size + 1);
         let mut line = prompt_line(request, index, ROOM, dollar);
         if line.len() > room {
-            if !sends.is_empty() {
+            if !parts.is_empty() {
                 break;
             }
             for smaller in ROOM_SMALLER {
@@ -1091,28 +1138,31 @@ pub fn take_prompt(thread: &mut Thread, title: &str, max_bytes: usize) -> Option
                 }
             }
         }
-        lines.push('\n');
-        lines.push_str(&line);
-        prompt = format!("{header}{lines}");
-        sends.push((request.id, index));
+        size += line.len() + 1;
+        parts.header = header;
+        parts.lines.push(((request.id, index), format!("\n{line}")));
     }
-    if sends.is_empty() {
-        return None;
-    }
-    mark_sending(thread, &sends);
-    Some(Batch { sends, prompt })
+    (!parts.is_empty()).then(|| Batch::new(thread, parts))
 }
 
-/// The same for the thread of a Start: its prompt is the queued text alone.
+/// As `take_prompt`, for the thread of a Start: its prompt is the queued text alone.
 pub fn take_start(thread: &mut Thread) -> Option<Batch> {
     let (.., position, index) = waiting(thread).min()?;
     let request = &thread.requests[position];
     let Some(ThreadMessage::User { text, .. }) = request.messages.get(index) else {
         return None;
     };
-    let (prompt, sends) = (text.clone(), vec![(request.id, index)]);
-    mark_sending(thread, &sends);
-    Some(Batch { sends, prompt })
+    let parts = Parts {
+        header: String::new(),
+        lines: vec![((request.id, index), text.clone())],
+    };
+    Some(Batch::new(thread, parts))
+}
+
+/// Whether the user took the request out of the thread: closed or removed it. An agent's answer
+/// doesn't, whatever it says.
+pub fn taken_out(thread: &Thread, id: u64) -> bool {
+    !position(thread, id).is_ok_and(|at| thread.requests[at].phase != RequestPhase::Closed)
 }
 
 fn mark_sending(thread: &mut Thread, sends: &[(u64, usize)]) {
@@ -1416,7 +1466,8 @@ fn waiting(thread: &Thread) -> impl Iterator<Item = (u64, u64, usize, usize)> + 
 
 /// The first line of a prompt. It comes before any user text, so a text starting with `/` or
 /// `!` isn't a command. `anchors` are of the comments in the prompt, and `more` is how many
-/// comments are left for later ones.
+/// comments are left for later ones. With several requests it holds for any of them alone, since
+/// others may be taken out before it is typed (`Parts`).
 fn header(
     thread: &Thread,
     title: &str,
@@ -1426,12 +1477,9 @@ fn header(
     dollar: Dollar,
 ) -> String {
     let (requests, words) = if count == 1 {
-        ("1 request".to_owned(), " It is the user's own words.")
+        ("1 request", " It is the user's own words.")
     } else {
-        (
-            format!("{count} requests"),
-            " They are the user's own words.",
-        )
+        ("each request below", " Each is the user's own words.")
     };
     let title = escape_text(title, TITLE_SHOWN_MAX_BYTES, dollar);
     // A JSON string that reads back as the ID, so `respond` takes what it says.
@@ -1484,7 +1532,7 @@ fn about_quotes(anchors: &[&Anchor], alone: bool) -> String {
     let is = if alone {
         "It is a comment"
     } else {
-        "Some are comments"
+        "Any comment here is"
     };
     let reviews = anchors
         .iter()

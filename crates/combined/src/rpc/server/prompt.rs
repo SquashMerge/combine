@@ -113,6 +113,15 @@ impl Server {
         }
     }
 
+    /// Refuses a prompt that the terminal's program wouldn't have taken; nothing was typed.
+    pub(super) fn prompt_not_taken(&mut self, call: PromptCall, why: String) {
+        let PromptCall { conn, request } = call;
+        if let Some(state) = self.conns.get_mut(&conn) {
+            state.prompts = state.prompts.saturating_sub(1);
+            self.refuse_prompt(conn, request, ErrorCode::TerminalBusy, why);
+        }
+    }
+
     /// Answers the prompt whose send ended. A closed connection leaves the send running and
     /// drops the answer.
     pub(super) fn prompt_outcome(

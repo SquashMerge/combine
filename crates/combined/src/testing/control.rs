@@ -4,7 +4,7 @@
 use combine_protocol::{Display, Fidelity, TermId};
 
 use crate::model::{AgentStatus, Foreground, SpawnSpec};
-use crate::ports::{BackendError, BackendResult, Half};
+use crate::ports::{BackendError, BackendResult, CursorRow, Half};
 
 use super::world::{lock, Shared};
 use super::{
@@ -170,8 +170,7 @@ impl FakeControl {
         lock(&self.world).fail_next_remove(error);
     }
 
-    /// The next `send_prompt` that has no earlier script answers `answer`. `Unsubmitted`
-    /// panics unless the fake's `capabilities.submit_guard` is on.
+    /// The next `send_prompt` that has no earlier script answers `answer`.
     pub fn answer_next_send(&self, answer: FakeSendAnswer) {
         lock(&self.world).script_send(answer);
     }
@@ -184,6 +183,21 @@ impl FakeControl {
     /// From now on `foreground` answers `answer` for the terminal.
     pub fn set_foreground(&self, term: &TermId, answer: BackendResult<Option<Foreground>>) {
         lock(&self.world).script_foreground(term, answer);
+    }
+
+    /// From now on `cursor_row` answers `answer` for the terminal.
+    pub fn set_cursor_row(&self, term: &TermId, answer: BackendResult<Option<CursorRow>>) {
+        lock(&self.world).script_cursor_row(term, answer);
+    }
+
+    /// Every later `cursor_row` call waits until the hold is released or dropped.
+    pub fn hold_looks(&self) -> FakeHold {
+        lock(&self.world).hold_looks()
+    }
+
+    /// How many times `cursor_row` was called.
+    pub fn looks(&self) -> usize {
+        lock(&self.world).looks()
     }
 
     /// Every later `foreground` call waits until the hold is released or dropped.

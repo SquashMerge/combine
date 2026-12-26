@@ -15,7 +15,7 @@ import {
 } from '../model/panelThreads';
 import { popupPrompt } from '../model/popupPrompt';
 import type { SpaceKey } from '../model/space';
-import { TerminalActionError } from '../model/terminalActions';
+import { TerminalActionError, typedNothing } from '../model/terminalActions';
 import type { Drawing as DrawnTexts } from '../panels/drawing';
 import { picked, startingChoice } from '../panels/RequestThread';
 import type { DrawnAnchor, TextComments } from '../panels/usePassageComments';
@@ -65,9 +65,6 @@ const EMPTY: DetailEntry = {
   drafts: [], box: null, wantsFocus: false, expanded: false, scrollTo: null, choice: null, out: false, unsure: null,
   said: null, drawn: 0,
 };
-
-/** Codes that say the host typed nothing. */
-const REFUSED = new Set(['unknown_terminal', 'invalid_request', 'not_supported', 'no_agent_status', 'terminal_busy', 'remote_terminal']);
 
 export const countOf = (count: number): string => `${count} ${count === 1 ? 'comment' : 'comments'}`;
 
@@ -410,10 +407,10 @@ export class DetailCommentStore {
           refused(`${agent.name} is waiting for an answer in its terminal. Nothing was sent.`);
           return;
         case 'unsubmitted':
-          unsure(`The comments are typed in ${agent.name}'s terminal but not submitted. Press Enter there, then discard them here.`);
+          unsure(`Typed into ${agent.name}, but no start was seen. They may still have arrived: look at its terminal before you send again.`);
       }
     } catch (cause) {
-      if (cause instanceof TerminalActionError && REFUSED.has(cause.code ?? '')) refused(`Not sent: ${cause.message}`);
+      if (cause instanceof TerminalActionError && typedNothing(cause)) refused(`Not sent: ${cause.message}`);
       else unsure(`They may have arrived. Check ${agent.name}'s terminal before you send again.`);
     }
   }

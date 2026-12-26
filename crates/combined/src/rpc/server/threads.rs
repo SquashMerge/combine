@@ -3,9 +3,10 @@
 //! terminal's send slot, as `send_prompt` does. The Start of a tracker item is a thread too, under
 //! an ID no panel can have; it reaches clients inside its item.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use combine_protocol::{
     self as wire, DaemonMessage, ErrorCode, ErrorMessage, PanelThreadAction, PanelThreadDone,
@@ -19,9 +20,9 @@ use crate::core::{
     add_draft, add_request, answer_question, close_request, comment_sent, edit_draft, finish_send,
     hold, keyed, oldest_queued, other_program, question_title, release, remove, respond,
     restore_thread, rewrite_draft, send_drafts, sent_differs, start_text, start_thread_id,
-    started_item, take_prompt, take_start, DeliveryFacts, DeliveryView, Hold, HoldFacts, Keyed,
-    PanelApiError, PromptStart, Responded, Response, ResponsePhase, SendOutcome, SendTicket,
-    ThreadRefusal, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    started_item, take_prompt, take_start, taken_out, DeliveryFacts, DeliveryView, Hold, HoldFacts,
+    Keyed, PanelApiError, Parts, PromptStart, Responded, Response, ResponsePhase, SendOutcome,
+    SendTicket, ThreadRefusal, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
@@ -46,50 +47,94 @@ struct ThreadSend {
     started: AgentStatus,
     /// The terminal reported another status while the send was out.
     changed: bool,
+    /// Its prompt, fixed when it is made: until it is typed a message can only be taken out of it.
+    parts: Parts,
+    /// The messages in it that its outcome settles: those no answer has proved to have arrived.
     messages: Vec<(u64, usize)>,
     /// Resolves once the messages are on disk as being sent; `None` once the send took it.
     stored: Option<BoxFuture<'static, bool>>,
+    /// They are.
+    on_disk: Arc<AtomicBool>,
     typing: Typing,
 }
 
-const WAITING: u8 = 0;
-const TYPING: u8 = 1;
-const WITHDRAWN: u8 = 2;
+enum Handover {
+    /// Not yet; with the text to type instead when part of it was withdrawn.
+    Waiting(Option<String>),
+    Typing,
+    Withdrawn,
+}
 
 /// Whether a send's prompt was handed to the backend or withdrawn: one of the two, decided once.
-#[derive(Clone, Default)]
-pub(super) struct Typing(Arc<AtomicU8>);
+#[derive(Clone)]
+pub(super) struct Typing(Arc<Mutex<Handover>>);
+
+impl Default for Typing {
+    fn default() -> Typing {
+        Typing(Arc::new(Mutex::new(Handover::Waiting(None))))
+    }
+}
 
 impl Typing {
-    fn decide(&self, to: u8) -> bool {
-        self.0
-            .compare_exchange(WAITING, to, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+    fn state(&self) -> MutexGuard<'_, Handover> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the prompt to be typed; `false` when it was withdrawn.
-    pub(super) fn begin(&self) -> bool {
-        self.decide(TYPING)
+    /// Takes the prompt to be typed: `text`, or what is left of it. `None` when it was withdrawn.
+    pub(super) fn begin(&self, text: String) -> Option<String> {
+        let mut state = self.state();
+        let Handover::Waiting(less) = &mut *state else {
+            return None;
+        };
+        let text = less.take().unwrap_or(text);
+        *state = Handover::Typing;
+        Some(text)
     }
 
     /// Keeps the prompt from ever being typed, unless it was handed over already.
     fn withdraw(&self) {
-        self.decide(WITHDRAWN);
+        self.reduce(None);
+    }
+
+    /// Has `less` typed instead, or nothing; `false` when the prompt was handed over or withdrawn
+    /// already.
+    fn reduce(&self, less: Option<String>) -> bool {
+        let mut state = self.state();
+        let waiting = matches!(*state, Handover::Waiting(_));
+        if waiting {
+            *state = less.map_or(Handover::Withdrawn, |less| Handover::Waiting(Some(less)));
+        }
+        waiting
+    }
+
+    fn waiting(&self) -> bool {
+        matches!(*self.state(), Handover::Waiting(_))
     }
 
     fn began(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == TYPING
+        matches!(*self.state(), Handover::Typing)
     }
 
     fn withdrawn(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == WITHDRAWN
+        matches!(*self.state(), Handover::Withdrawn)
     }
 }
 
 /// What a thread's send waits on before it types, and tells.
 pub(super) struct SendGate {
     pub(super) stored: BoxFuture<'static, bool>,
+    /// Set once `stored` resolved to `true`.
+    pub(super) on_disk: Arc<AtomicBool>,
     pub(super) typing: Typing,
+}
+
+/// A step of looking at a held terminal again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Look {
+    /// It is time to look.
+    Due,
+    /// It was looked at: whether its program takes a prompt.
+    Seen { taken: bool },
 }
 
 pub(super) struct Threads {
@@ -99,6 +144,9 @@ pub(super) struct Threads {
     /// The terminals whose last send typed nothing, with what the agent reported then: nothing
     /// more goes to one until that changes.
     held: HashMap<TermId, AgentStatus>,
+    /// The held terminals whose screen will be looked at, and each step of that.
+    looking: HashSet<TermId>,
+    pub(super) looks: FuturesUnordered<BoxFuture<'static, (TermId, Look)>>,
     /// Why each thread's queued messages waited at the last pass, for those that did.
     holds: BTreeMap<ThreadKey, Hold>,
     /// The other program in each bound terminal that runs one, as watchers were last owed it.
@@ -123,6 +171,8 @@ impl Threads {
             threads,
             sends: BTreeMap::new(),
             held: HashMap::new(),
+            looking: HashSet::new(),
+            looks: FuturesUnordered::new(),
             holds: BTreeMap::new(),
             other_apps: BTreeMap::new(),
             unsaved: BTreeSet::new(),
@@ -139,8 +189,39 @@ impl Threads {
         let send = self.sends.get_mut(&ticket)?;
         Some(SendGate {
             stored: send.stored.take()?,
+            on_disk: Arc::clone(&send.on_disk),
             typing: send.typing.clone(),
         })
+    }
+
+    /// The terminal of a send that is running, when it is a thread's.
+    pub(super) fn sending_to(&self, ticket: SendTicket) -> Option<TermId> {
+        Some(self.sends.get(&ticket)?.terminal.clone())
+    }
+
+    /// Runs `step` for a held terminal, unless one runs for it already.
+    pub(super) fn look_later(
+        &mut self,
+        terminal: TermId,
+        step: impl Future<Output = Look> + Send + 'static,
+    ) {
+        if self.looking.insert(terminal.clone()) {
+            self.looks.push(step.map(|look| (terminal, look)).boxed());
+        }
+    }
+
+    /// Takes a step's end. Whether to go on: the terminal is still held, and a message still waits
+    /// for it.
+    pub(super) fn looked(&mut self, terminal: &TermId, look: Look) -> bool {
+        self.looking.remove(terminal);
+        let waits = self.threads.values().any(|thread| {
+            thread.agent.as_ref().map(|agent| &agent.terminal) == Some(terminal)
+                && oldest_queued(thread).is_some()
+        });
+        if look == (Look::Seen { taken: true }) || !waits {
+            self.held.remove(terminal);
+        }
+        self.held.contains_key(terminal)
     }
 
     /// Lets the store go, which waits for the writes still queued.
@@ -416,6 +497,14 @@ impl Server {
         self.driver.backend().instance().unwrap_or_default()
     }
 
+    fn thread_title(&self, key: &ThreadKey) -> String {
+        self.panels
+            .get(&key.0, &key.1)
+            .ok()
+            .and_then(|(view, _)| view.file.title)
+            .unwrap_or_else(|| key.1.clone())
+    }
+
     /// Types the oldest queued messages of a thread that fit one prompt. They are stored as
     /// being sent before the send starts.
     fn send_thread(&mut self, key: &ThreadKey) {
@@ -431,12 +520,7 @@ impl Server {
         let batch = if started_item(&key.1).is_some() {
             take_start(&mut next)
         } else {
-            let title = self
-                .panels
-                .get(&key.0, &key.1)
-                .ok()
-                .and_then(|(view, _)| view.file.title)
-                .unwrap_or_else(|| key.1.clone());
+            let title = self.thread_title(key);
             take_prompt(&mut next, &title, self.delivery.limits().prompt_max_bytes)
         };
         let Some(batch) = batch else {
@@ -462,8 +546,10 @@ impl Server {
                 terminal,
                 started: status,
                 changed: false,
+                parts: batch.parts,
                 messages: batch.sends,
                 stored: Some(self.threads.store.stored(&key.0, &key.1)),
+                on_disk: Arc::default(),
                 typing: Typing::default(),
             },
         );
@@ -478,10 +564,12 @@ impl Server {
         let Some(send) = self.threads.sends.remove(&ticket) else {
             return;
         };
-        // Its thread was dropped, and one under the same ID now is another.
+        // Its thread was dropped, and one under the same ID now is another; or its requests were
+        // closed, and their messages are queued again.
         if send.typing.withdrawn() {
             return;
         }
+        let on_disk = send.on_disk.load(Ordering::SeqCst);
         let typing = send.typing.began();
         let outcome = match result {
             _ if !typing => SendOutcome::NotTyped,
@@ -496,7 +584,7 @@ impl Server {
             Ok(Err(_)) | Err(Aborted) => SendOutcome::Unsure,
         };
         match outcome {
-            _ if !typing => {}
+            _ if !on_disk => {}
             // A status seen while the send was out is the change the hold would wait for.
             SendOutcome::NotTyped if !send.changed => {
                 self.threads.held.insert(send.terminal, send.started);
@@ -515,7 +603,7 @@ impl Server {
         if changed {
             self.keep_thread(thread);
         }
-        if !typing {
+        if !on_disk {
             self.threads.unsaved.insert(send.key.clone());
             let recovered = self.threads.store.recovered(&send.key.0, &send.key.1);
             self.threads
@@ -529,9 +617,37 @@ impl Server {
         self.threads.unsaved.remove(key);
     }
 
+    /// Takes the requests the user closed or removed out of the thread's prompts that aren't typed
+    /// yet. Nothing else changes a prompt once it is made: not who the thread is bound to now, not
+    /// what is queued since, not an answer. What was taken out is queued again, which a closed
+    /// request's messages never leave.
+    fn withdraw_closed(&mut self, key: &ThreadKey, thread: &mut Thread) {
+        for send in self.threads.sends.values_mut().filter(|it| it.key == *key) {
+            // One that was withdrawn may be of an earlier thread of this panel.
+            if !send.typing.waiting() {
+                continue;
+            }
+            let Some(left) = send.parts.without(|id| taken_out(thread, id)) else {
+                continue;
+            };
+            if !send.typing.reduce((!left.is_empty()).then(|| left.text())) {
+                continue;
+            }
+            send.parts = left;
+            send.messages.retain(|(id, index)| {
+                let out = taken_out(thread, *id);
+                if out {
+                    finish_send(thread, *id, *index, SendOutcome::NotTyped);
+                }
+                !out
+            });
+        }
+    }
+
     /// Stores a thread that changed and has it pushed.
-    fn keep_thread(&mut self, thread: Thread) {
+    fn keep_thread(&mut self, mut thread: Thread) {
         let key = (thread.space.clone(), thread.panel.clone());
+        self.withdraw_closed(&key, &mut thread);
         self.threads.store.put(&thread);
         let other_app = self.other_app(&thread);
         self.note_other_app(key.clone(), other_app);
@@ -1034,18 +1150,15 @@ impl Server {
         // By the request, not the key: a send of an earlier, dropped Start of the item has that
         // key too, and may still be out.
         let request = thread.requests.first().map(|request| request.id);
-        let send = self.threads.sends.values().find(|send| {
-            let mut messages = send.messages.iter();
-            messages.any(|(id, _)| Some(*id) == request)
-        });
-        let handed_over = match send {
-            // Withdrawn here, or too late for that.
-            Some(send) => {
+        // Withdrawn here, or too late for that: the last send says which, since one before it may
+        // still be out.
+        let mut handed_over = oldest_queued(thread).is_none();
+        for send in self.threads.sends.values() {
+            if send.parts.ids().any(|id| Some(id) == request) {
                 send.typing.withdraw();
-                send.typing.began()
+                handed_over = send.typing.began();
             }
-            None => oldest_queued(thread).is_none(),
-        };
+        }
         if !handed_over {
             self.drop_thread(&key);
         }
@@ -1530,17 +1643,50 @@ mod tests {
         assert!(rig.server.threads.held.is_empty());
     }
 
+    /// A message for another terminal doesn't keep this one looked at.
+    #[tokio::test]
+    async fn a_terminal_no_message_waits_for_is_not_looked_at_again() {
+        let mut rig = Rig::new().await;
+        let terminal = TermId("fake:t1".to_owned());
+        let waiting = key(&rig, "waiting");
+        let mut queued = Thread::new(waiting.0.clone(), waiting.1.clone());
+        add_request(&mut queued, 1, "why?", None, None, 0).unwrap();
+        let agent = |terminal: &str| {
+            Some(ThreadAgent {
+                terminal: TermId(terminal.to_owned()),
+                app: "codex".to_owned(),
+                instance: String::new(),
+            })
+        };
+        let threads = &mut rig.server.threads;
+        for (bound, goes_on) in [("fake:t1", true), ("fake:t2", false)] {
+            queued.agent = agent(bound);
+            threads.threads.insert(waiting.clone(), queued.clone());
+            for look in [Look::Due, Look::Seen { taken: false }] {
+                let status = AgentStatus::new(AgentState::Idle);
+                threads.held.insert(terminal.clone(), status);
+                assert_eq!(threads.looked(&terminal, look), goes_on, "{bound} {look:?}");
+                assert_eq!(threads.held.contains_key(&terminal), goes_on);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_send_of_a_dropped_thread_leaves_nothing_to_its_id() {
         let mut rig = Rig::new().await;
         let ticket = SendTicket(1);
+        let mut thread = Thread::new(rig.space.clone(), "dropped".to_owned());
+        add_request(&mut thread, 1, "why?", None, None, 0).unwrap();
+        let batch = take_prompt(&mut thread, "Checks", 16_384).unwrap();
         let send = ThreadSend {
             key: key(&rig, "dropped"),
             terminal: TermId("fake:t1".to_owned()),
             started: AgentStatus::new(AgentState::Idle),
             changed: false,
-            messages: vec![(1, 0)],
+            parts: batch.parts,
+            messages: batch.sends,
             stored: None,
+            on_disk: Arc::default(),
             typing: Typing::default(),
         };
         rig.server.threads.sends.insert(ticket, send);

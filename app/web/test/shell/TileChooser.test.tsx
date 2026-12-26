@@ -10,7 +10,7 @@ import {
   describeOption,
   describeRequest,
 } from '../../src/model/tileChooser';
-import type { ActionSession } from '../../src/model/terminalActions';
+import { type ActionSession, TerminalActionError } from '../../src/model/terminalActions';
 import { TileChooser } from '../../src/shell/TileChooser';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
@@ -72,7 +72,6 @@ function mount(over: Over = {}) {
       return true;
     }),
     onSent: vi.fn(),
-    onUnsubmitted: vi.fn(),
     onClose: vi.fn(),
   };
   const chooser = (latest: DescribeOption) => (
@@ -506,23 +505,132 @@ describe('TileChooser Describe step', () => {
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a chart');
     expect(isDisabled(button('Send'))).toBe(false);
     expect(view.onSent).not.toHaveBeenCalled();
-    expect(view.onUnsubmitted).not.toHaveBeenCalled();
     expect(view.onClose).not.toHaveBeenCalled();
   });
 
-  it('unsubmitted_closes_with_the_label_and_the_focus_on_the_opener', async () => {
-    const outside = document.createElement('button');
-    document.body.append(outside);
-    outside.focus();
+  it('unsubmitted_stays_open_with_the_text_kept_and_never_says_sent', async () => {
     const promptPort = new MemoryPromptPort();
     promptPort.setOutcome('unsubmitted');
     const view = await toDescribe({ promptPort });
     type('a chart');
     fireEvent.click(button('Send'));
     await act(async () => {});
-    expect(view.onUnsubmitted).toHaveBeenCalledWith('claude');
+    expect(screen.getByRole('alert').textContent).toBe(
+      "Typed into claude, but no start was seen. It may still have arrived: look at its terminal.",
+    );
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a chart');
+    expect(isDisabled(button('Send'))).toBe(false);
+    expect(promptPort.calls).toHaveLength(1);
     expect(view.onSent).not.toHaveBeenCalled();
-    expect(document.activeElement).toBe(outside);
+    expect(view.onClose).not.toHaveBeenCalled();
+  });
+
+  it('a_request_with_no_start_seen_is_sent_again_only_after_a_question', async () => {
+    const promptPort = new MemoryPromptPort();
+    promptPort.setOutcome('unsubmitted');
+    const view = await toDescribe({ promptPort });
+    type('a chart');
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    const question = 'Send it again? claude may already have the last one: look there first.';
+    // An edit doesn't take the question away, and a double-click doesn't answer it.
+    type('a chart of it');
+    fireEvent.click(button('Send'), { detail: 1 });
+    expect(screen.getByRole('alert').textContent).toBe(question);
+    fireEvent.click(button('Send again'), { detail: 2 });
+    await act(async () => {});
+    expect(promptPort.calls).toHaveLength(1);
+    // Held back this time, so the first one is still in doubt.
+    promptPort.setOutcome('held');
+    fireEvent.click(button('Send again'), { detail: 1 });
+    await act(async () => {});
+    expect(promptPort.calls).toHaveLength(2);
+    fireEvent.click(button('Send'), { detail: 1 });
+    await act(async () => {});
+    expect(screen.getByRole('alert').textContent).toBe(question);
+    expect(promptPort.calls).toHaveLength(2);
+    promptPort.setOutcome('sent');
+    fireEvent.click(button('Send again'), { detail: 1 });
+    await act(async () => {});
+    expect(promptPort.calls).toHaveLength(3);
+    expect(view.onSent).toHaveBeenCalledOnce();
+  });
+
+  it('a_failure_asks_before_the_next_send_unless_the_host_typed_nothing', async () => {
+    for (const [error, sends] of [[new TerminalActionError('terminal_busy', 'a menu is open'), 2], [new Error('no answer'), 1]] as const) {
+      const promptPort = new MemoryPromptPort();
+      const sendPrompt = vi.spyOn(promptPort, 'sendPrompt').mockRejectedValue(error);
+      await toDescribe({ promptPort });
+      type('a chart');
+      for (let press = 0; press < 2; press += 1) {
+        fireEvent.click(button('Send'));
+        await act(async () => {});
+      }
+      expect(sendPrompt).toHaveBeenCalledTimes(sends);
+      cleanup();
+    }
+  });
+
+  it('the_question_names_the_agent_that_may_have_the_request', async () => {
+    const promptPort = new MemoryPromptPort();
+    promptPort.setOutcome('unsubmitted');
+    const view = await toDescribe({ promptPort });
+    type('a chart');
+    const press = async (name: string) => {
+      fireEvent.click(button(name), { detail: 1 });
+      await act(async () => {});
+    };
+    await press('Send');
+    view.describeNow.mockReturnValue({ ...ENABLED, agent: { ...AGENT, id: 'hc:other' as TermId, name: 'codex' }, label: 'codex' });
+    await press('Send');
+    expect(screen.getByText('Sends to codex')).toBeTruthy();
+    await press('Send');
+    expect(screen.getByRole('alert').textContent).toBe('Send it again? claude may already have the last one: look there first.');
+    await press('Send again');
+    expect(promptPort.calls.map((call) => call.terminal)).toEqual(['hc:agent', 'hc:other']);
+    await press('Send');
+    expect(screen.getByRole('alert').textContent).toContain('claude and codex may already have');
+  });
+
+  it('the_question_tells_terminals_of_one_name_apart', async () => {
+    const promptPort = new MemoryPromptPort();
+    promptPort.setOutcome('unsubmitted');
+    const codex = (id: string) => ({ ...ENABLED, agent: { ...AGENT, id: id as TermId, name: 'codex' }, label: 'codex' });
+    const view = await toDescribe({ promptPort, describe: codex('t3') });
+    type('a chart');
+    const press = async (name: string) => {
+      fireEvent.click(button(name), { detail: 1 });
+      await act(async () => {});
+    };
+    await press('Send');
+    view.describeNow.mockReturnValue(codex('t5'));
+    await press('Send');
+    await press('Send');
+    expect(screen.getByRole('alert').textContent).toContain('again? codex · t3 may already have');
+    await press('Send again');
+    await press('Send');
+    expect(screen.getByRole('alert').textContent).toContain('again? codex · t3 and codex · t5 may already have');
+    expect(promptPort.calls.map((call) => call.terminal)).toEqual(['t3', 't5']);
+  });
+
+  it('the_question_goes_by_the_present_name_of_the_terminal_shown', async () => {
+    const promptPort = new MemoryPromptPort();
+    promptPort.setOutcome('unsubmitted');
+    const named = (id: string, name: string) => ({ ...ENABLED, agent: { ...AGENT, id: id as TermId, name }, label: name });
+    const view = await toDescribe({ promptPort, describe: named('t3', 'codex') });
+    type('a chart');
+    const press = async (name: string) => {
+      fireEvent.click(button(name), { detail: 1 });
+      await act(async () => {});
+    };
+    await press('Send');
+    view.describeNow.mockReturnValue(named('t5', 'reviewer'));
+    await press('Send');
+    await press('Send');
+    await press('Send again');
+    view.describeNow.mockReturnValue(named('t5', 'codex'));
+    await press('Send');
+    expect(screen.getByRole('alert').textContent).toContain('again? codex · t3 and codex · t5 may already have');
   });
 
   it('a_rejection_stays_open_with_the_text_kept_and_the_message', async () => {

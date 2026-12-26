@@ -144,6 +144,8 @@ afterEach(() => {
   cleanup();
 });
 
+const GONE = 'The tile is gone, and the text you wrote with it.';
+
 describe('App layout tabs: a terminal pinned in two of them', () => {
   const both = [main(tile('t1', [pin('term-1')]), tile('t2')), second(tile('r1', [pin('term-1')]))];
 
@@ -259,7 +261,7 @@ describe('App layout tabs: a chooser whose tile leaves the shown tab', () => {
   const tileMoved = [layoutTab('main', tile('t1', [ACTIVE_TERMINAL_TAB])), second(split(tile('r1'), tile('t2')))];
   const tileClosed = [layoutTab('main', tile('t1', [ACTIVE_TERMINAL_TAB])), second(tile('r1'))];
 
-  it('keeps a Describe that is out, and says it was pasted but not submitted', async () => {
+  it('keeps a Describe that is out, and says the agent did not start', async () => {
     const app = await mountApp(start);
     app.promptPort.defer();
     await describeFrom('t2');
@@ -267,7 +269,7 @@ describe('App layout tabs: a chooser whose tile leaves the shown tab', () => {
     expect(chooser()).not.toBeNull();
     await act(async () => app.promptPort.resolve('unsubmitted'));
     expect(chooser()).toBeNull();
-    expect(actionError()).toBe('Pasted into claude but not submitted: press Enter there.');
+    expect(actionError()).toBe(`Typed into claude, but no start was seen. It may still have arrived: look at its terminal. ${GONE}`);
   });
 
   it('closes on a Describe that was sent, with no notice', async () => {
@@ -288,7 +290,7 @@ describe('App layout tabs: a chooser whose tile leaves the shown tab', () => {
     await push(app, tileClosed);
     await act(async () => app.promptPort.resolve('held'));
     expect(chooser()).toBeNull();
-    expect(actionError()).toBe('claude is waiting on something; try again when it\'s idle.');
+    expect(actionError()).toBe(`claude is waiting on something; try again when it's idle. ${GONE}`);
   });
 
   it('shows a failed Describe outside the dialog', async () => {
@@ -298,7 +300,7 @@ describe('App layout tabs: a chooser whose tile leaves the shown tab', () => {
     await push(app, tileClosed);
     await act(async () => app.promptPort.reject('gone'));
     expect(chooser()).toBeNull();
-    expect(actionError()).toBe('Couldn\'t send to claude: gone');
+    expect(actionError()).toBe(`Couldn't send to claude: gone ${GONE}`);
   });
 
   it('pins a start that was out, in its tile\'s new tab', async () => {

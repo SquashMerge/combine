@@ -15,6 +15,7 @@ mod events;
 mod fencing;
 mod frame;
 mod jsonrpc;
+mod look;
 mod pair;
 mod put;
 mod send;
@@ -40,8 +41,8 @@ use self::jsonrpc::{address_of, is_remote, term_id, Hello};
 use self::pair::{OpenError, OpenParams};
 use crate::model::{Foreground, SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
-    AttachOptions, Attachment, BackendError, BackendResult, Capabilities, PromptOutcome, PutResult,
-    ReadHostDirectory, SpaceManagementAnswer, SpaceManagementWork, TerminalBackend,
+    AttachOptions, Attachment, BackendError, BackendResult, Capabilities, CursorRow, PromptOutcome,
+    PutResult, ReadHostDirectory, SpaceManagementAnswer, SpaceManagementWork, TerminalBackend,
 };
 
 pub use self::caller::HerdrCoreCallerIdentity;
@@ -425,6 +426,11 @@ impl TerminalBackend for HerdrCoreBackend {
             .await,
             id,
         )
+    }
+
+    async fn cursor_row(&self, id: &TermId) -> BackendResult<Option<CursorRow>> {
+        let address = self.resolve(id)?;
+        look::cursor_row(&self.env, &address, id).await
     }
 
     async fn foreground(&self, id: &TermId) -> BackendResult<Option<Foreground>> {
