@@ -4298,6 +4298,13 @@ impl Scheduler {
         changes_base(settings_input(&sp.settings)).map_err(|problem| problem.message)
     }
 
+    /// Whether the space's settings.json hasn't been read, or has changed since its last read.
+    pub fn settings_reading(&self, space: &SpaceId) -> bool {
+        self.spaces
+            .get(space)
+            .is_none_or(|sp| sp.settings.unread() || sp.settings.in_flight)
+    }
+
     /// Whether a run is still the one its panel waits for.
     pub fn run_is_current(&self, ticket: RunTicket) -> bool {
         self.running

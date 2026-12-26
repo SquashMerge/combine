@@ -16,6 +16,7 @@ use crate::ports::{BaseProblem, BaseVersion, FileBase, FileProblem};
 /// What a tree has at a path.
 struct Entry {
     mode: String,
+    kind: String,
     id: String,
     /// `None` when git has no such object here.
     size: Option<usize>,
@@ -56,7 +57,7 @@ fn entry(output: &[u8]) -> Result<Option<Entry>, ()> {
     let about = line.split(|byte| *byte == b'\t').next().ok_or(())?;
     let about = std::str::from_utf8(about).map_err(|_| ())?;
     let mut fields = about.split_ascii_whitespace();
-    let (Some(mode), Some(_), Some(id), Some(size)) =
+    let (Some(mode), Some(kind), Some(id), Some(size)) =
         (fields.next(), fields.next(), fields.next(), fields.next())
     else {
         return Err(());
@@ -66,6 +67,7 @@ fn entry(output: &[u8]) -> Result<Option<Entry>, ()> {
     }
     Ok(Some(Entry {
         mode: mode.to_owned(),
+        kind: kind.to_owned(),
         id: id.to_owned(),
         size: size.parse().ok(),
     }))
@@ -136,11 +138,12 @@ impl GitLocalChanges {
         let Some(entry) = entry else {
             return Ok(BaseVersion::Absent);
         };
-        match entry.mode.as_str() {
-            "120000" => return Ok(BaseVersion::Refused(BaseProblem::Link)),
-            mode if mode.starts_with("100") => {}
+        match (entry.mode.as_str(), entry.kind.as_str()) {
+            ("100644" | "100755", "blob") => {}
+            ("120000", "blob") => return Ok(BaseVersion::Refused(BaseProblem::Link)),
             // A folder or a submodule.
-            _ => return Ok(BaseVersion::Absent),
+            ("040000", "tree") | ("160000", "commit") => return Ok(BaseVersion::Absent),
+            _ => return Err(failed("ls-tree", None)),
         }
         let size = entry.size.ok_or(failed("ls-tree", None))?;
         if size > max_bytes {

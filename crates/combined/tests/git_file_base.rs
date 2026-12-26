@@ -343,6 +343,24 @@ fn a_text_comes_as_it_was_committed() {
 }
 
 #[test]
+fn a_replaced_object_is_read_as_it_was() {
+    let scratch = Scratch::with_page();
+    let first = scratch.git(&["rev-parse", "HEAD"]);
+    let blob = scratch.git(&["rev-parse", "HEAD:a.md"]);
+    scratch.write("a.md", "another\n");
+    let second = scratch.commit("second");
+    let other = scratch.git(&["rev-parse", "HEAD:a.md"]);
+    scratch.git(&["replace", &blob, &other]);
+    scratch.git(&["replace", &first, &second]);
+    assert_eq!(scratch.git(&["show", &format!("{first}:a.md")]), "another");
+
+    let found = scratch.base_in(&scratch.repo, "a.md", &first).unwrap();
+    assert_eq!(found.base_commit, Some(first));
+    let text = "old\n".to_owned();
+    assert_eq!(found.version, BaseVersion::Text { blob, text });
+}
+
+#[test]
 fn a_known_blob_isnt_read_again() {
     let scratch = Scratch::with_page();
     scratch.write("a.md", "now\n");

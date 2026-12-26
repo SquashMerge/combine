@@ -15,17 +15,22 @@ use std::time::Duration;
 
 use combine_protocol::{
     BasePart, ClientMessage, ClosePanel, DaemonMessage, ErrorCode, FileBase, FileBaseResult,
-    GetFileBase, McpOpen, RequestId,
+    GetFileBase, McpOpen, RequestId, TermId, WatchLayout,
 };
-use combined::core::PanelCreate;
-use combined::model::{ChangesError, FollowedPath, PanelBody};
+use combined::core::{PanelCreate, WATCH_GRACE};
+use combined::model::{ChangesError, FollowedPath, PanelBody, SpaceId, TermGroup};
 use combined::ports::{BaseProblem, BaseVersion, LocalChanges};
-use combined::testing::{changed_file, BaseAsk, FakeLocalChanges, PanelServerConfig, WireClient};
+use combined::rpc::ServeOptions;
+use combined::testing::{
+    changed_file, BaseAsk, FakeLocalChanges, FakeMonotonic, PanelServerConfig, WireClient,
+};
 use daemon_support::wait_until;
 use git_support::Scratch;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, McpWire};
-use panel_support::{markdown, named, rewatch_panels, watch_panels, PanelRig, ANSWER_WAIT};
+use panel_support::{
+    markdown, named, rewatch_panels, watch_panels, PanelRig, StallingStore, ANSWER_WAIT,
+};
 use serde_json::json;
 
 const PLAN: &str = "docs/plan.md";
@@ -36,6 +41,8 @@ type Answer = Result<FileBase, (ErrorCode, String)>;
 
 struct Rig {
     server: PanelRig,
+    /// What lists the space.
+    terminal: TermId,
     client: WireClient,
     request: u64,
 }
@@ -67,11 +74,14 @@ impl Rig {
     /// A server with `git` whose panel `plan` shows `docs/plan.md`, and a client that watches
     /// the space.
     fn start(git: Arc<dyn LocalChanges>) -> Rig {
-        let server = PanelRig::with_config(PanelServerConfig {
+        Rig::on(PanelRig::with_config(PanelServerConfig {
             local_changes: Some(git),
             ..PanelServerConfig::default()
-        });
-        server.spawn_terminal();
+        }))
+    }
+
+    fn on(server: PanelRig) -> Rig {
+        let terminal = server.spawn_terminal();
         let plan = PathBuf::from(&server.space.0).join(PLAN);
         fs::create_dir_all(plan.parent().unwrap()).unwrap();
         fs::write(plan, "now\n").unwrap();
@@ -80,6 +90,7 @@ impl Rig {
         watch_panels(&mut client, &server.space, 1);
         Rig {
             server,
+            terminal,
             client,
             request: 1,
         }
@@ -130,13 +141,35 @@ impl Rig {
     }
 
     fn compare_with(&mut self, base: &str) {
-        let settings = json!({"version": 1, "settings": {"git.base": base}});
-        self.server.store.write_outside(
-            &self.server.space,
-            "settings.json",
-            settings.to_string().into_bytes(),
-        );
+        self.server
+            .store
+            .write_outside(&self.server.space, SETTINGS, comparing(base));
     }
+
+    /// A new client watches the space, once its panel is served.
+    fn come_back(&mut self) {
+        self.client = self.server.client();
+        assert!(wait_until(ANSWER_WAIT, || {
+            let (_, panels) = watch_panels(&mut self.client, &self.server.space, 1);
+            panels.error.is_none() && panels.panels.iter().any(|panel| panel.id == "plan")
+        }));
+    }
+}
+
+const SETTINGS: &str = "settings.json";
+
+fn comparing(base: &str) -> Vec<u8> {
+    let settings = json!({"version": 1, "settings": {"git.base": base}});
+    settings.to_string().into_bytes()
+}
+
+/// A rig whose store can hold a read of the settings.
+fn stalling(git: &Arc<FakeLocalChanges>, config: PanelServerConfig) -> (Rig, Arc<StallingStore>) {
+    let (server, stall) = PanelRig::stalling_with(PanelServerConfig {
+        local_changes: Some(git.clone()),
+        ..config
+    });
+    (Rig::on(server), stall)
 }
 
 fn scripted(version: BaseVersion) -> Arc<FakeLocalChanges> {
@@ -229,6 +262,124 @@ fn the_base_is_the_spaces_setting() {
     );
     rig.ask(None, None).unwrap();
     assert_eq!(git.asks().len(), looked);
+}
+
+#[test]
+fn a_restarted_daemon_reads_the_setting_before_it_looks() {
+    let git = scripted(text("1a", "old\n"));
+    let (mut rig, stall) = stalling(&git, PanelServerConfig::default());
+    let space = rig.server.space.clone();
+    rig.server
+        .store
+        .write_quiet(&space, SETTINGS, comparing("v1"));
+    let held = stall.stall(&space, SETTINGS);
+    rig.server.restart();
+    assert!(wait_until(ANSWER_WAIT, || stall.entered()
+        && rig.server.get("plan").is_ok()));
+    // The layout is read after the settings, so this watch has no answer yet.
+    rig.client = rig.server.client();
+    rig.client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(1),
+        space: space.0.clone(),
+    }));
+    // The held ones count as unanswered.
+    let sent: Vec<u64> = (0..5).map(|_| rig.send("plan", None, None)).collect();
+    assert_eq!(
+        rig.answer(sent[4]),
+        invalid("too many files asked for; the limit is 4")
+    );
+    assert!(rig.answer_within(sent[0], QUIET).is_none());
+    assert_eq!(git.asks(), []);
+    held.release();
+    for request in &sent[..4] {
+        let found = rig.answer(*request).unwrap();
+        assert_eq!(found.base.as_deref(), Some("v1"));
+    }
+    assert_eq!(git.asks(), vec![asked(Some("v1"), None); 4]);
+}
+
+#[test]
+fn a_space_used_again_reads_the_setting_before_it_looks() {
+    let git = scripted(text("1a", "old\n"));
+    let clock = Arc::new(FakeMonotonic::new(1_000));
+    let (mut rig, stall) = stalling(
+        &git,
+        PanelServerConfig {
+            unused_clock: Some(clock.clone()),
+            options: ServeOptions {
+                housekeeping: Duration::from_millis(10),
+                ..ServeOptions::default()
+            },
+            ..PanelServerConfig::default()
+        },
+    );
+    let space = rig.server.space.clone();
+    rig.compare_with("v1");
+    assert!(wait_until(ANSWER_WAIT, || {
+        rig.ask(None, None).unwrap().base.as_deref() == Some("v1")
+    }));
+
+    // Nothing uses the space until its watch stops.
+    let away = rig.server.dir.path().join("away");
+    fs::create_dir_all(away.join(".git")).unwrap();
+    let away = SpaceId(away.to_str().unwrap().to_owned());
+    let terminal = rig.terminal.clone();
+    let group = TermGroup {
+        key: "sp1".to_owned(),
+        space_name: None,
+        tab_name: None,
+    };
+    rig.server.control.set_group(&terminal, Some(group));
+    rig.client = rig.server.client();
+    rig.server
+        .control
+        .set_foreground_cwd(&terminal, Some(&away.0));
+    assert!(wait_until(ANSWER_WAIT, || {
+        clock.advance(WATCH_GRACE.0);
+        !rig.server.store.is_watched(&space)
+    }));
+
+    rig.server
+        .store
+        .write_quiet(&space, SETTINGS, comparing("v2"));
+    let held = stall.stall(&space, SETTINGS);
+    let looked = git.asks().len();
+    rig.server
+        .control
+        .set_foreground_cwd(&terminal, Some(&space.0));
+    rig.come_back();
+    assert!(wait_until(ANSWER_WAIT, || stall.entered()));
+    let request = rig.send("plan", None, None);
+    assert!(rig.answer_within(request, QUIET).is_none());
+    assert_eq!(git.asks().len(), looked);
+    held.release();
+    assert_eq!(rig.answer(request).unwrap().base.as_deref(), Some("v2"));
+    assert_eq!(git.asks()[looked..], [asked(Some("v2"), None)]);
+}
+
+#[test]
+fn settings_that_cant_be_read_hold_a_look_for_a_while() {
+    let git = scripted(text("1a", "old\n"));
+    let (mut rig, stall) = stalling(&git, PanelServerConfig::default());
+    let space = rig.server.space.clone();
+    let held = stall.stall(&space, SETTINGS);
+    // The settings change under a look that has begun, which is stopped.
+    git.hold();
+    let request = rig.send("plan", None, None);
+    assert!(wait_until(ANSWER_WAIT, || git.asks().len() == 1));
+    rig.compare_with("v1");
+    assert_eq!(
+        rig.answer(request).unwrap().result,
+        FileBaseResult::Problem {
+            code: "changes_failed".to_owned(),
+            message: "The space's settings are still being read.".to_owned(),
+        }
+    );
+    assert!(stall.entered());
+    assert_eq!((git.asks().len(), git.cancelled()), (1, 1));
+    git.release();
+    held.release();
+    assert_eq!(rig.ask(None, None).unwrap().base.as_deref(), Some("v1"));
 }
 
 fn part(answer: Answer) -> (String, String, Option<u32>) {

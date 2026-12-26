@@ -17,10 +17,15 @@ use crate::ports::FileBase as FoundBase;
 /// The most `get_file_base` requests a connection may have unanswered.
 const FILE_BASES_MAX: usize = 4;
 
+/// The longest a request waits for its space's settings.json to be read.
+const SETTINGS_WAIT: Millis = Millis(5_000);
+
 /// A `get_file_base` that waits for git.
 pub(super) struct BaseCall {
     conn: ConnectionId,
     get: GetFileBase,
+    /// When it stops waiting for the settings, once it has waited for them.
+    settled_by: Option<Millis>,
 }
 
 /// The file a request is about, and what it is compared with.
@@ -42,6 +47,8 @@ enum NoLook {
     Refused(ErrorCode, String),
     /// The space's setting names nothing to compare with.
     Setting(String),
+    /// The space's settings are being read, so what to compare with isn't known.
+    Unsettled,
 }
 
 impl Server {
@@ -50,16 +57,41 @@ impl Server {
             let why = format!("too many files asked for; the limit is {FILE_BASES_MAX}");
             return self.refuse_request(conn, get.request, ErrorCode::InvalidRequest, why);
         }
-        let call = BaseCall { conn, get };
+        let call = BaseCall {
+            conn,
+            get,
+            settled_by: None,
+        };
+        self.place_base(call, self.clock.now());
+    }
+
+    /// Queues the request for git, holds it while the space's settings are read, or answers it.
+    fn place_base(&mut self, mut call: BaseCall, now: Millis) {
         match self.base_target(&call) {
             Ok(_) => self.order_base(call),
+            Err(NoLook::Unsettled) => {
+                let until = Millis(now.0.saturating_add(SETTINGS_WAIT.0));
+                // Set once, so settings that change again and again can't hold it for good.
+                if *call.settled_by.get_or_insert(until) > now {
+                    self.local.unsettled_bases.push(call);
+                } else {
+                    self.answer_unlooked(&call, NoLook::Unsettled);
+                }
+            }
             Err(why) => self.answer_unlooked(&call, why),
         }
     }
 
+    /// When the first request held for its space's settings stops waiting.
+    pub(super) fn unsettled_until(&self) -> Option<Millis> {
+        let held = self.local.unsettled_bases.iter();
+        held.filter_map(|call| call.settled_by).min()
+    }
+
     /// The `get_file_base` requests of `conn` that git hasn't answered.
     pub(super) fn file_bases_held(&self, conn: ConnectionId) -> usize {
-        let calls = self.local.bases.values();
+        let queued = self.local.bases.values();
+        let calls = queued.chain(&self.local.unsettled_bases);
         calls.filter(|call| call.conn == conn).count()
     }
 
@@ -95,6 +127,9 @@ impl Server {
             let why = format!("the panel {} shows no project file", view.id);
             return Err(refused(&why));
         };
+        if self.scheduler.settings_reading(&space) {
+            return Err(NoLook::Unsettled);
+        }
         let base = self.scheduler.changes_base(&space);
         Ok(BaseTarget {
             path,
@@ -110,6 +145,10 @@ impl Server {
             NoLook::Setting(message) => {
                 self.answer_base(call, problem(call, None, "invalid_params", message));
             }
+            NoLook::Unsettled => {
+                let why = "The space's settings are still being read.".to_owned();
+                self.answer_base(call, problem(call, None, "changes_failed", why));
+            }
         }
     }
 
@@ -117,24 +156,34 @@ impl Server {
         self.queue_panel_out(call.conn, PanelOut::Answer(DaemonMessage::FileBase(answer)));
     }
 
-    /// Answers the requests that are about nothing any more, whose git is then stopped. A
+    /// Queues the held requests whose space's settings have been read. Takes from git the ones
+    /// whose settings are being read again, and answers the ones about nothing any more. A
     /// connection that has gone hears nothing.
-    pub(super) fn drop_unwanted_bases(&mut self) {
-        let unwanted: Vec<_> = self
+    pub(super) fn sort_bases(&mut self, now: Millis) {
+        let astray: Vec<BaseTicket> = self
             .local
             .bases
             .iter()
-            .filter_map(|(ticket, call)| Some((*ticket, self.base_target(call).err()?)))
+            .filter(|(_, call)| self.base_target(call).is_err())
+            .map(|(ticket, _)| *ticket)
             .collect();
-        for (ticket, why) in unwanted {
+        // They came before the ones held already.
+        let mut calls = Vec::new();
+        for ticket in astray {
             self.local.jobs.withdraw_base(ticket);
-            if let Some(call) = self.local.bases.remove(&ticket) {
-                self.answer_unlooked(&call, why);
-            }
+            calls.extend(self.local.bases.remove(&ticket));
         }
+        calls.append(&mut self.local.unsettled_bases);
+        for call in calls {
+            self.place_base(call, now);
+        }
+        let layouts = &self.layouts;
+        self.local
+            .base_failures
+            .retain(|space, _| !layouts.subscribers(space).is_empty());
     }
 
-    /// Runs git for the request `base`, which [`Server::drop_unwanted_bases`] has just passed.
+    /// Runs git for the request `base`, which [`Server::sort_bases`] has just passed.
     pub(super) fn look_at_base(&mut self, ticket: JobTicket, base: BaseTicket, now: Millis) {
         let call = self.local.bases.get(&base);
         let asked = call.and_then(|call| Some((call, self.base_target(call).ok()?)));
@@ -172,10 +221,10 @@ impl Server {
             return;
         };
         match self.base_target(&call) {
-            Err(why) => return self.answer_unlooked(&call, why),
-            // The panel shows another file, or the space has another base: look again.
-            Ok(target) if target != look.target => return self.order_base(call),
-            Ok(_) => {}
+            Ok(target) if target == look.target => {}
+            // The panel shows another file, or the space has or may have another base: look
+            // again.
+            _ => return self.place_base(call, now),
         }
         let space = SpaceId(call.get.space.clone());
         let request = call.get.request;

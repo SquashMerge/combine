@@ -93,6 +93,16 @@ function receiveDrawReply<Reply extends DrawReply>(waits: Map<string, DrawWait<R
     && wait.request.space === reply.space && wait.request.panel === reply.panel) wait.receive(reply);
 }
 
+/** What `work` comes to, or a rejection as soon as `signal` aborts. The work itself goes on. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(superseded());
+    signal.addEventListener('abort', abort, { once: true });
+    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    if (signal.aborted) abort();
+  });
+}
+
 export function createTauriPanelPort(): PanelPort {
   const replies = new PanelReplies();
   /** The last `list_files` of each host that hasn't ended. */
@@ -463,11 +473,12 @@ export function createTauriPanelPort(): PanelPort {
         return readFileBase(hostId, space, panel, known, signal);
       })();
       bases.set(hostId, asked);
-      try {
-        return await asked;
-      } finally {
+      const ended = () => {
         if (bases.get(hostId) === asked) bases.delete(hostId);
-      }
+      };
+      asked.then(ended, ended);
+      // The one behind waits for the host's answer also when this caller has stopped waiting.
+      return untilAborted(asked, signal);
     },
     async saveSetting(hostId, space, key, value, expected) {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });
