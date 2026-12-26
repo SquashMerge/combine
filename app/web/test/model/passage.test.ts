@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { PartAnchor, PassageAnchor } from '../../src/model/panelThreads';
-import { type DrawnDiagram, type DrawnNote, passageAt, placePart, placePassage } from '../../src/model/passage';
+import {
+  digest, type DrawnDiagram, type DrawnNote, noteBlockAt, passageAt, placePart, placePassage,
+} from '../../src/model/passage';
 import { drawnText, noteOf } from '../../src/panels/findInText';
 import { renderMarkdown } from '../../src/renderers/markdown/render';
+import { type Diagram, diagram as chart, drawnNote } from '../support/drawnNote';
 
 /** The Markdown as the panel draws it and its text is read. */
 async function note(source: string, file: string | null = null): Promise<DrawnNote> {
@@ -11,7 +14,7 @@ async function note(source: string, file: string | null = null): Promise<DrawnNo
   const root = outcome.fragment.firstElementChild as Element;
   const read = noteOf(drawnText(root), root, outcome.lines!, file);
   if (read === null) throw new Error('the lines are of another drawing');
-  return read;
+  return { ...read, diagrams: [] };
 }
 
 /** The comment on what is drawn from `first` to the end of the next `last`. The `nth` `first`, from 0. */
@@ -68,7 +71,7 @@ describe('11: the lines of a selection', () => {
 
   it('has the daemon’s white space, in which U+0085 is and U+FEFF is not', () => {
     const drawn = (text: string): DrawnNote =>
-      ({ type: 'passage', file: null, text, blocks: [{ start: 0, end: text.length, first: 1, last: 1, code: false }] });
+      ({ type: 'passage', file: null, text, blocks: [{ start: 0, end: text.length, first: 1, last: 1, code: false }], diagrams: [] });
     expect(passageAt(drawn('a\u0085\u3000\u00a0b'), 1, 4)).toBeNull();
     expect(passageAt(drawn('a\ufeffb'), 1, 2)).toMatchObject({ text: '\ufeff' });
   });
@@ -398,7 +401,7 @@ describe('15: every match is exact', () => {
 describe('the work a large document takes', () => {
   /** A text of equal lines, which is read without drawing it. */
   const plain = (text: string): DrawnNote =>
-    ({ type: 'passage', file: null, text, blocks: [{ start: 0, end: text.length, first: 1, last: 1, code: false }] });
+    ({ type: 'passage', file: null, text, blocks: [{ start: 0, end: text.length, first: 1, last: 1, code: false }], diagrams: [] });
   const took = (run: () => void) => { const from = performance.now(); run(); return performance.now() - from; };
   const line = 'The same line of a list, which stands here again and again.\n';
 
@@ -444,7 +447,7 @@ describe('rules of single cases', () => {
 
   it('a line past a code block’s last is its last', () => {
     const text = 'a\nb\nc';
-    const drawn: DrawnNote = { type: 'passage', file: null, text, blocks: [{ start: 0, end: 5, first: 4, last: 5, code: true }] };
+    const drawn: DrawnNote = { type: 'passage', file: null, text, blocks: [{ start: 0, end: 5, first: 4, last: 5, code: true }], diagrams: [] };
     expect(on(drawn, 'c')).toMatchObject({ start: 5, end: 5 });
   });
 
@@ -475,5 +478,103 @@ describe('16: what a panel shows now', () => {
     expect(placePart({ ...part, id: 'C' }, diagram)).toEqual({ at: 'lost' });
     expect(placePart({ ...part, kind: 'group', id: 'A' }, diagram)).toEqual({ at: 'lost' });
     expect(placePart(part, await note('B'))).toEqual({ at: 'other' });
+  });
+});
+
+describe('501: a part of a diagram in a document', () => {
+  const LOAD = chart({ A: 'Load', B: 'Retry?' });
+  const STORE = chart({ A: 'Open', B: 'Store', C: 'Close' });
+  /** A paragraph longer than what is kept of a block's surroundings. */
+  const p = (words: string) => `${words} ${'and so on '.repeat(7)}`.trim();
+  const PLAN = [p('Plan.'), p('How it loads.'), LOAD, p('How it is kept.'), STORE, p('The end.')];
+  const put = (at: number, ...blocks: (string | Diagram)[]) => [...PLAN.slice(0, at), ...blocks, ...PLAN.slice(at + 1)];
+  const picked = (blocks: (string | Diagram)[], nth: number, id: string, file: string | null = null): PartAnchor => {
+    const note = drawnNote(blocks, file);
+    const { text } = note.diagrams[nth]!.parts!.find((part) => part.id === id)!;
+    return { type: 'part', kind: 'node', id, text, cut: false, lost: false, note: noteBlockAt(note, nth, { kind: 'node', id }) };
+  };
+  /** On `B` of the first diagram of the plan, looked for in `blocks`: which diagram, and the label now. */
+  const now = (blocks: (string | Diagram)[], anchor = picked(PLAN, 0, 'B')): string => {
+    const place = placePart(anchor, drawnNote(blocks));
+    return `${place.at}${'diagram' in place && place.diagram !== undefined ? ` ${place.diagram}` : ''}${place.at === 'found' ? ` ${place.text}` : ''}`;
+  };
+  const EDITED = chart({ A: 'Load', B: 'Retry?', X: 'New' });
+
+  it('keeps its block’s lines, source and surroundings, and what of it was the only one', () => {
+    expect(picked(PLAN, 0, 'B', 'docs/plan.md').note).toEqual({
+      file: 'docs/plan.md', start: 6, end: 8, hash: digest(LOAD.source), before: `${p('How it loads.')}\n`.slice(-60),
+      after: `\n${p('How it is kept.')}`.slice(0, 60), once: true, between: true, alone: false, relabelled: false,
+    });
+    expect(picked(PLAN, 1, 'C').note).toMatchObject({ start: 14, end: 17, alone: true });
+    // One that isn't drawn may have the ID too.
+    expect(picked([...PLAN, chart({ Z: 'z' }, false)], 1, 'C').note).toMatchObject({ alone: false });
+    expect(picked([LOAD, 'x', LOAD, 'y'], 0, 'B').note).toMatchObject({ once: false, between: true });
+    expect(digest('a')).toMatch(/^[0-9a-f]{16}$/);
+    expect(new Set(['', 'a', 'b', 'ab', 'ba', LOAD.source, STORE.source].map(digest)).size).toBe(7);
+  });
+
+  it.each<[string, (string | Diagram)[], string]>([
+    ['unchanged', PLAN, 'found 0 Retry?'],
+    ['moved below the other one, its surroundings new', ['Plan.', STORE, 'Then.', LOAD], 'found 1 Retry?'],
+    ['a copy of it above, with other text around it', ['Copy.', LOAD, 'Of it.', ...PLAN], 'found 1 Retry?'],
+    ['edited where it stood', put(2, EDITED), 'found 0 Retry?'],
+    ['its label edited', put(2, chart({ A: 'Load', B: 'Again?' })), 'found 0 Again?'],
+    ['the part taken out', put(2, chart({ A: 'Load' })), 'lost'],
+    ['its diagram deleted, where another has the ID', put(2), 'lost'],
+    ['edited, and the text beside it too', [PLAN[0]!, p('How it loads now.').replace(/on$/, 'on.'), EDITED, ...PLAN.slice(3)], 'lost'],
+    ['the same source, not drawn', put(2, { ...LOAD, parts: null }), 'found 0 null'],
+    ['edited, and not drawn', put(2, { ...EDITED, parts: null }), 'undrawn 0'],
+    ['its section deleted', [PLAN[0]!, ...PLAN.slice(3)], 'lost'],
+  ])('%s', (_name, blocks, place) => {
+    expect(now(blocks)).toBe(place);
+  });
+
+  it('of two blocks alike it is in the one with its surroundings, and in neither once that is gone', () => {
+    const twice = [p('First.'), LOAD, p('Second.'), LOAD, p('Third.')];
+    const [first, second] = [picked(twice, 0, 'B'), picked(twice, 1, 'B')];
+    expect([now(twice, first), now(twice, second)]).toEqual(['found 0 Retry?', 'found 1 Retry?']);
+    expect(now([p('Top.'), ...twice], second)).toBe('found 1 Retry?');
+    // The other one is left alone: it isn't the one that was picked.
+    expect(now([twice[0]!, ...twice.slice(2)], first)).toBe('lost');
+    // Edited where it stood, with the other one still there.
+    expect(now([twice[0]!, chart({ A: 'Load', B: 'Try again' }), ...twice.slice(2)], first)).toBe('found 0 Try again');
+    // With the same text around both, nothing tells which.
+    const same = ['x'.repeat(70), LOAD, 'y'.repeat(70)];
+    expect(now([...same, ...same], picked([...same, ...same], 0, 'B'))).toBe('lost');
+    expect(now(same, picked([...same, ...same], 0, 'B'))).toBe('lost');
+  });
+
+  describe('in another block than those', () => {
+    const REST = ['New text.', chart({ A: 'Open', B: 'Store', C: 'Close', D: 'Sync' }), 'More.'];
+    const C = picked(PLAN, 1, 'C');
+
+    it('it is found by an ID that one diagram had, with its label', () => {
+      expect(now(REST, C)).toBe('found 0 Close');
+      expect(now([...REST, LOAD], C)).toBe('found 0 Close');
+    });
+
+    it.each<[string, (string | Diagram)[], PartAnchor, string]>([
+      ['with another label', ['x', chart({ C: 'Clear' })], C, 'lost'],
+      ['with an ID that was in two diagrams', REST, picked(PLAN, 1, 'B'), 'lost'],
+      ['in two diagrams now', [...REST, chart({ C: 'Close' })], C, 'lost'],
+      ['with no label', ['x', chart({ C: '', D: 'd' })], picked(['y', chart({ C: '' })], 0, 'C'), 'lost'],
+      ['with its ID for a label', ['x', chart({ C: 'C', D: 'd' })], picked(['y', chart({ C: 'C' })], 0, 'C'), 'lost'],
+      ['while one that isn’t drawn may have it', ['x', chart({ C: 'Close' }, false)], C, 'undrawn'],
+      ['while one that isn’t drawn may have it, though another has it', ['x', chart({ Z: 'z' }, false), 'y', chart({ C: 'Close' })], C, 'undrawn'],
+      ['while one that isn’t drawn may have it, though another has it with another label', ['x', chart({ Z: 'z' }, false), 'y', chart({ C: 'Clear' })], C, 'undrawn'],
+      ['once it is taken out of its own, edited where it stood', [...put(4, chart({ A: 'Open', B: 'Store' })), chart({ C: 'Close' })], C, 'lost'],
+      ['while its own is drawn without it, and another isn’t drawn', [...put(4, chart({ A: 'Open' })), chart({ Q: 'q' }, false)], C, 'lost'],
+    ])('%s it isn’t', (_name, blocks, anchor, place) => {
+      expect(now(blocks, anchor)).toBe(place);
+    });
+  });
+
+  it('is elsewhere in a Mermaid panel or another file, and a part of a Mermaid panel in a document', () => {
+    const anchor = picked(PLAN, 0, 'B', 'docs/plan.md');
+    const { note: _none, ...own } = anchor;
+    expect(placePart(anchor, { type: 'part', parts: [{ kind: 'node', id: 'B', text: 'Retry?' }] })).toEqual({ at: 'other' });
+    expect(placePart(anchor, drawnNote(PLAN))).toEqual({ at: 'other' });
+    expect(placePart(anchor, drawnNote(PLAN, 'docs/plan.md'))).toMatchObject({ at: 'found', diagram: 0 });
+    expect(placePart(own, drawnNote(PLAN, 'docs/plan.md'))).toEqual({ at: 'other' });
   });
 });

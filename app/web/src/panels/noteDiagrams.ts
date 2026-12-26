@@ -3,7 +3,7 @@ import type { BlockLines, DiagramOutcome, RenderError } from '../model/render';
 import {
   MAX_BLOCK_BYTES, MAX_NOTE_DIAGRAMS, MAX_NOTE_SOURCE_BYTES, MAX_NOTE_SVG_CHARACTERS,
 } from '../renderers/outcome';
-import { COVERED, FIGURE_CLASS, FIGURE_EVENT, isFigure } from './figure';
+import { COVERED, FIGURE_CLASS, FIGURE_EVENT, isFigure, isMermaid } from './figure';
 import { isBlock } from './findInText';
 
 /** How long the document waits for its drawings before it is shown without the rest. */
@@ -32,9 +32,6 @@ interface Figure {
 }
 
 const count = (n: number): string => n.toLocaleString('en-US');
-
-const isMermaid = (code: Element): boolean =>
-  [...code.classList].some((name) => name.toLowerCase() === 'language-mermaid');
 
 /** The Mermaid blocks of a drawn document, whose block elements `lines` has in the same order. */
 function blocksOf(root: Element, lines: readonly BlockLines[]): Block[] {

@@ -12,8 +12,8 @@ use std::time::Duration;
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{add_draft, add_request, decode_thread, encode_thread, sha256_hex};
 use combined::model::{
-    AboutThread, Anchor, DiffAnchor, DiffSide, Only, PartAnchor, PartKind, PassageAnchor,
-    QuotedLine, Said, SpaceId, Subject, Thread,
+    AboutThread, Anchor, DiffAnchor, DiffSide, NoteBlock, Only, PartAnchor, PartKind,
+    PassageAnchor, QuotedLine, Said, SpaceId, Subject, Thread,
 };
 use combined::ports::ThreadStore;
 use daemon_support::ShortTempDir;
@@ -281,6 +281,18 @@ fn a_thread_file_keeps_passages_and_parts() {
         text: "Retry?".to_owned(),
         cut: false,
         lost: true,
+        note: Some(NoteBlock {
+            file: None,
+            start: 1,
+            end: 2,
+            hash: "0123456789abcdef".to_owned(),
+            before: String::new(),
+            after: String::new(),
+            once: true,
+            between: true,
+            alone: false,
+            relabelled: false,
+        }),
     });
     commented.requests[0].anchor = Some(part);
 

@@ -29,6 +29,19 @@ interface Part extends Named {
 /** A part the user points at, and which of its drawings. */
 export interface PickedPart extends Named {
   nth: number;
+  /** Which of a document's diagrams it is in. */
+  of?: DiagramDrawing;
+}
+
+/** Where parts can be picked: a diagram, or a document with some. */
+export interface Parts {
+  /** What the pointer is followed in. */
+  readonly root: Element;
+  /** Whether the pointer is in a diagram. */
+  holds(target: EventTarget | null): boolean;
+  partAt(target: EventTarget | null): PickedPart | null;
+  boxOf(part: PickedPart): DOMRect | null;
+  anchorOf(part: PickedPart): PartAnchor | null;
 }
 
 const partOf = (element: Element): Element | null => element.closest(PARTS);
@@ -73,7 +86,7 @@ function partsOf(root: Element): Map<string, Part> {
 }
 
 /** One drawn revision of a Mermaid diagram. Its parts are read when first needed. */
-export class DiagramDrawing implements Drawing {
+export class DiagramDrawing implements Drawing, Parts {
   readonly what = 'diagram';
   private read: Map<string, Part> | undefined;
 
@@ -89,6 +102,10 @@ export class DiagramDrawing implements Drawing {
 
   get drawn(): DrawnDiagram {
     return { type: 'part', parts: [...this.parts.values()].map(({ kind, id, text }) => ({ kind, id, text })) };
+  }
+
+  holds(target: EventTarget | null): boolean {
+    return target instanceof Node && this.root.contains(target);
   }
 
   /** The part an event in the diagram is on. A link is for opening. */
@@ -111,21 +128,25 @@ export class DiagramDrawing implements Drawing {
     return (elements?.[part.nth] ?? elements?.[0])?.getBoundingClientRect() ?? null;
   }
 
-  anchor(part: Named): PartAnchor | null {
+  anchorOf(part: Named): PartAnchor | null {
     const found = this.parts.get(nameOf(part));
     return found === undefined ? null
       : { type: 'part', kind: found.kind, id: found.id, text: found.text, cut: found.cut, lost: false };
   }
 
   find(anchor: CommentAnchor): Spot | null {
-    const part = anchor.type === 'part' ? this.parts.get(nameOf(anchor)) : undefined;
+    return anchor.type === 'part' && anchor.note === undefined ? this.spotOf(anchor) : null;
+  }
+
+  spotOf(anchor: PartAnchor): Spot | null {
+    const part = this.parts.get(nameOf(anchor));
     if (part === undefined) return null;
     const boxes = () => part.elements.map((element) => element.getBoundingClientRect());
     const top = () => boxes().reduce((first, box) => (box.top < first.top ? box : first));
     return {
       name: lowerFirst(linesLabel(anchor)),
       changed: false,
-      now: part.text === (anchor as PartAnchor).text ? null : part.text,
+      now: part.text === anchor.text ? null : part.text,
       top,
       bottom: () => top().bottom,
       ranges: () => [],

@@ -89,6 +89,7 @@ struct FlatAnchor {
     only: Option<Only>,
     kind: Option<PartKind>,
     id: Option<String>,
+    note: Option<NoteBlock>,
 }
 
 impl TryFrom<FlatAnchor> for Anchor {
@@ -126,6 +127,7 @@ impl TryFrom<FlatAnchor> for Anchor {
                 text: flat.text.ok_or("missing field `text`")?,
                 cut: flat.cut.ok_or("missing field `cut`")?,
                 lost,
+                note: flat.note,
             }),
         })
     }
@@ -196,6 +198,32 @@ pub struct PartAnchor {
     pub cut: bool,
     /// It wasn't found when the comment was sent. A client sends `false`.
     pub lost: bool,
+    /// Set for a diagram in a Markdown document, and left out for a Mermaid panel's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<NoteBlock>,
+}
+
+/// A Mermaid block of a Markdown document, and what tells it from the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteBlock {
+    /// As a passage's.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub file: Option<String>,
+    /// The source lines of its code, `start` to `end` inclusive.
+    pub start: u64,
+    pub end: u64,
+    /// Of its source: 16 hex digits, by the client's own rule.
+    pub hash: String,
+    /// The drawn text around it.
+    pub before: String,
+    pub after: String,
+    /// What was so of this block alone when the part was picked: its source, standing between these two
+    /// texts, and having the part's ID.
+    pub once: bool,
+    pub between: bool,
+    pub alone: bool,
+    /// The part had another label when the comment was sent. A client sends `false`.
+    pub relabelled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,7 +276,8 @@ pub struct Subject {
 }
 
 /// Where what a draft is on is when it is sent. `at` gives a passage its lines, and nothing else of
-/// it applies there; a part of a diagram has none.
+/// it applies there, and a part of a document's diagram those of its block; a part of a Mermaid
+/// panel has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", try_from = "FlatPlace")]
 pub enum DraftPlace {
@@ -259,6 +288,8 @@ pub enum DraftPlace {
         #[serde(deserialize_with = "Deserialize::deserialize")]
         blob: Option<String>,
     },
+    /// A part of a document's diagram, found with another label, and the lines of its block.
+    Relabelled { start: u64, end: u64 },
     /// Looked for and not found.
     Lost,
     /// Nobody looked.
@@ -269,6 +300,7 @@ pub enum DraftPlace {
 #[serde(rename_all = "snake_case")]
 enum PlaceTag {
     At,
+    Relabelled,
     Lost,
     Unchecked,
 }
@@ -294,6 +326,10 @@ impl TryFrom<FlatPlace> for DraftPlace {
                 end: flat.end.ok_or("missing field `end`")?,
                 section: flat.section.ok_or("missing field `section`")?,
                 blob: flat.blob.ok_or("missing field `blob`")?,
+            },
+            PlaceTag::Relabelled => DraftPlace::Relabelled {
+                start: flat.start.ok_or("missing field `start`")?,
+                end: flat.end.ok_or("missing field `end`")?,
             },
             PlaceTag::Lost => DraftPlace::Lost,
             PlaceTag::Unchecked => DraftPlace::Unchecked,

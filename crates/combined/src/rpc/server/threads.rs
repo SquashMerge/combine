@@ -25,8 +25,8 @@ use crate::core::{
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
-    AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, Only,
-    PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
+    AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, NoteBlock,
+    Only, PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
     RequestOrigin, RequestPhase, Said, SpaceId, Subject, TermState, Thread, ThreadAgent,
     ThreadMessage, TrackerItem,
 };
@@ -1122,6 +1122,18 @@ fn wire_anchor(anchor: &Anchor) -> wire::Anchor {
             text: part.text.clone(),
             cut: part.cut,
             lost: part.lost,
+            note: part.note.as_ref().map(|note| wire::NoteBlock {
+                file: note.file.clone(),
+                start: note.start,
+                end: note.end,
+                hash: note.hash.clone(),
+                before: note.before.clone(),
+                after: note.after.clone(),
+                once: note.once,
+                between: note.between,
+                alone: note.alone,
+                relabelled: note.relabelled,
+            }),
         }),
     }
 }
@@ -1196,6 +1208,18 @@ fn model_anchor(anchor: wire::Anchor) -> Anchor {
             text: part.text,
             cut: part.cut,
             lost: part.lost,
+            note: part.note.map(|note| NoteBlock {
+                file: note.file,
+                start: note.start,
+                end: note.end,
+                hash: note.hash,
+                before: note.before,
+                after: note.after,
+                once: note.once,
+                between: note.between,
+                alone: note.alone,
+                relabelled: note.relabelled,
+            }),
         }),
     }
 }
@@ -1254,6 +1278,7 @@ fn model_place(place: wire::DraftPlace) -> DraftPlace {
             section,
             blob,
         },
+        wire::DraftPlace::Relabelled { start, end } => DraftPlace::Relabelled { start, end },
         wire::DraftPlace::Lost => DraftPlace::Lost,
         wire::DraftPlace::Unchecked => DraftPlace::Unchecked,
     }

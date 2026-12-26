@@ -9,7 +9,7 @@ use common::{client_detail, control_frame, daemon_detail, decode_client, decode_
 const ANCHOR: &str = r#"{"type":"diff","path":"src/retry.ts","side":"new","section":0,"start":12,"end":14,"blob":"1a2b3c4","lines":[{"text":"  return wait;","changed":true,"cut":false}],"subject":{"id":"0123456789abcdef","label":"acme/widgets#12"},"lost":false}"#;
 const NEW: &str = r#"{"type":"save_panel_draft","request":7,"space":"/work","panel":"diff","id":null,"anchor":ANCHOR,"text":"Why?","key":"0123456789abcdef0123456789abcdef"}"#;
 const EDIT: &str = r#"{"type":"save_panel_draft","request":8,"space":"/work","panel":"diff","id":41,"anchor":null,"text":"Why so?","key":null}"#;
-const SEND: &str = r#"{"type":"panel_thread_action","request":9,"space":"/work","panel":"diff","action":{"type":"send_drafts","drafts":[{"id":41,"place":{"type":"at","start":20,"end":22,"section":1,"blob":null}},{"id":42,"place":{"type":"lost"}},{"id":43,"place":{"type":"unchecked"}}],"terminal":null}}"#;
+const SEND: &str = r#"{"type":"panel_thread_action","request":9,"space":"/work","panel":"diff","action":{"type":"send_drafts","drafts":[{"id":41,"place":{"type":"at","start":20,"end":22,"section":1,"blob":null}},{"id":42,"place":{"type":"lost"}},{"id":43,"place":{"type":"unchecked"}},{"id":44,"place":{"type":"relabelled","start":5,"end":9}}],"terminal":null}}"#;
 const REMOVE: &str = r#"{"type":"panel_thread_action","request":10,"space":"/work","panel":"diff","action":{"type":"remove","id":41}}"#;
 const THREAD: &str = r#"{"type":"panel_thread","space":"/work","panel":"diff","thread":{"agent":null,"hold":"no_agent","requests":[{"id":40,"origin":"user","reached":false,"phase":"open","progress":null,"messages":[],"created_ms":1,"updated_ms":2,"anchor":ANCHOR}],"other_app":null,"drafts":[{"id":41,"text":"Why?","anchor":ANCHOR,"created_ms":3,"updated_ms":4}]}}"#;
 const SUBJECT: &str = r#"{"result_id":7,"generation":3,"descriptor_hash":"d","record_type":"combine/diff@1","bytes":1,"records":1,"errors":0,"records_capped":false,"as_of_ms":1,"finished_ms":2,"mark":"current","subject":{"id":"0123456789abcdef","label":""}}"#;
@@ -87,6 +87,10 @@ fn drafts_cross_the_wire_as_their_json() {
             DraftSend {
                 id: 43,
                 place: DraftPlace::Unchecked,
+            },
+            DraftSend {
+                id: 44,
+                place: DraftPlace::Relabelled { start: 5, end: 9 },
             },
         ],
         terminal: None,

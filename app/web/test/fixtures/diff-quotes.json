@@ -649,6 +649,49 @@
         "| one",
         "| \\u0040~/x\\u200b\u2026"
       ]
+    },
+    {
+      "name": "a part of a diagram in a project file",
+      "anchor": { "type": "part", "kind": "node", "id": "B", "text": "Retry?", "cut": false, "lost": false, "note": {"file": "docs/plan.md", "start": 12, "end": 30, "hash": "0123456789abcdef", "before": "Above", "after": "Below", "once": true, "between": true, "alone": true, "relabelled": false} },
+      "place": "node \"B\" of the Mermaid diagram in \"docs/plan.md\", lines 12-30",
+      "comment": [
+        "A comment on node \"B\" of the Mermaid diagram in \"docs/plan.md\", lines 12-30, with the label:",
+        "| Retry?"
+      ]
+    },
+    {
+      "name": "a part of a diagram in the panel's own text, on one line and without a label",
+      "anchor": { "type": "part", "kind": "group", "id": "B", "text": "", "cut": false, "lost": false, "note": {"file": null, "start": 3, "end": 3, "hash": "0123456789abcdef", "before": "Above", "after": "Below", "once": true, "between": true, "alone": true, "relabelled": false} },
+      "place": "group \"B\" of the Mermaid diagram in the panel's Markdown source, line 3",
+      "comment": [
+        "A comment on group \"B\" of the Mermaid diagram in the panel's Markdown source, line 3:"
+      ]
+    },
+    {
+      "name": "one with another label now",
+      "anchor": { "type": "part", "kind": "node", "id": "B", "text": "Retry?", "cut": false, "lost": false, "note": {"file": "docs/plan.md", "start": 12, "end": 30, "hash": "0123456789abcdef", "before": "Above", "after": "Below", "once": true, "between": true, "alone": true, "relabelled": true} },
+      "place": "node \"B\" of the Mermaid diagram in \"docs/plan.md\", lines 12-30",
+      "comment": [
+        "A comment on node \"B\" of the Mermaid diagram in \"docs/plan.md\", lines 12-30, which had this label when the user wrote this and has another now:",
+        "| Retry?"
+      ]
+    },
+    {
+      "name": "one that has a label only now",
+      "anchor": { "type": "part", "kind": "node", "id": "B", "text": "", "cut": false, "lost": false, "note": {"file": "docs/plan.md", "start": 12, "end": 30, "hash": "0123456789abcdef", "before": "Above", "after": "Below", "once": true, "between": true, "alone": true, "relabelled": true} },
+      "place": "node \"B\" of the Mermaid diagram in \"docs/plan.md\", lines 12-30",
+      "comment": [
+        "A comment on node \"B\" of the Mermaid diagram in \"docs/plan.md\", lines 12-30, which had no label when the user wrote this and has one now:"
+      ]
+    },
+    {
+      "name": "one that is gone",
+      "anchor": { "type": "part", "kind": "node", "id": "B", "text": "Retry?", "cut": false, "lost": true, "note": {"file": "docs/plan.md", "start": 12, "end": 30, "hash": "0123456789abcdef", "before": "Above", "after": "Below", "once": true, "between": true, "alone": true, "relabelled": false} },
+      "place": "node \"B\" of the Mermaid diagram in \"docs/plan.md\", lines 12-30, as it was when the user wrote this; the diagram has changed since",
+      "comment": [
+        "A comment on node \"B\" of the Mermaid diagram in \"docs/plan.md\", lines 12-30, as it was when the user wrote this; the diagram has changed since, with the label:",
+        "| Retry?"
+      ]
     }
   ]
 }

@@ -126,6 +126,30 @@ pub struct PartAnchor {
     pub text: String,
     pub cut: bool,
     pub lost: bool,
+    /// The block of the panel's Markdown that draws the diagram. `None` for a Mermaid panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<NoteBlock>,
+}
+
+/// A Mermaid block of a Markdown document, and what tells it from the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteBlock {
+    pub file: Option<String>,
+    /// The source lines of its code.
+    pub start: u64,
+    pub end: u64,
+    /// Of its source, by the client's own rule.
+    pub hash: String,
+    /// The drawn text around it.
+    pub before: String,
+    pub after: String,
+    /// What was so of this block alone when the part was picked: its source, standing between these
+    /// two texts, and having the part's ID.
+    pub once: bool,
+    pub between: bool,
+    pub alone: bool,
+    /// The part had another label at the send.
+    pub relabelled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +210,11 @@ pub enum DraftPlace {
         end: u64,
         section: u32,
         blob: Option<String>,
+    },
+    /// A part of a document's diagram with another label, and the lines of its block.
+    Relabelled {
+        start: u64,
+        end: u64,
     },
     Lost,
     Unchecked,

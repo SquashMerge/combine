@@ -183,7 +183,17 @@ export interface ThreadActionSend {
 export class MemoryPanelPort implements PanelPort {
   beginDetail?: PanelPort['beginDetail'];
   nativeSession = '1' as DecimalU64;
-  watchRequest = '1' as DecimalU64;
+  watchRequest: DecimalU64 | null = '1' as DecimalU64;
+
+  /**
+   * The watch the next list answers, or null when that one is pushed. The daemon answers a watch
+   * once, with a list and then its threads: the app drops a second later those that don't come.
+   */
+  takeWatchRequest(): DecimalU64 | null {
+    const request = this.watchRequest;
+    this.watchRequest = null;
+    return request;
+  }
   readonly selections: SelectionMutation[] = [];
   onSelection: ((mutation: SelectionMutation) => void) | null = null;
   selectionError: Error | null = null;

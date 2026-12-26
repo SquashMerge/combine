@@ -288,6 +288,12 @@ describe('comments on a passage and on a part of a diagram', () => {
   };
   const note: PassageAnchor = { ...passage, file: null, start: 3, end: 5 };
   const node: PartAnchor = { type: 'part', kind: 'node', id: 'B', text: 'Retry?', cut: false, lost: false };
+  const block = {
+    file: 'docs/plan.md', start: 12, end: 30, hash: '0123456789abcdef', before: 'a', after: 'b',
+    once: true, between: true, alone: false, relabelled: false,
+  };
+  const inFile: PartAnchor = { ...node, note: block };
+  const inNote: PartAnchor = { ...node, note: { ...block, file: null } };
   const group: PartAnchor = { ...node, kind: 'group', id: 'S', text: 'Store' };
 
   it('are named by their lines, or by their kind and ID', () => {
@@ -311,6 +317,29 @@ describe('comments on a passage and on a part of a diagram', () => {
     expect([sameAnchor(diff, passage), sameAnchor(passage, node), sameAnchor(node, diff), sameAnchor(diff, { ...diff })])
       .toEqual([false, false, false, true]);
     expect([diff, passage, node].map((anchor) => linesFixed({ anchor, id: null, by: 'key' } as never))).toEqual([false, true, true]);
+  });
+
+  it('501: on a part of a document’s diagram are the same by their block too, whatever its lines are now', () => {
+    expect(sameAnchor(inFile, { ...inFile, note: { ...block, start: 50, end: 68, once: false, between: false, alone: true, relabelled: true } })).toBe(true);
+    expect(sameAnchor(inFile, node)).toBe(false);
+    for (const other of [{ file: null }, { hash: 'fedcba9876543210' }, { before: 'x' }, { after: 'x' }]) {
+      expect(sameAnchor(inFile, { ...inFile, note: { ...block, ...other } })).toBe(false);
+    }
+  });
+
+  it('501: on a part of a document’s diagram are in that document', () => {
+    expect([inFile, inNote].map(subjectOf)).toEqual(['file:docs/plan.md', 'note']);
+    expect([inFile, inNote].map(subjectLabel)).toEqual(['In docs/plan.md', "In this panel's earlier text"]);
+    const at = (file: string): PartAnchor => ({ ...node, note: { ...block, file } });
+    expect([at('é'.repeat(511)), at(`${'é'.repeat(511)}a`)].map(unquotable)).toEqual([false, true]);
+  });
+
+  it('501: are read with their block, and refused with one that isn’t whole', () => {
+    const read = (anchor: unknown) => parsePanelThread({
+      agent: null, hold: null, otherApp: null, requests: [], drafts: [{ id: '1', text: 'Why?', anchor, createdMs: 1, updatedMs: 1 }],
+    }).drafts[0]!.anchor;
+    expect([node, inFile, inNote].map(read)).toEqual([node, inFile, inNote]);
+    for (const key of Object.keys(block)) expect(() => read({ ...node, note: { ...block, [key]: undefined } })).toThrow(key);
   });
 
   it('16: tell what they are in', () => {

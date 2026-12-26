@@ -53,14 +53,14 @@ describe('33: the parts of a diagram', () => {
     const server = { kind: 'group', id: 'The server', nth: 0 };
     expect(crossed.partAt(element(crossed, '.pele-cluster rect'))).toEqual(server);
     expect(crossed.partAt(element(crossed, '.pele-cluster-title text'))).toEqual(server);
-    const spot = crossed.find(plain.anchor({ kind: 'group', id: 'The server' })!);
+    const spot = crossed.find(plain.anchorOf({ kind: 'group', id: 'The server' })!);
     expect([spot!.name, spot!.now]).toEqual(['group The server', null]);
   });
 
   it('are a participant once, though it is drawn twice', async () => {
     const drawing = await draw('sequenceDiagram\n  actor U as User\n  U->>B: Hello\n  Note over B: thinks');
     expect(drawing.drawn.parts.map(({ id, text }) => [id, text])).toEqual([['U', 'User'], ['B', 'B']]);
-    expect(drawing.find(drawing.anchor({ kind: 'node', id: 'U' })!)!.boxes()).toHaveLength(2);
+    expect(drawing.find(drawing.anchorOf({ kind: 'node', id: 'U' })!)!.boxes()).toHaveLength(2);
     const picked = [...drawing.root.querySelectorAll('.pele-node[data-id="U"] .pele-label')].map((label) => drawing.partAt(label));
     expect(picked).toEqual([{ kind: 'node', id: 'U', nth: 0 }, { kind: 'node', id: 'U', nth: 1 }]);
   });
@@ -88,7 +88,7 @@ describe('33: the parts of a diagram', () => {
 
 it('32: a part is found by its ID, with what its label says now, and two with one label are told apart', async () => {
   const before = await draw('flowchart TD\n  A[Load] --> B[Load]');
-  const [a, b] = ['A', 'B'].map((id) => before.anchor({ kind: 'node', id })!);
+  const [a, b] = ['A', 'B'].map((id) => before.anchorOf({ kind: 'node', id })!);
   expect(a).toEqual({ type: 'part', kind: 'node', id: 'A', text: 'Load', cut: false, lost: false });
   const after = await draw('flowchart TD\n  C[Load] --> B["Load again"]');
   expect([after.find(b!)!.name, after.find(b!)!.now]).toEqual(['node B, "Load"', 'Load again']);
@@ -99,7 +99,7 @@ it('32: a part is found by its ID, with what its label says now, and two with on
 it('a long label is cut to what the daemon takes, and is still the same label', async () => {
   const source = `flowchart TD\n  A["${'word '.repeat(600)}"]`;
   const drawing = await draw(source);
-  const anchor = drawing.anchor({ kind: 'node', id: 'A' })!;
+  const anchor = drawing.anchorOf({ kind: 'node', id: 'A' })!;
   expect([anchor.cut, new TextEncoder().encode(anchor.text).length <= 2_000]).toEqual([true, true]);
   expect((await draw(source)).find(anchor)!.now).toBeNull();
 });

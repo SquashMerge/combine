@@ -9,9 +9,9 @@ use combined::core::{
     OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
 use combined::model::{
-    AboutThread, AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, DraftPlace, Only,
-    PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
-    RequestPhase, Said, SpaceId, Subject, Thread, ThreadAgent, ThreadMessage,
+    AboutThread, AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, DraftPlace,
+    NoteBlock, Only, PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine,
+    ReplyKind, RequestPhase, Said, SpaceId, Subject, Thread, ThreadAgent, ThreadMessage,
 };
 use serde_json::Value;
 
@@ -763,6 +763,26 @@ fn part() -> PartAnchor {
         text: "Retry?".to_owned(),
         cut: false,
         lost: false,
+        note: None,
+    }
+}
+
+/// The same part in a diagram of a Markdown document.
+fn part_of_note() -> PartAnchor {
+    PartAnchor {
+        note: Some(NoteBlock {
+            file: Some("docs/plan.md".to_owned()),
+            start: 12,
+            end: 30,
+            hash: "0123456789abcdef".to_owned(),
+            before: "Above".to_owned(),
+            after: "Below".to_owned(),
+            once: true,
+            between: true,
+            alone: true,
+            relabelled: false,
+        }),
+        ..part()
     }
 }
 
@@ -1327,12 +1347,21 @@ fn a_passage_names_its_place() {
         let mut thread = drafted(&[1]);
         rewrite_draft(&mut thread, 1, "why?", Some(anchor.clone()), 2).unwrap();
         // A save takes no word for it that it is lost; a send says so.
-        let (Anchor::Passage(PassageAnchor { lost, .. }) | Anchor::Part(PartAnchor { lost, .. })) =
-            &mut anchor
-        else {
-            panic!("{case}");
+        let mut again = None;
+        let lost = match &mut anchor {
+            Anchor::Passage(passage) => &mut passage.lost,
+            Anchor::Part(part) => {
+                if let Some(note) = &mut part.note {
+                    let relabelled = std::mem::take(&mut note.relabelled);
+                    again = relabelled.then_some((note.start, note.end));
+                }
+                &mut part.lost
+            }
+            Anchor::Diff(_) => panic!("{case}"),
         };
-        let place = if std::mem::take(lost) {
+        let place = if let Some((start, end)) = again {
+            DraftPlace::Relabelled { start, end }
+        } else if std::mem::take(lost) {
             DraftPlace::Lost
         } else {
             DraftPlace::Unchecked
@@ -1404,6 +1433,16 @@ fn one_header_covers_every_kind() {
             DRAWN,
         ),
         (
+            vec![Anchor::Part(part_of_note())],
+            "It is a comment on a part of a diagram.",
+            DRAWN,
+        ),
+        (
+            vec![Anchor::Part(part_of_note()), Anchor::Part(part_of_note())],
+            "Some are comments on parts of diagrams.",
+            DRAWN,
+        ),
+        (
             vec![anchor(), anchor()],
             "Some are comments on lines of a diff.",
             DIFF,
@@ -1461,7 +1500,7 @@ fn one_header_covers_every_kind() {
 fn a_passage_never_overflows_a_prompt() {
     let words = "x".repeat(REQUEST_TEXT_MAX_BYTES);
     // As typed: `| `, 681 characters of six bytes and `…`, with its line feed.
-    let quote = format!("\n| {}…\n", "\\u0001".repeat(681));
+    let quote = |characters| format!("\n| {}…\n", "\\u0001".repeat(characters));
     let long = "\u{1}".repeat(2_000);
     let on_text = Anchor::Passage(PassageAnchor {
         file: Some(format!("{}.md", "a".repeat(1_019))),
@@ -1479,8 +1518,23 @@ fn a_passage_never_overflows_a_prompt() {
         text: long,
         cut: true,
         lost: false,
+        note: None,
     });
-    for longest in [on_text, on_part] {
+    let Anchor::Part(alone) = on_part.clone() else {
+        unreachable!()
+    };
+    let in_note = Anchor::Part(PartAnchor {
+        note: Some(NoteBlock {
+            file: Some(format!("{}.md", "a".repeat(1_019))),
+            start: u64::MAX - 2,
+            end: u64::MAX - 1,
+            ..part_of_note().note.unwrap()
+        }),
+        ..alone
+    });
+    // A part of a document's diagram has both an ID and a path, so its label gets 3,584 bytes.
+    for (longest, characters) in [(on_text, 681), (on_part, 681), (in_note, 596)] {
+        let quote = quote(characters);
         for others in [0, 1, 49] {
             let mut thread = Thread::new(SpaceId("a".repeat(256)), "[".repeat(255));
             let first = u64::MAX - others;
@@ -1524,6 +1578,11 @@ fn a_passage_has_limits() {
     let of = |change: &dyn Fn(&mut PartAnchor)| {
         let mut part = part();
         change(&mut part);
+        Anchor::Part(part)
+    };
+    let in_note = |change: &dyn Fn(&mut NoteBlock)| {
+        let mut part = part_of_note();
+        change(part.note.as_mut().unwrap());
         Anchor::Part(part)
     };
     // 1,024 bytes with its quotes: `$` is written as six.
@@ -1592,7 +1651,17 @@ fn a_passage_has_limits() {
         of(&|at| at.id = "[".repeat(86)),
         of(&|at| at.text = "x".repeat(2_001)),
         of(&|at| at.text = "\n".repeat(40)),
+        in_note(&|at| at.file = Some("/etc/plan.md".to_owned())),
+        in_note(&|at| at.file = Some(format!("{}.md", "[".repeat(200)))),
+        in_note(&|at| at.start = 0),
+        in_note(&|at| at.start = 31),
+        in_note(&|at| at.end = u64::MAX),
+        in_note(&|at| at.before = "x".repeat(61)),
+        in_note(&|at| at.after = "x".repeat(61)),
+        in_note(&|at| at.hash.push('0')),
+        in_note(&|at| at.hash = "x".repeat(16)),
     ];
+    assert!(saved(in_note(&|_| {})).is_ok());
     for anchor in bad {
         let refused = saved(anchor.clone());
         assert!(
@@ -1648,6 +1717,96 @@ fn a_sent_passage_carries_its_present_place() {
     ] {
         assert!(prompt.contains(place), "{place:?} isn't in {prompt:?}");
     }
+}
+
+/// A part of a document's diagram has the lines of its block, and is told apart by the block.
+#[test]
+fn a_sent_part_carries_its_blocks_present_place() {
+    let at = |start: u64, end: u64| DraftPlace::At {
+        start,
+        end,
+        section: 0,
+        blob: None,
+    };
+    let relabelled = |start: u64, end: u64| DraftPlace::Relabelled { start, end };
+    let on = Anchor::Part(part_of_note());
+    let mut thread = empty();
+    for (id, anchor) in [
+        (1, on.clone()),
+        (2, on.clone()),
+        (3, on.clone()),
+        (4, Anchor::Part(part())),
+        (5, Anchor::Passage(passage())),
+    ] {
+        add_draft(&mut thread, id, "why?", anchor, None, id).unwrap();
+    }
+    let before = thread.clone();
+    for (id, place) in [
+        (1, at(0, 0)),
+        (1, relabelled(0, 0)),
+        (1, relabelled(9, 8)),
+        (4, relabelled(1, 1)),
+        (5, relabelled(1, 1)),
+    ] {
+        let refused = send_drafts(&mut thread, &[(id, place.clone())], None, 10);
+        assert!(
+            matches!(refused, Err(ThreadRefusal::Anchor(_))),
+            "{place:?}"
+        );
+        assert_eq!(thread, before);
+    }
+    let places = [
+        (1, at(20, 38)),
+        (2, relabelled(21, 21)),
+        (3, DraftPlace::Lost),
+    ];
+    send_drafts(&mut thread, &places, None, 10).unwrap();
+    let prompt = prompt_of(&thread);
+    const IN: &str = "node \"B\" of the Mermaid diagram in \"docs/plan.md\"";
+    for (id, place) in [
+        (1, "lines 20-38, with the label:"),
+        (
+            2,
+            "line 21, which had this label when the user wrote this and has another now:",
+        ),
+        (
+            3,
+            "lines 12-30, as it was when the user wrote this; the diagram has changed since, with \
+             the label:",
+        ),
+    ] {
+        let line = format!("[request {id}] A comment on {IN}, {place}\n| Retry?\n");
+        assert!(prompt.contains(&line), "{line:?} isn't in {prompt:?}");
+        assert!(!sent_differs(&thread, id, "why?", Some(&on)));
+        for change in [
+            (|note| note.file = None) as fn(&mut NoteBlock),
+            |note| note.hash = "f".repeat(16),
+            |note| note.before.push('!'),
+            |note| note.after.push('!'),
+        ] {
+            let mut other = part_of_note();
+            change(other.note.as_mut().unwrap());
+            assert!(sent_differs(
+                &thread,
+                id,
+                "why?",
+                Some(&Anchor::Part(other))
+            ));
+        }
+        assert!(sent_differs(
+            &thread,
+            id,
+            "why?",
+            Some(&Anchor::Part(part()))
+        ));
+    }
+
+    // Both at once is only in a file edited by hand. Lost says more, and the app reads it so too.
+    let Some(Anchor::Part(lost)) = &mut thread.requests[2].anchor else {
+        unreachable!()
+    };
+    lost.note.as_mut().unwrap().relabelled = true;
+    assert_eq!(prompt_of(&thread), prompt);
 }
 
 #[test]

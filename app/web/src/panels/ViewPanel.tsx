@@ -7,6 +7,7 @@ import type { RenderOutcome, RendererName } from '../model/render';
 import { drawDiagram, renderSource } from '../renderers/lazy';
 import { MAX_FILE_BYTES } from '../renderers/outcome';
 import { DiagramDrawing } from './diagramParts';
+import { FIGURE_EVENT } from './figure';
 import { MarkdownDrawing } from './drawing';
 import { FindBar, type ListenForShortcut } from './FindBar';
 import { MarkdownReader } from './markdownReader';
@@ -171,6 +172,15 @@ export function ViewPanel({
       reader.current = null;
     };
   }, [hostId, space, panelId]);
+
+  // A diagram that came late, or that is drawn no more: what a comment can be on is another now.
+  useLayoutEffect(() => {
+    const page = content.current;
+    if (page === null) return undefined;
+    const changed = () => setDrawing((now) => (now instanceof MarkdownDrawing ? now.refreshed() : now));
+    page.addEventListener(FIGURE_EVENT, changed);
+    return () => page.removeEventListener(FIGURE_EVENT, changed);
+  }, []);
 
   // A status or failure line above the document may have come or gone in this commit.
   useLayoutEffect(() => {

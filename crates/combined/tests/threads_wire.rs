@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AboutThread, Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend,
-    ErrorCode, Only, OwnerPresence, PanelThread, PanelThreadAction, PartAnchor, PartKind,
-    PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId, Said, SavePanelDraft,
-    SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase,
-    WatchTerminals,
+    ErrorCode, NoteBlock, Only, OwnerPresence, PanelThread, PanelThreadAction, PartAnchor,
+    PartKind, PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId, Said,
+    SavePanelDraft, SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold,
+    ThreadMessage, ThreadPhase, WatchTerminals,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -1916,6 +1916,18 @@ fn part() -> Anchor {
         text: "Retry?".to_owned(),
         cut: false,
         lost: false,
+        note: Some(NoteBlock {
+            file: None,
+            start: 3,
+            end: 9,
+            hash: "0123456789abcdef".to_owned(),
+            before: "Try again. ".to_owned(),
+            after: String::new(),
+            once: true,
+            between: false,
+            alone: true,
+            relabelled: false,
+        }),
     })
 }
 
@@ -1950,7 +1962,7 @@ fn a_held_passage_keeps_its_place() {
             },
             DraftSend {
                 id: on_part,
-                place: DraftPlace::Lost,
+                place: DraftPlace::Relabelled { start: 5, end: 12 },
             },
         ],
         terminal: Some(rig.term.clone()),
@@ -1971,8 +1983,8 @@ fn a_held_passage_keeps_its_place() {
          | We wait twice as long.\n\
          | (after \"Try again. \")\n\
          The comment: Say how long.\n\
-         [request {on_part}] A comment on node \"B\" of the diagram, as it was when the user wrote \
-         this; the diagram has changed since, with the label:\n\
+         [request {on_part}] A comment on node \"B\" of the Mermaid diagram in the panel's Markdown \
+         source, lines 5-12, which had this label when the user wrote this and has another now:\n\
          | Retry?\n\
          The comment: Say when."
     );
@@ -2011,8 +2023,16 @@ fn a_bad_passage_is_refused() {
         let (code, _) = window.save(PANEL, None, Some(anchor), "why?").unwrap_err();
         assert_eq!(code, ErrorCode::InvalidRequest);
     }
+    // A Mermaid panel's own diagram has no lines.
+    let Anchor::Part(alone) = part() else {
+        unreachable!()
+    };
+    let alone = Anchor::Part(PartAnchor {
+        note: None,
+        ..alone
+    });
     let id = window
-        .save(PANEL, None, Some(part()), "why?")
+        .save(PANEL, None, Some(alone), "why?")
         .unwrap()
         .unwrap();
     let action = ThreadAction::SendDrafts {

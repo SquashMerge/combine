@@ -130,6 +130,30 @@ export interface PartAnchor {
   text: string;
   cut: boolean;
   lost: boolean;
+  /** The block of a Markdown document that draws the diagram; left out for a Mermaid panel's own. */
+  note?: NoteBlockAnchor;
+}
+
+/** A Mermaid block of a Markdown document, and what tells it from the others. */
+export interface NoteBlockAnchor {
+  /** As a passage's. */
+  file: string | null;
+  /** The source lines of its code. */
+  start: number;
+  end: number;
+  /** Of its source: 16 hex digits. */
+  hash: string;
+  /** The drawn text around it. */
+  before: string;
+  after: string;
+  /** No other block had this source when the part was picked. */
+  once: boolean;
+  /** No other block stood between these two texts. */
+  between: boolean;
+  /** No other block had the part's ID. */
+  alone: boolean;
+  /** Set at the send: the part has another label since. */
+  relabelled: boolean;
 }
 
 /** What a comment is on. */
@@ -146,10 +170,13 @@ export interface PanelDraft {
 
 /**
  * Where a draft's lines are as it is sent: found at these numbers, looked for and not found, or
- * not looked for. A passage has no section or blob there, and a part no numbers at all.
+ * not looked for. A passage has no section or blob there, nor has a part of a
+ * note's diagram, whose numbers are its block's; a Mermaid panel's has none at all.
  */
 export type DraftPlace =
   | { type: 'at'; start: number; end: number; section: number; blob: string | null }
+  /** A part of a note's diagram, with another label now. */
+  | { type: 'relabelled'; start: number; end: number }
   | { type: 'lost' }
   | { type: 'unchecked' };
 
@@ -292,6 +319,22 @@ function parseOnly(value: unknown, what: string): Only {
   };
 }
 
+function parseNoteBlock(value: unknown, what: string): NoteBlockAnchor {
+  const r = asRecord(value, what);
+  return {
+    file: r['file'] === null ? null : str(r['file'], `${what}.file`),
+    start: whole(r['start'], `${what}.start`),
+    end: whole(r['end'], `${what}.end`),
+    hash: str(r['hash'], `${what}.hash`),
+    before: str(r['before'], `${what}.before`),
+    after: str(r['after'], `${what}.after`),
+    once: flag(r['once'], `${what}.once`),
+    between: flag(r['between'], `${what}.between`),
+    alone: flag(r['alone'], `${what}.alone`),
+    relabelled: flag(r['relabelled'], `${what}.relabelled`),
+  };
+}
+
 function parseAnchor(value: unknown, what: string): CommentAnchor {
   const r = asRecord(value, what);
   const type = word(['diff', 'passage', 'part'] as const, r['type'], `${what}.type`);
@@ -300,7 +343,10 @@ function parseAnchor(value: unknown, what: string): CommentAnchor {
   const cut = flag(r['cut'], `${what}.cut`);
   const lost = flag(r['lost'], `${what}.lost`);
   if (type === 'part') {
-    return { type, kind: word(['node', 'group'] as const, r['kind'], `${what}.kind`), id: str(r['id'], `${what}.id`), text, cut, lost };
+    return {
+      type, kind: word(['node', 'group'] as const, r['kind'], `${what}.kind`), id: str(r['id'], `${what}.id`), text, cut, lost,
+      ...(r['note'] === undefined ? {} : { note: parseNoteBlock(r['note'], `${what}.note`) }),
+    };
   }
   return {
     type,
@@ -732,10 +778,11 @@ export interface ThreadSpace {
 /**
  * Where what a comment is on is in the panel as it is drawn now. `start` and `end` are there where
  * its lines are, which may be elsewhere than they were. A passage is `changed` when other words
- * stand between its neighbours, and a passage or a part `lost` when it isn't found.
+ * stand between its neighbours, and a passage or a part `lost` when it isn't found. A part is `undrawn`
+ * while the block it is in, which is another than it was, can't be drawn.
  */
 export interface CommentPlace {
-  at: 'here' | 'moved' | 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated' | 'changed' | 'lost';
+  at: 'here' | 'moved' | 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated' | 'changed' | 'lost' | 'undrawn';
   start?: number;
   end?: number;
   /** A part's label now, when it is another. */
@@ -819,20 +866,22 @@ export function linesLabel(anchor: CommentAnchor): string {
 export type CommentReach = (anchor: CommentAnchor, to?: 'thread') => void;
 
 /** Names what a comment's anchor is in, so that comments on something else are told apart. */
-export function subjectOf(anchor: DiffAnchor | Pick<PassageAnchor, 'type' | 'file'> | Pick<PartAnchor, 'type'>): string {
+export function subjectOf(anchor: DiffAnchor | Pick<PassageAnchor, 'type' | 'file'> | Pick<PartAnchor, 'type' | 'note'>): string {
   switch (anchor.type) {
     case 'diff': return `diff:${anchor.subject?.id ?? ''}`;
     case 'passage': return anchor.file === null ? 'note' : `file:${anchor.file}`;
-    case 'part': return 'diagram';
+    case 'part': return anchor.note === undefined ? 'diagram' : subjectOf({ type: 'passage', file: anchor.note.file });
   }
 }
+
+const fileLabel = (file: string | null): string => (file === null ? "In this panel's earlier text" : `In ${file}`);
 
 /** What the list calls comments on something that isn't drawn now. */
 export function subjectLabel(anchor: CommentAnchor): string {
   switch (anchor.type) {
     case 'diff': return anchor.subject?.label || 'Another diff';
-    case 'passage': return anchor.file === null ? "In this panel's earlier text" : `In ${anchor.file}`;
-    case 'part': return 'In an earlier diagram';
+    case 'passage': return fileLabel(anchor.file);
+    case 'part': return anchor.note === undefined ? 'In an earlier diagram' : fileLabel(anchor.note.file);
   }
 }
 
@@ -864,7 +913,11 @@ export const linesFixed = (box: Pick<CommentBox, 'id' | 'anchor'> | null | undef
  */
 export function sameAnchor(a: CommentAnchor, b: CommentAnchor): boolean {
   if (a.type === 'diff') return b.type === 'diff' && sameLines(a, b);
-  if (a.type === 'part') return b.type === 'part' && a.kind === b.kind && a.id === b.id && a.text === b.text;
+  if (a.type === 'part') {
+    return b.type === 'part' && a.kind === b.kind && a.id === b.id && a.text === b.text
+      && a.note?.file === b.note?.file && a.note?.hash === b.note?.hash
+      && a.note?.before === b.note?.before && a.note?.after === b.note?.after;
+  }
   return b.type === 'passage' && a.file === b.file && a.text === b.text && a.before === b.before && a.after === b.after;
 }
 
@@ -923,6 +976,7 @@ export function unquotable(anchor: CommentAnchor): boolean {
   switch (anchor.type) {
     case 'diff': return pathTooLong(anchor.path);
     case 'passage': return anchor.file !== null && pathTooLong(anchor.file);
-    case 'part': return quotedBytes(anchor.id) > PART_ID_QUOTED_MAX_BYTES;
+    case 'part': return quotedBytes(anchor.id) > PART_ID_QUOTED_MAX_BYTES
+      || (anchor.note != null && anchor.note.file !== null && pathTooLong(anchor.note.file));
   }
 }

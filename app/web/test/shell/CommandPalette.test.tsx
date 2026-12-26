@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { HostsPort } from '../../src/ipc/port';
 import type { DecimalU64 } from '../../src/model/ids';
@@ -82,6 +82,43 @@ describe('CommandPalette', () => {
     fireEvent.keyDown(search(), { key: 'ArrowUp' });
     fireEvent.keyDown(search(), { key: 'ArrowUp' });
     expect(options()[0]?.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('keeps the active entry in view', async () => {
+    const shown: (string | null | undefined)[] = [];
+    Element.prototype.scrollIntoView = function () {
+      shown.push(this.querySelector('.label')?.textContent);
+    };
+    try {
+      await mount();
+      await open();
+      const labels = options().map((option) => option.querySelector('.label')?.textContent);
+      for (const key of ['ArrowDown', 'ArrowDown', 'ArrowUp']) fireEvent.keyDown(search(), { key });
+      expect(shown).toEqual([labels[1], labels[2], labels[1]]);
+      // The first match is the active one again, so the list starts from its top.
+      screen.getByRole('listbox').scrollTop = 40;
+      fireEvent.change(search(), { target: { value: 'm' } });
+      expect(screen.getByRole('listbox').scrollTop).toBe(0);
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
+  it('a resting pointer takes no entry, and a moving one does', async () => {
+    await mount();
+    await open();
+    const move = (at: number, movementY: number) => {
+      const event = createEvent.mouseMove(options()[at]!);
+      Object.defineProperties(event, { movementX: { value: 0 }, movementY: { value: movementY } });
+      fireEvent(options()[at]!, event);
+    };
+    const active = () => options().findIndex((option) => option.getAttribute('aria-selected') === 'true');
+    fireEvent.keyDown(search(), { key: 'ArrowDown' });
+    // The list scrolled under it.
+    move(0, 0);
+    expect(active()).toBe(1);
+    move(0, 1);
+    expect(active()).toBe(0);
   });
 
   it('Enter on space selects like the rail', async () => {

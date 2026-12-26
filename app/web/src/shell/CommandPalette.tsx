@@ -45,6 +45,7 @@ function PaletteDialog({
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
   // The option a pointer press began on and its entry, kept until a click: an option that outlived
   // a change of its entry (keyed on the entry ID, it shouldn't) runs the action it was pressed for.
   const pressed = useRef<{ option: Element; action: PaletteAction } | null>(null);
@@ -71,6 +72,15 @@ function PaletteDialog({
     };
   }, []);
 
+  const optionId = (id: string) => `palette-option-${id}`;
+  const activeEntry = results[active];
+
+  function moveTo(at: number) {
+    setIndex(at);
+    const entry = results[at];
+    if (entry !== undefined) document.getElementById(optionId(entry.id))?.scrollIntoView?.({ block: 'nearest' });
+  }
+
   function onKeyDown(event: KeyboardEvent) {
     switch (event.key) {
       case 'Escape':
@@ -79,11 +89,11 @@ function PaletteDialog({
         return;
       case 'ArrowDown':
         event.preventDefault();
-        setIndex(Math.min(active + 1, results.length - 1));
+        moveTo(Math.min(active + 1, results.length - 1));
         return;
       case 'ArrowUp':
         event.preventDefault();
-        setIndex(Math.max(active - 1, 0));
+        moveTo(Math.max(active - 1, 0));
         return;
       case 'Tab':
         event.preventDefault();
@@ -99,9 +109,6 @@ function PaletteDialog({
       }
     }
   }
-
-  const optionId = (id: string) => `palette-option-${id}`;
-  const activeEntry = results[active];
 
   return (
     <div
@@ -125,9 +132,10 @@ function PaletteDialog({
           onChange={(event) => {
             setQuery(event.target.value);
             setIndex(0);
+            if (list.current !== null) list.current.scrollTop = 0;
           }}
         />
-        <ul id="palette-results" role="listbox" aria-label="Results">
+        <ul ref={list} id="palette-results" role="listbox" aria-label="Results">
           {results.map((entry, position) => (
             <li
               key={entry.id}
@@ -135,7 +143,10 @@ function PaletteDialog({
               role="option"
               aria-selected={position === active}
               data-palette-entry={entry.action.kind}
-              onMouseMove={() => setIndex(position)}
+              // Rows that scroll under a resting pointer get an event too, with no movement.
+              onMouseMove={(event) => {
+                if (event.movementX !== 0 || event.movementY !== 0) setIndex(position);
+              }}
               onPointerDown={(event) => {
                 pressed.current = { option: event.currentTarget, action: entry.action };
               }}

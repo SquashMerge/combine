@@ -26,6 +26,8 @@ function isFocusReport(data: string): boolean {
 }
 
 const CONTROL_V = '\x16';
+/** How long a paint that doesn't go on keeps modified keys legacy (#397). */
+const PAINT_MAIN_HALF_MS = 500;
 
 /** A Ctrl+V keydown with no other modifier: the key xterm turns into ^V, read from its key code. */
 function isControlV(event: KeyboardEvent): boolean {
@@ -168,8 +170,14 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   const c1Controls = new C1Detector();
   let suspended = false;
   let paintPending = false;
+  // A paint of the alternate screen restores the main screen and its flags first, and may arrive
+  // in pieces (#397). So from its `CSI ? 1049 l` keys send their legacy bytes until the switch to
+  // the alternate screen, or `CSI ? 9001 h/l`, which herdr-core writes last in every paint. That
+  // is a mode and no promised end, so the wait has a limit too. No key is held back for it.
+  let mainHalfUntil = 0;
   const paintStart = (): void => {
     kittyReset();
+    mainHalfUntil = 0;
     graphicsCommands.dropUpload();
     paintPending = true;
   };
@@ -182,7 +190,13 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       paintPending = false;
       suspended = false;
       kittyReset();
+      mainHalfUntil = performance.now() + PAINT_MAIN_HALF_MS;
     }
+    if (params.includes(9001)) mainHalfUntil = 0;
+    return false;
+  });
+  terminal.parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => {
+    if (params.includes(1049) || params.includes(9001)) mainHalfUntil = 0;
     return false;
   });
   const graphics = new GraphicsScanner();
@@ -253,6 +267,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       domEvent.keyCode !== 229 &&
       !domEvent.metaKey &&
       !suspended &&
+      performance.now() >= mainHalfUntil &&
       (kittyStack().current() & DISAMBIGUATE) !== 0
         ? encodeDisambiguated(domEvent)
         : null;

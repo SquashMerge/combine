@@ -1,9 +1,12 @@
-import { type DrawnDiagram, type DrawnNote, passageAt, placePassage, trimmed } from '../model/passage';
+import {
+  digest, type DrawnDiagram, type DrawnNote, neighboursOf, noteBlockAt, type NoteDiagram, passageAt, placePart, placePassage, trimmed,
+} from '../model/passage';
 import type { BlockLines } from '../model/render';
-import type { CommentAnchor, PassageAnchor } from '../model/panelThreads';
-import { boxOf, coverOf, FIGURE_CLASS } from './figure';
+import { type CommentAnchor, linesLabel, lowerFirst, type PartAnchor, type PassageAnchor } from '../model/panelThreads';
+import { DiagramDrawing, type Parts, type PickedPart } from './diagramParts';
+import { boxOf, coverOf, diagramOf, FIGURE_CLASS, isMermaid } from './figure';
 import { type DrawnText, drawnText, noteOf, rangeOf } from './findInText';
-import { revealRange } from './revealRange';
+import { revealBox, revealRange } from './revealRange';
 
 /** Where a comment is in a drawing. What it reads from the page is as the page is then. */
 export interface Spot {
@@ -56,12 +59,38 @@ function insideOf(pre: Element): DOMRect {
   return new DOMRect(left + 4, top + 4, width - 8, height - 8);
 }
 
+/** A Mermaid block of the document, and what was drawn of it when the document was read. */
+interface Block {
+  pre: Element;
+  diagram: DiagramDrawing | null;
+}
+
+/** What is in view of `box` in a wide diagram, which scrolls sideways on its own; `null` for nothing. */
+function inBox(box: DOMRect, around: Element): DOMRect | null {
+  const { left, right } = around.getBoundingClientRect();
+  const [from, to] = [Math.max(box.left, left), Math.min(box.right, right)];
+  return from < to ? new DOMRect(from, box.top, to - from, box.height) : null;
+}
+
+/** By its element, which stays through the revisions that don't change its block, and so do its parts. */
+const diagrams = new WeakMap<Element, DiagramDrawing>();
+function drawingOf(pre: Element): DiagramDrawing | null {
+  const root = diagramOf(pre);
+  if (root === null) return null;
+  let drawing = diagrams.get(root);
+  if (drawing === undefined) diagrams.set(root, drawing = new DiagramDrawing(root, ''));
+  return drawing;
+}
+
 /** One drawn revision of a Markdown document. Its text is read when first needed: a big document's takes a moment. */
-export class MarkdownDrawing implements Drawing {
+export class MarkdownDrawing implements Drawing, Parts {
   readonly what = 'document';
   private read: DrawnText | undefined;
   private asNote: DrawnNote | null | undefined;
   private readonly figures: HTMLCollectionOf<Element>;
+  private readonly blocks: readonly Block[];
+  /** How often its diagrams came or went. */
+  private turn = 0;
 
   constructor(
     /** The drawn document. It stays the same element through its revisions. */
@@ -72,10 +101,21 @@ export class MarkdownDrawing implements Drawing {
     readonly revision: string,
   ) {
     this.figures = root.getElementsByClassName(FIGURE_CLASS);
+    this.blocks = [...root.querySelectorAll('pre > code[class]')].filter(isMermaid)
+      .map(({ parentElement: pre }) => ({ pre: pre!, diagram: drawingOf(pre!) }));
   }
 
   get key(): string {
-    return `${this.file ?? ''}\n${this.revision}`;
+    return `${this.file ?? ''}\n${this.revision}\n${this.turn}`;
+  }
+
+  /** The same document with the diagrams it has by now: itself, when they are the same. */
+  refreshed(): MarkdownDrawing {
+    if (this.blocks.every(({ pre, diagram }) => (diagram?.root ?? null) === diagramOf(pre))) return this;
+    const next = new MarkdownDrawing(this.root, this.lines, this.file, this.revision);
+    next.read = this.read;
+    next.turn = this.turn + 1;
+    return next;
   }
 
   get text(): DrawnText {
@@ -84,7 +124,50 @@ export class MarkdownDrawing implements Drawing {
 
   /** The document as comments are placed in it; `null` when its source lines aren't known. */
   get drawn(): DrawnNote | null {
-    return this.asNote === undefined ? (this.asNote = noteOf(this.text, this.root, this.lines, this.file)) : this.asNote;
+    if (this.asNote !== undefined) return this.asNote;
+    const note = noteOf(this.text, this.root, this.lines, this.file);
+    return this.asNote = note === null ? null : { ...note, diagrams: this.blocks.map((block) => this.diagramIn(note.text, block)) };
+  }
+
+  private diagramIn(text: string, { pre, diagram }: Block): NoteDiagram {
+    const [start, to] = this.text.blocks.get(pre)!;
+    // The document's last block has no line break after it.
+    const [, end] = trimmed(text, start, to);
+    const at = [...this.text.blocks.keys()].indexOf(pre);
+    const [first, last] = this.lines[at]!;
+    return {
+      start: first, end: last, hash: digest(text.slice(start, end)), ...neighboursOf(text, start, end),
+      parts: diagram?.drawn.parts ?? null,
+    };
+  }
+
+  /** The diagram the pointer is in. One that shows its source is hidden. */
+  private diagramAt(target: EventTarget | null): DiagramDrawing | null {
+    if (!(target instanceof Element) || this.figures.length === 0) return null;
+    return this.blocks.find(({ pre, diagram }) => diagram !== null && coverOf(target) === pre && diagram.root.contains(target))?.diagram ?? null;
+  }
+
+  holds(target: EventTarget | null): boolean {
+    return this.diagramAt(target) !== null;
+  }
+
+  partAt(target: EventTarget | null): PickedPart | null {
+    const diagram = this.drawn === null ? null : this.diagramAt(target);
+    const part = diagram?.partAt(target) ?? null;
+    return part === null ? null : { ...part, of: diagram! };
+  }
+
+  boxOf(part: PickedPart): DOMRect | null {
+    const block = this.blocks.find(({ diagram }) => diagram === part.of);
+    if (block?.diagram == null || coverOf(block.pre) === null) return null;
+    const box = block.diagram.boxOf(part);
+    return box === null ? null : inBox(box, block.diagram.root);
+  }
+
+  anchorOf(part: PickedPart): PartAnchor | null {
+    const at = this.blocks.findIndex(({ diagram }) => diagram === part.of);
+    const anchor = at < 0 ? null : this.blocks[at]!.diagram!.anchorOf(part);
+    return anchor === null || this.drawn === null ? null : { ...anchor, note: noteBlockAt(this.drawn, at, part) };
   }
 
   /** The anchor of a part of its text; `null` where nothing can be commented on. */
@@ -128,8 +211,29 @@ export class MarkdownDrawing implements Drawing {
     }
   }
 
+  /** A part of one of its diagrams: on the block while that shows its source or isn't drawn. */
+  private spotOf(anchor: PartAnchor, note: DrawnNote): Spot | null {
+    const place = placePart(anchor, note);
+    if (!('diagram' in place) || place.diagram === undefined) return null;
+    const { pre, diagram } = this.blocks[place.diagram]!;
+    const part = diagram?.spotOf(anchor) ?? null;
+    const drawn = () => (part !== null && coverOf(pre) !== null ? part : null);
+    const top = () => drawn()?.top() ?? pre.getBoundingClientRect();
+    return {
+      name: lowerFirst(linesLabel(anchor)),
+      changed: false,
+      now: part?.now ?? null,
+      top,
+      bottom: () => drawn()?.bottom() ?? pre.getBoundingClientRect().bottom,
+      ranges: () => [],
+      boxes: () => drawn()?.boxes().flatMap((box) => inBox(box, diagram!.root) ?? []) ?? [insideOf(pre)],
+      reveal: (scroller) => (drawn() === null ? revealBox(pre, top, scroller) : part!.reveal(scroller)),
+    };
+  }
+
   find(anchor: CommentAnchor): Spot | null {
-    if (anchor.type !== 'passage' || this.drawn === null) return null;
+    if (this.drawn === null || anchor.type === 'diff') return null;
+    if (anchor.type === 'part') return this.spotOf(anchor, this.drawn);
     const place = placePassage(anchor, this.drawn);
     if (!('first' in place)) return null;
     const { start, end, first, last } = place;

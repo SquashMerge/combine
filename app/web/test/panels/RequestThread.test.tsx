@@ -4,10 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { CommentAnchor, DiffAnchor, HoldReason, PanelDraft, PanelRequest, PanelThread, PartAnchor, PassageAnchor, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
 import { EMPTY_THREAD_ENTRY } from '../../src/model/panelThreads';
-import type { DrawnDiagram, DrawnNote } from '../../src/model/passage';
+import { type DrawnDiagram, type DrawnNote, noteBlockAt } from '../../src/model/passage';
 import type { SpaceKey } from '../../src/model/space';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
 import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads, sendHint, usePanelThreads, unsentComments } from '../../src/shell/usePanelThreads';
+import { diagram as chart, drawnNote } from '../support/drawnNote';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { agent as agentIn, host, snapshot, space, terminal as summaryOfTerminal } from '../support/snapshots';
 
@@ -2199,6 +2200,7 @@ describe('16: comments on a text or a diagram', () => {
         start += block.length + 1;
         return { start: from, end: start, first: 2 * at + 1, last: 2 * at + 1, code: false };
       }),
+      diagrams: [],
     };
   };
   const diagram = (label: string): DrawnDiagram => ({ type: 'part', parts: [{ kind: 'node', id: 'B', text: label }] });
@@ -2273,6 +2275,40 @@ describe('16: comments on a text or a diagram', () => {
     act(() => app.store.report(SPACE, 'p', { files: [], subject: null, complete: true }));
     expect(messages()[0]).toBe('on lines');
     expect(screen.getByText('In an earlier diagram')).toBeTruthy();
+  });
+
+  it('501: of a part of a document’s diagram are listed among the passages, and sent with the block’s lines', async () => {
+    const app = mount();
+    const LOAD = { A: 'Load', B: 'Retry?' };
+    const place = (id: string, label: string): PartAnchor => ({
+      type: 'part', kind: 'node', id, text: label, cut: false, lost: false,
+      note: noteBlockAt(drawnNote(['First.', chart(LOAD), 'Last.']), 0, { kind: 'node', id }),
+    });
+    app.push(holding([
+      draftOn('1', 'on last', passage('Last.', { before: 'x' })), draftOn('2', 'on B', place('B', 'Retry?')), draftOn('3', 'on A', place('A', 'Load')),
+      draftOn('4', 'on first', passage('First.')),
+    ]));
+    draw(app, '1', drawnNote(['First.', chart(LOAD), 'Last.']));
+    show();
+    expect(messages()).toEqual(['on first', 'on A', 'on B', 'on last']);
+    draw(app, '2', drawnNote(['First.', chart({ ...LOAD, B: 'Again?' }), 'Last.']));
+    const said = () => draftRows().map((item) => item.querySelector('.request-place')!.textContent);
+    expect(said().slice(1, 3)).toEqual(['Node A, "Load"', 'Node B, "Retry?"Now "Again?"']);
+    await press('Send 4 to codex');
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    draw(app, '3', drawnNote(['First.', chart({ ...LOAD, C: 'c' }, false), 'Last.']));
+    expect(said().slice(1, 3).sort()).toEqual(['Node A, "Load"Its diagram can\'t be drawn now', 'Node B, "Retry?"Its diagram can\'t be drawn now']);
+    expect(placeButton(draftRows()[1]!)!.title).toBe('Show in the diagram');
+    await press('Send 4 to codex');
+    await settleCall(() => app.port.threadActions[1]!.resolve());
+    draw(app, '4', drawnNote(['First.', 'Last.']));
+    expect(draftRows().filter((item) => item.textContent.includes('No longer in the diagram'))).toHaveLength(2);
+    await press('Send 4 to codex');
+    const places = sent(app).filter(([id]) => id === '2' || id === '3').map(([id, at]) => `${String(id)} ${JSON.stringify(at)}`).sort();
+    const at = (end: number) => `{"type":"at","start":4,"end":${end},"section":0,"blob":null}`;
+    expect(places).toEqual([
+      `3 ${at(6)}`, '2 {"type":"relabelled","start":4,"end":6}', `3 ${at(7)}`, `2 ${at(7)}`, '2 {"type":"lost"}', '3 {"type":"lost"}',
+    ].sort());
   });
 
   it('are sent as lost once their words changed or are gone, and unchecked while nothing is drawn', async () => {

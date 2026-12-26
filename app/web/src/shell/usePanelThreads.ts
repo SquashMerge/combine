@@ -141,8 +141,10 @@ function textDrawing(drawn: DrawnNote | DrawnDiagram, key: string): Drawing {
       if (anchor.type === 'diff') return { at: 'other' };
       if (anchor.type === 'part') {
         const place = placePart(anchor, drawn);
-        if (place.at !== 'found') return { at: place.at };
-        return { at: 'here', ...(place.text === anchor.text ? {} : { label: place.text }) };
+        const block = 'diagram' in place && place.diagram !== undefined && drawn.type === 'passage' ? drawn.diagrams[place.diagram] : undefined;
+        const lines = block === undefined ? {} : { start: block.start, end: block.end };
+        if (place.at !== 'found') return { at: place.at, ...lines };
+        return { at: 'here', ...(place.text === null || place.text === anchor.text ? {} : { label: place.text }), ...lines };
       }
       const place = placeOfPassage(anchor);
       if (!('first' in place)) return { at: place.at };
@@ -152,16 +154,21 @@ function textDrawing(drawn: DrawnNote | DrawnDiagram, key: string): Drawing {
       if (anchor.type === 'diff') return LAST;
       if (anchor.type === 'part') {
         const place = placePart(anchor, drawn);
-        return place.at === 'found' ? place.index : LAST;
+        if (drawn.type === 'part') return place.at === 'found' ? place.index : LAST;
+        const block = 'diagram' in place && place.diagram !== undefined ? drawn.diagrams[place.diagram] : undefined;
+        // Those of one diagram in its order, among the passages, at the block's start.
+        return block === undefined ? LAST + (anchor.note?.start ?? 0)
+          : drawn.blocks.find(({ code, first }) => code && first === block.start)!.start + (place.at === 'found' ? place.index : 0) / 1e4;
       }
       const place = placeOfPassage(anchor);
       return 'first' in place ? place.start : LAST + anchor.start;
     },
     draftPlace(anchor) {
-      const { at, start, end } = this.place(anchor);
+      const { at, start, end, label } = this.place(anchor);
       if (at === 'lost' || at === 'changed') return { type: 'lost' };
-      // A part has no lines to name.
-      if (at !== 'here' || start === undefined || end === undefined) return UNCHECKED;
+      // A part of a Mermaid panel has no lines to name.
+      if ((at !== 'here' && at !== 'undrawn') || start === undefined || end === undefined) return UNCHECKED;
+      if (label !== undefined) return { type: 'relabelled', start, end };
       return { type: 'at', start, end, section: 0, blob: null };
     },
   };
