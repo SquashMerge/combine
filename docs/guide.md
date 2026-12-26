@@ -118,6 +118,15 @@ To comment on a Markdown note or a project file, select some of its text and pre
 - **When the text changes:** a comment moves with its words. If they were rewritten, the card says **Changed since** and shows what they were. If they can't be found any more, the comment has no mark and is only in the list under the panel, marked **No longer in the text**.
 - **Diagrams:** in a Mermaid diagram, also one in a note, click a node or a group and press **Comment**. Its marks and cards work the same way. Arrows, notes and nodes that are links can't be commented on by themselves; use **Ask about this panel** for those, or if you don't use a mouse. In a note's diagram, you can also press **Source** and select its code. The comment stays on its own diagram when the note changes. If that diagram has an error for the moment, the list says so.
 
+To see what changed in a project file, press **Changes** (the ± button) in its tile's bar. The text stays as it is drawn: new words are tinted, words that are gone are struck through before them, and paragraphs, list items and table rows that are gone stand struck through where they were. A bar at the left edge marks each changed part.
+
+- The line above the text says which commit it is compared with. Press it to choose another base, as in [Local changes](#seeing-local-changes); the choice holds for both.
+- The arrows go to the previous and the next change.
+- Struck-through text isn't part of the file: you can't select it, and find and comments pass over it.
+- The marks follow the file as it is saved, and your commits within a few seconds. If you rename a file, its old text isn't found.
+
+*Changes in a project file come with the release after 0.1.0.*
+
 ### Seeing local changes
 
 Open a tile's `+` → **Plugin** → **Built-in → Local changes** to see what has changed in the project's files: committed on this branch or not, staged or not, new files included. Files that git ignores aren't shown. The panel follows the folder while you look at it, usually within a few seconds and less often in a large repository. **Refresh** reads it at once. Your place, your folds and your **Viewed** marks stay, but a file that changes loses its mark.

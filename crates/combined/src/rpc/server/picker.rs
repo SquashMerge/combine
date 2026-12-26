@@ -99,7 +99,7 @@ impl Server {
     }
 
     /// Queues an error for a panel request.
-    fn refuse_request(
+    pub(super) fn refuse_request(
         &mut self,
         conn: ConnectionId,
         request: RequestId,

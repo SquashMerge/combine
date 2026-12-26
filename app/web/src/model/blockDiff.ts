@@ -21,24 +21,36 @@ function countWords(words: readonly string[]): Map<string, number> {
   return counts;
 }
 
-/**
- * How alike `text` and another are: 1 for equal texts, 0 for unrelated ones. It takes the shared
- * ends, or the words in common over all the words of both, which are right for a few words changed
- * here and there. The words of `text` are counted once, for however many others.
- */
-function likeness(text: string): (other: string) => number {
+/** A text with its words counted, once for however many others it is compared with. */
+export interface Counted {
+  text: string;
+  words: number;
+  counts: ReadonlyMap<string, number>;
+}
+
+export function counted(text: string): Counted {
   const words = wordsOf(text);
-  const counts = countWords(words);
-  return (other) => {
-    const theirs = wordsOf(other);
-    let shared = 0;
-    for (const [word, count] of countWords(theirs)) shared += Math.min(count, counts.get(word) ?? 0);
-    return Math.max(sharedEnds(text, other), (2 * shared) / Math.max(words.length + theirs.length, 1));
-  };
+  return { text, words: words.length, counts: countWords(words) };
+}
+
+/** How many words two texts have in common. */
+export function sharedWords(a: Counted, b: Counted): number {
+  const [few, many] = a.counts.size <= b.counts.size ? [a, b] : [b, a];
+  let shared = 0;
+  for (const [word, count] of few.counts) shared += Math.min(count, many.counts.get(word) ?? 0);
+  return shared;
+}
+
+/**
+ * How alike two texts are: 1 for equal ones, 0 for unrelated ones. It takes the shared ends, or the
+ * words in common over all the words of both, which are right for a few words changed here and there.
+ */
+export function likeness(a: Counted, b: Counted): number {
+  return Math.max(sharedEnds(a.text, b.text), (2 * sharedWords(a, b)) / Math.max(a.words + b.words, 1));
 }
 
 /** Two texts are one edited when more than this much of them is the same. */
-const EDITED = 0.5;
+export const EDITED = 0.5;
 /** Shorter texts can be alike by chance, so with nothing around them left only an equal one will do. */
 const TELLING = 20;
 
@@ -140,12 +152,12 @@ export function successor(
   }
   const survivors = previous.now >= 0 || next.now < matches.length;
   const inPlace = previous.now + (at - previous.was);
-  const alike = likeness(text);
+  const own = counted(text);
   let best = { index: -1, score: 0 };
   for (let now = previous.now + 1; now < next.now; now += 1) {
     const other = textAfter(now);
     if (!survivors && text !== other && Math.min(text.length, other.length) < TELLING) continue;
-    const score = alike(other);
+    const score = likeness(own, counted(other));
     if (score > best.score || (score === best.score && now === inPlace)) best = { index: now, score };
   }
   if (best.score > EDITED) return { index: best.index, kind: 'edited' };

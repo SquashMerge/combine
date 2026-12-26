@@ -64,7 +64,7 @@ pub use loader_engine::{
 };
 #[cfg(feature = "test-support")]
 pub use loader_engine::{LoaderEmitProbe, LoaderMailbox};
-pub use local_changes::{Cancel, LocalChanges};
+pub use local_changes::{BaseProblem, BaseVersion, Cancel, FileBase, LocalChanges};
 pub use mcp::{
     ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal, McpExecution,
     McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,

@@ -6,8 +6,17 @@ use std::time::Duration;
 
 use crate::model::{
     BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, ChangesHead, Fingerprint,
+    FollowedPath,
 };
-use crate::ports::{Cancel, LocalChanges};
+use crate::ports::{BaseVersion, Cancel, FileBase, LocalChanges};
+
+/// One file asked for as the base has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseAsk {
+    pub path: String,
+    pub base: Option<String>,
+    pub known: Option<String>,
+}
 
 #[derive(Default)]
 struct State {
@@ -25,6 +34,9 @@ struct State {
     /// The base of each read begun, in order.
     reads: Vec<Option<String>>,
     cancelled: usize,
+    /// What a file is in the base, `None` for no file.
+    in_base: Option<BaseVersion>,
+    asks: Vec<BaseAsk>,
 }
 
 #[derive(Default)]
@@ -96,6 +108,37 @@ impl FakeLocalChanges {
         self.state().reads.clone()
     }
 
+    /// What every file is in the base from now on.
+    pub fn in_base(&self, version: BaseVersion) {
+        self.state().in_base = Some(version);
+    }
+
+    /// The files asked for as the base has them, in the order they began.
+    pub fn asks(&self) -> Vec<BaseAsk> {
+        self.state().asks.clone()
+    }
+
+    /// Waits while reads are held. An error if the read was stopped meanwhile.
+    fn wait(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        stops: u64,
+        cancel: &Cancel,
+    ) -> Result<(), ChangesError> {
+        while state.held && state.stops == stops && !cancel.is_cancelled() {
+            state = self
+                .released
+                .wait_timeout(state, Duration::from_millis(5))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if state.stops != stops || cancel.is_cancelled() {
+            state.cancelled += 1;
+            return Err(ChangesError::Cancelled);
+        }
+        Ok(())
+    }
+
     pub fn cancelled(&self) -> usize {
         self.state().cancelled
     }
@@ -145,18 +188,45 @@ impl LocalChanges for FakeLocalChanges {
                 fingerprint: Fingerprint(state.version.to_string()),
             }),
         };
-        while state.held && state.stops == stops && !cancel.is_cancelled() {
-            state = self
-                .released
-                .wait_timeout(state, Duration::from_millis(5))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        if state.stops != stops || cancel.is_cancelled() {
-            state.cancelled += 1;
-            return Err(ChangesError::Cancelled);
-        }
+        self.wait(state, stops, cancel)?;
         found
+    }
+
+    /// The base's version as it was when this began; the file isn't looked at.
+    fn file_base(
+        &self,
+        _folder: &str,
+        path: &FollowedPath,
+        base: Option<&BaseName>,
+        known: Option<&str>,
+        _max_bytes: usize,
+        cancel: &Cancel,
+    ) -> Result<FileBase, ChangesError> {
+        let base = base.map(|base| base.as_str().to_owned());
+        let mut state = self.state();
+        state.asks.push(BaseAsk {
+            path: path.as_str().to_owned(),
+            base: base.clone(),
+            known: known.map(str::to_owned),
+        });
+        let stops = state.stops;
+        let failure = state.failure.clone();
+        let version = match state.in_base.clone() {
+            Some(BaseVersion::Text { blob, .. }) if known == Some(blob.as_str()) => {
+                BaseVersion::Same
+            }
+            Some(version) => version,
+            None => BaseVersion::Absent,
+        };
+        self.wait(state, stops, cancel)?;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(FileBase {
+                base_name: base.unwrap_or_else(|| "origin/main".to_owned()),
+                base_commit: Some("2".repeat(40)),
+                version,
+            }),
+        }
     }
 
     fn shutdown(&self) {

@@ -231,6 +231,40 @@
   content: "✓";
 }
 
+.changes-menu-note {
+  margin: 0;
+  padding: 4px 12px 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* Room for the arrows on the second line. */
+.changes-details:has(+ .changes-steps) {
+  flex-basis: 150px;
+}
+
+.changes-steps {
+  position: relative;
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.changes-step {
+  width: 28px;
+  padding: 0;
+}
+
+/* For a screen reader: the details say it too. */
+.changes-said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .changes-dialog {
   gap: 8px;
   padding: 12px;

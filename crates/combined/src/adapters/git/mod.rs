@@ -3,6 +3,7 @@
 //! programs for git to start; each is turned off before git reads a file (SPEC.md, Security
 //! model).
 
+mod file;
 mod index;
 mod parse;
 mod process;
@@ -21,9 +22,9 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    BaseName, Changes, ChangesError, ChangesHead, ContentHash, Fingerprint, Operation,
+    BaseName, Changes, ChangesError, ChangesHead, ContentHash, Fingerprint, FollowedPath, Operation,
 };
-use crate::ports::{Cancel, LocalChanges};
+use crate::ports::{Cancel, FileBase, LocalChanges};
 
 use index::{Found, PrivateFolder};
 use parse::{is_id, lossy, Diff, Status};
@@ -362,8 +363,8 @@ impl GitLocalChanges {
         base: Option<&BaseName>,
         limit: &Limit<'_>,
     ) -> Result<(String, Option<String>), ChangesError> {
-        let mut command = self.command(repository, Private::default());
         let Some(base) = base else {
+            let mut command = self.command(repository, Private::default());
             command
                 .args([
                     "for-each-ref",
@@ -380,15 +381,9 @@ impl GitLocalChanges {
         if base == "HEAD" {
             return Ok((base.to_string(), None));
         }
-        command
-            .args(["rev-parse", "--verify", "-q", "--end-of-options"])
-            .arg(format!("{base}^{{commit}}"));
-        let (status, output) = self.capture("rev-parse", command, None, limit)?;
-        let id = output.strip_suffix(b"\n").unwrap_or(&output);
-        if status == Some(0) && is_id(id) {
-            Ok((base.to_string(), Some(lossy(id))))
-        } else {
-            Err(ChangesError::UnknownBase(base.to_string()))
+        match self.commit(repository, base, limit)? {
+            Some(commit) => Ok((base.to_string(), Some(commit))),
+            None => Err(ChangesError::UnknownBase(base.to_string())),
         }
     }
 
@@ -486,17 +481,24 @@ impl GitLocalChanges {
     }
 
     /// Command 5: where the branch and the base parted. `None` for the empty tree.
-    fn base_commit(&self, look: &Look, limit: &Limit<'_>) -> Result<Option<String>, ChangesError> {
-        let (Some(head), Some(other)) = (&look.head.commit, &look.other) else {
-            return Ok(look.head.commit.clone());
+    fn base_commit(
+        &self,
+        repository: &Repository,
+        base_name: &str,
+        head: Option<&str>,
+        other: Option<&str>,
+        limit: &Limit<'_>,
+    ) -> Result<Option<String>, ChangesError> {
+        let (Some(head), Some(other)) = (head, other) else {
+            return Ok(head.map(str::to_owned));
         };
-        let mut command = self.command(&look.repository, Private::default());
+        let mut command = self.command(repository, Private::default());
         command.args(["merge-base", head, other]);
         let (status, output) = self.capture("merge-base", command, None, limit)?;
         let id = output.strip_suffix(b"\n").unwrap_or(&output);
         match status {
             Some(0) if is_id(id) => Ok(Some(lossy(id))),
-            Some(1) => Err(ChangesError::NoCommonCommit(look.head.base_name.clone())),
+            Some(1) => Err(ChangesError::NoCommonCommit(base_name.to_string())),
             _ => Err(failed("merge-base", status)),
         }
     }
@@ -554,7 +556,13 @@ impl GitLocalChanges {
         limit: &Limit<'_>,
     ) -> Result<Changes, ChangesError> {
         let mut look = self.look(folder, base, limit)?;
-        look.head.base_commit = self.base_commit(&look, limit)?;
+        look.head.base_commit = self.base_commit(
+            &look.repository,
+            &look.head.base_name,
+            look.head.commit.as_deref(),
+            look.other.as_deref(),
+            limit,
+        )?;
         look.private
             .copy_index(&look.repository.index, limit)
             .map_err(|halt| halted("index", halt))?;
@@ -642,6 +650,19 @@ impl LocalChanges for GitLocalChanges {
     ) -> Result<Changes, ChangesError> {
         let _running = self.enter()?;
         self.read_within(folder, base, &self.limit(cancel))
+    }
+
+    fn file_base(
+        &self,
+        folder: &str,
+        path: &FollowedPath,
+        base: Option<&BaseName>,
+        known: Option<&str>,
+        max_bytes: usize,
+        cancel: &Cancel,
+    ) -> Result<FileBase, ChangesError> {
+        let _running = self.enter()?;
+        self.file_base_within(folder, path, base, known, max_bytes, &self.limit(cancel))
     }
 
     fn shutdown(&self) {

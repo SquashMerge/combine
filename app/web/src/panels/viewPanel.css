@@ -1,9 +1,18 @@
-.view-panel {
+.view-panel-frame {
   display: flex;
   flex-direction: column;
   width: 100%;
   height: 100%;
+}
+
+.view-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
   min-height: 0;
+  /* What lies over the text stays under the bar's menu. */
+  isolation: isolate;
   /* Room for a changed block's mark, taken from the tile's own padding. */
   margin-left: -8px;
   padding-left: 8px;

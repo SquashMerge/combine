@@ -1,6 +1,6 @@
 import type { HostId } from '../model/ids';
 import { matchBlocks, successor } from '../model/blockDiff';
-import { wordsOf } from './figure';
+import { childrenOf, isBeside, wordsOf } from './figure';
 
 /** How long a changed block stays marked. */
 export const CHANGED_MS = 2_000;
@@ -49,12 +49,12 @@ const CONTAINERS = new Set(['UL', 'OL', 'BLOCKQUOTE', 'TABLE', 'THEAD', 'TBODY']
  * item's. An item's nested items follow it.
  */
 function blocksOf(root: Element, found: Element[] = []): Element[] {
-  for (const child of root.children) {
+  for (const child of childrenOf(root)) {
     if (CONTAINERS.has(child.nodeName)) blocksOf(child, found);
     else {
       found.push(child);
       if (child.nodeName !== 'LI') continue;
-      for (const nested of child.children) if (isList(nested)) blocksOf(nested, found);
+      for (const nested of childrenOf(child)) if (isList(nested)) blocksOf(nested, found);
     }
   }
   return found;
@@ -75,15 +75,15 @@ function keyOf(block: Element): string {
 /** What a block says, without its nested items, its task box and its figure: what tells an edit from another block. */
 function textOf(block: Element): string {
   if (block.nodeName !== 'LI') return wordsOf(block);
-  const parts = [...block.childNodes].filter((node) => !isList(node)).flatMap((node) =>
+  const parts = [...block.childNodes].filter((node) => !isList(node) && !isBeside(node)).flatMap((node) =>
     node.nodeName === 'P' ? [...node.childNodes] : [node]);
-  return parts.filter((node) => !(node instanceof Element && node.classList.contains('combine-task')))
+  return parts.filter((node) => !isBeside(node) && !(node instanceof Element && node.classList.contains('combine-task')))
     .map(wordsOf).join('').trim();
 }
 
 /** Puts `next` into `wrapper`, leaving each top-level block that is the same in place, node and all. */
 function patch(wrapper: Element, before: readonly string[], next: readonly Element[], after: readonly string[]): void {
-  const old = [...wrapper.children];
+  const old = childrenOf(wrapper);
   const matches = matchBlocks(before, after);
   const kept = new Set(matches);
   old.forEach((node, i) => {
@@ -139,8 +139,9 @@ export class MarkdownReader {
    * Draws a rendered revision of the project file `path`, or of the panel's own content. One that
    * isn't Markdown is only put in the page. Another file than the last one starts at its top. `lay` adds
    * to the document on screen what its blocks aren't told apart by, before the reader's place is found.
+   * It gets the markup of each top-level block as it was rendered.
    */
-  draw(fragment: DocumentFragment, path: string | null = null, lay: (root: Element) => void = () => {}): void {
+  draw(fragment: DocumentFragment, path: string | null = null, lay: (root: Element, keys: readonly string[]) => void = () => {}): void {
     if (path !== this.path) {
       this.clear();
       this.path = path;
@@ -162,7 +163,7 @@ export class MarkdownReader {
       this.host.replaceChildren(fragment);
       this.wrapper = next;
       this.blocks = nextBlocks;
-      lay(next);
+      lay(next, topKeys);
       this.resized?.observe(next);
       this.start = this.startOf(next);
       this.place = null;
@@ -178,7 +179,7 @@ export class MarkdownReader {
       const old = this.blocks;
       patch(this.wrapper, this.topKeys, [...next.children], topKeys);
       this.blocks = blocksOf(this.wrapper);
-      lay(this.wrapper);
+      lay(this.wrapper, topKeys);
       if (from !== null) this.carry(from, matches);
       this.mark(old, matches);
       // Where the document no longer reaches, the view is where the browser left it.
@@ -192,11 +193,13 @@ export class MarkdownReader {
   /** The block on screen that is the same as this top-level one of the next drawing of `path`, and so will stay. */
   same(block: Element, path: string | null): Element | null {
     if (this.wrapper === null || path !== this.path) return null;
-    return this.wrapper.children[this.topKeys.indexOf(block.outerHTML)] ?? null;
+    return childrenOf(this.wrapper)[this.topKeys.indexOf(block.outerHTML)] ?? null;
   }
 
   /** Makes a change of the document's height, and keeps the reader's place through it. */
   change(make: () => void): void {
+    // With no document there is no place, and the one kept for the next is left alone.
+    if (this.wrapper === null) return make();
     this.follow();
     const block = this.place === null ? undefined : this.blocks[this.place.block];
     const before = block?.getBoundingClientRect().height ?? 0;

@@ -11,6 +11,8 @@ import {
   isRelatedSelectionKey,
   type DetailView,
   type ExecutionManifest,
+  FILE_BASE_TIMEOUT_MS,
+  type FileBase,
   noReply,
   PAGE_REQUEST_TIMEOUT_MS,
   PANEL_FETCH_TIMEOUT_MS,
@@ -42,6 +44,7 @@ import {
   OPEN_FILE_COMMAND,
   DETAIL_MODAL_CALL_COMMAND,
   EMIT_PANEL_EVENT_COMMAND,
+  GET_FILE_BASE_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
   GET_PANEL_COMMAND,
@@ -90,10 +93,22 @@ function receiveDrawReply<Reply extends DrawReply>(waits: Map<string, DrawWait<R
     && wait.request.space === reply.space && wait.request.panel === reply.panel) wait.receive(reply);
 }
 
+/** What `work` comes to, or a rejection as soon as `signal` aborts. The work itself goes on. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(superseded());
+    signal.addEventListener('abort', abort, { once: true });
+    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    if (signal.aborted) abort();
+  });
+}
+
 export function createTauriPanelPort(): PanelPort {
   const replies = new PanelReplies();
   /** The last `list_files` of each host that hasn't ended. */
   const listings = new Map<HostId, { space: string; files: Promise<ProjectFiles> }>();
+  /** The last `fetchFileBase` of each host that hasn't ended. */
+  const bases = new Map<HostId, Promise<unknown>>();
   const listeners = new Set<(event: PanelsEvent) => void>();
   let listening: Promise<unknown> | null = null;
   // An invoke that began before a disconnect must not register a wait or take a reply in the
@@ -196,6 +211,29 @@ export function createTauriPanelPort(): PanelPort {
     }
     if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
     return id;
+  }
+
+  /** The parts of a text come one after another. One of another blob is that blob's first: start over. */
+  async function readFileBase(
+    hostId: HostId, space: string, panel: string, known: string | null, signal: AbortSignal,
+  ): Promise<FileBase> {
+    const deadline = performance.now() + FILE_BASE_TIMEOUT_MS;
+    let text = '';
+    let from: { blob: string; offset: number } | null = null;
+    for (;;) {
+      if (signal.aborted) throw superseded();
+      const left = deadline - performance.now();
+      if (left <= 0) throw noReply(FILE_BASE_TIMEOUT_MS);
+      const args = { hostId, space, panel, known: from === null ? known : null, from };
+      const id: DecimalU64 = await send(GET_FILE_BASE_COMMAND, hostId, args);
+      const { path, base, commit, result } = await replies.waitFileBase(hostId, id, left);
+      if (result.type !== 'text') return { path, base, commit, version: result };
+      const at: number = result.blob === from?.blob ? from.offset : 0;
+      text = at === 0 ? result.part : text + result.part;
+      if (result.next === null) return { path, base, commit, version: { type: 'text', blob: result.blob, text } };
+      if (result.next <= at) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+      from = { blob: result.blob, offset: result.next };
+    }
   }
 
   async function requestDrawEffect<Reply extends DrawReply, Outcome>(
@@ -426,6 +464,21 @@ export function createTauriPanelPort(): PanelPort {
       } finally {
         if (listings.get(hostId) === listing) listings.delete(hostId);
       }
+    },
+    async fetchFileBase(hostId, space, panel, known, signal) {
+      // The host looks at one file at a time, and refuses a connection that asks for many.
+      const before = bases.get(hostId);
+      const asked = (async () => {
+        if (before !== undefined) await before.catch(() => undefined);
+        return readFileBase(hostId, space, panel, known, signal);
+      })();
+      bases.set(hostId, asked);
+      const ended = () => {
+        if (bases.get(hostId) === asked) bases.delete(hostId);
+      };
+      asked.then(ended, ended);
+      // The one behind waits for the host's answer also when this caller has stopped waiting.
+      return untilAborted(asked, signal);
     },
     async saveSetting(hostId, space, key, value, expected) {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });

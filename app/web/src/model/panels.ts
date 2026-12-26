@@ -24,6 +24,30 @@ export interface PanelError {
   snippet: string | null;
 }
 
+/** What a file panel's file is at the base commit. `text` is the whole text of the blob `blob`; `absent` is no such file. */
+export type BaseVersion =
+  | { type: 'same' }
+  | { type: 'absent' }
+  | { type: 'text'; blob: string; text: string }
+  /** `message` is a sentence for the user. */
+  | { type: 'problem'; code: string; message: string };
+
+/** `path` is the file, as the panel's `file` names it. `base` is the name compared with, null when the automatic one couldn't be told; `commit` is null before the first commit and beside a problem git had. */
+export interface FileBase {
+  path: string;
+  base: string | null;
+  commit: string | null;
+  version: BaseVersion;
+}
+
+/** One `file_base` reply: of a text the part at hand, and where the part after it starts. */
+export interface FileBasePart {
+  path: string;
+  base: string | null;
+  commit: string | null;
+  result: Exclude<BaseVersion, { type: 'text' }> | { type: 'text'; blob: string; part: string; next: number | null };
+}
+
 /** A project's Markdown files, by path in the project; `truncated` when a bound left files out, or may have. */
 export interface ProjectFiles {
   files: string[];
@@ -311,6 +335,7 @@ export type PanelsChanged =
   | { kind: 'changes_reviews'; hostId: string; nativeSession: DecimalU64; reviews: ChangesReviews }
   | { kind: 'created'; hostId: string; request: DecimalU64; space: string; panel: string }
   | ({ kind: 'files'; hostId: string; request: DecimalU64; space: string } & ProjectFiles)
+  | ({ kind: 'file_base'; hostId: string; request: DecimalU64 } & FileBasePart)
   | { kind: 'setting_saved'; hostId: string; request: DecimalU64; space: string; key: string; approved: boolean }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | {
@@ -974,10 +999,7 @@ function parseList(value: unknown): PanelList {
 
 function parseContent(value: unknown): PanelContent {
   const r = asRecord(value, 'panel content');
-  const next = r['next'];
-  if (next !== undefined && !(typeof next === 'number' && Number.isSafeInteger(next) && next > 0)) {
-    throw new Error('panel content.next: expected a byte offset');
-  }
+  const next = r['next'] === undefined ? undefined : partOffset(r['next'], 'panel content.next');
   return {
     space: str(r['space'], 'panel content.space'),
     id: str(r['id'], 'panel content.id'),
@@ -1283,6 +1305,16 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         files: array(r['files'], 'panels event.files').map((file, i) => str(file, `panels event.files[${String(i)}]`)),
         truncated: bool(r['truncated'], 'panels event.truncated'),
       };
+    case 'file_base':
+      return {
+        kind: 'file_base',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        path: str(r['path'], 'panels event.path'),
+        base: r['base'] === null ? null : str(r['base'], 'panels event.base'),
+        commit: r['commit'] === null ? null : str(r['commit'], 'panels event.commit'),
+        result: parseBaseResult(r['result']),
+      };
     case 'setting_saved':
       return {
         kind: 'setting_saved',
@@ -1363,7 +1395,34 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     }
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "file_base", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
+  }
+}
+
+/** Where a later part of a text starts, in bytes. */
+function partOffset(value: unknown, at: string): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+  throw new Error(`${at}: expected a byte offset`);
+}
+
+function parseBaseResult(value: unknown): FileBasePart['result'] {
+  const at = 'panels event.result';
+  const r = asRecord(value, at);
+  switch (r['type']) {
+    case 'same':
+    case 'absent':
+      return { type: r['type'] };
+    case 'text':
+      return {
+        type: 'text',
+        blob: str(r['blob'], `${at}.blob`),
+        part: str(r['part'], `${at}.part`),
+        next: r['next'] === undefined ? null : partOffset(r['next'], `${at}.next`),
+      };
+    case 'problem':
+      return { type: 'problem', code: str(r['code'], `${at}.code`), message: str(r['message'], `${at}.message`) };
+    default:
+      throw new ModelError(`${at}.type must be "same", "text", "absent" or "problem"`);
   }
 }
 
@@ -1436,6 +1495,8 @@ export class PanelRequestError extends Error {
 export const PANEL_FETCH_TIMEOUT_MS = 30_000;
 /** A page run waits in the loader queue, then runs for up to 10 s plus its grace. */
 export const PAGE_REQUEST_TIMEOUT_MS = 120_000;
+/** Asking for a file at the base waits for the host's running git, then for its own, each up to 30 s. */
+export const FILE_BASE_TIMEOUT_MS = 90_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
 type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
@@ -1531,6 +1592,13 @@ export class PanelReplies {
   async waitFiles(hostId: HostId | string, request: DecimalU64): Promise<ProjectFiles> {
     const event = await this.waitEvent(hostId, request);
     if (event.kind === 'files') return { files: event.files, truncated: event.truncated };
+    throw unexpectedReply();
+  }
+
+  /** Resolves with one part of the answer to a `get_file_base`. `timeoutMs` is what is left of the whole wait. */
+  async waitFileBase(hostId: HostId | string, request: DecimalU64, timeoutMs: number): Promise<FileBasePart> {
+    const event = await this.waitEvent(hostId, request, timeoutMs, FILE_BASE_TIMEOUT_MS);
+    if (event.kind === 'file_base') return { path: event.path, base: event.base, commit: event.commit, result: event.result };
     throw unexpectedReply();
   }
 

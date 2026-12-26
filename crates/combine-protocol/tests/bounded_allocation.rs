@@ -586,6 +586,13 @@ fn decoding_stays_within_its_allocation_bounds() {
     // measured: largest 12582912, live 18874374
     bounded::<DaemonMessage>("files", &files, 16 * frame_cap, 32 * frame_cap);
 
+    let base_long = one_long_value(
+        r#"{"type":"file_base","request":1,"path":"a.md","base":"b","commit":null,"result":{"type":"text","blob":"1","part":""#,
+        b"x",
+        r#""}"#,
+    );
+    bounded::<DaemonMessage>("file_base part", &base_long, 2 * frame_cap, 2 * frame_cap);
+
     let param = r#"{"name":"p","type":"string","title":null,"description":null,"required":false,"default":null,"enum":null,"const":null,"minimum":null,"maximum":null,"min_length":null,"max_length":null,"pattern":null,"format":null,"setting":null}"#;
     let panel_type = format!(
         r#"{{"reference":"a@1/b","panel_type":"b","title":"B","produces":"combine/issue@1","params":[{param}]}}"#
