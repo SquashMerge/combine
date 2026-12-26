@@ -310,9 +310,10 @@ function diagramAt(was: NoteBlockAnchor, diagrams: readonly NoteDiagram[]): numb
 }
 
 /**
- * Where a part is, whatever its label says now. A part drawn twice is at the first. Another block of a
- * document is taken for the edited one only when no other had the ID and the label is the same and says
- * more than the ID: nearly every flowchart has a node `A`.
+ * Where a part is, whatever its label says now. A part drawn twice is at the first. In a document it is
+ * looked for in its own block alone. Only when that isn't found is another taken for the edited one, and
+ * only when no other had the ID, all are drawn, and the label is the same and says more than the ID:
+ * nearly every flowchart has a node `A`.
  */
 export function placePart(anchor: PartAnchor, drawn: DrawnNote | DrawnDiagram): PartPlace {
   const { note } = anchor;
@@ -328,15 +329,14 @@ export function placePart(anchor: PartAnchor, drawn: DrawnNote | DrawnDiagram): 
     const { parts, hash } = diagrams[diagram]!;
     if (parts === null) return hash === note.hash ? { at: 'found', index: 0, text: null, diagram } : { at: 'undrawn', diagram };
     const index = partIn(parts, anchor);
-    if (index >= 0) return { at: 'found', index, text: parts[index]!.text, diagram };
+    return index < 0 ? { at: 'lost' } : { at: 'found', index, text: parts[index]!.text, diagram };
   }
   if (!note.alone || anchor.text === '' || anchor.text === anchor.id) return { at: 'lost' };
-  const having = diagrams.flatMap(({ parts }, at) => {
-    const index = parts === null ? -1 : partIn(parts, anchor);
+  // It may be in one that has an error for the moment, whatever the others have.
+  if (diagrams.some(({ parts }) => parts === null)) return { at: 'undrawn' };
+  const only = single(diagrams.flatMap(({ parts }, at) => {
+    const index = partIn(parts!, anchor);
     return index < 0 ? [] : [{ at: 'found' as const, index, text: parts![index]!.text, diagram: at }];
-  });
-  const only = single(having);
-  if (only !== undefined && only.text === anchor.text) return only;
-  // It may be in one that has an error for the moment.
-  return diagram === undefined && having.length === 0 && diagrams.some(({ parts }) => parts === null) ? { at: 'undrawn' } : { at: 'lost' };
+  }));
+  return only !== undefined && only.text === anchor.text ? only : { at: 'lost' };
 }

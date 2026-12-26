@@ -1800,6 +1800,13 @@ fn a_sent_part_carries_its_blocks_present_place() {
             Some(&Anchor::Part(part()))
         ));
     }
+
+    // Both at once is only in a file edited by hand. Lost says more, and the app reads it so too.
+    let Some(Anchor::Part(lost)) = &mut thread.requests[2].anchor else {
+        unreachable!()
+    };
+    lost.note.as_mut().unwrap().relabelled = true;
+    assert_eq!(prompt_of(&thread), prompt);
 }
 
 #[test]

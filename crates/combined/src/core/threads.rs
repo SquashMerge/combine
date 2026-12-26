@@ -1548,7 +1548,7 @@ fn quote(anchor: &Anchor, max: Room, dollar: Dollar) -> String {
 }
 
 fn relabelled(part: &PartAnchor) -> bool {
-    part.note.as_ref().is_some_and(|note| note.relabelled)
+    !part.lost && part.note.as_ref().is_some_and(|note| note.relabelled)
 }
 
 /// The file, or that it is the panel's own Markdown, and the source lines.

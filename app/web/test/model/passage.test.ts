@@ -560,6 +560,9 @@ describe('501: a part of a diagram in a document', () => {
       ['with no label', ['x', chart({ C: '', D: 'd' })], picked(['y', chart({ C: '' })], 0, 'C'), 'lost'],
       ['with its ID for a label', ['x', chart({ C: 'C', D: 'd' })], picked(['y', chart({ C: 'C' })], 0, 'C'), 'lost'],
       ['while one that isn’t drawn may have it', ['x', chart({ C: 'Close' }, false)], C, 'undrawn'],
+      ['while one that isn’t drawn may have it, though another has it', ['x', chart({ Z: 'z' }, false), 'y', chart({ C: 'Close' })], C, 'undrawn'],
+      ['while one that isn’t drawn may have it, though another has it with another label', ['x', chart({ Z: 'z' }, false), 'y', chart({ C: 'Clear' })], C, 'undrawn'],
+      ['once it is taken out of its own, edited where it stood', [...put(4, chart({ A: 'Open', B: 'Store' })), chart({ C: 'Close' })], C, 'lost'],
       ['while its own is drawn without it, and another isn’t drawn', [...put(4, chart({ A: 'Open' })), chart({ Q: 'q' }, false)], C, 'lost'],
     ])('%s it isn’t', (_name, blocks, anchor, place) => {
       expect(now(blocks, anchor)).toBe(place);
