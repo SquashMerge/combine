@@ -18,9 +18,9 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
-    AgentInbox, CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine,
-    LocalChanges, Monotonic, PluginHost, ProjectDirs, ProjectFiles, ScratchStore, ThreadStore,
-    TrackerStore, WallClock,
+    AgentInbox, CallerIdentity, CliSources, DiagramCheck, FileStore, HostDirectories, HostTrust,
+    LoaderEngine, LocalChanges, Monotonic, PluginHost, ProjectDirs, ProjectFiles, ScratchStore,
+    ThreadStore, TrackerStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -174,6 +174,8 @@ pub struct ServerParts {
     pub loader_engine: Arc<dyn LoaderEngine>,
     /// What local changes panels ask about a space's folder.
     pub local_changes: Arc<dyn LocalChanges>,
+    /// The sources the daemon itself calls, for a permalink's lines.
+    pub sources: Arc<dyn CliSources>,
     /// The installs and approvals the run scheduler reads.
     pub host_trust: Arc<dyn HostTrust>,
     pub scheduler: SchedulerSettings,
@@ -191,6 +193,7 @@ pub struct ServerStats {
     connections: AtomicUsize,
     mcp: AtomicUsize,
     flushes: AtomicU64,
+    link_reads: AtomicU64,
     min_flush_gap: AtomicU64,
 }
 
@@ -200,6 +203,7 @@ impl ServerStats {
             connections: AtomicUsize::new(0),
             mcp: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
+            link_reads: AtomicU64::new(0),
             min_flush_gap: AtomicU64::new(u64::MAX),
         }
     }
@@ -213,6 +217,11 @@ impl ServerStats {
     /// tool thread hasn't ended.
     pub fn mcp_channels(&self) -> usize {
         self.mcp.load(Ordering::SeqCst)
+    }
+
+    /// How many times a panel's text has been read for its links.
+    pub fn link_reads(&self) -> u64 {
+        self.link_reads.load(Ordering::SeqCst)
     }
 
     /// Flush passes so far.
@@ -243,6 +252,10 @@ impl ServerStats {
 
     fn mcp_ended(&self) {
         self.mcp.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn links_read(&self) {
+        self.link_reads.fetch_add(1, Ordering::SeqCst);
     }
 
     fn flush_pass(&self, gap: Option<Millis>) {

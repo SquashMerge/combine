@@ -27,6 +27,8 @@ const T8 = 'hc:t8' as TermId;
 const tile = document.getElementById('tile') as HTMLElement;
 const checks: Record<string, unknown> = {};
 const errors: string[] = [];
+/** The links that were pressed. */
+const opened: string[] = [];
 window.addEventListener('error', (event) => errors.push(event.message));
 const check = (name: string, good: boolean, otherwise: unknown) => { checks[name] = good ? 'ok' : otherwise; };
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -132,7 +134,7 @@ const all = (selector: string) => [...tile.querySelectorAll<HTMLElement>(selecto
 function draw(): void {
   flushSync(() => root.render(
     <ViewPanel hostId={'h' as HostId} space="/s" panelId="p" focused session={1} connected port={port} threads={threads}
-      listenForShortcut={listenForShortcut} entry={{ kind: 'listed', summary: {
+      listenForShortcut={listenForShortcut} openUrlPort={{ openUrl: async (url) => void opened.push(url) }} entry={{ kind: 'listed', summary: {
         id: 'p', title: null, renderer: 'markdown', revision: String(revision) as DecimalU64, state: 'validated',
         error: null, createdBy: null, lifetime: 'persistent', file: { path: 'docs/plan.md' },
       } }} settings={settings} />,
@@ -309,7 +311,7 @@ async function run(): Promise<void> {
   checks['errors'] = errors.length === 0 ? 'ok' : errors;
 }
 
-const live = { show, before, time, all, panel, at, block, OLD, NOW };
+const live = { show, before, time, all, panel, at, block, opened, OLD, NOW };
 (window as unknown as { live: typeof live }).live = live;
 const result = document.getElementById('result')!;
 if (QUERY.has('live')) {

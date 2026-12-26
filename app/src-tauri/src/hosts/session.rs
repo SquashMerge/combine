@@ -534,6 +534,9 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::FileBase(found) => {
                             panel_reply(PanelReply::FileBase(found));
                         }
+                        DaemonMessage::Snippet(found) => {
+                            panel_reply(PanelReply::Snippet(found));
+                        }
                         DaemonMessage::SettingSaved(saved) => {
                             panel_reply(PanelReply::SettingSaved(saved));
                         }

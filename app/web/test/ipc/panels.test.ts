@@ -445,6 +445,25 @@ describe('createTauriPanelPort', () => {
     await expect(fresh).resolves.toEqual({ files: ['b.md'], truncated: true });
   });
 
+  it('asks for a permalink as the contract says, one question at a time', async () => {
+    const contract = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
+    ) as { getSnippetInvoke: { args: Record<string, string> } };
+    const { space, panel, url } = contract.getSnippetInvoke.args;
+    let request = 22;
+    invoke.mockImplementation(async () => String(++request));
+    const port = createTauriPanelPort();
+    const first = port.fetchSnippet(host, space!, panel!, url!);
+    const second = port.fetchSnippet(host, space!, panel!, url!);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    expect(invoke).toHaveBeenLastCalledWith('get_snippet', { ...contract.getSnippetInvoke.args, hostId: host });
+    emit(fixture.snippet);
+    await expect(first).resolves.toEqual(fixture.snippet.result);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    emit({ ...fixture.snippet, request: '24' });
+    await expect(second).resolves.toEqual(fixture.snippet.result);
+  });
+
   describe('a file at the base', () => {
     type Result = Record<string, unknown>;
     const text = (blob: string, part: string, next?: number): Result => ({ type: 'text', blob, part, next });

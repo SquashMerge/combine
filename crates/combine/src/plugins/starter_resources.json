@@ -3,7 +3,7 @@
   "starters": [
     {
       "name": "github",
-      "release": "2.3.0",
+      "release": "2.4.0",
       "files": [
         "README.md",
         "action-runs.js",
@@ -16,7 +16,7 @@
         "pull-requests.js",
         "sources.json"
       ],
-      "tree_hash": "21dc9a35d1ad732c64d384f64445772604bc2849153f198ee68cf50de7ed1a89"
+      "tree_hash": "43f5a365d58e761bfd71a49ec5d92fee41f0fc55ce686f37bb209fa00adc24f5"
     },
     {
       "name": "jira",

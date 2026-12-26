@@ -3319,10 +3319,10 @@ export function App({
           {...(pluginManagementPort === undefined ? {} : {
             onReviewSources: (target: PluginTarget, invoker: HTMLButtonElement) => {
               if (selected === null) return;
-              const panel = invoker.closest<HTMLElement>('.data-panel[data-panel-id]')?.dataset.panelId;
+              const panel = invoker.closest<HTMLElement>('.data-panel[data-panel-id], .view-panel[data-panel-id]')?.dataset.panelId;
               openPlugins(selected.hostId, () => {
                 if (invoker.isConnected) return invoker;
-                const drawn = [...(shell.current?.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]') ?? [])]
+                const drawn = [...(shell.current?.querySelectorAll<HTMLElement>('.data-panel[data-panel-id], .view-panel[data-panel-id]') ?? [])]
                   .find((node) => node.dataset.panelId === panel);
                 return drawn ?? pluginsTrigger.current;
               }, { type: 'sources', target });

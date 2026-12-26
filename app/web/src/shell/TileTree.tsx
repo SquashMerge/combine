@@ -676,6 +676,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
               />
             ) : (
               <ViewPanel key={key} {...common} listenForShortcut={listenForShortcut}
+                {...(onReviewSources === undefined ? {} : { onReviewSources })}
                 {...(settings === undefined ? {} : { settings })}
                 {...(threads === undefined ? {} : { threads })} />
             );

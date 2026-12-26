@@ -1,5 +1,6 @@
-//! One file as the base commit has it, read from the repository's objects alone: neither the
-//! index nor a file of the working tree is opened, so no filter or hook has a part in it.
+//! One file as a commit has it, the base's or a named one, read from the repository's objects
+//! alone: neither the index nor a file of the working tree is opened, so no filter or hook has a
+//! part in it.
 
 use std::fs;
 use std::io;
@@ -11,7 +12,7 @@ use super::process::{self, Limit};
 use super::program::Private;
 use super::{failed, halted, GitLocalChanges, Repository};
 use crate::model::{names_git, BaseName, ChangesError, FollowedPath};
-use crate::ports::{BaseProblem, BaseVersion, FileBase, FileProblem};
+use crate::ports::{BaseProblem, BaseVersion, CommitFile, FileBase, FileProblem};
 
 /// What a tree has at a path.
 struct Entry {
@@ -125,16 +126,7 @@ impl GitLocalChanges {
         let path = target
             .strip_prefix(&repository.top)
             .map_err(|_| failed("ls-tree", None))?;
-        let mut command = self.command(repository, Private::default());
-        command
-            // The path is a name, also one that reads as a pattern.
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .args(["ls-tree", "-z", "-l", "--full-tree", commit, "--"])
-            .arg(path);
-        let entry = match self.capture("ls-tree", command, None, limit)? {
-            (Some(0), output) => entry(&output).map_err(|()| failed("ls-tree", None))?,
-            (status, _) => return Err(failed("ls-tree", status)),
-        };
+        let entry = self.entry_at(repository, commit, path, limit)?;
         let Some(entry) = entry else {
             return Ok(BaseVersion::Absent);
         };
@@ -152,20 +144,103 @@ impl GitLocalChanges {
         if known == Some(entry.id.as_str()) {
             return Ok(BaseVersion::Same);
         }
-        let mut command = self.command(repository, Private::default());
-        command.args(["cat-file", "blob", &entry.id]);
-        let limit = limit.within(self.config.command_limit);
-        let bytes = match process::capture(command, None, &limit, size) {
-            Ok((Some(0), bytes)) if bytes.len() == size => bytes,
-            Ok((status, _)) => return Err(failed("cat-file", status)),
-            Err(halt) => return Err(halted("cat-file", halt)),
-        };
+        let bytes = self.blob(repository, &entry.id, size, limit)?;
         Ok(match String::from_utf8(bytes) {
             Ok(text) => BaseVersion::Text {
                 blob: entry.id,
                 text,
             },
             Err(_) => BaseVersion::Refused(BaseProblem::InvalidUtf8),
+        })
+    }
+
+    /// What `commit` has at `path` of the repository.
+    fn entry_at(
+        &self,
+        repository: &Repository,
+        commit: &str,
+        path: &Path,
+        limit: &Limit<'_>,
+    ) -> Result<Option<Entry>, ChangesError> {
+        let mut command = self.command(repository, Private::default());
+        command
+            // The path is a name, also one that reads as a pattern.
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["ls-tree", "-z", "-l", "--full-tree", commit, "--"])
+            .arg(path);
+        match self.capture("ls-tree", command, None, limit)? {
+            (Some(0), output) => entry(&output).map_err(|()| failed("ls-tree", None)),
+            (status, _) => Err(failed("ls-tree", status)),
+        }
+    }
+
+    /// The bytes of the blob `id`, which git says are `size`.
+    fn blob(
+        &self,
+        repository: &Repository,
+        id: &str,
+        size: usize,
+        limit: &Limit<'_>,
+    ) -> Result<Vec<u8>, ChangesError> {
+        let mut command = self.command(repository, Private::default());
+        command.args(["cat-file", "blob", id]);
+        let limit = limit.within(self.config.command_limit);
+        match process::capture(command, None, &limit, size) {
+            Ok((Some(0), bytes)) if bytes.len() == size => Ok(bytes),
+            Ok((status, _)) => Err(failed("cat-file", status)),
+            Err(halt) => Err(halted("cat-file", halt)),
+        }
+    }
+
+    pub(super) fn commit_file_within(
+        &self,
+        folder: &str,
+        commit: &str,
+        path: &str,
+        max_bytes: usize,
+        limit: &Limit<'_>,
+    ) -> Result<CommitFile, ChangesError> {
+        let (repository, partial) = self.open(folder, limit)?;
+        // Only the object of that ID: not one a short ID or a ref of that name leads to.
+        if self.commit(&repository, commit, limit)?.as_deref() != Some(commit) {
+            return Ok(CommitFile::NoCommit);
+        }
+        // The prefix is the folder from the top, ending in `/`.
+        if !path.as_bytes().starts_with(&repository.prefix) {
+            return Ok(CommitFile::Outside);
+        }
+        match self.file_of(&repository, commit, path, max_bytes, limit) {
+            // What a partial clone lacks isn't fetched.
+            Err(ChangesError::Failed { .. }) if partial => Ok(CommitFile::NoCommit),
+            found => found,
+        }
+    }
+
+    fn file_of(
+        &self,
+        repository: &Repository,
+        commit: &str,
+        path: &str,
+        max_bytes: usize,
+        limit: &Limit<'_>,
+    ) -> Result<CommitFile, ChangesError> {
+        let Some(entry) = self.entry_at(repository, commit, Path::new(path), limit)? else {
+            return Ok(CommitFile::NoFile);
+        };
+        if !matches!(
+            (entry.mode.as_str(), entry.kind.as_str()),
+            ("100644" | "100755", "blob")
+        ) {
+            return Ok(CommitFile::NotText);
+        }
+        let size = entry.size.ok_or(failed("ls-tree", None))?;
+        if size > max_bytes {
+            return Ok(CommitFile::TooLarge);
+        }
+        let bytes = self.blob(repository, &entry.id, size, limit)?;
+        Ok(match String::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => CommitFile::Text(text),
+            _ => CommitFile::NotText,
         })
     }
 

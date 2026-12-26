@@ -422,6 +422,23 @@ fn file_base_round_trips() {
 }
 
 #[test]
+fn get_snippet_round_trips() {
+    round_trip!(
+        client_goldens(),
+        "get_snippet",
+        "get_snippet",
+        ClientMessage
+    );
+}
+
+#[test]
+fn snippet_round_trips() {
+    for key in ["snippet", "snippet_problem", "snippet_review"] {
+        round_trip!(daemon_goldens(), key, "snippet", DaemonMessage);
+    }
+}
+
+#[test]
 fn save_setting_round_trips() {
     round_trip!(
         client_goldens(),

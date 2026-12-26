@@ -23,6 +23,7 @@ import {
   type PanelsChanged,
   type PanelsEvent,
   type FileBase,
+  type SnippetResult,
   type ProjectFiles,
   type RenderReport,
   type ScalarValue,
@@ -142,6 +143,15 @@ export interface ListSend {
   reject: (error: PanelRequestError) => void;
 }
 
+export interface SnippetSend {
+  hostId: HostId;
+  space: string;
+  panel: string;
+  url: string;
+  resolve: (result: SnippetResult) => void;
+  reject: (cause: unknown) => void;
+}
+
 /** One `get_file_base` call, left unanswered until the test settles it. */
 export interface BaseSend {
   hostId: HostId;
@@ -258,6 +268,7 @@ export class MemoryPanelPort implements PanelPort {
   readonly opens: OpenSend[] = [];
   readonly lists: ListSend[] = [];
   readonly bases: BaseSend[] = [];
+  readonly snippets: SnippetSend[] = [];
   /** Answers every `fetchFileBase` at once. */
   autoBase: (() => FileBase) | null = null;
   readonly saves: SaveSend[] = [];
@@ -426,6 +437,12 @@ export class MemoryPanelPort implements PanelPort {
     return new Promise<FileBase>((resolve, reject) => {
       this.bases.push({ hostId, space, panel, known, signal, resolve, reject });
       if (this.autoBase !== null) resolve(this.autoBase());
+    });
+  }
+
+  fetchSnippet(hostId: HostId, space: string, panel: string, url: string): Promise<SnippetResult> {
+    return new Promise<SnippetResult>((resolve, reject) => {
+      this.snippets.push({ hostId, space, panel, url, resolve, reject });
     });
   }
 
@@ -658,6 +675,8 @@ export type PanelsFixture = Record<
   | 'files'
   | 'fileBase'
   | 'fileBaseProblem'
+  | 'snippet'
+  | 'snippetReview'
   | 'settingSaved'
   | 'spacePlugins'
   | 'append'

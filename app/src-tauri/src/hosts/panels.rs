@@ -5,7 +5,7 @@ use combine_protocol::{
     DaemonMessage, DetailModalView, DetailOutcome, ErrorCode, EventCursor, ExecutionManifest,
     FileBase, Files, Kind, PageRequested, Panel, PanelApproved, PanelClosed, PanelCreated,
     PanelPinned, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult,
-    RequestId, SelectionCleared, SelectionSetOutcome, SettingSaved,
+    RequestId, SelectionCleared, SelectionSetOutcome, SettingSaved, Snippet,
 };
 use serde::Serialize;
 
@@ -164,6 +164,8 @@ pub enum PanelReply {
     Files(Files),
     /// The daemon said what a file panel's file is at the base commit.
     FileBase(FileBase),
+    /// The daemon said what the lines a permalink names are.
+    Snippet(Snippet),
     /// The daemon saved a space setting.
     SettingSaved(SettingSaved),
     /// The daemon stored a panel request or an action on a thread.

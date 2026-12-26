@@ -64,6 +64,7 @@ macro_rules! with_commands {
             panels::open_file,
             panels::list_files,
             panels::get_file_base,
+            panels::get_snippet,
             panels::save_setting,
             panels::set_selection,
             panels::detail_modal_call,

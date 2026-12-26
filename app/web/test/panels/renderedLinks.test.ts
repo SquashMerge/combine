@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { REMOVED_CLASS } from '../../src/panels/figure';
 import { attachRenderedLinks } from '../../src/panels/renderedLinks';
 import { OPEN_URL_ATTRIBUTE } from '../../src/renderers/links';
 import { renderMarkdown } from '../../src/renderers/markdown/render';
@@ -91,6 +92,18 @@ describe('attachRenderedLinks', () => {
     const child = document.createElement('span');
     link.append(child);
     click(child);
+    expect(port.urls).toEqual([MARKDOWN_URL]);
+  });
+
+  it('opens nothing on a click on old words in the middle of a link', () => {
+    const [link, old] = [markdownLink(), document.createElement('del')];
+    old.className = REMOVED_CLASS;
+    old.append(document.createElement('span'));
+    link.append(old);
+    click(old);
+    click(old.firstElementChild!);
+    expect(port.urls).toEqual([]);
+    click(link);
     expect(port.urls).toEqual([MARKDOWN_URL]);
   });
 

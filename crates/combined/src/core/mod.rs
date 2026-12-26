@@ -38,6 +38,7 @@ mod scheduler;
 mod scheduler_cache;
 mod selection;
 mod settings_edit;
+mod snippet_source;
 mod source_approval;
 mod sources;
 mod spaces;
@@ -153,8 +154,9 @@ pub use panel_store::{
 };
 pub use panel_wire::{
     changes_type_listing, closed_summary, events_type_listing, execution_manifest_reply,
-    file_base_reply, panel_error_code, panel_part, panel_reply, panel_result, panel_summary,
-    panels_loading, panels_message, panels_message_with_settings, pin_answer, space_plugins,
+    file_base_reply, github_failure, github_snippet, panel_error_code, panel_part, panel_reply,
+    panel_result, panel_summary, panels_loading, panels_message, panels_message_with_settings,
+    pin_answer, snippet_reply, snippet_unapproved, snippet_unsourced, space_plugins,
     CLOSED_TRIMMED, PANELS_LOADING, PART_REFUSED, PIN_UNDONE, PLUGINS_TRIMMED_REASON,
     PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
 };
@@ -227,6 +229,9 @@ pub use selection::{
 };
 pub use settings_edit::{
     check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,
+};
+pub use snippet_source::{
+    snippet_args, snippet_entry, snippet_plugin, snippet_reply_whole, SNIPPET_SOURCE,
 };
 pub use sources::{
     McpAdmission, McpClock, McpOutcome, McpPending, McpRetire, McpStart, McpTimeoutNotice,

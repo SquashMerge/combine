@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "github",
-  "release": "2.3.0",
+  "release": "2.4.0",
   "description": "Open issues, open pull requests, recent Actions runs, and details, checks and diffs for selected GitHub.com items, through gh",
   "capabilities": {
     "cli": [
@@ -24,7 +24,8 @@
       "github-pr-checks",
       "github-pr-diff",
       "github-pr-review",
-      "github-branch-pr"
+      "github-branch-pr",
+      "github-file"
     ]
   },
   "panels": {

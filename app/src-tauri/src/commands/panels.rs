@@ -17,15 +17,15 @@
 use combine_protocol::{
     ApprovePanel, BasePart, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams,
     CreatedBy, EmitEvent, ErrorCode, EventPayload, ExecutionManifest, FileBaseResult, FollowedFile,
-    GetExecutionManifest, GetFileBase, GetKind, GetPanel, GetPanelResult, GitOperation, HostId,
-    ListFiles, ManifestParam, OpenFile, PageRefusalCode, PageRequestedOutcome, Panel, PanelError,
-    PanelKind, PanelLifetime, PanelPart, PanelRefresh, PanelRefreshProvenance,
+    GetExecutionManifest, GetFileBase, GetKind, GetPanel, GetPanelResult, GetSnippet, GitOperation,
+    HostId, ListFiles, ManifestParam, OpenFile, PageRefusalCode, PageRequestedOutcome, Panel,
+    PanelError, PanelKind, PanelLifetime, PanelPart, PanelRefresh, PanelRefreshProvenance,
     PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend, PanelState, PanelSummary,
     PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
     PluginPanel, PluginScope, PluginTarget, RecordsJson, RefreshKind, RenderStatus, Renderer,
     ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultChanges,
     ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing,
-    SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat, Subject,
+    SettingsState, SkippedPanel, SkippedPlugin, SnippetResult, SpacePlugins, StringFormat, Subject,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -743,6 +743,11 @@ pub enum IpcPanelsEvent {
         commit: Option<String>,
         result: FileBaseResult,
     },
+    Snippet {
+        host_id: String,
+        request: DecimalU64,
+        result: SnippetResult,
+    },
     SettingSaved {
         host_id: String,
         request: DecimalU64,
@@ -1263,6 +1268,11 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             commit: found.commit,
             result: found.result,
         },
+        PanelReply::Snippet(found) => IpcPanelsEvent::Snippet {
+            host_id,
+            request: found.request.into(),
+            result: found.result,
+        },
         PanelReply::SettingSaved(saved) => IpcPanelsEvent::SettingSaved {
             host_id,
             request: saved.request.into(),
@@ -1605,6 +1615,26 @@ fn list_markdown(
 pub struct IpcBasePart {
     pub blob: String,
     pub offset: u32,
+}
+
+fn snippet(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    url: String,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::GetSnippet(GetSnippet {
+                request,
+                space,
+                panel,
+                url,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
 }
 
 fn file_base(
@@ -2147,6 +2177,19 @@ pub fn get_file_base(
     file_base(&service.outbound(), host_id, space, panel, known, from)
 }
 
+/// Asks a host for the lines a permalink in a Markdown panel names. The answer arrives as a
+/// `panels-changed` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn get_snippet(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    url: String,
+) -> Result<DecimalU64, String> {
+    snippet(&service.outbound(), host_id, space, panel, url)
+}
+
 /// Asks a host to save one of a space's settings, as it was shown: the daemon refuses the save if
 /// the file's value is no longer `expected` (`None` means the key is absent). The answer arrives
 /// as a `panels-changed` event; the result is the request ID it carries.
@@ -2509,6 +2552,7 @@ mod tests {
             contract["commands"]["getFileBase"],
             stringify!(get_file_base)
         );
+        assert_eq!(contract["commands"]["getSnippet"], stringify!(get_snippet));
         assert_eq!(
             contract["commands"]["saveSetting"],
             stringify!(save_setting)
@@ -3221,6 +3265,41 @@ mod tests {
                 ),
             ),
             (
+                "snippet",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::Snippet(combine_protocol::Snippet {
+                        request: RequestId(23),
+                        result: SnippetResult::Lines {
+                            first: 2,
+                            last: 3,
+                            from: combine_protocol::SnippetFrom::Project,
+                            lines: vec!["two".to_string(), "three".to_string()],
+                        },
+                    }),
+                ),
+            ),
+            (
+                "snippetReview",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::Snippet(combine_protocol::Snippet {
+                        request: RequestId(24),
+                        result: SnippetResult::Problem {
+                            code: "not_approved".to_string(),
+                            message: "To show these lines, approve GitHub's file source."
+                                .to_string(),
+                            target: Some(PluginTarget {
+                                name: "github".to_string(),
+                                scope: combine_protocol::PluginHome::Host {},
+                            }),
+                        },
+                    }),
+                ),
+            ),
+            (
                 "fileBaseProblem",
                 reply_event(
                     &host,
@@ -3311,6 +3390,8 @@ mod tests {
                 "selectionRefused",
                 "selectionUnavailable",
                 "settingSaved",
+                "snippet",
+                "snippetReview",
                 "spacePlugins"
             ]
         );
@@ -3819,6 +3900,36 @@ mod tests {
                 Some(RequestKind::Panel)
             );
         }
+    }
+
+    #[test]
+    fn a_snippet_is_asked_for_as_the_contract_does() {
+        let contract = fixture("ipc-contract.json");
+        let args = &contract["getSnippetInvoke"]["args"];
+        let text = |field: &str| args[field].as_str().expect("text").to_string();
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        snippet(
+            &outbound,
+            "h".to_string(),
+            text("space"),
+            text("panel"),
+            text("url"),
+        )
+        .expect("sent");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::GetSnippet(GetSnippet {
+                request: RequestId(1),
+                space: "/work".to_string(),
+                panel: "plan".to_string(),
+                url: text("url"),
+            })))
+        );
+        assert_eq!(
+            outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
+            Some(RequestKind::Panel)
+        );
     }
 
     #[test]

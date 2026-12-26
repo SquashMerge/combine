@@ -43,6 +43,7 @@ export const CREATE_AND_PLACE_COMMAND = 'create_and_place';
 export const OPEN_FILE_COMMAND = 'open_file';
 export const LIST_FILES_COMMAND = 'list_files';
 export const GET_FILE_BASE_COMMAND = 'get_file_base';
+export const GET_SNIPPET_COMMAND = 'get_snippet';
 export const SAVE_SETTING_COMMAND = 'save_setting';
 export const SET_SELECTION_COMMAND = 'set_selection';
 export const DETAIL_MODAL_CALL_COMMAND = 'detail_modal_call';

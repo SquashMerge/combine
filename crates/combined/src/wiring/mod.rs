@@ -29,8 +29,8 @@ use crate::core::{
 };
 use crate::mcp_server::StderrAudit;
 use crate::ports::{
-    AgentInbox, FileStore, McpProcessSpawner, NoAgentInbox, NoHostTrust, NoPluginHost,
-    NoThreadStore, NoTrackerStore, TerminalBackend, ViewCheck, WallClock,
+    AgentInbox, FileStore, McpProcessSpawner, NoAgentInbox, NoCliSources, NoHostTrust,
+    NoPluginHost, NoThreadStore, NoTrackerStore, TerminalBackend, ViewCheck, WallClock,
 };
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
@@ -272,6 +272,7 @@ pub fn server_parts_with_panels(
         mcp_audit: Arc::new(StderrAudit),
         loader_engine: panels.loader,
         local_changes: panels::default_local_changes(),
+        sources: Arc::new(NoCliSources),
         host_trust: Arc::new(NoHostTrust),
         scheduler: SchedulerSettings::production(),
         streams: None,
@@ -596,7 +597,7 @@ impl Startup {
                     loader: loader::build_with_mcp(
                         inputs.loader_limits,
                         Arc::clone(&wall),
-                        wiring.sources,
+                        Arc::clone(&wiring.sources),
                         wiring.mcp_sources,
                     ),
                 },
@@ -606,6 +607,7 @@ impl Startup {
             parts.threads = Arc::new(FsThreadStore::new(data_dir.threads()));
             parts.tracker = Arc::new(FsTrackerStore::new(data_dir.tracker_json()));
             parts.agent_inbox = agent_inbox;
+            parts.sources = wiring.sources;
             parts.local_changes = Arc::new(local_changes);
             parts.streams = Some(StreamParts {
                 runner: wiring.streams,

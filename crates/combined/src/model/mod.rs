@@ -12,6 +12,8 @@ mod layout;
 mod local_changes;
 mod names;
 mod panel;
+mod panel_links;
+mod permalink;
 mod plugin_manifest;
 mod selection;
 mod space;
@@ -60,6 +62,8 @@ pub use names::{
     NAME_MAX_CHARS,
 };
 pub use panel::{Lifetime, PanelBody, PluginPanelFile, ViewPanelFile};
+pub use panel_links::{PanelLinks, PANEL_LINKS_MAX};
+pub use permalink::Permalink;
 pub use plugin_manifest::{
     check_loader_files, file_list_text, param_string_len, parse_plugin_manifest,
     parse_plugin_manifest_with_events, plugin_hash, settings_key_reserved, settings_key_shape,

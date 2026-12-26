@@ -84,6 +84,21 @@ impl BaseProblem {
     }
 }
 
+/// A file of a commit the repository has, named by its ID and its path there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitFile {
+    Text(String),
+    /// The repository has no commit with that ID.
+    NoCommit,
+    /// The commit has nothing at that path.
+    NoFile,
+    /// The path is in the repository but outside the space's folder.
+    Outside,
+    /// A folder, a link, a submodule, or bytes that are no text.
+    NotText,
+    TooLarge,
+}
+
 pub trait LocalChanges: Send + Sync {
     /// A cheap look at `folder`, to tell whether a read would differ. `base` is `None` for the
     /// automatic one. Blocking, within the adapter's own time limits.
@@ -114,6 +129,18 @@ pub trait LocalChanges: Send + Sync {
         max_bytes: usize,
         cancel: &Cancel,
     ) -> Result<FileBase, ChangesError>;
+
+    /// What the commit `commit`, a full ID, has at `path` of the repository, when that is
+    /// inside `folder`. Its text comes when it has at most `max_bytes`. Read from the
+    /// repository's objects alone, and nothing is fetched. Blocking, as [`LocalChanges::check`].
+    fn commit_file(
+        &self,
+        folder: &str,
+        commit: &str,
+        path: &str,
+        max_bytes: usize,
+        cancel: &Cancel,
+    ) -> Result<CommitFile, ChangesError>;
 
     /// Stops the checks and reads still running and waits for them to end. No other starts.
     fn shutdown(&self);

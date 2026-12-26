@@ -51,6 +51,8 @@ interface Leaf {
   block: Element;
   /** By whole lines, not by words. */
   code: boolean;
+  /** Only what an item says between these two blocks in it. `null` is its start, or its end. */
+  between?: readonly [after: Element | null, until: Element | null];
 }
 
 /** Words of the new text from `at` for `added` characters, in place of the old ones from `start` up to `end`. */
@@ -59,6 +61,8 @@ interface Edit {
   added: number;
   start: number;
   end: number;
+  /** The blocks that are gone from there, each with its place in the old text. */
+  gone?: readonly { block: Element; start: number }[];
 }
 
 type Work =
@@ -97,19 +101,37 @@ const familyOf = ({ nodeName }: Element): string =>
  * The text nodes of a leaf, in the runs that the blocks in it part them into: an item can go on after its
  * code. The line break beside a block is no run.
  */
-function runsOf({ block }: Leaf): Text[][] {
+function runsOf(leaf: Leaf): Text[][] {
+  const { runs } = splitRuns(leaf);
+  return runs.length === 1 && leaf.between === undefined ? runs : runs.filter(saysSomething);
+}
+const saysSomething = (run: readonly Text[]): boolean => run.some(({ data }) => /\S/.test(data));
+
+/** Every run, also one of white space alone, with the block after each but the last. */
+function splitRuns({ block, between }: Leaf): { runs: Text[][]; blocks: Node[] } {
+  const blocks: Node[] = [];
   let run: Text[] = [];
   const runs = [run];
-  const visit = (parent: Node): void => {
-    for (let node = parent.firstChild; node !== null; node = node.nextSibling) {
+  const visit = (first: Node | null, until: Node | null = null): void => {
+    for (let node = first; node !== until && node !== null; node = node.nextSibling) {
       if (node.nodeType === Node.TEXT_NODE) run.push(node as Text);
       else if (isBeside(node) || isTask(node)) continue;
-      else if (isBlock(node)) runs.push(run = []);
-      else visit(node);
+      else if (isBlock(node)) {
+        blocks.push(node);
+        runs.push(run = []);
+      }
+      else visit(node.firstChild);
     }
   };
-  visit(block);
-  return runs.length === 1 ? runs : runs.filter((texts) => texts.some(({ data }) => /\S/.test(data)));
+  visit(between?.[0]?.nextSibling ?? (between?.[0] ? null : block.firstChild), between?.[1]);
+  return { runs, blocks };
+}
+
+/** How long the text of a leaf is before each block in it. */
+function textBefore(leaf: Leaf): Map<Node, number> {
+  const { runs, blocks } = splitRuns(leaf);
+  let length = 0;
+  return new Map(blocks.map((block, i) => [block, length += saysSomething(runs[i]!) ? textIn(runs[i]!).length : 0]));
 }
 const textIn = (run: readonly Text[]): string => run.map(({ data }) => data).join('');
 const plainOf = (leaf: Leaf): string => runsOf(leaf).map(textIn).join('');
@@ -172,6 +194,11 @@ const keyOf = once((block) => writeKey(block));
 function leadOf(item: Element): Element {
   const first = childrenOf(item)[0];
   return first?.nodeName === 'P' && plainOf({ block: item, code: false }).trim() === '' ? first : item;
+}
+/** Whether an item goes on after a block in it. */
+function goesOn(item: Element): boolean {
+  const first = childrenOf(item).find(isBlock);
+  return first !== undefined && plainOf({ block: item, code: false, between: [first, null] }) !== '';
 }
 /** The markup of that text. */
 const leadKeyOf = once((item) => partsOf([...leadOf(item).childNodes].filter((node) => !isBlock(node) && !isTask(node))).join('').trim());
@@ -253,6 +280,8 @@ class Comparison {
   /** How many blocks are marked by now. */
   marked = 0;
   private nested = 0;
+  /** The new block that each old one is, the same or edited. */
+  private readonly pairs = new Map<Element, Element>();
 
   /** For so many steps, and so many marked blocks. */
   constructor(private left: number, private readonly room: number) {}
@@ -288,6 +317,7 @@ class Comparison {
         if (edited === null) upTo(was + 1, is + 1);
         else {
           work.push(...edited);
+          this.pairs.set(old[was]!, now[is]!);
           [o, n] = [was + 1, is + 1];
         }
       }
@@ -296,6 +326,7 @@ class Comparison {
     matches.forEach((was, i) => {
       if (was < 0) return;
       gap(was, i);
+      this.pairs.set(old[was]!, now[i]!);
       [o, n] = [was + 1, i + 1];
     });
     gap(old.length, now.length);
@@ -376,14 +407,52 @@ class Comparison {
 
   private item(old: Element, now: Element): Work[] | null {
     const [oldLead, lead] = [leadOf(old), leadOf(now)];
-    const words = this.words({ block: oldLead, code: false }, { block: lead, code: false });
-    if (words === null) return null;
-    const [oldBox, box] = [boxOf(old), boxOf(now)];
-    if (box !== null && (oldBox === null || isTicked(box) !== isTicked(oldBox))) words.push({ do: 'box', box });
     const others = (item: Element, without: Element) => childrenOf(item).filter((child) => isBlock(child) && child !== without);
-    const own: Work[] = words.length > 0 ? [this.mark(now, EDIT), ...words]
+    const [oldBlocks, blocks] = [others(old, oldLead), others(now, lead)];
+    // Text beside a block is compared with the text on that side of it, once it's known which block that is.
+    const parted = goesOn(old) || goesOn(now);
+    const inside = parted ? this.inside(oldBlocks, blocks, now) : [];
+    const words = parted ? this.sides(old, now, oldBlocks) : this.words({ block: oldLead, code: false }, { block: lead, code: false });
+    if (words === null) return null;
+    const changed = words.some((one) => one.do === 'words' && one.edits.some(({ start, end, added }) => end > start || added > 0));
+    const [oldBox, box] = [boxOf(old), boxOf(now)];
+    const ticked = box !== null && (oldBox === null || isTicked(box) !== isTicked(oldBox));
+    const own: Work[] = changed || ticked ? [this.mark(now, EDIT)]
       : leadKeyOf(old) !== leadKeyOf(now) || (oldBox === null) !== (box === null) ? [this.mark(now, FORMAT)] : [];
-    return [...own, ...this.inside(others(old, oldLead), others(now, lead), now)];
+    if (ticked) own.push({ do: 'box', box });
+    return [...own, ...words, ...(parted ? inside.filter((one) => one.do !== 'remove' || one.from !== now) : this.inside(oldBlocks, blocks, now))];
+  }
+
+  /** What an item says, side by side of the blocks that are still in it. The ones that are gone stand among the old words. */
+  private sides(old: Element, now: Element, oldBlocks: readonly Element[]): Work[] | null {
+    const work: Work[] = [];
+    const kept = oldBlocks.filter((block) => this.pairs.has(block));
+    for (let i = 0; i <= kept.length; i += 1) {
+      const [after, until] = [kept[i - 1] ?? null, kept[i] ?? null];
+      const [oldLead, lead] = i === 0 ? [leadOf(old), leadOf(now)] : [old, now];
+      const was: Leaf = { block: oldLead, code: false, ...(oldLead === old && { between: [after, until] }) };
+      const is: Leaf = { block: lead, code: false, ...(lead === now && { between: [after && this.pairs.get(after)!, until && this.pairs.get(until)!] }) };
+      const words = this.words(was, is);
+      if (words === null) return null;
+      const first = words[0];
+      const edits = first?.do === 'words' ? [...first.edits] : [];
+      const from = after === null ? 0 : oldBlocks.indexOf(after) + 1;
+      const before = oldLead === old ? textBefore(was) : null;
+      const length = before === null ? plainOf(was).length : 0;
+      for (const block of oldBlocks.slice(from, until === null ? undefined : oldBlocks.indexOf(until))) {
+        const start = before?.get(block) ?? length;
+        const next = edits.findIndex(({ end }) => start <= end);
+        const edit = edits[next];
+        if (edit !== undefined && start >= edit.start) edits[next] = { ...edit, gone: [...edit.gone ?? [], { block, start }] };
+        else {
+          const last = edits[(next < 0 ? edits.length : next) - 1];
+          const at = last === undefined ? start : last.at + last.added + start - last.end;
+          edits.splice(next < 0 ? edits.length : next, 0, { at, added: 0, start, end: start, gone: [{ block, start }] });
+        }
+      }
+      if (edits.length > 0) work.push({ do: 'words', old: was, now: is, edits });
+    }
+    return work;
   }
 
   /** The words two texts differ in, none for the same words; `null` past the limit. */
@@ -485,11 +554,20 @@ function copyWords(places: Places, block: Element, start: number, end: number): 
   return copy;
 }
 
+/** Its links are only text: they can't be pressed, and old words can stand in the middle of a link. */
 function asRemoved(piece: Element): Element {
+  for (const link of piece.querySelectorAll('a')) {
+    const text = document.createElement('span');
+    text.append(...link.childNodes);
+    link.replaceWith(text);
+  }
   piece.classList.add(REMOVED_CLASS);
   piece.setAttribute('aria-description', 'Removed');
   return piece;
 }
+
+/** Not old words, which are a `del`. */
+const isGoneBlock = (piece: Element): boolean => piece.nodeName !== 'DEL';
 
 const LOOKS: Record<Look, readonly [says: string, tooltip?: string]> = {
   [NEW]: ['New'],
@@ -679,7 +757,10 @@ function carryOut(work: readonly Work[], done: Done): void {
         break;
       }
       case 'words':
-        done.pieces.push(...putWords(one.old, one.now, one.edits));
+        for (const piece of putWords(one.old, one.now, one.edits)) {
+          done.pieces.push(piece);
+          if (isGoneBlock(piece)) done.marked.push(piece);
+        }
         done.added.push({ leaf: one.now, edits: one.edits });
         break;
       case 'diagram': {
@@ -691,32 +772,141 @@ function carryOut(work: readonly Work[], done: Done): void {
       }
     }
   }
+  // The arrows go down the page.
+  done.marked.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
   // Once all old words are in, which would push the ends of a range apart.
   for (const { leaf, edits } of done.added) done.ranges.push(...rangesOf(leaf, edits));
+}
+
+/** A run of text in an item: what stands between two of its blocks, or between one and an end. */
+interface Run {
+  first: ChildNode;
+  last: ChildNode;
+  /** How many words' texts, images, line breaks and task boxes it has. */
+  size: number;
+  /** Of each text and box, how many of those stand before it, whether it is one, and where its words start and end. */
+  places: Map<Node, { before: number; counts: boolean; from: number; to: number }>;
+}
+
+/** The runs of an item. Each is read once, before old words are put in it. */
+class Runs {
+  private readonly read = new Map<Node, Run>();
+  constructor(private readonly item: Element) {}
+
+  /**
+   * The run that a place is in, and whether that is at its start, at its end or inside. A block stands only before or after a whole run,
+   * with its links and images, never in it: one from a place inside goes to its end.
+   */
+  around(at: Node, offset: number): { side: 'start' | 'end' | 'inside'; run: Run } {
+    let top = at;
+    while (top.parentNode !== this.item) top = top.parentNode!;
+    const run = this.read.get(top) ?? this.readRun(top as ChildNode);
+    const { before, counts, from, to } = run.places.get(at)!;
+    if (before === 0 && !isTask(at) && offset <= from) return { side: 'start', run };
+    const isLast = before + (counts ? 1 : 0) === run.size;
+    return { side: isLast && offset >= to ? 'end' : 'inside', run };
+  }
+
+  /** The text at the place was cut, and the rest of it is a node of its own. */
+  cut(at: Node, rest: Text): void {
+    const run = this.read.get(at);
+    if (run?.last === at) run.last = rest;
+  }
+
+  private readRun(top: ChildNode): Run {
+    let start = top;
+    while (start.previousSibling !== null && !isBlock(start.previousSibling)) start = start.previousSibling;
+    const run: Run = { first: top, last: top, size: 0, places: new Map() };
+    const visit = (node: Node): void => {
+      if (isBeside(node)) return;
+      if (node instanceof Text) {
+        const from = node.data.search(/\S/);
+        run.places.set(node, {
+          before: run.size, counts: from >= 0, from: from < 0 ? node.length : from, to: node.data.trimEnd().length,
+        });
+        if (from >= 0) run.size += 1;
+      } else if (isTask(node) || node.firstChild === null) {
+        // It has no words: the place in it is after it.
+        run.places.set(node, { before: run.size, counts: true, from: 0, to: 0 });
+        run.size += 1;
+      } else node.childNodes.forEach(visit);
+    };
+    let own = false;
+    // A paragraph is a run by itself.
+    for (let node: ChildNode | null = start; node !== null && (node === top || !isBlock(node)); node = node.nextSibling) {
+      if (isBeside(node)) continue;
+      if (!own) run.first = node;
+      own = true;
+      run.last = node;
+      this.read.set(node, run);
+      visit(node);
+    }
+    return run;
+  }
 }
 
 /** Puts the old words before the new ones. From the last to the first, so that each place is still where it was. */
 function putWords(old: Leaf, now: Leaf, edits: readonly Edit[]): Element[] {
   const [oldPlaces, places] = [new Places(old), new Places(now)];
+  const paragraph = now.between === undefined;
+  const runs = new Runs(paragraph ? now.block.parentElement! : now.block);
   const pieces: Element[] = [];
-  for (const { at, start, end } of [...edits].reverse()) {
-    if (start === end) continue;
-    const piece = document.createDocumentFragment();
+  for (const { at, start, end, gone: blocks = [] } of [...edits].reverse()) {
+    /** What is gone, in its order. */
+    const all: Element[] = [];
+    const put = (from: number, to: number): void => {
+      for (const { block, start: place } of blocks) if (place >= from && place < to) all.push(asRemoved(block.cloneNode(true) as Element));
+    };
     // Never the block that parts two texts, which is compared on its own.
-    for (const part of oldPlaces.within(start, end)) {
-      const gone = asRemoved(document.createElement('del'));
+    for (const part of start === end ? [] : oldPlaces.within(start, end)) {
+      put(...part);
+      const gone = document.createElement('del');
       const words = copyWords(oldPlaces, old.block, ...part);
       if (now.code) gone.textContent = (words.textContent ?? '').replace(/\n$/, '');
       else gone.append(words);
-      piece.append(gone);
-      pieces.push(gone);
+      all.push(asRemoved(gone));
     }
+    put(end, Infinity);
+    if (all.length === 0) continue;
+    pieces.push(...all);
     const place = places.at(at);
+    const after = now.between?.[0];
+    if (place === null && after) {
+      // That side of the block had words and has none now.
+      after.after(...all);
+      continue;
+    }
+    // Only a text without words needs it.
+    const box = place !== null || now.code ? undefined : childrenOf(now.block).find(isTask);
+    let words = all;
+    if (blocks.length > 0) {
+      const [node, offset] = place ?? [box, 0];
+      if (node === undefined) {
+        if (paragraph) now.block.before(...all.filter(isGoneBlock));
+        now.block.prepend(...(paragraph ? all.filter((piece) => !isGoneBlock(piece)) : all));
+        continue;
+      }
+      const { side, run } = runs.around(node, offset);
+      const { first, last } = run;
+      if (!paragraph && side !== 'inside') {
+        if (side === 'start') {
+          first.before(...all);
+          run.first = all[0]!;
+        }
+        else last.after(...all);
+        continue;
+      }
+      // An item's paragraph is a block of its own, and its old words stay in it.
+      const word = side === 'start' ? all.findIndex((piece) => !isGoneBlock(piece)) : 0;
+      const ahead = word < 0 ? all.length : word;
+      first.before(...all.slice(0, ahead));
+      last.after(...all.slice(ahead).filter(isGoneBlock));
+      words = all.filter((piece) => !isGoneBlock(piece));
+      if (words.length === 0) continue;
+    }
     if (place === null) {
-      // It had words and has none now.
-      const box = now.code ? null : childrenOf(now.block).find(isTask);
-      if (box === undefined || box === null) (now.code ? now.block.querySelector('code') ?? now.block : now.block).prepend(piece);
-      else box.after(piece);
+      if (box === undefined) (now.code ? now.block.querySelector('code') ?? now.block : now.block).prepend(...words);
+      else box.after(...words);
       continue;
     }
     const [node, offset] = place;
@@ -724,14 +914,20 @@ function putWords(old: Leaf, now: Leaf, edits: readonly Edit[]): Element[] {
       // Before the markup of the new words, not in it.
       let first: ChildNode = node;
       while (!now.code && first.parentElement !== now.block && first.previousSibling === null) first = first.parentElement!;
-      first.before(piece);
+      first.before(...words);
     } else if (offset === node.length) {
       // After the markup of the words before, not in it.
       let last: ChildNode = node;
       while (!now.code && last.parentElement !== now.block && last.nextSibling === null) last = last.parentElement!;
-      last.after(piece);
-    } else node.splitText(offset).before(piece);
+      last.after(...words);
+    } else {
+      const rest = node.splitText(offset);
+      rest.before(...words);
+      runs.cut(node, rest);
+    }
   }
+  // A link's name is what it says now. The block's own description says that it changed.
+  for (const piece of pieces) if (piece.closest('a') !== null) piece.setAttribute('aria-hidden', 'true');
   return pieces;
 }
 

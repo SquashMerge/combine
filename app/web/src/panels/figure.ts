@@ -1,7 +1,7 @@
 /**
- * What stands in a drawn Markdown document beside its text: the figures of its diagrams, and the pieces
- * of an older text (`textChanges.ts`). The document's text is that of its file alone, so whatever reads
- * the document passes over both.
+ * What stands in a drawn Markdown document beside its text: the figures of its diagrams, the lines its
+ * permalinks name, and the pieces of an older text (`textChanges.ts`). The document's text is that of
+ * its file alone, so whatever reads the document passes over them all.
  *
  * The figure a Mermaid block of a Markdown document has beside its code, as the first thing in its
  * `pre`: the drawing, or why there is none (SPEC.md, Diagrams in a document).
@@ -18,9 +18,11 @@ export const isMermaid = (code: Element): boolean =>
 
 /** On each piece that is no longer in the document. */
 export const REMOVED_CLASS = 'combine-removed';
+/** On the box of lines below a permalink (`noteSnippets.ts`). */
+export const SNIPPET_CLASS = 'combine-snippet';
 /** On what is said of a block's changes. */
 export const CHANGE_NOTE_CLASS = 'combine-change-note';
-const BESIDE = [FIGURE_CLASS, REMOVED_CLASS, CHANGE_NOTE_CLASS].map((name) => `.${name}`).join(', ');
+const BESIDE = [FIGURE_CLASS, REMOVED_CLASS, CHANGE_NOTE_CLASS, SNIPPET_CLASS].map((name) => `.${name}`).join(', ');
 
 /** Whether a node is beside the document's text, and no part of it. */
 export const isBeside = (node: Node): boolean => node instanceof Element && node.matches(BESIDE);
