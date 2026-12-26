@@ -106,7 +106,7 @@ use questions::KeptQuestions;
 use reviews::{reviews_owed, reviews_target};
 use same_file::{FileLookedUp, TurnedCreate};
 use streams::{StreamHost, StreamWake};
-use threads::{ThreadKey, Threads};
+use threads::{Look, ThreadKey, Threads};
 use tracker::KeptTracker;
 
 mod file_base;
@@ -1383,6 +1383,8 @@ enum Wake {
     Housekeeping,
     WatchRetry,
     ThreadStored(ThreadKey),
+    /// A step of looking at a terminal whose messages are held for its menu or draft.
+    Looked(TermId, Look),
 }
 
 type EmitRemaining = Arc<dyn Fn() -> Duration + Send + Sync>;
@@ -3468,6 +3470,7 @@ impl Server {
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
                 Some(key) = self.threads.recoveries.next(), if !self.threads.recoveries.is_empty() => Wake::ThreadStored(key),
+                Some((terminal, look)) = self.threads.looks.next(), if !self.threads.looks.is_empty() => Wake::Looked(terminal, look),
                 Some(done) = self.subscribing.next(), if !self.subscribing.is_empty() => Wake::SubscribeChecked(done),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
                 Some(done) = self.listings.next(), if !self.listings.is_empty() => Wake::FilesListed(done),
@@ -3565,6 +3568,7 @@ impl Server {
                 }
                 Wake::Delivered(ticket, result) => self.delivered(ticket, result),
                 Wake::ThreadStored(key) => self.thread_recovered(&key),
+                Wake::Looked(terminal, look) => self.looked(terminal, look),
                 Wake::SubscribeChecked(done) => self.subscribe_checked(done),
                 Wake::ImagePut(done) => self.image_put_done(done),
                 Wake::LoaderEmit(intent) => self.loader_emit(intent),

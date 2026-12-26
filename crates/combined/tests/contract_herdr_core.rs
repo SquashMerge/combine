@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use combine_protocol::{OwnershipGeneration, TermId};
 use combined::model::{AgentKind, AgentState, TermEvent, TermState};
-use combined::ports::{AttachOptions, BackendError, TerminalBackend};
+use combined::ports::{AttachOptions, BackendError, CursorRow, PromptOutcome, TerminalBackend};
 use contract::report::{record, Verdict};
 use contract::target::Target;
 use futures::stream::{BoxStream, StreamExt};
@@ -983,6 +983,88 @@ fn images_are_relayed_live_and_not_repainted_by_herdr_core() {
     };
     let line = record(
         "images_are_relayed_live_and_not_repainted_by_herdr_core",
+        &target.describe(),
+        &verdict,
+    );
+    if let Err(reason) = outcome {
+        panic!("{line}\n{reason}");
+    }
+}
+
+/// #377. What a prompt to Codex relies on: a paint gives the cursor's row, and a send says when
+/// the program didn't start on it. herdr-core documents neither the end of a paint nor its order.
+async fn prompt_look_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
+    let backend = target.backend();
+    let term = spawn_one(target, backend.as_ref(), "prompt-look").await;
+    let row = |column, text: &str, dim: &str, above: &str| {
+        Some(CursorRow {
+            column,
+            text: text.to_string(),
+            dim: dim.to_string(),
+            above: above.to_string(),
+        })
+    };
+    // The text above the box starts in the last column and wraps: each screen row counts.
+    let steps: [(&str, Option<CursorRow>); 5] = [
+        ("before\r\n\x1b[?1049h\x1b[2J\x1b[1;80Htop\x1b[3;1H\x1b[1m› \x1b[0;2mempty box\x1b[0m   \r\n\r\n foot\x1b[3;3H", row(2, "› empty box", "empty box", "op")),
+        ("\x1b[3;3H\x1b[0mempty box\x1b[3;3H", row(2, "› empty box", "", "op")),
+        ("\x1b[?25l", None),
+        ("\x1b[?25h\x1b[6;4H", row(3, "", "", "foot")),
+        ("\x1b[?1049l", row(0, "", "", "before")),
+    ];
+    for (n, (output, expected)) in steps.into_iter().enumerate() {
+        target
+            .emit(&term, output.as_bytes())
+            .await
+            .map_err(|e| e.0.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = backend.cursor_row(&term).await.map_err(|e| e.to_string())?;
+            if seen == expected {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("step {n}: saw {seen:?}, expected {expected:?}"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    for (state, expected) in [
+        ("idle", PromptOutcome::Unsubmitted),
+        ("working", PromptOutcome::Sent { turn: 0 }),
+    ] {
+        let status = format!("\x1b]7501;state={state}:app=combinetest\x1b\\");
+        target
+            .emit(&term, status.as_bytes())
+            .await
+            .map_err(|e| e.0.to_string())?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let outcome = backend
+            .send_prompt(&term, "a prompt")
+            .await
+            .map_err(|e| e.to_string())?;
+        if outcome != expected {
+            return Err(format!("{state}: {outcome:?}, expected {expected:?}"));
+        }
+    }
+    backend.kill(&term).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn a_prompt_is_looked_at_before_and_after_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    let mut target = HerdrCoreTarget::from_lane();
+    let outcome = HerdrCoreTarget::block_on(prompt_look_scenario(&mut target));
+    let verdict = match &outcome {
+        Ok(()) => Verdict::Pass,
+        Err(reason) => Verdict::Fail(contract::Failure::new("prompt_look", reason.clone())),
+    };
+    let line = record(
+        "a_prompt_is_looked_at_before_and_after_on_herdr_core",
         &target.describe(),
         &verdict,
     );

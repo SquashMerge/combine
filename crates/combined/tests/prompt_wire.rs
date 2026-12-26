@@ -14,7 +14,7 @@ use std::time::Duration;
 use combine_protocol::{DaemonMessage, ErrorCode, PromptOutcome, RequestId, TermId};
 use combined::core::{check_prompt_text, DeliveryLimits};
 use combined::model::{AgentState, AgentStatus};
-use combined::ports::BackendError;
+use combined::ports::{BackendError, BackendResult, CursorRow};
 use combined::rpc::ServeOptions;
 use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient, ANSWER_WAIT};
 use daemon_support::wait_until;
@@ -183,6 +183,91 @@ fn each_verified_program_is_typed_once() {
     for (prompt, term) in prompts.iter().zip(&terms) {
         assert_eq!((&prompt.term, prompt.text.as_str()), (term, text));
     }
+}
+
+/// A terminal that reports Codex, idle.
+fn codex(server: &PanelServer) -> TermId {
+    let term = server.spawn_terminal();
+    server.wait_listed(std::path::Path::new(&server.space.0));
+    server
+        .control
+        .set_agent(&term, status(Some("codex"), AgentState::Idle));
+    wait_agent(server, &term);
+    term
+}
+
+fn cursor(column: u16, text: &str) -> BackendResult<Option<CursorRow>> {
+    let dim = text.strip_prefix("› ").unwrap_or_default().to_owned();
+    Ok(Some(CursorRow {
+        column,
+        text: text.to_owned(),
+        dim,
+        above: "an answer".to_owned(),
+    }))
+}
+
+/// Codex reports no `blocked` for its menus: a prompt typed there is lost and its submit key picks
+/// an entry.
+#[test]
+fn codex_is_typed_only_into_its_empty_message_box() {
+    let server = start();
+    let term = codex(&server);
+    let mut client = WireClient::open(&server.socket).0;
+    let shut = "Codex shows a menu or has a draft; close or clear it and send again.";
+    let unseen = "Combine couldn't see Codex's screen, so it typed nothing; send again.";
+    let empty = cursor(2, "› Ask Codex to do anything").unwrap().unwrap();
+    // The same words as a draft, and an image attached to an empty one.
+    let draft = CursorRow {
+        dim: String::new(),
+        ..empty.clone()
+    };
+    let image = CursorRow {
+        above: "[Image #12]".to_owned(),
+        ..empty
+    };
+    let cases = [
+        (Ok(Some(draft)), shut),
+        (Ok(Some(image)), shut),
+        (Ok(None), shut),
+        (cursor(9, "› hello m"), shut),
+        (cursor(2, "› half a draft"), shut),
+        (cursor(2, "!"), shut),
+        (cursor(4, "› Ask Codex to do anything"), shut),
+        (cursor(2, "› Ask Codex to do anything   p  Presets"), shut),
+        (cursor(2, ""), shut),
+        (Err(BackendError::Failed("no paint".to_owned())), unseen),
+    ];
+    for (request, (row, why)) in (1..).zip(cases) {
+        server.control.set_cursor_row(&term, row);
+        client.send_prompt(RequestId(request), term.clone(), "hello");
+        expect_error(reply(&client, request), ErrorCode::TerminalBusy, why);
+        server.wait_delivery(|view| view.slots.is_empty());
+    }
+    assert!(server.control.prompts().is_empty());
+
+    // The line feed ends a name Codex would complete instead of sending.
+    server
+        .control
+        .set_cursor_row(&term, cursor(2, "› Ask Codex to do anything"));
+    client.send_prompt(RequestId(90), term, "Look at @main");
+    expect_sent(reply(&client, 90), PromptOutcome::Sent);
+    let prompts = server.control.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].text, "Look at @main\n");
+}
+
+/// A program that redraws hides its cursor for a moment.
+#[test]
+fn codex_is_looked_at_again_before_it_is_refused() {
+    let server = start();
+    let term = codex(&server);
+    let mut client = WireClient::open(&server.socket).0;
+    client.send_prompt(RequestId(1), term.clone(), "hello");
+    server.wait_delivery(|view| view.sends_started == 1);
+    server
+        .control
+        .set_cursor_row(&term, cursor(2, "› Ask Codex to do anything"));
+    expect_sent(reply(&client, 1), PromptOutcome::Sent);
 }
 
 #[test]
@@ -355,14 +440,7 @@ fn blocked_is_answered_held() {
 
 #[test]
 fn backend_outcomes_and_failures_map_to_their_answers() {
-    let server = start_with(
-        {
-            let mut config = backend(true);
-            config.capabilities.submit_guard = true;
-            config
-        },
-        limits(),
-    );
+    let server = start();
     let term = agent(&server, AgentState::Idle);
     let mut client = WireClient::open(&server.socket).0;
     let failed = BackendError::Failed("the connection closed before the reply".to_owned());

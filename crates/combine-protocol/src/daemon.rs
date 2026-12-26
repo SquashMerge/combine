@@ -145,7 +145,8 @@ pub enum ErrorCode {
     NotSupported,
     /// A `send_prompt` naming a terminal that reports no agent status.
     NoAgentStatus,
-    /// A `send_prompt` naming a terminal that already has a send in flight; nothing was typed.
+    /// A `send_prompt` naming a terminal that already has a send in flight, or whose agent's
+    /// message box can't take a prompt now (a menu, a draft); nothing was typed.
     TerminalBusy,
     /// A `paste_image` from an attachment that isn't the terminal's input owner;
     /// nothing was written.
@@ -1070,7 +1071,7 @@ pub enum PromptOutcome {
     Sent,
     /// The agent is waiting on something; nothing was typed.
     Held,
-    /// The prompt was typed but not submitted.
+    /// The prompt was typed, and the agent didn't start on it: it may not have been submitted.
     Unsubmitted,
 }
 

@@ -1,15 +1,18 @@
 //! The table of agent programs: what is verified for each, and the refusals built from it.
 
-use combined::core::{agent_program, describe_refusal, events_refusal, AGENT_PROGRAMS};
+use combined::core::{agent_program, describe_refusal, events_refusal, typed_text, AGENT_PROGRAMS};
 
 #[test]
-fn describe_reaches_every_program_but_codex_and_two_programs_have_an_inbox() {
+fn describe_reaches_every_program_and_two_programs_have_an_inbox() {
     let described: Vec<&str> = AGENT_PROGRAMS
         .iter()
         .filter(|program| program.describe)
         .map(|program| program.app)
         .collect();
-    assert_eq!(described, ["claude-code", "opencode", "antigravity"]);
+    assert_eq!(
+        described,
+        ["claude-code", "codex", "opencode", "antigravity"]
+    );
     let typed: Vec<&str> = AGENT_PROGRAMS
         .iter()
         .filter(|program| program.typed_events)
@@ -24,14 +27,16 @@ fn describe_reaches_every_program_but_codex_and_two_programs_have_an_inbox() {
     assert_eq!(inboxes, ["claude-code", "opencode"]);
 }
 
+/// Only Codex has a menu that reports nothing, and only its prompts end in a line feed.
 #[test]
-fn describe_refusal_names_the_agent_and_what_works() {
-    assert!(!agent_program(Some("codex")).unwrap().describe);
-    assert_eq!(
-        describe_refusal(Some("codex")),
-        "Combine can't type a prompt into Codex yet. Describe works with Claude Code, OpenCode \
-         and Antigravity."
-    );
+fn only_codex_is_looked_at_before_a_prompt() {
+    for program in &AGENT_PROGRAMS {
+        let codex = program.app == "codex";
+        assert_eq!(program.message_box.is_some(), codex, "{}", program.app);
+        let typed = typed_text(Some(program), "Use @main".to_owned());
+        assert_eq!(typed.ends_with("@main\n"), codex, "{typed:?}");
+    }
+    assert_eq!(typed_text(None, "Use @main".to_owned()), "Use @main");
 }
 
 #[test]
@@ -46,7 +51,7 @@ fn unknown_app_is_never_quoted() {
         assert_eq!(
             describe_refusal(app),
             "Combine can't type a prompt into this agent yet. Describe works with Claude Code, \
-             OpenCode and Antigravity."
+             Codex, OpenCode and Antigravity."
         );
         assert_eq!(
             events_refusal(app),

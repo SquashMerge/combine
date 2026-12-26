@@ -774,7 +774,7 @@ describe('63–65: the outcome', () => {
   });
 
   it.each([
-    ['unsubmitted', undefined, "The comments are typed in Claude's terminal but not submitted. Press Enter there, then discard them here."],
+    ['unsubmitted', undefined, "Typed into Claude, but no start was seen. They may still have arrived: look at its terminal before you send again."],
     ...['internal', 'malformed', 'no_such_code', 'timeout', null].map((code): [string, string | null, string] => [
       String(code), code, "They may have arrived. Check Claude's terminal before you send again."]),
   ])('65: %s keeps them, unsure, and sends nothing by itself', async (_name, code, said) => {

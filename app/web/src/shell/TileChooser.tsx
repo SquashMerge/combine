@@ -3,6 +3,7 @@ import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import type { PromptPort, SpawnPort } from '../ipc/port';
 import type { HostId, TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
+import { typedNothing } from '../model/terminalActions';
 import {
   DESCRIBE_MAX_LENGTH,
   type ChooserOption,
@@ -14,6 +15,7 @@ import {
   herdrOption,
   sameDescribe,
   sameRecipient,
+  toldApart,
 } from '../model/tileChooser';
 import { SpawnSourceItems } from './SpawnSourceItems';
 import { addButtonOf, giveFocusTo } from './dialogFocus';
@@ -68,7 +70,6 @@ interface TileChooserProps {
    */
   onPickExisting: (terminal: TermId, beforePin: () => void) => boolean;
   onSent: () => void;
-  onUnsubmitted: (label: string) => void;
   onClose: () => void;
 }
 
@@ -252,7 +253,6 @@ export function TileChooser({
   existing,
   onPickExisting,
   onSent,
-  onUnsubmitted,
   onClose,
 }: TileChooserProps) {
   const titleId = useId();
@@ -273,6 +273,11 @@ export function TileChooser({
   const [sending, setSending] = useState(false);
   const [text, setText] = useState('');
   const [failure, setFailure] = useState<string | null>(null);
+  // Set once a request was typed and no start of it was seen, or its send failed with no word on
+  // whether it was typed: the agent may have it, so the next
+  // press of Send asks, and only the one after that sends. `to` holds every terminal that may, with its label.
+  const [resend, setResend] = useState<{ to: ReadonlyMap<TermId, string>; asked: boolean } | null>(null);
+  const asked = resend?.asked === true;
   // The Describe option as shown: read when the chooser opens and replaced when Send finds the
   // recipient changed, so what the user sees is always what Send would use.
   const [shown, setShown] = useState(describeNow);
@@ -292,6 +297,7 @@ export function TileChooser({
   const sendState = JSON.stringify([
     sendDisabled,
     describe.enabled ? [describe.agent.id, describe.session.connectionNumber, describe.session.instance] : null,
+    asked,
   ]);
   const sendVersion = useRef({ state: sendState, version: 0 });
   if (sendVersion.current.state !== sendState) {
@@ -377,6 +383,8 @@ export function TileChooser({
       stale = false;
     }
     if (heldKeyClick(event)) return;
+    // The second click of a double-click answers no question the first one brought up.
+    if (asked && event.detail > 1) return;
     if (stale) {
       staleSend();
       return;
@@ -441,7 +449,8 @@ export function TileChooser({
       return;
     }
     giveFocusTo(dialog.current, outsideTerminal(opener.current));
-    onLeft(leftWhileOut.current ? (failure ?? spawnFailure) : null);
+    const lost = failure === null ? spawnFailure : `${failure} The tile is gone, and the text you wrote with it.`;
+    onLeft(leftWhileOut.current ? lost : null);
   }, [left, busy]);
 
   function endHold() {
@@ -530,14 +539,22 @@ export function TileChooser({
     }
     const built = describeRequest(tile, text);
     if (built === null) return;
+    if (resend !== null && !asked) {
+      setResend({ ...resend, asked: true });
+      setFailure(`Send it again? ${toldApart(resend.to, now)} may already have the last one: look there first.`);
+      return;
+    }
+    if (resend !== null) setResend({ ...resend, asked: false });
     setFailure(null);
     setSending(true);
+    const mayHaveIt = () => setResend({ to: new Map(resend?.to).set(now.agent.id, now.label), asked: false });
     let outcome: Awaited<ReturnType<PromptPort['sendPrompt']>>;
     try {
       outcome = await promptPort.sendPrompt(hostId, now.agent.id, built, now.session);
     } catch (error) {
       if (!mounted.current) return;
       setSending(false);
+      if (!typedNothing(error)) mayHaveIt();
       setFailure(`Couldn't send to ${now.label}: ${failureText(error)}`);
       return;
     }
@@ -547,9 +564,14 @@ export function TileChooser({
       setFailure(`${now.label} is waiting on something; try again when it's idle.`);
       return;
     }
+    if (outcome === 'unsubmitted') {
+      setSending(false);
+      mayHaveIt();
+      setFailure(`Typed into ${now.label}, but no start was seen. It may still have arrived: look at its terminal.`);
+      return;
+    }
     giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
-    if (outcome === 'sent') onSent();
-    else onUnsubmitted(now.label);
+    onSent();
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -732,7 +754,7 @@ export function TileChooser({
               onBlur={onSendBlur}
               onClick={onSendClick}
             >
-              {sending ? 'Sending…' : 'Send'}
+              {sending ? 'Sending…' : asked ? 'Send again' : 'Send'}
             </button>
           )}
           <button

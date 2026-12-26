@@ -54,6 +54,17 @@ export function sameRecipient(a: Recipient, b: Recipient): boolean {
   return a.agent.id === b.agent.id && sameSession(a.session, b.session);
 }
 
+/**
+ * The terminals in `to` by their labels, that of `now`, the terminal the dialog shows, being its
+ * present one. A terminal that shares its label with another of these has its ID after it.
+ */
+export function toldApart(to: ReadonlyMap<TermId, string>, now: Recipient): string {
+  const labels = new Map(to).set(now.agent.id, now.label);
+  const shared = (label: string) => [...labels.values()].filter((other) => other === label).length > 1;
+  const named = (id: TermId, label: string) => (shared(label) ? `${label} · ${id}` : label);
+  return [...to].map(([id, label]) => named(id, labels.get(id) ?? label)).join(' and ');
+}
+
 /** Two Describe options that show the same thing: the same recipient and label, or the same reason. */
 export function sameDescribe(a: DescribeOption, b: DescribeOption): boolean {
   if (a.enabled && b.enabled) return sameRecipient(a, b) && a.label === b.label;

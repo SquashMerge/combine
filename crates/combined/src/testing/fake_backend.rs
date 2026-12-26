@@ -15,8 +15,8 @@ use super::world::{address_of, is_remote, lock, Shared, World, ID_PREFIX};
 use super::{FakeConfig, FakeControl, FakePromptEnd, FakePutAnswer, FakeSendAnswer};
 use crate::model::{Foreground, SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
-    AttachOptions, Attachment, BackendError, BackendResult, Blocked, Capabilities, PromptOutcome,
-    PutResult, TerminalBackend,
+    AttachOptions, Attachment, BackendError, BackendResult, Blocked, Capabilities, CursorRow,
+    PromptOutcome, PutResult, TerminalBackend,
 };
 
 /// An in-memory [`TerminalBackend`]; see [`FakeConfig`] for what it simulates.
@@ -196,6 +196,18 @@ impl TerminalBackend for FakeBackend {
         end.answered = true;
         lock(&self.world).end_prompt(index, FakePromptEnd::Answered);
         result
+    }
+
+    async fn cursor_row(&self, id: &TermId) -> BackendResult<Option<CursorRow>> {
+        let address = self.resolve(id)?;
+        let (answer, hold) = lock(&self.world).cursor_row(&address);
+        if let Some(mut released) = hold {
+            // `Err` means the hold was dropped, which releases the call too.
+            match released.wait_for(|released| *released).await {
+                Ok(_) | Err(_) => {}
+            }
+        }
+        answer
     }
 
     async fn foreground(&self, id: &TermId) -> BackendResult<Option<Foreground>> {

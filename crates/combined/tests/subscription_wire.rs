@@ -390,7 +390,14 @@ fn end_subscription_names_exactly_one_of_terminal_and_session() {
 #[test]
 fn the_listing_carries_describes_refusal() {
     let server = start();
-    let apps = ["claude-code", "opencode", "antigravity", "codex", APP];
+    let apps = [
+        "claude-code",
+        "opencode",
+        "antigravity",
+        "codex",
+        "another",
+        APP,
+    ];
     let terms: Vec<TermId> = apps
         .into_iter()
         .map(|app| {
@@ -422,7 +429,7 @@ fn the_listing_carries_describes_refusal() {
         info.unwrap().prompt_refusal.clone()
     };
     for (term, app) in terms.iter().zip(apps) {
-        let want = (app == "codex").then(|| describe_refusal(Some("codex")));
+        let want = (app == "another").then(|| describe_refusal(Some("another")));
         assert_eq!(refusal_of(term), want, "{app}");
     }
     assert_eq!(refusal_of(&shell), None);

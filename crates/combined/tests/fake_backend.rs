@@ -393,13 +393,6 @@ fn prompt_delivery_off_refuses_send_prompt() {
 }
 
 #[test]
-#[should_panic(expected = "submit_guard")]
-fn unsubmitted_needs_submit_guard() {
-    let (_backend, control) = fake(FakeConfig::default());
-    control.answer_next_send(FakeSendAnswer::Unsubmitted);
-}
-
-#[test]
 fn an_exited_fake_terminal_has_no_agent_status() {
     let (backend, control) = fake(agent_config());
     let mut watch = block_on(backend.watch()).unwrap();

@@ -7,7 +7,7 @@ import {
   SPAWN_WAIT_TIMEOUT_MS,
 } from './spawn';
 
-/** What the host did with a prompt: typed and submitted, held back, or typed and not submitted. */
+/** What became of a prompt: the agent has it, it was held back, or it was typed and the agent didn't start. */
 export type PromptOutcome = 'sent' | 'held' | 'unsubmitted';
 
 /** How long a prompt's reply may take: the daemon's own send deadline is shorter. */
@@ -274,4 +274,11 @@ export class TerminalActionReplies {
       this.early.delete(oldest.value);
     }
   }
+}
+
+const REFUSED = new Set(['unknown_terminal', 'invalid_request', 'not_supported', 'no_agent_status', 'terminal_busy', 'remote_terminal']);
+
+/** Whether a prompt's failure says that the host typed nothing. After any other the agent may have it. */
+export function typedNothing(cause: unknown): boolean {
+  return cause instanceof TerminalActionError && REFUSED.has(cause.code ?? '');
 }

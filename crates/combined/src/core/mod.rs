@@ -57,8 +57,8 @@ pub use change_checks::{
 };
 
 pub use agent_programs::{
-    agent_program, describe_refusal, dollar, events_refusal, unknown_session_refusal, AgentProgram,
-    Dollar, AGENT_PROGRAMS,
+    agent_program, describe_refusal, dollar, events_refusal, message_box_refusal, typed_text,
+    unknown_session_refusal, unseen_refusal, AgentProgram, Dollar, MessageBox, AGENT_PROGRAMS,
 };
 pub use caller::{ignores_claim, resolve_caller, CallSource, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};
@@ -251,10 +251,10 @@ pub use threads::{
     add_draft, add_request, answer_question, close_request, comment_sent, decode_thread,
     edit_draft, encode_thread, finish_send, hold, keyed, oldest_queued, other_program, release,
     remove, respond, restore_thread, rewrite_draft, send_drafts, sent_differs, take_prompt,
-    take_start, Batch, Hold, HoldFacts, Keyed, Responded, Response, ResponsePhase, SendOutcome,
-    ThreadRefusal, DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX,
-    HIDDEN_THREAD_MS, OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES,
-    THREAD_MAX_BYTES,
+    take_start, taken_out, Batch, Hold, HoldFacts, Keyed, Parts, Responded, Response,
+    ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS,
+    HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS, OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES,
+    THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
 pub use tracker::{
     decode_items, encode_items, start_text, start_thread_id, started_item, AgentItem, ItemCall,
