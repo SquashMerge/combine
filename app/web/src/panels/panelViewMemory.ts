@@ -258,7 +258,7 @@ export class PanelSites {
   }
 }
 
-/** A base typed into a Local changes panel's dialog and not saved yet. */
+/** A base typed into the dialog of a Local changes or a file panel, and not saved yet. */
 export interface TypedBase {
   text: string;
   /** The setting's value when the dialog opened, which a save expects. */
@@ -283,7 +283,6 @@ export function keepTypedBase(hostId: HostId, space: string, panelId: string, ty
 /** Drops what the panel's sites keep, unless they were drawn with the kind `except`. */
 export function forgetPanelView(hostId: HostId, space: string, panelId: string, except?: string | null): void {
   const key = spaceKey(hostId, space);
-  if (except === undefined) keepTypedBase(hostId, space, panelId, null);
   const panels = spaces.get(key);
   const kept = panels?.get(panelId);
   if (panels === undefined || kept === undefined || kept.kind === except) return;

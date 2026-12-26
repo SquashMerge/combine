@@ -52,7 +52,7 @@ import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { attachRenderedLinks } from './renderedLinks';
 import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
-import { forgetPanelView, PanelSites } from './panelViewMemory';
+import { forgetPanelView, keepTypedBase, PanelSites } from './panelViewMemory';
 import { INERT_OPEN_URL } from './ViewPanel';
 import { RecordSheet } from './RecordSheet';
 import './dataPanel.css';
@@ -983,7 +983,9 @@ function DataPanelInstance({
   }, [hostId, space, panelId, committedKind, privateView]);
   const removed = entry.kind === 'missing';
   useEffect(() => {
-    if (removed && !privateView) forgetPanelView(hostId, space, panelId);
+    if (!removed || privateView) return;
+    forgetPanelView(hostId, space, panelId);
+    keepTypedBase(hostId, space, panelId, null);
   }, [hostId, space, panelId, removed, privateView]);
   let viewActions: KindViewActions | undefined;
   if (drawn !== null && shown != null && view.content) {

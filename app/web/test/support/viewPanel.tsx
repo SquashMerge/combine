@@ -25,6 +25,12 @@ export function listed(revision: string, state: PanelState = 'validated', error:
   };
 }
 
+/** The same of a panel that follows a project file. */
+export function followed(revision: string, path = 'docs/plan.md'): PanelEntry {
+  const entry = listed(revision);
+  return entry.kind === 'listed' ? { ...entry, summary: { ...entry.summary, file: { path } } } : entry;
+}
+
 export function content(revision: string, source = `# ${revision}`): PanelContent {
   return {
     space: '/work',

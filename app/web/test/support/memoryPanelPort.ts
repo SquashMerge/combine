@@ -258,6 +258,8 @@ export class MemoryPanelPort implements PanelPort {
   readonly opens: OpenSend[] = [];
   readonly lists: ListSend[] = [];
   readonly bases: BaseSend[] = [];
+  /** Answers every `fetchFileBase` at once. */
+  autoBase: (() => FileBase) | null = null;
   readonly saves: SaveSend[] = [];
   readonly reports: { hostId: HostId; report: RenderReport }[] = [];
   reportResult = true;
@@ -423,6 +425,7 @@ export class MemoryPanelPort implements PanelPort {
   ): Promise<FileBase> {
     return new Promise<FileBase>((resolve, reject) => {
       this.bases.push({ hostId, space, panel, known, signal, resolve, reject });
+      if (this.autoBase !== null) resolve(this.autoBase());
     });
   }
 

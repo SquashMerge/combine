@@ -1,7 +1,11 @@
+import { act } from '@testing-library/react';
+import { showFileChanges } from '../../src/panels/fileBase';
 import { drawnText } from '../../src/panels/findInText';
 import type { TextChanges } from '../../src/panels/textChanges';
 import { MAX_FILE_BYTES } from '../../src/renderers/outcome';
 import { renderMarkdown } from '../../src/renderers/markdown/render';
+import type { MemoryPanelPort } from './memoryPanelPort';
+import { HOST } from './viewPanel';
 
 /** A document as the panel draws it, with the markup of its top-level blocks and their lines. */
 export async function drawn(source: string) {
@@ -47,3 +51,11 @@ export const textOf = (root: Element) => {
   const { plain, blocks } = drawnText(root);
   return { plain, blocks: [...blocks].map(([node, place]) => [node.nodeName, ...place]) };
 };
+
+/** Has a mounted file panel show what changed since `before`; `null` turns that off. */
+export function compareWith(port: MemoryPanelPort, before: string | null): void {
+  act(() => {
+    if (before !== null) port.autoBase = () => ({ base: 'origin/main', commit: '9c1185a5c5e9', version: { type: 'text', blob: before, text: before } });
+    showFileChanges(HOST, '/work', 'p', before !== null);
+  });
+}

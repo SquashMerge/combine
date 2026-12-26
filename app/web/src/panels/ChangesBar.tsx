@@ -7,6 +7,7 @@ import { PanelRequestError } from '../model/panels';
 import { displayCell } from '../model/records';
 import { shownError } from './dataPanelView';
 import { keepTypedBase, typedBase } from './panelViewMemory';
+import './dataPanel.css';
 import type { ReviewsState } from './useBranchReviews';
 
 /** Reviews, the threads of the branch's pull request on the files. */
@@ -21,6 +22,16 @@ export interface ReviewsOffer {
   /** Reviews the view's manifest; absent where nothing can be approved. */
   approve: (() => void) | undefined;
   open: (url: string) => void;
+}
+
+/** What a bar over one file's text says besides (`FileChangesBar.tsx`). */
+export interface TextOffer {
+  /** How many changes are marked; null while that isn't known. */
+  detail: string | null;
+  /** Why nothing is marked, or what went wrong. */
+  sentence: string | null;
+  /** The buttons that go from change to change. */
+  move: ReactNode;
 }
 
 export interface ChangesBarProps {
@@ -46,6 +57,7 @@ export interface ChangesBarProps {
    */
   refresh: (() => Promise<boolean>) | null;
   reviews?: ReviewsOffer | undefined;
+  text?: TextOffer | undefined;
 }
 
 /** The base's setting for automatic. A setting can't be removed, so it is saved as this. */
@@ -81,7 +93,7 @@ const oneLine = (value: ScalarValue): string =>
   String(value).split(/[\p{White_Space}\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/u).filter(Boolean).join(' ');
 
 /** The base's name as the button shows it. Automatic is named by the result, once there is one. */
-function nameOf(value: ScalarValue, resolved: string | null): string {
+export function nameOf(value: ScalarValue, resolved: string | null): string {
   const base = value === AUTOMATIC ? resolved : String(value);
   if (base === null) return 'where the branch began';
   return base === LAST_COMMIT ? 'the last commit' : displayCell(base);
@@ -119,12 +131,12 @@ type Failure =
   | { kind: 'failed'; message: string };
 
 /**
- * The line above a Local changes panel's files: what they are compared with, and what git is in the
+ * The line above a Local changes panel's files, or above a file's text whose changes are marked: what they are compared with, and what git is in the
  * middle of. The base is a setting of the space, so its button works before the first result and
  * after a failed one, when a wrong base has to be put right.
  */
 export function ChangesBar({
-  hostId, space, panelId, connected, settings, changes, resultId, loadFailed, firstFiles, save, refresh, reviews,
+  hostId, space, panelId, connected, settings, changes, resultId, loadFailed, firstFiles, save, refresh, reviews, text: file,
 }: ChangesBarProps) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
@@ -183,6 +195,9 @@ export function ChangesBar({
   const details = [
     ...(outside > 0 ? [`${outside.toLocaleString('en-US')} more outside this folder`] : []),
     ...detailsOf(shown, firstFiles),
+    // One of another base than the one named is still to come.
+    ...(file === undefined ? [] : changes !== null && shown === null ? (connected ? ['Reading…'] : [])
+      : file.detail === null ? [] : [file.detail]),
   ];
   const said = blocked === null ? details : [blocked, ...details];
   const custom = known && value !== AUTOMATIC && value !== LAST_COMMIT;
@@ -479,9 +494,11 @@ export function ChangesBar({
             {details.join(' · ')}
           </span>
         )}
+        {file?.move}
       </div>
       {open === 'menu' && (
-        <div className="changes-popover changes-menu changes-base-menu" role="menu" aria-label="Compare with" onKeyDown={onMenuKey}>
+        <div className="changes-popover changes-menu changes-base-menu" role="menu" aria-label="Compare with"
+          aria-describedby={file === undefined ? undefined : `${id}-note`} onKeyDown={onMenuKey}>
           {item('Where the branch began (automatic)', value === AUTOMATIC, () => void choose(AUTOMATIC))}
           {item('Last commit (uncommitted changes only)', value === LAST_COMMIT, () => void choose(LAST_COMMIT))}
           {item('Another branch or commit…', custom, () => {
@@ -492,6 +509,7 @@ export function ChangesBar({
             focusDialog.current = true;
             setOpen('dialog');
           })}
+          {file !== undefined && <p id={`${id}-note`} className="changes-menu-note">Also for Local changes</p>}
         </div>
       )}
       {asking === 'types' && reviews !== undefined && (
@@ -503,6 +521,9 @@ export function ChangesBar({
           ))}
           {item('Off', reviews.chosen === '', () => void chooseReviews(''))}
         </div>
+      )}
+      {file !== undefined && file.sentence !== null && (changes === null || shown !== null) && (
+        <p className="data-panel-status" role="status">{file.sentence}</p>
       )}
       {asking === 'none' && <p className="data-panel-status" role="status">{NO_REVIEW_TYPE}</p>}
       {reviewsProblem !== null && <p className="data-panel-error" role="alert">{reviewsProblem.text}</p>}
