@@ -1,4 +1,4 @@
-# Combine — Spec (rev 189)
+# Combine — Spec (rev 190)
 
 Updated 2026-12-25
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes in rev TBD (#503: postponing a Tracker item):**
+**Changes from rev 189 (#503: postponing a Tracker item):**
 
 - **The daemon keeps a time on an open item.** `act_on_item` gains `postpone` and `bring_back`, an item gains `postponed_until_ms` (Version 24 messages (#381); Persistence, `tracker.json`), and `tracker_list` shows it to agents. The daemon never acts on the time, and no agent tool sets or clears it.
 - **Dock badge.** An item put off until later isn't counted.
