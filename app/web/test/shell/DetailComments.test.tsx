@@ -857,3 +857,59 @@ describe('69: the focus', () => {
     expect(document.activeElement).toBe(button('Close'));
   });
 });
+
+describe('188: the sheet with all fields', () => {
+  const sheet = () => screen.queryByTestId('record-sheet');
+  const focus = (element: HTMLElement) => act(() => element.focus());
+  const showFields = async (on: Element = document.activeElement!) => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    fireEvent.keyDown(on, { key: 'i', metaKey: true });
+    await flush();
+  };
+  const close = () => click('Close', document.querySelector<HTMLElement>('.detail-modal-header')!);
+
+  it('leaves Escape and Cmd+I to the question before closing, wherever the focus is', async () => {
+    await open();
+    await comment(3, 'Rename it');
+    await showFields(lineAt(0, 3)!);
+    expect(sheet()).not.toBeNull();
+    const places = [
+      () => expect(document.activeElement).toBe(button('Keep open')),
+      () => focus(screen.getByRole('tab', { name: 'Diff' })),
+      () => act(() => (document.activeElement as HTMLElement).blur()),
+    ];
+    for (const place of places) {
+      await close();
+      expect(question()).not.toBeNull();
+      place();
+      await showFields();
+      expect(sheet()).not.toBeNull();
+      await escape();
+      expect([question(), sheet() === null]).toEqual([null, false]);
+    }
+    await escape();
+    expect(sheet()).toBeNull();
+  });
+
+  it('leaves them to an open comment box, its buttons too', async () => {
+    await open();
+    await showFields(lineAt(0, 3)!);
+    await pick(3);
+    focus(button('Add comment'));
+    await showFields();
+    expect(sheet()).not.toBeNull();
+    await escape();
+    expect([box(), sheet() === null]).toEqual([null, false]);
+  });
+
+  it('gives the focus to the title when its row is gone', async () => {
+    const app = await open();
+    focus(lineAt(1, 3)!);
+    await showFields();
+    focus(within(sheet()!).getByRole('button', { name: 'Close' }));
+    await app.refresh([]);
+    expect(sheet()!.textContent).toContain('This record is no longer in the panel.');
+    fireEvent.click(within(sheet()!).getByRole('button', { name: 'Close' }));
+    expect([sheet(), document.activeElement]).toEqual([null, screen.getByRole('heading', { name: 'Pull request' })]);
+  });
+});

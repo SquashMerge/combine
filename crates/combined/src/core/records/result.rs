@@ -31,6 +31,10 @@ pub const RECORD_MAX_BYTES: usize = 8_192;
 pub const TABLE_RECORDS_MAX: usize = 1_000;
 const SERIES_POINTS_MAX: usize = 1_000;
 const DIFF_RECORDS_MAX: usize = 1_000;
+const OBJECT_RECORDS_MAX: usize = 100;
+/// The most levels of lists and objects one value of an object record nests.
+const OBJECT_VALUE_MAX_DEPTH: usize = 8;
+const OBJECT_TEXT_MAX_BYTES: usize = 4_096;
 pub const EXT_MAX_BYTES: usize = 4_096;
 pub const CELLS_MAX: usize = 32;
 pub const TAGS_MAX: usize = 16;
@@ -424,12 +428,49 @@ pub fn check_result_records(
 /// that asks before it returns (`ctx.check`). An envelope's other members aren't looked at.
 pub fn result_problem(schema: &Schema, record_type: &str, text: &str) -> Option<String> {
     let refused = result_value(text)
-        .and_then(|value| validate_records(schema, record_type, &value))
+        .and_then(|value| {
+            validate_records(schema, record_type, &value)?;
+            check_objects(record_type, &value)
+        })
         .err()?;
     Some(match refused.index {
         Some(index) => format!("/records/{index}{}: {}", refused.pointer, refused.summary),
         None => refused.summary,
     })
+}
+
+/// The limits of an object result that its schema can't say, for `ctx.check`: a run finds them
+/// after the schema's.
+fn check_objects(record_type: &str, value: &Value) -> Result<(), InvalidOutput> {
+    let records = match value {
+        Value::Array(records) => records,
+        Value::Object(envelope) => match envelope.get("records") {
+            Some(Value::Array(records)) => records,
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    if record_type != RecordType::Object.name() {
+        return Ok(());
+    }
+    check_object_count(records.len())?;
+    for (index, record) in records.iter().enumerate() {
+        check_record_size(index, record)?;
+        if let Value::Object(fields) = record {
+            check_object(fields).map_err(|violation| record_violation(index, violation))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_object_count(count: usize) -> Result<(), InvalidOutput> {
+    if count <= OBJECT_RECORDS_MAX {
+        return Ok(());
+    }
+    Err(envelope_violation(at(
+        "/records",
+        &format!("holds {count} records; an object result holds at most {OBJECT_RECORDS_MAX}"),
+    )))
 }
 
 fn validate_records(
@@ -1024,6 +1065,7 @@ fn check_result_as_of<'a>(
                 ),
             )));
         }
+        Some(RecordType::Object) => check_object_count(records.len())?,
         _ => {}
     }
 
@@ -1117,6 +1159,7 @@ fn check_record(
     match record_type {
         RecordType::IssueDetail => check_detail(descriptor, index, fields, "issue")?,
         RecordType::PullRequestDetail => check_detail(descriptor, index, fields, "pull_request")?,
+        RecordType::Object => check_object(fields).map_err(fail)?,
         _ => {}
     }
     if record_type == RecordType::Row {
@@ -1333,6 +1376,72 @@ fn check_cells(descriptor: &Descriptor, fields: &Map<String, Value>) -> Result<(
         }
     }
     Ok(())
+}
+
+/// What the schema subset, which has no recursion, can't say about an object's values: how deep
+/// each nests and how long its strings are.
+fn check_object(record: &Map<String, Value>) -> Result<(), Violation> {
+    let Some(Value::Array(fields)) = record.get("fields") else {
+        return Ok(());
+    };
+    for (index, field) in fields.iter().enumerate() {
+        let Some(value) = field.get("value") else {
+            continue;
+        };
+        let pointer = format!("/fields/{index}/value");
+        if levels(value) > OBJECT_VALUE_MAX_DEPTH {
+            return Err(at(
+                &pointer,
+                &format!("nests deeper than {OBJECT_VALUE_MAX_DEPTH} levels"),
+            ));
+        }
+        check_object_text(value, &pointer)?;
+    }
+    Ok(())
+}
+
+/// How many lists and objects `value` nests: none for a text or a number, one for a flat list.
+fn levels(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(levels).max().unwrap_or(0),
+        Value::Object(map) => 1 + map.values().map(levels).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn check_object_text(value: &Value, pointer: &str) -> Result<(), Violation> {
+    match value {
+        Value::String(text) => match json_len(text) {
+            length if length > OBJECT_TEXT_MAX_BYTES => Err(at(
+                pointer,
+                &format!("is {length} bytes of JSON text; the limit is {OBJECT_TEXT_MAX_BYTES}"),
+            )),
+            _ => Ok(()),
+        },
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, item)| check_object_text(item, &format!("{pointer}/{index}"))),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            keys.into_iter().try_for_each(|key| {
+                let length = json_len(key);
+                if length > OBJECT_TEXT_MAX_BYTES {
+                    // At what holds it: a pointer has no room for a name this long.
+                    return Err(at(
+                        pointer,
+                        &format!(
+                            "holds a name of {length} bytes of JSON text; the limit is \
+                             {OBJECT_TEXT_MAX_BYTES}"
+                        ),
+                    ));
+                }
+                check_object_text(&map[key], &child(pointer, key))
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 fn check_series(

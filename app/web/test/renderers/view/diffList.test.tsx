@@ -671,14 +671,14 @@ it('30: counts what is copied against the limit, not the files it is copied from
   expect(copied(viewport())!.split('\n')).toEqual(['last', 'line 1', 'line 1']);
 });
 
-it('30: keeps a control\'s click and keys from the row, but not Escape', () => {
+it('30: keeps a control\'s click and keys from the row, but not Escape or a shortcut', () => {
   sizes();
   const send = vi.fn();
   const select = [{ type: 'select', value: '/path' }];
   render(show([file(0, 600)], { node: 'list', item: FILE, on: { click: select, double_click: select, context_menu: select } },
     { enabled: () => true, send }));
   const bubbled = vi.fn();
-  for (const type of ['click', 'dblclick', 'contextmenu', 'keydown']) viewport().addEventListener(type, bubbled);
+  for (const type of ['click', 'dblclick', 'keydown']) viewport().addEventListener(type, bubbled);
   fireEvent.click(header(0));
   for (const control of [header(0), more(0)!]) {
     fireEvent.doubleClick(control);
@@ -687,7 +687,8 @@ it('30: keeps a control\'s click and keys from the row, but not Escape', () => {
     fireEvent.keyDown(control, { key: ' ' });
     expect(bubbled).not.toHaveBeenCalled();
     expect(fireEvent.keyDown(control, { key: 'Escape' })).toBe(true);
-    expect(bubbled).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(control, { key: 'k', metaKey: true });
+    expect(bubbled).toHaveBeenCalledTimes(2);
     bubbled.mockClear();
   }
   expect(send).not.toHaveBeenCalled();

@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   cssFiles,
@@ -32,6 +32,12 @@ function declarations(selector: string): Record<string, string> {
     ...rules.filter((candidate) => selectorList(candidate).includes(selector)).map((r) => r.declarations),
   ) as Record<string, string>;
 }
+
+it('every stylesheet is loaded by a module', () => {
+  const loaded = new Set(filesUnder(srcRoot, ['.ts', '.tsx']).flatMap((path) =>
+    [...read(path).matchAll(/^import '(\.[^']+\.css)';$/gm)].map((found) => resolve(dirname(path), found[1]!))));
+  expect(cssFiles().filter((path) => !loaded.has(path)).map(relativeToWeb)).toEqual([]);
+});
 
 describe('base', () => {
   it('sets the page on ink, in the UI face, without ligatures', () => {
@@ -437,7 +443,7 @@ describe('focus and opacity', () => {
     }
   });
 
-  it('uses opacity only for disabled controls, an unhovered tab ×, a drag source, the offline tile, the stale screen, a held instance and the greyed last good result', () => {
+  it('uses opacity only for disabled controls, an unhovered tab ×, a drag source, the offline tile, the stale screen, a held instance, the greyed last good result and a record that is gone', () => {
     const used = rules
       .filter((r) => r.declarations['opacity'] !== undefined)
       .map((r) => `${r.selector} = ${r.declarations['opacity']}`)
@@ -445,6 +451,7 @@ describe('focus and opacity', () => {
     expect(used).toEqual(
       [
         '.data-panel-content[data-greyed] = var(--disabled-opacity)',
+        '.record-sheet-body [data-greyed] = var(--disabled-opacity)',
         '.tab-wrap:not(:hover):not(:has(> [role="tab"]:focus-visible, > .tab-close:focus)) > .tab-close = 0',
         '.layout[data-offline] .tile = 0.85',
         '.terminal-view[data-held="true"] .terminal-view__viewport = 0',

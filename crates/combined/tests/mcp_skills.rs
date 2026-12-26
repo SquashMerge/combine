@@ -688,7 +688,7 @@ fn discover_instructions_name_every_skill() {
     }
     assert!(instructions.contains("run_loader"));
     assert!(instructions.contains("emit_event"));
-    assert!(instructions.contains("supported records as tables, logs and charts"));
+    assert!(instructions.contains("supported records as tables, logs, charts and labelled fields"));
     assert!(instructions.contains("detail and diff types have no default records view"));
     let legacy = legacy(&server, "initialize", r#"{"protocolVersion":"2025-06-18"}"#);
     assert_eq!(

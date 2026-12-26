@@ -376,7 +376,7 @@ export function offsetWithin(element: HTMLElement, ancestor: Element): number {
   return top;
 }
 
-/** A button of a diff: its pointer and keys reach neither the row nor the View, except Escape. */
+/** A button of a diff: its clicks and keys reach neither the row nor the View, except Escape and shortcuts. */
 export function useControl(press: (event: globalThis.MouseEvent) => void) {
   const latest = useRef(press);
   useLayoutEffect(() => { latest.current = press; });
@@ -384,11 +384,12 @@ export function useControl(press: (event: globalThis.MouseEvent) => void) {
     if (button === null) return;
     const events = new AbortController();
     const { signal } = events;
-    for (const type of ['click', 'dblclick', 'contextmenu']) {
+    for (const type of ['click', 'dblclick']) {
       button.addEventListener(type, (event) => event.stopPropagation(), { signal });
     }
     button.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') event.stopPropagation();
+      // Shortcuts of the panel and the window are for them, wherever the focus is.
+      if (event.key !== 'Escape' && !event.metaKey && !event.ctrlKey) event.stopPropagation();
     }, { signal });
     button.addEventListener('click', (event) => latest.current(event), { signal });
     return () => events.abort();

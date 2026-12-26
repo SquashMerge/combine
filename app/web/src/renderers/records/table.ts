@@ -43,6 +43,7 @@ import {
   textMeasurer,
 } from './columns';
 import { el, stateNode } from './dom';
+import { registerPlainRecords } from '../plainRecords';
 import { openColumnsPopover, openFilterPopover } from './popover';
 import type { ColumnChoice, ColumnsPopover, FilterData, FilterPopover } from './popover';
 
@@ -121,11 +122,14 @@ export type ViewTableOptions = DrawingOptions & {
   /** The row's key, which finds it again in a later draw; null for a row that has none. */
   rowKey?: (rowId: string) => string | null;
   session?: never;
+  source?: never;
 };
 
 type TableOptions = ViewTableOptions | (DrawingOptions & {
   /** Where the view state lives, so it outlasts this drawing; without it the table keeps its own. */
   session?: TableSession<DocumentFragment>;
+  /** What the rows were made from. */
+  source?: TableDraw['source'];
   presentation?: never;
   rowKey?: never;
 });
@@ -177,10 +181,10 @@ function textsOf(draw: TableDraw): string[][] {
 export function drawTable(
   columns: readonly Column[],
   rows: readonly TableRow[],
-  { onOpen, nowMs, keys, session, presentation, rowKey, memory: given, status }: TableOptions,
+  { onOpen, nowMs, keys, session, presentation, rowKey, memory: given, status, source }: TableOptions,
 ): LiveTable {
   let memory = given;
-  let draw: TableDraw = { columns, rows, keys, nowMs, ...(memory === undefined ? {} : { memory }) };
+  let draw: TableDraw = { columns, rows, keys, nowMs, ...(memory === undefined ? {} : { memory }), ...(source === undefined ? {} : { source }) };
   let texts = textsOf(draw);
   // The table starts from what its panel kept of the last draw: `layout` prunes it to these columns.
   const kept = memory?.read();
@@ -227,6 +231,7 @@ export function drawTable(
   grid.append(head, body);
   scroller.append(grid);
   root.append(toolbar, scroller, empty);
+  if (source !== undefined) registerPlainRecords(root, () => draw.source === undefined ? null : { ...draw.source, keys: draw.keys });
 
   let sort: TableSort | null = kept?.sort ?? null;
   if (kept !== undefined) filter.value = kept.query;
@@ -836,6 +841,7 @@ export function drawTable(
     const rowIndex = String(position + 2);
     if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
     if (node.dataset.position !== String(position)) node.dataset.position = String(position);
+    if (draw.source !== undefined) node.dataset.viewAt = `/${index}`;
     // A fresh row's tabIndex already reads -1, but it needs the attribute to take focus.
     const tabIndex = position === active ? '0' : '-1';
     if (node.getAttribute('tabindex') !== tabIndex) node.setAttribute('tabindex', tabIndex);

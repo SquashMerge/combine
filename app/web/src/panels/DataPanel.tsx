@@ -16,6 +16,7 @@ import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession, type TableToolbarSlot } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
+import { adoptInPlace, disposeInPlace } from '../renderers/inPlace';
 import { fillsPanel } from '../renderers/view/diffList';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
 import type { DiffComments } from '../renderers/view/diffComments';
@@ -44,10 +45,12 @@ import {
 import { PENDING_COPY, RETRYING_COPY, dataView, drawnIsOffered, shownError } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { TableStatusHost, type ToolbarStatus } from './tableStatus';
+import { attachRenderedLinks } from './renderedLinks';
 import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
 import { forgetPanelView, PanelSites } from './panelViewMemory';
 import { INERT_OPEN_URL } from './ViewPanel';
+import { RecordSheet } from './RecordSheet';
 import './dataPanel.css';
 
 export type DrawRecords = (
@@ -332,6 +335,7 @@ function DataPanelInstance({
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
+  const section = useRef<HTMLElement>(null);
   const sessionProps = useRef({ session, connected, viewSelection, relatedDetail, onViewStateChange });
   const viewState = useRef(new Map<string, string>());
   const scopedPull = useRef<{ token: number; scope: DrawScope } | null>(null);
@@ -410,7 +414,7 @@ function DataPanelInstance({
      */
     function replaceContent(fragment: DocumentFragment): void {
       const root = content.current;
-      if (root === null) return;
+      if (root === null || adoptInPlace(root, fragment)) return;
       const active = document.activeElement;
       const focusId = active !== null && root.contains(active) ? active.getAttribute('data-focus-id') : null;
       const scrolls = new Map<string, { top: number; left: number }>();
@@ -418,6 +422,7 @@ function DataPanelInstance({
         const id = node.getAttribute('data-scroll-id');
         if (id !== null) scrolls.set(id, { top: node.scrollTop, left: node.scrollLeft });
       }
+      disposeInPlace(root);
       root.replaceChildren(fragment);
       for (const node of root.querySelectorAll<HTMLElement>('[data-scroll-id]')) {
         const kept = scrolls.get(node.getAttribute('data-scroll-id') ?? '');
@@ -579,8 +584,11 @@ function DataPanelInstance({
           void drawn.then((outcome) => {
             if (current.current.plugin.rendering?.token !== effect.token &&
                 current.current.view.rendering?.token !== effect.token) {
-              // Superseded: never shown, so its table and toolbar slot go now.
-              if (outcome.ok) tables.current?.discard(outcome.fragment);
+              // Superseded: never shown, so its table, toolbar slot and drawing go now.
+              if (outcome.ok) {
+                tables.current?.discard(outcome.fragment);
+                disposeInPlace(outcome.fragment);
+              }
               return;
             }
             const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
@@ -621,12 +629,14 @@ function DataPanelInstance({
         case 'clear':
           logPause.current?.clear();
           tables.current?.clear();
+          disposeInPlace(content.current);
           content.current?.replaceChildren();
           return;
         case 'show': {
           if (effect.fragment === null) {
             logPause.current?.clear();
             tables.current?.clear();
+            disposeInPlace(content.current);
             content.current?.replaceChildren();
             return;
           }
@@ -691,6 +701,9 @@ function DataPanelInstance({
   useLayoutEffect(() => {
     if (emitProblem !== null && !emitProblem.isLive()) setEmitProblem(null);
   }, [emitProblem, state, port, nativeSession, pageAttempts]);
+
+  // The addresses in labelled values. A table opens its own.
+  useEffect(() => content.current === null ? undefined : attachRenderedLinks(content.current, openUrlPort ?? INERT_OPEN_URL), [openUrlPort]);
 
   useEffect(() => {
     if (storedTable !== undefined) tables.current?.seed(storedTable);
@@ -815,6 +828,7 @@ function DataPanelInstance({
       privateDraw.current?.abort();
       // Clearing closes an open Columns popover, which keeps a column name being typed; the flush saves it.
       tables.current?.clear();
+      disposeInPlace(content.current);
       flushSave.current();
     },
     [dispatch],
@@ -1190,8 +1204,17 @@ function DataPanelInstance({
   }
   const lines = view.content && emitProblem?.isLive() === true
     ? [...view.lines, { text: `Couldn't emit the event: ${emitProblem.message}`, alert: true }] : view.lines;
+  const sheetRecords = pages?.records ?? shown?.content.result.records;
+  const sheetKeys = pages?.keys;
+  const sheetType = shown?.content.descriptor.recordType;
+  const inSheet = useMemo(
+    () => sheetRecords === undefined || sheetType === undefined || !view.content ? null
+      : { recordType: sheetType, records: sheetRecords, keys: sheetKeys },
+    [sheetRecords, sheetKeys, sheetType, view.content],
+  );
   return (
-    <section className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}
+    <>
+    <section ref={section} className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}
       data-fill={view.content && shown != null && fillsPanel(shown.kind.definition.view) ? 'true' : undefined}>
       {changesBar && (
         <ChangesBar
@@ -1310,5 +1333,7 @@ function DataPanelInstance({
         data-greyed={shown == null && view.greyed ? 'true' : undefined}
       />
     </section>
+    <RecordSheet panel={section} view={inSheet} plain={shown == null && view.content ? content : null} nowMs={nowMs} openUrlPort={openUrlPort ?? INERT_OPEN_URL} />
+    </>
   );
 }

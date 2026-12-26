@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 
 use combined::core::{
     check_result, empty_with_errors_summary, finish_run, finish_scheduled_run, format_rfc3339_ms,
-    kind_descriptor, parse_kind, ColumnSpec, Descriptor, DescriptorSpec, InvalidOutput,
-    KindRegistry, Paging, PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunDescriptor,
-    RunReport, ValidResult, FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX, RECORD_MAX_BYTES,
-    RESULT_MAX_BYTES,
+    kind_descriptor, parse_kind, result_problem, ColumnSpec, Descriptor, DescriptorSpec,
+    InvalidOutput, KindRegistry, Paging, PagingMode, RecordType, RecordTypeRegistry, ResultOutcome,
+    RunDescriptor, RunReport, ValidResult, FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX,
+    RECORD_MAX_BYTES, RESULT_MAX_BYTES,
 };
 use combined::model::KindId;
 use combined::ports::{
@@ -350,6 +350,198 @@ fn a_valid_record_of_each_type_passes() {
         );
     }
     assert!(records(&plain("combine/diff@1"), vec![diff("src/lib.rs")]).is_ok());
+}
+
+fn field(value: Value) -> Value {
+    json!({"label": "L", "value": value})
+}
+
+fn object(fields: Vec<Value>) -> Value {
+    json!({ "fields": fields })
+}
+
+/// `inner` inside `levels` lists.
+fn nested(levels: usize, inner: Value) -> Value {
+    (0..levels).fold(inner, |value, _| json!([value]))
+}
+
+#[test]
+fn an_object_takes_any_value_and_repeats_labels() {
+    let descriptor = plain("combine/object@1");
+    let all = vec![
+        json!({"title": "", "fields": [field(Value::Null), field(json!(false)), field(json!(1.5))]}),
+        object(vec![field(json!("")), field(json!([])), field(json!({}))]),
+        object(vec![field(json!({"a/b": [{"c": "d\ne"}]}))]),
+    ];
+    assert_eq!(
+        records(&descriptor, all.clone()).expect("valid").records,
+        all
+    );
+    assert!(check(&descriptor, "[]").expect("valid").records.is_empty());
+}
+
+#[test]
+fn each_object_limit_holds_at_it_and_refuses_one_past() {
+    let descriptor = plain("combine/object@1");
+    let titled = |title: Value| json!({"title": title, "fields": [field(json!(1))]});
+    let labelled = |label: Value| object(vec![json!({"label": label, "value": 1})]);
+    let record_of = |bytes: usize| {
+        let texts = |last: usize| {
+            object(vec![
+                field(json!("x".repeat(4_096))),
+                field(json!("y".repeat(last))),
+            ])
+        };
+        let empty = texts(0).to_string().len();
+        texts(bytes - empty)
+    };
+    assert_eq!(record_of(8_192).to_string().len(), 8_192);
+    let map_of = |text: String| object(vec![field(json!({"a/b": [text]}))]);
+    let cases: Vec<(Value, Value, &str, &str)> = vec![
+        (
+            titled(json!("t".repeat(512))),
+            titled(json!("t".repeat(513))),
+            "/title",
+            "is 513 bytes of JSON text; the limit is 512",
+        ),
+        (
+            object(vec![field(json!(1))]),
+            object(vec![]),
+            "/fields",
+            "holds 0 entries; the least is 1",
+        ),
+        (
+            object(vec![json!({"label": "L", "value": 1}); 256]),
+            object(vec![json!({"label": "L", "value": 1}); 257]),
+            "/fields",
+            "holds 257 entries; the limit is 256",
+        ),
+        (
+            labelled(json!("l")),
+            labelled(json!("")),
+            "/fields/0/label",
+            "is 0 bytes of JSON text; the least is 1",
+        ),
+        (
+            labelled(json!("é".repeat(128))),
+            labelled(json!("l".repeat(257))),
+            "/fields/0/label",
+            "is 257 bytes of JSON text; the limit is 256",
+        ),
+        (
+            labelled(json!("a b")),
+            labelled(json!("a\nb")),
+            "/fields/0/label",
+            r"doesn't match the pattern ^[^\r\n]*$",
+        ),
+        (
+            object(vec![field(json!(1)), field(nested(8, json!("x")))]),
+            object(vec![field(json!(1)), field(nested(9, json!("x")))]),
+            "/fields/1/value",
+            "nests deeper than 8 levels",
+        ),
+        (
+            object(vec![field(nested(7, json!({"a": 1})))]),
+            object(vec![field(nested(8, json!({"a": 1})))]),
+            "/fields/0/value",
+            "nests deeper than 8 levels",
+        ),
+        (
+            object(vec![field(json!("x".repeat(4_096)))]),
+            object(vec![field(json!("x".repeat(4_097)))]),
+            "/fields/0/value",
+            "is 4097 bytes of JSON text; the limit is 4096",
+        ),
+        (
+            map_of("x".repeat(4_096)),
+            map_of("x".repeat(4_097)),
+            "/fields/0/value/a~1b/0",
+            "is 4097 bytes of JSON text; the limit is 4096",
+        ),
+        (
+            object(vec![field(json!({"n".repeat(4_096): 1}))]),
+            object(vec![field(json!([{"n".repeat(4_097): 1}]))]),
+            "/fields/0/value/0",
+            "holds a name of 4097 bytes of JSON text; the limit is 4096",
+        ),
+    ];
+    // `ctx.check` says before the run ends what the run would.
+    let asked = |records: Vec<Value>| {
+        result_problem(
+            registry().schema(RecordType::Object),
+            "combine/object@1",
+            &json!({"type": "combine/object@1", "records": records}).to_string(),
+        )
+    };
+    for (at_limit, past, pointer, message) in cases {
+        assert_eq!(asked(vec![at_limit.clone()]), None, "{message}");
+        let problem = asked(vec![labelled(json!("ok")), past.clone()]).expect("a problem");
+        assert!(
+            problem.starts_with(&format!("/records/1{pointer}: ")) && problem.ends_with(message),
+            "{problem}"
+        );
+        records(&descriptor, vec![at_limit])
+            .unwrap_or_else(|error| panic!("{pointer}: {message}: {error:?}"));
+        let refused = refusal(records(&descriptor, vec![labelled(json!("ok")), past]));
+        assert_eq!(refused.index, Some(1), "{message}");
+        assert_eq!(refused.pointer, pointer, "{message}");
+        assert_eq!(
+            refused.summary,
+            format!("record 1: the value at the pointer {message}")
+        );
+    }
+
+    for past in [vec![record_of(8_193)], vec![labelled(json!("a")); 101]] {
+        let summary = refusal(records(&descriptor, past.clone())).summary;
+        let problem = asked(past).expect("a problem");
+        assert!(problem.ends_with(&summary), "{problem}");
+    }
+    assert!(records(&descriptor, vec![record_of(8_192)]).is_ok());
+    let refused = refusal(records(&descriptor, vec![record_of(8_193)]));
+    assert_eq!((refused.index, refused.pointer.as_str()), (Some(0), ""));
+    assert_eq!(
+        refused.summary,
+        "record 0 is 8193 bytes of JSON; a record holds at most 8192"
+    );
+
+    assert!(records(&descriptor, vec![labelled(json!("a")); 100]).is_ok());
+    let refused = refusal(records(&descriptor, vec![labelled(json!("a")); 101]));
+    assert_eq!(
+        (refused.index, refused.pointer.as_str()),
+        (None, "/records")
+    );
+    assert_eq!(
+        refused.summary,
+        "the value at the pointer holds 101 records; an object result holds at most 100"
+    );
+}
+
+#[test]
+fn an_object_has_no_ref_url_or_ext() {
+    let descriptor = with_plugin("combine/object@1");
+    for (key, value) in [
+        ("ref", reference()),
+        ("url", json!("https://example.com")),
+        ("ext", json!({"jira": {}})),
+    ] {
+        let record = with(object(vec![field(json!(1))]), key, value.clone());
+        let refused = refusal(records(&descriptor, vec![record]));
+        assert_eq!(refused.pointer, format!("/{key}"));
+        assert_eq!(
+            refused.summary,
+            "record 0: the value at the pointer isn't an allowed field"
+        );
+        let inner = object(vec![with(field(json!(1)), key, value)]);
+        assert_eq!(
+            refusal(records(&descriptor, vec![inner])).pointer,
+            format!("/fields/0/{key}")
+        );
+    }
+    let missing = refusal(records(
+        &descriptor,
+        vec![object(vec![json!({"label": "L"})])],
+    ));
+    assert_eq!(missing.pointer, "/fields/0/value");
 }
 
 #[test]

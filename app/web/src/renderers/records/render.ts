@@ -18,6 +18,7 @@ import { drawChart } from './chart';
 import { drawLog } from './log';
 import { drawTable } from './table';
 import type { LiveTable, ViewTableOptions } from './table';
+import { drawObjects } from './objects';
 import './records.css';
 
 interface RecordsOptions {
@@ -68,6 +69,7 @@ export async function renderRecords(
           onOpen: options.onOpen,
           nowMs: options.nowMs,
           keys: rowIdentities(result.records, rows),
+          source: { recordType: descriptor.recordType, records: result.records },
           session: options.table,
           ...(options.memory === undefined ? {} : { memory: options.memory }),
           ...(options.status === undefined ? {} : { status: options.status }),
@@ -75,10 +77,13 @@ export async function renderRecords(
         break;
       }
       case 'log':
-        content = drawLog(result.records, options.logPause, result.envelopeBytes);
+        content = drawLog(result.records, options.logPause, result.envelopeBytes, descriptor.recordType);
         break;
       case 'chart':
         content = drawChart(descriptor.xAxis, result.records);
+        break;
+      case 'object':
+        content = drawObjects(result.records, options.nowMs);
         break;
       case null:
         return failure(`Records of type ${displayCell(descriptor.recordType)} can't be drawn.`);

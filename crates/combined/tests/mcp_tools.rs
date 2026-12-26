@@ -299,6 +299,7 @@ fn assert_caps(text: &str) {
         "1,000 records",
         "1,000 points",
         "across all",
+        "100 records",
     ] {
         assert!(
             text.to_lowercase().contains(&phrase.to_lowercase()),
@@ -346,6 +347,7 @@ fn create_panel_states_the_records_form(era: Era) {
         ] {
             assert!(text.contains(ty), "{ty}");
         }
+        assert!(text.contains("labelled fields"));
     }
     assert_eq!(
         properties["renderer"]["enum"],
@@ -413,6 +415,59 @@ fn create_panel_applies_static_detail_count_and_error_policy(era: Era) {
 }
 
 both_eras!(create_panel_applies_static_detail_count_and_error_policy);
+
+fn create_panel_takes_objects_and_update_panel_their_title(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let result = json!({"type": "combine/object@1", "records": [
+        {"title": "Deployment", "fields": [
+            {"label": "Version", "value": "1.4.2"},
+            {"label": "Hosts", "value": [{"name": "a", "healthy": true}, null]},
+        ]},
+        {"fields": [{"label": "2024", "value": 7}]},
+    ]});
+    let args = |id: &str, result: &Value| json!({"id": id, "renderer": "records", "title": "Facts", "records": result});
+    let created = wire.tool("create_panel", args("facts", &result));
+    assert!(!created.is_error, "{created:?}");
+    let updated = wire.tool("update_panel", json!({"panel": "facts", "title": "Now"}));
+    assert!(!updated.is_error, "{updated:?}");
+    let (view, source) = rig.get("facts").unwrap();
+    assert_eq!(view.file.title.as_deref(), Some("Now"));
+    let reply = panel_reply(RequestId(1), &view, &source).unwrap();
+    let descriptor = reply.descriptor.unwrap();
+    assert_eq!(descriptor.record_type, "combine/object@1");
+    assert!(descriptor.columns.is_none() && descriptor.x_axis.is_none());
+    assert_eq!(
+        serde_json::from_str::<Value>(reply.result.unwrap().as_str()).unwrap(),
+        result
+    );
+
+    let mut bad = result.clone();
+    bad["records"][1]["fields"][0]["label"] = json!("");
+    let refused = wire.tool("create_panel", args("bad", &bad));
+    assert_eq!(refused.code(), "invalid_field");
+    assert_eq!(refused.body["error"]["field"], "records");
+    let message = refused.body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("record 1") && message.contains("/fields/0/label"),
+        "{message}"
+    );
+    for (field, value) in [
+        (
+            "columns",
+            json!([{"id": "a", "label": "A", "type": "text"}]),
+        ),
+        ("x_axis", json!("time")),
+    ] {
+        let mut args = args("bad", &result);
+        args[field] = value;
+        let refused = wire.tool("create_panel", args);
+        assert_eq!(refused.code(), "invalid_field", "{field}");
+        assert_eq!(refused.body["error"]["field"], field);
+    }
+    assert_eq!(rig.list_ids().len(), 1);
+}
+
+both_eras!(create_panel_takes_objects_and_update_panel_their_title);
 
 // AC13
 

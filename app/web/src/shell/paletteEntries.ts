@@ -3,6 +3,7 @@ import type { HostView, HostsSnapshot, SessionView, SpaceView } from '../model/h
 import type { HostId, TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
 import type { ClosedPanel, PanelSummary } from '../model/panels';
+import { viewKind } from '../model/records';
 import {
   type ActionSession,
   type SubscriptionTarget,
@@ -23,6 +24,7 @@ export type PaletteAction =
   | { kind: 'show-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'close-panel'; space: SpaceKey; panel: string }
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
+  | { kind: 'show-fields'; space: SpaceKey; panel: string }
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
   | { kind: 'show-tracker'; space: SpaceKey; tile: string }
@@ -56,6 +58,8 @@ export interface PaletteHandlers {
   onShowPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onClosePanel?: (space: SpaceKey, panel: string, opener: CloseOpener) => void;
   onPinPanel?: (space: SpaceKey, panel: string) => void;
+  /** Shows all fields of the panel's active record. */
+  onShowFields?: (space: SpaceKey, panel: string) => void;
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
   onShowTracker?: (space: SpaceKey, tile: string) => void;
@@ -145,6 +149,18 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
         label: 'Pin panel',
         ...detail,
         action: { kind: 'pin-panel', space, panel: focused.panel },
+      });
+    }
+    const result = summary?.plugin?.announcement;
+    // A static panel's list entry doesn't say what it draws. A kind's View draws rows of any type.
+    if (summary?.renderer === 'records' && (summary.plugin == null
+      || (result != null && result.records > 0 && (summary.plugin.kind !== null || !['chart', 'object'].includes(viewKind(result.recordType) ?? ''))))) {
+      entries.push({
+        id: `show-fields:${key}:${focused.panel}`,
+        group: GROUP_PANEL_ACTION,
+        label: 'Show all fields',
+        ...detail,
+        action: { kind: 'show-fields', space, panel: focused.panel },
       });
     }
   }
@@ -446,6 +462,9 @@ export function runPaletteAction(
       return;
     case 'pin-panel':
       handlers.onPinPanel?.(action.space, action.panel);
+      return;
+    case 'show-fields':
+      handlers.onShowFields?.(action.space, action.panel);
       return;
     case 'reopen-panel':
       handlers.onReopenPanel?.(action.space, action.panel, action.tile);

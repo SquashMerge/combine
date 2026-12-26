@@ -3,6 +3,7 @@ import { LogPause } from '../../model/logPause';
 import { BARE_ENVELOPE_BYTES, LogRetention, recordBytes } from '../../model/logRetention';
 import type { JsonObject } from '../../model/records';
 import { el, stateNode } from './dom';
+import { registerPlainRecords } from '../plainRecords';
 
 /** Within this many pixels of the end, the log is following its tail. */
 const TAIL_SLACK = 4;
@@ -12,10 +13,13 @@ function pausedLabel(newLines: number): string {
   return newLines > 0 ? `Paused · ${newLines} new · Resume` : 'Paused · Resume';
 }
 
+const recordOfLine = new WeakMap<Element, JsonObject>();
+
 /** One row of a log. */
 export function lineRow(record: JsonObject): HTMLElement {
   const line = logLine(record);
   const row = el('div', 'records-log-line');
+  recordOfLine.set(row, record);
   const time = el('span', 'records-log-time', line.time);
   time.title = line.title;
   row.append(time);
@@ -39,12 +43,15 @@ export function drawLog(
   records: readonly JsonObject[],
   panelPause?: LogPause<DocumentFragment>,
   envelope: number = BARE_ENVELOPE_BYTES,
+  recordType = 'combine/log@1',
 ): HTMLElement {
   const pause = panelPause ?? new LogPause<DocumentFragment>();
   const root = el('div', 'records-log');
   const toolbar = el('div', 'records-toolbar');
   const toggle = el('button', 'records-log-pause', PAUSE_LABEL);
   toggle.type = 'button';
+  // One text node for good: a press on a button whose text node is replaced before the release is no click.
+  const label = toggle.firstChild as Text;
   toggle.dataset.focusId = 'log-toggle';
   toggle.setAttribute('aria-label', 'Pause log');
   const dropped = el('span', 'records-log-dropped');
@@ -69,9 +76,16 @@ export function drawLog(
   // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
   // like a scroll away. `userScrolling` is set by input on the scroller and cleared by our jumps.
   let userScrolling = false;
+  /** Where the log scrolled itself last, until the event for it comes: that is after a press on Pause, or another line that needed no scroll. */
+  let ownTop: number | null = null;
+  const scrollItself = (top: number): void => {
+    const before = scroller.scrollTop;
+    scroller.scrollTop = top;
+    if (scroller.scrollTop !== before) ownTop = scroller.scrollTop;
+  };
   const toEnd = (): void => {
     userScrolling = false;
-    scroller.scrollTop = scroller.scrollHeight;
+    scrollItself(scroller.scrollHeight);
   };
   for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
     scroller.addEventListener(type, () => {
@@ -83,14 +97,14 @@ export function drawLog(
       showDropped();
       if (pause.isPaused) {
         const count = pause.newLines;
-        toggle.textContent = pausedLabel(count);
+        label.data = pausedLabel(count);
         toggle.setAttribute(
           'aria-label',
           count > 0 ? `Resume log, ${count} new ${count === 1 ? 'line' : 'lines'}` : 'Resume log',
         );
         toggle.dataset.paused = 'true';
       } else {
-        toggle.textContent = PAUSE_LABEL;
+        label.data = PAUSE_LABEL;
         toggle.setAttribute('aria-label', 'Pause log');
         delete toggle.dataset.paused;
         toEnd();
@@ -130,10 +144,13 @@ export function drawLog(
     const distance = scroller.scrollHeight - scroller.clientHeight - top;
     const movedDown = top > lastTop;
     lastTop = top;
+    // Scrolled there by the log, to its tail or to show a line, the end isn't the user's way back to the tail.
+    const own = top === ownTop;
+    ownTop = null;
     if (distance > TAIL_SLACK) {
       if (userScrolling) pause.pause();
       else if (!pause.isPaused) toEnd();
-    } else if (movedDown) pause.resume();
+    } else if (movedDown && !own) pause.resume();
   });
   toggle.addEventListener('click', () => {
     if (pause.isPaused) pause.resume();
@@ -153,5 +170,29 @@ export function drawLog(
   }
 
   root.append(toolbar, scroller);
+  registerPlainRecords(root, () => ({
+    recordType,
+    records: [...scroller.children].map((line) => recordOfLine.get(line)!),
+    log: {
+      pause: () => pause.pause(),
+      newest() {
+        const { bottom } = scroller.getBoundingClientRect();
+        for (let at = scroller.childElementCount - 1; at >= 0; at -= 1) {
+          if (scroller.children[at]!.getBoundingClientRect().top < bottom) return at;
+        }
+        return -1;
+      },
+      mark(index, reveal) {
+        for (const line of scroller.querySelectorAll('[aria-current]')) line.removeAttribute('aria-current');
+        const line = index === null ? undefined : scroller.children[index];
+        if (line === undefined) return;
+        line.setAttribute('aria-current', 'true');
+        if (!reveal) return;
+        const [view, box] = [scroller.getBoundingClientRect(), line.getBoundingClientRect()];
+        const by = box.top < view.top ? box.top - view.top : Math.max(0, box.bottom - view.bottom);
+        scrollItself(scroller.scrollTop + by);
+      },
+    },
+  }));
   return root;
 }

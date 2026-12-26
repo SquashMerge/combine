@@ -405,6 +405,7 @@ fn record_names_a_registry_type_or_is_an_object_rooted_schema() {
         "combine/issue_detail@1",
         "combine/pull_request_detail@1",
         "combine/diff@1",
+        "combine/object@1",
     ] {
         let kind = parse(&with("record", json!(name))).expect("parses");
         assert_eq!(kind.record_type_name(), name);

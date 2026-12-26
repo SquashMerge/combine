@@ -298,7 +298,7 @@ fn argument_refusals_use_fixed_texts(era: Era) {
         (
             r#"{"source":"x","type":"combine/nope@1"}"#.to_owned(),
             "invalid_arguments",
-            "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1 and combine/diff@1".to_owned(),
+            "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1 and combine/object@1".to_owned(),
         ),
         (
             r#"{"source":"x","type":"combine/row@1"}"#.to_owned(),
@@ -360,6 +360,7 @@ fn argument_refusals_use_fixed_texts(era: Era) {
         "combine/issue_detail@1",
         "combine/pull_request_detail@1",
         "combine/diff@1",
+        "combine/object@1",
     ]
     .map(|ty| {
         (

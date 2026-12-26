@@ -31,7 +31,7 @@ interface Mounted {
 /**
  * Puts `node` in the table root under its opener, clamped to the root's width, and dismisses it on
  * a pointer press outside it and its opener, on focus leaving for another element, and on Escape.
- * Escape is only swallowed when the focus is inside.
+ * Escape is swallowed when the focus is inside, in the rest of the table, or on what the table is in with this on top.
  */
 function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): Mounted {
   let opener = first;
@@ -59,10 +59,21 @@ function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): M
     event.stopPropagation();
     onDismiss(true);
   };
+  const onLooseKey = (event: KeyboardEvent): void => {
+    const target = event.target as Node;
+    if (event.key !== 'Escape' || composing(event) || node.contains(target)) return;
+    // A click on the opener can leave the focus on the page, or on what the table is in.
+    const around = target.contains(node) && [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].at(-1) === node;
+    if (!around && !root.contains(target)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    onDismiss(false);
+  };
   const onFocusOut = (event: FocusEvent): void => {
     if (!quiet && outside(event.relatedTarget)) onDismiss(false);
   };
   document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('keydown', onLooseKey, true);
   node.addEventListener('keydown', onNodeKey);
   node.addEventListener('focusout', onFocusOut);
 
@@ -81,6 +92,7 @@ function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): M
     },
     dispose() {
       document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onLooseKey, true);
       node.remove();
     },
   };

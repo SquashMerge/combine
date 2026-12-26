@@ -98,7 +98,7 @@ export function CommentStrip({ offer, at, hidden = false, next }: StripProps) {
   const says = count > 0 || said !== null || out;
   const full = popup || expanded;
   return (
-    <section ref={root} className="detail-comments" data-testid="detail-comments" aria-label={`Comments on ${at.subject.label || 'the diff'}`}
+    <section ref={root} className="detail-comments" data-testid="detail-comments" data-own-keys={box === null ? undefined : 'inside'} aria-label={`Comments on ${at.subject.label || 'the diff'}`}
       hidden={hidden || (!says && box === null)}
       onKeyDown={(event) => {
         // In the popup the dialog's own Escape does this, wherever the focus is.
@@ -216,7 +216,7 @@ export function CloseQuestion({ count, unsure, onKeep, onDiscard }: {
   const keep = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => keep.current?.focus(), []);
   return (
-    <div className="detail-comments request-line request-line-wraps" role="group" aria-label="Close with unsent comments?" data-testid="detail-close-question">
+    <div className="detail-comments request-line request-line-wraps" role="group" aria-label="Close with unsent comments?" data-testid="detail-close-question" data-own-keys="all">
       <span className="request-summary" role="status">
         {`${standing(count, unsure)} Closing discards ${count === 1 ? 'it' : 'them'}.`}
       </span>

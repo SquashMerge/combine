@@ -269,6 +269,8 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       visibleRows.delete(id);
     }
     function bindRow(id: string, element: HTMLElement, shownAt: readonly number[]) {
+      // As on a list's rows: which record this is, for what is told of it outside the View.
+      element.dataset.viewAt = id;
       if (committed === null || visibility === undefined) return;
       const row = committed.projection.rows.get(id);
       if (row === undefined) return;

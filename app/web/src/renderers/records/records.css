@@ -356,6 +356,11 @@
   align-items: baseline;
 }
 
+/* The line whose fields are shown beside the log. */
+.records-log-line[aria-current] {
+  background: var(--selection);
+}
+
 .records-log-time {
   flex: none;
   color: var(--text-muted);
@@ -456,4 +461,25 @@
 
 .records-series-5 {
   --series: var(--series-5);
+}
+
+.records-objects {
+  padding: 8px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 18px;
+  overflow: auto;
+}
+
+.records-object + .records-object {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--control-border);
+}
+
+.records-object > h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
 }

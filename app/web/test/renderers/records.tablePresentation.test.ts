@@ -119,7 +119,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     </div>
     </div>
     <div class="records-body" style="height: 56px;">
-    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
+    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" data-view-at="/0" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Beta &amp; Co.</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Open">
@@ -132,7 +132,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     </div>
     <div class="records-cell records-cell-time" role="gridcell" title="2026-12-01T11:59:30Z">just now</div>
     </div>
-    <div class="records-row" role="row" aria-rowindex="3" data-position="1" tabindex="-1" style="top: 28px;">
+    <div class="records-row" role="row" aria-rowindex="3" data-position="1" data-view-at="/1" tabindex="-1" style="top: 28px;">
     <div class="records-cell records-cell-text" role="gridcell">Alpha</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Done">
@@ -162,7 +162,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
       true,
       "3",
       "<div class="records-body" style="height: 56px;">
-    <div class="records-row" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
+    <div class="records-row" role="row" aria-rowindex="2" data-position="0" data-view-at="/1" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Alpha</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Done">
@@ -175,7 +175,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     </div>
     <div class="records-cell records-cell-time" role="gridcell" title="2026-12-01T11:58:00Z">2 min ago</div>
     </div>
-    <div class="records-row records-row-link" role="row" aria-rowindex="3" data-position="1" tabindex="-1" style="top: 28px;">
+    <div class="records-row records-row-link" role="row" aria-rowindex="3" data-position="1" data-view-at="/0" tabindex="-1" style="top: 28px;">
     <div class="records-cell records-cell-text" role="gridcell">Beta &amp; Co.</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Open">
@@ -200,7 +200,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
       false,
       "2",
       "<div class="records-body" style="height: 28px;">
-    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
+    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" data-view-at="/0" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Beta &amp; Co.</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Open">
@@ -230,7 +230,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
       false,
       "2",
       "<div class="records-body" style="height: 28px;">
-    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
+    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" data-view-at="/1" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Beta updated</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Done">

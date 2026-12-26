@@ -53,7 +53,7 @@ static PANELS: [SkillFile; 1] = [SkillFile {
     text: include_str!("skills/panels/SKILL.md"),
 }];
 
-static LOADERS: [SkillFile; 11] = [
+static LOADERS: [SkillFile; 12] = [
     SkillFile {
         path: "SKILL.md",
         mime_type: MARKDOWN,
@@ -77,6 +77,7 @@ static LOADERS: [SkillFile; 11] = [
         RecordType::PullRequestDetail.schema_text(),
     ),
     schema_file("references/diff.json", RecordType::Diff.schema_text()),
+    schema_file("references/object.json", RecordType::Object.schema_text()),
     schema_file(
         "references/envelope.json",
         RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT,
@@ -107,7 +108,7 @@ static SKILLS: [Skill; 4] = [
     Skill {
         path: "combine/panels",
         name: "panels",
-        description: "Show Mermaid diagrams and Markdown notes as Combine panels next to this terminal, fix a failed diagram with update_panel until it is validated, and show supported records as a table, log or chart in a window over the app. Detail and diff types have no default records view. Use it to draw a diagram, keep a note beside the code, show data, repair, place or remove a panel, or answer a prompt that starts with [combine request], which is the user asking about a panel. Also use it to register something the user has to do in the Combine Tracker, or when a prompt starts with start item.",
+        description: "Show Mermaid diagrams and Markdown notes as Combine panels next to this terminal, fix a failed diagram with update_panel until it is validated, and show supported records as a table, log, chart or labelled fields in a window over the app. Detail and diff types have no default records view. Use it to draw a diagram, keep a note beside the code, show data, repair, place or remove a panel, or answer a prompt that starts with [combine request], which is the user asking about a panel. Also use it to register something the user has to do in the Combine Tracker, or when a prompt starts with start item.",
         files: &PANELS,
     },
     Skill {

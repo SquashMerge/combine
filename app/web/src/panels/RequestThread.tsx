@@ -1062,6 +1062,7 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     <section
       ref={section}
       className="request-thread"
+      data-own-keys={open ? 'inside' : undefined}
       data-testid="request-thread"
       aria-label={`Requests on ${title}`}
       onKeyDown={onKeyDown}
