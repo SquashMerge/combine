@@ -119,6 +119,8 @@ impl SourceBroker {
                 limits,
                 state: Mutex::new(State::new()),
                 changed: Condvar::new(),
+                #[cfg(feature = "test-support")]
+                hooks: Condvar::new(),
                 mcp_changed: ChangeSignal::new(),
             }),
         }
@@ -137,7 +139,7 @@ impl SourceBroker {
         while state.waiting < count {
             let (guard, result) = self
                 .shared
-                .changed
+                .hooks
                 .wait_timeout(state, HOOK_BOUND)
                 .unwrap_or_else(PoisonError::into_inner);
             state = guard;
@@ -160,7 +162,7 @@ impl SourceBroker {
         while state.rechecked < state.recheck_target {
             let (guard, result) = self
                 .shared
-                .changed
+                .hooks
                 .wait_timeout(state, HOOK_BOUND)
                 .unwrap_or_else(PoisonError::into_inner);
             state = guard;
@@ -785,7 +787,12 @@ struct Shared {
     parts: SourceParts,
     limits: SourceLimits,
     state: Mutex<State>,
+    /// Wakes blocked CLI callers: a permit or an outcome came. A caller never signals it only
+    /// because it waits, or two of them would keep each other awake.
     changed: Condvar,
+    /// Wakes the test hooks that count blocked callers.
+    #[cfg(feature = "test-support")]
+    hooks: Condvar,
     /// Wakes MCP calls waiting on admission, and retirements waiting on an idle label.
     mcp_changed: ChangeSignal,
 }
@@ -918,7 +925,8 @@ impl Shared {
             *seen = Some(state.recheck_epoch);
         }
         state.waiting += 1;
-        self.changed.notify_all();
+        #[cfg(feature = "test-support")]
+        self.hooks.notify_all();
         let wait = Duration::from_millis(deadline.0.saturating_sub(now.0));
         let (mut state, _) = self
             .changed
@@ -929,7 +937,8 @@ impl Shared {
         if seen.is_some_and(|epoch| epoch < state.recheck_epoch) {
             *seen = Some(state.recheck_epoch);
             state.rechecked += 1;
-            self.changed.notify_all();
+            #[cfg(feature = "test-support")]
+            self.hooks.notify_all();
         }
         (state, now)
     }
