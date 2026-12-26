@@ -145,6 +145,30 @@ describe('a postponed item', () => {
     expect(actions.itemCalls.map((call) => call.action)).toEqual([{ type: 'postpone', until_ms: new Date(soon).getTime() }]);
   });
 
+  it('takes Enter in any part of the field itself, once', () => {
+    const { actions } = mount([item(1)]);
+    press(button('Item 1', 'Postpone'));
+    const field = screen.getByLabelText<HTMLInputElement>('Date and time');
+    const soon = fieldTime(clock + 2 * HOUR);
+    fireEvent.change(field, { target: { value: soon } });
+    // `false`: the default is prevented, so no part submits the form a second time.
+    expect(fireEvent.keyDown(field, { key: 'Enter' })).toBe(false);
+    expect(actions.itemCalls.map((call) => call.action)).toEqual([{ type: 'postpone', until_ms: new Date(soon).getTime() }]);
+  });
+
+  it('forgets a press whose time was up before the list came', async () => {
+    const { push } = mount([item(1), item(2)]);
+    press(button('Item 1', 'Postpone'));
+    press(screen.getByRole('button', { name: '1 hour' }), 0);
+    await act(async () => {});
+    pass(2 * HOUR);
+    push([later(1, HOUR), item(2)]);
+    act(() => button('Item 1', 'Postpone').focus());
+    // An agent takes the row away: the focus goes to the header, not on to another item.
+    push([item(2)]);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Tracker/ }));
+  });
+
   it('closes its times with Escape or a second press, the focus back on Postpone', () => {
     const { actions } = mount([item(1)]);
     press(button('Item 1', 'Postpone'));

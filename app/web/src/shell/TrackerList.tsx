@@ -104,10 +104,12 @@ const canPostpone = ({ actionsOff, item, until }: TrackerRow): boolean =>
 const stoodOf = ({ item }: TrackerRow): string => JSON.stringify([item.start, item.postponedUntilMs]);
 
 /** Whether the item is where the press that takes its row to another group sends it. */
-const arrived = (item: TrackerRow['item'], act: ActionName, nowMs: number): boolean => {
-  if (act === 'done') return item.status === 'done';
-  if (act === 'reopen') return item.status !== 'done';
-  return isPostponed(item, nowMs) === (act === 'postpone');
+const arrived = (item: TrackerRow['item'], action: ItemAction, nowMs: number): boolean => {
+  if (action.type === 'done') return item.status === 'done';
+  if (action.type === 'reopen') return item.status !== 'done';
+  // By the time itself: one only seconds ahead may be due again before the list comes.
+  if (action.type === 'postpone') return item.postponedUntilMs === action.until_ms;
+  return !isPostponed(item, nowMs);
 };
 
 /** The same set or map if it holds nothing but `keys`. */
@@ -155,7 +157,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
   // The item whose detail the user opened, until it is on the page.
   const opening = useRef<string | null>(null);
   /** The press that is out and takes its row away: with `keyed` the focus moves on to the next one. */
-  const leaving = useRef<{ row: string; act: ActionName; keyed: boolean } | null>(null);
+  const leaving = useRef<{ row: string; action: ItemAction; keyed: boolean } | null>(null);
 
   const shownOpen = (status: GroupKey): boolean => folds.get(status) ?? openAtFirst.has(status);
 
@@ -213,9 +215,9 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
     const at = focus.rows.indexOf(focus.row ?? '');
     // Only the user's own press goes on to the next row's button: a key meant for an item that an
     // agent has just closed must not act on another one.
-    const next = key === null || key.row !== focus.row || key.act !== focus.act ? undefined
+    const next = key === null || key.row !== focus.row || key.action.type !== focus.act ? undefined
       : [...focus.rows.slice(at + 1), ...focus.rows.slice(0, at).reverse()]
-          .map((place) => rows.find((row) => row.dataset['place'] === place)?.querySelector<HTMLElement>(`[data-act="${key.act}"]`))
+          .map((place) => rows.find((row) => row.dataset['place'] === place)?.querySelector<HTMLElement>(`[data-act="${key.action.type}"]`))
           .find((button) => button);
     (next ?? header.current)?.focus();
   };
@@ -232,7 +234,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
       taken.current = { at: performance.now(), ...position.current };
     }
     const item = sent === null ? undefined : items.get(sent.row);
-    if (sent !== null && (item === undefined || arrived(item, sent.act, clock()))) leaving.current = null;
+    if (sent !== null && (item === undefined || arrived(item, sent.action, clock()))) leaving.current = null;
     const own = growing.current;
     growing.current = null;
     const grows = own !== null && heightOf(element, own) !== before.growing;
@@ -332,7 +334,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
     if (row.session === null) return;
     growing.current = row.key;
     const moves = action.type !== 'start' && action.type !== 'drop_start';
-    leaving.current = moves ? { row: row.key, act: action.type, keyed } : null;
+    leaving.current = moves ? { row: row.key, action, keyed } : null;
     settle(row, { out: true, error: null });
     calls.current += 1;
     const call = calls.current;
@@ -685,6 +687,12 @@ function Times({ id, title, pressed, now, choosing, onChoosing, onClose, onChoos
           aria-label="Date and time"
           {...fieldRange(now())}
           value={choosing.typed}
+          // WebKit submits nothing for Enter in the AM/PM part: every part's Enter is taken here.
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            if (!event.repeat) own(true);
+          }}
           onChange={(event) => onChoosing({ typed: event.target.value, refused: null })}
         />
         <button type="submit" onClick={(event) => { event.preventDefault(); own(event.detail === 0); }}>Set</button>
