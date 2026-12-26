@@ -9,7 +9,8 @@ import { ThreadStore } from '../../src/shell/usePanelThreads';
 import { putFigure } from '../support/figure';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { LINUX_PLATFORM, setPlatform } from '../support/platform';
-import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
+import { compareWith } from '../support/textChanges';
+import { content, flush, followed, HOST, listed, mountPanel } from '../support/viewPanel';
 
 /** Blocks get their figures by hand here. */
 vi.mock('../../src/panels/noteDiagrams', async (original) => {
@@ -635,4 +636,25 @@ describe('501, 6: a document with Mermaid blocks', () => {
     fireEvent.click(button('Comment'));
     expect(store.entry({ hostId: HOST, path: '/work' }, 'p').comment!.anchor).toMatchObject({ text: 'Load', start: 5, end: 5 });
   });
+});
+
+it('380, 15: finds today’s text alone, across what is gone, and keeps the match when the marks come and go', async () => {
+  const panel = await mount({ 1: doc('one line here', 'a new line here', 'last') });
+  panel.update({ entry: followed('1') });
+  await vi.waitFor(async () => { await flush(); expect(document.querySelector('.combine-markdown')).not.toBeNull(); });
+  press();
+  type('new line');
+  expect([said(), current()]).toEqual(['1 of 1', 'a new line here']);
+  compareWith(panel.port, doc('gone new line', 'one line here', 'a new old line here', 'last'));
+  await vi.waitFor(async () => { await flush(); expect(document.querySelectorAll('.combine-removed')).toHaveLength(2); });
+  expect([said(), marked('combine-find-current').map(String)]).toEqual(['1 of 1', ['new old line']]);
+  type('gone');
+  expect(said()).toBe('No matches');
+  type('line');
+  expect(said()).toBe('1 of 2');
+  key('Enter');
+  expect(marked('combine-find-current')[0]!.startContainer.parentElement!.closest('p')!.textContent).toBe('a new old line here');
+  compareWith(panel.port, null);
+  await flush();
+  expect([said(), current()]).toEqual(['2 of 2', 'a new line here']);
 });

@@ -445,6 +445,127 @@ describe('createTauriPanelPort', () => {
     await expect(fresh).resolves.toEqual({ files: ['b.md'], truncated: true });
   });
 
+  describe('a file at the base', () => {
+    type Result = Record<string, unknown>;
+    const text = (blob: string, part: string, next?: number): Result => ({ type: 'text', blob, part, next });
+    const contract = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
+    ) as Record<'getFileBaseInvoke' | 'getFileBasePartInvoke', { args: Record<string, unknown> }>;
+    const reply = (id: string, result: Result) => emit({ ...fixture.fileBase, request: id, result });
+    const asked = () => invoke.mock.calls.filter(([command]) => command === 'get_file_base').map(([, args]) => args);
+    const never = new AbortController().signal;
+    const at = { path: 'docs/plan.md', base: 'origin/main', commit: '9c'.repeat(20) };
+
+    /** Answers each `get_file_base` with the next of `results`. */
+    function serve(results: Result[]): void {
+      let request = 0;
+      invoke.mockImplementation(async () => {
+        const id = String(++request);
+        const result = results.shift();
+        if (result !== undefined) queueMicrotask(() => reply(id, result));
+        return id;
+      });
+    }
+
+    it('is asked for as the contract says, and is read whole', async () => {
+      const blob = '1f'.repeat(20);
+      serve([{ type: 'same' }, text(blob, '# Plan\n', 1_046_000), text(blob, 'more')]);
+      const port = createTauriPanelPort();
+      await expect(port.fetchFileBase(host, '/work', 'plan', blob, never)).resolves.toEqual({
+        ...at, version: { type: 'same' },
+      });
+      await expect(port.fetchFileBase(host, '/work', 'plan', null, never)).resolves.toEqual({
+        ...at, version: { type: 'text', blob, text: '# Plan\nmore' },
+      });
+      expect(asked()).toEqual([
+        { ...contract.getFileBaseInvoke.args, hostId: host },
+        { ...contract.getFileBaseInvoke.args, hostId: host, known: null },
+        { ...contract.getFileBasePartInvoke.args, hostId: host },
+      ]);
+    });
+
+    it('starts over when the base moves between two parts', async () => {
+      serve([text('1a', 'old ', 4), text('2b', 'new ', 4), text('2b', 'text')]);
+      const found = await createTauriPanelPort().fetchFileBase(host, '/work', 'plan', '0f', never);
+      expect(found.version).toEqual({ type: 'text', blob: '2b', text: 'new text' });
+      expect(asked().map((args) => (args as { from: unknown }).from)).toEqual([
+        null, { blob: '1a', offset: 4 }, { blob: '2b', offset: 4 },
+      ]);
+      serve([text('1a', 'old ', 4), { type: 'absent' }]);
+      const gone = await createTauriPanelPort().fetchFileBase(host, '/work', 'plan', null, never);
+      expect(gone.version).toEqual({ type: 'absent' });
+    });
+
+    it('is refused when a part leads nowhere', async () => {
+      serve([text('1a', 'old ', 4), text('1a', '', 4)]);
+      await expect(createTauriPanelPort().fetchFileBase(host, '/work', 'plan', null, never)).rejects.toMatchObject({
+        message: 'The host sent an unexpected reply.',
+      });
+    });
+
+    it('says why it cannot be shown', async () => {
+      invoke.mockImplementation(async () => {
+        queueMicrotask(() => emit(fixture.fileBaseProblem));
+        return '22';
+      });
+      await expect(createTauriPanelPort().fetchFileBase(host, '/work', 'plan', null, never)).resolves.toEqual({
+        path: 'docs/plan.md',
+        base: null,
+        commit: null,
+        version: { type: 'problem', code: 'changes_failed', message: "This folder isn't in a git repository." },
+      });
+    });
+
+    it('is asked for one at a time, and not at all once nobody waits', async () => {
+      serve([]);
+      const port = createTauriPanelPort();
+      const first = port.fetchFileBase(host, '/work', 'plan', null, never);
+      const left = new AbortController();
+      const second = port.fetchFileBase(host, '/work', 'notes', null, left.signal);
+      const third = port.fetchFileBase(host, '/work', 'todo', null, never);
+      const settled = Promise.allSettled([first, second, third]);
+      await vi.waitFor(() => expect(asked()).toHaveLength(1));
+      left.abort();
+      await new Promise((done) => setTimeout(done, 0));
+      expect(asked()).toHaveLength(1);
+      emit({ ...fixture.error, request: '1', code: 'unknown_panel', message: 'no' });
+      await vi.waitFor(() => expect(asked()).toHaveLength(2));
+      expect(asked()[1]).toMatchObject({ panel: 'todo' });
+      await new Promise((done) => setTimeout(done, 0));
+      reply('2', { type: 'absent' });
+      expect(await settled).toMatchObject([
+        { status: 'rejected', reason: { code: 'unknown_panel' } },
+        { status: 'rejected' },
+        { status: 'fulfilled', value: { version: { type: 'absent' } } },
+      ]);
+    });
+
+    it('ends at once when its caller leaves, queued or asked, and the next one still waits for the host', async () => {
+      serve([]);
+      const port = createTauriPanelPort();
+      const [gone, queued] = [new AbortController(), new AbortController()];
+      const first = port.fetchFileBase(host, '/work', 'plan', null, gone.signal);
+      const second = port.fetchFileBase(host, '/work', 'notes', null, queued.signal);
+      await vi.waitFor(() => expect(asked()).toHaveLength(1));
+      queued.abort();
+      await expect(second).rejects.toMatchObject({ code: 'superseded' });
+      gone.abort();
+      await expect(first).rejects.toMatchObject({ code: 'superseded' });
+      await expect(port.fetchFileBase(host, '/work', 'plan', null, gone.signal)).rejects.toMatchObject({ code: 'superseded' });
+
+      const third = port.fetchFileBase(host, '/work', 'todo', null, never);
+      await new Promise((done) => setTimeout(done, 0));
+      expect(asked()).toHaveLength(1);
+      // The first text goes on, but nobody wants the rest of it.
+      reply('1', text('1a', 'old ', 4));
+      await vi.waitFor(() => expect(asked()).toHaveLength(2));
+      expect(asked()[1]).toMatchObject({ panel: 'todo', from: null });
+      await new Promise((done) => setTimeout(done, 0));
+      reply('2', { type: 'absent' });
+      await expect(third).resolves.toMatchObject({ version: { type: 'absent' } });
+    });
+  });
+
   it('createAndPlace rejects with the daemon code of a refusal', async () => {
     invoke.mockImplementation(async () => {
       queueMicrotask(() =>

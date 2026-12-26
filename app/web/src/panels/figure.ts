@@ -1,7 +1,10 @@
 /**
+ * What stands in a drawn Markdown document beside its text: the figures of its diagrams, and the pieces
+ * of an older text (`textChanges.ts`). The document's text is that of its file alone, so whatever reads
+ * the document passes over both.
+ *
  * The figure a Mermaid block of a Markdown document has beside its code, as the first thing in its
- * `pre`: the drawing, or why there is none. The document's text is its source alone, so nothing that
- * reads the document reads a figure (SPEC.md, Diagrams in a document).
+ * `pre`: the drawing, or why there is none (SPEC.md, Diagrams in a document).
  */
 export const FIGURE_CLASS = 'combine-figure';
 /** On a `pre` whose code is hidden behind its drawing. */
@@ -13,7 +16,17 @@ export const FIGURE_EVENT = 'combine-figure';
 export const isMermaid = (code: Element): boolean =>
   [...code.classList].some((name) => name.toLowerCase() === 'language-mermaid');
 
-export const isFigure = (node: Node): boolean => node instanceof Element && node.classList.contains(FIGURE_CLASS);
+/** On each piece that is no longer in the document. */
+export const REMOVED_CLASS = 'combine-removed';
+/** On what is said of a block's changes. */
+export const CHANGE_NOTE_CLASS = 'combine-change-note';
+const BESIDE = [FIGURE_CLASS, REMOVED_CLASS, CHANGE_NOTE_CLASS].map((name) => `.${name}`).join(', ');
+
+/** Whether a node is beside the document's text, and no part of it. */
+export const isBeside = (node: Node): boolean => node instanceof Element && node.matches(BESIDE);
+
+/** The elements in one that are part of the document. */
+export const childrenOf = (parent: Element): Element[] => [...parent.children].filter((child) => !isBeside(child));
 
 /** The `pre` whose drawing hides `node`. */
 export const coverOf = (node: Node): Element | null =>
@@ -27,8 +40,8 @@ export const diagramOf = (pre: Element): Element | null =>
 export const boxOf = (of: Element | Range): DOMRect =>
   ((of instanceof Range ? coverOf(of.startContainer) : null) ?? of).getBoundingClientRect();
 
-/** What a node says, without figures. */
+/** What a node says, without what is beside its text. */
 export function wordsOf(node: Node): string {
-  if (!(node instanceof Element) || node.getElementsByClassName(FIGURE_CLASS).length === 0) return node.textContent ?? '';
-  return [...node.childNodes].filter((child) => !isFigure(child)).map(wordsOf).join('');
+  if (!(node instanceof Element) || node.querySelector(BESIDE) === null) return node.textContent ?? '';
+  return [...node.childNodes].filter((child) => !isBeside(child)).map(wordsOf).join('');
 }

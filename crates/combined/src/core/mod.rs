@@ -52,7 +52,9 @@ mod trust;
 mod watch_pause;
 
 pub use crate::model::SelectionContext;
-pub use change_checks::{ChangeJob, ChangeJobs, ChangesKey, Ended, JobTicket, ReadFate};
+pub use change_checks::{
+    BaseTicket, ChangeJob, ChangeJobs, ChangesKey, Ended, JobTicket, ReadFate,
+};
 
 pub use agent_programs::{
     agent_program, describe_refusal, dollar, events_refusal, unknown_session_refusal, AgentProgram,
@@ -151,10 +153,10 @@ pub use panel_store::{
 };
 pub use panel_wire::{
     changes_type_listing, closed_summary, events_type_listing, execution_manifest_reply,
-    panel_error_code, panel_part, panel_reply, panel_result, panel_summary, panels_loading,
-    panels_message, panels_message_with_settings, pin_answer, space_plugins, CLOSED_TRIMMED,
-    PANELS_LOADING, PART_REFUSED, PIN_UNDONE, PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE,
-    SKIPPED_TRIMMED, TRIMMED_REASON,
+    file_base_reply, panel_error_code, panel_part, panel_reply, panel_result, panel_summary,
+    panels_loading, panels_message, panels_message_with_settings, pin_answer, space_plugins,
+    CLOSED_TRIMMED, PANELS_LOADING, PART_REFUSED, PIN_UNDONE, PLUGINS_TRIMMED_REASON,
+    PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
 };
 pub use panels::{
     normalize_cwd, panel_folder_refusal, parse_terminal_panel, shell_spec, template_info,

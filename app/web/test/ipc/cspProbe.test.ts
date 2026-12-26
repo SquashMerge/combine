@@ -7,7 +7,7 @@ import {
 } from '../../src/ipc/cspProbe';
 import type { PanelPort } from '../../src/ipc/port';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { PanelRefreshRequest, RenderReport, SelectionMutation } from '../../src/model/panels';
+import type { FileBase, PanelRefreshRequest, RenderReport, SelectionMutation } from '../../src/model/panels';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -176,6 +176,18 @@ describe('withCspProbe', () => {
     inner.lists[0]!.resolve({ files: [], truncated: false });
     await expect(opened).resolves.toBe('panel-3');
     await expect(listed).resolves.toEqual({ files: [], truncated: false });
+  });
+
+  it('forwards_a_look_at_the_base_to_the_wrapped_port', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const { signal } = new AbortController();
+    const asked = port.fetchFileBase(host, '/work', 'plan', '1f', signal);
+    expect(inner.bases).toMatchObject([{ hostId: host, space: '/work', panel: 'plan', known: '1f' }]);
+    expect(inner.bases[0]!.signal).toBe(signal);
+    const found: FileBase = { path: 'docs/plan.md', base: 'main', commit: null, version: { type: 'absent' } };
+    inner.bases[0]!.resolve(found);
+    await expect(asked).resolves.toEqual(found);
   });
 
   it('forwards_create_and_save_to_the_wrapped_port', async () => {

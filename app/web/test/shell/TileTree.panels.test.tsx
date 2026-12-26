@@ -1,10 +1,10 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { useLayoutEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64, type DecimalU64, type HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import { PANELS_LOADING, type PanelList, type PanelState, type PanelSummary, type ResultAnnouncement, type SpacePanelsView } from '../../src/model/panels';
+import { PANELS_LOADING, type PanelList, type PanelState, type PanelSummary, type ResultAnnouncement, type SettingsListing, type SpacePanelsView } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { createPageAttempts, type PageAttempts } from '../../src/panels/laterPages';
 import * as lazy from '../../src/renderers/lazy';
@@ -728,4 +728,21 @@ it('opens one find bar, in the focused tile, and none while a tile without a doc
   rendered.rerender(element('t2', { t2: '.active-terminal' }));
   expect(press()).toBe(true);
   expect(bars()).toEqual([]);
+});
+
+it('380: Changes in the bar of a file’s tile, with the space’s settings in its line', async () => {
+  const port = new MemoryPanelPort();
+  const show = (settings: SettingsListing | null) => (
+    <TileTree {...tileInputs(port)} layout={layout(['plan'])} tab={firstTab(layout(['plan']))} strip={null} settings={settings}
+      panels={view([{ ...summary('plan'), file: { path: 'plan.md' } }])} />
+  );
+  const { rerender } = render(show(null));
+  const button = screen.getByRole('button', { name: 'Changes' });
+  fireEvent.click(button);
+  const base = () => within(body()).getByRole('button', { name: /^Compared with/ });
+  expect([button.getAttribute('aria-pressed'), base().getAttribute('aria-disabled')]).toEqual(['true', 'true']);
+  rerender(show({ state: 'loaded', values: new Map([['git.base', 'v1']]), reason: null }));
+  expect([base().textContent, base().getAttribute('aria-disabled')]).toEqual(['Compared with v1', null]);
+  fireEvent.click(button);
+  expect([button.getAttribute('aria-pressed'), within(body()).queryByRole('button')]).toEqual(['false', null]);
 });

@@ -15,7 +15,9 @@ import { type ShellThreads, ThreadStore } from '../../src/shell/usePanelThreads'
 import { stubCanvas } from '../support/canvas';
 import { FIGURE_STATES, putFigure } from '../support/figure';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
-import { content, flush, HOST, listed, mountPanel } from '../support/viewPanel';
+import { keepFileChanges } from '../../src/panels/fileBase';
+import { compareWith } from '../support/textChanges';
+import { content, flush, followed, HOST, listed, mountPanel } from '../support/viewPanel';
 
 /** Blocks get their figures by hand here, but for a test that asks for the real ones. */
 const real = vi.hoisted(() => ({ diagrams: false }));
@@ -529,15 +531,15 @@ describe('501: comments on a part of a diagram in a document', () => {
     expect([...document.querySelectorAll('.combine-markdown pre')].map((each) => each.hasAttribute('data-drawn'))).toEqual(states);
   }, 10_000);
   type App = Awaited<ReturnType<typeof mount>>;
-  const open = async (source = PLAN, states = [true, true], over: Partial<ViewPanelProps> = {}) => {
+  const open = async (source = PLAN, states = [true, true], over: Partial<ViewPanelProps> = {}, entry?: PanelEntry) => {
     stubCanvas();
     real.diagrams = true;
-    const app = await mount(source, over);
+    const app = await mount(source, over, entry);
     await settled(states);
     return app;
   };
-  const revise = async (app: App, source: string, states: readonly boolean[]) => {
-    await app.revise(source);
+  const revise = async (app: App, source: string, states: readonly boolean[], entryOf?: typeof followed) => {
+    await app.revise(source, entryOf);
     await settled(states);
   };
   /** Picks a part, opens the box on it and closes that. */
@@ -549,7 +551,7 @@ describe('501: comments on a part of a diagram in a document', () => {
     return anchor as PartAnchor;
   };
   const place = (app: App, anchor: PartAnchor) => app.store.place(SPACE, 'p', anchor);
-  afterEach(() => { real.diagrams = false; });
+  afterEach(() => { real.diagrams = false; keepFileChanges(HOST, '/work', new Set()); });
 
   it('a click picks a node or a group of the diagram it is in, with that block’s lines', async () => {
     const app = await open();
@@ -640,6 +642,61 @@ describe('501: comments on a part of a diagram in a document', () => {
     expect([place(app, anchor), lines('comment')]).toEqual([{ at: 'here', start: 4, end: 8, label: 'Again?' }, [at(0, 'B')]]);
   });
 
+  it('380: stays there with the marks of what changed, beside a comment on words, on and off', async () => {
+    const app = await open(PLAN, [true, true], {}, followed('1'));
+    const words = await on(PLAN, 'How it is kept.', 'docs/plan.md');
+    const source = await on(PLAN, 'B{Retry?}', 'docs/plan.md');
+    const [node, group, other] = [pick(app, 0, 'B'), pick(app, 0, 'S'), pick(app, 1, 'B')];
+    const all: readonly (PartAnchor | PassageAnchor)[] = [node, group, other, words, source];
+    await app.push([], all.map((anchor, i) => draft(String(i + 1), anchor)));
+    const places = () => all.map((anchor) => app.store.place(SPACE, 'p', anchor));
+    const before = places();
+    expect(before.every((one) => one?.at === 'here')).toBe(true);
+    // One diagram was another, one is gone, and so is a line of text.
+    const GONE = chart('  A[Load] --> B{Gone?}');
+    const old = doc(long('Plan.'), GONE, LOAD.replace('Load', 'Fetch'), long('Before.'), long('How it was kept.'), KEEP, long('The end.'));
+    const shown = () => [...document.querySelectorAll('.combine-markdown pre')].filter((one) => one.closest('.combine-removed') === null);
+    const lined = () => [...document.querySelectorAll<HTMLElement>('.panel-comments-outline[data-look="comment"]')]
+      .map(({ style }) => Number.parseInt(style.top, 10) / LINE).sort((a, b) => a - b);
+    const boxes = () => [[0, 'B'], [0, 'S'], [1, 'B']]
+      .map(([nth, id]) => parts().indexOf(shown()[nth as number]!.querySelector(`[data-id="${id}"]`)!) * 2);
+    for (const on of [true, false, true]) {
+      compareWith(app.port, on ? old : null);
+      await vi.waitFor(async () => {
+        await flush();
+        expect(document.querySelectorAll('.combine-removed pre, pre.combine-removed').length > 0).toBe(on);
+      });
+      expect(places()).toEqual(before);
+      expect(lined()).toEqual(expect.arrayContaining(boxes()));
+      expect(new Set(marks().flatMap((mark) => mark.dataset.commentMark!.split(' ')))).toEqual(new Set(['1', '2', '3', '4', '5']));
+      const again = shown()[0]!.querySelector('[data-id="B"] text')!;
+      click(again);
+      click(add()!);
+      expect(app.entry().comment!.anchor).toMatchObject({ ...node, note: { start: node.note!.start, end: node.note!.end } });
+      act(() => { app.store.leave(SPACE, 'p', null); });
+    }
+  });
+
+  it('380: moves to a drawing that comes with the marks', async () => {
+    const app = await open(PLAN, [true, true], {}, followed('1'));
+    const anchor = pick(app, 0, 'B');
+    real.diagrams = false;
+    await app.push([], [draft('1', anchor)]);
+    const now = PLAN.replace('Retry?', 'Again?');
+    await revise(app, now, [false, true], followed);
+    expect(place(app, anchor)).toMatchObject({ at: 'undrawn' });
+    const figure = document.createElement('div');
+    figure.className = 'combine-figure';
+    figure.innerHTML = '<div class="combine-mermaid"><svg><g class="pele-node" data-id="B"><text class="pele-label">Again?</text></g></svg></div>';
+    // It is there before the page is told, and the marks come in between.
+    pre(0).prepend(figure);
+    pre(0).toggleAttribute('data-drawn', true);
+    compareWith(app.port, PLAN);
+    await vi.waitFor(async () => { await flush(); expect(document.querySelectorAll('.combine-removed').length).toBeGreaterThan(0); });
+    act(() => { pre(0).dispatchEvent(new CustomEvent(FIGURE_EVENT, { bubbles: true })); });
+    expect(place(app, anchor)).toMatchObject({ at: 'here', label: 'Again?' });
+  });
+
   it('has its line only as far as a wide diagram shows it, and follows its scrolling', async () => {
     const app = await open();
     await app.push([], [draft('1', pick(app, 0, 'B'))]);
@@ -679,6 +736,88 @@ describe('501: comments on a part of a diagram in a document', () => {
     partTop = 300;
     act(() => app.store.goTo(SPACE, 'p', anchor));
     expect(scrollTop).toBe(300 + at(1, 'B') * LINE - (VIEW - partHeight) / 2);
+  });
+});
+
+describe('380, 15: with the marks of what changed', () => {
+  const OLD = TEXT.replace('One two three.', 'Gone before.\n\nOne two and three.').replace('Seven', 'Gone after.\n\nSeven').replace('Filler 2.', 'Filler too 2.');
+  afterEach(() => keepFileChanges(HOST, '/work', new Set()));
+  const gone = () => [...document.querySelectorAll('.combine-removed')].map((piece) => piece.textContent);
+  /** Turned on, once the marks are there. */
+  const turnOn = async (app: Awaited<ReturnType<typeof mount>>, before = OLD) => {
+    compareWith(app.port, before);
+    await vi.waitFor(async () => { await flush(); expect(gone()).not.toEqual([]); });
+  };
+
+  it('no comment moves, and its tint is on the same words', async () => {
+    const at = [await on(TEXT, 'Plan', 'docs/plan.md'), await on(TEXT, 'two three', 'docs/plan.md'), await on(TEXT, 'three.\nFour', 'docs/plan.md'), await on(TEXT, 'Filler 2.', 'docs/plan.md')];
+    const app = await mount(TEXT, {}, followed('1'));
+    await app.push(at.map((anchor, i) => sent(String(i + 1), 'waiting', anchor)));
+    const places = () => at.map((anchor) => app.store.place(SPACE, 'p', anchor));
+    const [before, tints] = [places(), tinted()];
+    expect(before.every((place) => JSON.stringify(place).includes('"here"'))).toBe(true);
+    await turnOn(app);
+    expect(gone()).toEqual(['Gone before.', 'and ', 'Gone after.', 'too ']);
+    expect(places()).toEqual(before);
+    // The words are in two texts now, with the old ones between them.
+    expect(tinted().map((words) => words.replace(/and |too /, ''))).toEqual(tints);
+    // Each mark went down with its line.
+    expect(tops()).toEqual([0, 2, 8]);
+    compareWith(app.port, null);
+    await flush();
+    expect([gone(), places(), tinted()]).toEqual([[], before, tints]);
+  });
+
+  it('a selection has today\u2019s text alone, and one in what is gone has no button', async () => {
+    const app = await mount(TEXT, {}, followed('1'));
+    await turnOn(app);
+    const [before, , after] = [...document.querySelectorAll('.combine-removed')];
+    const anchor = () => { click(add()!); return app.entry().comment!.anchor; };
+    // Across what is gone.
+    select(text('One'), 4, text('Four'), 4);
+    expect(anchor()).toMatchObject({ type: 'passage', text: 'two three.\nFour', start: 3, end: 5 });
+    // From today's into what is gone, and from there on.
+    select(text('Four'), 5, after!.firstChild!, 4);
+    expect(anchor()).toMatchObject({ text: 'five six.', start: 5 });
+    select(before!.firstChild!, 5, text('One'), 3);
+    expect(anchor()).toMatchObject({ text: 'One', start: 3 });
+    act(() => { document.getSelection()!.removeAllRanges(); document.dispatchEvent(new Event('selectionchange')); });
+    select(before!.firstChild!, 0, before!.firstChild!, 4);
+    expect(add()).toBeNull();
+  });
+
+  it('a layout right after the marks came, went or changed finds the words', async () => {
+    // The old paragraph is still there, so the one with the comment is new, and is first cut at a save.
+    const both = TEXT.replace('One two three.', 'One two three.\n\nOne two and three.');
+    const app = await mount(both, {}, followed('1'));
+    await app.push([sent('1', 'waiting', await on(both, 'three', 'docs/plan.md')), sent('2', 'waiting', await on(both, 'six', 'docs/plan.md'))]);
+    const errors: string[] = [];
+    const failed = (event: ErrorEvent) => { errors.push(event.message); };
+    window.addEventListener('error', failed);
+    const page = document.querySelector('.combine-markdown')!;
+    let laid = 0;
+    // As a page that is laid out before the next task is.
+    const seen = new MutationObserver(() => { laid += 1; page.dispatchEvent(new Event('scroll')); });
+    seen.observe(page, { childList: true, subtree: true, characterData: true });
+    await turnOn(app, OLD.replace('five', 'old'));
+    await app.revise(TEXT, followed);
+    await app.revise(both, followed);
+    compareWith(app.port, null);
+    await flush();
+    seen.disconnect();
+    window.removeEventListener('error', failed);
+    expect([gone(), errors]).toEqual([[], []]);
+    expect(laid).toBeGreaterThan(3);
+  });
+
+  it('a newer revision is marked in the same task, and one that comes back equal has none', async () => {
+    const app = await mount(TEXT, {}, followed('1'));
+    await turnOn(app, TEXT.replace('five', 'old'));
+    expect(gone()).toEqual(['old ']);
+    await app.revise(TEXT.replace('two', '2'), followed);
+    expect(gone()).toEqual(['two ', 'old ']);
+    await app.revise(TEXT.replace('five', 'old'), followed);
+    expect(gone()).toEqual([]);
   });
 });
 

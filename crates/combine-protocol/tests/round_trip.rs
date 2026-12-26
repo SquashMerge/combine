@@ -408,6 +408,20 @@ fn list_files_round_trips() {
 }
 
 #[test]
+fn get_file_base_round_trips() {
+    for key in ["get_file_base", "get_file_base_part"] {
+        round_trip!(client_goldens(), key, "get_file_base", ClientMessage);
+    }
+}
+
+#[test]
+fn file_base_round_trips() {
+    for key in ["file_base", "file_base_problem"] {
+        round_trip!(daemon_goldens(), key, "file_base", DaemonMessage);
+    }
+}
+
+#[test]
 fn save_setting_round_trips() {
     round_trip!(
         client_goldens(),
@@ -773,6 +787,8 @@ fn cursor_helper_names_each_event_cursor() {
         ("panel_approved", None),
         ("panel_created", None),
         ("files", None),
+        ("file_base", None),
+        ("file_base_problem", None),
         ("setting_saved", None),
         ("space_plugins", None),
         ("setting_conflict_error", None),

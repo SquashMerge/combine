@@ -4,7 +4,7 @@ import {
 import type { BlockLines } from '../model/render';
 import { type CommentAnchor, linesLabel, lowerFirst, type PartAnchor, type PassageAnchor } from '../model/panelThreads';
 import { DiagramDrawing, type Parts, type PickedPart } from './diagramParts';
-import { boxOf, coverOf, diagramOf, FIGURE_CLASS, isMermaid } from './figure';
+import { boxOf, coverOf, diagramOf, FIGURE_CLASS, isMermaid, REMOVED_CLASS } from './figure';
 import { type DrawnText, drawnText, noteOf, rangeOf } from './findInText';
 import { revealBox, revealRange } from './revealRange';
 
@@ -101,7 +101,7 @@ export class MarkdownDrawing implements Drawing, Parts {
     readonly revision: string,
   ) {
     this.figures = root.getElementsByClassName(FIGURE_CLASS);
-    this.blocks = [...root.querySelectorAll('pre > code[class]')].filter(isMermaid)
+    this.blocks = [...root.querySelectorAll('pre > code[class]')].filter((code) => isMermaid(code) && code.closest(`.${REMOVED_CLASS}`) === null)
       .map(({ parentElement: pre }) => ({ pre: pre!, diagram: drawingOf(pre!) }));
   }
 
@@ -115,6 +115,14 @@ export class MarkdownDrawing implements Drawing, Parts {
     const next = new MarkdownDrawing(this.root, this.lines, this.file, this.revision);
     next.read = this.read;
     next.turn = this.turn + 1;
+    return next;
+  }
+
+  /** The same one, to be read anew: marks came or went, and its texts are other nodes. */
+  again(): MarkdownDrawing {
+    const next = new MarkdownDrawing(this.root, this.lines, this.file, this.revision);
+    // A diagram that came meanwhile is another place for comments.
+    next.turn = this.refreshed().turn;
     return next;
   }
 
@@ -179,6 +187,27 @@ export class MarkdownDrawing implements Drawing, Parts {
   character(at: number): Range | null {
     const found = characterAt(this.text.plain, at);
     return found === null ? null : rangeOf(this.text, ...found);
+  }
+
+  /** The file's line where a piece of the page starts, or, for one that is gone from the text, the line there now. */
+  lineOf(place: Element | AbstractRange): number | null {
+    const { segments, starts, plain } = this.text;
+    const isAfter = ({ node, to }: (typeof segments)[number]): boolean => {
+      if (!(place instanceof Element) && place.startContainer === node) return to > place.startOffset;
+      const from = place instanceof Element ? place : place.startContainer;
+      return (from.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    };
+    let [low, high] = [0, segments.length];
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (isAfter(segments[middle]!)) high = middle;
+      else low = middle + 1;
+    }
+    const segment = segments[low];
+    const into = segment !== undefined && !(place instanceof Element) && place.startContainer === segment.node
+      ? Math.max(0, place.startOffset - segment.from) : 0;
+    const found = characterAt(plain, segment === undefined ? plain.length : starts[low]! + into);
+    return found === null ? null : this.anchor(...found)?.start ?? null;
   }
 
   /** Where the character at `at` is on the page, or the drawing that hides it. */

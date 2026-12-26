@@ -40,7 +40,7 @@ pub use fake_backend::FakeBackend;
 pub use file_store::MemoryFileStore;
 pub use host_trust::FixedHostTrust;
 pub use loader_engine::{HeldLoaderEngine, HeldRun, ScriptedLinesEngine};
-pub use local_changes::{changed_file, FakeLocalChanges};
+pub use local_changes::{changed_file, BaseAsk, FakeLocalChanges};
 pub use panel_server::{
     launch, AuditLog, PanelServer, PanelServerConfig, TestDiagramCheck, START_WALL_MS, TEST_TIMING,
 };

@@ -8,17 +8,17 @@ use std::sync::Arc;
 use combine_protocol::{HostId, PanelState, TermId};
 use combined::core::PluginPanelEntry;
 use combined::core::{
-    render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ChangeJob, ChangeJobs,
-    ChangesKey, ChangesOrder, ChangesSummary, ConnectionId, DependentCacheLimits, Ended, EventBus,
-    EventLimits, IdSource, JobTicket, LastGoodMark, ManifestRefusal, NonNullSelectionValue,
-    PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelStatus, ProblemCode, ProjectOrder,
-    ReadFate, RecordTypeRegistry, RefreshRefusal, Refreshed, ResultRefusal, ResultShape,
-    RunDescriptor, RunOrder, RunOutcome, RunTicket, ScheduledPreparation, ScheduledResult,
-    Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
-    SelectionOperation, SelectionReadRefusal, SelectionRefreshRefusal, SelectionStore,
-    TriggerEvent, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX,
-    EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
-    SPEC_SPACE_RUNS,
+    render, select, AppendTime, ApproveRefusal, BaseTicket, BuiltIn, BuiltInNote, ChangeJob,
+    ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, ConnectionId, DependentCacheLimits,
+    Ended, EventBus, EventLimits, IdSource, JobTicket, LastGoodMark, ManifestRefusal,
+    NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelStatus,
+    ProblemCode, ProjectOrder, ReadFate, RecordTypeRegistry, RefreshRefusal, Refreshed,
+    ResultRefusal, ResultShape, RunDescriptor, RunOrder, RunOutcome, RunTicket,
+    ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
+    SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionReadRefusal,
+    SelectionRefreshRefusal, SelectionStore, TriggerEvent, UserApproval,
+    ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX,
+    PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 use combined::model::{
     BaseName, ChangesError, ChangesHead, ContentHash, EventCursor, EventSource, Fingerprint,
@@ -8848,6 +8848,50 @@ impl Dice {
     }
 }
 
+#[test]
+fn a_look_at_a_file_takes_turns_with_checks_and_reads() {
+    fn look_at(jobs: &mut ChangeJobs, at: u64) -> (JobTicket, BaseTicket) {
+        match jobs.next(Millis(at)) {
+            Some(ChangeJob::Base { ticket, base }) => (ticket, base),
+            other => panic!("no look at a file: {other:?}"),
+        }
+    }
+    let mut jobs = ChangeJobs::default();
+    watch(&mut jobs, &[("a", true)], 0);
+    let check = check_at(&mut jobs, 0);
+    for file in 1..=5 {
+        jobs.order_base(BaseTicket(file));
+    }
+    // The running check goes on, and nothing starts beside it.
+    assert_eq!((jobs.cancelled(), jobs.next_deadline()), (None, None));
+    assert_eq!(jobs.next(Millis(0)), None);
+    jobs.finished(check, Ok(Fingerprint("1".into())), Millis(0));
+
+    assert_eq!(jobs.next_deadline(), Some(Millis(0)));
+    let (first, base) = look_at(&mut jobs, 0);
+    assert_eq!(base, BaseTicket(1));
+    assert_eq!(jobs.next(Millis(0)), None);
+    assert_eq!(jobs.base_finished(first), Some(BaseTicket(1)));
+    assert_eq!(jobs.base_finished(first), None);
+    // Nothing else is due, so another look follows at once; then a due check has its turn.
+    let (second, _) = look_at(&mut jobs, 0);
+    assert_eq!(jobs.base_finished(second), Some(BaseTicket(2)));
+    let check = check_at(&mut jobs, 10_000);
+    jobs.finished(check, Ok(Fingerprint("1".into())), Millis(10_000));
+
+    // One nobody waits for doesn't start, and a running one is stopped and gives nothing.
+    jobs.withdraw_base(BaseTicket(3));
+    let (fourth, base) = look_at(&mut jobs, 10_000);
+    assert_eq!((base, jobs.cancelled()), (BaseTicket(4), None));
+    jobs.withdraw_base(BaseTicket(4));
+    assert_eq!(jobs.cancelled(), Some(fourth));
+    assert_eq!(jobs.next(Millis(10_000)), None);
+    assert_eq!(jobs.base_finished(fourth), None);
+    let (fifth, base) = look_at(&mut jobs, 10_000);
+    assert_eq!(base, BaseTicket(5));
+    assert_eq!(jobs.base_finished(fifth), Some(BaseTicket(5)));
+}
+
 /// What the server and the scheduler do around [`ChangeJobs`], over a made-up disk.
 struct ModelPanel {
     space: usize,
@@ -9013,6 +9057,7 @@ impl Model {
                     let space = self.panels[ordered.panel].space;
                     self.start(ticket, true, space, ordered.base);
                 }
+                ChangeJob::Base { .. } => unreachable!("no look at a file was ordered"),
                 ChangeJob::Abandon { run, fate } => {
                     self.give_back(run, fate);
                     gave_back = true;

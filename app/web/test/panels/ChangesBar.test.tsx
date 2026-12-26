@@ -7,7 +7,7 @@ import {
 import type { JsonObject } from '../../src/model/records';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
 import type { PageAttempts } from '../../src/panels/laterPages';
-import { forgetPanelView } from '../../src/panels/panelViewMemory';
+import { keepTypedBase } from '../../src/panels/panelViewMemory';
 import { file } from '../support/diffPanel';
 import { CHANGES_PANEL, DIFF_KIND, changesAnnouncement, changesPage, changesSummary } from '../support/localChanges';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -23,12 +23,12 @@ const settings = (base?: ScalarValue): SettingsListing => ({
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  forgetPanelView(HOST, SPACE, CHANGES_PANEL);
+  keepTypedBase(HOST, SPACE, CHANGES_PANEL, null);
 });
 
 function mount(first: { summary: PanelSummary; settings?: SettingsListing | null; connected?: boolean }) {
   const port = new MemoryPanelPort();
-  let shown = { settings: settings() as SettingsListing | null, connected: true, ...first };
+  let shown = { settings: settings() as SettingsListing | null, connected: true, missing: false, ...first };
   const pageAttempts: PageAttempts = {
     canAuto: () => false, startAuto: () => false, startButton: () => true, isLive: () => true,
     currentFirstPage: () => shown.summary.plugin?.announcement ?? null,
@@ -37,7 +37,7 @@ function mount(first: { summary: PanelSummary; settings?: SettingsListing | null
     const props: DataPanelProps = {
       hostId: HOST, space: SPACE, panelId: CHANGES_PANEL, focused: false, session: 1, nativeSession: NATIVE, port,
       pageAttempts, connected: shown.connected, settings: shown.settings, storedView: null, now: () => 2_000,
-      entry: { kind: 'listed', summary: shown.summary },
+      entry: shown.missing ? { kind: 'missing' } : { kind: 'listed', summary: shown.summary },
     };
     return <DataPanel {...props} />;
   };
@@ -394,7 +394,13 @@ describe('what the bar says goes with what it was about', () => {
     expect(document.activeElement).toBe(document.body);
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     cleanup();
-    await drawn();
+    const last = await drawn();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    // A panel made again under the same ID isn't this one.
+    openDialog('release/3');
+    last.show({ missing: true });
+    last.show({ missing: false });
+    expect(bar()).toBeTruthy();
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 });

@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { CHANGED_CLASS, CHANGED_MS, keepMarkdownPlaces, MarkdownReader } from '../../src/panels/markdownReader';
 import { renderMarkdown } from '../../src/renderers/markdown/render';
+import { TextChanges } from '../../src/panels/textChanges';
 import { putFigure } from '../support/figure';
+import { drawn } from '../support/textChanges';
 
 const HOST = 'host-1' as HostId;
 const LINE = 20;
@@ -647,5 +649,103 @@ describe('the marks of changed blocks', () => {
     await draw(reader, 'two');
     reader.dispose();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('380, 17 to 19: what changed since an older text', () => {
+  /** A reader whose drawings are marked against `old`. */
+  async function against(old: string | string[]) {
+    const reader = mount();
+    const changes = new TextChanges();
+    changes.against((await drawn([old].flat().join('\n\n'))).root);
+    const show = async (source: string | string[]) => {
+      const outcome = await renderMarkdown([source].flat().join('\n\n'));
+      if (!outcome.ok) throw new Error(outcome.error.message);
+      reader.draw(outcome.fragment, null, (root, keys) => changes.lay(root, keys));
+    };
+    return { reader, changes, show };
+  }
+  const gone = () => [...host.querySelectorAll('.combine-removed')].map((el) => el.textContent);
+  const old = [...lines(1, 5), 'old a ×4', ...lines(6, 9), 'old b ×3', ...lines(10, 20)];
+
+  it('holds the place through a save above, at and below the edge, with a removed block at that edge', async () => {
+    const { show } = await against(old);
+    await show(lines(1, 20));
+    expect(gone()).toEqual(['old a ×4', 'old b ×3']);
+    // In the middle of the first that is gone, whose neighbour below is the one read.
+    scroll(5 * LINE + 30);
+    expect(at('line 6')).toBe(50);
+    await show(['new', ...lines(1, 20)]);
+    expect(at('line 6')).toBe(50);
+    await show(['new', ...lines(1, 18)]);
+    expect(at('line 6')).toBe(50);
+    // At the edge: the one that is gone comes back, and another goes.
+    await show(['new', ...lines(1, 5), 'old a ×4', ...lines(6, 18)]);
+    expect([gone(), at('line 6')]).toEqual([['old b ×3', 'line 19', 'line 20'], 50]);
+    await show(['new', ...lines(1, 5), ...lines(7, 18)]);
+    expect([gone(), at('line 7')]).toEqual([['old a ×4', 'line 6', 'old b ×3', 'line 19', 'line 20'], 50]);
+  });
+
+  it('holds it when it is turned on and off', async () => {
+    const { reader, changes, show } = await against('');
+    changes.against(null);
+    await show(lines(1, 20));
+    scroll(8 * LINE + 5);
+    expect(at('line 9')).toBe(-5);
+    const { root } = await drawn(old.join('\n\n'));
+    reader.change(() => changes.against(root));
+    expect([gone(), at('line 9')]).toEqual([['old a ×4', 'old b ×3'], -5]);
+    reader.change(() => changes.against(null));
+    expect([gone(), at('line 9')]).toEqual([[], -5]);
+  });
+
+  it('comes back to the place kept, also when it is turned on before there is a document', async () => {
+    const first = await against(old);
+    await first.show(lines(1, 20));
+    scroll(9 * LINE);
+    const top = at('line 6');
+    const next = await against(old);
+    next.reader.change(() => next.changes.against(null));
+    await next.show(lines(1, 20));
+    expect(at('line 6')).toBe(top);
+  });
+
+  it('never takes a piece for a block: the same text again leaves every node, and marks nothing as new', async () => {
+    vi.useFakeTimers();
+    const { show, reader } = await against(['old', 'one two three', '- a\n  - gone too\n- gone\n- b', 'last']);
+    const now = ['one 2 three', '- a\n- b', 'last'];
+    await show(now);
+    const nodes = [...host.querySelectorAll('*')];
+    await show(now);
+    expect([...host.querySelectorAll('*')]).toEqual(nodes);
+    expect(marked()).toEqual([]);
+    const { root } = await drawn(now.join('\n\n'));
+    expect([...root.children].map((block) => reader.same(block, null)?.nodeName)).toEqual(['P', 'UL', 'P']);
+    expect(reader.same(root.children[2]!, null)!.textContent).toBe('last');
+    await show([...now, 'more']);
+    expect(marked()).toEqual(['more']);
+    expect(nodes.every((node) => node.isConnected)).toBe(true);
+  });
+
+  it('knows an edited item by its words now, not by those that are gone', async () => {
+    const { show } = await against(['- one two three', 'x']);
+    await show(['- one two', ...lines(1, 20)]);
+    expect(host.querySelector('li')!.textContent).toBe('one two three');
+    scroll(LINE / 2);
+    // The first says what is struck through now, the second what the item says.
+    await show(['- one two three\n- one two!', ...lines(1, 20)]);
+    const edited = blockSaying('one two!');
+    const top = -LINE / 2;
+    expect(edited.getBoundingClientRect().top).toBe(top);
+  });
+
+  it('nor by a paragraph of it that is gone', async () => {
+    const { show } = await against(['- one\n\n  alpha beta gamma delta', 'x']);
+    await show(['- one', ...lines(1, 20)]);
+    expect(gone()).toContain('alpha beta gamma delta');
+    scroll(LINE / 2);
+    // The panel comes back with the marks off, and the text was edited meanwhile.
+    await draw(mount(), ['- alpha beta gamma delta\n- one!', ...lines(1, 20)]);
+    expect(blockSaying('one!').getBoundingClientRect().top).toBe(-LINE / 2);
   });
 });
