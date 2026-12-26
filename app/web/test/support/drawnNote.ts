@@ -24,7 +24,7 @@ export function drawnNote(blocks: readonly (string | Diagram)[], file: string | 
     const [start, end] = [at, at + source(block).length];
     const first = line + (code ? 1 : 0);
     const last = first + source(block).split('\n').length - 1;
-    read.push({ start, end, first, last, code });
+    read.push({ start, end, first, last, code, cell: false });
     if (code) {
       diagrams.push({
         start: first, end: last, hash: digest(block.source), ...neighboursOf(text, start, end),

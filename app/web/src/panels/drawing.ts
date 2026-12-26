@@ -1,6 +1,7 @@
 import {
-  digest, type DrawnDiagram, type DrawnNote, neighboursOf, noteBlockAt, type NoteDiagram, passageAt, placePart, placePassage, trimmed,
+  digest, type DrawnDiagram, type DrawnNote, neighboursOf, noteBlockAt, type NoteDiagram, passageAt, type PassageRange, placePart, placePassage, trimmed,
 } from '../model/passage';
+import type { DrawnTexts } from '../model/itemTexts';
 import type { BlockLines } from '../model/render';
 import { type CommentAnchor, linesLabel, lowerFirst, type PartAnchor, type PassageAnchor } from '../model/panelThreads';
 import { DiagramDrawing, type Parts, type PickedPart } from './diagramParts';
@@ -33,9 +34,9 @@ export interface Drawing {
   readonly root: Element;
   /** What is drawn, and its revision. */
   readonly key: string;
-  readonly what: 'document' | 'diagram';
+  readonly what: 'document' | 'diagram' | 'record';
   /** What comments are placed in; `null` when that isn't known. */
-  readonly drawn: DrawnNote | DrawnDiagram | null;
+  readonly drawn: DrawnNote | DrawnDiagram | DrawnTexts | null;
   /** Where the comment is, if that is in this drawing. */
   find(anchor: CommentAnchor): Spot | null;
 }
@@ -264,16 +265,19 @@ export class MarkdownDrawing implements Drawing, Parts {
     if (this.drawn === null || anchor.type === 'diff') return null;
     if (anchor.type === 'part') return this.spotOf(anchor, this.drawn);
     const place = placePassage(anchor, this.drawn);
-    if (!('first' in place)) return null;
-    const { start, end, first, last } = place;
+    return 'first' in place ? this.spotAt(anchor, place, place.at === 'changed') : null;
+  }
+
+  /** A passage that is at `place`. */
+  spotAt({ cut }: Pick<PassageAnchor, 'cut'>, { start, end, first, last }: PassageRange, changed: boolean): Spot {
     const top = () => this.boxAt(start);
     return {
       name: first === last ? `line ${first}` : `lines ${first}–${last}`,
-      changed: place.at === 'changed',
+      changed,
       now: null,
       top,
       // The end of one kept only by its start may be pages away.
-      bottom: () => (anchor.cut ? null : this.boxAt(Math.max(start, end - 1)))?.bottom ?? top()?.bottom ?? null,
+      bottom: () => (cut ? null : this.boxAt(Math.max(start, end - 1)))?.bottom ?? top()?.bottom ?? null,
       ranges: () => (start < end ? [rangeOf(this.text, start, end)] : []),
       boxes: () => this.covers().filter(({ from, to }) => start < to && end > from).map(({ pre }) => insideOf(pre)),
       reveal: (scroller) => {

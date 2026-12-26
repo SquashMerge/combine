@@ -12,8 +12,8 @@ use std::time::Duration;
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{add_draft, add_request, decode_thread, encode_thread, sha256_hex};
 use combined::model::{
-    AboutThread, Anchor, DiffAnchor, DiffSide, NoteBlock, Only, PartAnchor, PartKind,
-    PassageAnchor, QuotedLine, Said, SpaceId, Subject, Thread,
+    AboutThread, Anchor, DiffAnchor, DiffSide, ItemText, NoteBlock, Only, PartAnchor, PartKind,
+    PassageAnchor, QuotedLine, Said, SpaceId, Subject, TextPart, Thread,
 };
 use combined::ports::ThreadStore;
 use daemon_support::ShortTempDir;
@@ -272,8 +272,29 @@ fn a_thread_file_keeps_passages_and_parts() {
                 gap: false,
             },
             lost: false,
+            whole: id == 2,
+            of: None,
         });
-        add_draft(&mut commented, id, "why?", passage, None, id).unwrap();
+        add_draft(&mut commented, id, "why?", passage.clone(), None, id).unwrap();
+        let Anchor::Passage(passage) = passage else {
+            unreachable!()
+        };
+        let of = ItemText {
+            subject: Subject {
+                id: "0123456789abcdef".to_owned(),
+                label: "acme/widgets#12".to_owned(),
+            },
+            part: TextPart::Review,
+            id: Some("https://example.com/1".to_owned()),
+            author: Some("ann".to_owned()),
+            url: None,
+        };
+        let of_text = Anchor::Passage(PassageAnchor {
+            file: None,
+            of: Some(of),
+            ..passage
+        });
+        add_draft(&mut commented, id + 10, "why?", of_text, None, id).unwrap();
     }
     let part = Anchor::Part(PartAnchor {
         kind: PartKind::Group,

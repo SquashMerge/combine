@@ -309,6 +309,14 @@ const ELSEWHERE: Partial<Record<CommentPlace['at'], string>> = {
   undrawn: "Its diagram can't be drawn now",
 };
 
+/** Why it isn't where it was, for a text of a record or anything else. */
+function elsewhere(anchor: CommentAnchor, at: CommentPlace['at']): string | undefined {
+  const part = anchor.type === 'passage' ? anchor.of?.part : undefined;
+  if (part !== undefined && at === 'gone') return `This ${part} is no longer there`;
+  if (part !== undefined && at === 'unloaded') return `This ${part} isn't loaded`;
+  return ELSEWHERE[at];
+}
+
 /** What it is on as the comment keeps it: the lines of a diff, or a text as it was drawn. */
 export function Quote({ anchor }: { anchor: CommentAnchor }) {
   if (anchor.type === 'diff') {
@@ -344,9 +352,11 @@ function focusCommented(owner: Element, { anchor, by, id }: CommentBox, place: C
 const GO_THERE = { diff: 'Show in the diff', passage: 'Show in the text', part: 'Show in the diagram' } as const;
 
 /** What a comment is on, as a button that goes there, and its words where the panel has them no more. */
-export function Place({ anchor, place, quoted = false, onGo }: {
+export function Place({ anchor, place, away = false, quoted = false, onGo }: {
   anchor: CommentAnchor;
   place: CommentPlace | null;
+  /** Another tab draws it, which `onGo` opens. */
+  away?: boolean;
   /** Shows the words in any case. */
   quoted?: boolean;
   onGo: (to?: 'thread') => void;
@@ -356,7 +366,7 @@ export function Place({ anchor, place, quoted = false, onGo }: {
     : { ...anchor, start: place?.start ?? anchor.start, end: place?.end ?? anchor.end });
   const lost = at === 'gone' || at === 'hidden' || at === 'outdated' || at === 'changed' || at === 'lost';
   const note = at === 'lost' ? `No longer in the ${anchor.type === 'part' ? 'diagram' : 'text'}`
-    : place?.label !== undefined ? `Now "${place.label}"` : at === undefined ? undefined : ELSEWHERE[at];
+    : place?.label !== undefined ? `Now "${place.label}"` : at === undefined ? undefined : elsewhere(anchor, at);
   const about = aboutLabel(anchor);
   const go = (label: string, title: string, to?: 'thread') => (
     <button type="button" title={title} onClick={(event) => {
@@ -370,7 +380,7 @@ export function Place({ anchor, place, quoted = false, onGo }: {
   return (
     <>
       <p className="request-place">
-        {at === 'here' || at === 'moved' || at === 'hidden' || at === 'outdated' || at === 'changed'
+        {away || at === 'here' || at === 'moved' || at === 'hidden' || at === 'outdated' || at === 'changed'
           || (at === 'undrawn' && place?.start !== undefined)
           ? go(label, GO_THERE[anchor.type]) : label}
         {note !== undefined && <span className="request-note">{note}</span>}
@@ -582,6 +592,9 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   const { comment } = entry;
   const about = comment === null ? null : aboutLabel(comment.anchor);
   const unnamable = comment !== null && unquotable(comment.anchor);
+  // Of another record than is shown now. A file is in the place itself.
+  const away = comment !== null && (comment.anchor.type === 'diff' || (comment.anchor.type === 'passage' && comment.anchor.of !== undefined))
+    && store.place(space, panel, comment.anchor)?.at === 'other' ? subjectLabel(comment.anchor) : null;
 
   // A layout effect's cleanup runs while the box is still in the document.
   const left = useRef(onLeftFocused);
@@ -641,6 +654,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
         {comment !== null ? linesLabel(comment.anchor) : replyTo === null ? 'New request' : 'Your answer'}
         {question !== undefined && !answered &&
           ` to: ${[...question.messages].reverse().find((m) => m.from === 'agent')?.text ?? ''}`}
+        {away !== null && <span className="request-note">{away}</span>}
       </p>
       {about !== null && <p className="request-about">{about}</p>}
       {comment !== null && <Words anchor={comment.anchor} />}

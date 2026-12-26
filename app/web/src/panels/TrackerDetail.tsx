@@ -22,7 +22,7 @@ export const TrackerDetail = memo(function TrackerDetail({ text, openUrlPort, on
   const [last, setLast] = useState(result);
   if (result !== null && result !== last) setLast(result);
   const drawn = result ?? last;
-  const fragment = drawn?.ok === true ? drawn.fragments.get('') : undefined;
+  const fragment = drawn?.ok === true ? drawn.fragments.get('')?.fragment : undefined;
   const drawnCallback = useRef(onDrawn);
   useLayoutEffect(() => {
     drawnCallback.current = onDrawn;

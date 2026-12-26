@@ -71,7 +71,7 @@ describe('11: the lines of a selection', () => {
 
   it('has the daemon’s white space, in which U+0085 is and U+FEFF is not', () => {
     const drawn = (text: string): DrawnNote =>
-      ({ type: 'passage', file: null, text, blocks: [{ start: 0, end: text.length, first: 1, last: 1, code: false }], diagrams: [] });
+      ({ type: 'passage', file: null, text, blocks: [{ start: 0, end: text.length, first: 1, last: 1, code: false, cell: false }], diagrams: [] });
     expect(passageAt(drawn('a\u0085\u3000\u00a0b'), 1, 4)).toBeNull();
     expect(passageAt(drawn('a\ufeffb'), 1, 2)).toMatchObject({ text: '\ufeff' });
   });
@@ -107,20 +107,21 @@ describe('11: the lines of a selection', () => {
 describe('12: finding a passage again', () => {
   const doc = (...blocks: string[]) => note(blocks.join('\n\n'));
 
-  it('once, whatever is around it now', async () => {
+  it('once, with its neighbours', async () => {
     const anchor = on(await doc(NEAR, 'We wait.', NEXT), 'We wait.');
     expect(where(anchor, await doc(NEAR, 'We wait.', NEXT))).toBe('found 3-3 "We wait."');
-    expect(where(anchor, await doc('Other.', 'We wait.', 'Words.'))).toBe('found 3-3 "We wait."');
+    expect(where(anchor, await doc('Other.', 'We wait.', 'Words.'))).toBe('lost');
   });
 
-  it('twice, by both neighbours, by one of them, or not at all', async () => {
+  it('twice, by both neighbours or not at all', async () => {
     const twice = await doc(NEAR, 'We wait.', NEXT, 'Between.', 'We wait.', 'End.');
     const anchor = on(twice, 'We wait.');
     expect(anchor.only).toEqual({ text: false, before: true, after: true, both: true, gap: true });
     expect(where(anchor, twice)).toBe('found 3-3 "We wait."');
     expect(where(on(twice, 'We wait.', 'We wait.', 1), twice)).toBe('found 9-9 "We wait."');
-    expect(where(anchor, await doc(NEAR, 'We wait.', 'Another.', 'Between.', 'We wait.', 'End.'))).toBe('found 3-3 "We wait."');
-    expect(where(anchor, await doc('Another.', 'We wait.', NEXT, 'Between.', 'We wait.', 'End.'))).toBe('found 3-3 "We wait."');
+    // The other one may have been moved beside the neighbour.
+    expect(where(anchor, await doc(NEAR, 'We wait.', 'Another.', 'Between.', 'We wait.', 'End.'))).toBe('lost');
+    expect(where(anchor, await doc('Another.', 'We wait.', NEXT, 'Between.', 'We wait.', 'End.'))).toBe('lost');
     expect(where(anchor, await doc('Another.', 'We wait.', 'Another.', 'Between.', 'We wait.', 'End.'))).toBe('lost');
     // It stood twice, so the one left may be either.
     expect(where(anchor, await doc('Another.', 'We wait.', 'Another.'))).toBe('lost');
@@ -144,7 +145,7 @@ describe('12a: words that stood twice, with the picked ones rewritten, are never
 
   it('where all around them differs', async () => {
     const anchor = on(await doc(NEAR, 'We wait.', NEXT, other, 'We wait.', 'End.'), 'We wait.');
-    expect(where(anchor, await doc(NEAR, 'We stop.', NEXT, other, 'We wait.', 'End.'))).toBe('changed 3-3 "We stop."');
+    expect(where(anchor, await doc(NEAR, 'We stop.', NEXT, other, 'We wait.', 'End.'))).toBe('lost');
     expect(where(anchor, await doc('Another.', 'We stop.', NEXT, other, 'We wait.', 'End.'))).toBe('lost');
   });
 
@@ -154,7 +155,7 @@ describe('12a: words that stood twice, with the picked ones rewritten, are never
     expect(where(after, await doc(NEAR, 'We stop.', 'Another.', other, 'We wait.', same))).toBe('lost');
     expect(where(after, await doc('Another.', 'We stop.', same, other, 'We wait.', same))).toBe('lost');
     const before = on(await doc(same, 'We wait.', NEXT, same, 'We wait.', other), 'We wait.');
-    expect(where(before, await doc(same, 'We stop.', NEXT, same, 'We wait.', other))).toBe('changed 3-3 "We stop."');
+    expect(where(before, await doc(same, 'We stop.', NEXT, same, 'We wait.', other))).toBe('lost');
     expect(where(before, await doc('Another.', 'We stop.', NEXT, same, 'We wait.', other))).toBe('lost');
   });
 });
@@ -208,7 +209,7 @@ describe('12a: steps that end alike', () => {
     expect(where(anchor, await drawn('Try it by hand.'))).toBe('lost');
   });
 
-  it('two neighbours that name different places name none', async () => {
+  it('two that stand beside a neighbour each are neither', async () => {
     const next = 'Ask the owner before anything is deleted from the shared folder.';
     const anchor = done(await doc([NEAR, 'Done when green.', next], ['Other.', 'Done when green.']), 0);
     expect(anchor.only).toEqual({ text: false, before: true, after: true, both: true, gap: true });
@@ -290,13 +291,13 @@ describe('12b: at the start or the end of the document', () => {
     expect([where(first, longer), where(last, longer)]).toEqual(['lost', 'lost']);
   });
 
-  it('text added there leaves it found by the other neighbour, or as the only one', async () => {
+  it('text added there leaves it found by the other neighbour, if its words stood once', async () => {
     const twice = await doc('We wait.', NEXT, 'We wait.');
-    expect(where(on(twice, 'We wait.'), await doc('Top.', 'We wait.', NEXT, 'We wait.'))).toBe('found 3-3 "We wait."');
-    const last = on(twice, 'We wait.', 'We wait.', 1);
-    expect(where(last, await doc('We wait.', NEXT, 'We wait.', 'Added.'))).toBe('found 5-5 "We wait."');
-    const once = on(await doc('We wait.', 'Hm.'), 'We wait.');
-    expect(where(once, await doc('Top.', 'We wait.', 'Else.'))).toBe('found 3-3 "We wait."');
+    expect(where(on(twice, 'We wait.'), await doc('Top.', 'We wait.', NEXT, 'We wait.'))).toBe('lost');
+    const first = on(await doc('We wait.', NEXT), 'We wait.');
+    expect(where(first, await doc('Top.', 'We wait.', NEXT))).toBe('found 3-3 "We wait."');
+    const last = on(await doc(NEXT, 'We wait.'), 'We wait.');
+    expect(where(last, await doc(NEXT, 'We wait.', 'Added.'))).toBe('found 3-3 "We wait."');
   });
 
   it('a document that ends in code has nothing after its last word', async () => {
@@ -309,20 +310,36 @@ describe('12b: at the start or the end of the document', () => {
 describe('13, 14: a passage that moved, was rewritten or is gone', () => {
   const doc = (...blocks: string[]) => note(blocks.join('\n\n'));
   const before = () => doc(NEAR, 'We wait\nlonger.', NEXT, 'End.');
+  const MOVED = 'We wait twice as long\nbefore the next try.';
 
   it('13: has new lines after lines were added above it, and where it was moved to', async () => {
     const anchor = on(await before(), 'We wait longer.');
     expect([anchor.start, anchor.end]).toEqual([3, 4]);
     expect(where(anchor, await doc('Top.', 'More.', NEAR, 'We wait\nlonger.', NEXT, 'End.'))).toBe('found 7-8 "We wait longer."');
-    expect(where(anchor, await doc(NEAR, NEXT, 'End.', 'We wait\nlonger.'))).toBe('found 7-8 "We wait longer."');
+    const moved = on(await doc(NEAR, MOVED, NEXT, 'End.'), 'We wait', 'try.');
+    expect(where(moved, await doc(NEAR, NEXT, 'End.', MOVED))).toBe('found 7-8 "We wait twice as long before the next try."');
   });
 
-  it('14: is what stands between its neighbours, and nothing where it was removed', async () => {
+  it('14: is what stands between its neighbours, and lost where it was removed', async () => {
     const anchor = on(await before(), 'We wait longer.');
     expect(where(anchor, await doc(NEAR, 'We stop.', 'At once.', NEXT, 'End.'))).toBe('changed 3-5 "We stop.\nAt once."');
-    expect(where(anchor, await doc(NEAR, NEXT, 'End.'))).toBe('changed 3-3 ""');
+    expect(where(anchor, await doc(NEAR, NEXT, 'End.'))).toBe('lost');
     const word = on(await note(`${NEAR} We wait. ${NEXT}`), 'We wait.');
-    expect(where(word, await note(`${NEAR} ${NEXT}`))).toBe('changed 1-1 ""');
+    expect(where(word, await note(`${NEAR} ${NEXT}`))).toBe('lost');
+    const inside = on(await note(`${NEAR}(We wait.)${NEXT}`), 'We wait.');
+    expect(where(inside, await note(`${NEAR}()${NEXT}`))).toBe('lost');
+  });
+
+  it('14: is what stands in its place, though its words stand somewhere else now', async () => {
+    const anchor = on(await before(), 'We wait longer.');
+    const quoted = 'We wait longer. It was in the last report.';
+    expect(where(anchor, await doc(NEAR, 'We stop.', NEXT, 'End.', quoted))).toBe('changed 3-3 "We stop."');
+    // One kept only by its start has no such place, and is lost.
+    const long = Array.from({ length: 60 }, (_, i) => `item ${i}`);
+    const cut = on(await doc(NEAR, ...long, NEXT), 'item 0', 'item 59');
+    expect([cut.cut, cut.only.gap]).toEqual([true, true]);
+    expect(where(cut, await doc(NEAR, 'We stop.', NEXT, ...long))).toBe('lost');
+    expect(where(cut, await doc(NEAR, NEXT, ...long))).toBe('lost');
   });
 
   it('14: is lost once a neighbour is rewritten too, stands twice, or is too far away', async () => {
@@ -357,16 +374,21 @@ describe('15: every match is exact', () => {
     const inside = items();
     inside.splice(50, 0, 'new', 'more');
     expect(lines(placePassage(anchor, await doc(inside, NEXT)))).toEqual(['found', 3, 125]);
-    // Without its end, as many lines on as it had, and no line the document doesn't have.
-    expect(lines(placePassage(anchor, await doc(items(), 'Another.', 'End.')))).toEqual(['found', 3, 121]);
-    expect(lines(placePassage(anchor, await doc(items().slice(0, 45))))).toEqual(['found', 3, 91]);
+    // Without its end it isn't known what of the rest is it.
+    expect(lines(placePassage(anchor, await doc(items(), 'Another.', 'End.')))).toBe('lost');
+    expect(lines(placePassage(anchor, await doc(items().slice(0, 45))))).toBe('lost');
+    // Nor without its start.
+    expect(lines(placePassage(anchor, await note(['Another.', ...items(), NEXT].join('\n\n'))))).toBe('lost');
     // It is never looked for between its neighbours.
     expect(lines(placePassage(anchor, await doc(['rewritten'], NEXT)))).toBe('lost');
     const last = on(await doc(items()), 'item 0', 'item 59');
     expect([last.after, lines(placePassage(last, await doc(items())))]).toEqual(['', ['found', 3, 121]]);
     // At the document's end it isn't known whether the new lines are inside it.
-    expect(lines(placePassage(last, await doc(inside)))).toEqual(['found', 3, 121]);
-    expect(lines(placePassage(last, await doc(items(), NEXT, 'More.')))).toEqual(['found', 3, 121]);
+    expect(lines(placePassage(last, await doc(inside)))).toBe('lost');
+    expect(lines(placePassage(last, await doc(items(), NEXT, 'More.')))).toBe('lost');
+    const short = on(await doc(items(), 'End.'), 'item 0', 'item 59');
+    expect(lines(placePassage(short, await doc(items(), 'End.')))).toEqual(['found', 3, 121]);
+    expect(lines(placePassage(short, await doc(items(), 'More.', 'End.')))).toBe('lost');
   });
 
   it('nor does one kept only by its start end at a text that stood elsewhere too', async () => {
@@ -376,10 +398,13 @@ describe('15: every match is exact', () => {
     const lines = (place: ReturnType<typeof placePassage>) => ('first' in place ? [place.at, place.first, place.last] : place.at);
     const drawn = await doc(LONG, 'Between.', 'More.', LONG);
     const anchor = on(drawn, 'item 0', 'item 59');
-    expect([anchor.only.gap, lines(placePassage(anchor, drawn))]).toEqual([false, ['found', 3, 121]]);
-    // Untouched, it is known up to its end.
-    expect(placePassage(anchor, drawn)).toMatchObject({ end: drawn.text.indexOf('item 59') + 7 });
-    expect(lines(placePassage(anchor, await doc('Another.', 'Between.', 'More.', LONG)))).toEqual(['found', 3, 121]);
+    // Even untouched it has two ends.
+    expect([anchor.only.gap, lines(placePassage(anchor, drawn))]).toEqual([false, 'lost']);
+    const above = on(await note(['Top.', LONG, NEAR, ...items, LONG].join('\n\n')), 'item 0', 'item 59');
+    expect(above.only.gap).toBe(false);
+    expect(placePassage(above, await note(['Top.', LONG, NEAR, ...items, LONG].join('\n\n')))).toMatchObject({ at: 'found', first: 7, last: 125 });
+    expect(placePassage(above, await note(['Top.', LONG, NEAR, ...items, 'New.', LONG].join('\n\n')))).toEqual({ at: 'lost' });
+    expect(lines(placePassage(anchor, await doc('Another.', 'Between.', 'More.', LONG)))).toBe('lost');
   });
 
   it('nor at a text that stands inside it now and after it', async () => {
@@ -387,34 +412,32 @@ describe('15: every match is exact', () => {
     const anchor = on(await note([NEAR, ...items, NEXT].join('\n\n')), 'item 0', 'item 59');
     expect([anchor.only.gap, anchor.after]).toEqual([true, `\n${NEXT}`]);
     const copied = await note([NEAR, ...items.slice(0, 50), NEXT, ...items.slice(50), NEXT].join('\n\n'));
-    expect(placePassage(anchor, copied)).toMatchObject({ at: 'found', first: 3, last: 121 });
+    expect(placePassage(anchor, copied)).toEqual({ at: 'lost' });
   });
 
   it('one kept only by its start is found by what is before it when its double is removed', async () => {
     const items = Array.from({ length: 60 }, (_, i) => `item ${i}`);
-    const anchor = on(await note([NEAR, ...items, NEXT, 'Again.', ...items, 'End.'].join('\n\n')), 'item 0', 'item 59');
+    const after = `${NEXT} ${'It goes on. '.repeat(4).trim()}`;
+    const anchor = on(await note([NEAR, ...items, after, 'Again.', ...items, 'End.'].join('\n\n')), 'item 0', 'item 59');
     expect([anchor.cut, anchor.only]).toEqual([true, { text: false, before: true, after: false, both: true, gap: true }]);
-    expect(placePassage(anchor, await note([NEAR, ...items, NEXT, 'Again.', 'End.'].join('\n\n')))).toMatchObject({ at: 'found', first: 3, last: 121 });
+    expect(placePassage(anchor, await note([NEAR, ...items, after, 'Again.', 'End.'].join('\n\n')))).toMatchObject({ at: 'found', first: 3, last: 121 });
   });
 });
 
 describe('the work a large document takes', () => {
   /** A text of equal lines, which is read without drawing it. */
   const plain = (text: string): DrawnNote =>
-    ({ type: 'passage', file: null, text, blocks: [{ start: 0, end: text.length, first: 1, last: 1, code: false }], diagrams: [] });
+    ({ type: 'passage', file: null, text, blocks: [{ start: 0, end: text.length, first: 1, last: 1, code: false, cell: false }], diagrams: [] });
   const took = (run: () => void) => { const from = performance.now(); run(); return performance.now() - from; };
   const line = 'The same line of a list, which stands here again and again.\n';
 
-  it('is bounded where a neighbour stands in many places, and past the bound a passage is lost', () => {
+  it('is bounded where a neighbour stands in many places', () => {
     const anchor = on(plain(`${line}We wait.\n${NEXT}\n`), 'We wait.');
     // The words and one neighbour are gone, and the other is everywhere.
     const large = plain(line.repeat(28_000));
     let place: ReturnType<typeof placePassage> | undefined;
     expect(took(() => { place = placePassage(anchor, large); })).toBeLessThan(1_000);
     expect(place).toEqual({ at: 'lost' });
-    const after = (lines: number) =>
-      placePassage(anchor, plain(`${line.repeat(lines)}${'x'.repeat(5_000)}\n${line}We stop.\n${NEXT}\n`)).at;
-    expect([after(900), after(1_200)]).toEqual(['changed', 'lost']);
   });
 
   it('is small for many comments on a word that stands everywhere', () => {
@@ -431,7 +454,7 @@ describe('rules of single cases', () => {
     expect(placePassage({ ...on(drawn, 'ha ha'), before: '', after: 'x', only: { text: true, before: true, after: true, both: true, gap: true } }, drawn)).toEqual({ at: 'lost' });
   });
 
-  it('the end of one kept by its start is looked for up to 20,000 characters on', async () => {
+  it('one kept by its start may have grown', async () => {
     const items = (n: number) => Array.from({ length: 50 }, (_, i) => `item ${i}${'x'.repeat(n)}`);
     const doc = (n: number, more: string[] = []) => note([NEAR, ...items(n), ...more, NEXT].join('\n\n'));
     const anchor = on(await doc(1), 'item 0x', 'item 49x');
@@ -440,20 +463,191 @@ describe('rules of single cases', () => {
       const place = placePassage(anchor, await doc(1, more));
       return 'first' in place ? place.last : place.at;
     };
-    expect(await last(['y'.repeat(19_000)])).toBe(103);
-    // Too far: as many lines as it had.
-    expect(await last(['y'.repeat(21_000), 'more'])).toBe(101);
+    expect(await last(['y'.repeat(21_000), 'more'])).toBe(105);
   });
 
   it('a line past a code block’s last is its last', () => {
     const text = 'a\nb\nc';
-    const drawn: DrawnNote = { type: 'passage', file: null, text, blocks: [{ start: 0, end: 5, first: 4, last: 5, code: true }], diagrams: [] };
+    const drawn: DrawnNote = { type: 'passage', file: null, text, blocks: [{ start: 0, end: 5, first: 4, last: 5, code: true, cell: false }], diagrams: [] };
     expect(on(drawn, 'c')).toMatchObject({ start: 5, end: 5 });
   });
 
   it('text after the code or the list in a tight item has the item’s lines', async () => {
     expect(on(await note('- one\n  ```\n  let a;\n  ```\n  after\n- two'), 'after')).toMatchObject({ start: 1, end: 5 });
     expect(on(await note('- one\n  - inner\n\n  after\n- two'), 'after').end).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe('515: found is the passage itself', () => {
+  const join = (...blocks: string[]) => blocks.join('\n\n');
+  const [ALPHA, BETA, MIKE, ZULU] = ['Alpha', 'Beta', 'Mike', 'Zulu'].map((name) => `${name} is one of the steps of this plan.`) as [string, string, string, string];
+  const list = (...items: string[]) => items.map((item) => `- ${item}`).join('\n');
+  const table = (...rows: string[][]) => ['| A | B |', '| - | - |', ...rows.map((row) => `| ${row.join(' | ')} |`)].join('\n');
+  const OLD = 'Wait twice before retrying.';
+  const REPORT = 'The report of the last run is kept.';
+
+  it.each<[what: string, was: string, picked: string, now: string, place: string]>([
+    ['paragraphs that were sorted', join(ALPHA, ZULU, MIKE, BETA), ZULU, join(ALPHA, BETA, MIKE, ZULU), `found 7-7 "${ZULU}"`],
+    ['list items that were sorted', list(ALPHA, ZULU, MIKE, BETA), ZULU, list(ALPHA, BETA, MIKE, ZULU), `found 4-4 "${ZULU}"`],
+    ['a heading that was moved', join(ALPHA, `## ${ZULU}`, MIKE), ZULU, join(ALPHA, MIKE, `## ${ZULU}`), `found 5-5 "${ZULU}"`],
+    ['a word that is part of a longer one now', `${NEAR} connected ${NEXT}`, 'connected', `${NEAR} disconnected ${NEXT}`, `changed 1-1 "disconnected"`],
+    ['the same at its end', `${NEAR} connect ${NEXT}`, 'connect', `${NEAR} connected ${NEXT}`, `changed 1-1 "connected"`],
+    ['a word with an apostrophe now', `${NEAR} can ${NEXT}`, 'can', `${NEAR} can’t ${NEXT}`, 'changed 1-1 "can’t"'],
+    ['the same, typed straight', `${NEAR} can ${NEXT}`, 'can', `${NEAR} can't ${NEXT}`, `changed 1-1 "can't"`],
+    ['the end of a word with an apostrophe', `${NEAR} hui ${NEXT}`, 'hui', `${NEAR} aujourd’hui ${NEXT}`, 'changed 1-1 "aujourd’hui"'],
+    ['a word after a quotation mark now', `${NEAR} can ${NEXT}`, 'can', `Edited. 'can ${NEXT}`, 'found 1-1 "can"'],
+    ['a word beside its neighbour, the other one edited', `${NEAR} connected ${NEXT}`, 'connected', `Edited. connected ${NEXT}`, 'found 1-1 "connected"'],
+    ['words that are quoted elsewhere, with a neighbour there too', join(NEAR, OLD, NEXT), OLD,
+      join(NEAR, 'Use one attempt.', NEXT, `It said: ${OLD}`, REPORT, NEXT), 'lost'],
+    ['words that are quoted elsewhere', join(NEAR, OLD, NEXT), OLD, join(NEAR, 'Use one attempt.', NEXT, `It said: ${OLD}`), 'changed 3-3 "Use one attempt."'],
+    ['the same beside a copy of its neighbour', join(NEAR, OLD, NEXT), OLD, join(NEAR, 'Use one attempt.', NEXT, NEAR, OLD), `found 9-9 "${OLD}"`],
+    ['a quotation beside a copy of its neighbour', join(NEAR, OLD, NEXT), OLD, join(NEAR, 'Use one attempt.', NEXT, NEAR, `${OLD} It was so.`), 'lost'],
+    ['a block that is the end of another one now', join(REPORT, OLD, NEXT), OLD, join(`We said: ${OLD}`, NEXT), 'lost'],
+    ['a block that is the start of another one now', join(NEAR, OLD, REPORT), OLD, join(NEAR, `${OLD} We said so.`), 'lost'],
+    ['a sentence that is quoted elsewhere, after its words were rewritten', join(NEAR, 'The log queue is read again from its very start.'), 'log queue',
+      join(NEAR, 'The wait list is read again from its very start.', 'Before: The log queue is read again from its very start.'), 'lost'],
+    ['the same, with what was before them', join('The very first of all to be read is log queue.', NEXT), 'log queue',
+      join('The very first of all to be read is wait list.', NEXT, 'Before: The very first of all to be read is log queue.'), 'lost'],
+    ['words moved into another sentence', join(NEAR, OLD, NEXT), OLD, join(NEAR, NEXT, `${REPORT} ${OLD}`), 'lost'],
+    ['states that were swapped', list('A', 'Done', 'B', 'Open'), 'Done', list('A', 'Open', 'B', 'Done'), 'lost'],
+    ['a short block moved away from both neighbours', join(NEAR, 'Done', NEXT + NEXT, REPORT), 'Done', join(NEAR, REPORT, NEXT + NEXT, 'Done'), 'lost'],
+    ['one of two alike, removed', join(NEAR, 'LGTM', NEXT, REPORT, 'LGTM'), 'LGTM', join(NEAR, NEXT, REPORT, 'LGTM'), 'lost'],
+    ['one of two long ones alike, removed', join(NEAR, OLD, NEXT, REPORT, OLD), OLD, join(NEAR, NEXT, REPORT, OLD), 'lost'],
+    ['one of two alike, with another block in its place', join(NEAR, OLD, NEXT, REPORT, OLD), OLD, join(NEAR, REPORT, NEXT, OLD), 'lost'],
+    ['two alike, of which the other one stands beside its neighbour', join(NEAR, OLD, NEXT, REPORT, OLD), OLD, join(NEAR, 'Rewritten.', REPORT, OLD, NEXT), 'lost'],
+    ['a long block that stands twice now', join(NEAR, OLD, NEXT), OLD, join(OLD, REPORT, OLD), 'lost'],
+    ['a cell that was sorted', table([ALPHA, OLD], [BETA, 'No.']), OLD, table([BETA, OLD], [ALPHA, 'No.']), 'lost'],
+    ['a cell that is a paragraph now', table([ALPHA, OLD], [BETA, 'No.']), OLD, join(BETA, OLD), 'lost'],
+    ['a line of code that is a paragraph now', `\`\`\`\n${ALPHA}\n${OLD}\n${BETA}\n\`\`\``, OLD, join(MIKE, OLD), 'lost'],
+    ['a line of a paragraph that is one of its own now', join(`${ALPHA}  \n${OLD}  \n${BETA}`, MIKE), OLD, join(MIKE, OLD), 'lost'],
+    ['the first line of a paragraph that is one of its own now', join(`${OLD}  \n${BETA}`, MIKE), OLD, join(MIKE, OLD), 'lost'],
+    ['the last line of a paragraph that is one of its own now', join(MIKE, `${BETA}  \n${OLD}`), OLD, join(OLD, MIKE), 'lost'],
+    ['a paragraph that is a line of another one now', join(ALPHA, OLD, BETA), OLD, join(MIKE, `${ZULU}  \n${OLD}  \n${MIKE}`), 'lost'],
+    ['blocks with code between them', join(ALPHA, OLD, '```\nlet a;\n```', REPORT, BETA), `${OLD}\nlet a;\n\n${REPORT}`, join(BETA, MIKE, OLD, '```\nlet a;\n```', REPORT), 'lost'],
+    ['an item that has items of its own', `- ${ALPHA}\n- ${OLD}\n  - ${BETA}\n- ${MIKE}`, OLD, `- ${MIKE}\n- ${ALPHA}\n- ${OLD}\n  - ${ZULU}`, `found 3-3 "${OLD}"`],
+    ['a line of code that was moved', `\`\`\`\n${ALPHA}\n${OLD}\n${BETA}\n\`\`\``, OLD, `\`\`\`\n${OLD}\n${MIKE}\n\`\`\``, 'lost'],
+    ['one beside each of its neighbours', join(NEAR, OLD, NEXT), OLD, join(NEAR, OLD, REPORT, OLD, NEXT), 'lost'],
+    ['a part of a sentence that was rewritten, and is a heading now', join(NEAR, `First: ${OLD} Then stop.`, NEXT), OLD, join(NEAR, 'Use one attempt.', NEXT, `## ${OLD}`), 'lost'],
+  ])('%s', async (_what, was, picked, now, place) => {
+    const anchor = on(await note(was), picked);
+    expect(where(anchor, await note(was))).toMatch(/^found /);
+    expect(where(anchor, await note(now))).toBe(place);
+  });
+
+  it('a long one with two ends that may be its own is lost', async () => {
+    const same = 'The same phrase follows both of them, and is longer than sixty characters.';
+    const source = `${'x'.repeat(2_048)} ${same} It ends. ${same} And on.`;
+    const drawn = await note(source);
+    const anchor = passageAt(drawn, 0, source.indexOf(' It ends.') + 9)!;
+    expect(anchor.cut).toBe(true);
+    expect(where(anchor, drawn)).toBe('lost');
+  });
+
+  it('a long one that was followed by a few words up to the end is only found before the end', async () => {
+    const long = (end: string, before = '') => `${before}${'x'.repeat(2_048)} The rest of it.${end}`;
+    const kept = async (source: string, picked: string) => passageAt(await note(source), source.indexOf('x'), source.lastIndexOf(picked) + picked.length)!;
+    const anchor = await kept(long(' End.'), 'rest of it.');
+    expect([anchor.cut, anchor.after]).toEqual([true, ' End.']);
+    // The ending is in the passage now.
+    expect(where(anchor, await note(`${'x'.repeat(2_048)} The End. rest of it.`))).toBe('lost');
+    // It says the same in the middle too, and nothing changed.
+    const twice = long(' End. More of it. End.');
+    const drawn = await note(twice);
+    expect(placePassage(await kept(twice, 'More of it.'), drawn)).toMatchObject({ at: 'found', end: twice.length - 5 });
+  });
+
+  it('a few words before a long one don’t say where it starts, its own text does', async () => {
+    const source = `Hi. ${'x'.repeat(2_048)} The rest of it. ${NEXT}`;
+    const start = source.indexOf('x');
+    const anchor = passageAt(await note(source), start, source.indexOf(` ${NEXT}`))!;
+    expect([anchor.cut, anchor.before]).toEqual([true, 'Hi. ']);
+    const above = `Hi. New. ${source}`;
+    expect(placePassage(anchor, await note(above))).toMatchObject({ at: 'found', start: above.indexOf('x') });
+    expect(where(anchor, await note(`Hi. New. ${source.slice(4)}`))).toBe('lost');
+  });
+
+  it('a long one that was moved, or whose start was, is lost', async () => {
+    const items = Array.from({ length: 60 }, (_, i) => `item ${i}`);
+    const anchor = on(await note(join(NEAR, ...items, NEXT)), 'item 0', 'item 59');
+    expect(anchor.cut).toBe(true);
+    expect(where(anchor, await note(join(...items, NEAR, NEXT)))).toBe('lost');
+    expect(where(anchor, await note(join(NEXT, NEAR, ...items)))).toBe('lost');
+  });
+
+  /** A repeatable random number below `n`. */
+  const dice = (seed: number) => (n: number): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 2 ** 32) * n);
+  };
+
+  it('whatever is sorted, moved, edited, inserted or removed', () => {
+    interface Block { id: number; text: string }
+    const WORDS = ['connected', 'queue', 'wait', 'retry', 'the', 'owner', 'release', 'Done', 'Open', 'log'];
+    const count = { found: 0, changed: 0, lost: 0 };
+    const wrong: string[] = [];
+    for (let seed = 0; seed < 6_000; seed += 1) {
+      const roll = dice(seed * 7919 + 1);
+      const words = (n: number) => Array.from({ length: n }, () => WORDS[roll(WORDS.length)]!).join(' ');
+      let ids = 0;
+      const block = (text: string): Block => ({ id: ids += 1, text });
+      const fresh = () => block(words(roll(3) === 0 ? 1 : 1 + roll(12)));
+      let blocks = Array.from({ length: 3 + roll(6) }, fresh);
+      // Some blocks say the same.
+      if (roll(2) === 0) blocks.splice(roll(blocks.length), 0, block(blocks[roll(blocks.length)]!.text));
+      const was = drawnNote(blocks.map(({ text }) => text));
+      const [first, last] = [roll(blocks.length), roll(3) === 0 ? 1 : 0].map((n, i, all) => (i === 0 ? n : Math.min(all[0]! + n, blocks.length - 1))) as [number, number];
+      let [from, to] = [was.blocks[first]!.start, was.blocks[last]!.end];
+      if (first === last && roll(2) === 0) {
+        const each = [...blocks[first]!.text.matchAll(/\w+/g)];
+        const start = roll(each.length);
+        const end = start + roll(Math.min(3, each.length - start));
+        to = from + each[end]!.index + each[end]![0].length;
+        from += each[start]!.index;
+      }
+      const anchor = passageAt(was, from, to)!;
+      const picked = [blocks[first]!, blocks[last]!].map(({ id, text }) => ({ id, text }));
+      // With the passage removed, a copy of it or of all that was around it would be it.
+      const copies = roll(2) === 0;
+      for (let step = 1 + roll(3); step > 0; step -= 1) {
+        const at = roll(blocks.length);
+        const { id, text } = blocks[at]!;
+        const act = roll(9);
+        if (act === 7) {
+          if (blocks.length > 1 && !copies) blocks.splice(at, 1);
+          continue;
+        }
+        if (act === 0) blocks = [...blocks].sort((a, b) => (a.text < b.text ? -1 : a.text > b.text ? 1 : 0));
+        else if (act === 1) blocks.splice(roll(blocks.length), 0, ...blocks.splice(at, 1));
+        else if (act === 2) blocks[at] = { id, text: text.replace(anchor.text, 'something else') };
+        else if (act === 3) blocks[at] = { id, text: [text.replace(anchor.text, `dis${anchor.text}`), text.replace(anchor.text, `${anchor.text}s`), `${text} ${words(2)}`][roll(3)]! };
+        else if (act === 4) blocks.splice(at, 0, fresh());
+        else if (act === 5) blocks.splice(at, 0, block(`It said: ${anchor.text} and more`));
+        // The whole of what stood there, or the start of it, in another sentence.
+        else if (act === 8 && copies) blocks.splice(at, 0, block(`Before: ${picked[0]!.text} and more`));
+        // A whole block that is rewritten may be taken for a copy of it.
+        // So may a part of one be for a copy beside it, as a sentence that became a paragraph.
+        else if (act === 6 && copies && first === last && anchor.text !== picked[0]!.text && ![id, blocks[at - 1]?.id].includes(picked[0]!.id)) {
+          blocks.splice(at, 0, block(anchor.text));
+        }
+      }
+      const now = drawnNote(blocks.map((one) => one.text));
+      const place = placePassage(anchor, now);
+      count[place.at as keyof typeof count] += 1;
+      if (place.at !== 'found') continue;
+      const holds = (offset: number) => blocks[now.blocks.findIndex(({ start, end }) => start <= offset && offset < end)]!;
+      const ends = [holds(place.start), holds(place.end - 1)];
+      const own = ends.filter(({ id }, i) => id === picked[i]!.id).length;
+      // Nothing tells two blocks that say the same apart once one has all that was around the
+      // other, nor a passage of several blocks from one put together of such.
+      const twin = (now.text.slice(0, place.start).endsWith(anchor.before) && now.text.slice(place.end).startsWith(anchor.after))
+        || (first !== last && ends.every(({ text }, i) => text === picked[i]!.text));
+      // A passage is of whole words here.
+      const inWord = /\w\w/.test(now.text.slice(Math.max(0, place.start - 1), place.start + 1)) && place.start > 0
+        || /\w\w/.test(now.text.slice(place.end - 1, place.end + 1));
+      if (now.text.slice(place.start, place.end) !== anchor.text || inWord || (own < 2 && !twin)) wrong.push(`${seed}: ${JSON.stringify([was.text, anchor.text, now.text])}`);
+    }
+    expect(wrong.slice(0, 3)).toEqual([]);
+    expect([count.found > 1_500, count.changed > 100, count.lost > 500]).toEqual([true, true, true]);
   });
 });
 
@@ -464,11 +658,11 @@ describe('16: what a panel shows now', () => {
   const part: PartAnchor = { type: 'part', kind: 'node', id: 'B', text: 'Retry?', cut: false, lost: false };
 
   it('a passage of another file, of the panel’s own text or in a diagram is elsewhere, and is found again', async () => {
-    const anchor = on(await note('We wait.', 'docs/plan.md'), 'We wait.');
+    const anchor = on(await note(`We wait.\n\n${NEXT}`, 'docs/plan.md'), 'We wait.');
     expect(where(anchor, await note('We wait.', 'docs/old.md'))).toBe('other');
     expect(where(anchor, await note('We wait.'))).toBe('other');
     expect(placePassage(anchor, diagram)).toEqual({ at: 'other' });
-    expect(where(anchor, await note('Top.\n\nWe wait.', 'docs/plan.md'))).toBe('found 3-3 "We wait."');
+    expect(where(anchor, await note(`Top.\n\nWe wait.\n\n${NEXT}`, 'docs/plan.md'))).toBe('found 3-3 "We wait."');
     const own = on(await note('We wait.'), 'We wait.');
     expect(where(own, await note('We wait.', 'docs/plan.md'))).toBe('other');
   });

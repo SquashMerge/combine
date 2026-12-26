@@ -3,7 +3,7 @@ import type { ReactElement, ReactNode } from 'react';
 import { loadRecordsTable } from '../lazy';
 import type { RecordsTableFactory } from '../lazy';
 import { bindView, errorText } from './binder';
-import type { BoundNode, ViewError, Zone } from './binder';
+import type { BoundAbout, BoundNode, ViewError, Zone } from './binder';
 import { Markdown, useMarkdown } from './markdown';
 import type { MarkdownInput } from './markdown';
 import { LoadMore, PageSentinel, recordCollection } from './LoadMore';
@@ -21,6 +21,7 @@ import { ViewList } from './ViewList';
 import { ViewSitesContext } from './viewSites';
 import type { ViewSites } from './viewSites';
 import { ViewTable } from './ViewTable';
+import { type DrawnMarkdown, type ViewText, ViewTextsContext } from './viewTexts';
 import './view.css';
 
 export interface ViewProps {
@@ -43,6 +44,7 @@ export interface ViewProps {
 
 function inputsOf(tree: BoundNode | null) {
   const markdown: MarkdownInput[] = [];
+  const texts: { path: string; text: string; about: BoundAbout }[] = [];
   let table: string | null = null;
   function visit(node: BoundNode, path: string): void {
     switch (node.node) {
@@ -56,6 +58,7 @@ function inputsOf(tree: BoundNode | null) {
         break;
       case 'markdown':
         markdown.push([`${path}/text`, node.text]);
+        if (node.about !== undefined) texts.push({ path: `${path}/text`, text: node.text, about: node.about });
         break;
       case 'table':
         table ??= path;
@@ -63,7 +66,7 @@ function inputsOf(tree: BoundNode | null) {
     }
   }
   if (tree !== null) visit(tree, '');
-  return { markdown, table };
+  return { markdown, texts, table };
 }
 
 function useTableFactory(needed: boolean) {
@@ -85,7 +88,9 @@ function useTableFactory(needed: boolean) {
 interface Drawing {
   records: readonly unknown[];
   factory: RecordsTableFactory | null;
-  fragments?: ReadonlyMap<string, DocumentFragment>;
+  fragments?: ReadonlyMap<string, DrawnMarkdown>;
+  /** The texts that can be commented on, by their paths. */
+  texts?: ReadonlyMap<string, ViewText>;
   markdownFailed: boolean;
   pageEnd: { collection: RecordCollection; marker: ReactElement } | null;
 }
@@ -162,7 +167,7 @@ function DrawNode({ node, path, drawing }: {
       return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
     }
     case 'markdown':
-      return <Markdown fragment={drawing.fragments?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} tooltip={node.tooltip} />;
+      return <Markdown fragment={drawing.fragments?.get(`${path}/text`)?.fragment} text={drawing.texts?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} tooltip={node.tooltip} />;
     case 'diff':
       return (
         <div className="combine-view__diff-node" ref={ref} tabIndex={site.tabIndex}>
@@ -222,6 +227,12 @@ export function View({
   const inputs = useMemo(() => inputsOf(tree), [tree]);
   const table = useTableFactory(inputs.table !== null);
   const markdown = useMarkdown(inputs.markdown);
+  const holder = useContext(ViewTextsContext);
+  const shownTexts = useMemo(() => (
+    holder === undefined || preparing || inputs.texts.length === 0 || !markdown?.ok ? null : holder.prepare(inputs.texts, markdown.fragments)
+  ), [holder, inputs, markdown, preparing]);
+  const texts = useMemo(() => new Map(shownTexts?.map((text) => [text.path, text])), [shownTexts]);
+  useLayoutEffect(() => (shownTexts === null ? undefined : holder?.show(shownTexts)), [holder, shownTexts]);
   const readiness = useMemo((): ViewReadiness => {
     if (errors.length > 0) return { status: 'failed', step: 2, errors: errors.map(diagnostic) };
     if (bound?.ok === false) return { status: 'failed', step: 2, errors: bound.errors.map(diagnostic) };
@@ -290,6 +301,7 @@ export function View({
     records,
     factory: table?.ok ? table.factory : null,
     fragments: markdown?.ok ? markdown.fragments : undefined,
+    texts,
     markdownFailed: liveMarkdownFailure,
     pageEnd: sentinel !== undefined && collection !== null
       ? { collection, marker: <PageSentinel binding={sentinel} /> } : null,

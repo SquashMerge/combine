@@ -9,7 +9,7 @@ import {
   type PanelRequest,
   type PanelThread,
   type PartAnchor,
-  type PassageAnchor,
+  type ItemText, type PassageAnchor,
   type RequestView,
   type ThreadMessage,
   type ThreadPhase,
@@ -352,5 +352,37 @@ describe('comments on a passage and on a part of a diagram', () => {
     expect([diff, passage, note, node, { ...passage, file: 'é'.repeat(511) }, { ...node, id: 'é'.repeat(255) }].map(unquotable))
       .toEqual([false, false, false, false, false, false]);
     expect([{ ...passage, file: `${'é'.repeat(511)}a` }, { ...node, id: `${'é'.repeat(255)}a` }].map(unquotable)).toEqual([true, true]);
+  });
+
+  describe('515: on a passage of a record’s text', () => {
+    const subject = { id: '0123456789abcdef', label: 'acme/widgets#12' };
+    const at = (over: Partial<ItemText> = {}): PassageAnchor => ({
+      ...note, of: { subject, part: 'comment', id: 'c1', author: 'ann', url: 'https://tracker.test/12#c1', ...over },
+    });
+    const all = [at(), at({ author: null }), at({ part: 'review' }), at({ part: 'description', id: null, author: null })];
+
+    it('are named by whose text it is', () => {
+      expect(all.map(linesLabel)).toEqual(["ann's comment", 'A comment', "ann's review", 'The description']);
+      expect(all.map(commentLabel)).toEqual(["Comment on ann's comment", 'Comment on a comment', "Comment on ann's review", 'Comment on the description']);
+      expect(all.map(subjectOf)).toEqual(all.map(() => 'text:0123456789abcdef'));
+      expect([at(), at({ subject: { ...subject, label: '' } })].map(subjectLabel)).toEqual(['acme/widgets#12', 'Another record']);
+    });
+
+    it('are the same comment by the text’s ID, whatever its author, link or label are now', () => {
+      expect(sameAnchor(at(), at({ author: null, url: null, subject: { ...subject, label: 'renamed' } }))).toBe(true);
+      for (const other of [{ id: 'c2' }, { part: 'review' as const }, { subject: { ...subject, id: 'fedcba9876543210' } }]) {
+        expect(sameAnchor(at(), at(other))).toBe(false);
+      }
+      expect([sameAnchor(at(), note), sameAnchor(note, at())]).toEqual([false, false]);
+    });
+
+    it('are read whole or refused', () => {
+      const read = (anchor: unknown) => parsePanelThread({
+        agent: null, hold: null, otherApp: null, requests: [], drafts: [{ id: '1', text: 'Why?', anchor, createdMs: 1, updatedMs: 1 }],
+      }).drafts[0]!.anchor;
+      expect(all.map(read)).toEqual(all);
+      for (const key of ['subject', 'part', 'id', 'author', 'url']) expect(() => read(at({ [key]: undefined }))).toThrow(key);
+      expect(() => read(at({ part: 'title' as never }))).toThrow('part');
+    });
   });
 });

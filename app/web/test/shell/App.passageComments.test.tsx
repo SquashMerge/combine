@@ -5,6 +5,7 @@ import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutNode } from '../../src/model/layout';
 import type { PanelDraft, PanelThread, PassageAnchor } from '../../src/model/panelThreads';
 import type { PanelContent, PanelSummary } from '../../src/model/panels';
+import { neighboursOf } from '../../src/model/passage';
 import type { RendererName } from '../../src/model/render';
 import { keepFileChanges } from '../../src/panels/fileBase';
 import { keepMarkdownPlaces } from '../../src/panels/markdownReader';
@@ -113,8 +114,14 @@ const escape = async () => { fireEvent.keyDown(document.activeElement!, { key: '
 const resolve = async (run: () => void) => { await act(async () => { run(); }); await flush(); };
 const marks = () => [...document.querySelectorAll<HTMLElement>('.panel-comments-mark')];
 
+/** What the drawn document has around the words, if it has them. */
+const around = (words: string): { before: string; after: string } => {
+  const drawn = TEXT.replaceAll('\n\n', '\n').replace('# ', '');
+  const at = drawn.indexOf(words);
+  return at < 0 ? { before: '', after: '' } : neighboursOf(drawn, at, at + words.length);
+};
 const on = (text: string, line: number, file: string | null = 'docs/plan.md'): PassageAnchor =>
-  ({ type: 'passage', file, start: line, end: line, text, before: '', after: '', cut: false, only: { text: true, before: true, after: true, both: true, gap: true }, lost: false });
+  ({ type: 'passage', file, start: line, end: line, text, ...around(text), cut: false, only: { text: true, before: true, after: true, both: true, gap: true }, lost: false });
 const thread = (...anchors: PassageAnchor[]): PanelThread => ({
   agent: { terminal: 'term-1' as TermId, app: 'codex' }, hold: null, otherApp: null, requests: [],
   drafts: anchors.map((anchor, at): PanelDraft => ({ id: String(at + 1) as DecimalU64, text: `draft ${at + 1}`, anchor, createdMs: 1, updatedMs: 1 })),

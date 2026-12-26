@@ -25,10 +25,10 @@ use crate::core::{
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
-    AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, NoteBlock,
-    Only, PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine, ReplyKind,
-    RequestOrigin, RequestPhase, Said, SpaceId, Subject, TermState, Thread, ThreadAgent,
-    ThreadMessage, TrackerItem,
+    AboutThread, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft, DraftPlace, ItemText,
+    NoteBlock, Only, PanelPresence, PanelRequest, PartAnchor, PartKind, PassageAnchor, QuotedLine,
+    ReplyKind, RequestOrigin, RequestPhase, Said, SpaceId, Subject, TermState, TextPart, Thread,
+    ThreadAgent, ThreadMessage, TrackerItem,
 };
 use crate::ports::{BackendError, BackendResult, NoThreadStore, PromptOutcome, ThreadStore};
 
@@ -1183,6 +1183,8 @@ fn wire_anchor(anchor: &Anchor) -> wire::Anchor {
                 gap: passage.only.gap,
             },
             lost: passage.lost,
+            whole: passage.whole,
+            of: passage.of.as_ref().map(wire_item_text),
         }),
         Anchor::Part(part) => wire::Anchor::Part(wire::PartAnchor {
             kind: match part.kind {
@@ -1206,6 +1208,23 @@ fn wire_anchor(anchor: &Anchor) -> wire::Anchor {
                 relabelled: note.relabelled,
             }),
         }),
+    }
+}
+
+fn wire_item_text(of: &ItemText) -> wire::ItemText {
+    wire::ItemText {
+        subject: wire::Subject {
+            id: of.subject.id.clone(),
+            label: of.subject.label.clone(),
+        },
+        part: match of.part {
+            TextPart::Description => wire::TextPart::Description,
+            TextPart::Comment => wire::TextPart::Comment,
+            TextPart::Review => wire::TextPart::Review,
+        },
+        id: of.id.clone(),
+        author: of.author.clone(),
+        url: of.url.clone(),
     }
 }
 
@@ -1269,6 +1288,8 @@ fn model_anchor(anchor: wire::Anchor) -> Anchor {
                 gap: passage.only.gap,
             },
             lost: passage.lost,
+            whole: passage.whole,
+            of: passage.of.map(model_item_text),
         }),
         wire::Anchor::Part(part) => Anchor::Part(PartAnchor {
             kind: match part.kind {
@@ -1292,6 +1313,23 @@ fn model_anchor(anchor: wire::Anchor) -> Anchor {
                 relabelled: note.relabelled,
             }),
         }),
+    }
+}
+
+fn model_item_text(of: wire::ItemText) -> ItemText {
+    ItemText {
+        subject: Subject {
+            id: of.subject.id,
+            label: of.subject.label,
+        },
+        part: match of.part {
+            wire::TextPart::Description => TextPart::Description,
+            wire::TextPart::Comment => TextPart::Comment,
+            wire::TextPart::Review => TextPart::Review,
+        },
+        id: of.id,
+        author: of.author,
+        url: of.url,
     }
 }
 

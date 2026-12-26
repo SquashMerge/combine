@@ -724,6 +724,57 @@ fn embedded_list_schemas_and_detail_links_match_the_shipped_lists() {
     }
 }
 
+/// What a comment in a detail is known by. A loader that has neither leaves both out.
+#[test]
+fn a_details_comment_can_have_an_id_and_a_link() {
+    for ty in [RecordType::IssueDetail, RecordType::PullRequestDetail] {
+        let validator = &registry().schema(ty).json()["properties"]["comments"]["items"];
+        assert_eq!(validator["additionalProperties"], json!(false));
+        let mut keys: Vec<_> = validator["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["author", "body_markdown", "created_at", "id", "url"]);
+        let descriptor = Descriptor::check(&spec(ty.name())).expect("a valid descriptor");
+        let check = |more: Value| {
+            let mut comment =
+                json!({"author": "ann", "created_at": "2026-01-01T00:00:00Z", "body_markdown": ""});
+            for (key, value) in more.as_object().unwrap() {
+                comment[key] = value.clone();
+            }
+            let record = detail_with(ty, json!([comment]));
+            let envelope = json!({"type": ty.name(), "records": [record]}).to_string();
+            check_result(registry(), &descriptor, &envelope, 1_800_000_000_000)
+                .map_err(|e| e.pointer)
+        };
+        check(json!({})).expect("neither");
+        check(json!({"id": "x".repeat(512), "url": "https://example.com/1"})).expect("both");
+        for (more, pointer) in [
+            (json!({"id": ""}), "/comments/0/id"),
+            (json!({"id": "x".repeat(513)}), "/comments/0/id"),
+            (json!({"id": 1}), "/comments/0/id"),
+            (json!({"url": "http://example.com/1"}), "/comments/0/url"),
+        ] {
+            assert_eq!(check(more.clone()).expect_err("refused"), pointer, "{more}");
+        }
+    }
+}
+
+fn detail_with(ty: RecordType, comments: Value) -> Value {
+    let reference = |id: &str| json!({"backend": "github", "site": "github.com", "scope": "acme/widgets", "id": id});
+    if ty == RecordType::IssueDetail {
+        return json!({"issue": {"ref": reference("1"), "title": "One", "state": "Open", "native_state": "open",
+            "url": "https://github.com/acme/widgets/issues/1", "assignees": [], "labels": [],
+            "updated_at": "2026-01-01T00:00:00Z"}, "body_markdown": "", "comments": comments});
+    }
+    json!({"pull_request": {"ref": reference("2"), "title": "Two", "state": "Open", "author": "ann",
+        "url": "https://github.com/acme/widgets/pull/2", "head": "h", "base": "main",
+        "updated_at": "2026-01-01T00:00:00Z"}, "body_markdown": "", "comments": comments})
+}
+
 #[test]
 fn pull_request_assignees_match_the_issue_property() {
     let issue = registry().schema(RecordType::Issue).json();

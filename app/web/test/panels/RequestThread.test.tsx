@@ -2,8 +2,9 @@ import { act, cleanup, fireEvent, render, renderHook, screen, within } from '@te
 import { useSyncExternalStore } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
-import type { CommentAnchor, DiffAnchor, HoldReason, PanelDraft, PanelRequest, PanelThread, PartAnchor, PassageAnchor, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
+import type { CommentAnchor, DiffAnchor, HoldReason, PanelDraft, PanelRequest, PanelThread, PartAnchor, ItemText, PassageAnchor, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
 import { EMPTY_THREAD_ENTRY } from '../../src/model/panelThreads';
+import type { DrawnTexts } from '../../src/model/itemTexts';
 import { type DrawnDiagram, type DrawnNote, noteBlockAt } from '../../src/model/passage';
 import type { SpaceKey } from '../../src/model/space';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
@@ -2198,13 +2199,13 @@ describe('16: comments on a text or a diagram', () => {
       blocks: blocks.map((block, at) => {
         const from = start;
         start += block.length + 1;
-        return { start: from, end: start, first: 2 * at + 1, last: 2 * at + 1, code: false };
+        return { start: from, end: start, first: 2 * at + 1, last: 2 * at + 1, code: false, cell: false };
       }),
       diagrams: [],
     };
   };
   const diagram = (label: string): DrawnDiagram => ({ type: 'part', parts: [{ kind: 'node', id: 'B', text: label }] });
-  const draw = (app: ReturnType<typeof mount>, key: string, drawn: DrawnNote | DrawnDiagram | null) =>
+  const draw = (app: ReturnType<typeof mount>, key: string, drawn: DrawnNote | DrawnDiagram | DrawnTexts | null) =>
     act(() => app.store.reportText(SPACE, 'p', key, drawn));
   const messages = () => draftRows().map((item) => item.querySelector('.request-message')!.textContent);
   const sent = (app: ReturnType<typeof mount>) =>
@@ -2213,7 +2214,8 @@ describe('16: comments on a text or a diagram', () => {
   it('are listed in the order of the text, with their lines now and their words once they are gone', () => {
     const app = mount();
     app.push(holding([
-      draftOn('1', 'on two', passage('two')), draftOn('2', 'on gone', passage('gone')), draftOn('3', 'on one', passage('first', { start: 5, end: 5 })),
+      draftOn('1', 'on two', passage('two', { before: 'first\n', after: '\nA para' })), draftOn('2', 'on gone', passage('gone')),
+      draftOn('3', 'on one', passage('first', { start: 5, end: 5, after: '\ntwo' })),
       draftOn('4', 'on old', passage('old', { before: 'A paragraph that is long enough.\n', after: '\nAnother one that is long enough.' })),
     ]));
     show();
@@ -2233,7 +2235,7 @@ describe('16: comments on a text or a diagram', () => {
   it('of another file are grouped apart, sent apart unchecked, and found again', async () => {
     const app = mount();
     const old = passage('We wait.', { file: 'docs/old.md' });
-    app.push(holding([draftOn('1', 'on old', old), draftOn('2', 'on own', passage('We wait.')), draftOn('3', 'on plan', passage('We wait.', { file: 'docs/plan.md' }))]));
+    app.push(holding([draftOn('1', 'on old', old), draftOn('2', 'on own', passage('We wait.')), draftOn('3', 'on plan', passage('We wait.', { file: 'docs/plan.md', before: 'Top.\n' }))]));
     draw(app, 'docs/plan.md 1', text('docs/plan.md', 'Top.', 'We wait.'));
     expect(screen.getByTestId('thread-state').textContent).toBe('1 comment not sent');
     show();
@@ -2254,6 +2256,88 @@ describe('16: comments on a text or a diagram', () => {
     expect(messages()[0]).toBe('on own');
     expect(placeButton(draftRows()[0]!)!.textContent).toBe('Line 1 of this note');
     expect(screen.getByText('In docs/plan.md')).toBeTruthy();
+  });
+
+  it('515: on texts of a record say which text they are on, where they went, and what isn’t known', async () => {
+    const app = mount();
+    const subject = { id: '0123456789abcdef', label: 'acme/widgets#12' };
+    const on = (words: string, of: Partial<ItemText>): PassageAnchor =>
+      passage(words, { of: { subject, part: 'comment', id: 'c1', author: 'ann', url: null, ...of } });
+    app.push(holding([
+      draftOn('1', 'on second', on('We wait.', { id: 'c2', author: 'bo' })), draftOn('2', 'on first', on('We wait.', {})),
+      draftOn('3', 'on description', { ...on('Slow.', { part: 'description', id: null, author: null }), before: 'Top.\n' }),
+      draftOn('4', 'on removed', on('We wait.', { id: 'c3' })), draftOn('5', 'on review', on('We wait.', { part: 'review', id: 'r1' })),
+      draftOn('6', 'on edited', on('Now.', {})), draftOn('7', 'on another', on('We wait.', { subject: { id: 'fedcba9876543210', label: 'acme/widgets#13' } })),
+      draftOn('8', 'on note', passage('We wait.')),
+    ]));
+    draw(app, '1', {
+      type: 'texts', subject, complete: { comment: true, review: false },
+      texts: [
+        { part: 'description', id: null, note: text(null, 'Top.', 'Slow.') },
+        { part: 'comment', id: 'c1', note: text(null, 'We wait.') }, { part: 'comment', id: 'c2', note: text(null, 'We wait.') },
+      ],
+    });
+    show();
+    expect(messages()).toEqual(['on description', 'on first', 'on edited', 'on second', 'on removed', 'on review', 'on another', 'on note']);
+    expect(draftRows().slice(0, 6).map((item) => item.querySelector('.request-place')!.textContent)).toEqual([
+      'The description', "ann's comment", "ann's commentNo longer in the text", "bo's comment",
+      "ann's commentThis comment is no longer there", "ann's reviewThis review isn't loaded",
+    ]);
+    expect(draftRows().map((item) => placeButton(item)?.title)).toEqual([
+      'Show in the text', 'Show in the text', undefined, 'Show in the text', undefined, undefined, undefined, undefined,
+    ]);
+    expect(screen.getByText('acme/widgets#13')).toBeTruthy();
+    expect(screen.getByText("In this panel's earlier text")).toBeTruthy();
+    await press('Send 6 to codex');
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    const at = (line: number) => ({ type: 'at', start: line, end: line, section: 0, blob: null });
+    expect(sent(app).sort()).toEqual([
+      ['1', at(1)], ['2', at(1)], ['3', at(3)], ['4', { type: 'lost' }], ['5', { type: 'unchecked' }], ['6', { type: 'lost' }],
+    ]);
+  });
+
+  it('515, 4: on a passage of a record that was rewritten where it stood say so, and are sent as lost', async () => {
+    const app = mount();
+    const subject = { id: '0123456789abcdef', label: 'acme/widgets#12' };
+    const [near, next] = ['A paragraph that is long enough.', 'Another one that is long enough.'];
+    const anchor = passage('We wait.', { before: `${near}\n`, after: `\n${next}`, of: { subject, part: 'comment', id: 'c1', author: 'ann', url: null } });
+    app.push(holding([draftOn('1', 'Why?', anchor)]));
+    draw(app, '1', { type: 'texts', subject, complete: { comment: true, review: true }, texts: [{ part: 'comment', id: 'c1', note: text(null, near, 'We stop.', next) }] });
+    show();
+    expect(draftRows()[0]!.querySelector('.request-place')!.textContent).toBe("ann's commentChanged since");
+    await press('Send 1 to codex');
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(sent(app)).toEqual([['1', { type: 'lost' }]]);
+  });
+
+  it('515: the box names the record it is on while the panel shows another one', async () => {
+    const app = mount();
+    const [subject, other] = [{ id: '0123456789abcdef', label: 'acme/widgets#12' }, { id: 'fedcba9876543210', label: 'acme/widgets#13' }];
+    const show = (of: ItemText['subject'], key: string) => draw(app, key, {
+      type: 'texts', subject: of, complete: { comment: true, review: true }, texts: [{ part: 'description', id: null, note: text(null, 'We wait.') }],
+    });
+    show(subject, '1');
+    pick(app, passage('We wait.', { of: { subject, part: 'description', id: null, author: null, url: null } }));
+    const place = () => document.querySelector('.request-box .request-place')!.textContent;
+    expect(place()).toBe('The description');
+    show(other, '2');
+    expect(place()).toBe('The descriptionacme/widgets#12');
+    show(subject, '3');
+    expect(place()).toBe('The description');
+  });
+
+  it('515, 9: on another record’s text are sent from their own group, and not as lost', async () => {
+    const app = mount();
+    const [subject, other] = [{ id: '0123456789abcdef', label: 'acme/widgets#12' }, { id: 'fedcba9876543210', label: 'acme/widgets#13' }];
+    const on = (of: ItemText['subject']) => passage('We wait.', { of: { subject: of, part: 'comment', id: 'c1', author: 'ann', url: null } });
+    app.push(holding([draftOn('1', 'on this', on(subject)), draftOn('2', 'on another', on(other))]));
+    // The shown record has a comment with the same ID and the same words.
+    draw(app, '1', { type: 'texts', subject, complete: { comment: true, review: true }, texts: [{ part: 'comment', id: 'c1', note: text(null, 'We wait.') }] });
+    show();
+    const group = screen.getByText('acme/widgets#13').closest('li')!;
+    await act(async () => { fireEvent.click(within(group).getByRole('button', { name: 'Send 1 to codex' }), { detail: 1 }); });
+    await settleCall(() => app.port.threadActions[0]!.resolve());
+    expect(sent(app)).toEqual([['2', { type: 'unchecked' }]]);
   });
 
   it('16: of a Markdown panel that is a diagram now, and of a diagram that is a diff now', async () => {
@@ -2285,8 +2369,8 @@ describe('16: comments on a text or a diagram', () => {
       note: noteBlockAt(drawnNote(['First.', chart(LOAD), 'Last.']), 0, { kind: 'node', id }),
     });
     app.push(holding([
-      draftOn('1', 'on last', passage('Last.', { before: 'x' })), draftOn('2', 'on B', place('B', 'Retry?')), draftOn('3', 'on A', place('A', 'Load')),
-      draftOn('4', 'on first', passage('First.')),
+      draftOn('1', 'on last', passage('Last.', { before: '\n' })), draftOn('2', 'on B', place('B', 'Retry?')), draftOn('3', 'on A', place('A', 'Load')),
+      draftOn('4', 'on first', passage('First.', { after: '\n' })),
     ]));
     draw(app, '1', drawnNote(['First.', chart(LOAD), 'Last.']));
     show();
@@ -2348,23 +2432,24 @@ describe('16: comments on a text or a diagram', () => {
     const gone = vi.fn();
     act(() => { app.store.reach(SPACE, 'p', gone); });
     draw(app, '1', text(null, 'one', 'two'));
-    pick(app, passage('one'));
+    const one = passage('one', { after: '\ntwo' });
+    pick(app, one);
     expect(screen.getByText('Line 1 of this note')).toBeTruthy();
     expect(field().getAttribute('aria-label')).toBe('Comment on line 1 of this note');
     type('First');
     // A longer selection is another passage, not the same one made longer.
     pick(app, passage('one\ntwo', { end: 3 }), true);
-    expect(app.port.threadDrafts[0]!.draft).toMatchObject({ text: 'First', anchor: passage('one') });
+    expect(app.port.threadDrafts[0]!.draft).toMatchObject({ text: 'First', anchor: one });
     await settleCall(() => app.port.threadDrafts[0]!.resolve('7' as DecimalU64));
     expect(field().value).toBe('');
     type('Now');
     await press('Send now');
     await settleCall(() => app.port.threadDrafts[1]!.resolve('8' as DecimalU64));
     expect(sent(app)).toEqual([['8', { type: 'at', start: 1, end: 3, section: 0, blob: null }]]);
-    app.push(holding([draftOn('7', 'First', passage('one'))]));
+    app.push(holding([draftOn('7', 'First', one)]));
     show();
     fireEvent.click(placeButton(draftRows()[0]!)!);
-    expect(gone).toHaveBeenCalledWith(passage('one'), undefined);
+    expect(gone).toHaveBeenCalledWith(one, undefined);
   });
 
   it('the box shows the words with the text around them, which the keyboard can scroll', () => {

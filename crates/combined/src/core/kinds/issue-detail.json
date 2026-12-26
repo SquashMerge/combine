@@ -22,7 +22,9 @@
         "node": "section",
         "title": "Body",
         "collapsible": false,
-        "children": [{ "node": "markdown", "value": "/body_markdown" }]
+        "children": [
+          { "node": "markdown", "value": "/body_markdown", "about": { "part": "description", "url": "/issue/url" } }
+        ]
       },
       {
         "node": "section",
@@ -57,7 +59,11 @@
                     { "label": "Created", "value": { "node": "time", "value": "/created_at", "format": "datetime" } }
                   ]
                 },
-                { "node": "markdown", "value": "/body_markdown" }
+                {
+                  "node": "markdown",
+                  "value": "/body_markdown",
+                  "about": { "part": "comment", "id": "/id", "author": "/author", "url": "/url" }
+                }
               ]
             },
             "empty": { "node": "empty", "text": "No comments." }

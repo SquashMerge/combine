@@ -85,7 +85,8 @@ pub struct DiffAnchor {
     pub about: Option<AboutThread>,
 }
 
-/// A passage of a panel's Markdown as it is drawn, with the source lines it comes from.
+/// A passage of a panel's Markdown as it is drawn, or of one of the texts of the record it shows,
+/// with the source lines it comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassageAnchor {
     /// The project file the panel shows, as `panel.json` has it. `None` for Markdown of the panel's
@@ -102,6 +103,32 @@ pub struct PassageAnchor {
     pub only: Only,
     /// It was looked for at the send and not found.
     pub lost: bool,
+    /// It was one or more whole blocks of prose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
+    /// The text of a record it is in, whose lines `start` and `end` are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<ItemText>,
+}
+
+/// One of the texts of an issue or a pull request, which other people may have written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemText {
+    /// The selection the record was loaded for.
+    pub subject: Subject,
+    pub part: TextPart,
+    /// The source's own ID of a comment or a review. `None` for the description.
+    pub id: Option<String>,
+    pub author: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextPart {
+    Description,
+    Comment,
+    Review,
 }
 
 /// What stood in one place only when a passage was picked: its text, that text after `before`, that

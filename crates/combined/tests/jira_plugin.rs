@@ -2563,6 +2563,40 @@ async fn comments_past_the_caps_are_counted_not_shown() {
     assert_eq!(record["comments_coverage"], "All comments shown");
 }
 
+/// acli gives a comment's ID as digits. Its link is Jira's own form, on the site of the panel.
+#[tokio::test]
+async fn a_comment_has_its_id_and_its_link() {
+    let fixture = Fixture::new();
+    let mut view = detail_view("PROJ-45");
+    let ids = [json!("10042"), json!(7), json!("7&x=1"), json!("")];
+    let comments: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            let mut comment = plain_comment(1);
+            comment["id"] = id.clone();
+            comment
+        })
+        .chain([plain_comment(1)])
+        .collect();
+    view["fields"]["comment"] = json!({"total": 5, "comments": comments});
+    let result = fixture
+        .detail(
+            detail_params(),
+            selected_issue("PROJ-45"),
+            vec![auth_ok(), json_answer(LOOKUP, &view)],
+        )
+        .await;
+    let record = result.record();
+    let shown = record["comments"].as_array().unwrap();
+    let issue = record["issue"]["url"].as_str().unwrap();
+    assert_eq!(shown[0]["id"], "10042");
+    assert_eq!(shown[0]["url"], format!("{issue}?focusedCommentId=10042"));
+    assert_eq!(shown.len(), 5);
+    for comment in &shown[1..] {
+        assert!(comment.get("id").is_none() && comment.get("url").is_none());
+    }
+}
+
 /// A comment of `bytes` letters, as acli gives one.
 fn plain_comment(bytes: usize) -> Value {
     json!({

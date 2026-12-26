@@ -5,7 +5,7 @@
  * never a node, an action or a tone.
  */
 
-import type { Paging, TimeFormat, Tone } from './binder';
+import type { Paging, TextPart, TimeFormat, Tone } from './binder';
 
 export type MemberKind =
   | 'binding'
@@ -24,6 +24,7 @@ export type MemberKind =
   | 'columns'
   | 'fields'
   | 'on'
+  | 'about'
   | 'plugin_topic'
   | 'emit_payload'
   | 'state_key';
@@ -88,7 +89,7 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
     },
   ],
   ['fields', { members: members([['fields', member('fields', true)], TOOLTIP, ON, EMPTY]) }],
-  ['markdown', { members: members([['value', member('binding', true)], TOOLTIP, ON, EMPTY]) }],
+  ['markdown', { members: members([['value', member('binding', true)], ['about', member('about')], TOOLTIP, ON, EMPTY]) }],
   [
     'diff',
     {
@@ -262,6 +263,16 @@ export const TONES: ReadonlySet<string> = new Set([
   'danger',
   'muted',
 ]);
+export const TEXT_PARTS: ReadonlySet<string> = new Set(['description', 'comment', 'review']);
+
+/** What a `markdown` node's `about` says of its text, so that a passage of it can be commented on. */
+export const ABOUT_MEMBERS: ReadonlyMap<string, MemberSpec> = members([
+  ['part', member('text', true)],
+  ['id', member('pointer')],
+  ['author', member('pointer')],
+  ['url', member('pointer')],
+]);
+
 export const PAGINGS: ReadonlySet<string> = new Set(['button', 'infinite']);
 export const TIME_FORMATS: ReadonlySet<string> = new Set(['relative', 'datetime', 'date']);
 
@@ -394,9 +405,17 @@ export interface FieldsNode {
 export interface MarkdownNode {
   node: 'markdown';
   value: string;
+  about?: AboutText;
   tooltip?: string;
   on?: On;
   empty?: EmptyNode;
+}
+/** Which text of an issue or a pull request it is, by pointers. */
+export interface AboutText {
+  part: TextPart;
+  id?: string;
+  author?: string;
+  url?: string;
 }
 export interface DiffNode {
   node: 'diff';

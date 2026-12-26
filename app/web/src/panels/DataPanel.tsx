@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import type { DetailPanelPort, OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
@@ -12,6 +12,7 @@ import {
 import { LogPause } from '../model/logPause';
 import { NATIVE_SITE } from '../model/panelView';
 import type { SiteAccess } from '../model/panelView';
+import { coverageOf } from '../model/itemTexts';
 import type { PanelThreads } from '../model/panelThreads';
 import type { PluginTarget } from '../model/pluginManagement';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
@@ -32,7 +33,11 @@ import { useBranchReviews } from './useBranchReviews';
 import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
+import { ViewTexts } from '../renderers/view/viewTexts';
+import { PanelComments } from './PanelComments';
+import { TextsDrawing } from './textsDrawing';
 import { type DiffThreads, useDiffComments } from './useDiffComments';
+import { isItemText, type TextComments, type TextThreads, usePlacedComments, useTextComments } from './usePassageComments';
 import {
   type DataState,
   type DrawnResult,
@@ -154,9 +159,11 @@ export interface DataPanelProps {
   /** Told that entry to store, or null to remove it. Called 500 ms after the last change. */
   onPanelView?: (value: JsonObject | null) => void;
   /** Where comments on the panel's diff go; without it there is no commenting. */
-  threads?: PanelThreads<DiffThreads>;
+  threads?: PanelThreads<DiffThreads & TextThreads>;
   /** The same for a private View, whose comments aren't a panel's. */
   comments?: DiffComments | undefined;
+  /** And for passages of its record's texts. */
+  textComments?: TextComments | undefined;
   viewSelection?: {
     scope: Pick<ViewDrawIdentity, 'hostId' | 'space' | 'session'>;
     held?: ReadonlyMap<string, SelectionValue>;
@@ -275,6 +282,7 @@ function DataPanelInstance({
   onPanelView,
   threads,
   comments: privateComments,
+  textComments: privateTexts,
   viewSelection,
   relatedDetail,
   onViewStateChange,
@@ -864,6 +872,25 @@ function DataPanelInstance({
     privateView ? undefined : threads, hostId, space, panelId, drawn?.announcement.subject ?? null, connected,
   );
   const comments = privateView ? privateComments : panelComments;
+  const panelTexts = useTextComments(privateView ? undefined : threads, hostId, space, panelId, connected, isItemText);
+  const textComments = privateView ? privateTexts : threads === undefined ? undefined : panelTexts;
+  const page = useRef<HTMLDivElement>(null);
+  const pageScroller = useRef<HTMLElement | null>(null);
+  // Another record's texts are other ones, though they may say the same under the same IDs.
+  const subjectId = drawn?.announcement.subject?.id;
+  const viewTexts = useMemo(() => new ViewTexts(), [subjectId]);
+  const texts = useSyncExternalStore(viewTexts.subscribe, viewTexts.current);
+  const textsDrawing = useMemo(() => {
+    const subject = drawn?.announcement.subject;
+    if (texts.length === 0 || subject === undefined || drawn?.view == null || page.current === null) return null;
+    const { descriptor, result } = drawn.view.content;
+    return new TextsDrawing(page.current, viewTexts, texts, subject, coverageOf(descriptor.recordType, result.records[0]));
+  }, [drawn, texts, viewTexts]);
+  const placedTexts = usePlacedComments(textComments, textsDrawing);
+  useLayoutEffect(() => {
+    // A popup's tab scrolls around the panel, which scrolls itself in a tile.
+    pageScroller.current = section.current?.closest<HTMLElement>('.detail-modal-body') ?? section.current;
+  }, []);
   const listed = state.plugin.listed?.summary.plugin?.announcement ?? null;
   const statePages = state.plugin.pages;
   const pages = useMemo(
@@ -1361,9 +1388,11 @@ function DataPanelInstance({
           {relatedProblem.message}
         </p>
       )}
+      <div className="data-panel-page" ref={page} data-comments={placedTexts !== undefined && textsDrawing !== null ? '' : undefined}>
       {views.map((draw) => (
         <KindResultView
           comments={draw === shown && view.content ? comments : undefined}
+          texts={draw === shown && view.content && textComments !== undefined ? viewTexts : undefined}
           join={join}
           key={draw.token}
           draw={draw}
@@ -1379,6 +1408,9 @@ function DataPanelInstance({
           sites={sitesOf(draw.kind.hash)}
         />
       ))}
+      {placedTexts !== undefined && textsDrawing !== null
+        && <PanelComments drawing={textsDrawing} scroller={pageScroller} comments={placedTexts} />}
+      </div>
       <div
         className={shown == null ? 'data-panel-content' : undefined}
         ref={content}

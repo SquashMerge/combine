@@ -161,7 +161,7 @@ export function noteOf(
     text: drawn.plain.replace(/\n+$/, ''),
     blocks: blocks.map(([node, [start, end]], at) => {
       const [first, last] = lines[at]!;
-      return { start, end, first, last, code: node.nodeName === 'PRE' };
+      return { start, end, first, last, code: node.nodeName === 'PRE', cell: /^T[DH]$/.test(node.nodeName) };
     }),
   };
 }

@@ -196,6 +196,8 @@ it('reads comments on a passage and on a part of a diagram', () => {
     const only = { text: true, before: true, after: true, both: true, gap: true, [flag]: false };
     expect(parse({ ...passage, only })).toEqual({ ...passage, only });
   }
+  expect(parse({ ...passage, whole: true })).toEqual({ ...passage, whole: true });
+  expect(parse({ ...passage, whole: false })).toEqual(passage);
   expect(parse(part)).toEqual(part);
   expect(parse({ ...part, kind: 'group' })).toEqual({ ...part, kind: 'group' });
   for (const [anchor, patch, name] of [
@@ -204,6 +206,7 @@ it('reads comments on a passage and on a part of a diagram', () => {
     [passage, { after: undefined }, 'after'], [passage, { only: undefined }, 'only'], [passage, { only: { text: true, before: true } }, 'only.after'],
     [passage, { only: { text: true, before: true, after: true } }, 'only.both'],
     [passage, { only: { text: true, before: true, after: true, both: true } }, 'only.gap'], [passage, { lost: undefined }, 'lost'],
+    [passage, { whole: 'yes' }, 'whole'],
     [part, { kind: 'edge' }, 'kind'], [part, { id: 7 }, 'id'], [part, { text: undefined }, 'text'], [part, { cut: undefined }, 'cut'],
   ] as const) expect(() => parse({ ...anchor, ...patch })).toThrow(`thread draft.anchor.${name}`);
 });

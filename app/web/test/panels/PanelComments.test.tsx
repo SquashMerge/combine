@@ -182,6 +182,7 @@ const tinted = (name = 'combine-comment') => [...(marked.get(name) ?? [])].map(S
 const block = (text: string) => rows().find((row) => row.textContent!.startsWith(text))!;
 const click = (element: Element, detail = 1) => fireEvent.click(element, { detail });
 
+/** Without a press or a key, as from the Edit menu. */
 function select(from: Node, start: number, to: Node, end: number): void {
   act(() => {
     document.getSelection()!.setBaseAndExtent(from, start, to, end);
@@ -310,6 +311,9 @@ describe('18, 20: the button on a selection', () => {
     app.panel.update({ connected: false });
     expect(add()).toBeNull();
     app.panel.update({ connected: true });
+    // One that stood before isn't known to be the user's words still.
+    expect(add()).toBeNull();
+    select(text('One'), 4, text('One'), 8);
     expect(add()).not.toBeNull();
     cleanup();
     await mount(TEXT, { threads: undefined });
@@ -1034,13 +1038,105 @@ describe('22: marks and tints', () => {
     expect(within(card()!).getByText('Changed since')).toBeTruthy();
     expect(card()!.querySelector('.combine-view__diff-quote')!.textContent).toBe('We wait twice.');
     await app.revise(source.replace('We wait twice.\n\n', ''));
-    expect(tops()).toEqual([2]);
+    expect([marks(), app.store.place(SPACE, 'p', anchor)]).toEqual([[], { at: 'lost' }]);
     await app.revise('# Other\n\nNothing of it.');
     expect([marks(), card(), tinted()]).toEqual([[], null, []]);
     expect(app.store.place(SPACE, 'p', anchor)).toEqual({ at: 'lost' });
     app.panel.update({ entry: { kind: 'missing' } as PanelEntry });
     await flush();
     expect(app.store.place(SPACE, 'p', anchor)).toBeNull();
+  });
+});
+
+describe('515: a selection over text that changed', () => {
+  it('has no button until something is selected again, and keeps it where its words stayed', async () => {
+    const source = (words: string) => ['Start.', words, 'End.', 'More.'].join('\n\n');
+    const app = await mount(source('We wait.'));
+    select(text('Start'), 0, text('End'), 4);
+    expect(add()).not.toBeNull();
+    await app.revise(`${source('We wait.')}\n\nAdded.`);
+    expect(add()).not.toBeNull();
+    // As long as before, so the selection is at the same offsets.
+    await app.revise(source('We stop.'));
+    expect(document.getSelection()!.toString()).toContain('We stop.');
+    expect(add()).toBeNull();
+    act(() => { document.dispatchEvent(new Event('selectionchange')); });
+    expect(add()).toBeNull();
+    // Nor for a later revision, even with the words it was made on.
+    for (const words of ['We look.', 'We look again.', 'We wait.', 'We stop.']) {
+      await app.revise(source(words));
+      act(() => { document.dispatchEvent(new Event('selectionchange')); });
+      expect(add()).toBeNull();
+    }
+    select(text('Start'), 0, text('End'), 3);
+    click(add()!);
+    expect(app.entry().comment!.anchor).toMatchObject({ text: 'Start.\nWe stop.\nEnd' });
+  });
+
+  it('nor has one after a disconnect, until something is selected again', async () => {
+    const source = (words: string) => ['Start.', words, 'End.'].join('\n\n');
+    const app = await mount(source('We wait.'));
+    select(text('Start'), 0, text('End'), 4);
+    await app.revise(source('We stop.'));
+    app.panel.update({ connected: false });
+    app.panel.update({ connected: true });
+    for (const again of [() => {}, () => document.dispatchEvent(new Event('selectionchange')), () => fireEvent.mouseUp(document.body), () => window.dispatchEvent(new Event('blur')),
+      // A right click leaves the selection.
+      () => { fireEvent.mouseDown(block('Start'), { button: 2 }); fireEvent.mouseUp(block('Start'), { button: 2 }); }]) {
+      act(() => { again(); });
+      await flush();
+      expect([document.getSelection()!.isCollapsed, add()]).toEqual([false, null]);
+    }
+    await app.revise(source('We look.'));
+    expect(add()).toBeNull();
+    select(text('Start'), 0, text('End'), 3);
+    click(add()!);
+    expect(app.entry().comment!.anchor).toMatchObject({ text: 'Start.\nWe look.\nEnd' });
+  });
+
+  it('nor does a release bring it whose press came before the connection was back', async () => {
+    const source = (words: string) => ['Start.', words, 'End.'].join('\n\n');
+    const app = await mount(source('We wait.'));
+    select(text('Start'), 0, text('End'), 4);
+    await app.revise(source('We stop.'));
+    // A right click leaves the selection.
+    app.panel.update({ connected: false });
+    fireEvent.mouseDown(block('Start'), { button: 2 });
+    app.panel.update({ connected: true });
+    fireEvent.mouseUp(block('Start'), { button: 2 });
+    await flush();
+    expect(add()).toBeNull();
+  });
+
+  it('but one has that a drag from before the connection was back still changed, on the words now shown', async () => {
+    const source = (words: string) => ['Start.', words, 'End.'].join('\n\n');
+    const app = await mount(source('We wait.'));
+    select(text('Start'), 0, text('End'), 4);
+    await app.revise(source('We stop.'));
+    app.panel.update({ connected: false });
+    fireEvent.mouseDown(block('Start'));
+    select(text('Start'), 0, text('We stop'), 2);
+    app.panel.update({ connected: true });
+    expect(add()).toBeNull();
+    select(text('Start'), 0, text('End'), 3);
+    // Let go beside the document.
+    fireEvent.mouseUp(document.querySelector('.combine-markdown')!.parentElement!);
+    await flush();
+    click(add()!);
+    expect(app.entry().comment!.anchor).toMatchObject({ text: 'Start.\nWe stop.\nEnd' });
+  });
+
+  it('nor has one whose last block was replaced, which moves its end', async () => {
+    const app = await mount('Start.\n\nThen.\n\nWe wait.\n\nMore.');
+    select(text('Start'), 0, text('We wait'), 8);
+    expect(add()).not.toBeNull();
+    for (const words of ['We stop.', 'We look.']) {
+      await app.revise(`Start.\n\nThen.\n\n${words}\n\nMore.`);
+      act(() => { document.dispatchEvent(new Event('selectionchange')); });
+      expect([document.getSelection()!.isCollapsed, add()]).toEqual([false, null]);
+    }
+    select(text('Start'), 0, text('Then'), 4);
+    expect(add()).not.toBeNull();
   });
 });
 
@@ -1086,10 +1182,10 @@ describe('23: the card', () => {
 
   it('is one card when its comments get marks of their own, and doesn’t come back once its mark has gone', async () => {
     const app = await mount();
-    await app.push([sent('1', 'working', await on(TEXT, 'One')), sent('2', 'working', await on(TEXT, 'three.'))]);
+    await app.push([sent('1', 'working', await on(TEXT, 'Four')), sent('2', 'working', await on(TEXT, 'six.'))]);
     click(marks()[0]!);
     expect(card()!.querySelectorAll('[data-comment]')).toHaveLength(2);
-    await app.revise(TEXT.replace('One two three.', 'One two\n\nthree.'));
+    await app.revise(TEXT.replace('Four five six.', 'Four five\n\nsix.'));
     expect(marks().map((mark) => mark.getAttribute('aria-expanded'))).toEqual(['true', 'false']);
     expect([...document.querySelectorAll('.panel-comments-card [data-comment]')].map((each) => (each as HTMLElement).dataset.comment)).toEqual(['1']);
     // Together again, both are in it.

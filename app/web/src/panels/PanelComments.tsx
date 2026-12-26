@@ -1,4 +1,4 @@
-/** What comments draw over a document or a diagram: the button on what is picked, the marks beside it and their card. */
+/** What comments draw over a document, a diagram or a record's texts: the button on what is picked, the marks beside it and their card. */
 import {
   Fragment, type KeyboardEvent, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState,
 } from 'react';
@@ -9,10 +9,12 @@ import { CommentBody } from '../renderers/view/CommentBody';
 import { ignoreDoubleClick } from './doubleClick';
 import { DiagramDrawing, type Parts, type PickedPart } from './diagramParts';
 import { MarkdownDrawing } from './drawing';
+import { endsWith } from '../renderers/view/viewTexts';
 import { FIGURE_EVENT } from './figure';
 import { offsetOf, rangeOf } from './findInText';
 import { tint } from './highlights';
 import { focusFallback, ownerOf, Quote } from './RequestThread';
+import { TextsDrawing, viewOf } from './textsDrawing';
 import type { DrawnAnchor, PassageComments, PlacedComment } from './usePassageComments';
 import './panelComments.css';
 
@@ -79,7 +81,7 @@ function markOfCard<M extends { ids: readonly DecimalU64[] }>(marks: readonly M[
 }
 
 export function PanelComments({ drawing, scroller, comments }: {
-  drawing: MarkdownDrawing | DiagramDrawing;
+  drawing: MarkdownDrawing | DiagramDrawing | TextsDrawing;
   scroller: RefObject<HTMLElement | null>;
   comments: PassageComments;
 }) {
@@ -184,6 +186,18 @@ export function PanelComments({ drawing, scroller, comments }: {
     };
   }, [drawing.root]);
 
+  /** How often rows of a record's lists came or went, or moved: a range of a text that left the page is lost. */
+  const [rows, setRows] = useState(0);
+  useLayoutEffect(() => {
+    if (!(drawing instanceof TextsDrawing)) return undefined;
+    // Told before the page is painted.
+    const moved = new MutationObserver((changes) => {
+      if (changes.some(({ target }) => layer.current?.contains(target) !== true)) flushSync(() => setRows((count) => count + 1));
+    });
+    moved.observe(drawing.root, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'open', 'hidden'] });
+    return () => moved.disconnect();
+  }, [drawing]);
+
   // A wide table scrolls the whole document sideways. The marks stay at the view's edge.
   useLayoutEffect(() => {
     const around = scroller.current;
@@ -199,12 +213,12 @@ export function PanelComments({ drawing, scroller, comments }: {
   const shownIds = (shown ?? []).map(({ card: each }) => each.id).join(' ');
   useLayoutEffect(() => {
     tint('comment', owner.current, placed.filter((each) => !each.card.finished).flatMap(({ spot }) => spot.ranges()));
-  }, [placed]);
+  }, [placed, rows]);
   useLayoutEffect(() => {
     const ids = shownIds.split(' ');
     const near = [...(picked === null ? [] : [picked]), ...placed.filter(({ card: each }) => ids.includes(each.id)).map(({ spot }) => spot)];
     tint('picked', owner.current, near.flatMap((spot) => spot.ranges()));
-  }, [picked, placed, shownIds]);
+  }, [picked, placed, rows, shownIds]);
   useEffect(() => {
     const own = owner.current;
     return () => {
@@ -360,8 +374,8 @@ export function PanelComments({ drawing, scroller, comments }: {
           </Fragment>
         );
       })}
-      {pick !== undefined && <PartButton drawing={drawing} layer={layer} scroller={scroller} pick={pick} />}
-      {pick !== undefined && drawing instanceof MarkdownDrawing
+      {pick !== undefined && !(drawing instanceof TextsDrawing) && <PartButton drawing={drawing} layer={layer} scroller={scroller} pick={pick} />}
+      {pick !== undefined && !(drawing instanceof DiagramDrawing)
         && <SelectionButton drawing={drawing} layer={layer} scroller={scroller} pick={pick} />}
     </div>
   );
@@ -432,11 +446,15 @@ interface AddSize {
   pageHeight: number;
 }
 
-function aimAt(box: DOMRect, left: number, right: number, page: DOMRect, scroller: HTMLElement, pointer: Point | null): Aim {
-  const top = scroller.getBoundingClientRect().top - page.top;
+/** `list` is what a list that scrolls on its own leaves of the page. */
+function aimAt(
+  box: DOMRect, left: number, right: number, page: DOMRect, scroller: HTMLElement, pointer: Point | null,
+  list = { top: -Infinity, bottom: Infinity },
+): Aim {
+  const { top } = scroller.getBoundingClientRect();
+  const view = { top: Math.max(top, list.top) - page.top, bottom: Math.min(top + scroller.clientHeight, list.bottom) - page.top };
   return {
-    top: box.top - page.top, bottom: box.bottom - page.top, left: left - page.left, right: right - page.left,
-    view: { top, bottom: top + scroller.clientHeight }, pointer,
+    top: box.top - page.top, bottom: box.bottom - page.top, left: left - page.left, right: right - page.left, view, pointer,
   };
 }
 
@@ -499,26 +517,29 @@ function AddButton({ button, layer, aim, over = false, away = false, onPress }: 
 }
 
 interface Selected {
+  /** The document or the text it is in, and its offsets there. */
+  root: Element;
   start: number;
   end: number;
+  words: string;
+  anchor: () => DrawnAnchor | null;
   aim: Aim;
 }
 
-/**
- * Whether nothing after the page is selected. A triple click on the last block ends the selection at
- * the start of what comes next, which is the comments' layer or, past what can't be selected, the thread.
- */
-function endsWith(page: Element | null | undefined, { endContainer, endOffset }: Range): boolean {
-  if (page == null || page.contains(endContainer)) return page != null;
-  const after = document.createRange();
-  after.setStartAfter(page);
-  if (after.comparePoint(endContainer, endOffset) < 0) return false;
-  after.setEnd(endContainer, endOffset);
-  return after.toString() === '';
+const sameWords = (a: Selected | null, b: Selected | null): boolean =>
+  a?.root === b?.root && a?.start === b?.start && a?.end === b?.end && a?.words === b?.words;
+
+/** Where the document's selection starts and ends, or `null` for none. */
+type Ends = readonly [start: Node, from: number, end: Node, to: number];
+function selectedEnds(): Ends | null {
+  const selection = document.getSelection();
+  if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return null;
+  const { startContainer, startOffset, endContainer, endOffset } = selection.getRangeAt(0);
+  return [startContainer, startOffset, endContainer, endOffset];
 }
 
 /** The button under the end of a selection in the document. */
-function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownDrawing>) {
+function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownDrawing | TextsDrawing>) {
   const [selected, setSelected] = useState<Selected | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   /** The pointer is down: the selection is still being made. */
@@ -529,28 +550,58 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
     const selection = document.getSelection();
     if (pressing.current || selection === null || selection.rangeCount === 0 || selection.isCollapsed) return null;
     const range = selection.getRangeAt(0);
-    const { root, text, drawn } = drawing;
+    const at = drawing instanceof TextsDrawing ? drawing.textAt(range.startContainer) : { document: drawing, anchor: null };
+    if (at === null) return null;
+    const { document: of, anchor } = at;
+    const { root, text, drawn } = of;
     if (!root.contains(range.startContainer) || drawn === null) return null;
     const past = !root.contains(range.endContainer);
-    if (past && !endsWith(layer.current?.parentElement, range)) return null;
-    const [start, end] = drawing.selected(offsetOf(text, range.startContainer, range.startOffset),
+    // Past a panel's document comes the comments' layer or the thread, past a text the next one's fields.
+    const around = anchor === null ? layer.current?.parentElement : root;
+    if (past && (around == null || !endsWith(around, range))) return null;
+    const [start, end] = of.selected(offsetOf(text, range.startContainer, range.startOffset),
       past ? drawn.text.length : offsetOf(text, range.endContainer, range.endOffset));
     const page = layer.current?.getBoundingClientRect();
-    const around = scroller.current;
-    if (start >= end || page === undefined || around === null) return null;
-    const [first, last] = [start, end - 1].map((at) => drawing.boxAt(at));
+    const view = scroller.current;
+    const list = anchor === null ? undefined : viewOf(root);
+    if (start >= end || page === undefined || view === null || list === null) return null;
+    const [first, last] = [start, end - 1].map((at) => of.boxAt(at));
     // All of it: beside the last cell of a row, another one can go on further down.
     const box = rangeOf(text, start, end).getBoundingClientRect();
-    return first == null || last == null ? null
-      : { start, end, aim: aimAt(box, first.left, last.right, page, around, pointer.current) };
+    if (first == null || last == null || (list !== undefined && (box.bottom <= list.top || box.top >= list.bottom))) return null;
+    return {
+      root, start, end, words: drawn.text.slice(start, end), anchor: () => (anchor === null ? of.anchor(start, end) : anchor(start, end)),
+      aim: aimAt(box, first.left, last.right, page, view, pointer.current, list),
+    };
   }, [drawing, layer, scroller]);
-  const update = useCallback(() => {
-    const next = read();
-    setSelected((now) => (JSON.stringify(now) === JSON.stringify(next) ? now : next));
+  /**
+   * The selection as the user made it, with its words once they are known. When a new revision changes
+   * them, it has no button any more, whatever they are later. Nor has one that stood before this was
+   * here, as while offline, until an end of it moves. `undefined` until this has looked once.
+   */
+  const made = useRef<{ ends: Ends; words: string | null; off: boolean } | null | undefined>(undefined);
+  const follow = useCallback((revised: boolean) => {
+    const is = read();
+    const ends = selectedEnds();
+    if (ends === null) made.current = null;
+    else if (made.current == null || (!revised && !ends.every((end, i) => end === made.current!.ends[i]))) {
+      made.current = { ends, words: null, off: made.current === undefined };
+    }
+    const own = made.current;
+    if (own != null) {
+      // A revision can move the ends too.
+      own.ends = ends!;
+      own.words ??= is?.words ?? null;
+      own.off ||= is !== null && is.words !== own.words;
+    }
+    const next = own?.off === true ? null : is;
+    setSelected((now) => (sameWords(now, next) && JSON.stringify(now?.aim) === JSON.stringify(next?.aim) ? now : next));
   }, [read]);
 
-  // A new revision leaves the selection where its blocks stayed.
-  useLayoutEffect(update, [update]);
+  const update = useCallback(() => follow(false), [follow]);
+
+  // A new revision leaves the selection where its blocks stayed, whatever is between them now.
+  useLayoutEffect(() => follow(true), [follow]);
   useEffect(() => {
     const down = ({ target }: Event) => {
       if (button.current?.contains(target as Node) === true) return;
@@ -592,6 +643,12 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
     drawing.root.addEventListener(FIGURE_EVENT, update);
     return () => drawing.root.removeEventListener(FIGURE_EVENT, update);
   }, [drawing.root, update]);
+  // The button goes with a text that a list of its own scrolls.
+  useEffect(() => {
+    if (!(drawing instanceof TextsDrawing)) return undefined;
+    drawing.root.addEventListener('scroll', update, { capture: true, passive: true });
+    return () => drawing.root.removeEventListener('scroll', update, true);
+  }, [drawing, update]);
 
   // With Shift the user extends the selection, to text that can lie under the button.
   const [extending, setExtending] = useState(false);
@@ -610,7 +667,13 @@ function SelectionButton({ drawing, layer, scroller, pick }: PickProps<MarkdownD
 
   if (selected === null) return null;
   const press = () => {
-    pick(drawing.anchor(selected.start, selected.end), 'pointer');
+    // The browser may not have said yet that something else is selected, or nothing.
+    const now = read();
+    if (now === null || !sameWords(now, selected)) {
+      update();
+      return;
+    }
+    pick(now.anchor(), 'pointer');
     document.getSelection()?.removeAllRanges();
     setSelected(null);
   };

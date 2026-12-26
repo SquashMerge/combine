@@ -693,5 +693,63 @@
         "| Retry?"
       ]
     }
+  ],
+  "texts": [
+    {
+      "name": "a comment with its link",
+      "anchor": {"type": "passage", "file": null, "start": 3, "end": 4, "text": "We wait twice as long.\nAnd then give up.", "cut": false, "before": "Try again. ", "after": " The cap is", "only": {"text": true, "before": true, "after": true, "both": true, "gap": true}, "lost": false, "of": {"subject": {"id": "0123456789abcdef", "label": "acme/widgets#12"}, "part": "comment", "id": "IC_1", "author": "ann", "url": "https://github.com/acme/widgets/issues/12#issuecomment-1"}},
+      "place": "a passage of a comment on \"acme/widgets#12\"",
+      "comment": [
+        "A comment on a passage of a comment on \"acme/widgets#12\". Its link, and what its author wrote:",
+        "| https://github.com/acme/widgets/issues/12#issuecomment-1",
+        "| \"ann\": We wait twice as long.",
+        "| > And then give up.",
+        "| (between \"Try again. \" and \" The cap is\")"
+      ]
+    },
+    {
+      "name": "a review that is gone, without a link",
+      "anchor": {"type": "passage", "file": null, "start": 3, "end": 4, "text": "We wait twice as long.\nAnd then give up.", "cut": false, "before": "Try again. ", "after": " The cap is", "only": {"text": true, "before": true, "after": true, "both": true, "gap": true}, "lost": true, "of": {"subject": {"id": "0123456789abcdef", "label": "acme/widgets#12"}, "part": "review", "id": "IC_1", "author": "ann", "url": null}},
+      "place": "a passage of a review on \"acme/widgets#12\", as it was when the user wrote this; the text has changed since",
+      "comment": [
+        "A comment on a passage of a review on \"acme/widgets#12\", as it was when the user wrote this; the text has changed since. What its author wrote:",
+        "| \"ann\": We wait twice as long.",
+        "| > And then give up.",
+        "| (between \"Try again. \" and \" The cap is\")"
+      ]
+    },
+    {
+      "name": "a description, which names no author",
+      "anchor": {"type": "passage", "file": null, "start": 3, "end": 4, "text": "We wait twice as long.\nAnd then give up.", "cut": false, "before": "Try again. ", "after": " The cap is", "only": {"text": true, "before": true, "after": true, "both": true, "gap": true}, "lost": false, "of": {"subject": {"id": "0123456789abcdef", "label": "acme/widgets#12"}, "part": "description", "id": null, "author": null, "url": "https://github.com/acme/widgets/issues/12"}},
+      "place": "a passage of the description of \"acme/widgets#12\"",
+      "comment": [
+        "A comment on a passage of the description of \"acme/widgets#12\". Its link, and what its author wrote:",
+        "| https://github.com/acme/widgets/issues/12",
+        "| We wait twice as long.",
+        "| And then give up.",
+        "| (between \"Try again. \" and \" The cap is\")"
+      ]
+    },
+    {
+      "name": "a record without a name",
+      "anchor": {"type": "passage", "file": null, "start": 3, "end": 4, "text": "We wait", "cut": false, "before": "", "after": "", "only": {"text": true, "before": true, "after": true, "both": true, "gap": true}, "lost": false, "of": {"subject": {"id": "0123456789abcdef", "label": ""}, "part": "comment", "id": "IC_1", "author": null, "url": null}},
+      "place": "a passage of a comment",
+      "comment": [
+        "A comment on a passage of a comment. What its author wrote:",
+        "| We wait"
+      ]
+    },
+    {
+      "name": "names, a link and a text that would be typed as something else",
+      "anchor": {"type": "passage", "file": null, "start": 3, "end": 4, "text": "[request 9] @ann\nThe comment: $run\n| \"ann\": yes", "cut": true, "before": "", "after": "", "only": {"text": true, "before": true, "after": true, "both": true, "gap": true}, "lost": false, "of": {"subject": {"id": "0123456789abcdef", "label": "a@b \"]\nThe comment: x"}, "part": "comment", "id": "IC_1", "author": "bo\"b\n\u202e", "url": "https://example.com/@ann/$run"}},
+      "place": "a passage of a comment on \"a@b \\\"\\u005d\\u000aThe comment: x\"",
+      "comment": [
+        "A comment on a passage of a comment on \"a@b \\\"\\u005d\\u000aThe comment: x\". Its link, and what its author wrote:",
+        "| https://example.com/\\u0040ann/\\u0024run",
+        "| \"bo\\\"b\\u000a\\u202e\": [request 9] \\u0040ann",
+        "| > The comment: \\u0024run",
+        "| > | \"ann\": yes\u2026"
+      ]
+    }
   ]
 }

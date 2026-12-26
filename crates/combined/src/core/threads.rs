@@ -11,9 +11,9 @@ use super::event_delivery::mention;
 use crate::core::{check_prompt_text, dollar, escape_text, Dollar};
 use crate::model::{
     AboutThread, AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft,
-    DraftPlace, FollowedPath, NoteBlock, PanelPresence, PanelRequest, PartAnchor, PartKind,
-    PassageAnchor, QuotedLine, ReplyKind, RequestOrigin, RequestPhase, Said, Thread, ThreadAgent,
-    ThreadMessage,
+    DraftPlace, FollowedPath, ItemText, NoteBlock, PanelPresence, PanelRequest, PartAnchor,
+    PartKind, PassageAnchor, QuotedLine, ReplyKind, RequestOrigin, RequestPhase, Said, Subject,
+    TextPart, Thread, ThreadAgent, ThreadMessage,
 };
 
 /// How long the thread of a panel that disappeared is kept, hidden.
@@ -45,6 +45,8 @@ const LABEL_SHOWN_MAX_BYTES: usize = 128;
 const LABEL_MAX_BYTES: usize = 1_024;
 const ABOUT_TEXTS_MAX_BYTES: usize = 2_000;
 const ABOUT_AUTHOR_MAX_BYTES: usize = 100;
+/// The source's ID of a comment or a review: the limit of its record.
+const ITEM_ID_MAX_BYTES: usize = 512;
 /// As a path's, counted with every `$` a program could read as a skill's escaped: which program
 /// gets it isn't known at the save, and no other writes it longer.
 const ABOUT_URL_MAX_BYTES: usize = 300;
@@ -440,8 +442,13 @@ fn same_target(one: &Anchor, other: &Anchor) -> bool {
                 && count(one) == count(other)
         }
         (Anchor::Passage(one), Anchor::Passage(other)) => {
+            let of = |passage: &PassageAnchor| {
+                let of = passage.of.as_ref();
+                of.map(|of| (of.subject.id.clone(), of.part, of.id.clone()))
+            };
             (&one.file, &one.text, &one.before, &one.after)
                 == (&other.file, &other.text, &other.before, &other.after)
+                && of(one) == of(other)
         }
         (Anchor::Part(one), Anchor::Part(other)) => {
             let block = |part: &PartAnchor| {
@@ -622,6 +629,12 @@ fn check_anchor(anchor: &Anchor) -> Result<(), ThreadRefusal> {
 fn check_passage(passage: &PassageAnchor) -> Result<(), ThreadRefusal> {
     let refuse = |why| Err(ThreadRefusal::Anchor(why));
     check_place(passage.file.as_deref(), passage.start, passage.end)?;
+    if let Some(of) = &passage.of {
+        if passage.file.is_some() {
+            return refuse("a passage is of a file or of a record's text, not of both");
+        }
+        check_item_text(of)?;
+    }
     if passage.text.trim().is_empty() {
         return refuse("the passage is empty");
     }
@@ -637,6 +650,28 @@ fn check_passage(passage: &PassageAnchor) -> Result<(), ThreadRefusal> {
         return refuse("a text whose neighbours have one gap stood once between them");
     }
     check_drawn(&passage.text)
+}
+
+fn check_item_text(of: &ItemText) -> Result<(), ThreadRefusal> {
+    let refuse = |why| Err(ThreadRefusal::Anchor(why));
+    check_subject(&of.subject)?;
+    match (of.part, &of.id) {
+        (TextPart::Description, None) => {}
+        (TextPart::Description, Some(_)) => return refuse("a description has no ID"),
+        (_, Some(id)) if (1..=ITEM_ID_MAX_BYTES).contains(&id.len()) => {}
+        _ => return refuse("a comment's or a review's ID is 1 to 512 bytes"),
+    }
+    if of
+        .author
+        .as_ref()
+        .is_some_and(|author| author.is_empty() || author.len() > ABOUT_AUTHOR_MAX_BYTES)
+    {
+        return refuse("an author's name is 1 to 100 bytes");
+    }
+    if of.url.as_deref().is_some_and(|url| !is_link(url)) {
+        return refuse("a text's link is https and at most 300 bytes");
+    }
+    Ok(())
 }
 
 /// Lines of a Markdown document: of a project file, or of the panel's own.
@@ -730,23 +765,25 @@ fn check_diff(diff: &DiffAnchor) -> Result<(), ThreadRefusal> {
     {
         return refuse("a quote is at most 2,000 bytes, and each of its lines 400");
     }
-    if diff.subject.as_ref().is_some_and(|subject| {
-        subject.id.len() != 16
-            || !subject.id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || subject.label.len() > LABEL_MAX_BYTES
-    }) {
-        return refuse("the subject isn't one the daemon announces");
-    }
+    diff.subject.as_ref().map_or(Ok(()), check_subject)?;
     diff.about.as_ref().map_or(Ok(()), check_about)
+}
+
+fn check_subject(subject: &Subject) -> Result<(), ThreadRefusal> {
+    if subject.id.len() != 16
+        || !subject.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || subject.label.len() > LABEL_MAX_BYTES
+    {
+        return Err(ThreadRefusal::Anchor(
+            "the subject isn't one the daemon announces",
+        ));
+    }
+    Ok(())
 }
 
 fn check_about(about: &AboutThread) -> Result<(), ThreadRefusal> {
     let refuse = |why| Err(ThreadRefusal::Anchor(why));
-    if about.url.as_deref().is_some_and(|url| {
-        !url.starts_with("https://")
-            || !url.bytes().all(|byte| byte.is_ascii_graphic())
-            || quoted_text(url, Dollar::CallsSkill).len() > ABOUT_URL_MAX_BYTES
-    }) {
+    if about.url.as_deref().is_some_and(|url| !is_link(url)) {
         return refuse("a review thread's link is https and at most 300 bytes");
     }
     if !(1..=2).contains(&about.said.len()) {
@@ -764,6 +801,13 @@ fn check_about(about: &AboutThread) -> Result<(), ThreadRefusal> {
         return refuse("a review thread's texts are at most 2,000 bytes together");
     }
     Ok(())
+}
+
+/// Whether a link that other people may have written can be typed.
+fn is_link(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.bytes().all(|byte| byte.is_ascii_graphic())
+        && quoted_text(url, Dollar::CallsSkill).len() <= ABOUT_URL_MAX_BYTES
 }
 
 fn is_blob_id(blob: &str) -> bool {
@@ -1448,11 +1492,14 @@ fn about_quotes(anchors: &[&Anchor], alone: bool) -> String {
     let diffs = anchors
         .iter()
         .all(|anchor| matches!(anchor, Anchor::Diff(_)));
-    let (quoted, lines) = match (diffs, reviews) {
+    let of_text =
+        |anchor: &&Anchor| matches!(anchor, Anchor::Passage(passage) if passage.of.is_some());
+    let (quoted, lines) = match (diffs, reviews || anchors.iter().any(of_text)) {
+        _ if anchors.iter().all(of_text) => ("what other people wrote", ""),
         (true, false) => ("that diff", ""),
         (true, true) => ("that diff or what other people wrote about it", ""),
-        (false, reviews) => (
-            if reviews {
+        (false, others) => (
+            if others {
                 "what a comment is on, as it is drawn, or what other people wrote about it"
             } else {
                 "what a comment is on, as it is drawn"
@@ -1528,7 +1575,14 @@ fn quote(anchor: &Anchor, max: Room, dollar: Dollar) -> String {
             let lines = diff_quote(diff, max.quote, dollar);
             format!(":\n{lines}{}", about.unwrap_or_default())
         }
-        Anchor::Passage(passage) => format!(":\n{}", passage_quote(passage, max, dollar)),
+        Anchor::Passage(passage) => {
+            let intro = match &passage.of {
+                None => ":",
+                Some(ItemText { url: Some(_), .. }) => ". Its link, and what its author wrote:",
+                Some(_) => ". What its author wrote:",
+            };
+            format!("{intro}\n{}", passage_quote(passage, max, dollar))
+        }
         Anchor::Part(part) if part.text.is_empty() => if relabelled(part) {
             ", which had no label when the user wrote this and has one now:\n"
         } else {
@@ -1566,9 +1620,32 @@ fn note_lines(file: Option<&str>, start: u64, end: u64, dollar: Dollar) -> Strin
 }
 
 fn passage_place(passage: &PassageAnchor, dollar: Dollar) -> String {
-    let mut place = note_lines(passage.file.as_deref(), passage.start, passage.end, dollar);
+    let mut place = passage.of.as_ref().map_or_else(
+        || note_lines(passage.file.as_deref(), passage.start, passage.end, dollar),
+        |of| item_text(of, dollar),
+    );
     if passage.lost {
         place.push_str(", as it was when the user wrote this; the text has changed since");
+    }
+    place
+}
+
+/// Which text of a record a passage is of. Its lines are of no use to an agent, which hasn't got them.
+fn item_text(of: &ItemText, dollar: Dollar) -> String {
+    let text = match of.part {
+        TextPart::Description => "the description",
+        TextPart::Comment => "a comment",
+        TextPart::Review => "a review",
+    };
+    let mut place = format!("a passage of {text}");
+    if !of.subject.label.is_empty() {
+        let joint = if of.part == TextPart::Description {
+            "of"
+        } else {
+            "on"
+        };
+        let label = quoted(&of.subject.label, LABEL_SHOWN_MAX_BYTES, dollar);
+        let _ = write!(place, " {joint} {label}");
     }
     place
 }
@@ -1598,7 +1675,20 @@ fn part_place(part: &PartAnchor, dollar: Dollar) -> String {
 
 /// The words of a passage, and the text around it where there is room for all of that.
 fn passage_quote(passage: &PassageAnchor, max: Room, dollar: Dollar) -> String {
-    let mut quote = drawn_quote(&passage.text, passage.cut, max.quote, dollar);
+    let of = passage.of.as_ref();
+    let mut quote = of
+        .and_then(|of| of.url.as_deref())
+        .map_or_else(String::new, |url| {
+            format!("| {}\n", quoted_text(url, dollar))
+        });
+    let room = max.quote.saturating_sub(quote.len());
+    let author = of.and_then(|of| of.author.as_deref());
+    quote.push_str(&match author {
+        Some(author) => {
+            attributed(author, &passage.text, passage.cut, room, dollar).unwrap_or_default()
+        }
+        None => drawn_quote(&passage.text, passage.cut, room, dollar),
+    });
     let name = |text: &str| quoted_path(text, dollar);
     let neighbours = match (passage.before.as_str(), passage.after.as_str()) {
         ("", "") => return quote,
@@ -1787,11 +1877,18 @@ fn left_out(count: u64, more: bool) -> String {
 /// count or line of a diff does, so that none of them reads as another person's, as Combine's or
 /// as code. `None` when not even its first character fits.
 fn said_text(said: &Said, max_bytes: usize, dollar: Dollar) -> Option<String> {
-    let start = format!(
-        "| {}: ",
-        quoted(&said.author, LABEL_SHOWN_MAX_BYTES, dollar)
-    );
-    quoted_lines(&start, "\n| > ", &said.text, said.cut, max_bytes, dollar)
+    attributed(&said.author, &said.text, said.cut, max_bytes, dollar)
+}
+
+fn attributed(
+    author: &str,
+    text: &str,
+    cut: bool,
+    max_bytes: usize,
+    dollar: Dollar,
+) -> Option<String> {
+    let start = format!("| {}: ", quoted(author, LABEL_SHOWN_MAX_BYTES, dollar));
+    quoted_lines(&start, "\n| > ", text, cut, max_bytes, dollar)
 }
 
 /// A text after `start`, with `next` for each of its line breaks. It ends with a line feed, and is

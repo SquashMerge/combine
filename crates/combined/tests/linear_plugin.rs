@@ -1080,11 +1080,18 @@ fn assert_detail_record(
     let mut expected = json!({
         "issue":issue,
         "body_markdown":body,
-        "comments":comments["comments"].as_array().unwrap().iter().take(20).map(|comment| json!({
-            "author":comment["author"]["name"],
-            "created_at":comment["createdAt"],
-            "body_markdown":comment["body"]
-        })).collect::<Vec<_>>()
+        "comments":comments["comments"].as_array().unwrap().iter().take(20).map(|comment| {
+            let mut shown = json!({
+                "author":comment["author"]["name"],
+                "created_at":comment["createdAt"],
+                "body_markdown":comment["body"]
+            });
+            if let Some(id) = comment["id"].as_str().filter(|id| id.len() == 36) {
+                shown["id"] = json!(id.to_lowercase());
+            }
+            shown["url"] = issue["url"].clone();
+            shown
+        }).collect::<Vec<_>>()
     });
     match total {
         Some(total) => expected["comments_total"] = json!(total),
@@ -1171,7 +1178,10 @@ fn linear_detail_calls_get_issue_then_list_comments() {
     let data = detail_fixture();
     let selected = &listed["ref"];
     let mut comments = comment_page(20);
-    comments["comments"][0]["id"] = json!("abcdef12-3456-7890-abcd-000000000101");
+    comments["comments"][0]["id"] = json!("ABCDEF12-3456-7890-abcd-000000000101");
+    // Not one of Linear's: the comment is shown without it.
+    comments["comments"][2]["id"] = json!("comment-3");
+    comments["comments"][3]["id"] = json!(4);
     comments["comments"][1]["parentId"] = comments["comments"][0]["id"].clone();
     comments["cursor"] = json!({"ignored_on_terminal":true});
     let mut issue_reply = envelope(data["issue"].clone());
@@ -1337,6 +1347,99 @@ fn assert_rejected_detail(case: &str, issue_reply: Value, comments_reply: Option
     rig.assert_tool_calls(&detail_calls()[..calls]);
 }
 
+fn detail_run(issue: &Value, comments: &Value) -> Value {
+    let mut rig = Rig::start(settings());
+    let listed = start_list_for_selection(&mut rig);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
+    rig.select(&listed["ref"], SelectionReason::Gesture, None);
+    rig.script([envelope(issue.clone()), envelope(comments.clone())]);
+    start_detail(&mut rig);
+    rig.run();
+    let draw = detail_draw(&mut rig, None);
+    pull_detail(&mut rig, &draw)["records"][0].take()
+}
+
+/// A comment has its own link when Linear gives a usable one, else the issue's, else none. None of
+/// them costs the user the detail.
+#[test]
+fn detail_comments_have_a_link_the_record_takes() {
+    if !with_bearer("detail_comments_have_a_link_the_record_takes") {
+        return;
+    }
+    const ISSUE: &str = "https://linear.app/acme/issue/ENG-1";
+    let own = format!("{ISSUE}#comment-12345678");
+    let mut issue = detail_fixture()["issue"].clone();
+    let mut comments = comment_page(6);
+    for (at, url) in [
+        json!(own),
+        json!(own.replace("https", "HTTPS")),
+        json!(format!("{own}%")),
+        json!("https://example.com/acme/issue/ENG-1#comment-12345678"),
+        json!(7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        comments["comments"][at]["url"] = url;
+    }
+    let long = format!("{ISSUE}/{}", "x".repeat(300));
+    for (url, fallback) in [
+        (ISSUE, json!(ISSUE)),
+        ("HTTPS://linear.app/acme/issue/ENG-1", json!(ISSUE)),
+        (&long, Value::Null),
+    ] {
+        issue["url"] = json!(url);
+        let detail = detail_run(&issue, &comments);
+        let links: Vec<_> = (0..6).map(|at| &detail["comments"][at]["url"]).collect();
+        assert_eq!(
+            links,
+            [
+                &json!(own),
+                &json!(own),
+                &fallback,
+                &fallback,
+                &fallback,
+                &fallback
+            ],
+            "{url}"
+        );
+    }
+}
+
+/// Every part of it is as large as the loader lets it be, and nothing had to give way.
+#[test]
+fn the_largest_detail_is_shown_whole() {
+    if !with_bearer("the_largest_detail_is_shown_whole") {
+        return;
+    }
+    let mut issue = detail_fixture()["issue"].clone();
+    issue["description"] = json!("d".repeat(40_000));
+    let mut comments = comment_page(20);
+    for comment in comments["comments"].as_array_mut().unwrap() {
+        comment["id"] = json!("abcdef12-3456-7890-abcd-000000000101");
+        comment["author"]["name"] = json!("a".repeat(300));
+        comment["body"] = json!("b".repeat(9_000));
+        comment["createdAt"] = json!(format!("2026-04-01T00:00:00.{}Z", "1".repeat(43)));
+        let start = "https://linear.app/acme/issue/ENG-1#";
+        comment["url"] = json!(format!("{start}{}", "c".repeat(300 - start.len())));
+    }
+    let detail = detail_run(&issue, &comments);
+    let shown = detail["comments"].as_array().unwrap();
+    assert_eq!(shown.len(), 20);
+    for comment in shown {
+        assert_eq!(comment["created_at"].as_str().unwrap().len(), 64);
+        assert_eq!(comment["url"].as_str().unwrap().len(), 300);
+        assert_eq!(comment["id"].as_str().unwrap().len(), 36);
+    }
+    // The issue here is far below its own 8 KiB, which leave the sum below 256 KiB.
+    assert!(detail.to_string().len() + 8 * 1024 < 220_000);
+}
+
 #[test]
 fn detail_rejects_malformed_replies() {
     if !with_bearer("detail_rejects_malformed_replies") {
@@ -1374,11 +1477,15 @@ fn detail_rejects_malformed_replies() {
 
     let mut late_bad_item = comment_page(21);
     late_bad_item["comments"][20]["createdAt"] = json!("2026-04-02T00:59:60+01:00");
+    let mut long_time = comment_page(1);
+    long_time["comments"][0]["createdAt"] =
+        json!(format!("2026-04-01T00:00:00.{}Z", "1".repeat(44)));
     let mut late_bad_author = comment_page(21);
     late_bad_author["comments"][20]["author"]["name"] = json!("");
     for (case, comments) in [
         ("invalid timestamp after comment 20", late_bad_item),
         ("empty author after comment 20", late_bad_author),
+        ("a comment's time over 64 bytes", long_time),
         ("over 100 comments", comment_page(101)),
     ] {
         assert_rejected_detail(case, envelope(issue.clone()), Some(envelope(comments)));
