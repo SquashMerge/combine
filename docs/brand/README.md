@@ -1,16 +1,17 @@
 # Combine logo files
 
-The Combine mark is two branching stems side by side: a warm (amber) one on the left and a cool (lavender) one on the right, each with ring-tipped branches. Every file is a hand-written SVG.
+The Combine mark is two branching stems side by side: warm on the left, cool on the right, with two hollow rings per stem. In the master, the stems are one stroke-width apart, the ring outer and inner diameters are 3 and 1.3 stroke-widths, and the viewBox preserves two stroke-widths of clear space on all sides. The gaps and holes are transparent.
 
 | File | Use it for |
 | --- | --- |
-| `combine-mark.svg` | The full mark in colour: three branches a side, taller than wide. Headers, about screens, docs. |
+| `combine-mark.svg` | The four-ring master in colour. Headers, about screens, docs. |
 | `combine-mark-ink.svg` | The same mark in one dark ink (`#0B0C10`), for light backgrounds or where colour can't be used. |
 | `combine-mark-white.svg` | The same mark in white (`#F7F7FB`), for dark backgrounds. |
-| `combine-icon.svg` | The compact mark in colour: two branches a side, nearly square, no background. In-app logo, favicons, small spaces. |
-| `combine-icon-small.svg` | `combine-icon.svg` for small sizes: solid dots instead of rings and heavier strokes. |
+| `combine-icon.svg` | The same four-ring geometry as the master, for general icon placement. |
+| `combine-icon-small.svg` | The optically adjusted four-ring mark for 16–32 px placements, including the in-app rail and website slots. Keep the rail copy byte-identical. |
 | `combine-app-icon.svg` | The macOS app icon, 1024 × 1024: the compact mark on a dark rounded tile (`#1D1E2A`), inset to Apple's icon grid. |
-| `combine-app-icon-small.svg` | `combine-app-icon.svg` with the small-size mark. |
+| `combine-app-icon-small.svg` | The four-ring optical mark fitted to the same macOS tile and aligned for 16 and 32 px raster slots. |
+| `combine-social-preview.png` | The approved 1280 × 640 repository link graphic for GitHub Settings → Social preview. This is separate from the org avatar. |
 
 ## Colours
 
@@ -23,11 +24,11 @@ Both gradients run top to bottom.
 
 ## Small sizes
 
-At 32 px and below the ring holes close up and the mark turns muddy. Use a `-small` file there: its branches end in solid dots. The app icon's `.icns` already does: the slots of 32 physical pixels or less (`16x16`, `16x16@2x` and `32x32`) come from `combine-app-icon-small.svg`, and the rest, from `32x32@2x` (64 px) up, come from `combine-app-icon.svg`.
+Use the optical-small SVG for 16–32 px standalone placements. Both gradients and all four hollow nodes are retained. The macOS tile uses `combine-app-icon-small.svg` for the 16 and 32 physical pixel slots and `combine-app-icon.svg` from 64 physical pixels up.
 
 ## Gradient IDs
 
-Each file's gradient IDs start with its own prefix (`cm`, `ci`, `cs`, `ca`, `ct`, then `w` for warm and `c` for cool), so several of these SVGs can be inlined in one HTML page without their gradients clashing. Keep the prefixes unique when adding a file.
+Each gradient SVG uses a distinct `cb-` prefix for its two user-space gradients. Keep the prefixes distinct across different assets when inlining them into the same document.
 
 ## The app icon
 

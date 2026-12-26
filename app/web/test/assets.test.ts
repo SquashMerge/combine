@@ -103,4 +103,39 @@ describe('brand logo', () => {
     const original = readFileSync(join(webRoot, '../../docs/brand/combine-icon-small.svg'));
     expect(shipped.equals(original)).toBe(true);
   });
+
+  it.each([
+    'combine-mark.svg',
+    'combine-icon.svg',
+    'combine-icon-small.svg',
+    'combine-app-icon.svg',
+    'combine-app-icon-small.svg',
+  ])('%s uses four hollow rings in two continuous brand gradients', (name) => {
+    const svg = new DOMParser().parseFromString(read(join(webRoot, '../../docs/brand', name)), 'image/svg+xml');
+    const gradients = [...svg.querySelectorAll('linearGradient')];
+    expect(
+      gradients.map((gradient) => [...gradient.querySelectorAll('stop')].map((stop) => stop.getAttribute('stop-color'))),
+    ).toEqual([['#FFC20A', '#FF7A00'], ['#ABA5FF', '#5D55C8']]);
+    const fieldIds = gradients.map((gradient) => gradient.id);
+    expect(new Set(fieldIds).size).toBe(2);
+    for (const gradient of gradients) {
+      expect(gradient.getAttribute('gradientUnits')).toBe('userSpaceOnUse');
+      expect(gradient.getAttribute('x1')).toBe(gradient.getAttribute('x2'));
+      expect(Number(gradient.getAttribute('y1'))).toBeLessThan(Number(gradient.getAttribute('y2')));
+    }
+    const rings = [...svg.querySelectorAll('circle')];
+    expect(rings).toHaveLength(4);
+    for (const id of fieldIds) {
+      const field = rings.filter((ring) => ring.closest('[stroke]')?.getAttribute('stroke') === `url(#${id})`);
+      expect(field).toHaveLength(2);
+      for (const ring of field) {
+        expect(ring.closest('[fill]')?.getAttribute('fill')).toBe('none');
+        const width = Number(ring.closest('[stroke-width]')?.getAttribute('stroke-width'));
+        expect(width).toBeGreaterThan(0);
+        expect(width).toBeLessThan(2 * Number(ring.getAttribute('r')));
+      }
+      const stems = svg.querySelectorAll(`g[stroke="url(#${id})"] path`);
+      expect(stems.length).toBeGreaterThan(0);
+    }
+  });
 });
