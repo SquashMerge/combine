@@ -786,6 +786,30 @@ describe('380, 15: with the marks of what changed', () => {
     expect(add()).toBeNull();
   });
 
+  it('a layout right after the marks came, went or changed finds the words', async () => {
+    // The old paragraph is still there, so the one with the comment is new, and is first cut at a save.
+    const both = TEXT.replace('One two three.', 'One two three.\n\nOne two and three.');
+    const app = await mount(both, {}, followed('1'));
+    await app.push([sent('1', 'waiting', await on(both, 'three', 'docs/plan.md')), sent('2', 'waiting', await on(both, 'six', 'docs/plan.md'))]);
+    const errors: string[] = [];
+    const failed = (event: ErrorEvent) => { errors.push(event.message); };
+    window.addEventListener('error', failed);
+    const page = document.querySelector('.combine-markdown')!;
+    let laid = 0;
+    // As a page that is laid out before the next task is.
+    const seen = new MutationObserver(() => { laid += 1; page.dispatchEvent(new Event('scroll')); });
+    seen.observe(page, { childList: true, subtree: true, characterData: true });
+    await turnOn(app, OLD.replace('five', 'old'));
+    await app.revise(TEXT, followed);
+    await app.revise(both, followed);
+    compareWith(app.port, null);
+    await flush();
+    seen.disconnect();
+    window.removeEventListener('error', failed);
+    expect([gone(), errors]).toEqual([[], []]);
+    expect(laid).toBeGreaterThan(3);
+  });
+
   it('a newer revision is marked in the same task, and one that comes back equal has none', async () => {
     const app = await mount(TEXT, {}, followed('1'));
     await turnOn(app, TEXT.replace('five', 'old'));

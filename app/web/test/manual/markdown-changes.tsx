@@ -7,8 +7,10 @@ import type { PanelPort } from '../../src/ipc/port';
 import { type AppSettings, SETTINGS_DEFAULTS } from '../../src/model/appSettings';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import { resolveLook } from '../../src/model/look';
-import type { ThreadSpace } from '../../src/model/panelThreads';
+import type { CommentAnchor, ThreadSpace } from '../../src/model/panelThreads';
 import type { FileBase, ScalarValue, SettingsListing } from '../../src/model/panels';
+import { passageAt } from '../../src/model/passage';
+import { MarkdownDrawing } from '../../src/panels/drawing';
 import { showFileChanges } from '../../src/panels/fileBase';
 import { drawnText } from '../../src/panels/findInText';
 import { MarkdownReader } from '../../src/panels/markdownReader';
@@ -217,6 +219,52 @@ if (theme !== null) {
   }));
 }
 
+/** Comments on parts of a changed diagram and of one that didn't change, and on words, with the marks and without. */
+async function comments(filler: readonly string[]): Promise<void> {
+  const now = [filler[1], chart('Bicycle'), 'Words that stay here.', chart('Train'), filler[2]].join('\n\n');
+  const old = ['Gone first.', filler[1], chart('Lost'), chart('Van'), 'Words that stood here.', chart('Train'), filler[2]].join('\n\n');
+  await before(null);
+  await show(now);
+  panel().scrollTop = 0;
+  const outcome = await renderSource('markdown', now, MAX_FILE_BYTES);
+  if (!outcome.ok) throw new Error(outcome.error.message);
+  const drawing = new MarkdownDrawing(panel().querySelector('.combine-markdown')!, outcome.lines!, 'docs/plan.md', '');
+  const node = (nth: number, id: string) => all('.combine-figure')[nth]!.querySelector(`[data-id="${id}"]`)!;
+  const on = (nth: number, id: string) => drawing.anchorOf(drawing.partAt(node(nth, id).querySelector('text'))!)!;
+  const words = drawing.text.plain.indexOf('stay here');
+  const anchors: CommentAnchor[] = [on(0, 'C'), on(1, 'B'), passageAt(drawing.drawn!, words, words + 'stay here'.length)!];
+  const { store } = threads;
+  flushSync(() => store.receive({ kind: 'thread', hostId: 'h' as HostId, nativeSession: '1' as DecimalU64, space: '/s', panel: 'p', thread: {
+    agent: null, hold: null, otherApp: null, requests: [],
+    drafts: anchors.map((anchor, i) => ({ id: String(i + 1) as DecimalU64, text: 'Why?', anchor, createdMs: 1, updatedMs: 1 })),
+  } }));
+  const places = () => JSON.stringify(anchors.map((anchor) => store.place({ hostId: 'h' as HostId, path: '/s' }, 'p', anchor)));
+  /** How far each comment's line is from the part it is on. */
+  const off = () => [node(0, 'C'), node(1, 'B')].map((part) => {
+    const { left, top, right, bottom } = part.getBoundingClientRect();
+    const [x, y] = [(left + right) / 2, (top + bottom) / 2];
+    return Math.min(...all('.panel-comments-outline[data-look="comment"]').map((line) => {
+      const box = line.getBoundingClientRect();
+      return Math.max(Math.abs((box.left + box.right) / 2 - x), Math.abs((box.top + box.bottom) / 2 - y));
+    }));
+  });
+  const see = async (name: string, marked: boolean) => {
+    await wait(100);
+    const said = { places: places(), off: off(), marks: all('.panel-comments-mark').length, gone: all('.combine-removed').length };
+    check(name, said.places === was && said.off.every((px) => px <= 2) && said.marks === 3 && said.gone > 0 === marked, said);
+  };
+  await wait(100);
+  const was = places();
+  check('three comments have their places', (was.match(/"at":"here"/g) ?? []).length === 3, was);
+  await see('comments without the marks', false);
+  await before(old);
+  await see('comments with the marks', true);
+  await before(null);
+  await see('comments with the marks off again', false);
+  await before(old);
+  await see('and on again', true);
+}
+
 async function run(): Promise<void> {
   await show(NOW);
   const text = () => drawnText(panel().querySelector('.combine-markdown')!).plain;
@@ -257,6 +305,7 @@ async function run(): Promise<void> {
   await frame();
   await stays('turning it off', 'Paragraph 13.', () => before(null));
   await stays('turning it on', 'Paragraph 13.', () => before(doc(tall, tall)));
+  await comments(filler);
   checks['errors'] = errors.length === 0 ? 'ok' : errors;
 }
 
