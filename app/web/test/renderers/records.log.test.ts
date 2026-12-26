@@ -165,6 +165,124 @@ describe('the log, appended to', () => {
     expect(scroller.scrollTop).toBe(5000);
   });
 
+  /** A log of 800 px of lines above its 200 px, at its end; each line that comes adds 10 px. */
+  async function running() {
+    const { root, pause } = await drawWithPause(100);
+    const scroller = root.querySelector('[role="log"]') as HTMLElement;
+    let top = 0;
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => scroller.childElementCount * 10 });
+    const end = () => scroller.scrollHeight - 200;
+    Object.defineProperty(scroller, 'scrollTop', { configurable: true, get: () => top, set: (to: number) => { top = Math.max(0, Math.min(to, end())); } });
+    let count = 100;
+    const line = () => pause.append(1, stream(1, count++));
+    line();
+    return { root, pause, scroller, line, end, moved: () => scroller.dispatchEvent(new Event('scroll')) };
+  }
+  const touch = (type: string, y: number) => Object.assign(new Event(type), { touches: [{ clientY: y }] });
+  const press = (init: MouseEventInit = {}) => new MouseEvent('pointerdown', { bubbles: true, ...init });
+  const key = (name: string, init: KeyboardEventInit = {}) => new KeyboardEvent('keydown', { key: name, bubbles: true, ...init });
+
+  it.each<[string, (scroller: HTMLElement) => Event[]]>([
+    ['the wheel', () => [new WheelEvent('wheel', { deltaY: -1 })]],
+    ['PageUp', () => [key('PageUp')]],
+    ['the arrow', () => [key('ArrowUp')]],
+    ['Cmd and the arrow', () => [key('ArrowUp', { metaKey: true })]],
+    ['Home', () => [key('Home')]],
+    ['Shift and Space', () => [key(' ', { shiftKey: true })]],
+    ['a finger', () => [touch('touchstart', 100), touch('touchmove', 101)]],
+    ['its scrollbar', () => [press()]],
+  ])('pauses as the reader scrolls up with %s, though a line comes before the scroll is heard', async (_, input) => {
+    const { pause, scroller, line, end, moved } = await running();
+    for (const event of input(scroller)) scroller.dispatchEvent(event);
+    line();
+    scroller.scrollTop -= 20;
+    line();
+    moved();
+    expect([pause.isPaused, pause.newLines, scroller.scrollTop]).toEqual([true, 2, end() - 20]);
+    // And back down to the end.
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 40 }));
+    scroller.scrollTop += 40;
+    moved();
+    expect([pause.isPaused, scroller.childElementCount, scroller.scrollTop]).toEqual([false, 103, end()]);
+  });
+
+  it.each<[string, () => Event[]]>([
+    ['the wheel', () => [new WheelEvent('wheel', { deltaY: 1 })]],
+    ['the arrow', () => [key('ArrowDown')]],
+    ['PageDown', () => [key('PageDown')]],
+    ['End', () => [key('End')]],
+    ['Space', () => [key(' ')]],
+    ['a finger', () => [touch('touchstart', 100), touch('touchmove', 99)]],
+  ])('resumes by a scroll down with %s when the scroll up that paused it moved nothing', async (_, input) => {
+    const { root, pause, scroller, line, end, moved } = await running();
+    const down = () => { for (const event of input()) scroller.dispatchEvent(event); };
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -1 }));
+    line();
+    expect(pause.isPaused).toBe(true);
+    down();
+    expect([pause.isPaused, scroller.scrollTop]).toEqual([false, end()]);
+    // Not away from the end, where the scroll itself tells, and not a pause of the button.
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -1 }));
+    scroller.scrollTop -= 50;
+    moved();
+    down();
+    expect(pause.isPaused).toBe(true);
+    pause.resume();
+    root.querySelector<HTMLElement>('.records-log-pause')!.click();
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -1 }));
+    down();
+    expect(pause.isPaused).toBe(true);
+  });
+
+  it('stays paused at its end through what isn’t a scroll down', async () => {
+    const { pause, scroller } = await running();
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -1 }));
+    for (const event of [new WheelEvent('wheel', { deltaX: 30 }), new WheelEvent('wheel', { deltaY: 30, ctrlKey: true }),
+      key('End', { ctrlKey: true }), key('ArrowDown', { shiftKey: true }), key('a')]) scroller.dispatchEvent(event);
+    expect(pause.isPaused).toBe(true);
+  });
+
+  it('goes on at what doesn’t scroll it up', async () => {
+    const { pause, scroller, line, end, moved } = await running();
+    const taken = key('ArrowUp', { cancelable: true });
+    taken.preventDefault();
+    for (const event of [
+      new WheelEvent('wheel', { deltaY: 30 }), new WheelEvent('wheel', { deltaX: -30 }), new WheelEvent('wheel', { deltaY: -30, ctrlKey: true }),
+      key('ArrowDown'), key('PageDown'), key('End'), key(' '), key('ArrowUp', { ctrlKey: true }), key('ArrowUp', { shiftKey: true }), taken,
+      touch('touchstart', 100), touch('touchmove', 90), press({ button: 2 }),
+    ]) {
+      scroller.dispatchEvent(event);
+      expect(pause.isPaused, `${event.type} ${(event as KeyboardEvent).key}`).toBe(false);
+      line();
+      moved();
+    }
+    scroller.lastElementChild!.dispatchEvent(press());
+    line();
+    moved();
+    expect([pause.isPaused, scroller.scrollTop]).toEqual([false, end()]);
+  });
+
+  it('has nothing above to scroll to while its lines fit', async () => {
+    const { root, pause } = await drawWithPause(2);
+    root.querySelector('[role="log"]')!.dispatchEvent(new WheelEvent('wheel', { deltaY: -30 }));
+    expect(pause.isPaused).toBe(false);
+  });
+
+  it('its own scroll never pauses it, nor resumes one just paused', async () => {
+    const { pause, line, end, moved, scroller } = await running();
+    for (let at = 0; at < 5; at += 1) {
+      line();
+      if (at % 2 === 1) moved();
+    }
+    expect(pause.isPaused).toBe(false);
+    line();
+    pause.pause();
+    moved();
+    moved();
+    expect([pause.isPaused, scroller.scrollTop]).toEqual([true, end()]);
+  });
+
   it('removes the oldest rows past 5,000', async () => {
     const { root, pause } = await drawWithPause(4990);
     const scroller = root.querySelector('[role="log"]') as HTMLElement;

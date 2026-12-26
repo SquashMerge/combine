@@ -76,12 +76,11 @@ export function drawLog(
   // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
   // like a scroll away. `userScrolling` is set by input on the scroller and cleared by our jumps.
   let userScrolling = false;
-  /** Where the log scrolled itself last, until the event for it comes: that is after a press on Pause, or another line that needed no scroll. */
-  let ownTop: number | null = null;
+  /** Where the log stood at its last scroll. Its own count as they are made, since their event comes later, maybe after a pause. */
+  let lastTop = 0;
   const scrollItself = (top: number): void => {
-    const before = scroller.scrollTop;
     scroller.scrollTop = top;
-    if (scroller.scrollTop !== before) ownTop = scroller.scrollTop;
+    lastTop = scroller.scrollTop;
   };
   const toEnd = (): void => {
     userScrolling = false;
@@ -92,6 +91,42 @@ export function drawLog(
       userScrolling = true;
     }, { passive: true });
   }
+  const fromEnd = (): number => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+  // In a fast log the next line's jump comes before the event of the user's scroll, and undoes it. So what
+  // is about to scroll up pauses by itself, where there is something above.
+  let pausedByScroll = false;
+  const scrollsUp = (): void => {
+    if (scroller.scrollTop <= 0 || pause.isPaused) return;
+    pause.pause();
+    pausedByScroll = true;
+  };
+  // The jump just made can still undo the first of these. The log is then paused at its end, where a scroll
+  // down has no event of its own.
+  const scrollsDown = (): void => {
+    if (pausedByScroll && pause.isPaused && fromEnd() <= TAIL_SLACK) pause.resume();
+  };
+  scroller.addEventListener('wheel', (event) => {
+    if (event.ctrlKey) return;
+    if (event.deltaY < 0) scrollsUp();
+    else if (event.deltaY > 0) scrollsDown();
+  }, { passive: true });
+  scroller.addEventListener('keydown', (event) => {
+    if (event.ctrlKey || event.defaultPrevented) return;
+    if (event.shiftKey ? event.key === ' ' : ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) scrollsUp();
+    else if (!event.shiftKey && ['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) scrollsDown();
+  });
+  let touchY = 0;
+  scroller.addEventListener('touchstart', (event) => { touchY = event.touches[0]?.clientY ?? 0; }, { passive: true });
+  scroller.addEventListener('touchmove', (event) => {
+    const y = event.touches[0]?.clientY ?? touchY;
+    if (y > touchY) scrollsUp();
+    else if (y < touchY) scrollsDown();
+    touchY = y;
+  }, { passive: true });
+  // The lines fill the log, so a press on the log itself is one on its scrollbar, whose moves aren't told.
+  scroller.addEventListener('pointerdown', (event) => {
+    if (event.target === scroller && event.button === 0) scrollsUp();
+  });
   const view = {
     update(): void {
       showDropped();
@@ -107,6 +142,7 @@ export function drawLog(
         label.data = PAUSE_LABEL;
         toggle.setAttribute('aria-label', 'Pause log');
         delete toggle.dataset.paused;
+        pausedByScroll = false;
         toEnd();
       }
     },
@@ -137,20 +173,15 @@ export function drawLog(
   }
 
   // A resize clamps the scroll position to the new end and fires `scroll` too, but moving up; only
-  // a scroll down to the end is the user's way back to the tail.
-  let lastTop = 0;
+  // a scroll down to the end is the user's way back to the tail, not the log's own to its tail or to a line.
   scroller.addEventListener('scroll', () => {
     const top = scroller.scrollTop;
-    const distance = scroller.scrollHeight - scroller.clientHeight - top;
     const movedDown = top > lastTop;
     lastTop = top;
-    // Scrolled there by the log, to its tail or to show a line, the end isn't the user's way back to the tail.
-    const own = top === ownTop;
-    ownTop = null;
-    if (distance > TAIL_SLACK) {
+    if (fromEnd() > TAIL_SLACK) {
       if (userScrolling) pause.pause();
       else if (!pause.isPaused) toEnd();
-    } else if (movedDown && !own) pause.resume();
+    } else if (movedDown) pause.resume();
   });
   toggle.addEventListener('click', () => {
     if (pause.isPaused) pause.resume();
