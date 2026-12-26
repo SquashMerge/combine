@@ -190,6 +190,16 @@
   padding: 0;
 }
 
+/* A panel's title can be 200 bytes with no space in it. */
+.tracker-question-panel {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  vertical-align: bottom;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .tracker-unsent {
   margin: 0;
   padding: 4px 8px;

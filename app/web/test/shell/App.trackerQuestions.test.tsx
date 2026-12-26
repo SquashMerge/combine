@@ -286,6 +286,49 @@ describe('a press on a question (#503)', () => {
     await press(4);
     expect(gone(4)).not.toBeNull();
     expect(shownPanelTab()).toEqual(['p1']);
+    const field = typing('half');
+    await list(['p1', 'p2', 'p3'], [], null);
+    expect(document.activeElement).toBe(field);
+  });
+
+  it('is dropped when another space is shown by something that is no press', async () => {
+    const { layout, list, push, answer } = await mountApp([asks(4, 'q1', BETA)]);
+    await press(4);
+    fireEvent.click(screen.getByRole('button', { name: /^alpha/ }));
+    await act(async () => {});
+    await layout(ALPHA_TABS);
+    await list(['p1', 'p2', 'p3']);
+    fireEvent.click(screen.getByRole('button', { name: /^beta/ }));
+    await act(async () => {});
+    await answer();
+    await push('q1', '4');
+    expect(document.activeElement).not.toBe(answerButton());
+  });
+
+  it('leaves the focus in the records modal of another panel', async () => {
+    const { layout, list, push } = await mountApp([asks(4, 'q1', BETA)]);
+    await press(4);
+    await layout(BETA_TABS);
+    await list(['q1', summary('r1', 'records', 'scratch')]);
+    await push('q1', '4');
+    const dialog = screen.getByRole('dialog');
+    expect(document.activeElement?.textContent).not.toBe('Answer');
+    expect(dialog.textContent).toContain('r1');
+  });
+
+  it('focuses Answer once, not at each redraw', async () => {
+    const { push } = await mountApp([asks(4, 'p1')]);
+    await push('p1', '4');
+    await press(4);
+    const field = typing('half');
+    await push('p1', '4');
+    expect(document.activeElement).toBe(field);
+  });
+
+  it('keeps the second half of a double click from taking the focus off Answer', async () => {
+    await mountApp([asks(4, 'p1')]);
+    expect(fireEvent.mouseDown(row(4), { detail: 1 })).toBe(true);
+    expect(fireEvent.mouseDown(row(4), { detail: 2 })).toBe(false);
   });
 
   it.each([

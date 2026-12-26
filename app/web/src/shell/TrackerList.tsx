@@ -549,13 +549,18 @@ function Question({ row, gone, onShow }: { row: QuestionRow; gone: boolean; onSh
         aria-disabled={offline === null ? undefined : 'true'}
         title={offline ?? undefined}
         onKeyDown={noRepeat}
+        // The second half of a double click would take the focus off Answer again.
+        onMouseDown={(event) => {
+          if (event.detail > 1) event.preventDefault();
+        }}
         onClick={() => {
           if (offline === null) onShow();
         }}
       >
         <span className="tracker-question-text">{row.question.text}</span>
         <span className="tracker-line">
-          {row.line.slice(0, -1).join(' · ')} <span className="tracker-age">· {row.line.at(-1)}</span>
+          <span className="tracker-question-panel">{row.line[0]}</span>
+          {` · ${row.line.slice(1, -1).join(' · ')} `}<span className="tracker-age">· {row.line.at(-1)}</span>
         </span>
         {offline !== null && <span className="visually-hidden">{offline}</span>}
       </button>
