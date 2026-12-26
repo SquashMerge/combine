@@ -67,7 +67,8 @@ interface Intent {
 /** What a caller hears of an intent's outcome: applied, or given up on. */
 export interface IntentOutcome {
   onApplied?: () => void;
-  onRefused?: () => void;
+  /** Gets why, or null when a disconnect or a failed send ahead of it dropped it. */
+  onRefused?: (message: string | null) => void;
 }
 
 /**
@@ -145,7 +146,7 @@ export class LayoutQueue {
   enqueue(
     ops: LayoutOp[],
     requires: LayoutRequirement[] = [],
-    onRefused?: () => void,
+    onRefused?: (message: string | null) => void,
     onApplied?: () => void,
     replan?: Replan,
   ): void {
@@ -184,12 +185,12 @@ export class LayoutQueue {
   }
 
   /** Splits `tile` to the right and puts the panel in the new tile, as one batch. */
-  openBeside(tile: string, panel: string): void {
+  openBeside(tile: string, panel: string, outcome: IntentOutcome = {}): void {
     const newTile = this.newTileId();
     this.enqueue([
       { op: 'split_tile', tile, dir: 'h', newTile, ratio: SPLIT_RATIO, panel: null },
       { op: 'add_panel', panel, tile: newTile },
-    ]);
+    ], [], outcome.onRefused, outcome.onApplied);
   }
 
   /**
@@ -223,8 +224,8 @@ export class LayoutQueue {
    * The holder is the one in the layout the change is sent against, since a change queued ahead can
    * move the tab.
    */
-  showPanelIn(panel: string, tile: string): void {
-    this.enqueue([], [{ tile }], undefined, undefined, ({ tabs }) => {
+  showPanelIn(panel: string, tile: string, outcome: IntentOutcome = {}): void {
+    this.enqueue([], [{ tile }], outcome.onRefused, outcome.onApplied, ({ tabs }) => {
       const root = tabOfTile(tabs, tile)?.root;
       if (root === undefined) return 'stale';
       const holder = tileHolding(root, panel);

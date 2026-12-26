@@ -3,7 +3,7 @@
  * Nothing here draws or acts. An item's title is one safe line; its detail and links are an
  * agent's text, so a link's words are made here, from its address.
  */
-import type { HostView, ItemStatus, Question, SpaceView, TerminalSummary, TrackerItem } from './hosts';
+import type { HostView, ItemLink, ItemStatus, Question, SpaceView, TerminalSummary, TrackerItem } from './hosts';
 import { type HostId, type TermId, compareDecimalU64 } from './ids';
 import { type RequestView, appName, isUnfinished, requestView } from './panelThreads';
 import { isPostponed, untilText } from './postpone';
@@ -31,10 +31,18 @@ export type ItemPlace =
   | { kind: 'space'; space: SpaceKey }
   | { kind: 'none'; reason: string };
 
-/** A link: `text` for the button, `address` for its tooltip and to open. */
+/** A panel or a file of an item's space that a link leads to. */
+export type PlaceInSpace =
+  | { kind: 'panel'; space: SpaceKey; panel: string; name: string }
+  | { kind: 'file'; space: SpaceKey; path: string };
+
+/** A link: `text` for the button, `title` for its tooltip. Both are the app's words for where it leads. */
 export interface ItemLinkView {
   text: string;
-  address: string;
+  title: string;
+  to: { kind: 'page'; address: string } | PlaceInSpace;
+  /** Why it can't be pressed. */
+  off: string | null;
 }
 
 /** How the Start the user pressed is doing. */
@@ -159,6 +167,8 @@ function startOff(actionsOff: string | null, agent: ReturnType<typeof ownerView>
   return agent.here.promptRefusal;
 }
 
+const SPACE_GONE = "This space isn't there any more";
+
 /** Where the line leads: to the agent's terminal while it is listed, else to the item's space. */
 function placeOf(listed: Listed, hostId: HostId, item: TrackerItem, offline: string | null): ItemPlace {
   if (offline !== null) return { kind: 'none', reason: offline };
@@ -167,7 +177,7 @@ function placeOf(listed: Listed, hostId: HostId, item: TrackerItem, offline: str
   if (found !== undefined && (item.owner?.presence !== 'gone' || found.terminal.state === 'exited')) {
     return { kind: 'terminal', space: found.space, terminal: found.terminal.id };
   }
-  if (!listed.spaces.has(item.space)) return { kind: 'none', reason: "This space isn't there any more" };
+  if (!listed.spaces.has(item.space)) return { kind: 'none', reason: SPACE_GONE };
   return { kind: 'space', space: { hostId, path: item.space } };
 }
 
@@ -182,7 +192,27 @@ export function linkView(url: string): ItemLinkView | null {
   const address = openableUrl(url);
   if (address === null) return null;
   const [, owner, repo, number] = (address === url && GITHUB_ITEM.exec(address)) || [];
-  return { text: number === undefined ? new URL(address).host : `${owner}/${repo}#${number}`, address };
+  const text = number === undefined ? new URL(address).host : `${owner}/${repo}#${number}`;
+  return { text, title: address, to: { kind: 'page', address }, off: null };
+}
+
+/**
+ * A path as its button shows it, another for each path: a character that isn't seen, or turns the text
+ * around, by its number, as is any space but a single one between words. A backslash is doubled.
+ */
+const pathText = (path: string): string =>
+  path.replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}|(?<=^| ) | (?=$)|\\/gu, (c) =>
+    (c === '\\' ? '\\\\' : `\\u{${c.codePointAt(0)!.toString(16)}}`));
+
+function itemLinkView(link: ItemLink, space: SpaceKey, off: string | null): ItemLinkView | null {
+  if ('url' in link) return linkView(link.url);
+  if ('file' in link) {
+    const text = pathText(link.file);
+    return { text, title: `Opens the file ${text}`, to: { kind: 'file', space, path: link.file }, off };
+  }
+  const { id, title } = link.panel;
+  const name = title ?? id;
+  return { text: `Panel: ${name}`, title: `Shows the panel ${id}`, to: { kind: 'panel', space, panel: id, name }, off };
 }
 
 /** What a Start shows, from the words of a panel's request. No other agent can be chosen here. */
@@ -236,6 +266,7 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
   // The daemon keeps a postponed item's Start only once it was typed: it is told, not sent again.
   const started = view === null || !postponed ? view : { ...view, buttons: view.buttons.filter(({ action }) => action === 'drop_start') };
   const space = listed.spaces.get(item.space)?.name ?? folderName(item.space);
+  const spaceOff = listed.spaces.has(item.space) ? null : SPACE_GONE;
   const age = agoText(item.checkedMs, nowMs);
   return {
     key: `${hostId}:${item.id}`,
@@ -247,7 +278,7 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
     line: [space, ...(several ? [host.name] : []), agent.text, age.replace(/ ago$/, '')],
     times: `Written ${agoText(item.writtenMs, nowMs)}, checked ${age}`,
     place: placeOf(listed, hostId, item, offline),
-    links: item.links.flatMap(({ url }) => linkView(url) ?? []),
+    links: item.links.flatMap((link) => itemLinkView(link, { hostId, path: item.space }, offline ?? spaceOff) ?? []),
     doneBy: doneByText(item),
     until: postponed ? untilText(item.postponedUntilMs!, nowMs) : null,
     start: item.status === 'todo' && started === null && !postponed ? { off } : null,

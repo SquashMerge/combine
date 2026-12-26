@@ -170,10 +170,7 @@ impl From<Question> for QuestionView {
             space: question.space,
             panel: question.panel,
             request: DecimalU64(question.request),
-            title: question
-                .title
-                .filter(|title| !is_blank(title))
-                .map(|title| whole_text(&title)),
+            title: panel_title(question.title),
             text: whole_text(&question.text),
             asked_ms: question.asked_ms,
             agent: question.agent.map(Into::into),
@@ -182,8 +179,8 @@ impl From<Question> for QuestionView {
     }
 }
 
-/// One thing an agent registered for the user. `space` and a link's address cross unchanged; the
-/// title is made safe to show on one line and is never cut. The detail is Markdown.
+/// One thing an agent registered for the user. `space` and where a link leads cross unchanged; the
+/// titles are made safe to show on one line and are never cut. The detail is Markdown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackerItemView {
@@ -223,6 +220,23 @@ impl From<ItemOwner> for ItemOwnerView {
     }
 }
 
+/// A panel's title as one safe line, or `None` when it shows as nothing.
+fn panel_title(title: Option<String>) -> Option<String> {
+    title
+        .filter(|title| !is_blank(title))
+        .map(|title| whole_text(&title))
+}
+
+fn safe_link(link: ItemLink) -> ItemLink {
+    match link {
+        ItemLink::Panel { id, title } => ItemLink::Panel {
+            id,
+            title: panel_title(title),
+        },
+        link => link,
+    }
+}
+
 impl From<TrackerItem> for TrackerItemView {
     fn from(item: TrackerItem) -> Self {
         TrackerItemView {
@@ -231,7 +245,7 @@ impl From<TrackerItem> for TrackerItemView {
             title: whole_text(&item.title),
             status: item.status,
             detail: item.detail,
-            links: item.links,
+            links: item.links.into_iter().map(safe_link).collect(),
             owner: item.owner.map(Into::into),
             written_ms: item.written_ms,
             checked_ms: item.checked_ms,
@@ -643,9 +657,14 @@ mod tests {
         [
             TrackerItem {
                 detail: Some("It now stops after **3** tries.".to_string()),
-                links: vec![ItemLink::Url(
-                    "https://github.com/acme/widgets/pull/12".to_string(),
-                )],
+                links: vec![
+                    ItemLink::Url("https://github.com/acme/widgets/pull/12".to_string()),
+                    ItemLink::Panel {
+                        id: "plan".to_string(),
+                        title: Some("Retry plan".to_string()),
+                    },
+                    ItemLink::File("docs/retry.md".to_string()),
+                ],
                 checked_ms: 1_700_000_060_000,
                 ..item(
                     MIDDLE,
@@ -705,6 +724,13 @@ mod tests {
                 closed: false,
             });
             assert_eq!(shown.title, None, "{blank:?}");
+            let link = |title: Option<&str>| ItemLink::Panel {
+                id: "plan".to_string(),
+                title: title.map(str::to_string),
+            };
+            assert_eq!(safe_link(link(Some(blank))), link(None), "{blank:?}");
+            let turned = format!("a{blank}\u{202E}b");
+            assert_eq!(safe_link(link(Some(&turned))), link(Some("a b")));
         }
     }
 

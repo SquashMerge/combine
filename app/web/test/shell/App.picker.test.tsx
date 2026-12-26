@@ -330,6 +330,35 @@ describe('App panel picker focus', () => {
     expect(document.activeElement).toBe(plus('t2'));
   });
 
+  it('a_layout_tab_chosen_while_a_panel_is_placed_stands_after_the_reply', async () => {
+    const { panelPort, layoutPort } = await setup();
+    const tabs = (root: LayoutNode, revision: string): LayoutSnapshot => ({
+      ...layoutOf(false, root), layoutRevision: revision as DecimalU64,
+      tabs: [
+        { id: 'main', name: null, root },
+        { id: 'other', name: 'Other', root: { type: 'tile', id: 't9', panels: ['p9'], active: 'p9' } },
+      ],
+    });
+    act(() => layoutPort.push(HOST_A, tabs(twoTiles, '2')));
+    fireEvent.click(plus('t2'));
+    choosePlugin();
+    fireEvent.click(within(picker() as HTMLElement).getByRole('button', { name: /Pull requests/ }));
+    await waitFor(() => expect(panelPort.creates).toHaveLength(1));
+    fireEvent.click(screen.getByRole('tab', { name: 'Other' }), { detail: 1 });
+    await waitFor(() => expect(picker()).toBeNull());
+    const focus = document.activeElement;
+    await act(async () => panelPort.creates[0]?.resolve('gh-prs'));
+    const placed = { ...twoTiles, b: { type: 'tile', id: 't2', panels: ['p2', 'gh-prs'], active: 'p2' } } as LayoutNode;
+    act(() => layoutPort.push(HOST_A, tabs(placed, '3')));
+    await act(async () => {});
+    const focusedTile = () => document.querySelector('[data-tile-id][aria-current="true"]')?.getAttribute('data-tile-id');
+    expect(focusedTile()).toBe('t9');
+    expect(document.activeElement).toBe(focus);
+    // Nor does it decide what the tab it was left in shows.
+    fireEvent.click(screen.getByRole('tab', { name: 'Tab 1' }), { detail: 1 });
+    expect(tile('t2').getByRole('tab', { selected: true }).getAttribute('data-panel-id')).toBe('p2');
+  });
+
   it('cmd_k_does_not_open_the_palette_over_the_picker', async () => {
     await setup();
     fireEvent.click(plus('t1'));

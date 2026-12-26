@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
@@ -870,6 +870,54 @@ describe('App records modal and approval', () => {
         layoutPort.calls.filter((call) => call.kind === 'mutate').flatMap((call) => (call.kind === 'mutate' ? call.ops : [])),
       ).toEqual([{ op: 'add_panel', panel: 'a', tile: 't1' }]),
     );
+  });
+
+  it('modal_pin_places_the_panel_and_changes_nothing_in_sight_after_a_newer_press', async () => {
+    for (const moved of [false, true]) {
+      const { panelPort, layoutPort } = await setup();
+      const current = () => document.querySelector('[data-tile-id][aria-current="true"]')?.getAttribute('data-tile-id');
+      const front = () => [...document.querySelectorAll('.tile [role="tab"][aria-selected="true"]')].map((tab) => tab.textContent);
+      const pressIn = (id: string) => {
+        const body = document.querySelector(`[data-tile-id="${id}"] .tile-body`) as HTMLElement;
+        fireEvent.mouseDown(body, { detail: 1 });
+        fireEvent.click(body, { detail: 1 });
+      };
+      pressIn('t2');
+      const before = front();
+      emitList(panelPort, [base(), records('a', '3')]);
+      await waitFor(() => expect(dialog()).toBeTruthy());
+      fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+      if (moved) pressIn('t1');
+      await act(async () => panelPort.actions[0]?.resolve());
+      const op = layoutPort.calls.flatMap((call) => (call.kind === 'mutate' ? call.ops : []))[0];
+      const at = moved ? 't1' : 't2';
+      expect(op).toEqual({ op: 'add_panel', panel: 'a', tile: at });
+      const held = modalRoot as Extract<LayoutNode, { type: 'split' }>;
+      const add = (node: LayoutNode): LayoutNode =>
+        (node.type === 'tile' && node.id === at ? { ...node, panels: [...node.panels, 'a'], active: 'a' } : node);
+      act(() => layoutPort.push(HOST_A, { ...layoutOf({ ...held, a: add(held.a), b: add(held.b) }), layoutRevision: '2' as DecimalU64 }));
+      await act(async () => {});
+      expect(current()).toBe(at);
+      if (moved) expect(front()).toEqual(before);
+      else expect(front()).not.toEqual(before);
+      cleanup();
+    }
+  });
+
+  it('modal_pin_that_is_refused_leaves_nothing_for_another_window_to_set_off', async () => {
+    const { panelPort, layoutPort } = await setup();
+    const current = () => document.querySelector('[data-tile-id][aria-current="true"]')?.getAttribute('data-tile-id');
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('invalid_request', 'no')));
+    expect(current()).toBe('t1');
+    const held = modalRoot as Extract<LayoutNode, { type: 'split' }>;
+    act(() => layoutPort.push(HOST_A, {
+      ...layoutOf({ ...held, b: { type: 'tile', id: 't2', panels: ['a'], active: 'a' } }), layoutRevision: '2' as DecimalU64,
+    }));
+    await act(async () => {});
+    expect(current()).toBe('t1');
   });
 
   it('the modal opening leaves the focus where it was, and typed Enter or Space does nothing to it', async () => {

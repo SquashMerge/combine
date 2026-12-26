@@ -180,6 +180,20 @@ describe('App move picker', () => {
     expect(document.activeElement).toBe(otherSpace());
   });
 
+  it('pick moves and changes nothing in sight once the user has chosen something else', async () => {
+    const { layoutPort } = await mountApp();
+    await openPicker('Move panel to…');
+    await pick('T', 'Into this tile');
+    const body = tileOf('S').querySelector('.tile-body') as HTMLElement;
+    fireEvent.mouseDown(body, { detail: 1 });
+    fireEvent.click(body, { detail: 1 });
+    await push(layoutPort, split(tile('S', ['b']), { type: 'tile', id: 'T', panels: ['x', 'a'], active: 'a' }), '2', '2');
+    expect(within(tileOf('T')).getByRole('tab', { selected: true }).textContent).toBe('Title x');
+    expect(within(tileOf('T')).getAllByRole('tab')).toHaveLength(2);
+    expect(tileOf('S').getAttribute('aria-current')).toBe('true');
+    expect(document.activeElement).not.toBe(addOf('T'));
+  });
+
   it('pick moves and focuses + not at all when refused: the opener gets the focus back', async () => {
     const { layoutPort } = await mountApp();
     const opener = await openPicker('Move panel to…');

@@ -91,14 +91,14 @@ macro_rules! item_fields {
             $detail_type,
             r#","description":""#,
             $detail,
-            r#""},"links":{"type":"array","items":{"type":"object","properties":{"url":{"type":"string","description":"An http or https address of at most 2,048 bytes."}},"required":["url"],"additionalProperties":false},"maxItems":5,"description":""#,
+            r#""},"links":{"type":"array","items":{"anyOf":[{"type":"object","properties":{"url":{"type":"string","description":"An http or https address of at most 2,048 bytes."}},"required":["url"],"additionalProperties":false},{"type":"object","properties":{"panel":{"type":"string","description":"The ID of a panel of this space."}},"required":["panel"],"additionalProperties":false},{"type":"object","properties":{"file":{"type":"string","description":"A .md or .markdown file, relative to the project folder or absolute inside it. Name any other file in detail."}},"required":["file"],"additionalProperties":false}]},"maxItems":5,"description":""#,
             $links,
             r#""}"#
         )
     };
 }
 
-const TRACKER_ADD_DESCRIPTION: &str = r#"Register something for the user in the Tracker, the list in the Combine app of what their agents need from them. An item must be something the user has to do: decide, answer, review or press Start. Don't put your own running plan or a report here, a question you are waiting on in the terminal, or one you asked with respond's needs-reply: the app shows those already. Status waiting_on_operator: the user must do or decide something, say what in the title. Status todo: work you propose; the user can press Start, and you then get "start item <id>". links are pull requests, issues and pages. detail is Markdown. Give key, your own name for the item such as <task>-<topic>, so that a repeated add updates it; if the user already finished it, it stays done and the answer says so. Keep the status right with tracker_update, and set done as soon as it is dealt with. tracker_full means there is no room: finish or remove items of yours that are dealt with; if there are none, tell the user. Returns {space, item: {id, title, status, done_by, key, mine}}; mine says that you own it, so a Start reaches you. When an add with a key answers mine false and you didn't add that item before, the key is another agent's: use another one."#;
+const TRACKER_ADD_DESCRIPTION: &str = r#"Register something for the user in the Tracker, the list in the Combine app of what their agents need from them. An item must be something the user has to do: decide, answer, review or press Start. Don't put your own running plan or a report here, a question you are waiting on in the terminal, or one you asked with respond's needs-reply: the app shows those already. Status waiting_on_operator: the user must do or decide something, say what in the title. Status todo: work you propose; the user can press Start, and you then get "start item <id>". links lead the user to what the item is about: each is a url (a pull request, issue or page), a panel of this space or a Markdown file of this project. detail is Markdown. Give key, your own name for the item such as <task>-<topic>, so that a repeated add updates it; if the user already finished it, it stays done and the answer says so. Keep the status right with tracker_update, and set done as soon as it is dealt with. tracker_full means there is no room: finish or remove items of yours that are dealt with; if there are none, tell the user. Returns {space, item: {id, title, status, done_by, key, mine}}; mine says that you own it, so a Start reaches you. When an add with a key answers mine false and you didn't add that item before, the key is another agent's: use another one."#;
 const TRACKER_ADD_SCHEMA: &str = concat!(
     r#"{"type":"object","properties":{"#,
     item_fields!(
@@ -106,7 +106,7 @@ const TRACKER_ADD_SCHEMA: &str = concat!(
         " An item can't be added as done: use tracker_update.",
         r#""string""#,
         "Markdown, at most 2,000 bytes.",
-        "Pull requests, issues and pages, at most 5."
+        "What the item is about, at most 5, each with one of url, panel and file."
     ),
     r#","key":{"type":"string","description":"Your own name for the item, such as <task>-<topic>, 1 to 256 bytes, used once in this space."}},"required":["title","status"],"additionalProperties":false}"#
 );

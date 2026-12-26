@@ -86,6 +86,13 @@ export interface ItemOwner {
   presence: OwnerPresence;
 }
 
+/** Where an item leads: a web page, a panel of its space, or a Markdown file of its folder. */
+export type ItemLink =
+  | { url: string }
+  /** The title as it was when the agent gave the link, one safe line. */
+  | { panel: { id: string; title: string | null } }
+  | { file: string };
+
 /** One thing an agent registered for the user. All text but the title may be anything it wrote. */
 export interface TrackerItem {
   id: DecimalU64;
@@ -96,7 +103,7 @@ export interface TrackerItem {
   status: ItemStatus;
   /** Markdown. */
   detail: string | null;
-  links: { url: string }[];
+  links: ItemLink[];
   owner: ItemOwner | null;
   writtenMs: number;
   checkedMs: number;
@@ -325,6 +332,16 @@ function parseOwner(value: unknown, what = 'item.owner'): ItemOwner | null {
   };
 }
 
+function parseItemLink(value: unknown): ItemLink {
+  const link = asRecord(value, 'item.link');
+  if (link['panel'] !== undefined) {
+    const panel = asRecord(link['panel'], 'item.link.panel');
+    return { panel: { id: str(panel['id'], 'item.link.panel.id'), title: nullableStr(panel['title'], 'item.link.panel.title') } };
+  }
+  if (link['file'] !== undefined) return { file: str(link['file'], 'item.link.file') };
+  return { url: str(link['url'], 'item.link.url') };
+}
+
 function parseItem(value: unknown): TrackerItem {
   const r = asRecord(value, 'item');
   return {
@@ -333,7 +350,7 @@ function parseItem(value: unknown): TrackerItem {
     title: str(r['title'], 'item.title'),
     status: oneOf(ITEM_STATUSES, r['status'], 'item.status'),
     detail: nullableStr(r['detail'], 'item.detail'),
-    links: array(r['links'], 'item.links').map((link) => ({ url: str(asRecord(link, 'item.link')['url'], 'item.link.url') })),
+    links: array(r['links'], 'item.links').map(parseItemLink),
     owner: parseOwner(r['owner']),
     writtenMs: timeMs(r['writtenMs'], 'item.writtenMs'),
     checkedMs: timeMs(r['checkedMs'], 'item.checkedMs'),

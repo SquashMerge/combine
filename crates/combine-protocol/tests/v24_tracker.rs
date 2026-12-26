@@ -21,7 +21,7 @@ const SET: &str = r#"{"type":"item_set","request":7,"item":41}"#;
 const EMPTY: &str = r#"{"type":"tracker","items":[]}"#;
 /// The list doesn't fit a frame.
 const UNSENT: &str = r#"{"type":"tracker","items":null}"#;
-const LIST: &str = r#"{"type":"tracker","items":[{"id":41,"space":"/work","title":"Split the tests","status":"todo","detail":"Why","links":[{"url":"https://example.com/1"}],"owner":{"terminal":"hc:t8","app":"codex","presence":"other_program"},"written_ms":1,"checked_ms":2,"status_ms":1,"done_by":null,"postponed_until_ms":9,"start":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":"other_program","requests":[],"other_app":"claude-code","drafts":[]}},{"id":42,"space":"/work","title":"Pick a name","status":"done","detail":null,"links":[],"owner":null,"written_ms":1,"checked_ms":1,"status_ms":3,"done_by":"user","postponed_until_ms":null,"start":null}]}"#;
+const LIST: &str = r#"{"type":"tracker","items":[{"id":41,"space":"/work","title":"Split the tests","status":"todo","detail":"Why","links":[{"url":"https://example.com/1"},{"panel":{"id":"plan","title":"The plan"}},{"panel":{"id":"p-7","title":null}},{"file":"docs/plan.md"}],"owner":{"terminal":"hc:t8","app":"codex","presence":"other_program"},"written_ms":1,"checked_ms":2,"status_ms":1,"done_by":null,"postponed_until_ms":9,"start":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":"other_program","requests":[],"other_app":"claude-code","drafts":[]}},{"id":42,"space":"/work","title":"Pick a name","status":"done","detail":null,"links":[],"owner":null,"written_ms":1,"checked_ms":1,"status_ms":3,"done_by":"user","postponed_until_ms":null,"start":null}]}"#;
 
 fn list() -> DaemonMessage {
     let terminal = TermId("hc:t8".into());
@@ -31,7 +31,18 @@ fn list() -> DaemonMessage {
         title: "Split the tests".into(),
         status: ItemStatus::Todo,
         detail: Some("Why".into()),
-        links: vec![ItemLink::Url("https://example.com/1".into())],
+        links: vec![
+            ItemLink::Url("https://example.com/1".into()),
+            ItemLink::Panel {
+                id: "plan".into(),
+                title: Some("The plan".into()),
+            },
+            ItemLink::Panel {
+                id: "p-7".into(),
+                title: None,
+            },
+            ItemLink::File("docs/plan.md".into()),
+        ],
         owner: Some(ItemOwner {
             terminal: terminal.clone(),
             app: "codex".into(),

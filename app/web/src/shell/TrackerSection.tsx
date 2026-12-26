@@ -7,7 +7,7 @@ import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
 import type { HostView } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
-import { type GroupKey, type IdleSince, type QuestionRow, waitingText } from '../model/tracker';
+import { type GroupKey, type IdleSince, type PlaceInSpace, type QuestionRow, waitingText } from '../model/tracker';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { type ListSection, TrackerList } from './TrackerList';
 import { type SectionBefore, freeHeight, keepHeight, rowRead, sectionBefore } from './trackerHold';
@@ -22,12 +22,13 @@ interface TrackerSectionProps {
   onShowSpace: (space: SpaceKey) => void;
   onShowQuestion: (row: QuestionRow) => void;
   goneQuestion?: string | null | undefined;
+  onShowLink: (to: PlaceInSpace) => Promise<string | null>;
   idleSince?: IdleSince | undefined;
   now?: (() => number) | undefined;
 }
 
 export const TrackerSection = memo(function TrackerSection({
-  hosts, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, idleSince, now,
+  hosts, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, onShowLink, idleSince, now,
 }: TrackerSectionProps) {
   const id = useId();
   const [folded, setFolded] = useState(false);
@@ -129,6 +130,7 @@ export const TrackerSection = memo(function TrackerSection({
             onShowSpace={onShowSpace}
             onShowQuestion={onShowQuestion}
             goneQuestion={goneQuestion}
+            onShowLink={onShowLink}
             folds={folds}
             onFold={(status, open) => setFolds((current) => new Map(current).set(status, open))}
             scroller={scroller}

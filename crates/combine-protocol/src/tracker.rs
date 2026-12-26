@@ -84,11 +84,21 @@ pub enum ItemStatus {
     Done,
 }
 
-/// Where an item leads: `{"url": "https://…"}`.
+/// Where an item leads: `{"url": "https://…"}`, `{"panel": {"id": "plan", "title": "The plan"}}`
+/// or `{"file": "docs/plan.md"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemLink {
     Url(String),
+    /// A panel of the item's space, which may be gone by now.
+    Panel {
+        id: String,
+        /// As it was when the agent gave the link, cut to one short line.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        title: Option<String>,
+    },
+    /// The path of a Markdown file in the item's space, as `open_file` takes it.
+    File(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

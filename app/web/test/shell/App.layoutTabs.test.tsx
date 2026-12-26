@@ -564,13 +564,40 @@ describe('App layout tabs: work that finishes after a switch', () => {
     expect(document.activeElement).toBe(before);
   });
 
-  it('a terminal whose tab was closed is pinned nowhere and made active', async () => {
+  it.each(['started', 'existing'])('a terminal put in a tile stays behind once the user has pressed elsewhere: %s', async (which) => {
+    for (const moved of [false, true]) {
+      const app = await mountApp({ state: stored({ focusedTile: 't2' }) });
+      const id = which === 'started' ? 'sh2' : 'term-2';
+      if (which === 'started') await startShell(app);
+      else {
+        await press(inTile('t2').getByRole('button', { name: 'Add panel' }));
+        await press(document.querySelector('[data-chooser-option="herdr"]') as Element);
+        await press(document.querySelector('[data-chooser-option="terminal:term-2"]') as Element);
+      }
+      if (moved) {
+        fireEvent.mouseDown(document.querySelector('[data-tile-id="t1"] .tile-body') as Element, { detail: 1 });
+        await focusTile('t1');
+      }
+      act(() => app.hostsPort.push(listed()));
+      await act(async () => {});
+      expect(mutations(app)).toEqual([[{ op: 'add_panel', panel: pin(id), tile: 't2' }]]);
+      await reply(app, [layoutTab('main', split(tile('t1', ['p1']), tile('t2', ['p2', pin(id)], pin(id)))), REVIEW]);
+      expect(focusedTile()).toBe(moved ? 't1' : 't2');
+      expect(inTile('t2').getAllByRole('tab')).toHaveLength(2);
+      if (moved) expect(selectedPanel('t2')).toBe('p2');
+      else expect(selectedPanel('t2')).not.toBe('p2');
+      cleanup();
+    }
+  });
+
+  it('a terminal whose tab was left and then closed is pinned nowhere, and the active one stays', async () => {
     const app = await mountApp();
     await startShell(app);
     await goToTab('Review');
     await push(app, [REVIEW]);
     act(() => app.hostsPort.push(listed()));
-    await waitFor(() => expect(written(app)?.activeTerminal).toBe('sh2'));
+    await act(async () => {});
+    expect(written(app)?.activeTerminal).not.toBe('sh2');
     expect(mutations(app).flat().filter((op) => op.op === 'add_panel' && op.panel === pin('sh2'))).toEqual([]);
   });
 
@@ -586,6 +613,25 @@ describe('App layout tabs: work that finishes after a switch', () => {
     expect(written(app)).toMatchObject({
       shownTab: 'lt-1', focusedTile: 'r1', tabFocus: { main: 't1' }, activeTabs: { t1: 'p4' },
     });
+  });
+
+  it('one asked for in a tab that was left by a press sets its focus, and not once the user is back', async () => {
+    for (const back of [false, true]) {
+      const app = await mountApp({ state: stored({ focusedTile: 't2' }) });
+      openPalette();
+      await choose('p4');
+      fireEvent.mouseDown(screen.getByRole('tab', { name: /^Review/ }), { detail: 1 });
+      await goToTab('Review');
+      fireEvent.mouseDown(document.querySelector('[data-tile-id="r2"] .tile-body') as Element, { detail: 1 });
+      if (back) await goToTab('Tab 1');
+      await push(app, [layoutTab('main', split(tile('t1', ['p1', 'p4'], 'p4'), tile('t2', ['p2']))), REVIEW]);
+      if (back) expect(focusedTile()).toBe('t2');
+      else {
+        expect(drawnTiles()).toEqual(['r1', 'r2']);
+        expect(written(app)).toMatchObject({ shownTab: 'lt-1', tabFocus: { main: 't1' } });
+      }
+      cleanup();
+    }
   });
 
   it('showing a data panel of a hidden tab from the palette shows that tab', async () => {

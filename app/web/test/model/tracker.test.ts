@@ -77,7 +77,8 @@ describe('the list is read', () => {
     ['an unknown status', (bad) => (bad.status = 'later')],
     ['a number for its ID', (bad) => (bad.id = 41)],
     ['no title', (bad) => delete bad.title],
-    ['a link of a kind not known', (bad) => (bad.links = [{ file: 'docs/plan.md' }])],
+    ['a link of a kind not known', (bad) => (bad.links = [{ folder: 'docs' }])],
+    ['a link to a panel with no ID', (bad) => (bad.links = [{ panel: { title: 'Plan' } }])],
     ['an unknown presence', (bad) => (bad.owner.presence = 'asleep')],
     ['a time that is none', (bad) => (bad.statusMs = '1')],
     ['an unknown doer', (bad) => (bad.doneBy = 'nobody')],
@@ -340,11 +341,12 @@ describe('where to look', () => {
 });
 
 describe('a link says where it goes', () => {
+  const page = (text: string, address: string) => ({ text, title: address, to: { kind: 'page', address }, off: null });
   it.each([
     ['https://github.com/acme/widgets/pull/12', 'acme/widgets#12'],
     ['https://github.com/acme/widgets.js/issues/7', 'acme/widgets.js#7'],
   ])('%s by its number', (url, text) => {
-    expect(linkView(url)).toEqual({ text, address: url });
+    expect(linkView(url)).toEqual(page(text, url));
   });
 
   it.each([
@@ -359,13 +361,13 @@ describe('a link says where it goes', () => {
     ['https://github.com@evil.example/acme/widgets/pull/12', 'evil.example'],
     ['https://ann:secret@github.com/acme/widgets/pull/12', 'github.com'],
   ])('%s by its host', (url, text) => {
-    expect(linkView(url)).toEqual({ text, address: url });
+    expect(linkView(url)).toEqual(page(text, url));
   });
 
   it('as the browser reads it, not as it was typed', () => {
     const shown = (url: string) => {
       const link = linkView(url);
-      return [link?.text, link?.address];
+      return [link?.text, link?.title];
     };
     expect(shown('https://GitHub.com/a/../acme/widgets/pull/12')).toEqual([
       'github.com',
@@ -386,7 +388,42 @@ describe('a link says where it goes', () => {
     expect(linkView('javascript:alert(1)')).toBeNull();
     expect(linkView('https://')).toBeNull();
     const links = [{ url: 'file:///etc/passwd' }, { url: 'https://example.com/a' }];
-    expect(rowIn(hostWith([item('1', { links })])).links).toEqual([{ text: 'example.com', address: 'https://example.com/a' }]);
+    expect(rowIn(hostWith([item('1', { links })])).links).toEqual([page('example.com', 'https://example.com/a')]);
+  });
+
+  it('to a panel or a file of its space, by the panel’s title or the whole path', () => {
+    const links = [
+      { panel: { id: 'plan', title: 'Retry plan' } },
+      { panel: { id: 'p-7', title: null } },
+      { file: 'docs/retry plan.md' },
+      { file: 'docs/\u{202E}dm.exe\u{200B}.md' },
+    ];
+    const space = { hostId: HOST_A, path: item('1').space };
+    expect(rowIn(hostWith([item('1', { links })])).links).toEqual([
+      { text: 'Panel: Retry plan', title: 'Shows the panel plan', to: { kind: 'panel', space, panel: 'plan', name: 'Retry plan' }, off: null },
+      { text: 'Panel: p-7', title: 'Shows the panel p-7', to: { kind: 'panel', space, panel: 'p-7', name: 'p-7' }, off: null },
+      { text: 'docs/retry plan.md', title: 'Opens the file docs/retry plan.md', to: { kind: 'file', space, path: 'docs/retry plan.md' }, off: null },
+      {
+        text: 'docs/\\u{202e}dm.exe\\u{200b}.md', title: 'Opens the file docs/\\u{202e}dm.exe\\u{200b}.md',
+        to: { kind: 'file', space, path: 'docs/\u{202E}dm.exe\u{200B}.md' }, off: null,
+      },
+    ]);
+  });
+
+  it('and two paths never look the same', () => {
+    const paths = ['a\u{202E}b.md', 'a\\u{202e}b.md', 'a\\\\u{202e}b.md', 'a b.md', 'a  b.md', 'a\u{A0}b.md', 'a   b.md', ' a b.md', 'a \u{A0}b.md'];
+    const links = paths.map((file) => ({ file }));
+    const shown = rowIn(hostWith([item('1', { links })])).links.map(({ text }) => text);
+    expect(shown.slice(0, 4)).toEqual(['a\\u{202e}b.md', 'a\\\\u{202e}b.md', 'a\\\\\\\\u{202e}b.md', 'a b.md']);
+    // As the page draws them, which makes one space of several.
+    expect(new Set(shown.map((text) => text.trim().replace(/\s+/g, ' '))).size).toBe(paths.length);
+  });
+
+  it('and is off with the reason while its space can’t be shown, a web page never', () => {
+    const links = [{ url: 'https://example.com/a' }, { file: 'a.md' }];
+    const off = (host: HostView) => rowIn(host).links.map((link) => link.off);
+    expect(off(hostWith([item('1', { links, space: '/src/old' })]))).toEqual([null, "This space isn't there any more"]);
+    expect(off(hostWith([item('1', { links })], [idle], { connection: DROPPED, spacesLive: false }))).toEqual([null, 'mini is offline']);
   });
 });
 

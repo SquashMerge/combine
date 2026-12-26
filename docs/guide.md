@@ -23,7 +23,7 @@ Combine puts all of your machines in one window. The left column is the **rail**
 Agents can leave you a note of what they need: a decision, a review, or work they suggest. Combine lists these for all your hosts in the **Tracker**, at the bottom of the rail above **Settings**. It appears with the first item. The number beside its name is how many items wait for you.
 
 - **Groups:** **Waiting for you** and **To do** are open at first; **In progress**, **Blocked**, **Postponed** and **Done** are closed. Click a group's name to open or close it.
-- **Read an item:** click its title for the details. Links open in your browser.
+- **Read an item:** click its title for the details. Web links open in your browser. A link to a panel shows that panel, and a link to a Markdown file opens it as **Open file…** does, in the item's space.
 - **Go to the agent:** click the line under the title. It shows the agent's terminal, or the space if the terminal is gone. Nothing is sent.
 - **Start** (on a to-do) tells the agent to begin. The row then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
 - **Done** closes an item, and **Reopen** in the **Done** group brings it back.

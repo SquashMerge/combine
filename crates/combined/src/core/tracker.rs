@@ -6,11 +6,15 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::panel_store::IdSource;
+use super::panel_file::followed_path;
+use super::panel_store::{IdSource, PanelApiError};
+use super::panels::panel_folder_refusal;
+use super::questions::question_title;
 use super::threads::{unparsed, Versioned};
 use crate::core::{valid_idempotency_key, valid_url, IDEMPOTENCY_KEY_MAX_BYTES};
 use crate::model::{
-    is_bidi, DoneBy, ItemDone, ItemLink, ItemStatus, SpaceId, ThreadAgent, TrackerItem,
+    is_bidi, DoneBy, FollowedPathRefusal, ItemDone, ItemLink, ItemStatus, SpaceId, ThreadAgent,
+    TrackerItem,
 };
 
 pub const ITEM_TITLE_MAX_BYTES: usize = 200;
@@ -42,6 +46,7 @@ pub struct ItemFields {
     pub status: Option<ItemStatus>,
     /// `Some(None)` clears it.
     pub detail: Option<Option<String>>,
+    /// A panel's title is looked up, whatever it is here.
     pub links: Option<Vec<ItemLink>>,
 }
 
@@ -77,6 +82,8 @@ pub struct ItemCall<'a> {
     pub caller: Option<&'a ThreadAgent>,
     /// Whether an item's owner is still in the space, in the same program.
     pub owner_here: &'a dyn Fn(&ThreadAgent) -> bool,
+    /// The title of a panel the space has, or why a link can't lead to it.
+    pub panel: &'a dyn Fn(&str) -> Result<Option<String>, PanelApiError>,
     pub now_ms: u64,
 }
 
@@ -84,6 +91,8 @@ pub struct ItemCall<'a> {
 pub enum TrackerRefusal {
     /// A field breaks a rule: the rule's words, with nothing of the field.
     Invalid(String),
+    /// A link names a panel the space doesn't have, or not yet.
+    Panel(PanelApiError),
     /// No such item in the space, also when another space has it.
     UnknownItem(u64),
     /// An agent changed or removed a finished item.
@@ -97,6 +106,7 @@ impl fmt::Display for TrackerRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TrackerRefusal::Invalid(why) => f.write_str(why),
+            TrackerRefusal::Panel(why) => why.fmt(f),
             TrackerRefusal::UnknownItem(id) => write!(f, "this space has no item {id}"),
             TrackerRefusal::ItemDone(id) => write!(f, "item {id} is done"),
             TrackerRefusal::SpaceFull => write!(
@@ -153,7 +163,7 @@ impl Tracker {
         fields: ItemFields,
     ) -> Result<TrackerItem, TrackerRefusal> {
         self.expire(call.now_ms);
-        let fields = checked(fields)?;
+        let mut fields = checked(call.space, fields)?;
         let (Some(title), Some(status)) = (&fields.title, fields.status) else {
             return Err(invalid("a new item needs a title and a status"));
         };
@@ -174,6 +184,7 @@ impl Tracker {
                 None => {}
             }
         }
+        look_up_panels(call, &mut fields.links)?;
         self.room_for_one(call.space)?;
         let mut item = TrackerItem {
             // As long as any, for what is measured before it gets its own.
@@ -210,7 +221,7 @@ impl Tracker {
         fields: ItemFields,
     ) -> Result<TrackerItem, TrackerRefusal> {
         self.expire(call.now_ms);
-        let fields = checked(fields)?;
+        let fields = checked(call.space, fields)?;
         self.change(call, id, fields)
     }
 
@@ -218,7 +229,7 @@ impl Tracker {
         &mut self,
         call: ItemCall<'_>,
         id: u64,
-        fields: ItemFields,
+        mut fields: ItemFields,
     ) -> Result<TrackerItem, TrackerRefusal> {
         let at = self.open_in(call.space, id);
         let at = match at {
@@ -227,6 +238,7 @@ impl Tracker {
             }
             at => at?,
         };
+        look_up_panels(call, &mut fields.links)?;
         let before = &self.items[at];
         let mut item = before.clone();
         if let Some(title) = fields.title {
@@ -468,8 +480,23 @@ fn invalid(why: impl Into<String>) -> TrackerRefusal {
     TrackerRefusal::Invalid(why.into())
 }
 
-/// The fields as they are kept, or the rule one breaks.
-fn checked(mut fields: ItemFields) -> Result<ItemFields, TrackerRefusal> {
+/// Notes the title of each panel a link leads to. Only for an item that is written: a finished one
+/// is answered as it is, also once its panel is gone.
+fn look_up_panels(
+    call: ItemCall<'_>,
+    links: &mut Option<Vec<ItemLink>>,
+) -> Result<(), TrackerRefusal> {
+    for link in links.iter_mut().flatten() {
+        if let ItemLink::Panel { id, title } = link {
+            let named = (call.panel)(id).map_err(TrackerRefusal::Panel)?;
+            *title = named.as_deref().and_then(question_title);
+        }
+    }
+    Ok(())
+}
+
+/// The fields as they are kept, but for the titles of panels, or the rule one breaks.
+fn checked(space: &SpaceId, mut fields: ItemFields) -> Result<ItemFields, TrackerRefusal> {
     if let Some(title) = &mut fields.title {
         *title = one_line(title);
         if title.is_empty() || title.len() > ITEM_TITLE_MAX_BYTES {
@@ -495,18 +522,37 @@ fn checked(mut fields: ItemFields) -> Result<ItemFields, TrackerRefusal> {
             )));
         }
     }
-    if let Some(links) = &fields.links {
+    if let Some(links) = &mut fields.links {
         if links.len() > ITEM_LINKS_MAX {
             return Err(invalid(format!(
                 "an item has at most {ITEM_LINKS_MAX} links"
             )));
         }
-        for (at, ItemLink::Url(url)) in links.iter().enumerate() {
-            if url.len() > ITEM_LINK_MAX_BYTES || !valid_url(url) {
-                return Err(invalid(format!(
-                    "link {} must be an http or https address of at most {ITEM_LINK_MAX_BYTES} bytes",
-                    at + 1
-                )));
+        for (at, link) in links.iter_mut().enumerate() {
+            let number = at + 1;
+            match link {
+                ItemLink::Url(url) if url.len() > ITEM_LINK_MAX_BYTES || !valid_url(url) => {
+                    return Err(invalid(format!(
+                        "link {number} must be an http or https address of at most {ITEM_LINK_MAX_BYTES} bytes"
+                    )));
+                }
+                ItemLink::Url(_) => {}
+                ItemLink::Panel { id, .. } => {
+                    if let Some(why) = panel_folder_refusal(id) {
+                        return Err(invalid(format!("link {number}: {why}")));
+                    }
+                }
+                ItemLink::File(path) => {
+                    let followed = followed_path(&space.0, path).map_err(|why| {
+                        invalid(match why {
+                            FollowedPathRefusal::NotMarkdown => format!(
+                                "link {number}: only .md and .markdown files can be linked; name another file in the detail"
+                            ),
+                            why => format!("link {number}: {why}"),
+                        })
+                    })?;
+                    followed.as_str().clone_into(path);
+                }
             }
         }
     }

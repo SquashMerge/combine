@@ -288,7 +288,7 @@ describe('TileChooser Herdr step', () => {
     await act(async () => {
       spawnPort.resolveSpawn('hc:t9' as TermId);
     });
-    expect(view.onSpawned).toHaveBeenCalledWith('hc:t9', null);
+    expect(view.onSpawned).toHaveBeenCalledWith('hc:t9', null, true);
     expect(document.activeElement).toBe(plus);
   });
 
