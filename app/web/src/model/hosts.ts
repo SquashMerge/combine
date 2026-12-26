@@ -107,6 +107,20 @@ export interface TrackerItem {
   start: PanelThread | null;
 }
 
+/** A request of a panel's thread that an agent answered with a question. The title and the text are one safe line. */
+export interface Question {
+  /** The space's path on the question's host. */
+  space: string;
+  panel: string;
+  request: DecimalU64;
+  title: string | null;
+  text: string;
+  askedMs: number;
+  /** The agent an answer goes to. */
+  agent: ItemOwner | null;
+  closed: boolean;
+}
+
 export interface HostView {
   name: string;
   hostId: HostId | null;
@@ -122,6 +136,10 @@ export interface HostView {
   tracker?: TrackerItem[];
   /** The newest Tracker was too large to be sent: `tracker` is the last one that was. */
   trackerUnsent?: boolean;
+  /** The questions that wait for the user, the oldest first; the last ones of a host that dropped. None is empty. */
+  questions?: Question[];
+  /** All that wait, also those `questions` leaves out. */
+  questionsTotal?: number;
 }
 
 export interface ConfigStatus {
@@ -291,13 +309,13 @@ function timeMs(value: unknown, what: string): number {
   return value;
 }
 
-function parseOwner(value: unknown): ItemOwner | null {
+function parseOwner(value: unknown, what = 'item.owner'): ItemOwner | null {
   if (value === null) return null;
-  const r = asRecord(value, 'item.owner');
+  const r = asRecord(value, what);
   return {
-    terminal: parseTermId(r['terminal'], 'item.owner.terminal'),
-    app: str(r['app'], 'item.owner.app'),
-    presence: oneOf(PRESENCES, r['presence'], 'item.owner.presence'),
+    terminal: parseTermId(r['terminal'], `${what}.terminal`),
+    app: str(r['app'], `${what}.app`),
+    presence: oneOf(PRESENCES, r['presence'], `${what}.presence`),
   };
 }
 
@@ -331,6 +349,32 @@ function parseTracker(value: unknown): TrackerItem[] {
   });
 }
 
+function parseQuestion(value: unknown): Question {
+  const r = asRecord(value, 'question');
+  return {
+    space: str(r['space'], 'question.space'),
+    panel: str(r['panel'], 'question.panel'),
+    request: parseDecimalU64(r['request']),
+    title: nullableStr(r['title'], 'question.title'),
+    text: str(r['text'], 'question.text'),
+    askedMs: timeMs(r['askedMs'], 'question.askedMs'),
+    agent: parseOwner(r['agent'], 'question.agent'),
+    closed: bool(r['closed'], 'question.closed'),
+  };
+}
+
+/** As `parseTracker`: one question that can't be read is left out. */
+function parseQuestions(value: unknown): Question[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((question: unknown) => {
+    try {
+      return [parseQuestion(question)];
+    } catch {
+      return [];
+    }
+  });
+}
+
 function parseHost(value: unknown, what: string): HostView {
   const r = asRecord(value, what);
   const hostId = r['hostId'] === null ? null : parseHostId(r['hostId'], `${what}.hostId`);
@@ -344,6 +388,8 @@ function parseHost(value: unknown, what: string): HostView {
     backend: parseBackend(r['backend'], `${what}.backend`),
     tracker: parseTracker(r['tracker']),
     trackerUnsent: r['trackerUnsent'] === true,
+    questions: parseQuestions(r['questions']),
+    questionsTotal: typeof r['questionsTotal'] === 'number' ? r['questionsTotal'] : 0,
   };
   if (host.hostId === null && host.spaces.length > 0) {
     throw new ModelError(`${what} has spaces but no hostId`);

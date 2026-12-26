@@ -9,7 +9,7 @@ use std::thread;
 use combine_protocol::{
     read_message, write_message, ClientMessage, DaemonMessage, DecodeError,
     DetailRowSelectedOutcome, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels,
-    ReadError, RequestId, SelectionSetOutcome, SpacePlugins, WatchTerminals,
+    Questions, ReadError, RequestId, SelectionSetOutcome, SpacePlugins, WatchTerminals,
 };
 use serde::Deserialize;
 
@@ -228,6 +228,8 @@ impl SessionPhase for LivePhase {
         let mut session: Option<u64> = None;
         // The daemon sends its Tracker before the first `terminals`, or has no items.
         let mut tracked = false;
+        // And so for the questions that wait.
+        let mut asked = false;
         let native_session = registration.generation();
         let management_reply = |reply| events.management_reply(reply);
         let plugin_reply = |reply| events.plugin_management_reply(reply);
@@ -338,6 +340,10 @@ impl SessionPhase for LivePhase {
                             if !tracked {
                                 tracked = true;
                                 events.tracker(host_id, Some(Vec::new()));
+                            }
+                            if !asked {
+                                asked = true;
+                                events.questions(host_id, Questions::default());
                             }
                             let instance = list.backend.instance.clone();
                             match (session, instance) {
@@ -559,6 +565,10 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::Tracker(tracker) => {
                             tracked = true;
                             events.tracker(host_id, tracker.items);
+                        }
+                        DaemonMessage::Questions(questions) => {
+                            asked = true;
+                            events.questions(host_id, questions);
                         }
                         DaemonMessage::ItemSet(set) => {
                             events
@@ -2417,6 +2427,8 @@ mod tests {
                 backend: None,
                 tracker: Vec::new(),
                 tracker_unsent: false,
+                questions: Vec::new(),
+                questions_total: 0,
             }],
         );
         let events = Arc::new(RegistryEvents(Mutex::new(registry)));
@@ -2488,6 +2500,10 @@ mod tests {
         fn spaces(&self, _: &HostId, _: Vec<SpaceView>, _: BackendView) {
             self.0.lock().expect("events").push("spaces".to_string());
         }
+        fn questions(&self, _: &HostId, list: combine_protocol::Questions) {
+            let event = format!("{} questions", list.total);
+            self.0.lock().expect("events").push(event);
+        }
         fn tracker(&self, _: &HostId, items: Option<Vec<combine_protocol::TrackerItem>>) {
             let event = format!("tracker of {:?}", items.map(|items| items.len()));
             self.0.lock().expect("events").push(event);
@@ -2525,12 +2541,12 @@ mod tests {
         assert_eq!(tracker_events(&[refused()]), [""; 0]);
         assert_eq!(
             tracker_events(&[refused(), terminals(), terminals()]),
-            ["tracker of Some(0)", "spaces", "spaces"]
+            ["tracker of Some(0)", "0 questions", "spaces", "spaces"]
         );
         // There are items, though they were too many to send.
         assert_eq!(
             tracker_events(&[tracker(None), terminals(), terminals()]),
-            ["tracker of None", "spaces", "spaces"]
+            ["tracker of None", "0 questions", "spaces", "spaces"]
         );
         // The one tracker event is the message itself.
         assert_eq!(
@@ -2540,7 +2556,16 @@ mod tests {
                 refused(),
                 terminals()
             ]),
-            ["tracker of Some(0)", "spaces", "spaces"]
+            ["tracker of Some(0)", "0 questions", "spaces", "spaces"]
+        );
+        // Questions that came first stay, however many terminal lists follow.
+        let questions = DaemonMessage::Questions(combine_protocol::Questions {
+            total: 2,
+            questions: Vec::new(),
+        });
+        assert_eq!(
+            tracker_events(&[questions, terminals(), terminals()]),
+            ["2 questions", "tracker of Some(0)", "spaces", "spaces"]
         );
     }
 

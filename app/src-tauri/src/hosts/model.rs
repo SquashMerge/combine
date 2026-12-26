@@ -8,7 +8,7 @@ use std::fmt;
 
 use combine_protocol::{
     AgentKind, AgentState, AttachmentId, BackendGeneration, Cursor, Epoch, HostId, ItemDoneBy,
-    ItemLink, ItemOwner, ItemStatus, OwnerPresence, OwnershipGeneration, RequestId, Seq,
+    ItemLink, ItemOwner, ItemStatus, OwnerPresence, OwnershipGeneration, Question, RequestId, Seq,
     SubscriptionDelivery, TermId, TrackerItem,
 };
 use serde::de::{self, Visitor};
@@ -142,6 +142,41 @@ pub struct HostView {
     pub tracker: Vec<TrackerItemView>,
     /// The newest Tracker was too large to be sent: `tracker` is the last one that was.
     pub tracker_unsent: bool,
+    /// The questions agents on the host wait for the user with, the oldest first. A dropped host
+    /// keeps its last ones.
+    pub questions: Vec<QuestionView>,
+    /// All that wait, also those `questions` leaves out.
+    pub questions_total: u64,
+}
+
+/// A request of a panel's thread that an agent answered with a question. `space` and `panel` cross
+/// unchanged; the title and the text are made safe to show on one line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionView {
+    pub space: String,
+    pub panel: String,
+    pub request: DecimalU64,
+    pub title: Option<String>,
+    pub text: String,
+    pub asked_ms: u64,
+    pub agent: Option<ItemOwnerView>,
+    pub closed: bool,
+}
+
+impl From<Question> for QuestionView {
+    fn from(question: Question) -> Self {
+        QuestionView {
+            space: question.space,
+            panel: question.panel,
+            request: DecimalU64(question.request),
+            title: question.title.map(|title| whole_text(&title)),
+            text: whole_text(&question.text),
+            asked_ms: question.asked_ms,
+            agent: question.agent.map(Into::into),
+            closed: question.closed,
+        }
+    }
 }
 
 /// One thing an agent registered for the user. `space` and a link's address cross unchanged; the
@@ -528,6 +563,8 @@ mod tests {
             backend,
             tracker: Vec::new(),
             tracker_unsent: false,
+            questions: Vec::new(),
+            questions_total: 0,
         }
     }
 
@@ -621,6 +658,26 @@ mod tests {
         ]
         .map(TrackerItemView::from)
         .into()
+    }
+
+    fn sample_questions() -> Vec<QuestionView> {
+        let asked = |request, title: Option<&str>| Question {
+            space: "/Users/example/src/trellis".to_string(),
+            panel: "plan".to_string(),
+            request,
+            title: title.map(str::to_string),
+            text: "Retry three or five times?".to_string(),
+            asked_ms: 1_700_000_000_000,
+            agent: Some(ItemOwner {
+                terminal: TermId("hc:t8".to_string()),
+                app: "claude-code".to_string(),
+                presence: OwnerPresence::Here,
+            }),
+            closed: title.is_none(),
+        };
+        [asked(MIDDLE, Some("Plan")), asked(43, None)]
+            .map(QuestionView::from)
+            .into()
     }
 
     /// The daemon refuses these; a title that got here anyway still draws as one safe line.
@@ -729,6 +786,8 @@ mod tests {
         };
         snapshot.hosts[0].tracker = sample_tracker();
         snapshot.hosts[0].tracker_unsent = true;
+        snapshot.hosts[0].questions = sample_questions();
+        snapshot.hosts[0].questions_total = 101;
         let file = fixture("hosts-snapshot.json");
         assert_eq!(serde_json::to_value(&snapshot).expect("serialize"), file);
         let parsed: HostsSnapshot = serde_json::from_value(file).expect("deserialize");
