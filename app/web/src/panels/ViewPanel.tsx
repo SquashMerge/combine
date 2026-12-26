@@ -16,6 +16,7 @@ import { NoteDiagrams } from './noteDiagrams';
 import { PanelComments } from './PanelComments';
 import { attachRenderedLinks } from './renderedLinks';
 import { forgetPanelView } from './panelViewMemory';
+import { TextChanges } from './textChanges';
 import { type TextThreads, usePassageComments } from './usePassageComments';
 import {
   type Effect,
@@ -41,6 +42,8 @@ export interface ViewPanelProps {
   listenForShortcut: ListenForShortcut;
   /** The request threads; without them nothing can be commented on. */
   threads?: PanelThreads<TextThreads>;
+  /** An older text of the file, whose differences are marked in the document; none by default. */
+  before?: string | null;
   render?: (renderer: RendererName, source: string, maxBytes?: number) => Promise<RenderOutcome>;
 }
 
@@ -62,6 +65,7 @@ export function ViewPanel({
   openUrlPort,
   listenForShortcut,
   threads,
+  before = null,
   render = renderSource,
 }: ViewPanelProps) {
   const [state, setState] = useState<MachineState>(initialState);
@@ -70,6 +74,7 @@ export function ViewPanel({
   const content = useRef<HTMLDivElement>(null);
   const reader = useRef<MarkdownReader | null>(null);
   const diagrams = useRef<NoteDiagrams | null>(null);
+  const changes = useRef<TextChanges | null>(null);
   /** The fetch whose answer the panel still wants. */
   const wanted = useRef<{ token: number; abort: () => void } | null>(null);
   /** The document or the diagram on screen. A Markdown document is one element through all its revisions. */
@@ -139,6 +144,7 @@ export function ViewPanel({
           return;
         case 'clear':
           diagrams.current?.stop();
+          changes.current?.forget();
           reader.current?.clear();
           setDrawing(null);
           return;
@@ -146,8 +152,12 @@ export function ViewPanel({
           const { fragment, lines = [] } = effect;
           diagrams.current?.stop();
           if (fragment === null) reader.current?.clear();
-          else reader.current?.draw(fragment, current.current.path, (root) => diagrams.current?.lay(root, lines));
+          else reader.current?.draw(fragment, current.current.path, (root, keys) => {
+            diagrams.current?.lay(root, lines);
+            changes.current?.lay(root, keys);
+          });
           const drawn = content.current?.firstElementChild ?? null;
+          if (drawn?.classList.contains('combine-markdown') !== true) changes.current?.forget();
           const { path, drawn: revision } = current.current;
           setDrawing(drawn?.classList.contains('combine-markdown') === true
             ? new MarkdownDrawing(drawn, lines, path, revision ?? '')
@@ -165,9 +175,13 @@ export function ViewPanel({
     reader.current = drawn;
     const figures = new NoteDiagrams(drawDiagram, (change) => drawn.change(change));
     diagrams.current = figures;
+    const marks = new TextChanges();
+    changes.current = marks;
     return () => {
       figures.stop();
       diagrams.current = null;
+      marks.forget();
+      changes.current = null;
       drawn.dispose();
       reader.current = null;
     };
@@ -181,6 +195,21 @@ export function ViewPanel({
     page.addEventListener(FIGURE_EVENT, changed);
     return () => page.removeEventListener(FIGURE_EVENT, changed);
   }, []);
+
+  useEffect(() => {
+    let wanted = true;
+    const mark = (root: Element | null) => {
+      if (!wanted) return;
+      reader.current?.change(() => changes.current?.against(root));
+      setDrawing((shown) => (shown instanceof MarkdownDrawing ? shown.again() : shown));
+    };
+    if (before === null) mark(null);
+    else {
+      void live.current.render('markdown', before, MAX_FILE_BYTES)
+        .then((outcome) => mark(outcome.ok ? outcome.fragment.firstElementChild : null));
+    }
+    return () => { wanted = false; };
+  }, [before, hostId, space, panelId]);
 
   // A status or failure line above the document may have come or gone in this commit.
   useLayoutEffect(() => {

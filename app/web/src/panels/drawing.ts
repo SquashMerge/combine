@@ -4,7 +4,7 @@ import {
 import type { BlockLines } from '../model/render';
 import { type CommentAnchor, linesLabel, lowerFirst, type PartAnchor, type PassageAnchor } from '../model/panelThreads';
 import { DiagramDrawing, type Parts, type PickedPart } from './diagramParts';
-import { boxOf, coverOf, diagramOf, FIGURE_CLASS, isMermaid } from './figure';
+import { boxOf, coverOf, diagramOf, FIGURE_CLASS, isMermaid, REMOVED_CLASS } from './figure';
 import { type DrawnText, drawnText, noteOf, rangeOf } from './findInText';
 import { revealBox, revealRange } from './revealRange';
 
@@ -101,7 +101,7 @@ export class MarkdownDrawing implements Drawing, Parts {
     readonly revision: string,
   ) {
     this.figures = root.getElementsByClassName(FIGURE_CLASS);
-    this.blocks = [...root.querySelectorAll('pre > code[class]')].filter(isMermaid)
+    this.blocks = [...root.querySelectorAll('pre > code[class]')].filter((code) => isMermaid(code) && code.closest(`.${REMOVED_CLASS}`) === null)
       .map(({ parentElement: pre }) => ({ pre: pre!, diagram: drawingOf(pre!) }));
   }
 
@@ -115,6 +115,14 @@ export class MarkdownDrawing implements Drawing, Parts {
     const next = new MarkdownDrawing(this.root, this.lines, this.file, this.revision);
     next.read = this.read;
     next.turn = this.turn + 1;
+    return next;
+  }
+
+  /** The same one, to be read anew: marks came or went, and its texts are other nodes. */
+  again(): MarkdownDrawing {
+    const next = new MarkdownDrawing(this.root, this.lines, this.file, this.revision);
+    // A diagram that came meanwhile is another place for comments.
+    next.turn = this.refreshed().turn;
     return next;
   }
 

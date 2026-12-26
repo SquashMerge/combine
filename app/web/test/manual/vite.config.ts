@@ -9,5 +9,5 @@ export default defineConfig({
   resolve: {
     alias: ['node:fs', 'node:path'].map((find) => ({ find, replacement: fileURLToPath(new URL('noNode.ts', import.meta.url)) })),
   },
-  build: { rollupOptions: { input: ['diff.html', 'lists.html', 'passages.html', 'record-sheet.html', 'tracker.html', 'terminal-images.html'].map((page) => fileURLToPath(new URL(page, import.meta.url))) } },
+  build: { rollupOptions: { input: ['diff.html', 'lists.html', 'markdown-changes.html', 'passages.html', 'record-sheet.html', 'tracker.html', 'terminal-images.html'].map((page) => fileURLToPath(new URL(page, import.meta.url))) } },
 });

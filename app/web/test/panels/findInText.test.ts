@@ -11,7 +11,9 @@ import {
   rangeOf,
 } from '../../src/panels/findInText';
 import { renderSource } from '../../src/renderers/lazy';
+import { TextChanges } from '../../src/panels/textChanges';
 import { FIGURE_STATES, putFigure } from '../support/figure';
+import { drawn as render, textOf } from '../support/textChanges';
 
 async function draw(source: string): Promise<Element> {
   const outcome = await renderSource('markdown', source);
@@ -168,4 +170,26 @@ describe('a place carried to the next drawing', () => {
   it('is nowhere in another document', () => {
     expect(carried('unrelated')).toBeNull();
   });
+});
+
+it('380, 14: the text, its blocks and their lines are the same with the marks of what changed, against any text', async () => {
+  const now = '# Plan\n\nOne *two*  three e\u0301.\n\n- a\n- [ ] b c\n\n  more\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n> quoted\nwords\n\n```js\nlet a;\nlet b;\n```\n\nEnd.';
+  const olds = [
+    '# The plan\n\nOne *2* three e.\n\n- [ ] b\n- z\n\n| x | y |\n|---|---|\n| 1 | 3 |\n| 4 | 5 |\n\n> quoted\n\n```js\nlet c;\nlet b;\nlet d;\n```\n\nGone.\n\nEnd!',
+    'Nothing of it.', '', now.replaceAll('e', 'x'),
+  ];
+  const { root, keys, lines } = await render(now);
+  const clean = textOf(root);
+  const note = noteOf(drawnText(root), root, lines, 'a.md');
+  expect(note).not.toBeNull();
+  const changes = new TextChanges();
+  changes.lay(root, keys);
+  for (const old of olds) {
+    changes.against((await render(old)).root);
+    expect(changes.marked.blocks.length).toBeGreaterThan(0);
+    expect(textOf(root)).toEqual(clean);
+    expect(noteOf(drawnText(root), root, lines, 'a.md')).toEqual(note);
+  }
+  changes.against(null);
+  expect(textOf(root)).toEqual(clean);
 });

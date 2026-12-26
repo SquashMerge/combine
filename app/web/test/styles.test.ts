@@ -138,7 +138,8 @@ describe('fonts', () => {
 describe('a changed Markdown block', () => {
   it('is marked with a bar that neither moves, fades nor takes room, so reduced motion needs no other', () => {
     const marks = rules.filter((r) => r.selector.includes('.combine-changed'));
-    expect(marks).toHaveLength(5);
+    // The second five are of what changed since an older text, which this bar lies over.
+    expect(marks).toHaveLength(10);
     for (const r of marks) expect(Object.keys(r.declarations), r.selector).toEqual(['box-shadow']);
   });
 });
@@ -443,13 +444,14 @@ describe('focus and opacity', () => {
     }
   });
 
-  it('uses opacity only for disabled controls, an unhovered tab ×, a drag source, the offline tile, the stale screen, a held instance, the greyed last good result and a record that is gone', () => {
+  it('uses opacity only for disabled controls, an unhovered tab ×, a drag source, the offline tile, the stale screen, a held instance, the greyed last good result, a record that is gone and a picture that is', () => {
     const used = rules
       .filter((r) => r.declarations['opacity'] !== undefined)
       .map((r) => `${r.selector} = ${r.declarations['opacity']}`)
       .sort();
     expect(used).toEqual(
       [
+        '.combine-markdown .combine-removed img = 0.5',
         '.data-panel-content[data-greyed] = var(--disabled-opacity)',
         '.record-sheet-body [data-greyed] = var(--disabled-opacity)',
         '.tab-wrap:not(:hover):not(:has(> [role="tab"]:focus-visible, > .tab-close:focus)) > .tab-close = 0',

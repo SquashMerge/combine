@@ -3,7 +3,7 @@ import type { BlockLines, DiagramOutcome, RenderError } from '../model/render';
 import {
   MAX_BLOCK_BYTES, MAX_NOTE_DIAGRAMS, MAX_NOTE_SOURCE_BYTES, MAX_NOTE_SVG_CHARACTERS,
 } from '../renderers/outcome';
-import { COVERED, FIGURE_CLASS, FIGURE_EVENT, isFigure, isMermaid } from './figure';
+import { childrenOf, COVERED, FIGURE_CLASS, FIGURE_EVENT, isMermaid, REMOVED_CLASS, wordsOf } from './figure';
 import { isBlock } from './findInText';
 
 /** How long the document waits for its drawings before it is shown without the rest. */
@@ -38,12 +38,11 @@ function blocksOf(root: Element, lines: readonly BlockLines[]): Block[] {
   const found: Block[] = [];
   let at = 0;
   const visit = (parent: Element): void => {
-    for (const child of parent.children) {
-      if (isFigure(child)) continue;
+    for (const child of childrenOf(parent)) {
       if (isBlock(child)) at += 1;
       if (child.nodeName !== 'CODE' || parent.nodeName !== 'PRE' || !isMermaid(child)) visit(child);
       else {
-        const source = child.textContent ?? '';
+        const source = wordsOf(child);
         found.push({ pre: parent, source, bytes: new TextEncoder().encode(source).byteLength, line: lines[at - 1]?.[0] ?? 1 });
       }
     }
@@ -108,7 +107,7 @@ export class NoteDiagrams {
       if (!found.has(top)) found.set(top, same(top));
       const stays = found.get(top) ?? null;
       if (stays === null || top === pre) return stays ?? pre;
-      return stays.querySelectorAll('pre')[[...top.querySelectorAll('pre')].indexOf(pre as HTMLPreElement)] ?? pre;
+      return [...stays.querySelectorAll('pre')].filter((one) => one.closest(`.${REMOVED_CLASS}`) === null)[[...top.querySelectorAll('pre')].indexOf(pre as HTMLPreElement)] ?? pre;
     };
     const blocks = blocksOf(root, lines).map((block) => ({ ...block, pre: staying(block.pre) }));
     if (blocks.length === 0) return;

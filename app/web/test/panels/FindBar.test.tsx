@@ -636,3 +636,22 @@ describe('501, 6: a document with Mermaid blocks', () => {
     expect(store.entry({ hostId: HOST, path: '/work' }, 'p').comment!.anchor).toMatchObject({ text: 'Load', start: 5, end: 5 });
   });
 });
+
+it('380, 15: finds today’s text alone, across what is gone, and keeps the match when the marks come and go', async () => {
+  const panel = await mount({ 1: doc('one line here', 'a new line here', 'last') });
+  press();
+  type('new line');
+  expect([said(), current()]).toEqual(['1 of 1', 'a new line here']);
+  panel.update({ before: doc('gone new line', 'one line here', 'a new old line here', 'last') });
+  await vi.waitFor(async () => { await flush(); expect(document.querySelectorAll('.combine-removed')).toHaveLength(2); });
+  expect([said(), marked('combine-find-current').map(String)]).toEqual(['1 of 1', ['new old line']]);
+  type('gone');
+  expect(said()).toBe('No matches');
+  type('line');
+  expect(said()).toBe('1 of 2');
+  key('Enter');
+  expect(marked('combine-find-current')[0]!.startContainer.parentElement!.closest('p')!.textContent).toBe('a new old line here');
+  panel.update({ before: null });
+  await flush();
+  expect([said(), current()]).toEqual(['2 of 2', 'a new line here']);
+});
