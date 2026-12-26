@@ -213,9 +213,11 @@ async function checks(): Promise<void> {
   leave();
   await settle();
   add('and once it has left', slot().offsetHeight > 100, slot().offsetHeight);
-  draw([]);
+  // One space only: with all of them, a window some 740px high or less has no room to spare.
+  const one = { spaces: SPACES.slice(0, 1) };
+  draw([], one);
   over(document.querySelector('.space-button')!);
-  draw(base);
+  draw(base, one);
   add('the first items with room free: at once', slot().offsetHeight > 100, slot().offsetHeight);
   leave();
   await settle();
