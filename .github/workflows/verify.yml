@@ -39,10 +39,11 @@ env:
   PYTHON_VERSION: 3.13.18
   PYTHON_STANDALONE_RELEASE: "20261211"
   PYTHON_SHA256: 20f92cc152f5aa46ea47acace237833feb7c1b2a538e7845cca186aa69f99041
-  # trellis is installed locally from source at the v0.2.2 tag; CI takes the same release's
-  # published binary, checked against the SHA-256 the release lists.
-  TRELLIS_VERSION: 0.2.2
-  TRELLIS_SHA256: 649ee8ce904934e335d3340316e221d4eb05b1542fc7ae2ce437fac95bf487a8
+  # Keep this in step with the trellis on the local machine, 0.2.4 now: an older one can fail
+  # here on what passes there. CI takes that release's published binary, checked against the
+  # SHA-256 the release lists.
+  TRELLIS_VERSION: 0.2.4
+  TRELLIS_SHA256: 90d740e27b1a62546990f9e7dc7c6132cc593d1a2e147544d44dfada67729d9c
   # Incremental build state is no use to a fresh runner and only makes the target cache bigger.
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always

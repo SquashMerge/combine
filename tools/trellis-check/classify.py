@@ -2,7 +2,7 @@
 
     python3 -I -B tools/trellis-check/classify.py <exit-status> <stdout-file> <stderr-file>
 
-Exits 0, printing the code, when the failure is trellis 0.2.2's typed cold-start answer:
+Exits 0, printing the code, when the failure is trellis 0.2.4's typed cold-start answer:
 `index_not_ready` (the first index outlasted the CLI's 90 s wait) or `deadline_exceeded` (the
 architecture build outlasted its 30 s wait, or the reply its bound). Exits 1, saying why on
 stderr, for anything else, so the caller fails at once.
@@ -23,7 +23,11 @@ from pathlib import Path
 
 RETRYABLE = ("index_not_ready", "deadline_exceeded")
 ERROR_LINE = re.compile(r"Error: (?P<code>[a-z_]+)(?:: .*)?")
-PROGRESS_LINE = re.compile(r"trellis: indexing this checkout \(\d+s elapsed, waiting up to \d+s\)")
+# "recreating …" is the first run after an upgrade that changed the index's format.
+PROGRESS_LINE = re.compile(
+    r"trellis: (?:indexing this checkout|recreating index after upgrade)"
+    r" \(\d+s elapsed, waiting up to \d+s\)"
+)
 
 
 def classify(status: int, stdout: bytes, stderr: bytes) -> tuple[str | None, str]:
