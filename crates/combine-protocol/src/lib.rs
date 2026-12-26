@@ -130,5 +130,5 @@ pub use threads::{
 };
 pub use tracker::{
     ActOnItem, ItemAction, ItemDoneBy, ItemLink, ItemOwner, ItemSet, ItemStatus, OwnerPresence,
-    Tracker, TrackerItem,
+    Question, Questions, Tracker, TrackerItem,
 };

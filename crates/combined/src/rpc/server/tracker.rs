@@ -20,7 +20,7 @@ use crate::ports::{NoTrackerStore, TrackerStore};
 
 /// Whether the owner of an item can be told something. Computed, never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Presence {
+pub(super) enum Presence {
     Here,
     Moved,
     OtherProgram,
@@ -267,7 +267,7 @@ fn refused(refusal: TrackerRefusal) -> Refusal {
     (ErrorCode::InvalidRequest, why)
 }
 
-fn presence(
+pub(super) fn presence(
     terminals: &TerminalList,
     instance: &str,
     space: &SpaceId,
@@ -312,16 +312,10 @@ fn wire_item(
             .iter()
             .map(|ItemLink::Url(url)| wire::ItemLink::Url(url.clone()))
             .collect(),
-        owner: item.owner.as_ref().map(|owner| wire::ItemOwner {
-            terminal: owner.terminal.clone(),
-            app: owner.app.clone(),
-            presence: match presence.unwrap_or(Presence::Gone) {
-                Presence::Here => wire::OwnerPresence::Here,
-                Presence::Moved => wire::OwnerPresence::Moved,
-                Presence::OtherProgram => wire::OwnerPresence::OtherProgram,
-                Presence::Gone => wire::OwnerPresence::Gone,
-            },
-        }),
+        owner: item
+            .owner
+            .as_ref()
+            .map(|owner| wire_owner(owner, presence.unwrap_or(Presence::Gone))),
         written_ms: item.written_ms,
         checked_ms: item.checked_ms,
         status_ms: item.status_ms,
@@ -330,6 +324,19 @@ fn wire_item(
             DoneBy::User => wire::ItemDoneBy::User,
         }),
         start,
+    }
+}
+
+pub(super) fn wire_owner(owner: &ThreadAgent, presence: Presence) -> wire::ItemOwner {
+    wire::ItemOwner {
+        terminal: owner.terminal.clone(),
+        app: owner.app.clone(),
+        presence: match presence {
+            Presence::Here => wire::OwnerPresence::Here,
+            Presence::Moved => wire::OwnerPresence::Moved,
+            Presence::OtherProgram => wire::OwnerPresence::OtherProgram,
+            Presence::Gone => wire::OwnerPresence::Gone,
+        },
     }
 }
 

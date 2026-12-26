@@ -274,6 +274,20 @@ describe('20: a log', () => {
     expect(sheet()!.querySelector('.record-sheet-body')).toBe(body);
   });
 
+  it('a press on the line it shows pauses a log that was resumed', async () => {
+    await mount(LOG, lines(0, 7));
+    showFields(log());
+    const body = sheet()!.querySelector('.record-sheet-body');
+    fireEvent.click(section().querySelector('.records-log-pause')!);
+    expect(isPaused()).toBe(false);
+    fireEvent.mouseDown(log().children[6]!);
+    expect([isPaused(), sheet()!.querySelector('.record-sheet-body') === body]).toEqual([true, true]);
+    press('Escape');
+    fireEvent.click(section().querySelector('.records-log-pause')!);
+    fireEvent.mouseDown(log().children[6]!);
+    expect(isPaused()).toBe(false);
+  });
+
   it('a click on the line it shows isn’t another line, though the log has just moved up', async () => {
     const { append } = await mount(LOG, lines(0, 5));
     fireEvent.contextMenu(line('line 2'), { button: 2 });

@@ -21,6 +21,10 @@ pub struct Thread {
     /// shown again if the panel comes back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_ms: Option<u64>,
+    /// The panel's title when an agent last asked about it: a space at rest hasn't read its
+    /// panels, and the question is listed all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl Thread {
@@ -32,6 +36,7 @@ impl Thread {
             requests: Vec::new(),
             drafts: Vec::new(),
             hidden_ms: None,
+            title: None,
         }
     }
 }

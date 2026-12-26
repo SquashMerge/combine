@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { type HostView, type ItemStatus, type TrackerItem, parseHostsSnapshot } from '../../src/model/hosts';
+import { type HostView, type ItemStatus, type Question, type TrackerItem, parseHostsSnapshot } from '../../src/model/hosts';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { HoldReason, PanelRequest, PanelThread, ThreadMessage } from '../../src/model/panelThreads';
-import { type TrackerRow, filterTracker, linkView, trackerView, waitingText } from '../../src/model/tracker';
+import { type TrackerRow, filterTracker, isQuestion, itemRows, linkView, trackerView, waitingText } from '../../src/model/tracker';
 import { HOST_A, HOST_B, agent, host, loadFixtureSnapshot, space, terminal } from '../support/snapshots';
 
 const MINUTE = 60_000;
@@ -39,7 +39,7 @@ function hostWith(items: TrackerItem[], terminals = [idle], patch: Partial<HostV
 }
 
 function rowIn(view: HostView, nowMs = NOW): TrackerRow {
-  const row = trackerView([view], nowMs).groups[0]?.rows[0];
+  const row = itemRows(trackerView([view], nowMs).groups[0]?.rows ?? [])[0];
   if (row === undefined) throw new Error('no row');
   return row;
 }
@@ -109,7 +109,7 @@ describe('waiting comes first', () => {
   const view = trackerView(hosts, NOW);
 
   it('puts groups in order, and in one the longest in its status first, then by host and ID', () => {
-    const shown = view.groups.map(({ label, rows }) => [label, rows.map((row) => row.item.id)]);
+    const shown = view.groups.map(({ label, rows }) => [label, itemRows(rows).map((row) => row.item.id)]);
     expect(shown).toEqual([
       ['Waiting for you', ['8', '9']],
       ['To do', ['5', '3', '4', '10', '2']],
@@ -280,7 +280,7 @@ describe('once it was started', () => {
 
   it('counts the time the agent has been idle', () => {
     const view = trackerView([hostWith([item('1', { start: start('sent') })])], NOW, () => NOW - MINUTE);
-    expect(view.groups[0]?.rows[0]?.started).toMatchObject({ label: 'No answer yet' });
+    expect(itemRows(view.groups[0]?.rows ?? [])[0]?.started).toMatchObject({ label: 'No answer yet' });
   });
 
   it('goes with the to-do status, and with its request', () => {
@@ -407,4 +407,86 @@ describe('the filter of a tile', () => {
     expect(filterTracker(view, 'agent', { space: here, agent: T8 }).waiting).toBe(2);
     expect(filterTracker(view, 'all', { space: here, agent: null })).toBe(view);
   });
+});
+
+describe('questions of agents (#503)', () => {
+  const question = (request: string, patch: Partial<Question> = {}): Question => ({
+    space: '/src/widgets',
+    panel: 'notes',
+    request: request as DecimalU64,
+    title: 'Release notes',
+    text: `Question ${request}`,
+    askedMs: NOW - 60 * MINUTE,
+    agent: HERE,
+    closed: false,
+    ...patch,
+  });
+  const waitingItem = (id: string, statusMs: number) => item(id, { status: 'waiting_on_operator', statusMs });
+  const asked = (hosts: HostView[]) => trackerView(hosts, NOW).groups.find(({ status }) => status === 'waiting_on_operator')!;
+  const keys = (rows: ReturnType<typeof asked>['rows']) => rows.map((row) => (isQuestion(row) ? `q${row.question.request}` : `i${row.item.id}`));
+  const items = [waitingItem('1', NOW - 90 * MINUTE), waitingItem('2', NOW - 30 * MINUTE)];
+
+  it('stand among the items that wait, by age, and count with them', () => {
+    const host = hostWith(items, [idle], { questions: [question('7')], questionsTotal: 1 });
+    const view = trackerView([host], NOW);
+    expect(keys(asked([host]).rows)).toEqual(['i1', 'q7', 'i2']);
+    expect(view.waiting).toBe(3);
+    expect(asked([host]).count).toBe(3);
+  });
+
+  it('show with no item at all, with where they are and who asks', () => {
+    const [row] = asked([hostWith([], [idle], { questions: [question('7')], questionsTotal: 1 })]).rows;
+    expect(row).toMatchObject({ offline: null, line: ['Question on Release notes', 'widgets', 'codex, idle', '1 h'] });
+  });
+
+  it('name the panel by its ID without a title, the host when there are several, and an agent that is gone', () => {
+    const view = hostWith([], [idle], {
+      questions: [question('7', { title: null, agent: { ...HERE, presence: 'gone' } })], questionsTotal: 1,
+    });
+    const two = { ...hostWith([]), name: 'two', hostId: HOST_B };
+    expect(asked([view, two]).rows[0]).toMatchObject({ line: ['Question on notes', 'widgets', 'mini', 'codex is gone', '1 h'] });
+  });
+
+  it('show their number when a host sent none of them', () => {
+    const view = trackerView([hostWith([], [idle], { questions: [], questionsTotal: 3 })], NOW);
+    expect(view.waiting).toBe(3);
+    expect(view.groups.map(({ status, count, rows }) => [status, count, rows.length])).toEqual([['waiting_on_operator', 3, 0]]);
+  });
+
+  it('count those a host did not send', () => {
+    const host = hostWith([], [idle], { questions: [question('7')], questionsTotal: 101 });
+    expect(trackerView([host], NOW).waiting).toBe(101);
+    expect(asked([host]).count).toBe(101);
+  });
+
+  it('of an offline host show and do not count', () => {
+    const host = hostWith(items, [idle], { questions: [question('7')], questionsTotal: 101, connection: DROPPED });
+    const group = asked([host]);
+    expect(keys(group.rows)).toEqual(['i1', 'q7', 'i2']);
+    expect(group.rows[1]).toMatchObject({ offline: 'mini is offline' });
+    expect(group.count).toBe(2);
+    expect(trackerView([host], NOW).waiting).toBe(0);
+  });
+
+  it('are filtered by their space and their agent', () => {
+    const view = trackerView([hostWith([], [idle], {
+      questions: [question('7'), question('8', { space: '/src/other', agent: { ...HERE, presence: 'moved' } })],
+      questionsTotal: 101,
+    })], NOW);
+    const selection = { space: { hostId: HOST_A, path: '/src/widgets' }, agent: null };
+    const space = filterTracker(view, 'space', selection);
+    expect(space.groups.map(({ count, rows }) => [count, keys(rows)])).toEqual([[1, ['q7']]]);
+    const agents = filterTracker(view, 'agent', { ...selection, agent: T8 });
+    expect(agents.groups.map(({ count, rows }) => [count, keys(rows)])).toEqual([[2, ['q7', 'q8']]]);
+    expect(space.waiting).toBe(101);
+  });
+});
+
+it('takes a number of questions that is no count as none', () => {
+  const read = (questionsTotal: unknown) => {
+    const json = JSON.parse(JSON.stringify(loadFixtureSnapshot()));
+    json.hosts[0].questionsTotal = questionsTotal;
+    return parseHostsSnapshot(json).hosts[0]?.questionsTotal;
+  };
+  expect([101, 0, -1, 1.5, 2 ** 53, '3', null].map(read)).toEqual([101, 0, 0, 0, 0, 0, 0]);
 });

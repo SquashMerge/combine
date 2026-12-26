@@ -4,11 +4,11 @@
 //! `detail` fields, `config.error`, backend IDs and terminal text. `Dropped.reason` and
 //! `Failed.message` are Combine text and are stored whole.
 
-use combine_protocol::{HostId, TrackerItem};
+use combine_protocol::{HostId, Questions, TrackerItem};
 
 use super::model::{
     BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
-    HostsSnapshot, SpaceView, TrackerItemView,
+    HostsSnapshot, QuestionView, SpaceView, TrackerItemView,
 };
 use super::text::{display_text, is_blank};
 
@@ -127,6 +127,23 @@ impl HostRegistry {
         true
     }
 
+    /// Replaces the questions of the host with this ID, and says whether that changed anything.
+    pub fn replace_questions(&mut self, host_id: &HostId, list: Questions) -> bool {
+        let host = self
+            .hosts
+            .iter_mut()
+            .find(|host| host.host_id.as_ref() == Some(host_id));
+        let Some(host) = host else { return false };
+        let questions: Vec<QuestionView> = list.questions.into_iter().map(Into::into).collect();
+        if host.questions == questions && host.questions_total == list.total {
+            return false;
+        }
+        host.questions = questions;
+        host.questions_total = list.total;
+        self.revision += 1;
+        true
+    }
+
     /// Whether the host with this ID is connected, with a live list from the connection and the
     /// backend instance `expected` names.
     pub fn is_current_session(&self, host_id: &HostId, expected: &ExpectedSession) -> bool {
@@ -198,6 +215,8 @@ mod tests {
             backend: None,
             tracker: Vec::new(),
             tracker_unsent: false,
+            questions: Vec::new(),
+            questions_total: 0,
         }
     }
 
@@ -587,5 +606,24 @@ mod tests {
         assert!(!unsent(&registry));
         assert!(registry.replace_tracker(&host_id(HOST_B), Some(Vec::new())));
         assert_eq!(ids(&registry), [Vec::<u64>::new(), vec![]]);
+    }
+
+    #[test]
+    fn questions_go_to_the_host_they_name() {
+        let hosts = vec![host("a", Some(HOST_A)), host("b", Some(HOST_B))];
+        let mut registry = HostRegistry::new(config(None), hosts);
+        let list = |total| Questions {
+            total,
+            questions: Vec::new(),
+        };
+        assert!(registry.replace_questions(&host_id(HOST_B), list(3)));
+        let totals = |registry: &HostRegistry| {
+            let hosts = registry.snapshot().hosts;
+            [hosts[0].questions_total, hosts[1].questions_total]
+        };
+        assert_eq!(totals(&registry), [0, 3]);
+        assert!(!registry.replace_questions(&host_id(HOST_B), list(3)));
+        assert!(registry.replace_questions(&host_id(HOST_B), list(0)));
+        assert_eq!(totals(&registry), [0, 0]);
     }
 }

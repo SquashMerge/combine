@@ -17,11 +17,11 @@ use futures::stream::FuturesUnordered;
 use super::{ConnectionId, Server};
 use crate::core::{
     add_draft, add_request, answer_question, close_request, comment_sent, edit_draft, finish_send,
-    hold, keyed, oldest_queued, other_program, release, remove, respond, restore_thread,
-    rewrite_draft, send_drafts, sent_differs, start_text, start_thread_id, started_item,
-    take_prompt, take_start, DeliveryFacts, DeliveryView, Hold, HoldFacts, Keyed, PanelApiError,
-    PromptStart, Responded, Response, SendOutcome, SendTicket, ThreadRefusal, HELD_MAX_AGE_MS,
-    HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    hold, keyed, oldest_queued, other_program, question_title, release, remove, respond,
+    restore_thread, rewrite_draft, send_drafts, sent_differs, start_text, start_thread_id,
+    started_item, take_prompt, take_start, DeliveryFacts, DeliveryView, Hold, HoldFacts, Keyed,
+    PanelApiError, PromptStart, Responded, Response, ResponsePhase, SendOutcome, SendTicket,
+    ThreadRefusal, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
@@ -95,6 +95,10 @@ impl Threads {
             unsaved: BTreeSet::new(),
             recoveries: FuturesUnordered::new(),
         }
+    }
+
+    pub(super) fn all(&self) -> impl Iterator<Item = (&ThreadKey, &Thread)> {
+        self.threads.iter()
     }
 
     /// The gate of a send that is starting, when it is a thread's.
@@ -563,6 +567,7 @@ impl Server {
         };
         let known = self.threads.threads.contains_key(&key);
         let mut thread = self.thread_or_new(&key);
+        let asks = response.phase == ResponsePhase::NeedsReply;
         let done = respond(&mut thread, &response, self.wall.now_unix_ms()).map_err(|refusal| {
             let field = |field, rule: String| {
                 RespondError::Panel(PanelApiError::InvalidField { field, rule })
@@ -586,6 +591,11 @@ impl Server {
             if send.key == key {
                 send.messages
                     .retain(|message| !done.settled.contains(message));
+            }
+        }
+        if asks {
+            if let Ok((view, _)) = self.panels.get(&key.0, &key.1) {
+                thread.title = view.file.title.as_deref().and_then(question_title);
             }
         }
         self.keep_thread(thread);

@@ -546,6 +546,16 @@ export class ThreadStore implements ThreadControls {
     this.change(space, panel, (entry) => ({ scrollTo: id, ...(entry.expanded ? {} : { expanded: true, order }) }));
   }
 
+  /** Opens the list at a request the user pressed in the Tracker; with `focus` its Answer takes the focus. */
+  reveal(space: SpaceKey, panel: string, id: DecimalU64, order: readonly DecimalU64[], focus: boolean): void {
+    this.showRow(space, panel, id, order);
+    if (focus) this.change(space, panel, () => ({ focusAnswer: id }));
+  }
+
+  answerFocused(space: SpaceKey, panel: string): void {
+    this.change(space, panel, () => ({ focusAnswer: null }));
+  }
+
   /** The box goes to what was just picked. One with text on something else is saved first. */
   pick(
     space: SpaceKey, panel: string, anchor: CommentAnchor, by: PickedBy, extended: boolean, choice: ThreadChoice,

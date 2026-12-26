@@ -19,9 +19,12 @@ fn live_hosts(snapshot: &HostsSnapshot) -> impl Iterator<Item = &HostView> {
     snapshot.hosts.iter().filter(live)
 }
 
-/// What the badge shows: what needs the user, blocked agents and tracker items that wait for them.
+/// What the badge shows: what needs the user. Blocked agents, tracker items that wait for them
+/// and questions agents asked about a panel, each a thing of its own.
 pub fn badge_count(snapshot: &HostsSnapshot) -> u32 {
-    blocked_count(snapshot).saturating_add(waiting_count(snapshot))
+    blocked_count(snapshot)
+        .saturating_add(waiting_count(snapshot))
+        .saturating_add(question_count(snapshot))
 }
 
 /// Tracker items that wait for the user, over the same hosts as [`blocked_count`].
@@ -30,6 +33,13 @@ fn waiting_count(snapshot: &HostsSnapshot) -> u32 {
         .flat_map(|host| &host.tracker)
         .filter(|item| item.status == ItemStatus::WaitingOnOperator)
         .count();
+    u32::try_from(waiting).unwrap_or(u32::MAX)
+}
+
+fn question_count(snapshot: &HostsSnapshot) -> u32 {
+    let waiting = live_hosts(snapshot).fold(0u64, |count, host| {
+        count.saturating_add(host.questions_total)
+    });
     u32::try_from(waiting).unwrap_or(u32::MAX)
 }
 
@@ -195,6 +205,8 @@ mod tests {
             }),
             tracker: Vec::new(),
             tracker_unsent: false,
+            questions: Vec::new(),
+            questions_total: 0,
         }
     }
 
@@ -300,6 +312,22 @@ mod tests {
         assert_eq!(waiting_count(&snapshot), 3);
         assert_eq!(blocked_count(&snapshot), 1, "an item is no blocked agent");
         assert_eq!(badge_count(&snapshot), 4);
+    }
+
+    #[test]
+    fn questions_count_on_connected_hosts_beside_a_blocked_agent() {
+        let asked = |mut host: HostView, total| {
+            host.questions_total = total;
+            host
+        };
+        let connected = ConnectionState::Connected;
+        let snapshot = snapshot(vec![
+            // The agent that asked is blocked too: that is another thing to do.
+            asked(host("a", HOST_A, connected.clone(), true, &[B]), 1),
+            asked(host("b", HOST_B, ConnectionState::Connecting, true, &[]), 5),
+            asked(host("c", HOST_B, connected, false, &[]), 7),
+        ]);
+        assert_eq!(badge_count(&snapshot), 2);
     }
 
     #[test]

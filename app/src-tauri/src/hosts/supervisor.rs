@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use combine_protocol::{
     read_message, DaemonMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels,
-    ReadError, RequestId, SpacePlugins, TrackerItem,
+    Questions, ReadError, RequestId, SpacePlugins, TrackerItem,
 };
 
 use super::backoff::Backoff;
@@ -157,6 +157,8 @@ pub trait HostEvents: Send + Sync {
     fn spaces(&self, host_id: &HostId, spaces: Vec<SpaceView>, backend: BackendView);
     /// The host's whole Tracker, in place of the one before; `None` is one too large to be sent.
     fn tracker(&self, _host_id: &HostId, _items: Option<Vec<TrackerItem>>) {}
+    /// The questions that wait for the user on the host, all of them again.
+    fn questions(&self, _host_id: &HostId, _questions: Questions) {}
     /// A space's layout: the reply to a request, or a push when `request` is `None`.
     fn layout(&self, _host_id: &HostId, _request: Option<RequestId>, _snapshot: LayoutSnapshot) {}
     /// The daemon refused a layout request. `message` is trimmed external text.

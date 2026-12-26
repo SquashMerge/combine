@@ -8,8 +8,8 @@ use std::thread::JoinHandle;
 
 use combine_protocol::{
     Anchor, ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, PanelThreadAction,
-    Panels, PluginOp, RequestId, SavePanelDraft, SendPanelRequest, SpaceManagementOp, SpacePlugins,
-    TermId, ThreadAction, TrackerItem,
+    Panels, PluginOp, Questions, RequestId, SavePanelDraft, SendPanelRequest, SpaceManagementOp,
+    SpacePlugins, TermId, ThreadAction, TrackerItem,
 };
 
 use super::attachments::{Attachments, TerminalSink};
@@ -204,6 +204,13 @@ impl HostEvents for Inner {
         }
     }
 
+    fn questions(&self, host_id: &HostId, questions: Questions) {
+        let mut registry = self.registry();
+        if registry.replace_questions(host_id, questions) {
+            self.sink.publish(&registry.snapshot());
+        }
+    }
+
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot) {
         self.deps.layout_sink.layout(host_id, request, snapshot);
     }
@@ -318,6 +325,8 @@ impl HostsService {
                 backend: None,
                 tracker: Vec::new(),
                 tracker_unsent: false,
+                questions: Vec::new(),
+                questions_total: 0,
             })
             .collect();
         let status = ConfigStatus {
@@ -983,6 +992,8 @@ mod tests {
             backend: None,
             tracker: Vec::new(),
             tracker_unsent: false,
+            questions: Vec::new(),
+            questions_total: 0,
         };
         let registry = Mutex::new(HostRegistry::new(
             ConfigStatus {

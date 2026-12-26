@@ -214,4 +214,33 @@ describe('its React root', () => {
     await act(async () => gates[2]!());
     expect(live.size).toBe(0);
   });
+
+  it('ends as a panel of an agent’s records becomes a plugin’s, whose first result can’t be drawn', async () => {
+    const port = new MemoryPanelPort();
+    const summary = { id: 'p', title: null, renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null, lifetime: 'persistent' } as const;
+    const plugin = { reference: 'acme@1/x', kind: null, refresh: { policy: 'manual', intervalSecs: null }, manifestHash: 'm',
+      announcement: { resultId: '1' as DecimalU64, generation: '1' as DecimalU64, descriptorHash: 'h', recordType: 'acme/thing@1', bytes: 9,
+        records: 1, errors: 0, recordsCapped: false, asOfMs: 1, finishedMs: 1, mark: 'current' } } as const;
+    const element = (more: object) => (
+      <DataPanel hostId={HOST} space="/work" panelId="p" focused={false} session={1} connected now={() => 0} port={port}
+        entry={{ kind: 'listed', summary: { ...summary, ...more } } as PanelEntry} />
+    );
+    const view = render(element({}));
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    await act(async () => port.sends[0]!.resolve({
+      space: '/work', id: 'p', revision: '1' as DecimalU64, renderer: 'records', source: '', state: 'validated', error: null,
+      descriptor: parseDescriptor({ record_type: OBJECT })!, result: parseResult({ records: thing(1) })!,
+    }));
+    await waitFor(() => expect(live.size).toBe(1));
+    view.rerender(element({ plugin }));
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    await act(async () => port.resultSends[0]!.resolve({
+      space: '/work', panel: 'p', resultId: '1' as DecimalU64, descriptorHash: 'h', kindHash: null,
+      descriptor: parseDescriptor({ record_type: 'acme/thing@1' })!, result: parseResult({ records: [{ a: 1 }] })!,
+      appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
+    }));
+    await waitFor(() => expect(section().textContent).toContain("Records of type acme/thing@1 can't be drawn."));
+    await settled();
+    expect([host(), live.size]).toEqual([null, 0]);
+  });
 });

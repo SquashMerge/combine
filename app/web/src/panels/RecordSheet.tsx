@@ -262,7 +262,11 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
       const target = event.target as Element;
       selected = isSelected(target);
       // The lines of a running log move on before the click comes, which then belongs to none of them.
-      if (event.button === 0 && !event.ctrlKey && target.closest('.records-log-line') !== null) follow(rowOf(target));
+      if (event.button === 0 && !event.ctrlKey && target.closest('.records-log-line') !== null) {
+        follow(rowOf(target));
+        // Also the line it shows already.
+        if (latest.current.sheet !== null) latest.current.read()?.log?.pause();
+      }
     };
     const typed = () => { selected = null; };
     const context = (event: MouseEvent) => {

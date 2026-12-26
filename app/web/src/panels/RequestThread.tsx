@@ -849,6 +849,13 @@ export function RequestThread({ threads, space, panel, title, offline, sendHint,
     if (rows !== null && row) rows.scrollTop += row.getBoundingClientRect().top - rows.getBoundingClientRect().top;
     store.scrolled(space, panel);
   });
+  // After the scroll, so that the button is brought into view from where the list then stands.
+  useLayoutEffect(() => {
+    const id = entry.focusAnswer;
+    if (id === null || list.current === null) return;
+    list.current.querySelector<HTMLElement>(`[data-button="${id}:answer"]`)?.focus();
+    store.answerFocused(space, panel);
+  });
 
   // Comments on what the panel draws now, or all of them while that is nothing, then those on something else.
   const drafts = thread?.drafts ?? [];

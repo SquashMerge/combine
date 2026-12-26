@@ -184,6 +184,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::PanelThreadDone(_)
             | DaemonMessage::PanelThread(_)
             | DaemonMessage::Tracker(_)
+            | DaemonMessage::Questions(_)
             | DaemonMessage::ItemSet(_)
             | DaemonMessage::ImagePasted(_)
             | DaemonMessage::SubscriptionEnded(_)

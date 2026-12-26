@@ -39,15 +39,17 @@ export function noteLayoutTabs(
 }
 
 /** An agent's scratch records panel that no tile holds: the modal's to show. */
-function waiting(panel: PanelSummary, inLayout: ReadonlySet<string>): boolean {
+export function forModal(panel: PanelSummary): boolean {
   return (
     panel.renderer === 'records' &&
     panel.lifetime === 'scratch' &&
     (panel.plugin ?? null) === null &&
-    panel.state !== 'removed' &&
-    !inLayout.has(panel.id)
+    panel.state !== 'removed'
   );
 }
+
+const waiting = (panel: PanelSummary, inLayout: ReadonlySet<string>): boolean =>
+  forModal(panel) && !inLayout.has(panel.id);
 
 /**
  * Records `nowMs` for each panel waiting for the modal that has no first-seen time, and forgets the

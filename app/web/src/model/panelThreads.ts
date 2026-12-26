@@ -661,6 +661,8 @@ export interface ThreadEntry {
   wantsFocus: boolean;
   /** The request the user's own send stored, until the open list has scrolled to it. */
   scrollTo: DecimalU64 | null;
+  /** The request whose Answer takes the focus once the open list shows it, after the user's press in the Tracker. */
+  focusAnswer: DecimalU64 | null;
   /** The key of the request being asked, kept until the host has it. */
   askKey: string | null;
 }
@@ -698,6 +700,7 @@ export const EMPTY_THREAD_ENTRY: ThreadEntry = {
   error: null,
   wantsFocus: false,
   scrollTo: null,
+  focusAnswer: null,
   askKey: null,
 };
 
@@ -748,6 +751,7 @@ export interface ThreadControls {
   drawn: (space: SpaceKey, panel: string, tile: string | undefined) => void;
   discard: (space: SpaceKey, panel: string) => void;
   scrolled: (space: SpaceKey, panel: string) => void;
+  answerFocused: (space: SpaceKey, panel: string) => void;
   open: (space: SpaceKey, panel: string, choice: ThreadChoice, replyTo?: DecimalU64 | null) => void;
   close: (space: SpaceKey, panel: string) => void;
   focused: (space: SpaceKey, panel: string) => void;

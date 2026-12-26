@@ -30,6 +30,7 @@ mod panels;
 mod params;
 mod plugin_listing;
 mod plugins;
+mod questions;
 mod records;
 mod records_panel;
 mod render_status;
@@ -174,6 +175,10 @@ pub use plugins::{
     events_params_digest, is_events_reference, kind_descriptor, panel_descriptor, resolve,
     usable_install, Availability, EventDeclaration, EventInstall, LockInput, PluginEventTopics,
     PluginFacts, Resolved, EVENTS_REFERENCE,
+};
+pub use questions::{
+    open_questions, question_title, short_line, OpenQuestion, QUESTIONS_MAX, QUESTION_TEXT_BYTES,
+    QUESTION_TITLE_BYTES,
 };
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,

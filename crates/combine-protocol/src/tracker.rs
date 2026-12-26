@@ -42,6 +42,34 @@ pub struct TrackerItem {
     pub start: Option<PanelThread>,
 }
 
+/// The questions agents of the host have asked the user about panels and that wait for an answer,
+/// sent as [`Tracker`] is. Such a request's thread is pushed only to who watches its space.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Questions {
+    /// All that wait, also those `questions` leaves out.
+    pub total: u64,
+    /// The oldest first, as many as one message carries.
+    pub questions: Vec<Question>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub space: String,
+    pub panel: String,
+    pub request: u64,
+    /// The panel's title, cut to one short line.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub title: Option<String>,
+    /// What the agent asked, cut to one short line.
+    pub text: String,
+    pub asked_ms: u64,
+    /// The agent an answer goes to.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub agent: Option<ItemOwner>,
+    /// The panel is closed: its thread is seen once it is reopened.
+    pub closed: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemStatus {

@@ -3638,6 +3638,15 @@ impl PanelStore {
         }
     }
 
+    /// The panel was closed, and can be reopened.
+    pub fn is_closed(&self, space: &SpaceId, id: &str) -> bool {
+        let record = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id));
+        record.is_some_and(|record| record.closed)
+    }
+
     /// A close or remove of this scratch panel waits for its folder's delete to end.
     pub fn close_pending(&self, space: &SpaceId, panel: &str) -> bool {
         self.out.saves.values().any(|op| {

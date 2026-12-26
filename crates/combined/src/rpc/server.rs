@@ -102,6 +102,7 @@ use local_changes::{LocalDone, LocalLane};
 use mcp_events::{push_event_streams, DirectEventBudget};
 use picker::{ClientCreateAnswer, ClientCreateCall, FilesListed};
 use prompt::PromptCall;
+use questions::KeptQuestions;
 use reviews::{reviews_owed, reviews_target};
 use same_file::{FileLookedUp, TurnedCreate};
 use streams::{StreamHost, StreamWake};
@@ -114,6 +115,7 @@ mod local_changes;
 mod mcp_events;
 mod picker;
 mod prompt;
+mod questions;
 mod reviews;
 mod same_file;
 mod streams;
@@ -226,6 +228,7 @@ struct ConnState {
     threads_out: BTreeSet<ThreadKey>,
     /// The revision of the Tracker the connection has.
     tracker_sent: u64,
+    questions_sent: u64,
     /// Manifest reads fenced by settings or lockfile I/O. These share the control reply cap.
     held_manifests: VecDeque<ManifestAsk>,
     selection_out: VecDeque<DaemonMessage>,
@@ -1717,6 +1720,7 @@ struct Server {
     threads: Threads,
     /// What agents registered for the user.
     tracker: KeptTracker,
+    questions: KeptQuestions,
     /// The image pastes whose write is running, answered when each ends.
     image_puts: ImagePuts,
     /// The uploading and writing image pastes of every connection, at most
@@ -2034,6 +2038,7 @@ pub async fn serve_watched(
         prompt_calls: BTreeMap::new(),
         threads: Threads::load(threads),
         tracker: KeptTracker::load(tracker, wall_clock.now_unix_ms()),
+        questions: KeptQuestions::default(),
         image_puts: FuturesUnordered::new(),
         image_pastes_open: 0,
         paste_names: 0,
@@ -3794,6 +3799,7 @@ impl Server {
                 panel_out: VecDeque::new(),
                 threads_out: BTreeSet::new(),
                 tracker_sent: 0,
+                questions_sent: 0,
                 held_manifests: VecDeque::new(),
                 selection_out: VecDeque::new(),
                 reviews_sent: None,
@@ -6455,6 +6461,7 @@ impl Server {
                 || !state.answers.is_empty()
                 || state.stale
                 || self.tracker.owed(state)
+                || self.questions.owed(state)
                 || self.status_due(state, now)
                 || !state.layout_out.is_empty()
                 || state.layout_stale
@@ -8393,6 +8400,7 @@ impl Server {
             self.drive_detail_approvals();
             self.pump_threads();
             self.pump_tracker();
+            self.pump_questions();
             self.pump_deliveries();
             if self.mark_active_spaces() {
                 continue;
@@ -8479,6 +8487,7 @@ impl Server {
         let settings = self.host_settings();
         let thread_messages = self.thread_messages();
         let mut tracker_message: Option<DaemonMessage> = None;
+        let mut questions_message: Option<DaemonMessage> = None;
         let panel_world = PanelReadWorld {
             panels: &self.panels,
             scheduler: &self.scheduler,
@@ -8516,6 +8525,11 @@ impl Server {
                 .owed(state)
                 .then(|| tracker_message.get_or_insert_with(|| self.tracker_message()))
                 .cloned();
+            let questions = self
+                .questions
+                .owed(state)
+                .then(|| questions_message.get_or_insert_with(|| self.questions.message()))
+                .cloned();
             let state = self.conns.get_mut(&conn).expect("just seen");
             let mut batch: Vec<DaemonMessage> = state
                 .answers
@@ -8541,6 +8555,11 @@ impl Server {
             if !batch.is_empty() {
                 state.status_stale = false;
                 state.terminals_sent = Some(now);
+            }
+            // Before the `terminals`, as the Tracker's list is.
+            if let Some(message) = questions {
+                batch.insert(0, message);
+                state.questions_sent = self.questions.revision();
             }
             if let Some(message) = tracker {
                 // Before the `terminals`: a client whose first one comes without a list knows
