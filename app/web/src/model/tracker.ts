@@ -301,7 +301,8 @@ export function trackerView(
   return {
     unsent: hosts.filter((host) => host.trackerUnsent === true).map(unsentText),
     waiting: waiting.count - waiting.rows.filter((row) => !isQuestion(row) && row.offline !== null).length,
-    groups: groups.filter((group) => group.rows.length > 0),
+    // A number with no row to it still shows, as the Dock counts it.
+    groups: groups.filter((group) => group.rows.length > 0 || group.count > 0),
   };
 }
 

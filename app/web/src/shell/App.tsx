@@ -49,7 +49,7 @@ import { keepMarkdownPlaces } from '../panels/markdownReader';
 import { keepPanelViews } from '../panels/panelViewMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
-import { type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive } from '../model/hosts';
+import { type HostView, type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive } from '../model/hosts';
 import {
   type LayoutSnapshot,
   type LayoutTab,
@@ -495,6 +495,8 @@ interface PendingRail {
   move?: { shown: readonly string[]; authoritative: boolean };
   collapsed?: boolean;
 }
+
+const NO_HOSTS: readonly HostView[] = [];
 
 export function App({
   port,
@@ -1989,7 +1991,7 @@ export function App({
   );
 
   const reopenPanel = useCallback(
-    (space: SpaceKey, panel: string, tile: string | null) => {
+    (space: SpaceKey, panel: string, tile: string | null, onRefused?: () => void) => {
       if (panelPort === undefined || !layoutEditable || shownLayoutTab === null) return;
       if (selectedId === null || spaceKeyId(space) !== selectedId) return;
       const label = closedPanelLabel(panelList, panel);
@@ -2015,6 +2017,7 @@ export function App({
           },
           (cause: unknown) => {
             forgetPlaced();
+            onRefused?.();
             if (pendingFocus.current === wanted) pendingFocus.current = null;
             if (!mounted.current || selectedIdRef.current !== wanted.space) return;
             setPanelActionError(`Couldn't reopen ${label}: ${errorText(cause)}`);
@@ -2033,7 +2036,7 @@ export function App({
   );
 
   const showPanel = useCallback(
-    (space: SpaceKey, panel: string, tile: string | null) => {
+    (space: SpaceKey, panel: string, tile: string | null, onRefused?: () => void) => {
       if (selectedId === null || spaceKeyId(space) !== selectedId) {
         selectSpace(space);
         return;
@@ -2043,7 +2046,8 @@ export function App({
         if (!layoutEditable) return;
         pendingFocus.current = { space: selectedId, panel, layoutTab: shownLayoutTab.id };
         const focused = focusedTileOf(storedSpaceState(statesRef.current.get(space.hostId), space.path), shownLayoutTab);
-        layout.addPanelTo(panel, focused, { onRefused: notePlaced(space, panel) });
+        const forgetPlaced = notePlaced(space, panel);
+        layout.addPanelTo(panel, focused, { onRefused: () => { forgetPlaced(); onRefused?.(); } });
         return;
       }
       // The user named this panel, so a hidden tab that holds it is shown.
@@ -2802,6 +2806,7 @@ export function App({
     modalHeld.current.set(selectedId, modalPanel);
   }
   const questionPress = useQuestionPress({
+    hosts: snapshot?.hosts ?? NO_HOSTS,
     selectedRef,
     endChoices: endTabChoices,
     selectSpace,

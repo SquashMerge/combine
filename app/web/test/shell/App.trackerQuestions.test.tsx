@@ -118,7 +118,14 @@ async function mountApp(questions: Question[]) {
     await layout(BETA_TABS);
     await list(['q1']);
   };
-  return { panels, layoutPort, layout, list, push, answer };
+  /** The host's next snapshot. */
+  let sent = 1;
+  const hosts = async (next: Question[]) => {
+    sent += 1;
+    act(() => hostsPort.push(snapshot([hostOf(next)], String(sent))));
+    await act(async () => {});
+  };
+  return { panels, layoutPort, layout, list, push, answer, hosts };
 }
 
 const row = (number: number) => screen.getByRole('button', { name: new RegExp(`^Question ${number}Question on`) });
@@ -269,6 +276,54 @@ describe('a press on a question (#503)', () => {
     await mountApp([asks(4, 'nowhere')]);
     await press(4);
     expect(within(row(4).closest('li')!).getByRole('alert').textContent).toBe("This panel isn't there any more");
+  });
+
+  const gone = (number: number) => within(row(number).closest('li')!).queryByRole('alert');
+
+  it('says so for a panel a tile still holds after it went', async () => {
+    const { list } = await mountApp([asks(4, 'p2')]);
+    await list(['p1', 'p3'], [], null);
+    await press(4);
+    expect(gone(4)).not.toBeNull();
+    expect(shownPanelTab()).toEqual(['p1']);
+  });
+
+  it.each([
+    ['put into a tile', [] as string[]],
+    ['reopened', ['p4']],
+  ])('says so, and drops the press, for a panel that goes while it is %s', async (_how, closed) => {
+    const { panels, layout, list, push } = await mountApp([asks(4, 'p4')]);
+    vi.spyOn(panels, 'reopenPanel').mockResolvedValue();
+    await list(closed.length === 0 ? ['p1', 'p2', 'p3', 'p4'] : ['p1', 'p2', 'p3'], closed, null);
+    await press(4);
+    await list(['p1', 'p2', 'p3'], [], null);
+    expect(gone(4)).not.toBeNull();
+    // One made again under its name doesn't come up by itself.
+    await list(['p1', 'p2', 'p3', 'p4'], [], null);
+    await layout([layoutTab('main', tile('t1', ['p1', 'p2', 'p4'])), ALPHA_TABS[1]!]);
+    await push('p4', '4');
+    expect(answerButton()).toBeNull();
+    expect(shownPanelTab()).toEqual(['p1']);
+  });
+
+  it('is dropped when the reopen is refused', async () => {
+    const { panels, layout, list, push } = await mountApp([asks(4, 'p4')]);
+    vi.spyOn(panels, 'reopenPanel').mockRejectedValue(new Error('no'));
+    await list(['p1', 'p2', 'p3'], ['p4'], null);
+    await press(4);
+    await list(['p1', 'p2', 'p3', 'p4'], [], null);
+    await layout([layoutTab('main', tile('t1', ['p1', 'p2', 'p4'])), ALPHA_TABS[1]!]);
+    await push('p4', '4');
+    expect(answerButton()).toBeNull();
+  });
+
+  it('forgets that a panel was gone once its row has left the list', async () => {
+    const { hosts } = await mountApp([asks(4, 'nowhere')]);
+    await press(4);
+    expect(gone(4)).not.toBeNull();
+    await hosts([]);
+    await hosts([asks(4, 'nowhere')]);
+    expect(gone(4)).toBeNull();
   });
 
   it('takes no focus without a press', async () => {

@@ -447,6 +447,12 @@ describe('questions of agents (#503)', () => {
     expect(asked([view, two]).rows[0]).toMatchObject({ line: ['Question on notes', 'widgets', 'mini', 'codex is gone', '1 h'] });
   });
 
+  it('show their number when a host sent none of them', () => {
+    const view = trackerView([hostWith([], [idle], { questions: [], questionsTotal: 3 })], NOW);
+    expect(view.waiting).toBe(3);
+    expect(view.groups.map(({ status, count, rows }) => [status, count, rows.length])).toEqual([['waiting_on_operator', 3, 0]]);
+  });
+
   it('count those a host did not send', () => {
     const host = hostWith([], [idle], { questions: [question('7')], questionsTotal: 101 });
     expect(trackerView([host], NOW).waiting).toBe(101);

@@ -170,7 +170,10 @@ impl From<Question> for QuestionView {
             space: question.space,
             panel: question.panel,
             request: DecimalU64(question.request),
-            title: question.title.map(|title| whole_text(&title)),
+            title: question
+                .title
+                .filter(|title| !is_blank(title))
+                .map(|title| whole_text(&title)),
             text: whole_text(&question.text),
             asked_ms: question.asked_ms,
             agent: question.agent.map(Into::into),
@@ -678,6 +681,23 @@ mod tests {
         [asked(MIDDLE, Some("Plan")), asked(43, None)]
             .map(QuestionView::from)
             .into()
+    }
+
+    #[test]
+    fn a_questions_blank_title_is_none() {
+        for blank in ["", " \n", "\u{202E}\u{2066}"] {
+            let shown = QuestionView::from(Question {
+                space: "/a".to_string(),
+                panel: "plan".to_string(),
+                request: 1,
+                title: Some(blank.to_string()),
+                text: "Which?".to_string(),
+                asked_ms: 1,
+                agent: None,
+                closed: false,
+            });
+            assert_eq!(shown.title, None, "{blank:?}");
+        }
     }
 
     /// The daemon refuses these; a title that got here anyway still draws as one safe line.

@@ -8,7 +8,8 @@ import { type LayoutTab, layoutTiles } from '../model/layout';
 import { panelHolder } from '../model/layoutTabs';
 import type { PanelList } from '../model/panels';
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
-import type { QuestionRow } from '../model/tracker';
+import { type QuestionRow, questionKey } from '../model/tracker';
+import type { HostView } from '../model/hosts';
 import type { DecimalU64 } from '../model/ids';
 import { listed } from '../panels/RequestThread';
 import { forModal } from './recordsModalQueue';
@@ -16,6 +17,8 @@ import type { ShellThreads } from './usePanelThreads';
 
 interface Sought {
   key: string;
+  /** Which press this is: a late refusal ends its own only. */
+  number: number;
   space: SpaceKey;
   panel: string;
   request: DecimalU64;
@@ -26,6 +29,7 @@ interface Sought {
 }
 
 export interface QuestionPressDeps {
+  hosts: readonly HostView[];
   selectedRef: { readonly current: SpaceKey | null };
   /** Ends what an earlier choice still has pending: none takes the focus after this press. */
   endChoices: () => void;
@@ -36,8 +40,8 @@ export interface QuestionPressDeps {
   focusedTile: string | null;
   /** The panel the records modal shows, if it is open. */
   modalPanel: string | null;
-  showPanel: (space: SpaceKey, panel: string, tile: string | null) => void;
-  reopenPanel: (space: SpaceKey, panel: string, tile: string | null) => void;
+  showPanel: (space: SpaceKey, panel: string, tile: string | null, onRefused?: () => void) => void;
+  reopenPanel: (space: SpaceKey, panel: string, tile: string | null, onRefused?: () => void) => void;
   askModal: (space: SpaceKey, panel: string) => void;
 }
 
@@ -60,6 +64,7 @@ export function useQuestionPress(deps: QuestionPressDeps): { press: (row: Questi
   const [gone, setGone] = useState<string | null>(null);
   const newest = useRef(deps);
   newest.current = deps;
+  const presses = useRef(0);
 
   const press = useCallback(({ key, hostId, question }: QuestionRow) => {
     const { endChoices, selectSpace, selectedRef } = newest.current;
@@ -67,7 +72,8 @@ export function useQuestionPress(deps: QuestionPressDeps): { press: (row: Questi
     endChoices();
     setGone(null);
     if (selectedRef.current === null || !sameSpace(selectedRef.current, space)) selectSpace(space);
-    setSought({ key, space, panel: question.panel, request: question.request, asked: false, shown: false });
+    presses.current += 1;
+    setSought({ key, number: presses.current, space, panel: question.panel, request: question.request, asked: false, shown: false });
   }, []);
 
   useEffect(() => (sought === null ? undefined : watchUser(() => setSought(null))), [sought?.key]);
@@ -77,6 +83,14 @@ export function useQuestionPress(deps: QuestionPressDeps): { press: (row: Questi
     store?.subscribe ?? never,
     () => sought !== null && store?.entry(sought.space, sought.panel).thread?.requests.some(({ id }) => id === sought.request) === true,
   );
+
+  // The message is its row's: it goes with the row.
+  const { hosts } = deps;
+  useEffect(() => {
+    const listedStill = hosts.some(({ hostId, questions }) =>
+      hostId !== null && questions?.some((question) => questionKey(hostId, question) === gone));
+    if (!listedStill) setGone(null);
+  }, [hosts]);
 
   const { live, focusedTile, modalPanel } = deps;
   useEffect(() => {
@@ -89,25 +103,29 @@ export function useQuestionPress(deps: QuestionPressDeps): { press: (row: Questi
       return;
     }
     if (live === null) return;
+    // Wherever the press stands: a tile may keep a panel that is no more, and one may go while
+    // it is on its way into a tile.
+    const summary = live.panels.panels.find((candidate) => candidate.id === panel && candidate.state !== 'removed');
+    const closed = live.panels.closedPanels.some((candidate) => candidate.id === panel);
+    if (summary === undefined && !closed) {
+      setGone(sought.key);
+      setSought(null);
+      return;
+    }
     const holder = panelHolder(live.tabs, live.shown.id, panel);
     const inModal = holder === null && modalPanel === panel;
     if (holder === null && !inModal) {
       if (sought.asked) return;
-      const summary = live.panels.panels.find((candidate) => candidate.id === panel && candidate.state !== 'removed');
-      const closed = live.panels.closedPanels.some((candidate) => candidate.id === panel);
-      if (summary === undefined && !closed) {
-        setGone(sought.key);
-        setSought(null);
-        return;
-      }
+      const refused = () => setSought((current) => (current?.number === sought.number ? null : current));
+      // Before the call: one that refuses at once is heard after this.
+      setSought({ ...sought, asked: true });
       if (summary !== undefined && forModal(summary)) askModal(space, panel);
       // Into the focused tile, as the palette does; a read-only layout takes nothing.
       else if (live.readOnly) {
         setSought(null);
         return;
-      } else if (closed) reopenPanel(space, panel, focusedTile !== null && layoutTiles(live.shown.root).has(focusedTile) ? focusedTile : null);
-      else showPanel(space, panel, null);
-      setSought({ ...sought, asked: true });
+      } else if (closed) reopenPanel(space, panel, focusedTile !== null && layoutTiles(live.shown.root).has(focusedTile) ? focusedTile : null, refused);
+      else showPanel(space, panel, null, refused);
       return;
     }
     if (holder !== null && !sought.shown) showPanel(space, panel, holder);
