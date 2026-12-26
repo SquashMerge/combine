@@ -4,7 +4,7 @@
 //! No Tauri here: the call that sets the badge is passed in from `commands/hosts.rs`.
 
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use combine_protocol::{AgentState, ItemStatus};
 
@@ -12,6 +12,9 @@ use super::model::{ConnectionState, HostView, HostsSnapshot};
 
 /// The shortest time between two sets of the badge (a starting value).
 pub const DOCK_INTERVAL_MS: u64 = 250;
+/// How often the times of postponed items are looked at, however far away the next one is: the
+/// wait's clock stands still while the Mac sleeps, and the wall clock can be set.
+pub const DOCK_LOOK_MS: u64 = 10_000;
 
 /// The hosts whose state is current: connected, with a terminal list of this connection.
 fn live_hosts(snapshot: &HostsSnapshot) -> impl Iterator<Item = &HostView> {
@@ -19,21 +22,49 @@ fn live_hosts(snapshot: &HostsSnapshot) -> impl Iterator<Item = &HostView> {
     snapshot.hosts.iter().filter(live)
 }
 
-/// What the badge shows: what needs the user. Blocked agents, tracker items that wait for them
-/// and questions agents asked about a panel, each a thing of its own.
-pub fn badge_count(snapshot: &HostsSnapshot) -> u32 {
-    blocked_count(snapshot)
-        .saturating_add(waiting_count(snapshot))
-        .saturating_add(question_count(snapshot))
+/// What the badge shows, as far as a snapshot can tell: it also depends on the time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Wanted {
+    /// What needs the user at any time.
+    now: u32,
+    /// Of each postponed item that waits for the user, the Unix time in ms from which it counts.
+    later: Vec<u64>,
 }
 
-/// Tracker items that wait for the user, over the same hosts as [`blocked_count`].
-fn waiting_count(snapshot: &HostsSnapshot) -> u32 {
+impl Wanted {
+    /// The count at this wall-clock time.
+    pub fn count(&self, wall_ms: u64) -> u32 {
+        let due = self.later.iter().filter(|until| **until <= wall_ms).count();
+        self.now
+            .saturating_add(u32::try_from(due).unwrap_or(u32::MAX))
+    }
+
+    /// How long until the count should be looked at again.
+    fn look_in(&self, wall_ms: u64) -> Option<u64> {
+        let next = self.later.iter().filter(|until| **until > wall_ms).min();
+        let wait = next.map_or(DOCK_LOOK_MS, |until| (until - wall_ms).min(DOCK_LOOK_MS));
+        (!self.later.is_empty()).then_some(wait)
+    }
+}
+
+/// What the badge shows: what needs the user. Blocked agents, tracker items that wait for them
+/// and aren't postponed, and questions agents asked about a panel, each a thing of its own.
+pub fn badge_count(snapshot: &HostsSnapshot) -> Wanted {
+    let mut wanted = Wanted {
+        now: blocked_count(snapshot).saturating_add(question_count(snapshot)),
+        later: Vec::new(),
+    };
+    // Over the same hosts as [`blocked_count`].
     let waiting = live_hosts(snapshot)
         .flat_map(|host| &host.tracker)
-        .filter(|item| item.status == ItemStatus::WaitingOnOperator)
-        .count();
-    u32::try_from(waiting).unwrap_or(u32::MAX)
+        .filter(|item| item.status == ItemStatus::WaitingOnOperator);
+    for item in waiting {
+        match item.postponed_until_ms {
+            Some(until) => wanted.later.push(until),
+            None => wanted.now = wanted.now.saturating_add(1),
+        }
+    }
+    wanted
 }
 
 fn question_count(snapshot: &HostsSnapshot) -> u32 {
@@ -75,20 +106,25 @@ pub enum DockStep {
 #[derive(Debug, Default)]
 pub struct DockBadge {
     shown: u32,
-    wanted: u32,
+    wanted: Wanted,
     last_set_ms: Option<u64>,
 }
 
 impl DockBadge {
     /// Records the latest count.
-    pub fn want(&mut self, count: u32) {
-        self.wanted = count;
+    pub fn want(&mut self, wanted: Wanted) {
+        self.wanted = wanted;
     }
 
-    /// Decides what to do at `now_ms`, a clock that only moves forward.
-    pub fn step(&mut self, now_ms: u64) -> DockStep {
-        if self.wanted == self.shown {
-            return DockStep::Idle;
+    /// Decides what to do at `now_ms`, a clock that only moves forward, when the wall clock
+    /// reads `wall_ms`. After a `Set` it is asked again.
+    pub fn step(&mut self, now_ms: u64, wall_ms: u64) -> DockStep {
+        let count = self.wanted.count(wall_ms);
+        if count == self.shown {
+            return match self.wanted.look_in(wall_ms) {
+                Some(wait) => DockStep::WaitUntil(now_ms.saturating_add(wait)),
+                None => DockStep::Idle,
+            };
         }
         if let Some(last) = self.last_set_ms {
             let due = last.saturating_add(DOCK_INTERVAL_MS);
@@ -96,19 +132,25 @@ impl DockBadge {
                 return DockStep::WaitUntil(due);
             }
         }
-        self.shown = self.wanted;
+        self.shown = count;
         self.last_set_ms = Some(now_ms);
         DockStep::Set((self.shown > 0).then_some(i64::from(self.shown)))
     }
 }
 
-/// The dock thread: takes counts from `counts` and calls `set` at most once per
-/// [`DOCK_INTERVAL_MS`], always ending on the latest count. `set` returns `false` when the badge
+/// The dock thread: takes what is wanted from `counts` and calls `set` at most once per
+/// [`DOCK_INTERVAL_MS`], always ending on the count of the time it is then. `set` returns `false` when the badge
 /// can no longer be set (the app's main thread is gone); the loop then stops. It also stops when
 /// every sender is dropped.
-pub fn run_dock(counts: &mpsc::Receiver<u32>, mut set: impl FnMut(Option<i64>) -> bool) {
+pub fn run_dock(counts: &mpsc::Receiver<Wanted>, mut set: impl FnMut(Option<i64>) -> bool) {
     let start = Instant::now();
     let now_ms = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let wall_ms = || {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        since.map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+    };
     let mut badge = DockBadge::default();
     let mut wait_until: Option<u64> = None;
     loop {
@@ -124,12 +166,12 @@ pub fn run_dock(counts: &mpsc::Receiver<u32>, mut set: impl FnMut(Option<i64>) -
         while let Ok(count) = counts.try_recv() {
             badge.want(count);
         }
-        wait_until = match badge.step(now_ms()) {
+        wait_until = match badge.step(now_ms(), wall_ms()) {
             DockStep::Set(count) => {
                 if !set(count) {
                     return;
                 }
-                None
+                Some(now_ms())
             }
             DockStep::WaitUntil(at) => Some(at),
             DockStep::Idle => None,
@@ -223,6 +265,7 @@ mod tests {
             checked_ms: 1,
             status_ms: 1,
             done_by: None,
+            postponed_until_ms: None,
             start: None,
         }
     }
@@ -309,9 +352,8 @@ mod tests {
                 &[WaitingOnOperator],
             ),
         ]);
-        assert_eq!(waiting_count(&snapshot), 3);
         assert_eq!(blocked_count(&snapshot), 1, "an item is no blocked agent");
-        assert_eq!(badge_count(&snapshot), 4);
+        assert_eq!(badge_count(&snapshot).count(0), 4);
     }
 
     #[test]
@@ -327,47 +369,47 @@ mod tests {
             asked(host("b", HOST_B, ConnectionState::Connecting, true, &[]), 5),
             asked(host("c", HOST_B, connected, false, &[]), 7),
         ]);
-        assert_eq!(badge_count(&snapshot), 2);
+        assert_eq!(badge_count(&snapshot).count(0), 2);
     }
 
     #[test]
     fn zero_removes_the_badge() {
         let mut badge = DockBadge::default();
-        badge.want(2);
-        assert_eq!(badge.step(0), DockStep::Set(Some(2)));
-        badge.want(0);
-        assert_eq!(badge.step(250), DockStep::Set(None));
-        assert_eq!(badge.step(251), DockStep::Idle);
+        badge.want(just(2));
+        assert_eq!(badge.step(0, 0), DockStep::Set(Some(2)));
+        badge.want(just(0));
+        assert_eq!(badge.step(250, 0), DockStep::Set(None));
+        assert_eq!(badge.step(251, 0), DockStep::Idle);
     }
 
     #[test]
     fn updates_at_most_once_per_250_ms_and_end_on_the_latest() {
         let mut badge = DockBadge::default();
-        badge.want(1);
-        assert_eq!(badge.step(1_000), DockStep::Set(Some(1)));
-        badge.want(2);
-        assert_eq!(badge.step(1_100), DockStep::WaitUntil(1_250));
-        badge.want(5);
-        assert_eq!(badge.step(1_249), DockStep::WaitUntil(1_250));
-        assert_eq!(badge.step(1_250), DockStep::Set(Some(5)));
-        badge.want(5);
-        assert_eq!(badge.step(1_251), DockStep::Idle);
-        badge.want(6);
-        assert_eq!(badge.step(1_300), DockStep::WaitUntil(1_500));
+        badge.want(just(1));
+        assert_eq!(badge.step(1_000, 0), DockStep::Set(Some(1)));
+        badge.want(just(2));
+        assert_eq!(badge.step(1_100, 0), DockStep::WaitUntil(1_250));
+        badge.want(just(5));
+        assert_eq!(badge.step(1_249, 0), DockStep::WaitUntil(1_250));
+        assert_eq!(badge.step(1_250, 0), DockStep::Set(Some(5)));
+        badge.want(just(5));
+        assert_eq!(badge.step(1_251, 0), DockStep::Idle);
+        badge.want(just(6));
+        assert_eq!(badge.step(1_300, 0), DockStep::WaitUntil(1_500));
     }
 
     #[test]
     fn a_first_count_of_zero_sets_nothing() {
         let mut badge = DockBadge::default();
-        badge.want(0);
-        assert_eq!(badge.step(0), DockStep::Idle);
+        badge.want(just(0));
+        assert_eq!(badge.step(0, 0), DockStep::Idle);
     }
 
     /// Each set the loop made, with the time it happened.
     type Calls = std::sync::Arc<std::sync::Mutex<Vec<(Instant, Option<i64>)>>>;
 
     /// Runs the dock loop on its own thread, recording each set with the time it happened.
-    fn spawn_dock(answer: bool) -> (mpsc::Sender<u32>, std::thread::JoinHandle<()>, Calls) {
+    fn spawn_dock(answer: bool) -> (mpsc::Sender<Wanted>, std::thread::JoinHandle<()>, Calls) {
         let (tx, rx) = mpsc::channel();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = std::sync::Arc::clone(&calls);
@@ -383,13 +425,13 @@ mod tests {
     #[test]
     fn the_loop_sets_at_once_then_ends_on_the_latest_after_the_interval() {
         let (tx, handle, calls) = spawn_dock(true);
-        tx.send(1).expect("send");
+        tx.send(just(1)).expect("send");
         let deadline = Instant::now() + Duration::from_secs(5);
         while calls.lock().expect("calls").is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        tx.send(2).expect("send");
-        tx.send(3).expect("send");
+        tx.send(just(2)).expect("send");
+        tx.send(just(3)).expect("send");
         wait_for_calls(&calls, 2);
         drop(tx);
         handle
@@ -416,7 +458,7 @@ mod tests {
     #[test]
     fn the_loop_stops_once_the_badge_can_no_longer_be_set() {
         let (tx, handle, calls) = spawn_dock(false);
-        tx.send(1).expect("send");
+        tx.send(just(1)).expect("send");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !handle.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -428,5 +470,76 @@ mod tests {
         assert_eq!(calls.lock().expect("calls").len(), 1);
         drop(tx);
         handle.join().expect("the loop thread didn't panic");
+    }
+
+    fn just(now: u32) -> Wanted {
+        Wanted {
+            now,
+            later: Vec::new(),
+        }
+    }
+
+    fn postponed(until: u64) -> TrackerItemView {
+        TrackerItemView {
+            postponed_until_ms: Some(until),
+            ..item(ItemStatus::WaitingOnOperator)
+        }
+    }
+
+    #[test]
+    fn a_postponed_item_counts_from_its_time() {
+        let mut host = host("a", HOST_A, ConnectionState::Connected, true, &[B]);
+        host.tracker = vec![
+            item(ItemStatus::WaitingOnOperator),
+            postponed(5_000),
+            postponed(90_000),
+            TrackerItemView {
+                status: ItemStatus::Todo,
+                ..postponed(1)
+            },
+        ];
+        let wanted = badge_count(&snapshot(vec![host]));
+        let counts = [0, 4_999, 5_000, 90_000].map(|wall| wanted.count(wall));
+        assert_eq!(counts, [2, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_times_are_looked_at_when_due_and_every_so_often() {
+        let mut badge = DockBadge::default();
+        let wanted = Wanted {
+            now: 0,
+            later: vec![3_600_000, 4_000],
+        };
+        badge.want(wanted);
+        // Nothing to show yet: it wakes when the first is due.
+        assert_eq!(badge.step(0, 1_000), DockStep::WaitUntil(3_000));
+        assert_eq!(badge.step(3_000, 4_000), DockStep::Set(Some(1)));
+        // The next is far off, and the Mac may sleep.
+        let look = DockStep::WaitUntil(3_001 + DOCK_LOOK_MS);
+        assert_eq!(badge.step(3_001, 4_001), look);
+        // The wall clock ran on while the wait's clock stood still.
+        assert_eq!(badge.step(4_000, 3_700_000), DockStep::Set(Some(2)));
+        // Both are due, and a clock set back takes them out again.
+        let look = DockStep::WaitUntil(4_001 + DOCK_LOOK_MS);
+        assert_eq!(badge.step(4_001, 3_700_000), look);
+        assert_eq!(badge.step(15_000, 2_000), DockStep::Set(None));
+    }
+
+    #[test]
+    fn the_thread_sets_the_badge_when_an_item_comes_due() {
+        let (send, counts) = mpsc::channel();
+        let (set, badges) = mpsc::channel();
+        let thread = std::thread::spawn(move || run_dock(&counts, |count| set.send(count).is_ok()));
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = u64::try_from(since.map_or(0, |since| since.as_millis())).unwrap_or(0);
+        let soon = Wanted {
+            now: 1,
+            later: vec![now + 400],
+        };
+        assert!(send.send(soon).is_ok());
+        let next = || badges.recv_timeout(Duration::from_secs(20)).ok().flatten();
+        assert_eq!((next(), next()), (Some(1), Some(2)));
+        drop(send);
+        assert!(thread.join().is_ok());
     }
 }

@@ -37,6 +37,10 @@ pub struct TrackerItem {
     /// Who finished it, set for the status `done`.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub done_by: Option<ItemDoneBy>,
+    /// Until when the user has put it off. A time that has passed stays here: the client decides
+    /// by its own clock what is due.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub postponed_until_ms: Option<u64>,
     /// The Start the user pressed, as the thread that carries it.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub start: Option<PanelThread>,
@@ -127,12 +131,21 @@ pub enum ItemAction {
     /// Tells the owner, whose terminal the user saw as `terminal`, to start the item.
     Start {
         terminal: TermId,
+        /// The item's `postponed_until_ms` as the user saw it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        postponed_until_ms: Option<u64>,
     },
     /// Withdraws a Start that still waits.
     DropStart,
     Done,
     /// Gives a done item the status it had before.
     Reopen,
+    /// Puts an open item off until then, and withdraws a Start that waits.
+    Postpone {
+        until_ms: u64,
+    },
+    /// Ends that at once.
+    BringBack,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +155,8 @@ enum ActionTag {
     DropStart,
     Done,
     Reopen,
+    Postpone,
+    BringBack,
 }
 
 // Flat, as the thread actions are: serde's decoder for a tagged enum keeps the whole object in a
@@ -151,6 +166,17 @@ struct FlatAction {
     #[serde(rename = "type")]
     tag: ActionTag,
     terminal: Option<TermId>,
+    until_ms: Option<u64>,
+    postponed_until_ms: Option<u64>,
+}
+
+/// The last millisecond a JavaScript date holds, so a client can show every time it is sent.
+pub const MAX_TIME_MS: u64 = 8_640_000_000_000_000;
+
+fn shown(time_ms: u64) -> Result<u64, &'static str> {
+    (time_ms <= MAX_TIME_MS)
+        .then_some(time_ms)
+        .ok_or("the time is out of range")
 }
 
 impl TryFrom<FlatAction> for ItemAction {
@@ -160,10 +186,15 @@ impl TryFrom<FlatAction> for ItemAction {
         Ok(match flat.tag {
             ActionTag::Start => ItemAction::Start {
                 terminal: flat.terminal.ok_or("missing field `terminal`")?,
+                postponed_until_ms: flat.postponed_until_ms.map(shown).transpose()?,
             },
             ActionTag::DropStart => ItemAction::DropStart,
             ActionTag::Done => ItemAction::Done,
             ActionTag::Reopen => ItemAction::Reopen,
+            ActionTag::Postpone => ItemAction::Postpone {
+                until_ms: shown(flat.until_ms.ok_or("missing field `until_ms`")?)?,
+            },
+            ActionTag::BringBack => ItemAction::BringBack,
         })
     }
 }

@@ -188,6 +188,7 @@ impl Tracker {
             written_ms: call.now_ms,
             checked_ms: call.now_ms,
             status_ms: call.now_ms,
+            postponed_until_ms: None,
             done: None,
         };
         let mut items = self.items.clone();
@@ -306,6 +307,34 @@ impl Tracker {
         Ok(self.items[at].clone())
     }
 
+    /// The user puts an open item off. Its status, age and place stay.
+    pub fn postpone(
+        &mut self,
+        id: u64,
+        until_ms: u64,
+        now_ms: u64,
+    ) -> Result<TrackerItem, TrackerRefusal> {
+        self.expire(now_ms);
+        let at = self.find(id)?;
+        if self.items[at].status == ItemStatus::Done {
+            return Err(TrackerRefusal::ItemDone(id));
+        }
+        let mut items = self.items.clone();
+        items[at].postponed_until_ms = Some(until_ms);
+        self.replace(items);
+        Ok(self.items[at].clone())
+    }
+
+    /// Ends a postponement. An item without one is answered as it is.
+    pub fn bring_back(&mut self, id: u64, now_ms: u64) -> Result<TrackerItem, TrackerRefusal> {
+        self.expire(now_ms);
+        let at = self.find(id)?;
+        let mut items = self.items.clone();
+        items[at].postponed_until_ms = None;
+        self.replace(items);
+        Ok(self.items[at].clone())
+    }
+
     fn find(&self, id: u64) -> Result<usize, TrackerRefusal> {
         self.items
             .iter()
@@ -390,6 +419,9 @@ fn set_status(item: &mut TrackerItem, status: ItemStatus, by: DoneBy, now_ms: u6
     });
     item.status = status;
     item.status_ms = now_ms;
+    if status == ItemStatus::Done {
+        item.postponed_until_ms = None;
+    }
 }
 
 /// Drops the done items past their time, and the oldest past their number. `kept` is the item a

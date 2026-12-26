@@ -63,10 +63,12 @@ export type SubscriptionTarget = TermId | { session: string };
 
 /** What the user does to a tracker item. Start names the terminal the row showed as its agent's. */
 export type ItemAction =
-  | { type: 'start'; terminal: TermId }
+  | { type: 'start'; terminal: TermId; postponed_until_ms?: number }
   | { type: 'drop_start' }
   | { type: 'done' }
-  | { type: 'reopen' };
+  | { type: 'reopen' }
+  | { type: 'postpone'; until_ms: number }
+  | { type: 'bring_back' };
 
 export type TerminalActionEvent =
   | { kind: 'ended'; hostId: string; request: DecimalU64; space: string; terminal: TermId }

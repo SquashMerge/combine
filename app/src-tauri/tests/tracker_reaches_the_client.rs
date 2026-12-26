@@ -313,6 +313,7 @@ fn a_stale_action_isnt_sent() {
     let old = rig.session();
     let start = ItemAction::Start {
         terminal: rig.daemon.term.clone(),
+        postponed_until_ms: None,
     };
     let actions = [start, ItemAction::Done];
 
@@ -366,6 +367,7 @@ fn start_and_drop_request_reach_the_agent_and_come_back() {
     let term = rig.daemon.term.clone();
     let start = || ItemAction::Start {
         terminal: term.clone(),
+        postponed_until_ms: None,
     };
     let act = |item: u64, action: ItemAction| {
         let request = rig.act(item, action, &rig.session()).expect("sent");
@@ -414,6 +416,7 @@ fn start_and_drop_request_reach_the_agent_and_come_back() {
     // The refusals are sentences for the row.
     let other = ItemAction::Start {
         terminal: TermId("another".to_string()),
+        postponed_until_ms: None,
     };
     refused(item, other, "The item's agent has changed");
     let first = rig.host().tracker[0].id.0;

@@ -32,6 +32,14 @@ pub struct TrackerItem {
     pub checked_ms: u64,
     /// Since when it has its status.
     pub status_ms: u64,
+    /// Until when the user has put an open item off, as the client gave it. The daemon never acts
+    /// on the time.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shown_time"
+    )]
+    pub postponed_until_ms: Option<u64>,
     /// Set exactly while the status is `Done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<ItemDone>,
@@ -69,4 +77,10 @@ pub enum DoneBy {
 #[serde(rename_all = "snake_case")]
 pub enum ItemLink {
     Url(String),
+}
+
+/// A stored time no client's date can hold is dropped, so it never hides the item.
+fn shown_time<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<u64>, D::Error> {
+    let time = <Option<u64> as serde::Deserialize>::deserialize(from)?;
+    Ok(time.filter(|time| *time <= combine_protocol::MAX_TIME_MS))
 }

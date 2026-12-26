@@ -155,7 +155,7 @@ fn a_question_reaches_the_snapshot_and_the_dock_until_the_host_drops() {
         (question.title.as_deref(), question.text.as_str()),
         (Some("Plan"), "Which?")
     );
-    assert_eq!(badge_count(&snapshot), 1);
+    assert_eq!(badge_count(&snapshot).count(0), 1);
 
     // A dropped host keeps what it said, and counts for nothing.
     daemon.stop();
@@ -164,7 +164,7 @@ fn a_question_reaches_the_snapshot_and_the_dock_until_the_host_drops() {
     });
     let snapshot = service.snapshot();
     assert_eq!(snapshot.hosts[0].questions_total, 1);
-    assert_eq!(badge_count(&snapshot), 0);
+    assert_eq!(badge_count(&snapshot).count(0), 0);
 
     service.stop();
 }

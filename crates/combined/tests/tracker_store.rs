@@ -30,6 +30,7 @@ fn item(id: u64) -> TrackerItem {
         written_ms: 1,
         checked_ms: 1,
         status_ms: 1,
+        postponed_until_ms: None,
         done: None,
     }
 }
@@ -105,6 +106,20 @@ fn a_bad_file_doesnt_stop_the_daemon() {
     assert_eq!(log.iter().count(), 2);
     assert_eq!(fs::read(&target).unwrap(), good);
     assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+}
+
+#[test]
+fn a_time_no_date_holds_is_dropped_and_the_item_kept() {
+    let scratch = ShortTempDir::new();
+    let (_data, path) = data_dir(&scratch);
+    let postponed = |until_ms| TrackerItem {
+        postponed_until_ms: Some(until_ms),
+        ..item(1)
+    };
+    fs::write(&path, encode_items(&[postponed(8_640_000_000_000_001)])).unwrap();
+    assert_eq!(load(&path), (vec![item(1)], Vec::new()));
+    fs::write(&path, encode_items(&[postponed(8_640_000_000_000_000)])).unwrap();
+    assert_eq!(load(&path).0, [postponed(8_640_000_000_000_000)]);
 }
 
 #[test]

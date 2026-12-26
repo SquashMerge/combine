@@ -6,17 +6,22 @@
 import type { HostView, ItemStatus, Question, SpaceView, TerminalSummary, TrackerItem } from './hosts';
 import { type HostId, type TermId, compareDecimalU64 } from './ids';
 import { type RequestView, appName, isUnfinished, requestView } from './panelThreads';
+import { isPostponed, untilText } from './postpone';
 import { agoText } from './records';
 import { type SpaceKey, folderName } from './space';
 import { type ActionSession, actionSessionOf } from './terminalActions';
 import { openableUrl } from './urls';
 
+/** A group of the list: a status, or what the user has put off until later. */
+export type GroupKey = ItemStatus | 'postponed';
+
 /** The groups in the order they show. */
-const GROUPS: readonly { status: ItemStatus; label: string }[] = [
+const GROUPS: readonly { status: GroupKey; label: string }[] = [
   { status: 'waiting_on_operator', label: 'Waiting for you' },
   { status: 'todo', label: 'To do' },
   { status: 'in_progress', label: 'In progress' },
   { status: 'blocked', label: 'Blocked' },
+  { status: 'postponed', label: 'Postponed' },
   { status: 'done', label: 'Done' },
 ];
 
@@ -53,6 +58,8 @@ export interface TrackerRow {
   links: ItemLinkView[];
   /** `Done by you` and the like, on a done item. */
   doneBy: string | null;
+  /** `until Mon 9:00`, on an item that is put off now. */
+  until: string | null;
   /** The Start button, on a to-do that wasn't started; `off` is why it can't be pressed. */
   start: { off: string | null } | null;
   /** Takes the Start button's place once it was pressed. */
@@ -78,7 +85,7 @@ export const itemRows = (rows: readonly TrackerEntry[]): TrackerRow[] =>
   rows.filter((entry): entry is TrackerRow => !isQuestion(entry));
 
 export interface TrackerGroup {
-  status: ItemStatus;
+  status: GroupKey;
   label: string;
   /** Can be more than the rows, as a host sends only so many questions, or fewer, offline. */
   count: number;
@@ -224,7 +231,10 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
   const session = actionsOff === null ? live : null;
   const agent = ownerView(listed, item);
   const off = startOff(actionsOff, agent, appName(item.owner));
-  const started = startedView(host, listed, item, off, actionsOff, nowMs, idleSince);
+  const postponed = isPostponed(item, nowMs);
+  const view = startedView(host, listed, item, off, actionsOff, nowMs, idleSince);
+  // The daemon keeps a postponed item's Start only once it was typed: it is told, not sent again.
+  const started = view === null || !postponed ? view : { ...view, buttons: view.buttons.filter(({ action }) => action === 'drop_start') };
   const space = listed.spaces.get(item.space)?.name ?? folderName(item.space);
   const age = agoText(item.checkedMs, nowMs);
   return {
@@ -239,7 +249,8 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
     place: placeOf(listed, hostId, item, offline),
     links: item.links.flatMap(({ url }) => linkView(url) ?? []),
     doneBy: doneByText(item),
-    start: item.status === 'todo' && started === null ? { off } : null,
+    until: postponed ? untilText(item.postponedUntilMs!, nowMs) : null,
+    start: item.status === 'todo' && started === null && !postponed ? { off } : null,
     started,
   };
 }
@@ -265,7 +276,8 @@ function questionRow(host: HostView, listed: Listed, hostId: HostId, question: Q
 }
 
 const sinceMs = (entry: TrackerEntry): number => (isQuestion(entry) ? entry.question.askedMs : entry.item.statusMs);
-const groupOf = (entry: TrackerEntry): ItemStatus => (isQuestion(entry) ? 'waiting_on_operator' : entry.item.status);
+const groupOf = (entry: TrackerEntry): GroupKey =>
+  isQuestion(entry) ? 'waiting_on_operator' : entry.until === null ? entry.item.status : 'postponed';
 
 /**
  * Every host's items in their groups, with the questions among those waiting for the user. In a group the one that has had its status longest comes

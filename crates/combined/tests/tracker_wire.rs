@@ -13,7 +13,7 @@ use std::time::Duration;
 use combine_protocol::{
     read_message, write_message, ActOnItem, ClientMessage, DaemonMessage, ErrorCode, ItemAction,
     ItemDoneBy, ItemOwner, ItemStatus, OwnerPresence, RequestId, TermId, TrackerItem, WatchLayout,
-    WatchTerminals,
+    WatchTerminals, MAX_TIME_MS,
 };
 use combined::adapters::fs::tracker_store::FsTrackerStore;
 use combined::core::{
@@ -464,4 +464,84 @@ fn items_outlive_their_agent() {
     window.presence(id, Some(OwnerPresence::Gone));
     assert_eq!(update(&server, id, titled("Still here")).unwrap().id, id);
     window.shows(&["Still here"]);
+}
+
+#[test]
+fn an_item_is_postponed() {
+    let mut server = start();
+    let (first, second) = (add(&server, "First"), add(&server, "Second"));
+    let mut window = Window::open(&server.socket);
+    window.shows(&["First", "Second"]);
+    let before = window.items.clone().unwrap();
+    let until = |window: &mut Window, id: u64, wanted: Option<u64>| {
+        let list = window.wait(|items| {
+            let mut known = items.iter();
+            known.any(|item| item.id == id && item.postponed_until_ms == wanted)
+        });
+        list
+    };
+    let postpone = |until_ms| ItemAction::Postpone { until_ms };
+
+    // A past time is stored too: what is due is the client's to say.
+    assert_eq!(window.act(first, postpone(1)), Ok(first));
+    until(&mut window, first, Some(1));
+    assert_eq!(window.act(first, postpone(MAX_TIME_MS)), Ok(first));
+    let list = until(&mut window, first, Some(MAX_TIME_MS));
+    let mut wanted = before.clone();
+    wanted[0].postponed_until_ms = Some(MAX_TIME_MS);
+    assert_eq!(list, wanted, "nothing else of it changes, nor its place");
+
+    // Its agent may change it, and it stays put off.
+    update(&server, first, titled("First, again")).unwrap();
+    window.shows(&["First, again", "Second"]);
+    until(&mut window, first, Some(MAX_TIME_MS));
+
+    server.restart();
+    let mut window = Window::open(&server.socket);
+    until(&mut window, first, Some(MAX_TIME_MS));
+    assert_eq!(window.act(first, ItemAction::BringBack), Ok(first));
+    until(&mut window, first, None);
+    assert_eq!(window.act(first, ItemAction::BringBack), Ok(first));
+
+    // Finishing it, by either, ends the postponement, and reopening doesn't bring it back.
+    let done = ItemFields {
+        status: Some(model::ItemStatus::Done),
+        ..ItemFields::default()
+    };
+    for (id, by_agent) in [(first, true), (second, false)] {
+        window.act(id, postpone(MAX_TIME_MS)).unwrap();
+        if by_agent {
+            update(&server, id, done.clone()).unwrap();
+        } else {
+            window.act(id, ItemAction::Done).unwrap();
+        }
+        let finished = window.wait(|items| {
+            let mut known = items.iter();
+            known.any(|item| item.id == id && item.done_by.is_some())
+        });
+        let item = finished.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(item.postponed_until_ms, None);
+        assert_eq!(
+            window.act(id, postpone(MAX_TIME_MS)),
+            Err((
+                ErrorCode::InvalidRequest,
+                "That item is done already".into()
+            ))
+        );
+        window.act(id, ItemAction::Reopen).unwrap();
+        window.wait(|items| {
+            let mut known = items.iter();
+            known.any(|item| {
+                item.id == id && item.done_by.is_none() && item.postponed_until_ms.is_none()
+            })
+        });
+    }
+
+    let gone = Err((
+        ErrorCode::InvalidRequest,
+        "That item isn't on the list any more".into(),
+    ));
+    remove(&server, second).unwrap();
+    assert_eq!(window.act(second, postpone(2)), gone);
+    assert_eq!(window.act(second, ItemAction::BringBack), gone);
 }

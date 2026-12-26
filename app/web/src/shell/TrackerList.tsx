@@ -5,17 +5,17 @@
  */
 import { type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
-import type { ItemStatus } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
+import { POSTPONE_CHOICES, fieldRange, isPostponed, typedUntil } from '../model/postpone';
 import type { ItemAction } from '../model/terminalActions';
-import { type QuestionRow, type TrackerRow, type TrackerView, isQuestion, itemRows } from '../model/tracker';
+import { type GroupKey, type QuestionRow, type TrackerRow, type TrackerView, isQuestion, itemRows } from '../model/tracker';
 import { TrackerDetail } from '../panels/TrackerDetail';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { type Places, type SectionBefore, hold, placeIn, placesOf, release, reveal, rowRead } from './trackerHold';
 
 /** The groups the rail shows open until the user folds them. */
-const OPEN_IN_RAIL: ReadonlySet<ItemStatus> = new Set<ItemStatus>(['waiting_on_operator', 'todo']);
+const OPEN_IN_RAIL: ReadonlySet<GroupKey> = new Set<GroupKey>(['waiting_on_operator', 'todo']);
 
 type ActionName = ItemAction['type'];
 
@@ -24,8 +24,8 @@ interface Press {
   statusMs: number;
   out: boolean;
   error: string | null;
-  /** How the item's Start stood when it was pressed: once that changes, its error is old. */
-  start?: string;
+  /** How the item's Start or its postponement stood when it was pressed: once that changes, the error is old. */
+  stood?: string;
 }
 
 export interface TrackerListProps {
@@ -40,10 +40,11 @@ export interface TrackerListProps {
   /** The key of a question pressed whose panel turned out to be gone. */
   goneQuestion?: string | null | undefined;
   /** The groups shown open until the user folds them; the rail's without it. */
-  openAtFirst?: ReadonlySet<ItemStatus>;
+  openAtFirst?: ReadonlySet<GroupKey>;
   /** The groups the user has opened or closed. */
-  folds: ReadonlyMap<ItemStatus, boolean>;
-  onFold: (status: ItemStatus, open: boolean) => void;
+  folds: ReadonlyMap<GroupKey, boolean>;
+  onFold: (status: GroupKey, open: boolean) => void;
+  now?: (() => number) | undefined;
   /** What scrolls the list. */
   scroller: RefObject<HTMLElement | null>;
   /** What holds the list, when it takes its height from it. */
@@ -97,20 +98,37 @@ interface Newest {
   page: number;
 }
 
+const canPostpone = ({ actionsOff, item, until }: TrackerRow): boolean =>
+  actionsOff === null && item.status !== 'done' && until === null;
+
+const stoodOf = ({ item }: TrackerRow): string => JSON.stringify([item.start, item.postponedUntilMs]);
+
+/** Whether the item is where the press that takes its row to another group sends it. */
+const arrived = (item: TrackerRow['item'], action: ItemAction, nowMs: number): boolean => {
+  if (action.type === 'done') return item.status === 'done';
+  if (action.type === 'reopen') return item.status !== 'done';
+  // By the time itself: one only seconds ahead may be due again before the list comes.
+  if (action.type === 'postpone') return item.postponedUntilMs === action.until_ms;
+  return !isPostponed(item, nowMs);
+};
+
 /** The same set or map if it holds nothing but `keys`. */
 const onlySet = (all: ReadonlySet<string>, keys: ReadonlySet<string>): ReadonlySet<string> =>
   [...all].every((key) => keys.has(key)) ? all : new Set([...all].filter((key) => keys.has(key)));
 const onlyMap = <T,>(all: ReadonlyMap<string, T>, keys: ReadonlySet<string>): ReadonlyMap<string, T> =>
   [...all.keys()].every((key) => keys.has(key)) ? all : new Map([...all].filter(([key]) => keys.has(key)));
 
-export function TrackerList({ view, all = view, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, openAtFirst = OPEN_IN_RAIL, folds, onFold, scroller, section, header }: TrackerListProps) {
+export function TrackerList({ view, all = view, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, openAtFirst = OPEN_IN_RAIL, now: clock = Date.now, folds, onFold, scroller, section, header }: TrackerListProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [presses, setPresses] = useState<ReadonlyMap<string, Press>>(new Map());
+  // The row whose times to postpone to are shown, and what is typed for one of its own.
+  const [choosing, setChoosing] = useState<{ key: string; typed: string; refused: string | null } | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const calls = useRef(0);
   const newestOf = useRef<ReadonlyMap<string, Newest>>(new Map());
   // What the user opened or pressed goes with its item: an ID may come again for another one.
-  const items = useMemo(() => new Map(all.groups.flatMap(({ rows }) => itemRows(rows).map((row) => [row.key, row.item] as const))), [all]);
+  const rowsByKey = useMemo(() => new Map(all.groups.flatMap(({ rows }) => itemRows(rows).map((row) => [row.key, row] as const))), [all]);
+  const items = useMemo(() => new Map([...rowsByKey].map(([key, row]) => [key, row.item] as const)), [rowsByKey]);
   const keys = useMemo(() => new Set(items.keys()), [items]);
   const [known, setKnown] = useState(keys);
   if (known !== keys) {
@@ -118,6 +136,9 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
     setOpen(onlySet(open, keys));
     setPresses(onlyMap(presses, keys));
   }
+  // Choices that no longer apply go for good: they mustn't come back with the host or the item's time.
+  const chosen = choosing === null ? undefined : rowsByKey.get(choosing.key);
+  if (choosing !== null && (chosen === undefined || !canPostpone(chosen))) setChoosing(null);
   const now = useRef({ items, presses });
   useLayoutEffect(() => {
     now.current = { items, presses };
@@ -135,10 +156,10 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
   const staying = useRef(false);
   // The item whose detail the user opened, until it is on the page.
   const opening = useRef<string | null>(null);
-  /** The Done or Reopen that is out: its row goes, and with `keyed` the focus moves on to the next one. */
-  const leaving = useRef<{ row: string; act: ActionName; keyed: boolean } | null>(null);
+  /** The press that is out and takes its row away: with `keyed` the focus moves on to the next one. */
+  const leaving = useRef<{ row: string; action: ItemAction; keyed: boolean } | null>(null);
 
-  const shownOpen = (status: ItemStatus): boolean => folds.get(status) ?? openAtFirst.has(status);
+  const shownOpen = (status: GroupKey): boolean => folds.get(status) ?? openAtFirst.has(status);
 
   /** The place not to move: where the focus is, or the pointer or what is over it, or else an open item in sight. */
   const wantedPlace = (): string | null => {
@@ -194,9 +215,9 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
     const at = focus.rows.indexOf(focus.row ?? '');
     // Only the user's own press goes on to the next row's button: a key meant for an item that an
     // agent has just closed must not act on another one.
-    const next = key === null || key.row !== focus.row || key.act !== focus.act ? undefined
+    const next = key === null || key.row !== focus.row || key.action.type !== focus.act ? undefined
       : [...focus.rows.slice(at + 1), ...focus.rows.slice(0, at).reverse()]
-          .map((place) => rows.find((row) => row.dataset['place'] === place)?.querySelector<HTMLElement>(`[data-act="${key.act}"]`))
+          .map((place) => rows.find((row) => row.dataset['place'] === place)?.querySelector<HTMLElement>(`[data-act="${key.action.type}"]`))
           .find((button) => button);
     (next ?? header.current)?.focus();
   };
@@ -213,7 +234,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
       taken.current = { at: performance.now(), ...position.current };
     }
     const item = sent === null ? undefined : items.get(sent.row);
-    if (sent !== null && (item === undefined || (item.status === 'done') === (sent.act === 'done'))) leaving.current = null;
+    if (sent !== null && (item === undefined || arrived(item, sent.action, clock()))) leaving.current = null;
     const own = growing.current;
     growing.current = null;
     const grows = own !== null && heightOf(element, own) !== before.growing;
@@ -305,14 +326,15 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
   const pressOf = (row: TrackerRow): Press | null => {
     const press = presses.get(row.key);
     if (press === undefined || press.statusMs !== row.item.statusMs) return null;
-    const old = press.start !== undefined && press.start !== JSON.stringify(row.item.start);
+    const old = press.stood !== undefined && press.stood !== stoodOf(row);
     return old && press.error !== null ? null : press;
   };
 
   const act = (row: TrackerRow, action: ItemAction, keyed: boolean): void => {
     if (row.session === null) return;
     growing.current = row.key;
-    leaving.current = action.type === 'done' || action.type === 'reopen' ? { row: row.key, act: action.type, keyed } : null;
+    const moves = action.type !== 'start' && action.type !== 'drop_start';
+    leaving.current = moves ? { row: row.key, action, keyed } : null;
     settle(row, { out: true, error: null });
     calls.current += 1;
     const call = calls.current;
@@ -337,7 +359,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
         settle(row, {
           out: false,
           error: cause instanceof Error ? cause.message : String(cause),
-          ...(action.type === 'start' || action.type === 'drop_start' ? { start: JSON.stringify(row.item.start) } : {}),
+          ...(action.type === 'done' || action.type === 'reopen' ? {} : { stood: stoodOf(row) }),
         });
       },
     );
@@ -383,6 +405,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
           count={count}
           open={shownOpen(status)}
           onToggle={() => {
+            setChoosing(null);
             growing.current = status;
             onFold(status, !shownOpen(status));
           }}
@@ -408,7 +431,16 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
                 if (row.place.kind === 'terminal') onShowTerminal(row.place.space, row.place.terminal);
                 else if (row.place.kind === 'space') onShowSpace(row.place.space);
               }}
-              onAct={(action, keyed) => act(row, action, keyed)}
+              onAct={(action, keyed) => {
+                setChoosing(null);
+                act(row, action, keyed);
+              }}
+              now={clock}
+              choosing={choosing?.key === row.key ? choosing : null}
+              onChoosing={(next) => {
+                growing.current = row.key;
+                setChoosing(next === null ? null : { key: row.key, ...next });
+              }}
               onOpenPage={(address) => openPage(row, address)}
               onBefore={beforeDetail}
               onDrawn={drawn}
@@ -421,7 +453,7 @@ export function TrackerList({ view, all = view, port, openUrlPort, onShowTermina
 }
 
 interface GroupProps {
-  status: ItemStatus;
+  status: GroupKey;
   label: string;
   count: number;
   open: boolean;
@@ -454,9 +486,18 @@ interface RowProps {
   onOpenPage: (address: string) => Promise<void>;
   onBefore: () => void;
   onDrawn: (place: string) => void;
+  now: () => number;
+  /** Set while the times to postpone to are shown. */
+  choosing: Choosing | null;
+  onChoosing: (next: Choosing | null) => void;
 }
 
-function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, onDrawn }: RowProps) {
+interface Choosing {
+  typed: string;
+  refused: string | null;
+}
+
+function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, onDrawn, now, choosing, onChoosing }: RowProps) {
   const { item, started, actionsOff, offline } = row;
   const id = useId();
   const busy = press?.out === true;
@@ -464,6 +505,10 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
   // The newest of what a link in the detail needs, behind a port that stays the same.
   const page = useRef(onOpenPage);
   page.current = onOpenPage;
+  const postponeButton = useRef<HTMLButtonElement>(null);
+  const shown = canPostpone(row) ? choosing : null;
+  // Only the press that opens the choices moves the focus to them, not a row drawn anew.
+  const pressed = useRef(false);
   const linkPort = useMemo<OpenUrlPort>(() => ({ openUrl: (url) => page.current(url) }), []);
   const key = row.key;
   const detailDrawn = useCallback(() => onDrawn(key), [key, onDrawn]);
@@ -480,8 +525,12 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
       onKeyDown={noRepeat}
       onClick={(event: MouseEvent) => {
         if (off !== null || busy) return;
+        if (name === 'postpone') return;
         if (name !== 'start') onAct({ type: name }, event.detail === 0);
-        else if (terminal !== undefined) onAct({ type: 'start', terminal }, event.detail === 0);
+        else if (terminal !== undefined) {
+          const seen = item.postponedUntilMs ?? undefined;
+          onAct({ type: 'start', terminal, ...(seen === undefined ? {} : { postponed_until_ms: seen }) }, event.detail === 0);
+        }
       }}
     >
       {label}
@@ -508,6 +557,9 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
         <button type="button" className="tracker-line" title={row.times} onClick={onShow}>{line}</button>
       )}
       {row.doneBy !== null && <p className="tracker-note">{row.doneBy}</p>}
+      {row.until !== null && (
+        <p className="tracker-note" title={new Date(item.postponedUntilMs!).toLocaleString()}>{row.until}</p>
+      )}
       {started !== null && (
         <p className="tracker-note" data-dimmed={started.disabled ? 'true' : undefined}>
           {started.spinner && <span className="request-spinner" aria-hidden="true" />}
@@ -524,9 +576,49 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
         <span className="tracker-actions">
           {row.start !== null && action('start', 'Start', row.start.off)}
           {started?.buttons.map((button) => action(button.action, button.label, actionsOff))}
+          {row.until !== null && action('bring_back', 'Bring back', actionsOff)}
+          {item.status !== 'done' && row.until === null && (
+            <button
+              ref={postponeButton}
+              type="button"
+              data-act="postpone"
+              aria-expanded={shown !== null}
+              aria-controls={shown === null ? undefined : `${id}-times`}
+              aria-disabled={actionsOff !== null || busy ? 'true' : undefined}
+              aria-label={actionsOff === null ? undefined : `Postpone: ${actionsOff}`}
+              title={actionsOff ?? undefined}
+              onKeyDown={noRepeat}
+              onClick={() => {
+                if (actionsOff !== null || busy) return;
+                pressed.current = shown === null;
+                onChoosing(shown === null ? { typed: '', refused: null } : null);
+              }}
+            >
+              Postpone
+            </button>
+          )}
           {item.status === 'done' ? action('reopen', 'Reopen', actionsOff) : action('done', 'Done', actionsOff)}
         </span>
       </div>
+      {shown !== null && (
+        <Times
+          id={`${id}-times`}
+          title={item.title}
+          pressed={pressed}
+          now={now}
+          choosing={shown}
+          onChoosing={onChoosing}
+          onClose={() => {
+            onChoosing(null);
+            postponeButton.current?.focus();
+          }}
+          onChoose={(until, keyed) => {
+            // The choices go: the focus stays in the row, to move on with it as after Done.
+            postponeButton.current?.focus();
+            onAct({ type: 'postpone', until_ms: until }, keyed);
+          }}
+        />
+      )}
       {press?.error != null && <p className="tracker-error" role="alert">{press.error}</p>}
       {open && (
         <div id={id}>
@@ -534,6 +626,79 @@ function Row({ row, open, press, onToggle, onShow, onAct, onOpenPage, onBefore, 
         </div>
       )}
     </li>
+  );
+}
+
+interface TimesProps {
+  id: string;
+  title: string;
+  pressed: RefObject<boolean>;
+  now: () => number;
+  choosing: Choosing;
+  onChoosing: (next: Choosing) => void;
+  onClose: () => void;
+  onChoose: (untilMs: number, keyed: boolean) => void;
+}
+
+/** The times a row can be postponed to, under its buttons: they move no other window over it. */
+function Times({ id, title, pressed, now, choosing, onChoosing, onClose, onChoose }: TimesProps) {
+  const first = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (pressed.current) first.current?.focus();
+    pressed.current = false;
+  }, [pressed]);
+  const own = (keyed: boolean) => {
+    const typed = typedUntil(choosing.typed, now());
+    if ('until' in typed) onChoose(typed.until, keyed);
+    else onChoosing({ ...choosing, refused: typed.refused });
+  };
+  return (
+    <div
+      id={id}
+      className="tracker-times"
+      role="group"
+      aria-label={`Postpone ${title}`}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }}
+    >
+      {POSTPONE_CHOICES.map(({ label, until }, index) => (
+        <button
+          key={label}
+          ref={index === 0 ? first : undefined}
+          type="button"
+          onKeyDown={noRepeat}
+          onClick={(event) => onChoose(until(now()), event.detail === 0)}
+        >
+          {label}
+        </button>
+      ))}
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          own(true);
+        }}
+      >
+        <input
+          type="datetime-local"
+          aria-label="Date and time"
+          {...fieldRange(now())}
+          value={choosing.typed}
+          // WebKit submits nothing for Enter in the AM/PM part: every part's Enter is taken here.
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            if (!event.repeat) own(true);
+          }}
+          onChange={(event) => onChoosing({ typed: event.target.value, refused: null })}
+        />
+        <button type="submit" onClick={(event) => { event.preventDefault(); own(event.detail === 0); }}>Set</button>
+      </form>
+      {choosing.refused !== null && <p className="tracker-error" role="alert">{choosing.refused}</p>}
+    </div>
   );
 }
 
