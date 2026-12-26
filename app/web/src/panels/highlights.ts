@@ -6,15 +6,15 @@ export function highlights(): HighlightRegistry | null {
   return typeof Highlight === 'undefined' || registry === undefined ? null : registry;
 }
 
-/** The names `panelComments.css` styles, under the find bar's, which have no priority below 0. */
-const NAMES = { comment: { name: 'combine-comment', priority: -2 }, picked: { name: 'combine-comment-picked', priority: -1 } };
+/** The names `panelComments.css` and `textChanges.css` style, under the find bar's, which have no priority below 0. */
+const NAMES = { added: { name: 'combine-added', priority: -3 }, comment: { name: 'combine-comment', priority: -2 }, picked: { name: 'combine-comment-picked', priority: -1 } };
 export type Tint = keyof typeof NAMES;
 
 /** Each panel's ranges: a name has one highlight in the window, and several panels are on screen. */
-const tinted: Record<Tint, Map<object, readonly Range[]>> = { comment: new Map(), picked: new Map() };
+const tinted: Record<Tint, Map<object, readonly AbstractRange[]>> = { added: new Map(), comment: new Map(), picked: new Map() };
 
 /** Tints these ranges for `owner`, in place of the ones it had. */
-export function tint(kind: Tint, owner: object, ranges: readonly Range[]): void {
+export function tint(kind: Tint, owner: object, ranges: readonly AbstractRange[]): void {
   const marks = highlights();
   const all = tinted[kind];
   if (ranges.length === 0 && !all.has(owner)) return;
@@ -26,7 +26,8 @@ export function tint(kind: Tint, owner: object, ranges: readonly Range[]): void 
     marks.delete(name);
     return;
   }
-  const mark = new Highlight(...[...all.values()].flat());
+  const mark = new Highlight();
+  for (const ranges of all.values()) for (const range of ranges) mark.add(range);
   mark.priority = priority;
   marks.set(name, mark);
 }

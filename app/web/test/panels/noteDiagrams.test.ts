@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DiagramOutcome } from '../../src/model/render';
 import { COVERED, FIGURE_EVENT } from '../../src/panels/figure';
 import { NoteDiagrams, reasonOf } from '../../src/panels/noteDiagrams';
+import { TextChanges } from '../../src/panels/textChanges';
 import { attachRenderedLinks } from '../../src/panels/renderedLinks';
 import { drawDiagram, renderSource } from '../../src/renderers/lazy';
 import * as limits from '../../src/renderers/outcome';
 import { stubCanvas } from '../support/canvas';
 import shared from '../fixtures/note-diagram-limits.json';
 import { cspViolations } from '../support/cspPolicy';
+import { drawn } from '../support/textChanges';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 
 const loaded = vi.hoisted(() => ({ mermaid: 0 }));
@@ -294,4 +296,29 @@ describe('501, 17 and 18: the drawing and its button', () => {
     expect(told).toEqual([pres(root)[1], pres(root)[1]]);
     expect(inPlace.mock.calls.length - calls).toBe(2);
   });
+});
+
+it('380, 16: what a diagram said before is neither drawn nor counted, on its own or in a list', async () => {
+  const inList = (source: string) => `- item\n\n  ${fence(source).replaceAll('\n', '\n  ')}`;
+  const old = await drawn([inList(flow('Zero')), fence(flow('Gone')), inList(`${flow('Old')}\n  B --> C`)].join('\n\n'));
+  const source = inList(`${flow('One')}\n  B --> C`);
+  const now = await drawn(source);
+  const changes = new TextChanges();
+  changes.against(old.root);
+  document.body.append(now.root);
+  changes.lay(now.root, now.keys);
+  const old2 = '- item\n\n  ```\n  x\n  ```\n\n';
+  expect(now.root.querySelectorAll('.combine-removed pre, pre.combine-removed').length, old2).toBe(2);
+  const draw = fake();
+  const diagrams = new NoteDiagrams(draw, (change) => change());
+  await diagrams.prepare(now.root, now.lines, () => null, () => true);
+  diagrams.lay(now.root, now.lines);
+  await diagrams.rest();
+  expect(draw.mock.calls).toEqual([[`${flow('One')}\n  B --> C\n`]]);
+  expect(now.root.querySelectorAll('.combine-figure')).toHaveLength(1);
+  // The next document's block is the one on screen, though another stands before it there.
+  now.root.querySelector('ul:not(.combine-removed) > li')!.insertAdjacentHTML('afterbegin', '<pre class="combine-removed"><code>x</code></pre>');
+  const next = await drawn(source);
+  await diagrams.prepare(next.root, next.lines, () => now.root.querySelector(':scope > ul:not(.combine-removed)'), () => true);
+  expect(draw).toHaveBeenCalledTimes(1);
 });

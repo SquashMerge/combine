@@ -1,0 +1,100 @@
+/*
+ * What changed since an older text (textChanges.ts). A bar at a block's left edge is an inset or outer
+ * shadow, as the bar on what a save changed is, so it moves nothing. That one lies over these.
+ */
+.combine-markdown .combine-new { --combine-bar: var(--success); }
+.combine-markdown .combine-edit { --combine-bar: var(--lavender); }
+.combine-markdown .combine-edit--format { --combine-bar: var(--control-border); }
+.combine-markdown .combine-removed { --combine-bar: var(--danger); }
+
+.combine-markdown :is(.combine-new, .combine-edit, .combine-edit--format, .combine-removed):not(del, .combine-changed) {
+  box-shadow: -3px 0 0 var(--surface), -6px 0 0 var(--combine-bar);
+}
+
+/* Closer in, clear of the item's number. */
+.combine-markdown li:is(.combine-new, .combine-edit, .combine-edit--format, .combine-removed):not(.combine-changed),
+.combine-markdown li > :is(.combine-new, .combine-edit, .combine-edit--format, .combine-removed):not(li, del, .combine-changed) {
+  box-shadow: -2px 0 0 var(--surface), -4px 0 0 var(--combine-bar);
+}
+
+/* The item is marked for its own text, so its nested items cover the bar beside them. */
+.combine-markdown li:is(.combine-edit, .combine-edit--format):not(.combine-changed) > :is(ul, ol):not(.combine-new, .combine-edit--format, .combine-removed) {
+  box-shadow: -4px 0 0 var(--surface);
+}
+
+.combine-markdown tr:is(.combine-new, .combine-edit, .combine-edit--format, .combine-removed):not(.combine-changed) {
+  box-shadow: none;
+}
+
+.combine-markdown tr:is(.combine-new, .combine-edit, .combine-edit--format, .combine-removed):not(.combine-changed) > :first-child {
+  box-shadow: inset 3px 0 0 var(--combine-bar);
+}
+
+/* No part of the document, so none of a selection of it. */
+.combine-markdown .combine-removed {
+  -webkit-user-select: none;
+  user-select: none;
+  background: var(--diff-removed);
+  color: var(--diff-muted);
+  text-decoration: line-through;
+}
+
+.combine-markdown .combine-removed img {
+  opacity: 0.5;
+}
+
+/* Not drawn as an item, so that the others keep the numbers they have in the file. */
+.combine-markdown li.combine-removed {
+  display: block;
+}
+
+.combine-markdown del.combine-removed {
+  border-radius: 2px;
+}
+
+/* Old code has no colours of its own. */
+.combine-markdown .combine-removed [class*='hljs-'] {
+  color: inherit;
+  font-weight: inherit;
+  font-style: inherit;
+}
+
+.combine-markdown pre del.combine-removed {
+  display: block;
+  font-weight: 400;
+  font-style: normal;
+}
+
+.combine-markdown .combine-task--edit {
+  background: var(--diff-added);
+}
+
+.combine-change-note {
+  display: none;
+  -webkit-user-select: none;
+  user-select: none;
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  white-space: normal;
+}
+
+/* With its source on the page the changed lines are too. */
+pre[data-drawn] > .combine-change-note {
+  display: block;
+}
+
+/* New words, under what comments and find mark. Muted text and code would be too faint in their own colours. */
+::highlight(combine-added) {
+  background-color: var(--diff-added);
+  color: var(--text);
+}
+
+/* A match or a comment's passage can have old words in its middle, which are no part of it. */
+.combine-removed::highlight(combine-find),
+.combine-removed::highlight(combine-find-current),
+.combine-removed::highlight(combine-comment),
+.combine-removed::highlight(combine-comment-picked) {
+  background-color: transparent;
+  color: var(--diff-muted);
+}

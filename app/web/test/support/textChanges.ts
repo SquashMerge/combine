@@ -1,0 +1,49 @@
+import { drawnText } from '../../src/panels/findInText';
+import type { TextChanges } from '../../src/panels/textChanges';
+import { MAX_FILE_BYTES } from '../../src/renderers/outcome';
+import { renderMarkdown } from '../../src/renderers/markdown/render';
+
+/** A document as the panel draws it, with the markup of its top-level blocks and their lines. */
+export async function drawn(source: string) {
+  const outcome = await renderMarkdown(source, MAX_FILE_BYTES);
+  if (!outcome.ok) throw new Error(outcome.error.message);
+  const root = outcome.fragment.firstElementChild!;
+  return { root, keys: [...root.children].map((block) => block.outerHTML), lines: outcome.lines! };
+}
+
+/**
+ * The marks of a document in words, one line for each marked block: how it is marked and what it is,
+ * and what it says, with `[-old-]` words and `{+new+}` ones.
+ */
+export function sketch(changes: TextChanges, added: readonly AbstractRange[]): string[] {
+  const looks: [name: string, sign: string][] = [
+    ['combine-new', '+'], ['combine-removed', '-'], ['combine-edit--format', '~'], ['combine-edit', '*'],
+  ];
+  const own = (block: Element, node: Node = block): string => [...node.childNodes].map((child) => {
+    if (child instanceof Element) {
+      if (child.nodeName === 'DEL') return `[-${child.textContent}-]`;
+      if (child !== block && changes.marked.blocks.includes(child)) return '';
+      const nested = block.nodeName === 'LI' && /^(UL|OL|PRE|BLOCKQUOTE)$/.test(child.nodeName) && !block.matches('.combine-new, .combine-removed');
+      if (nested) return '';
+      return child.classList.contains('combine-task--edit') ? `<${child.textContent![0]}>` : own(block, child);
+    }
+    const { data } = child as Text;
+    let said = '';
+    for (let i = 0; i <= data.length; i += 1) {
+      if (added.some((range) => range.endContainer === child && range.endOffset === i)) said += '+}';
+      if (added.some((range) => range.startContainer === child && range.startOffset === i)) said += '{+';
+      said += data[i] ?? '';
+    }
+    return said;
+  }).join('');
+  return changes.marked.blocks.map((block) => {
+    const look = looks.find(([name]) => block.classList.contains(name))?.[1] ?? '?';
+    return `${look} ${block.nodeName.toLowerCase()} ${own(block).trim().replace(/\n+/g, '⏎')}`;
+  });
+}
+
+/** What may never change with the marks: the text, the places of its blocks and their lines. */
+export const textOf = (root: Element) => {
+  const { plain, blocks } = drawnText(root);
+  return { plain, blocks: [...blocks].map(([node, place]) => [node.nodeName, ...place]) };
+};
