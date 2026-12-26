@@ -14,17 +14,18 @@ export const DUE_LOOK_MS = 10_000;
  * timer stands still while the Mac sleeps, and the clock can be set.
  */
 function useStillToCome(times: readonly number[], now: () => number): string {
-  const read = () => times.map((until) => (until > now() ? '1' : '0')).join('');
-  const drawn = read();
+  const read = (at: number) => times.map((until) => (until > at ? '1' : '0')).join('');
+  const drawn = read(now());
   const [looked, look] = useReducer((count: number) => count + 1, 0);
   useEffect(() => {
     if (times.length === 0) return;
-    // One may have come while this was drawn.
-    if (read() !== drawn) {
+    // One may have come while this was drawn. One reading for both, or it can come between them.
+    const at = now();
+    if (read(at) !== drawn) {
       look();
       return;
     }
-    const next = Math.min(DUE_LOOK_MS, ...times.map((until) => until - now()).filter((wait) => wait > 0));
+    const next = Math.min(DUE_LOOK_MS, ...times.map((until) => until - at).filter((wait) => wait > 0));
     const timer = setTimeout(look, next);
     return () => clearTimeout(timer);
   });

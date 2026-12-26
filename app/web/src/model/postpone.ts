@@ -49,9 +49,10 @@ export function typedUntil(value: string, nowMs: number): { until: number } | { 
   // A date and time without a zone is read in the user's own.
   const until = value === '' ? Number.NaN : new Date(value).getTime();
   if (Number.isNaN(until)) return { refused: 'Enter a date and a time.' };
+  // Before the next: a year of two digits, as one is typed, doesn't read back as written.
+  if (until <= nowMs) return { refused: 'That time has passed.' };
   // The date object moves a time the clocks skip to one that exists.
   if (fieldTime(until) !== value.slice(0, 16)) return { refused: 'The clocks skip that time. Choose another.' };
-  if (until <= nowMs) return { refused: 'That time has passed.' };
   if (until > yearAfter(nowMs)) return { refused: 'Choose a time within a year.' };
   return { until };
 }

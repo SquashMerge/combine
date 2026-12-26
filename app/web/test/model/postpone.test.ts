@@ -34,6 +34,10 @@ describe('the times offered', () => {
     for (const none of ['', 'soon']) expect(typedUntil(none, now)).toEqual({ refused: 'Enter a date and a time.' });
   });
 
+  it('say a two-digit year has passed, not that the clocks skip it', () => {
+    expect(typedUntil('0026-03-08T12:00', at('2026-03-01T10:00'))).toEqual({ refused: 'That time has passed.' });
+  });
+
   it('refuse a time the clocks skip', () => {
     const before = at('2026-03-01T10:00');
     expect(typedUntil('2026-03-08T02:30', before)).toEqual({ refused: 'The clocks skip that time. Choose another.' });

@@ -932,3 +932,35 @@ fn a_start_that_is_being_typed_stays_on_a_postponed_item() {
     let mut known = window.items.iter();
     assert!(known.any(|item| item.id == id && item.postponed_until_ms == Some(until_ms)));
 }
+
+/// A send of the item's earlier Start, still out, says nothing about the one that replaced it.
+#[test]
+fn a_postpone_withdraws_the_current_start_beside_an_older_send() {
+    let receipts = HeldReceipts::default();
+    let rig = rig_holding(receipts.clone());
+    let mut first_app = rig.window();
+    let mut second_app = rig.window();
+    let id = rig.add();
+    let hold = rig.server.control.hold_sends();
+    first_app.start(id, &rig.term).unwrap();
+    assert!(wait_until(ANSWER_WAIT, || rig.prompts().len() == 1));
+
+    // Its terminal runs another program now, so the next agent to touch the item owns it.
+    rig.set(&rig.term, "another", AgentState::Idle);
+    let second = rig.agent();
+    rig.update(&second, id, status(ItemStatus::Todo));
+    first_app.dropped(id);
+    second_app.dropped(id);
+    receipts.hold();
+    second_app.start(id, &second).unwrap();
+    second_app.delivered(id, Sending);
+
+    let until_ms = 9_000_000_000_000;
+    first_app
+        .act(id, ItemAction::Postpone { until_ms })
+        .unwrap();
+    receipts.release();
+    hold.release();
+    rig.stays_at(1);
+    second_app.dropped(id);
+}

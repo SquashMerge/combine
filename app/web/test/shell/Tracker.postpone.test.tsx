@@ -199,6 +199,39 @@ describe('a postponed item', () => {
     expect(waiting()).toHaveLength(1);
   });
 
+  it('is found due when its time passes between two readings of the clock', () => {
+    const hosts = () => [trackerHost([later(1, 1_000)])];
+    let slow = false;
+    let readings: number | null = null;
+    // Once drawn again: a millisecond short at the next reading, and due at every one after.
+    const passing = () => {
+      if (readings === null) return clock;
+      readings += 1;
+      return readings === 1 ? NOW + 999 : NOW + 1_000;
+    };
+    const { result, rerender } = renderHook((drawn: HostView[]) => {
+      useLayoutEffect(() => {
+        if (slow) readings = 0;
+        slow = false;
+      });
+      return useTrackerView(drawn, passing);
+    }, { initialProps: hosts() });
+    clock = NOW + 999;
+    slow = true;
+    rerender(hosts());
+    act(() => vi.advanceTimersByTime(1));
+    expect(result.current.groups.find(({ status }) => status === 'waiting_on_operator')?.rows).toHaveLength(1);
+  });
+
+  it('offers only Drop request on a postponed item whose Start can be sent again', () => {
+    const unsure = startOf({ reached: true, messages: [{ from: 'user', text: 'Start it', atMs: NOW, queuedMs: NOW, delivery: 'unsure' }] });
+    mount([later(1, HOUR, { status: 'todo', start: unsure }), item(2, { status: 'todo', start: unsure })]);
+    press(group('Postponed'));
+    // The same Start on an item that isn't postponed does offer it.
+    expect(buttons('Item 2')).toContain('Send again');
+    expect(buttons('Item 1')).toEqual(['Drop request', 'Bring back', 'Done']);
+  });
+
   it('sends the time a due item was seen with when it is started', () => {
     const { actions } = mount([later(1, -1, { status: 'todo' }), item(2, { status: 'todo' })]);
     for (const title of ['Item 1', 'Item 2']) press(button(title, /^Start/));

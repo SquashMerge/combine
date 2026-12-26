@@ -1031,8 +1031,14 @@ impl Server {
         let Some(thread) = self.threads.threads.get(&key) else {
             return;
         };
-        let mut sends = self.threads.sends.values().filter(|send| send.key == key);
-        let handed_over = match sends.next() {
+        // By the request, not the key: a send of an earlier, dropped Start of the item has that
+        // key too, and may still be out.
+        let request = thread.requests.first().map(|request| request.id);
+        let send = self.threads.sends.values().find(|send| {
+            let mut messages = send.messages.iter();
+            messages.any(|(id, _)| Some(*id) == request)
+        });
+        let handed_over = match send {
             // Withdrawn here, or too late for that.
             Some(send) => {
                 send.typing.withdraw();
