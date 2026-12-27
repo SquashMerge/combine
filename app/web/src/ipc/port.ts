@@ -32,7 +32,7 @@ import type {
 } from '../model/panels';
 import type { NewPanelDraft, NewPanelRequest, StoredThreadEntry, ThreadAction } from '../model/panelThreads';
 import type { JsonObject } from '../model/records';
-import type { PopupBox, PopupBoxes, PopupKind } from '../model/popupBox';
+import type { PopupBox, PopupBoxes, StoredPopup } from '../model/popupBox';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { AppUrl, AppUrlsEvent } from '../model/appUrls';
 import type { OpenedPage, PageDecision, PagePlace, PageRef, WebPageEvent } from '../model/webPage';
@@ -63,7 +63,7 @@ export interface ClientStatePort {
   /** Where the user left the app's popups, on this machine and for no host. */
   loadPopups(): Promise<PopupBoxes>;
   /** Stores where the user left a popup, or forgets it with null. */
-  setPopup(popup: PopupKind, place: PopupBox | null): Promise<void>;
+  setPopup(popup: StoredPopup, place: PopupBox | null): Promise<void>;
 }
 
 export interface LayoutPort {

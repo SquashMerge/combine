@@ -32,3 +32,7 @@
 .state-glyph[data-glyph="bang"] {
   color: var(--amber);
 }
+
+.state-glyph[data-glyph="flag"] {
+  color: var(--amber);
+}

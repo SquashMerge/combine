@@ -6,7 +6,8 @@ export type GlyphShape =
   | 'dashed-ring'
   | 'cross'
   | 'check'
-  | 'bang';
+  | 'bang'
+  | 'flag';
 
 /** One SVG element of a glyph, with attribute names as SVG spells them. */
 export interface GlyphPart {
@@ -55,6 +56,10 @@ export const GLYPH_PARTS: Readonly<Record<GlyphShape, readonly GlyphPart[]>> = {
       attrs: { d: 'M6 2v5', fill: 'none', 'stroke-width': '2', 'stroke-linecap': 'round' },
     },
     { tag: 'circle', attrs: { cx: '6', cy: '9.75', r: '1.25', stroke: 'none' } },
+  ],
+  flag: [
+    { tag: 'path', attrs: { d: 'M2.5 1.5v9.5', fill: 'none', 'stroke-width': '1.75', 'stroke-linecap': 'round' } },
+    { tag: 'path', attrs: { d: 'M2.5 1.25h8l-2.25 2.6 2.25 2.6h-8z', stroke: 'none' } },
   ],
   check: [
     {

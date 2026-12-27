@@ -11,7 +11,7 @@
  */
 export const OVERLAYS = [
   '[role="dialog"]', '[role="alertdialog"]', '[role="menu"]', '[role="listbox"]',
-  '.palette-backdrop', '.confirm-backdrop', '.settings-backdrop',
+  '.palette-backdrop', '.confirm-backdrop', '.settings-backdrop', '.tracker-popup',
   '.tile-drop-shield', '.client-state-error', '.combine-view__tooltip', '.record-menu',
 ] as const;
 const OVER = OVERLAYS.join(',');
