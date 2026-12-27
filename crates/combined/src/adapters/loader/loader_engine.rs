@@ -452,6 +452,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
         lines: String,
     ) -> Result<LoaderRun, LoaderEngineError> {
         let request = LoaderRequest {
+            checkout: None,
             page: None,
             selection: None,
             allowed_cli: Some(Vec::new()),
@@ -474,6 +475,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
         lines: String,
     ) -> Result<LoaderRun, LoaderEngineError> {
         let request = LoaderRequest {
+            checkout: None,
             page: None,
             selection: None,
             allowed_cli: Some(Vec::new()),
@@ -1073,6 +1075,7 @@ mod tests {
     /// The loader `export default async function load(ctx) { <body> }`.
     fn loader(body: &str) -> LoaderRequest {
         LoaderRequest {
+            checkout: None,
             page: None,
             source: format!("export default async function load(ctx) {{ {body} }}"),
             params: "{}".to_owned(),
@@ -1099,6 +1102,7 @@ mod tests {
         let engine = QuickJsLoaderEngine::start(limits, Arc::new(Clock));
         let space = SpaceId("/work".into());
         let load = LoaderRequest {
+            checkout: None,
             record_schema: Some(RecordSchema::Registry("combine/log@1".into())),
             ..loader("return [];")
         };
@@ -1523,6 +1527,7 @@ mod tests {
 
     fn request() -> LoaderRequest {
         LoaderRequest {
+            checkout: None,
             page: None,
             source: String::new(),
             params: "{}".to_owned(),
@@ -1924,6 +1929,7 @@ mod tests {
     /// A loader whose `onLines` is `<body>`.
     fn mapper(body: &str) -> LoaderRequest {
         LoaderRequest {
+            checkout: None,
             page: None,
             source: format!(
                 "export default async function load(ctx) {{ return []; }}\n\

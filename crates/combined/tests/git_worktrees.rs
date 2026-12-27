@@ -12,13 +12,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use combine_protocol::WorktreesResult;
+use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::git::GitLocalChanges;
 use combined::core::WorktreeTimes;
 use combined::model::{
     BaseName, Changes, ChangesCount, ChangesError, ChangesTarget, SpaceId, Worktree, Worktrees,
     WORKTREES_MAX,
 };
-use combined::ports::{Cancel, LocalChanges};
+use combined::ports::{Cancel, LocalChanges, ProjectDirs};
 use combined::testing::write_executable;
 use git_support::{alive, Scratch};
 
@@ -514,6 +515,77 @@ fn a_link_in_a_worktrees_place_is_refused() {
         Err(ChangesError::WorktreeElsewhere)
     );
     assert_eq!(names(&scratch.list()).len(), 2);
+}
+
+/// Whether what `changes` were read in is still so.
+fn still(changes: &Changes) -> bool {
+    FsProjectDirs.is_checked_out(changes.head.checkout.as_ref().unwrap())
+}
+
+#[test]
+fn a_checkout_holds_until_the_branch_or_the_folder_is_another() {
+    let scratch = Scratch::new();
+    let one = scratch.worktree("one");
+    let read = || scratch.read_in(&scratch.repo, &one).unwrap();
+    let first = read();
+    let checkout = first.head.checkout.clone().unwrap();
+    assert_eq!(checkout.branch, "one");
+    assert_eq!(checkout.path(), Some(text(&one).as_str()));
+    fs::write(one.join("new"), "n\n").unwrap();
+    assert!(still(&first), "an edit is no other checkout");
+    assert_eq!(read().head.checkout, Some(checkout));
+
+    let git = |args: &[&str]| scratch.git(&[&["-C", &text(&one)], args].concat());
+    git(&["switch", "-q", "-c", "a/b"]);
+    assert!(!still(&first));
+    let other = read();
+    assert!(still(&other));
+    git(&["switch", "-q", "--detach"]);
+    assert!(!still(&other));
+    assert_eq!(read().head.checkout, None);
+    git(&["switch", "-q", "a/b"]);
+    assert!(still(&other));
+
+    // A link to another folder in its place, and then the same worktree made anew.
+    let away = one.with_file_name("away");
+    fs::rename(&one, &away).unwrap();
+    symlink(&away, &one).unwrap();
+    assert!(!still(&other));
+    fs::remove_file(&one).unwrap();
+    fs::rename(&away, &one).unwrap();
+    assert!(still(&other));
+    fs::rename(&one, &away).unwrap();
+    fs::create_dir(&one).unwrap();
+    for file in [".git", "new"] {
+        fs::copy(away.join(file), one.join(file)).unwrap();
+    }
+    assert!(!still(&other));
+    let anew = read();
+    assert!(still(&anew));
+    assert_ne!(anew.head.checkout, other.head.checkout);
+    assert_ne!(anew.fingerprint, other.fingerprint);
+}
+
+#[test]
+fn the_spaces_own_checkout_holds_until_its_branch_is_another() {
+    let scratch = Scratch::new();
+    let target = ChangesTarget {
+        worktree: None,
+        base: None,
+    };
+    let read = || {
+        let folder = text(&scratch.repo);
+        scratch
+            .adapter()
+            .read(&folder, &target, &Cancel::default())
+            .unwrap()
+    };
+    let first = read();
+    assert_eq!(first.head.checkout.as_ref().unwrap().path(), None);
+    assert!(still(&first));
+    scratch.git(&["switch", "-q", "-c", "other"]);
+    assert!(!still(&first));
+    assert!(still(&read()));
 }
 
 #[test]

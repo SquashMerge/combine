@@ -51,16 +51,17 @@ use super::trust::{
 use crate::model::EventTrigger;
 pub use crate::model::SelectionContext;
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, BaseName, ChangesHead, ChangesTarget, ContentHash,
-    EventAncestor, EventCursor, EventEmitter, EventSource, KindRef, ManifestApproval, Millis,
-    NotABase, Origin, PluginLock, PluginPanelFile, Provenance, RefreshAppendRefusal, RefreshPolicy,
-    RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, SpaceSettings, Subject,
+    parse_plugin_lock, parse_space_settings, BaseName, ChangesHead, ChangesTarget, Checkout,
+    ContentHash, EventAncestor, EventCursor, EventEmitter, EventSource, KindRef, ManifestApproval,
+    Millis, NotABase, Origin, PluginLock, PluginPanelFile, Provenance, RefreshAppendRefusal,
+    RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, SpaceSettings,
+    Subject,
 };
 use crate::ports::{
     HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
     StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
 };
-use combine_protocol::{ChosenIn, KindDefinition, PanelKind, PanelState, REVIEWS_HANDLE};
+use combine_protocol::{ChosenIn, KindDefinition, PanelKind, PanelState, REVIEWS_HANDLE_PREFIX};
 
 mod detail_modal;
 pub(crate) use detail_modal::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
@@ -220,6 +221,8 @@ pub struct RunOrder {
     pub params: String,
     /// The CLI labels the plugin declares.
     pub allowed_cli: Vec<String>,
+    /// The folder its commands start in, in place of the space's.
+    pub checkout: Option<Arc<Checkout>>,
     /// The selected plugin's exact declaration, sealed with this run's approval.
     pub mcp_access: McpAccess,
     pub descriptor: RunDescriptor,
@@ -1130,6 +1133,11 @@ impl Evaluation {
     }
 }
 
+/// Whether `panel` names a private view of reviews.
+pub(crate) fn is_reviews(panel: &str) -> bool {
+    panel.starts_with(REVIEWS_HANDLE_PREFIX)
+}
+
 struct PriorManifest {
     manifest: ExecutionManifest,
     hash: String,
@@ -1211,6 +1219,11 @@ struct PanelSched {
     /// The worktrees a local changes panel's results were read in, the last one last: the name
     /// `panel.json` gave, and the path git lists for it, `None` for the space's own.
     worktrees: Vec<(String, Option<String>)>,
+    /// The worktree whose last read failed, as `panel.json` names it, `None` being the space's
+    /// folder, and why.
+    failed_in: Option<(Option<String>, Option<String>)>,
+    /// The folder its commands start in, for the reviews of another worktree.
+    checkout: Option<Arc<Checkout>>,
 }
 
 /// The most worktrees a local changes panel is remembered to have read.
@@ -1270,6 +1283,8 @@ impl PanelSched {
             emit_bucket: None,
             projection: ProjectionState::default(),
             worktrees: Vec::new(),
+            failed_in: None,
+            checkout: None,
         }
     }
 }
@@ -1691,7 +1706,10 @@ pub struct Scheduler {
     timing: SchedulerTiming,
     spaces: BTreeMap<SpaceId, SpaceSched>,
     details: detail_modal::DetailModalTargets,
-    reviews: BTreeMap<SpaceId, reviews::Reviews>,
+    /// The views behind Reviews, by handle.
+    reviews: BTreeMap<SpaceId, BTreeMap<String, reviews::Reviews>>,
+    /// The other worktrees that watched panels show and that have no view, and why.
+    reviews_refused: BTreeMap<SpaceId, reviews::Refusals>,
     reviews_made: u64,
     /// The queued runs of each priority, by stamp; at most `queue_max` in all.
     queue: [BTreeMap<u64, TargetKey>; 3],
@@ -2282,6 +2300,7 @@ impl Scheduler {
             spaces: BTreeMap::new(),
             details: detail_modal::DetailModalTargets::default(),
             reviews: BTreeMap::new(),
+            reviews_refused: BTreeMap::new(),
             reviews_made: 0,
             queue: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
             deferred: BTreeMap::new(),
@@ -2825,7 +2844,7 @@ impl Scheduler {
             return Err(ClientDependent);
         }
         // The view beside local changes is private, and publishes nothing.
-        if slot.key.panel.1 == REVIEWS_HANDLE {
+        if is_reviews(&slot.key.panel.1) {
             return Err(ForbiddenTopic);
         }
         let install = slot.emitter_install.as_ref().ok_or(StaleRun)?;
@@ -4197,7 +4216,7 @@ impl Scheduler {
         let gone: Vec<Key> = self
             .keys_of(space)
             .into_iter()
-            .filter(|(_, id)| id != REVIEWS_HANDLE && !ids.contains(id.as_str()))
+            .filter(|(_, id)| !is_reviews(id) && !ids.contains(id.as_str()))
             .collect();
         for key in &gone {
             self.remove_panel(key);
@@ -4402,7 +4421,7 @@ impl Scheduler {
         }
         // Refreshing local changes means the reviews beside them too; each run ends by itself.
         if self.reads_locally(&TargetKey::shared(&key)) {
-            let reviews = (space.clone(), REVIEWS_HANDLE.to_owned());
+            let reviews = (space.clone(), self.reviews_beside(&key));
             if self.refreshable(&reviews).is_ok() {
                 self.admit_shared(&reviews, Priority::Jump, Cause::Request);
             }
@@ -4454,16 +4473,6 @@ impl Scheduler {
                     _ => None,
                 }
             })
-        })
-    }
-
-    /// Whether the local changes panel `panel` was made to show another worktree than the one the
-    /// space's folder is in, however its `panel.json` names that one.
-    pub fn shows_another_worktree(&self, space: &SpaceId, panel: &str) -> bool {
-        let entry = self.spaces.get(space).and_then(|sp| sp.panels.get(panel));
-        entry.is_some_and(|entry| {
-            let chosen = chosen_worktree(&entry.file);
-            chosen.is_some_and(|chosen| entry.worktree_named(&chosen) != Some(&None))
         })
     }
 
@@ -4693,7 +4702,7 @@ impl Scheduler {
         };
         sp.panels
             .iter()
-            .filter(|(id, _)| *id != REVIEWS_HANDLE)
+            .filter(|(id, _)| !is_reviews(id))
             .map(|(id, panel)| status_of(id, panel, now))
             .collect()
     }
@@ -5013,7 +5022,7 @@ impl Scheduler {
             .map(|sp| {
                 sp.panels
                     .iter()
-                    .filter(|(id, _)| *id != REVIEWS_HANDLE)
+                    .filter(|(id, _)| !is_reviews(id))
                     .map(|(id, panel)| {
                         (
                             id.clone(),
@@ -5127,7 +5136,7 @@ impl Scheduler {
             &self.overlay,
             &self.kinds,
         );
-        if id == REVIEWS_HANDLE {
+        if is_reviews(id) {
             eval = reviews::evaluate_reviews(eval, &self.kinds);
         }
         let mark = sp.marks.get(id).cloned();
@@ -5799,6 +5808,7 @@ impl Scheduler {
         let provider = eval.provider.clone();
         let declared = Arc::clone(&launch.declared);
         let revision = panel.revision;
+        let checkout = panel.checkout.clone();
         let emitter_install = engine
             .as_ref()
             .filter(|_| key.audience == Audience::Shared)
@@ -5855,6 +5865,7 @@ impl Scheduler {
                 loader,
                 params,
                 allowed_cli,
+                checkout,
                 mcp_access,
                 descriptor: (*descriptor).clone(),
                 page,
@@ -6155,6 +6166,12 @@ impl Scheduler {
             self.note_target(&slot.key);
             return;
         }
+        if slot.local {
+            let failed = (result.outcome == RunOutcome::Failed).then(|| result.message.clone());
+            if let Some(panel) = self.panel_mut(&slot.key.panel) {
+                panel.failed_in = failed.map(|why| (chosen_worktree(&panel.file), why));
+            }
+        }
         if let Some(target) = self.target_mut(&slot.key) {
             target.last = Some(last_run(&slot.ran(), result));
         }
@@ -6230,7 +6247,7 @@ impl Scheduler {
         }
         let key = &slot.key.panel;
         let event = refresh
-            .filter(|_| !self.details.entries.contains_key(key) && key.1 != REVIEWS_HANDLE)
+            .filter(|_| !self.details.entries.contains_key(key) && !is_reviews(&key.1))
             .zip(result.records)
             .map(|(refresh, count)| RefreshedEvent {
                 topic: refresh.topic,

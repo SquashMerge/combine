@@ -55,6 +55,7 @@ async fn the_default_scheduled_reply_has_no_view_receipt() {
             SpaceId("/work".into()),
             ScheduledLoaderRequest {
                 loader: LoaderRequest {
+                    checkout: None,
                     source: String::new(),
                     params: "{}".into(),
                     selection: None,

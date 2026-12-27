@@ -4,7 +4,7 @@ import {
   type ApprovalPart, type ApprovalSummary, type Difference, type SummaryValue, type ValueSource, approvalSummary, folderName,
   mergedSummary, nameInWords, titleNamesType,
 } from '../model/approvalSummary';
-import { REVIEWS_PANEL } from '../model/builtInPanels';
+import { isReviewsPanel, REVIEWS_PANEL } from '../model/builtInPanels';
 import type { ExecutionManifest } from '../model/panels';
 import { type QuotedText, quoted, shownStart, visible, written } from '../model/visibleText';
 
@@ -43,7 +43,7 @@ function Shown({ text, cutFrom }: QuotedText) {
 
 /** A panel by its title, in quotes; the one Combine makes itself by its name in Combine. */
 export function panelName(id: string, title: string | null): ReactNode | null {
-  if (id === REVIEWS_PANEL) return 'Reviews in Local changes';
+  if (isReviewsPanel(id)) return 'Reviews in Local changes';
   return title === null || title.trim() === '' ? null : <Data value={title} always />;
 }
 
@@ -204,7 +204,7 @@ function RunsWith({ values, defaults, follows, tabs }: Omit<ApprovalSummary, 'ki
 
 /** Whether the sheet's title already says what type of panel this is. */
 function namesItsType(panel: string, manifest: ParsedManifest, names: ApprovalNames): boolean {
-  if (panel === REVIEWS_PANEL) return manifest.kind?.id === 'combine/branch-review';
+  if (isReviewsPanel(panel)) return manifest.kind?.id === 'combine/branch-review';
   const whole = names.panel(panel);
   // What the heading cuts off can't tell the user anything.
   const title = whole === null ? null : shownStart(whole, NAME_MAX);
@@ -231,8 +231,14 @@ export function Summary({ parts, names }: { parts: readonly [SheetPart, ...Sheet
   const host = <Data value={names.host} />;
   const several = unapproved.length > 1;
   const unnamed = parts.filter(({ panel, manifest }) => !namesItsType(panel, manifest, names));
-  const also = [...new Set(parts.flatMap(({ execution }) => execution.also))]
+  const others = [...new Set(parts.flatMap(({ execution }) => execution.also))]
     .filter((other) => !tabs || !parts.some(({ panel }) => panel === other));
+  // Reviews has a view for each worktree shown, and is one thing to the user.
+  const reviews = parts.some(({ panel }) => isReviewsPanel(panel));
+  // The same approval lets it run for them, also where it is another panel's and Reviews is still off.
+  const worktrees = parts.some(({ manifest }) => manifest.kind?.id === 'combine/branch-review');
+  const also = others.filter((other) => !isReviewsPanel(other));
+  if (!reviews && also.length < others.length) also.push(REVIEWS_PANEL);
   const kinds = parts.flatMap(({ tab, execution, manifest }) => {
     const { kind } = approvalSummary(execution, manifest);
     return kind === null ? [] : [{ tab, kind }];
@@ -270,6 +276,7 @@ export function Summary({ parts, names }: { parts: readonly [SheetPart, ...Sheet
             <span title={visible(space)}>
               <Data value={folderName(space, names.spaces)} max={VALUE_MAX} />
             </span> on {host}
+            {worktrees && ', or in that folder of another worktree that Local changes shows'}
           </p>
         </Row>
         {also.length > 0 && (

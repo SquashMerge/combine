@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::model::{json_len, EventCursor, SelectionContext, SpaceId};
+use crate::model::{json_len, Checkout, EventCursor, SelectionContext, SpaceId};
 use crate::ports::cli_sources::{SourceCatalog, StreamSpec};
 
 /// The most bytes of loader source a run takes.
@@ -149,6 +149,9 @@ pub struct LoaderRequest {
     /// other label as not approved, before the sources hear of it.
     pub allowed_cli: Option<Vec<String>>,
     pub mcp_access: McpAccess,
+    /// The branch the run is about, for Reviews. Its commands start where that is checked out,
+    /// and only while it is.
+    pub checkout: Option<Arc<Checkout>>,
     /// What `ctx.event` and `ctx.events` show: the topics the panel declares, the event that
     /// started the run and the ring events before it.
     pub events: LoaderEvents,

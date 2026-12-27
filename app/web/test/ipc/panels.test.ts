@@ -111,7 +111,8 @@ describe('createTauriPanelPort', () => {
     await port.onPanelsEvent((event) => seen.push(event));
     emit(fixture.changesReviews);
     expect(seen).toMatchObject([{ kind: 'changes_reviews', reviews: { space: '/work', error: null,
-      view: { panel: '@reviews/branch', state: 'untrusted' } } }]);
+      view: { panel: '@reviews/branch', state: 'untrusted' },
+      worktrees: [{ worktree: '/trees/fix-login', view: null, error: { message: 'This worktree is gone.' } }] } }]);
   });
 
   it('stops delivering after unsubscribe', async () => {

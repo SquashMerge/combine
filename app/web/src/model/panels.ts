@@ -513,12 +513,20 @@ export interface RelatedDetailSource {
   shownPanels?: readonly string[];
 }
 
-/** What fills Reviews beside the Local changes panels of a space. Without a view or an error there is none. */
-export interface ChangesReviews {
-  space: string;
+/** What fills Reviews beside the panels that show one folder. Without a view or an error there is none. */
+export interface FolderReviews {
+  /** The branch the view and its result are of; null without one (protocol 27). */
+  branch: string | null;
   view: DetailView | null;
-  /** `git.reviews` names nothing that could be run. */
+  /** `git.reviews` names nothing that could be run, or this worktree can't have a view now. */
   error: PanelError | null;
+}
+
+/** What fills Reviews beside the Local changes panels of a space: of its own folder, and of other worktrees. */
+export interface ChangesReviews extends FolderReviews {
+  space: string;
+  /** Those that panels show, by path as `PluginPanel.worktree` has it (protocol 27). */
+  worktrees: readonly ({ worktree: string } & FolderReviews)[];
 }
 
 export interface DetailView {
@@ -1364,8 +1372,19 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         nativeSession: parseDecimalU64(r['nativeSession']),
         reviews: {
           space: str(r['space'], 'panels event.space'),
+          branch: nullableStr(r['branch'], 'panels event.branch'),
           view: r['view'] === null ? null : parseDetailView(r['view']),
           error: parseError(r['error'], 'panels event.error'),
+          worktrees: array(r['worktrees'], 'panels event.worktrees').map((each, i) => {
+            const what = `panels event.worktrees[${String(i)}]`;
+            const one = asRecord(each, what);
+            return {
+              worktree: str(one['worktree'], `${what}.worktree`),
+              branch: nullableStr(one['branch'], `${what}.branch`),
+              view: one['view'] === null ? null : parseDetailView(one['view']),
+              error: parseError(one['error'], `${what}.error`),
+            };
+          }),
         },
       };
     case 'manifest':

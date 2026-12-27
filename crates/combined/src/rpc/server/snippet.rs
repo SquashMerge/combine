@@ -298,6 +298,7 @@ impl Server {
         self.local.next_base += 1;
         let key = BaseTicket(self.local.next_base);
         let source = CliCall {
+            checkout: None,
             space: Some(SpaceId(call.get.space.clone())),
             label: SNIPPET_SOURCE.to_owned(),
             args: Some(snippet_args(&call.link)),

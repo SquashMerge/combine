@@ -88,6 +88,7 @@ mod tests {
 
     fn request(source: &str) -> LoaderRequest {
         LoaderRequest {
+            checkout: None,
             page: None,
             source: source.to_owned(),
             params: "{}".to_owned(),
@@ -130,6 +131,7 @@ mod tests {
         });
         let request = ScheduledLoaderRequest {
             loader: LoaderRequest {
+                checkout: None,
                 record_schema: Some(RecordSchema::Registry("combine/log@1".into())),
                 ..request("export default () => [];")
             },

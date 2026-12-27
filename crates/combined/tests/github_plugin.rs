@@ -981,6 +981,7 @@ impl Fixture {
             .run_in(
                 SpaceId(SPACE.to_owned()),
                 LoaderRequest {
+                    checkout: None,
                     page,
                     source: self.source(&plugin.loaders[&panel.loader]),
                     params,
@@ -1173,6 +1174,7 @@ impl Fixture {
                 order.space.clone(),
                 ScheduledLoaderRequest {
                     loader: LoaderRequest {
+                        checkout: None,
                         source: self.source(&order.loader),
                         params: order.params.clone(),
                         page,

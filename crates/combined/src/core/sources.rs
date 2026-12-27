@@ -12,7 +12,7 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::model::{
-    EntryState, HostSettings, McpTransport, Millis, OutputFormat, SourceMode, SpaceId,
+    Checkout, EntryState, HostSettings, McpTransport, Millis, OutputFormat, SourceMode, SpaceId,
 };
 use crate::ports::{
     ApprovedMcp, CacheState, CatalogEntry, ChangeListener, ChangeSignal, CliAnswer, CliCall,
@@ -296,11 +296,12 @@ impl McpPending {
     }
 }
 
-/// What a fetch is cached under: the space it ran in, the entry's label, the resolved argv and
-/// the approved definition. It holds argv, so it is never printed.
+/// What a fetch is cached under: the space it ran for, the folder it ran in when that isn't the
+/// space's, the entry's label, the resolved argv and the approved definition. It holds argv, so it is never printed.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CliKey {
     space: SpaceId,
+    checkout: Option<Arc<Checkout>>,
     label: String,
     argv: Vec<String>,
     hash: String,
@@ -327,6 +328,7 @@ impl Key {
         match self {
             Self::Cli(key) => {
                 key.space.0.len()
+                    + key.checkout.as_ref().map_or(0, |at| at.owned_bytes())
                     + key.label.len()
                     + key.hash.len()
                     + key
@@ -386,7 +388,13 @@ enum Failure {
     NotJson,
     /// A checked call's reply wasn't what it asked for.
     Broken,
+    /// The branch it was asked of isn't checked out there any more.
+    Moved,
 }
+
+/// What a call says whose branch or worktree has gone from its folder.
+const MOVED: &str =
+    "another branch is checked out there now, or the worktree was moved or replaced";
 
 type Outcome = Result<(CliValue, u64), Failure>;
 
@@ -811,6 +819,7 @@ fn refused(label: &str, code: CliErrorCode, text: &str) -> CliAnswer {
 
 fn failure_answer(label: &str, failure: Failure, timeout_ms: u64) -> CliAnswer {
     match failure {
+        Failure::Moved => refused(label, CliErrorCode::SourceFailed, MOVED),
         Failure::TimedOut => refused(
             label,
             CliErrorCode::SourceTimeout,
@@ -891,7 +900,7 @@ fn is_not_found_exit(state: &State, rule: Option<&NotFoundRule>, failure: &Failu
 
 /// Whether a failed fetch counts toward its key's backoff.
 fn counts_toward_backoff(failure: Failure) -> bool {
-    !matches!(failure, Failure::Cancelled)
+    !matches!(failure, Failure::Cancelled | Failure::Moved)
 }
 
 /// The value a command's end gives, or why it gives none.
@@ -1026,12 +1035,17 @@ impl Shared {
                 "this run has no space folder to run the command in",
             );
         };
-        if self.parts.dirs.check_dir(&space, "").is_err() {
-            return refused(
-                label,
-                CliErrorCode::SourceFailed,
-                "the space's folder can't be used, so the command didn't run",
-            );
+        let checkout = call.checkout.clone();
+        let (cwd, whose) = match checkout.as_ref().and_then(|at| at.path()) {
+            Some(folder) => (SpaceId(folder.to_owned()), "the worktree's"),
+            None => (space.clone(), "the space's"),
+        };
+        if self.parts.dirs.check_dir(&cwd, "").is_err() {
+            let message = format!("{whose} folder can't be used, so the command didn't run");
+            return refused(label, CliErrorCode::SourceFailed, &message);
+        }
+        if !self.still_there(checkout.as_deref()) {
+            return refused(label, CliErrorCode::SourceFailed, MOVED);
         }
 
         let timeout_ms = entry.timeout_ms_or_default();
@@ -1042,6 +1056,7 @@ impl Shared {
         let output = entry.output_or_default();
         let cli_key = CliKey {
             space,
+            checkout,
             label: label.to_owned(),
             argv,
             hash: entry.definition_hash.clone(),
@@ -1056,6 +1071,7 @@ impl Shared {
                 status: i32::from(declared.status),
                 check: Key::Cli(CliKey {
                     space: cli_key.space.clone(),
+                    checkout: cli_key.checkout.clone(),
                     label: check.label.clone(),
                     argv,
                     hash: check.definition_hash.clone(),
@@ -1144,22 +1160,29 @@ impl Shared {
                     program: entry.program.clone(),
                     args: cli_key.argv,
                     env: entry.env.clone(),
-                    cwd: cli_key.space.0,
+                    cwd: cwd.0.clone(),
                     timeout_ms,
                 };
-                let shared = Arc::clone(self);
-                let running = self.parts.runner.start(
-                    command,
-                    Box::new(move |end| shared.finish(id, output, check, end)),
-                );
-                state = self.lock();
-                if let Some(fetch) = state.fetches.get_mut(&id) {
-                    if fetch.waiters == 0 {
-                        fetch.cancelled = true;
-                        running.cancel();
-                    } else if fetch.outcome.is_none() {
-                        fetch.running = Some(running);
+                // The wait for a permit may have been long.
+                if self.still_there(cli_key.checkout.as_deref()) {
+                    let shared = Arc::clone(self);
+                    let checkout = cli_key.checkout;
+                    let running = self.parts.runner.start(
+                        command,
+                        Box::new(move |end| shared.finish(id, output, check, checkout, end)),
+                    );
+                    state = self.lock();
+                    if let Some(fetch) = state.fetches.get_mut(&id) {
+                        if fetch.waiters == 0 {
+                            fetch.cancelled = true;
+                            running.cancel();
+                        } else if fetch.outcome.is_none() {
+                            fetch.running = Some(running);
+                        }
                     }
+                } else {
+                    self.complete(id, Err(Failure::Moved));
+                    state = self.lock();
                 }
                 now = self.parts.clock.now();
                 break (id, true);
@@ -1246,13 +1269,32 @@ impl Shared {
     }
 
     /// Fetch `id`'s command ended. Its output is checked before the broker's lock is taken.
-    fn finish(&self, id: u64, output: OutputFormat, check: Option<ReplyCheck>, end: CommandEnd) {
+    /// Of a branch that isn't checked out there any more, it says nothing.
+    fn finish(
+        &self,
+        id: u64,
+        output: OutputFormat,
+        check: Option<ReplyCheck>,
+        checkout: Option<Arc<Checkout>>,
+        end: CommandEnd,
+    ) {
         let mut outcome = outcome_of(end, output, self.parts.wall.now_unix_ms());
         if let (Ok((value, _)), Some(check)) = (&outcome, check) {
             if !check(value) {
                 outcome = Err(Failure::Broken);
             }
         }
+        if !self.still_there(checkout.as_deref()) {
+            outcome = Err(Failure::Moved);
+        }
+        self.complete(id, outcome);
+    }
+
+    fn still_there(&self, checkout: Option<&Checkout>) -> bool {
+        checkout.is_none_or(|at| self.parts.dirs.is_checked_out(at))
+    }
+
+    fn complete(&self, id: u64, outcome: Outcome) {
         let mut state = self.lock();
         self.release_permit(&mut state);
         let Some(fetch) = state.fetches.get(&id) else {

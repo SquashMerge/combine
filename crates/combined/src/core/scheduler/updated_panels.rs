@@ -138,7 +138,7 @@ impl Scheduler {
             (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for (space, sp) in &self.spaces {
             for (id, panel) in &sp.panels {
-                if panel.file.reference.plugin != name || id == REVIEWS_HANDLE {
+                if panel.file.reference.plugin != name || is_reviews(id) {
                     continue;
                 }
                 let evaluated = staged.as_ref().map(|(trust, index)| {
@@ -222,7 +222,7 @@ impl Scheduler {
         let space = self.spaces.get(&SpaceId(asked.space.clone()));
         let (sp, panel) = space
             .and_then(|sp| Some((sp, sp.panels.get(&asked.panel)?)))
-            .filter(|_| asked.panel != REVIEWS_HANDLE)
+            .filter(|_| !is_reviews(&asked.panel))
             .ok_or(NotApprovedReason::Gone)?;
         let (eval, manifest, hash) = manifest_of(panel)
             .ok()

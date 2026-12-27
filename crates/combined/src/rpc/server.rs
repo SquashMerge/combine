@@ -17,7 +17,7 @@ use std::time::Duration;
 use combine_protocol::{
     detail_handle_parts, ChangesReviews, ChosenIn, DetailModalState, DetailOutcome,
     DetailRowSelected, DetailRowSelectedOutcome, PanelPart, RetireDetailModal, SelectDetailRow,
-    SelectRelatedDetail, SetSelection, WorktreeChosen, DETAIL_HANDLE_PREFIX, REVIEWS_HANDLE,
+    SelectRelatedDetail, SetSelection, WorktreeChosen, DETAIL_HANDLE_PREFIX,
 };
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EmitEvent,
@@ -75,7 +75,7 @@ use crate::core::{
     ValidatedScheduledCompletion, WatchError, WatchPause, BUILT_IN_TOPICS, LAYOUT_FILE,
     MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR, UPDATED_PANELS_BYTES_MAX,
 };
-use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
+use crate::core::{is_reviews, DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 use crate::core::{PanelFolder, SaveEnd, WebPages, WindowShows};
 use crate::mcp_server::{
     id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan, RespondError,
@@ -2323,6 +2323,7 @@ async fn run_order(
         loader,
         params,
         allowed_cli,
+        checkout,
         mcp_access,
         descriptor,
         kind,
@@ -2343,6 +2344,7 @@ async fn run_order(
         RunDescriptor::Own(_) => (false, None),
     };
     let request = LoaderRequest {
+        checkout,
         page,
         source: loader.to_string(),
         params,
@@ -5008,7 +5010,7 @@ impl Server {
         } else {
             None
         };
-        if let Some(why) = (private.is_none() && get.panel != REVIEWS_HANDLE)
+        if let Some(why) = (private.is_none() && !is_reviews(&get.panel))
             .then(|| panel_folder_refusal(&get.panel))
             .flatten()
         {
@@ -5642,7 +5644,7 @@ impl Server {
                 }
             }
         } else {
-            if let Some(why) = (read.panel != REVIEWS_HANDLE)
+            if let Some(why) = (!is_reviews(&read.panel))
                 .then(|| panel_folder_refusal(&read.panel))
                 .flatten()
             {
@@ -5830,19 +5832,16 @@ impl Server {
         if panel.starts_with(DETAIL_HANDLE_PREFIX) {
             return self.approve_detail_panel(conn, request, space, panel, manifest_hash);
         }
-        let is_reviews = panel == REVIEWS_HANDLE;
-        if let Some(why) = (!is_reviews)
-            .then(|| panel_folder_refusal(&panel))
-            .flatten()
-        {
+        let private = is_reviews(&panel);
+        if let Some(why) = (!private).then(|| panel_folder_refusal(&panel)).flatten() {
             let message = format!("the panel ID isn't valid: {why}");
             return refuse(self, ErrorCode::InvalidRequest, message);
         }
         self.sync_scheduler_space(&space);
         let nothing_to_approve =
             || format!("the panel {panel} runs no code; there is nothing to approve");
-        let target = if is_reviews {
-            reviews_target(&self.scheduler, &self.layouts, conn, &space)
+        let target = if private {
+            reviews_target(&self.scheduler, &self.layouts, conn, &space, &panel)
         } else {
             plugin_target(
                 &self.panels,
@@ -9733,12 +9732,12 @@ fn result_answer(
             "the host lists no such space".to_owned(),
         );
     }
-    if panel == REVIEWS_HANDLE {
-        if let Err((code, message)) = reviews_target(scheduler, layouts, conn, space) {
+    if is_reviews(panel) {
+        if let Err((code, message)) = reviews_target(scheduler, layouts, conn, space, panel) {
             return refused(code, message);
         }
         let Some(good) = scheduler
-            .reviews_result(space)
+            .reviews_result(space, panel)
             .filter(|good| good.result_id == result_id)
         else {
             return refused(
@@ -9856,8 +9855,8 @@ impl ManifestRequest {
     ) -> Result<u64, (ErrorCode, String)> {
         self.check_space(terminals)
             .map_err(|(code, message)| (code, message.to_owned()))?;
-        if self.panel == REVIEWS_HANDLE {
-            return reviews_target(scheduler, layouts, conn, &self.space);
+        if is_reviews(&self.panel) {
+            return reviews_target(scheduler, layouts, conn, &self.space, &self.panel);
         }
         plugin_target(panels, layouts, conn, &self.space, &self.panel, || {
             format!(

@@ -313,7 +313,7 @@ describe('useSpaceLayout panels', () => {
 describe('the view behind Reviews', () => {
   const reviews = (path: string): PanelsEvent => ({
     kind: 'changes_reviews', hostId: HOST_A, nativeSession: '1' as DecimalU64,
-    reviews: { space: path, view: null, error: { code: 'x', message: 'no', line: null, column: null, snippet: null } },
+    reviews: { space: path, branch: null, view: null, worktrees: [], error: { code: 'x', message: 'no', line: null, column: null, snippet: null } },
   });
 
   it('is the watched space\'s, and each new watch starts with none', async () => {

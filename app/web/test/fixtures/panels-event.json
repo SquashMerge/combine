@@ -24,14 +24,22 @@
     "space": "/work", "key": "selected_issue", "reason": "no_setter"
   },
   "changesReviews": {
-    "kind": "changes_reviews", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+    "kind": "changes_reviews", "hostId": "host-1", "nativeSession": "1", "space": "/work", "branch": "fix/tax",
     "view": {
       "panel": "@reviews/branch", "title": "Reviews", "state": "untrusted", "error": null,
       "plugin": {
         "reference": "github@2/branch-review", "kind": null, "refresh": null, "manifestHash": null, "announcement": null
       }
     },
-    "error": null
+    "error": null,
+    "worktrees": [
+      {
+        "worktree": "/trees/fix-login",
+        "branch": null,
+        "view": null,
+        "error": { "code": "plugin_unavailable", "message": "This worktree is gone.", "line": null, "column": null, "snippet": null }
+      }
+    ]
   },
   "list": {
     "kind": "list",

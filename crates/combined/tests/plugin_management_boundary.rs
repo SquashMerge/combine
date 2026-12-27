@@ -124,6 +124,7 @@ export default async function load(ctx) {
   };
 }"#;
     let request = LoaderRequest {
+        checkout: None,
         page: Some(PageContext { cursor: None }),
         source: source.to_owned(),
         params: "{}".to_owned(),

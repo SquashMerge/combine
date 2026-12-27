@@ -27,10 +27,10 @@ use combined::core::{
 };
 use combined::model::{
     check_loader_files, parse_host_settings, parse_plugin_lock, parse_plugin_manifest,
-    parse_space_settings, plugin_hash, valid_plugin_path, ArgWord, CliEntry, EntryState, KindId,
-    NotFoundExit, OutputFormat, ParamKind, ParamProperty, PluginInstall, PluginManifest, PluginRef,
-    RefreshPolicy, Release, Scope, SelectionContext, Slot, SlotPattern, SpaceId, TrustFile,
-    PLUGIN_BYTES_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
+    parse_space_settings, plugin_hash, valid_plugin_path, ArgWord, Checkout, CliEntry, EntryState,
+    KindId, NotFoundExit, OutputFormat, ParamKind, ParamProperty, PluginInstall, PluginManifest,
+    PluginRef, RefreshPolicy, Release, Scope, SelectionContext, Slot, SlotPattern, SpaceId,
+    TrustFile, PLUGIN_BYTES_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
 };
 use combined::ports::{
     CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, CommandEnd, CommandFailure, DirRefusal,
@@ -587,6 +587,7 @@ impl Fixture {
             .run_in(
                 SpaceId(SPACE.to_owned()),
                 LoaderRequest {
+                    checkout: None,
                     page: Some(PageContext {
                         cursor: cursor.map(str::to_owned),
                     }),
@@ -2144,6 +2145,7 @@ impl Fixture {
             .run_in(
                 SpaceId(SPACE.to_owned()),
                 LoaderRequest {
+                    checkout: None,
                     page: None,
                     source: plugin.loaders[&resolved.panel_type.loader].to_string(),
                     params,
@@ -3119,6 +3121,10 @@ struct AnyDir;
 impl ProjectDirs for AnyDir {
     fn check_dir(&self, _: &SpaceId, _: &str) -> Result<(), DirRefusal> {
         Ok(())
+    }
+
+    fn is_checked_out(&self, _checkout: &Checkout) -> bool {
+        true
     }
 }
 

@@ -1,6 +1,9 @@
 //! What differs between a space's folder and a base commit of its git repository.
 
 use std::fmt;
+use std::mem::size_of_val;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -117,6 +120,46 @@ pub struct ChangesHead {
     /// The worktree the files are in, as git lists it; `None` for the one the space's folder is
     /// in.
     pub worktree: Option<String>,
+    /// Where the branch is checked out; `None` for a detached `HEAD`.
+    pub checkout: Option<Arc<Checkout>>,
+}
+
+/// A branch and the folder a read found it checked out in, for commands that ask about it. They
+/// run, and their answers count, only while both are still so.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Checkout {
+    pub branch: String,
+    /// The git folder whose `HEAD` names the branch.
+    pub git_folder: PathBuf,
+    /// The space's folder in another worktree; `None` for the space's own.
+    pub folder: Option<LetIn>,
+}
+
+/// A folder of another worktree as a read of it was let in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LetIn {
+    /// Absolute, through no link.
+    pub path: String,
+    /// The device and inode of what leads there: the worktree, its `.git`, its git folder and
+    /// the folder itself.
+    pub seen: Vec<(PathBuf, (u64, u64))>,
+}
+
+impl Checkout {
+    /// The folder commands start in, unless it is the space's own.
+    pub fn path(&self) -> Option<&str> {
+        self.folder.as_ref().map(|folder| folder.path.as_str())
+    }
+
+    /// The heap bytes it owns.
+    pub fn owned_bytes(&self) -> usize {
+        let folder = self.folder.as_ref().map_or(0, |folder| {
+            let seen = folder.seen.iter();
+            let paths = seen.map(|(path, id)| path.as_os_str().len() + size_of_val(id));
+            folder.path.len() + paths.sum::<usize>()
+        });
+        self.branch.len() + self.git_folder.as_os_str().len() + folder
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -186,6 +229,24 @@ pub enum ChangesError {
         command: &'static str,
         status: Option<i32>,
     },
+}
+
+impl ChangesError {
+    /// Whether `message` is of an error that says a worktree's folder isn't what it was let in as.
+    pub fn ends_worktree(message: &str) -> bool {
+        let missing = ChangesError::NoFolderInWorktree(String::new()).to_string();
+        let none_there = missing
+            .split_once("\"\"")
+            .is_some_and(|(before, after)| message.starts_with(before) && message.ends_with(after));
+        none_there
+            || [
+                ChangesError::WorktreeGone,
+                ChangesError::WorktreeElsewhere,
+                ChangesError::WorktreeReplaced,
+            ]
+            .iter()
+            .any(|error| error.to_string() == message)
+    }
 }
 
 impl fmt::Display for ChangesError {

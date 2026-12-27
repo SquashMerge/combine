@@ -11,7 +11,7 @@ use combined::core::{
     empty_with_errors_summary, finish_run, Descriptor, DescriptorSpec, RecordTypeRegistry,
     RunReport,
 };
-use combined::model::{EntryState, OutputFormat, SourceMode, SpaceId};
+use combined::model::{Checkout, EntryState, OutputFormat, SourceMode, SpaceId};
 use combined::ports::{
     CatalogEntry, CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, LoaderEngine,
     LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun, RunErrorCode, SettingsState,
@@ -93,6 +93,7 @@ fn engine_with(limits: LoaderLimits, sources: &Arc<Scripted>) -> QuickJsLoaderEn
 /// The loader `export default async function load(ctx) { <body> }`.
 fn request(body: &str) -> LoaderRequest {
     LoaderRequest {
+        checkout: None,
         page: None,
         source: format!("export default async function load(ctx) {{ {body} }}"),
         params: "{}".to_owned(),
@@ -152,6 +153,35 @@ async fn ctx_cli_run_returns_text_or_parsed_json() {
         (&calls[1].label, &calls[1].args, &calls[1].space),
         (&"j".to_owned(), &Some(r#"{"x":1}"#.to_owned()), &space)
     );
+}
+
+#[tokio::test]
+async fn a_runs_checkout_goes_with_each_of_its_calls() {
+    let there = Arc::new(Checkout {
+        branch: "fix".to_owned(),
+        git_folder: "/trees/one/.git".into(),
+        folder: None,
+    });
+    for checkout in [None, Some(there)] {
+        let answers = (0..2).map(|at| text("t", "hi", at, TraceOutcome::Ok));
+        let sources = Scripted::answering(answers.collect());
+        let body = "await ctx.cli.run(\"t\"); await ctx.cli.run(\"t\"); return [];";
+        engine_with(LoaderLimits::default(), &sources)
+            .run_in(
+                SpaceId("/work".to_owned()),
+                LoaderRequest {
+                    checkout: checkout.clone(),
+                    ..request(body)
+                },
+            )
+            .await
+            .expect("the engine answers");
+        let calls = sources.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(
+            |call| call.checkout == checkout && call.space == Some(SpaceId("/work".to_owned()))
+        ));
+    }
 }
 
 #[tokio::test]
@@ -460,6 +490,7 @@ try {{
 
 fn request_allowing(body: &str, labels: &[&str]) -> LoaderRequest {
     LoaderRequest {
+        checkout: None,
         page: None,
         allowed_cli: Some(labels.iter().map(|label| (*label).to_owned()).collect()),
         mcp_access: combined::ports::McpAccess::Denied,

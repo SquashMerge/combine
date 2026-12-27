@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::model::{ArgWord, EntryState, OutputFormat, Slot, SourceMode, SpaceId};
+use crate::model::{ArgWord, Checkout, EntryState, OutputFormat, Slot, SourceMode, SpaceId};
 use crate::ports::loader_engine::{TraceEntry, TraceKind, TraceOutcome};
 use crate::ports::settings_watch::SettingsState;
 
@@ -21,6 +21,8 @@ pub const NOT_APPROVED: &str = "the CLI source isn't on this host's allowlist or
 pub struct CliCall {
     /// The space whose folder the command runs in.
     pub space: Option<SpaceId>,
+    /// The checked out branch it asks about, which may be in another worktree's folder.
+    pub checkout: Option<Arc<Checkout>>,
     pub label: String,
     /// The JSON text of the loader's args; `None` when omitted.
     pub args: Option<String>,

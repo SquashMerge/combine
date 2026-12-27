@@ -13,7 +13,7 @@ A first-party Combine plugin with eight panel types: three tables for a space's 
 | `pr-detail` | `github@2/pr-detail` | The selected GitHub.com pull request | Pull request fields, Markdown body, reviews and comments |
 | `checks` | `github@2/checks` | Checks on the selected PR | Name, State, Subject, Finished |
 | `diff` | `github@2/diff` | Changed files on the selected PR | Per-file patch, with its review threads in the data; Load more for additional files |
-| `branch-review` | `github@2/branch-review` | The review threads of the open pull request of the branch checked out in the space's folder | Threads under their file, without patches |
+| `branch-review` | `github@2/branch-review` | The review threads of the open pull request of the branch checked out in the space's folder, or in the worktree Local changes shows | Threads under their file, without patches |
 
 Issues, Pull requests and Issue detail fill the shared `combine@1/issue-list`, `combine@1/pr-list` and `combine@1/issue-detail` kinds. Clicking a list row selects the issue (`selected_issue`) or pull request (`selected_pr`) for other panels; the GitHub URL stays in the record but the row doesn't open it. Assignees and Labels appear as chips. Action runs has no kind or paging, opens its rows on GitHub and fetches at most 50 runs.
 

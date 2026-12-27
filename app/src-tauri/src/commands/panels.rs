@@ -942,13 +942,15 @@ pub enum IpcPanelsEvent {
         key: String,
         reason: combine_protocol::SelectionClearReason,
     },
-    /// Without a `view` or an `error` the space has no view any more.
+    /// Without a `view` or an `error` the space's own folder has no view any more.
     ChangesReviews {
         host_id: String,
         native_session: DecimalU64,
         space: String,
+        branch: Option<String>,
         view: Option<Box<IpcDetailView>>,
         error: Option<IpcPanelError>,
+        worktrees: Vec<IpcWorktreeReviews>,
     },
     PageRequested {
         host_id: String,
@@ -1013,6 +1015,27 @@ pub struct IpcDetailView {
     state: PanelState,
     error: Option<IpcPanelError>,
     plugin: IpcPluginPanel,
+}
+
+/// The reviews of another worktree that a panel shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcWorktreeReviews {
+    pub worktree: String,
+    pub branch: Option<String>,
+    pub view: Option<IpcDetailView>,
+    pub error: Option<IpcPanelError>,
+}
+
+impl From<combine_protocol::WorktreeReviews> for IpcWorktreeReviews {
+    fn from(reviews: combine_protocol::WorktreeReviews) -> Self {
+        Self {
+            worktree: reviews.worktree,
+            branch: reviews.branch,
+            view: reviews.view.map(Into::into),
+            error: reviews.error.map(Into::into),
+        }
+    }
 }
 
 impl From<combine_protocol::DetailModalView> for IpcDetailView {
@@ -1259,8 +1282,10 @@ pub fn session_event(
             host_id: host_id.0.clone(),
             native_session: DecimalU64(native_session),
             space: reviews.space,
+            branch: reviews.branch,
             view: reviews.view.map(|view| Box::new(view.into())),
             error: reviews.error.map(Into::into),
+            worktrees: reviews.worktrees.into_iter().map(Into::into).collect(),
         },
         SessionPanels::SelectionCleared(clear) => IpcPanelsEvent::SelectionCleared {
             host_id: host_id.0.clone(),
@@ -3421,6 +3446,7 @@ mod tests {
             }))),
             ("changesReviews", session_event(&host, 1, SessionPanels::Reviews(Box::new(combine_protocol::ChangesReviews {
                 space: "/work".into(),
+                branch: Some("fix/tax".into()),
                 view: Some(combine_protocol::DetailModalView {
                         panel: "@reviews/branch".into(),
                         title: "Reviews".into(),
@@ -3438,6 +3464,18 @@ mod tests {
 },
                     }),
                 error: None,
+                worktrees: vec![combine_protocol::WorktreeReviews {
+                    worktree: "/trees/fix-login".into(),
+                    branch: None,
+                    view: None,
+                    error: Some(combine_protocol::PanelError {
+                        code: "plugin_unavailable".into(),
+                        message: "This worktree is gone.".into(),
+                        line: None,
+                        column: None,
+                        snippet: None,
+                    }),
+                }],
             })))),
             ("list", list_event(&host, 1, list(Some(7)))),
             ("push", list_event(&host, 1, list(None))),
