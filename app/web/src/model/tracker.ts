@@ -8,12 +8,23 @@ import { type HostId, type TermId, compareDecimalU64 } from './ids';
 import { type RequestView, appName, isUnfinished, requestView } from './panelThreads';
 import { isPostponed, untilText } from './postpone';
 import { agoText } from './records';
-import { type SpaceKey, folderName } from './space';
+import { type SpaceKey, folderName, spaceKeyId } from './space';
 import { type ActionSession, actionSessionOf } from './terminalActions';
 import { openableUrl } from './urls';
 
 /** A group of the list: a status, or what the user has put off until later. */
 export type GroupKey = ItemStatus | 'postponed';
+
+/** Where and whose a row is, in words, each by itself. */
+export interface About {
+  space: string;
+  host: string;
+  agent: string;
+  /** When the agent last wrote or checked it, or asked. */
+  times: string;
+  /** The newest of those, without "ago". */
+  age: string;
+}
 
 /** The groups in the order they show. */
 const GROUPS: readonly { status: GroupKey; label: string }[] = [
@@ -59,9 +70,9 @@ export interface TrackerRow {
   session: ActionSession | null;
   actionsOff: string | null;
   offline: string | null;
+  about: About;
   /** The parts of the line under the title: the space, the host if there are several, the agent and the age. */
   line: string[];
-  times: string;
   place: ItemPlace;
   links: ItemLinkView[];
   /** `Done by you` and the like, on a done item. */
@@ -74,13 +85,15 @@ export interface TrackerRow {
   started: StartView | null;
 }
 
-/** A question an agent waits for the user with, on a panel (#503). A press goes to the panel. */
+/** A question an agent waits for the user with, on a panel (#503). It is answered there. */
 export interface QuestionRow {
   key: string;
   hostId: HostId;
   question: Question;
   /** Set while the host isn't connected: the row is dimmed, can't be pressed and doesn't count. */
   offline: string | null;
+  about: About;
+  place: ItemPlace;
   /** `Question on <panel>`, the space, the host when there are several, the agent and the age. */
   line: string[];
 }
@@ -105,6 +118,8 @@ export interface TrackerView {
   unsent: { hostId: HostId | null; text: string }[];
   /** How many items wait for the user, on the hosts that are there: the Dock counts the same. */
   waiting: number;
+  /** The same count for each space with any, by its ID. A question its host's list had no room for is in none. */
+  waitingIn: ReadonlyMap<string, number>;
   /** Without the empty ones. */
   groups: TrackerGroup[];
 }
@@ -170,7 +185,7 @@ function startOff(actionsOff: string | null, agent: ReturnType<typeof ownerView>
 const SPACE_GONE = "This space isn't there any more";
 
 /** Where the line leads: to the agent's terminal while it is listed, else to the item's space. */
-function placeOf(listed: Listed, hostId: HostId, item: TrackerItem, offline: string | null): ItemPlace {
+function placeOf(listed: Listed, hostId: HostId, item: Pick<TrackerItem, 'owner' | 'space'>, offline: string | null): ItemPlace {
   if (offline !== null) return { kind: 'none', reason: offline };
   const found = listed.terminals.get(item.owner?.terminal);
   // A running terminal of an agent that is gone is another one's: a new backend gives IDs anew.
@@ -275,8 +290,8 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
     session,
     actionsOff,
     offline,
-    line: [space, ...(several ? [host.name] : []), agent.text, age.replace(/ ago$/, '')],
-    times: `Written ${agoText(item.writtenMs, nowMs)}, checked ${age}`,
+    about: { space, host: host.name, agent: agent.text, times: `Written ${agoText(item.writtenMs, nowMs)}, checked ${age}`, age: bare(age) },
+    line: [space, ...(several ? [host.name] : []), agent.text, bare(age)],
     place: placeOf(listed, hostId, item, offline),
     links: item.links.flatMap((link) => itemLinkView(link, { hostId, path: item.space }, offline ?? spaceOff) ?? []),
     doneBy: doneByText(item),
@@ -286,29 +301,51 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
   };
 }
 
+const bare = (ago: string): string => ago.replace(/ ago$/, '');
+
 export const questionKey = (hostId: HostId, { space, panel, request }: Question): string =>
   JSON.stringify([hostId, space, panel, request]);
 
 function questionRow(host: HostView, listed: Listed, hostId: HostId, question: Question, several: boolean, nowMs: number): QuestionRow {
   const space = listed.spaces.get(question.space)?.name ?? folderName(question.space);
+  const offline = actionSessionOf(host) === null ? `${host.name} is offline` : null;
+  const agent = ownerView(listed, { owner: question.agent }).text;
+  const asked = agoText(question.askedMs, nowMs);
   return {
     key: questionKey(hostId, question),
     hostId,
     question,
-    offline: actionSessionOf(host) === null ? `${host.name} is offline` : null,
+    offline,
+    about: { space, host: host.name, agent, times: `Asked ${asked}`, age: bare(asked) },
+    place: placeOf(listed, hostId, { owner: question.agent, space: question.space }, offline),
     line: [
       `Question on ${question.title ?? question.panel}`,
       space,
       ...(several ? [host.name] : []),
-      ownerView(listed, { owner: question.agent }).text,
-      agoText(question.askedMs, nowMs).replace(/ ago$/, ''),
+      agent,
+      bare(asked),
     ],
   };
 }
 
 const sinceMs = (entry: TrackerEntry): number => (isQuestion(entry) ? entry.question.askedMs : entry.item.statusMs);
-const groupOf = (entry: TrackerEntry): GroupKey =>
+export const groupOf = (entry: TrackerEntry): GroupKey =>
   isQuestion(entry) ? 'waiting_on_operator' : entry.until === null ? entry.item.status : 'postponed';
+
+export const spaceOf = (entry: TrackerEntry): SpaceKey =>
+  ({ hostId: entry.hostId, path: isQuestion(entry) ? entry.question.space : entry.item.space });
+export const groupLabel = (status: GroupKey): string => GROUPS.find((group) => group.status === status)!.label;
+
+/** What of these waits for the user, by space: the one rule for the header's number and for the spaces' own. */
+function waitingBySpace(rows: readonly TrackerEntry[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.offline !== null || groupOf(row) !== 'waiting_on_operator') continue;
+    const id = spaceKeyId(spaceOf(row));
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  return counts;
+}
 
 /**
  * Every host's items in their groups, with the questions among those waiting for the user. In a group the one that has had its status longest comes
@@ -340,10 +377,11 @@ export function trackerView(
     const more = group.status === 'waiting_on_operator' ? unlisted : 0;
     return { ...group, count: countOf(own) + more, rows: own };
   });
-  const waiting = groups.find((group) => group.status === 'waiting_on_operator')!;
+  const waitingIn = waitingBySpace(rows);
   return {
     unsent: hosts.filter((host) => host.trackerUnsent === true).map(unsentText),
-    waiting: waiting.count - waiting.rows.filter((row) => !isQuestion(row) && row.offline !== null).length,
+    waiting: [...waitingIn.values()].reduce((sum, count) => sum + count, unlisted),
+    waitingIn,
     // A number with no row to it still shows, as the Dock counts it.
     groups: groups.filter((group) => group.rows.length > 0 || group.count > 0),
   };
@@ -365,13 +403,14 @@ export type TrackerFilter = 'all' | 'space' | 'agent';
 
 /** What is selected in the window; `agent` is the space's active terminal. */
 export interface TrackerSelection {
-  space: SpaceKey;
+  space: SpaceKey | null;
   agent: TermId | null;
 }
 
-/** The view with only the filter's rows. `waiting` stays: the filter doesn't change what waits. */
+/** The view with only the filter's rows; with no space, none. `waiting` stays: the filter doesn't change what waits. */
 export function filterTracker(view: TrackerView, filter: TrackerFilter, { space, agent }: TrackerSelection): TrackerView {
   if (filter === 'all') return view;
+  if (space === null) return { ...view, unsent: [], groups: [] };
   const shown = (row: TrackerEntry): boolean => {
     const { hostId } = row;
     const [path, owner] = isQuestion(row) ? [row.question.space, row.question.agent] : [row.item.space, row.item.owner];
@@ -402,6 +441,9 @@ export function emptyText(filter: TrackerFilter, agent: TerminalSummary | null):
   }
   return `Nothing from ${agent.name}.`;
 }
+
+/** What the rail says when nothing is of the selected space and something waits in others. */
+export const elsewhereText = (waiting: number): string => `Nothing here. ${waiting} waiting in others`;
 
 /** What a screen reader is told when the number changes. */
 export const waitingText = (waiting: number): string => `Tracker: ${waiting} waiting for you`;

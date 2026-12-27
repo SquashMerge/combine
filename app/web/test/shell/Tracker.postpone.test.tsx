@@ -5,10 +5,10 @@ import { act, cleanup, fireEvent, render, renderHook, screen, within } from '@te
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostView, TrackerItem } from '../../src/model/hosts';
 import { fieldTime } from '../../src/model/postpone';
-import { TrackerSection } from '../../src/shell/TrackerSection';
 import { DUE_LOOK_MS, useTrackerView } from '../../src/shell/useTrackerView';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
+import { TrackerHarness } from '../support/trackerHarness';
 import { NOW, item, startOf, trackerHost } from '../support/trackerItems';
 
 const HOUR = 3_600_000;
@@ -33,23 +33,21 @@ const pass = (ms: number) => act(() => {
 
 function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
   const actions = new MemoryTerminalActionPort();
-  const nothing = () => {};
   const element = (next: TrackerItem[], over: Partial<HostView>) => (
     <>
       <input aria-label="elsewhere" />
-      <TrackerSection
-        hosts={[trackerHost(next, over)]} port={actions} openUrlPort={new MemoryOpenUrlPort()}
-        onShowTerminal={nothing} onShowSpace={nothing} onShowQuestion={nothing} onShowLink={async () => null} now={now}
-      />
+      <TrackerHarness in="both" hosts={[trackerHost(next, over)]} port={actions} openUrlPort={new MemoryOpenUrlPort()} now={now} />
     </>
   );
   const view = render(element(tracker, patch));
   return { actions, push: (next: TrackerItem[], over: Partial<HostView> = {}) => view.rerender(element(next, over)) };
 }
 
-const group = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name} \\(`) });
-const groups = () => [...document.querySelectorAll('h3')].map((heading) => heading.textContent!.slice(1));
-const row = (title: string) => screen.getByRole('button', { name: title }).closest('li') as HTMLElement;
+/** The tile has the rows with buttons; the rail over it only their lines and the number. */
+const tile = () => within(document.querySelector<HTMLElement>('.tracker-tile')!);
+const group = (name: string) => tile().getByRole('button', { name: new RegExp(`^${name} \\(`) });
+const groups = () => [...document.querySelectorAll('.tracker-tile h3')].map((heading) => heading.textContent!.slice(1));
+const row = (title: string) => tile().getByRole('button', { name: title }).closest('li') as HTMLElement;
 const button = (title: string, name: string | RegExp) => within(row(title)).getByRole('button', { name });
 const buttons = (title: string) => [...row(title).querySelectorAll('.tracker-actions button')].map((each) => each.textContent);
 const press = (element: HTMLElement, detail = 1) => {
@@ -164,9 +162,9 @@ describe('a postponed item', () => {
     pass(2 * HOUR);
     push([later(1, HOUR), item(2)]);
     act(() => button('Item 1', 'Postpone').focus());
-    // An agent takes the row away: the focus goes to the header, not on to another item.
+    // An agent takes the row away: the focus goes to the list, not on to another item.
     push([item(2)]);
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Tracker/ }));
+    expect(document.activeElement).toBe(screen.getByRole('group', { name: 'Tracker' }));
   });
 
   it('closes its times with Escape or a second press, the focus back on Postpone', () => {

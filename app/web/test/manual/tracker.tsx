@@ -1,10 +1,11 @@
 /**
  * Draws the rail with the Tracker in a real layout engine. `tracker.html` checks what jsdom can't show:
- * that an item that arrives, changes or goes leaves the row under the pointer, the one with the focus
- * and the one being read where they are, that a list too long scrolls inside its 40% with Settings in
- * sight, and that the rows of the spaces don't move. `tracker.html?scene=many` and the other names in
- * `SCENES` draw one state to look at, with `&light` in the light theme and `&width=420` for the rail's
- * width. `&tile` draws the scene in a tile instead, of that width, with `&filter=agent` and the like.
+ * that an item that arrives, changes or goes leaves the row under the pointer and the one with the focus
+ * where they are, that a list too long scrolls inside its 40% with Settings in sight, and that the rows of
+ * the spaces don't move. `tracker.html?scene=many` and the other names in `SCENES` draw one state to look
+ * at, with `&light` in the light theme and `&width=420` for the rail's width. `&press=All|Item 1` presses
+ * what has that text, in turn, so that `&press=All` shows all spaces and a title the popup. `&tile` draws
+ * the scene in a tile instead, of that width, with `&filter=agent` and the like.
  * `?live=done` and the other names in `LIVE` answer a press as a daemon does, for a real mouse:
  * `window.live` has what was sent and opened. `?app=beside`, `far` and `tabs` draw the whole app with the
  * Tracker in a tile beside others; `window.live.log` has the layout changes and the presses that reached
@@ -24,8 +25,8 @@ import { ACTIVE_TERMINAL_TAB, TRACKER_TAB } from '../../src/model/terminalTabs';
 import { App } from '../../src/shell/App';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { SpaceRail } from '../../src/shell/SpaceRail';
-import { TrackerSection } from '../../src/shell/TrackerSection';
-import { TRACKER_TILE_STATE, TrackerTile, type TrackerTileState } from '../../src/shell/TrackerTile';
+import { trackerView } from '../../src/model/tracker';
+import { TrackerHarness } from '../support/trackerHarness';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -70,7 +71,10 @@ const SCENES: Record<string, { items: TrackerItem[]; patch?: Partial<HostView>; 
     },
   },
   one: { items: ONE },
-  open: { items: ONE, open: [ONE[0]!.title] },
+  elsewhere: { items: ONE.map((each) => ({ ...each, space: '/src/gadgets' })) },
+  spread: { items: [
+    ...MANY, ...['gadgets', 'site'].map((name, n) => item(50 + n, { title: `Say how the ${name} page should look`, space: `/src/${name}`, owner: claude })),
+  ], hosts: true },
   many: { items: MANY },
   links: {
     items: [
@@ -106,6 +110,7 @@ const actions = new MemoryTerminalActionPort();
 const pages = new MemoryOpenUrlPort();
 const hostsPort = new MemoryHostsPort({ revision: '0' as never, config: { path: '/cfg/hosts.json', error: null }, hosts: [] });
 const none = () => {};
+const noPanel = async () => "The panel \"Retry plan\" isn't there any more";
 
 let port: Pick<MemoryTerminalActionPort, 'actOnItem'> = actions;
 /** Stands still, but for the `postpone` scene, where an item comes due while one looks. */
@@ -117,29 +122,28 @@ function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false)
   const hosts = [trackerHost(items, { spaces: SPACES, ...patch })];
   if (more) hosts.push({ ...trackerHost([item(1, { title: 'Say which release this goes in', owner: claude })]), name: 'studio', hostId: HOST_B });
   flushSync(() => root.render(
-    <div className="shell">
-      <SpaceRail
-        snapshot={{ revision: '1' as never, config: { path: '/cfg/hosts.json', error: null }, hosts }}
-        selected={SPACES[0]!.key} port={hostsPort} onSelect={select} onSelectTerminal={none} onToggleAllSpaces={none} onOpenSettings={none}
-        tracker={(
-          <TrackerSection hosts={hosts} port={port} openUrlPort={open} onShowTerminal={none} onShowSpace={none} onShowQuestion={none} onShowLink={async () => "The panel \"Retry plan\" isn't there any more"} now={clock} />
-        )}
-      />
-    </div>,
+    <TrackerHarness
+      key="rail" in="rail" hosts={hosts} port={port} openUrlPort={open} onShowLink={noPanel} now={clock}
+      rail={(section, view, asked) => (
+        <div className="shell">
+          <SpaceRail
+            snapshot={{ revision: '1' as never, config: { path: '/cfg/hosts.json', error: null }, hosts }}
+            selected={SPACES[0]!.key} port={hostsPort} onSelect={select} onSelectTerminal={none} onToggleAllSpaces={none} onOpenSettings={none}
+            waitingIn={view.waitingIn} onShowWaiting={asked} tracker={section}
+          />
+        </div>
+      )}
+    />,
   ));
 }
 
 /** The same items in a tile of the size given. */
-function drawTile(items: TrackerItem[], width: number, height: number, state: TrackerTileState = TRACKER_TILE_STATE, patch: Partial<HostView> = {}): void {
+function drawTile(items: TrackerItem[], width: number, height: number, filter: 'all' | 'space' | 'agent' = 'all', patch: Partial<HostView> = {}): void {
   const hosts = [trackerHost(items, { spaces: SPACES, ...patch })];
-  const again = (next: TrackerTileState) => drawTile(items, width, height, next, patch);
   flushSync(() => root.render(
     <div className="tile" style={{ width, height }}>
       <div className="tile-body">
-        <TrackerTile
-          hosts={hosts} space={SPACES[0]!.key} selected={TERMINALS[0]!} port={port} openUrlPort={open}
-          onShowTerminal={none} onShowSpace={none} onShowQuestion={none} onShowLink={async () => "The panel \"Retry plan\" isn't there any more"} state={state} onState={(change) => again(change(state))} now={() => NOW}
-        />
+        <TrackerHarness key={filter} in="tile" hosts={hosts} selected={TERMINALS[0]!} port={port} openUrlPort={open} onShowLink={noPanel} filter={filter} />
       </div>
     </div>,
   ));
@@ -174,7 +178,7 @@ async function checks(): Promise<void> {
 
   for (const [name, target] of [['above', 'Item 1'], ['in the middle', 'Item 2'], ['below', 'Item 10']] as const) {
     draw([]); draw(base);
-    over(row(target).querySelector('.tracker-actions')!);
+    over(button(target));
     const at = y(row(target));
     draw([...base, plain(3)]);
     same(`an item that arrives, pointer on the row ${name}`, at, y(row(target)));
@@ -188,7 +192,7 @@ async function checks(): Promise<void> {
   }
 
   draw([]); draw(base);
-  row('Item 10').querySelector<HTMLElement>('[data-act="done"]')!.focus();
+  button('Item 10').focus();
   const focusedAt = y(row('Item 10'));
   draw([...base, plain(3), plain(4)]);
   same('items that arrive over the row with the focus', focusedAt, y(row('Item 10')));
@@ -235,59 +239,40 @@ async function checks(): Promise<void> {
   leave();
   await settle();
 
-  const long = Array.from({ length: 12 }, (_, n) => plain(n + 1, n === 6 ? { detail: DETAIL } : {}));
+  const long = Array.from({ length: 30 }, (_, n) => plain(n + 1));
   draw([]); draw(long);
-  button('Item 7').click();
-  await settle();
   const section = document.querySelector('.tracker')!;
   add('at most 40% of the rail', section.clientHeight <= rail().clientHeight * 0.4 + 1 && body().scrollHeight > body().clientHeight, [section.clientHeight, rail().clientHeight]);
   const settings = document.querySelector('.rail-settings')!.getBoundingClientRect();
   add('Settings stays in sight', settings.bottom <= innerHeight, settings.bottom);
-  const opened = row('Item 7').getBoundingClientRect();
-  const sight = body().getBoundingClientRect();
-  add('what the user opened is in sight', opened.top >= sight.top - 1 && opened.top < sight.bottom, [opened.top, sight.top]);
-  const reading = y(row('Item 7'));
-  draw(long.slice(2));
-  same('items that go over the one being read', reading, y(row('Item 7')));
-  draw(long.slice(2).map((each) => (each.title === 'Item 3' ? { ...each, title: `Item 3 ${LONG}` } : each)));
-  same('one that grows over the one being read', reading, y(row('Item 7')));
-  draw([...long, plain(40, { status: 'todo' })]);
-  same('and items that come back over it', reading, y(row('Item 7')));
-
-  draw([]); draw(long);
-  body().scrollTop = 0;
-  const third = y(row('Item 3'));
-  over(row('Item 3').querySelector('.tracker-actions')!);
-  row('Item 3').querySelector<HTMLElement>('[data-act="done"]')!.click();
-  await settle();
-  draw([...long.filter((each) => each.title !== 'Item 3'), plain(3, { status: 'done', doneBy: 'user' })]);
-  same('after a press on Done the next row is where it was', third, y(row('Item 4')));
-
-  // An item opened while it had no detail; an agent gives it one later.
-  draw([]); draw(long);
-  button('Item 1').click();
-  await settle();
-  body().scrollTop = 150;
-  over(row('Item 6').querySelector('.tracker-actions')!);
-  const sixth = y(row('Item 6'));
-  draw(long.map((each) => (each.title === 'Item 1' ? { ...each, detail: DETAIL } : each)));
-  await settle();
-  same('a detail that comes to an item opened before', sixth, y(row('Item 6')));
-  const longer = y(row('Item 6'));
-  draw(long.map((each) => (each.title === 'Item 1' ? { ...each, detail: `${DETAIL}\n\n${DETAIL}` } : each)));
-  await settle();
-  same('and one that gets longer', longer, y(row('Item 6')));
-  leave();
+  const heights = [...document.querySelectorAll('.tracker li')].map((each) => Math.round(each.getBoundingClientRect().height));
+  draw([plain(1), plain(2, { title: LONG }), plain(3, { title: 'x'.repeat(300) })]);
+  const cut = [...document.querySelectorAll('.tracker li')].map((each) => Math.round(each.getBoundingClientRect().height));
+  add('a row is one line, however long its title', new Set([...heights, ...cut]).size === 1, [...new Set([...heights, ...cut])]);
+  add('no sideways scroll for a long title', body().scrollWidth <= body().clientWidth, [body().scrollWidth, body().clientWidth]);
 
   // The row under the pointer goes, and then one above it: what is in sight stays.
-  draw([]); draw(long.map((each) => ({ ...each, detail: null })));
+  draw([]); draw(long);
   body().scrollTop = 200;
-  over(row('Item 6').querySelector('.tracker-actions')!);
-  draw(long.filter((each) => each.title !== 'Item 6'));
-  const seventh = y(row('Item 7'));
-  draw(long.filter((each) => each.title !== 'Item 6' && each.title !== 'Item 1'));
-  same('the row pointed at goes, then one above', seventh, y(row('Item 7')));
+  over(button('Item 15'));
+  draw(long.filter((each) => each.title !== 'Item 15'));
+  const next = y(row('Item 16'));
+  draw(long.filter((each) => each.title !== 'Item 15' && each.title !== 'Item 1'));
+  same('the row pointed at goes, then one above', next, y(row('Item 16')));
   leave();
+
+  // The popup is over the rail, and what is opened keeps its place there.
+  draw([]); draw(long);
+  body().scrollTop = 200;
+  const was = y(row('Item 15'));
+  button('Item 15').click();
+  await settle();
+  add('a press on a row opens its popup', document.querySelector('.tracker-popup h2')?.textContent === 'Item 15', document.querySelector('.tracker-popup')?.textContent);
+  same('and moves nothing under it', was, y(row('Item 15')));
+  document.querySelector<HTMLElement>('.tracker-popup [aria-label="Close"]')!.click();
+  await settle();
+  add('and closed it gives the focus back', document.activeElement === button('Item 15'), document.activeElement?.textContent);
+  (document.activeElement as HTMLElement).blur();
 
   const both = [...long, plain(40, { status: 'todo' })];
   draw([]);
@@ -303,9 +288,17 @@ async function checks(): Promise<void> {
   drawTile(both, 360, 300);
   same('and that come back', eighth, y(row('Item 8')));
   body().dispatchEvent(new PointerEvent('pointerleave'));
-  drawTile(both, 360, 300, { ...TRACKER_TILE_STATE, filter: 'space' });
+  drawTile(both, 360, 300, 'space');
   add('another filter starts at the top', body().scrollTop === 0 && body().style.paddingTop === '', [body().scrollTop, body().style.cssText]);
   add('no sideways scroll in a tile', body().scrollWidth <= body().clientWidth, [body().scrollWidth, body().clientWidth]);
+  drawTile(long, 360, 300);
+  body().scrollTop = 0;
+  const third = y(row('Item 3'));
+  over(row('Item 3').querySelector('.tracker-actions')!);
+  row('Item 3').querySelector<HTMLElement>('[data-act="done"]')!.click();
+  await settle();
+  drawTile([...long.filter((each) => each.title !== 'Item 3'), plain(3, { status: 'done', doneBy: 'user' })], 360, 300);
+  same('after a press on Done the next row is where it was', third, y(row('Item 4')));
   root.render(null);
   await settle();
   draw(long);
@@ -323,14 +316,28 @@ async function scene(name: string): Promise<void> {
   const chosen = SCENES[name]!;
   const width = QUERY.get('width');
   if (QUERY.has('tile')) {
-    drawTile(chosen.items, Number(width ?? 420), innerHeight, { ...TRACKER_TILE_STATE, filter: (QUERY.get('filter') ?? 'all') as 'all' }, chosen.patch);
+    drawTile(chosen.items, Number(width ?? 420), innerHeight, (QUERY.get('filter') ?? 'all') as 'all', chosen.patch);
   } else draw(chosen.items, chosen.patch, chosen.hosts);
   if (!QUERY.has('tile') && width !== null) document.querySelector<HTMLElement>('nav')!.style.cssText = `flex-basis: ${width}px; width: ${width}px`;
   for (const title of chosen.open ?? []) button(title).click();
   if (chosen.fail !== undefined) {
     actions.fail(chosen.fail);
+    // From the popup in the rail; closed, so that the row shows it.
+    if (!QUERY.has('tile')) button(chosen.items[0]!.title).click();
+    await settle();
     document.querySelector<HTMLElement>('[data-act="start"]')!.click();
+    await settle();
+    document.querySelector<HTMLElement>('.tracker-popup [aria-label="Close"]')?.click();
   }
+  for (const text of QUERY.get('press')?.split('|') ?? []) {
+    await settle();
+    [...document.querySelectorAll<HTMLElement>('.tracker-popup button, .tracker-place button, .tracker-tile button, .space-waiting')]
+      .find((one) => one.textContent!.startsWith(text) || one.title.startsWith(text))!.click();
+  }
+  // `&then=gone` and `&then=away`: what becomes of the item while its popup is open.
+  await settle();
+  if (QUERY.get('then') === 'gone') draw([], {}, chosen.hosts);
+  if (QUERY.get('then') === 'away') draw(chosen.items, { ...chosen.patch, connection: { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } }, chosen.hosts);
   await settle();
 }
 

@@ -214,6 +214,7 @@ describe('the tracker in a tile', () => {
     expect(filter().value).toBe('space');
     choose('all');
     expect(titles()).toEqual(['Item 1', 'Item 3', 'Item 4']);
+    await click(within(document.querySelector<HTMLElement>('.tracker')!).getByRole('button', { name: 'All' }));
     expect(within(document.querySelector<HTMLElement>('.tracker')!).getByRole('button', { name: /^To do/ }).getAttribute('aria-expanded')).toBe('true');
   });
 
@@ -375,13 +376,6 @@ describe('a press on the line of a row', () => {
     expect(got).toEqual(['mousedown', 'mouseup', 'click', ...types]);
   });
 
-  it('leaves a double click in the list to it, which selects a word of a detail', async () => {
-    await mountApp(BESIDE, 't1', [{ ...MINE, detail: 'Words' }]);
-    const title = within(list()).getByRole('button', { name: 'From claude' });
-    await click(title);
-    expect(fireEvent.mouseDown(await within(list()).findByText('Words'), { detail: 2 })).toBe(true);
-  });
-
   it('and beside the tracker, not the focused tile, when no tile follows', async () => {
     const { mutations } = await mountApp(split(tile('t3', ['notes']), tile('t2', [TRACKER_TAB])), 't3', [FROM_BUILD]);
     await click(line('From build'));
@@ -461,19 +455,9 @@ describe('the filter follows', () => {
     expect(titles()).toEqual(['From codex']);
   });
 
-  it('and an item opened stays open while another choice leaves it out', async () => {
-    await mountApp(BESIDE);
-    const title = () => within(list()).getByRole('button', { name: 'From codex' });
-    await click(title());
-    choose('space');
-    expect(titles()).not.toContain('From codex');
-    choose('all');
-    expect(title().getAttribute('aria-expanded')).toBe('true');
-  });
-
   it('the host of a list that could not be sent', () => {
     const other = { hostId: 'other' as HostId, text: 'Theirs' };
-    const view = { unsent: [other, { hostId: HOST_A, text: 'Ours' }], waiting: 0, groups: [] };
+    const view = { unsent: [other, { hostId: HOST_A, text: 'Ours' }], waiting: 0, waitingIn: new Map(), groups: [] };
     const at = { space: SPACES[0]!.key, agent: null };
     expect(filterTracker(view, 'all', at).unsent).toHaveLength(2);
     for (const filter of ['space', 'agent'] as const) expect(filterTracker(view, filter, at).unsent.map(({ text }) => text)).toEqual(['Ours']);

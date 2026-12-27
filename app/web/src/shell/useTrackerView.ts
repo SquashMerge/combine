@@ -15,7 +15,7 @@ export const DUE_LOOK_MS = 10_000;
  */
 function useStillToCome(times: readonly number[], now: () => number): string {
   const read = (at: number) => times.map((until) => (until > at ? '1' : '0')).join('');
-  const drawn = read(now());
+  const drawn = times.length === 0 ? '' : read(now());
   const [looked, look] = useReducer((count: number) => count + 1, 0);
   useEffect(() => {
     if (times.length === 0) return;
@@ -40,12 +40,14 @@ export function useTrackerView(
   now: () => number = Date.now,
   idleSince: IdleSince = NEVER_IDLE,
 ): TrackerView {
-  const minute = useNow(now, hosts.some((host) => (host.tracker ?? []).length > 0 || (host.questions ?? []).length > 0));
+  // With nothing to show the clock isn't read: the whole window draws this.
+  const some = hosts.some((host) => (host.tracker ?? []).length > 0 || (host.questions ?? []).length > 0);
+  const minute = useNow(now, some);
   // A started item says "No answer yet" once its agent has been idle for long enough.
   const tick = useUnansweredTick(hosts.flatMap((host) => (host.tracker ?? []).map((item) => ({
     idleSinceMs: item.start === null || item.owner === null ? undefined : idleSince(host, item.owner.terminal, item),
   }))));
   const due = useStillToCome(hosts.flatMap((host) => (host.tracker ?? []).flatMap((item) => item.postponedUntilMs ?? [])), now);
   // Kept while only something else in the window changes: a long list takes some milliseconds.
-  return useMemo(() => trackerView(hosts, now(), idleSince), [hosts, now, idleSince, minute, tick, due]);
+  return useMemo(() => trackerView(hosts, some ? now() : 0, idleSince), [hosts, now, idleSince, some, minute, tick, due]);
 }

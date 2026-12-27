@@ -3,6 +3,7 @@ import { type HostView, type ItemStatus, type Question, type TrackerItem, parseH
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { HoldReason, PanelRequest, PanelThread, ThreadMessage } from '../../src/model/panelThreads';
 import { type TrackerRow, filterTracker, isQuestion, itemRows, linkView, trackerView, waitingText } from '../../src/model/tracker';
+import { spaceKeyId } from '../../src/model/space';
 import { HOST_A, HOST_B, agent, host, loadFixtureSnapshot, space, terminal } from '../support/snapshots';
 
 const MINUTE = 60_000;
@@ -56,7 +57,7 @@ describe('the list is read', () => {
   it('takes a host without one as having no items', () => {
     expect(snapshotWith(undefined)?.tracker).toEqual([]);
     expect(snapshotWith('later')?.tracker).toEqual([]);
-    expect(trackerView([host('mini', HOST_A, { kind: 'connected' })], NOW)).toEqual({ unsent: [], waiting: 0, groups: [] });
+    expect(trackerView([host('mini', HOST_A, { kind: 'connected' })], NOW)).toEqual({ unsent: [], waiting: 0, waitingIn: new Map(), groups: [] });
   });
 
   it('names the hosts whose newest list was too large, and keeps the last one', () => {
@@ -142,7 +143,7 @@ describe('waiting comes first', () => {
   });
 
   it('says when the item was written and checked', () => {
-    expect(rowIn(hostWith([item('1')])).times).toBe('Written 2 h ago, checked 12 min ago');
+    expect(rowIn(hostWith([item('1')])).about.times).toBe('Written 2 h ago, checked 12 min ago');
     const fresh = rowIn(hostWith([item('1', { writtenMs: NOW, checkedMs: NOW })]));
     expect(fresh.line.at(-1)).toBe('just now');
   });
@@ -452,6 +453,47 @@ describe('the filter of a tile', () => {
     expect(view.waiting).toBe(2);
     expect(filterTracker(view, 'agent', { space: here, agent: T8 }).waiting).toBe(2);
     expect(filterTracker(view, 'all', { space: here, agent: null })).toBe(view);
+  });
+});
+
+describe('what waits in each space (#540)', () => {
+  const HERE_ID = spaceKeyId({ hostId: HOST_A, path: '/src/widgets' });
+  const OTHER_ID = spaceKeyId({ hostId: HOST_A, path: '/src/other' });
+  const asked = (path: string): Question => ({
+    space: path, panel: 'notes', request: '1' as DecimalU64, title: null, text: 'Now?', askedMs: NOW, agent: null, closed: false,
+  });
+  const counts = (...hosts: HostView[]) => {
+    const { waiting, waitingIn } = trackerView(hosts, NOW);
+    return { waiting, in: Object.fromEntries(waitingIn) };
+  };
+
+  it.each([
+    ['waiting_on_operator', 1], ['todo', 0], ['in_progress', 0], ['blocked', 0], ['done', 0],
+  ] as const)('counts an item that is %s %i times, and never one that is postponed or away', (status, count) => {
+    const one = item('1', { status });
+    const expected = count === 0 ? { waiting: 0, in: {} } : { waiting: 1, in: { [HERE_ID]: 1 } };
+    expect(counts(hostWith([one]))).toEqual(expected);
+    expect(counts(hostWith([{ ...one, postponedUntilMs: NOW + 1 }]))).toEqual({ waiting: 0, in: {} });
+    // Due again.
+    expect(counts(hostWith([{ ...one, postponedUntilMs: NOW }]))).toEqual(expected);
+    for (const away of [{ connection: DROPPED }, { spacesLive: false }]) {
+      expect(counts(hostWith([one], undefined, away))).toEqual({ waiting: 0, in: {} });
+    }
+  });
+
+  it('adds the questions, and keeps spaces of one path on two hosts apart', () => {
+    const mini = hostWith([item('1', { status: 'waiting_on_operator' })], undefined, { questions: [asked('/src/widgets'), asked('/src/other')], questionsTotal: 2 });
+    const studio = { ...hostWith([item('1', { status: 'waiting_on_operator' })]), name: 'studio', hostId: HOST_B };
+    expect(counts(mini, studio)).toEqual({ waiting: 4, in: { [HERE_ID]: 2, [OTHER_ID]: 1, [spaceKeyId({ hostId: HOST_B, path: '/src/widgets' })]: 1 } });
+    expect(counts({ ...mini, connection: DROPPED }, studio).waiting).toBe(1);
+  });
+
+  it('has the questions its host sent no text of in the total only', () => {
+    expect(counts(hostWith([], undefined, { questions: [asked('/src/other')], questionsTotal: 5 }))).toEqual({ waiting: 5, in: { [OTHER_ID]: 1 } });
+  });
+
+  it('lists nothing for a space when none is selected', () => {
+    expect(filterTracker(trackerView([hostWith([item('1')])], NOW), 'space', { space: null, agent: null }).groups).toEqual([]);
   });
 });
 

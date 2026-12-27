@@ -33,6 +33,7 @@ async function mountApp(tracker: TrackerItem[], patch: Partial<HostView> = {}, n
   const hostsPort = new MemoryHostsPort(snapshot([hostOf(tracker, patch)]));
   const layoutPort = new MemoryLayoutPort();
   const actions = new MemoryTerminalActionPort();
+  const panelPort = new MemoryPanelPort();
   const pages = new MemoryOpenUrlPort();
   const state: ClientState = {
     ...defaultClientState(),
@@ -48,7 +49,7 @@ async function mountApp(tracker: TrackerItem[], patch: Partial<HostView> = {}, n
       createAdapter={fakeXtermFactory().factory}
       terminalActionPort={actions}
       openUrlPort={pages}
-      panelPort={new MemoryPanelPort()}
+      panelPort={panelPort}
       now={now}
     />,
   );
@@ -61,7 +62,7 @@ async function mountApp(tracker: TrackerItem[], patch: Partial<HostView> = {}, n
     act(() => hostsPort.push(snapshot([hostOf(next, over)], String(revision))));
     await act(async () => {});
   };
-  return { push, actions, pages, layoutPort };
+  return { push, actions, pages, layoutPort, panelPort };
 }
 
 const tracker = () => screen.getByRole('region', { name: 'Tracker' });
@@ -120,6 +121,7 @@ describe('an item takes no focus', () => {
 
   it('and opens no group the user closed', async () => {
     const { push } = await mountApp([item(1)]);
+    click(inTracker('All'));
     click(inTracker(/^Waiting for you/));
     await push([item(1), item(2)]);
     expect(inTracker('▸Waiting for you (2)'.slice(1)).getAttribute('aria-expanded')).toBe('false');
@@ -129,13 +131,19 @@ describe('an item takes no focus', () => {
 
 describe('looking isnt starting', () => {
   const TODO = item(1, { status: 'todo' });
-  const line = () => inTracker(/^(widgets|alpha) ·/);
+  /** From the item's row in the rail, through its popup. */
+  const go = async (name: string) => {
+    click(inTracker('All'));
+    click(inTracker(/^Item 1/));
+    click(within(screen.getByRole('dialog')).getByRole('button', { name }));
+    await act(async () => {});
+    expect(screen.queryByRole('dialog')).toBeNull();
+  };
 
   it('shows the agent terminal of another space as a click on its rail row does', async () => {
     const { actions } = await mountApp([TODO]);
     expect(shownSpace()).toBe('alpha');
-    click(line());
-    await act(async () => {});
+    await go('Go to terminal');
     expect([shownSpace(), shownTerminal()]).toEqual(['widgets', AGENT]);
     expect(actions.itemCalls).toEqual([]);
   });
@@ -144,8 +152,7 @@ describe('looking isnt starting', () => {
     const spaces = [space(HOST_A, HERE, [BUILD, codex])];
     const { actions } = await mountApp([item(1, { status: 'todo', space: HERE })], { spaces });
     expect(shownTerminal()).not.toBe(AGENT);
-    click(line());
-    await act(async () => {});
+    await go('Go to terminal');
     expect([shownSpace(), shownTerminal()]).toEqual(['alpha', AGENT]);
     expect(actions.itemCalls).toEqual([]);
   });
@@ -153,8 +160,7 @@ describe('looking isnt starting', () => {
   it('shows the space when the terminal is gone', async () => {
     const spaces = [space(HOST_A, HERE, [BUILD]), space(HOST_A, WIDGETS)];
     await mountApp([item(1, { owner: { ...OWNER, presence: 'gone' } })], { spaces });
-    click(line());
-    await act(async () => {});
+    await go('Go to space');
     expect(shownSpace()).toBe('widgets');
   });
 });
@@ -179,20 +185,29 @@ describe('a link opens the page', () => {
 
   it('that it names, once, and also while the host is offline', async () => {
     const { pages, push } = await mountApp([LINKED]);
-    const link = inTracker('example/widgets#412');
+    click(inTracker('All'));
+    click(inTracker(new RegExp(`^${LINKED.title}`)));
+    const popup = within(screen.getByRole('dialog'));
+    const link = popup.getByRole('button', { name: 'example/widgets#412' });
     expect(link.title).toBe(URL);
     click(link);
     expect(pages.urls).toEqual([URL]);
     await push([LINKED], { connection: { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } });
-    click(inTracker('example/widgets#412'));
+    click(popup.getByRole('button', { name: 'example/widgets#412' }));
     expect(pages.urls).toEqual([URL, URL]);
   });
 
   it('or says that it did not', async () => {
     const { pages } = await mountApp([LINKED]);
     pages.openUrl = () => Promise.resolve(false);
-    click(inTracker('example/widgets#412'));
-    expect((await within(tracker()).findByRole('alert')).textContent).toBe("Couldn't open the page in the browser.");
+    click(inTracker('All'));
+    click(inTracker(new RegExp(`^${LINKED.title}`)));
+    const popup = within(screen.getByRole('dialog'));
+    click(popup.getByRole('button', { name: 'example/widgets#412' }));
+    expect((await popup.findByRole('alert')).textContent).toBe("Couldn't open the page in the browser.");
+    // The row says it too, once the popup is closed.
+    click(popup.getByRole('button', { name: 'Close' }));
+    expect(within(tracker()).getByRole('alert').textContent).toBe("Couldn't open the page in the browser.");
   });
 });
 
@@ -214,10 +229,101 @@ it('an agent idle long before the Start has its 30 seconds to answer it', async 
   });
   const started = item(1, { status: 'todo', start });
   await push([started]);
+  click(inTracker('All'));
+  click(inTracker(/^Item 1/));
+  const popup = screen.getByRole('dialog');
   at += 29_000;
   await push([{ ...started }]);
-  expect(tracker().textContent).toContain('Sent to codex');
+  expect(popup.textContent).toContain('Sent to codex');
   at += 2_000;
   await push([{ ...started }]);
-  expect(tracker().textContent).toContain('No answer yet');
+  expect(popup.textContent).toContain('No answer yet');
+});
+
+describe('the number on a space (#540)', () => {
+  const ITEMS = [item(1), item(2), item(3, { space: HERE }), item(4, { status: 'todo' })];
+  const number = (name: string) => screen.queryByRole('button', { name: new RegExp(` waiting for you in ${name}$`) });
+  const lines = () => [...tracker().querySelectorAll('.tracker-open-title')].map((line) => line.textContent);
+
+  it('is by the rule of the Tracker’s own, and goes with the host', async () => {
+    const { push } = await mountApp(ITEMS);
+    expect([number('alpha')?.textContent, number('widgets')?.textContent]).toEqual(['1 waiting for you in alpha', '2 waiting for you in widgets']);
+    expect(tracker().querySelector('.tracker-count')!.textContent).toBe('3 waiting for you');
+    await push([item(1, { postponedUntilMs: NOW + 60_000 }), item(2, { status: 'done', doneBy: 'agent' })]);
+    expect([number('alpha'), number('widgets')]).toEqual([null, null]);
+    await push(ITEMS, { connection: { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } });
+    expect([number('alpha'), number('widgets')]).toEqual([null, null]);
+  });
+
+  it('selects the space and shows its items, however the Tracker was left, with the focus where it is', async () => {
+    const { actions } = await mountApp(ITEMS);
+    click(inTracker('All'));
+    click(inTracker(/^Waiting for you/));
+    click(inTracker(/^Tracker/));
+    const pressed = number('widgets')!;
+    act(() => pressed.focus());
+    fireEvent.click(pressed, { detail: 0 });
+    await act(async () => {});
+    expect(shownSpace()).toBe('widgets');
+    expect(inTracker(/^Tracker/).getAttribute('aria-expanded')).toBe('true');
+    expect(inTracker('This space').getAttribute('aria-pressed')).toBe('true');
+    expect(lines()).toEqual(['Item 1', 'Item 2', 'Item 4']);
+    expect(document.activeElement).toBe(pressed);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(actions.itemCalls).toEqual([]);
+  });
+
+  it('and the second half of a double click on it opens no item', async () => {
+    await mountApp(ITEMS);
+    click(number('widgets')!);
+    await act(async () => {});
+    fireEvent.click(inTracker(/^Item 1/), { detail: 2 });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe('the popup of an item (#540)', () => {
+  const openOne = () => {
+    click(inTracker('All'));
+    click(inTracker(/^Item 1/));
+    return screen.getByRole('dialog');
+  };
+
+  it('has the window under it still, and the palette stays away', async () => {
+    await mountApp([item(1)]);
+    const popup = openOne();
+    const shell = document.querySelector<HTMLElement>('.shell')!;
+    expect(shell.hasAttribute('inert')).toBe(true);
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    fireEvent.keyDown(popup, { key: 'Escape' });
+    expect(shell.hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).toBe(inTracker(/^Item 1/));
+  });
+
+  it('stays through whatever arrives, also a records panel, which waits for it', async () => {
+    const { push, panelPort } = await mountApp([item(1)]);
+    const popup = openOne();
+    const focused = document.activeElement;
+    act(() => panelPort.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+      list: {
+        space: HERE, closedPanels: [], skipped: [], error: null,
+        panels: [{ id: 'log', title: 'Log', renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null, lifetime: 'scratch' }],
+      },
+    }));
+    await push([item(1), item(2)]);
+    expect(screen.getAllByRole('dialog')).toEqual([popup]);
+    expect(document.activeElement).toBe(focused);
+    fireEvent.keyDown(popup, { key: 'Escape' });
+    expect(screen.getByRole('dialog').textContent).toContain('Log');
+  });
+
+  it('follows its item though another space is not selected, and keeps to the one opened', async () => {
+    const { push } = await mountApp([item(1), item(2, { space: HERE })]);
+    const popup = openOne();
+    await push([item(1, { title: 'Changed' }), item(2, { space: HERE })]);
+    expect(within(popup).getByRole('heading', { level: 2 }).textContent).toBe('Changed');
+    expect(shownSpace()).toBe('alpha');
+  });
 });

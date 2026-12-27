@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { placeIn, placesOf, rowRead } from '../../src/shell/trackerHold';
+import { placeIn, placesOf } from '../../src/shell/trackerHold';
 
 /** A list 100 px high at 50, scrolled by `scrolled`: a group's name and rows of 20 px. */
 function list(rows: number, scrolled: number, height = 100): HTMLElement {
   const box = document.createElement('div');
-  box.innerHTML = `<section data-place="todo">${Array.from({ length: rows }, (_, n) => `<li data-place="${n}" data-open></li>`).join('')}</section>`;
+  box.innerHTML = `<section data-place="todo">${Array.from({ length: rows }, (_, n) => `<li data-place="${n}"></li>`).join('')}</section>`;
   const rect = (element: Element, top: number, high: number) =>
     vi.spyOn(element, 'getBoundingClientRect').mockImplementation(() => {
       reads += 1;
@@ -19,15 +19,6 @@ let reads = 0;
 
 afterEach(() => {
   vi.restoreAllMocks();
-});
-
-it('an open row is read only while some of it is in sight', () => {
-  expect(rowRead(list(2, 0))).toBe('0');
-  // The first two end just above the list, or all begin just under it.
-  expect(rowRead(list(3, 60))).toBe('2');
-  expect(rowRead(list(2, 60))).toBeNull();
-  expect(rowRead(list(2, -100))).toBeNull();
-  expect(rowRead(list(2, 0, 0))).toBeNull();
 });
 
 it('holds the row wanted and those in sight above it, and measures no more', () => {

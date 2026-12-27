@@ -20,7 +20,7 @@ import { HOST_A, agent, host, snapshot, space, terminal } from '../support/snaps
 import { installTerminalDom } from '../support/terminalDom';
 import { NOW, item } from '../support/trackerItems';
 
-import { ALPHA, BETA, tile, layoutTab, ALPHA_TABS, linking, toPanel, mountApp, button, press, alert, shownSpace, shownPanelTab, focusedTile, settle, split } from '../support/pressApp';
+import { ALPHA, BETA, tile, layoutTab, ALPHA_TABS, linking, toPanel, mountApp, linkInPopup, pressLink, alert, shownSpace, shownPanelTab, focusedTile, settle, split } from '../support/pressApp';
 
 beforeEach(() => {
   installTerminalDom();
@@ -33,9 +33,9 @@ describe('a panel link shows the panel', () => {
   it('in a tab behind, and in a hidden layout tab', async () => {
     const { layoutPort } = await mountApp([linking(1, toPanel('p2', 'The plan')), linking(2, toPanel('p3'))]);
     expect(shownPanelTab()).toEqual(['p1']);
-    await press('Panel: The plan');
+    await pressLink('Panel: The plan');
     expect(shownPanelTab()).toEqual(['p2']);
-    await press('Panel: p3');
+    await pressLink('Panel: p3');
     expect(shownPanelTab()).toEqual(['p3']);
     expect(layoutPort.calls.some((call) => call.kind === 'mutate')).toBe(false);
   });
@@ -51,7 +51,7 @@ describe('a panel link shows the panel', () => {
 
   it('and what became of the panel later is not told of a press that ended', async () => {
     const { list } = await mountApp([linking(1, toPanel('p2'))]);
-    await press('Panel: p2');
+    await pressLink('Panel: p2');
     await list(['p1', 'p3'], [], null);
     expect(alert()).toBeUndefined();
   });
@@ -59,7 +59,7 @@ describe('a panel link shows the panel', () => {
   it('in the focused tile when no tile holds it', async () => {
     const { layoutPort, list } = await mountApp([linking(1, toPanel('p4'))]);
     await list(['p1', 'p2', 'p3', 'p4'], [], null);
-    await press('Panel: p4');
+    await pressLink('Panel: p4');
     expect(layoutPort.calls.filter((call) => call.kind === 'mutate').at(-1)).toMatchObject({
       ops: [expect.objectContaining({ panel: 'p4', tile: 't1' })],
     });
@@ -70,13 +70,13 @@ describe('a panel link shows the panel', () => {
     const { panels, list } = await mountApp([linking(1, toPanel('p4'))]);
     const reopen = vi.spyOn(panels, 'reopenPanel').mockResolvedValue();
     await list(['p1', 'p2', 'p3'], ['p4'], null);
-    await press('Panel: p4');
+    await pressLink('Panel: p4');
     expect(reopen).toHaveBeenCalledWith(HOST_A, ALPHA, 'p4', 't1');
   });
 
   it('or says that it is gone', async () => {
     await mountApp([linking(1, toPanel('gone', 'Migration plan'))]);
-    await press('Panel: Migration plan');
+    await pressLink('Panel: Migration plan');
     expect(alert()).toBe('The panel "Migration plan" isn\'t there any more');
   });
 
@@ -84,10 +84,10 @@ describe('a panel link shows the panel', () => {
     const { layout, list, layoutPort } = await mountApp([linking(1, toPanel('p4')), linking(2, toPanel('p2'))]);
     await layout(ALPHA_TABS, true);
     await list(['p1', 'p2', 'p3', 'p4'], [], null);
-    await press('Panel: p4');
+    await pressLink('Panel: p4');
     expect(alert()).toBe('This layout is read-only');
     expect(layoutPort.calls.some((call) => call.kind === 'mutate')).toBe(false);
-    await press('Panel: p2');
+    await pressLink('Panel: p2');
     expect(shownPanelTab()).toEqual(['p2']);
   });
 });
@@ -98,7 +98,7 @@ describe('a file link opens the file', () => {
   it('in the focused tile, once, and nothing before the press', async () => {
     const { panels, layout } = await mountApp([linking(1, PLAN)]);
     expect(panels.opens).toEqual([]);
-    await press('docs/plan.md');
+    await pressLink('docs/plan.md');
     expect(panels.opens).toMatchObject([{ hostId: HOST_A, space: ALPHA, path: 'docs/plan.md', tile: 't1' }]);
     await settle(() => panels.opens[0]!.resolve('f1'));
     // The host makes it the shown one of its tile.
@@ -117,18 +117,18 @@ describe('a file link opens the file', () => {
 
   it('or shows the panel it has in a hidden layout tab', async () => {
     const { panels } = await mountApp([linking(1, PLAN)]);
-    await press('docs/plan.md');
+    await pressLink('docs/plan.md');
     await settle(() => panels.opens[0]!.resolve('p3'));
     expect(shownPanelTab()).toEqual(['p3']);
   });
 
   it('or says why not, by its row', async () => {
     const { panels } = await mountApp([linking(1, PLAN)]);
-    await press('docs/plan.md');
+    await pressLink('docs/plan.md');
     await settle(() => panels.opens[0]!.reject(new PanelRequestError('invalid_request', "The path leads outside the project")));
     expect(alert()).toBe('The path leads outside the project');
     // The next press starts clean.
-    await press('docs/plan.md');
+    await pressLink('docs/plan.md');
     await settle(() => panels.opens[1]!.resolve('p2'));
     expect(alert()).toBeUndefined();
     expect(shownPanelTab()).toEqual(['p2']);
@@ -137,14 +137,14 @@ describe('a file link opens the file', () => {
   it('but not in a read-only layout', async () => {
     const { panels, layout } = await mountApp([linking(1, PLAN)]);
     await layout(ALPHA_TABS, true);
-    await press('docs/plan.md');
+    await pressLink('docs/plan.md');
     expect(panels.opens).toEqual([]);
     expect(alert()).toBe('This layout is read-only');
   });
 
   it('and shows nothing once the user has moved on', async () => {
     const { panels } = await mountApp([linking(1, PLAN)]);
-    await press('docs/plan.md');
+    await pressLink('docs/plan.md');
     fireEvent.keyDown(document.body, { key: 'a' });
     await settle(() => panels.opens[0]!.resolve('p2'));
     expect(shownPanelTab()).toEqual(['p1']);
@@ -156,7 +156,7 @@ describe('a refusal is told in the row of its press', () => {
   it('of a reopen', async () => {
     const { panels, list } = await mountApp([linking(1, toPanel('p4'))]);
     await list(['p1', 'p2', 'p3'], ['p4'], null);
-    await press('Panel: p4');
+    await pressLink('Panel: p4');
     await settle(() => panels.actions[0]!.reject(new PanelRequestError('invalid_request', 'panel.json is missing')));
     expect(alert()).toBe('panel.json is missing');
   });
@@ -169,11 +169,11 @@ describe('a refusal is told in the row of its press', () => {
       act(() => layoutPort.emit({ kind: 'error', hostId: HOST_A, request, code: 'invalid_request', message: 'no room' }));
       await act(async () => {});
     };
-    await press('Panel: p4');
+    await pressLink('Panel: p4');
     fireEvent.keyDown(document.body, { key: 'a' });
     await refuse();
     expect(alert()).toBeUndefined();
-    await press('Panel: p4');
+    await pressLink('Panel: p4');
     await refuse();
     expect(alert()).toBe('no room');
   });
@@ -186,7 +186,7 @@ describe('a press that the host has not answered in 10 seconds', () => {
   const ask = async () => {
     const app = await mountApp([linking(1, { file: 'docs/plan.md' })]);
     vi.useFakeTimers();
-    await press('docs/plan.md');
+    await pressLink('docs/plan.md');
     return app;
   };
   const pass = (ms: number) => act(() => vi.advanceTimersByTime(ms));
@@ -225,7 +225,7 @@ describe('a link into another space', () => {
     ['file', { file: 'a.md' }, 'a.md'],
   ])('waits for that space: %s', async (kind, link, name) => {
     const { panels, answer } = await mountApp([linking(1, link as ItemLink, BETA)]);
-    await press(name);
+    await pressLink(name);
     expect(shownSpace()).toBe('beta');
     expect(panels.opens).toEqual([]);
     await answer();
@@ -239,8 +239,8 @@ describe('a link into another space', () => {
 
   it('a newer choice wins', async () => {
     const { panels, layout, list } = await mountApp([linking(1, { file: 'a.md' }, BETA), linking(2, toPanel('p2'))]);
-    await press('a.md');
-    await press('Panel: p2');
+    await pressLink('a.md');
+    await pressLink('Panel: p2');
     expect(shownSpace()).toBe('alpha');
     await layout(ALPHA_TABS);
     await list(['p1', 'p2', 'p3']);
@@ -250,9 +250,9 @@ describe('a link into another space', () => {
 
   it('is dropped with its host, and its links are off meanwhile', async () => {
     const { panels, answer, hosts } = await mountApp([linking(1, { file: 'a.md' }, BETA)]);
-    await press('a.md');
+    await pressLink('a.md');
     await hosts(false);
-    const off = button('a.md: mac is offline');
+    const off = await linkInPopup('a.md: mac is offline');
     expect(off.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(off, { detail: 1 });
     await hosts(true);
