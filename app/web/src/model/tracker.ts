@@ -394,7 +394,9 @@ export function filterTracker(view: TrackerView, filter: TrackerFilter, { space,
 /** What the Tracker in a tile says when it lists nothing. */
 export function emptyText(filter: TrackerFilter, agent: TerminalSummary | null): string {
   if (filter === 'space') return 'Nothing from the agents of this space.';
-  if (filter === 'all') return 'Nothing yet. What your agents need from you shows here.';
+  if (filter === 'all') {
+    return 'Nothing yet. When an agent asks you for a decision, a review or an answer on a panel, or suggests work, it shows here.';
+  }
   if (agent === null || agent.agent === null || agent.state === 'exited') {
     return 'No agent is selected. Click the terminal of one in the rail.';
   }

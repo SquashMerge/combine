@@ -208,6 +208,21 @@ export function PanelPicker({
     stops[next]?.focus();
   }
 
+  const cancelButton = (
+    <button
+      ref={cancel}
+      type="button"
+      aria-disabled={busy}
+      onKeyDown={onButtonKeyDown}
+      onClick={(event) => {
+        if (heldKeyClick(event)) return;
+        cancelPicker();
+      }}
+    >
+      Cancel
+    </button>
+  );
+
   return (
     <div
       className="confirm-backdrop"
@@ -235,6 +250,7 @@ export function PanelPicker({
             port={port}
             unavailable={refusalFor(listing, step.type.reference)}
             waiting={waiting}
+            cancel={cancelButton}
             onPlaced={placed}
             onBack={() => {
               backed.current = true;
@@ -316,20 +332,7 @@ export function PanelPicker({
             ))}
           </>
         )}
-        <div className="confirm-actions">
-          <button
-            ref={cancel}
-            type="button"
-            aria-disabled={busy}
-            onKeyDown={onButtonKeyDown}
-            onClick={(event) => {
-              if (heldKeyClick(event)) return;
-              cancelPicker();
-            }}
-          >
-            Cancel
-          </button>
-        </div>
+        {step.kind === 'list' && <div className="confirm-actions">{cancelButton}</div>}
       </div>
     </div>
   );

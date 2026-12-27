@@ -209,6 +209,30 @@ describe('DataPanel', () => {
     expect(port.sends).toHaveLength(0);
   });
 
+  it('an_events_panel_with_no_events_says_what_it_waits_for_until_one_comes', async () => {
+    const events = (id: string, records: number, reference = 'combine@1/events') =>
+      pluginEntry(id, { plugin: { reference }, announce: { records } });
+    const { port, section, rerender } = mount(events('5', 0));
+    expect(section().textContent).not.toContain('Nothing yet');
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    act(() => port.resultSends[0]?.resolve(resultContent('5', 0)));
+    await waitFor(() => expect(section().textContent)
+      .toContain('Nothing yet. The events chosen for this panel appear here as they happen.'));
+    rerender(events('6', 1));
+    await waitFor(() => expect(port.resultSends).toHaveLength(2));
+    act(() => port.resultSends[1]?.resolve(resultContent('6', 1)));
+    await waitFor(() => expect(section().textContent).toContain('line 0'));
+    expect(section().textContent).not.toContain('Nothing yet');
+  });
+
+  it('another_plugins_empty_log_says_nothing_of_events', async () => {
+    const { port, section } = mount(pluginEntry('5', { announce: { records: 0 } }));
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    act(() => port.resultSends[0]?.resolve(resultContent('5', 0)));
+    await waitFor(() => expect(state(section())).toBe('current'));
+    expect(section().textContent).not.toContain('Nothing yet');
+  });
+
   it('a_row_click_reaches_open_url', async () => {
     const open = new MemoryOpenUrlPort();
     const { port, section } = mount(pluginEntry('5'), { openUrlPort: open });

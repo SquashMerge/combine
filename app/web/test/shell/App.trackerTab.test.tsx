@@ -381,7 +381,9 @@ describe('the filter follows', () => {
 
   it('says so when it lists nothing', async () => {
     await mountApp(BESIDE, 't1', []);
-    expect(within(list()).getByRole('status').textContent).toBe('Nothing yet. What your agents need from you shows here.');
+    expect(within(list()).getByRole('status').textContent).toBe(
+      'Nothing yet. When an agent asks you for a decision, a review or an answer on a panel, or suggests work, it shows here.',
+    );
     choose('space');
     expect(within(list()).getByRole('status').textContent).toBe('Nothing from the agents of this space.');
   });

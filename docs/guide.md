@@ -28,7 +28,7 @@ Agents can leave you a note of what they need: a decision, a review, or work the
 - **Start** (on a to-do) tells the agent to begin. The row then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
 - **Done** closes an item, and **Reopen** in the **Done** group brings it back.
 - **Postpone** puts an item away until later: in 1 hour, tomorrow or Monday at 9:00, or a date and time of your own, at most a year ahead. It waits in **Postponed**, isn't counted in the list or on the dock icon, and returns by itself at its time, without a sound or a notice. **Bring back** returns it at once. Questions can't be postponed.
-- **In a tile:** click a tile's `+` and pick **Tracker**, or run **Show the tracker here** in the command palette, to have the list beside your terminals. Above it, **Show** picks all items, those of this space, or those of the selected agent, the one whose terminal is active. The rail always lists all.
+- **In a tile:** click a tile's `+` and pick **Tracker**, or run **Show the tracker here** in the command palette, to have the list beside your terminals. While it is empty, it says what shows up there. Above it, **Show** picks all items, those of this space, or those of the selected agent, the one whose terminal is active. The rail always lists all.
 
 A new item never takes the keyboard, opens anything or moves the row you are pointing at. While your pointer is in the rail the list keeps its size: scroll it to see what has come in, or move the pointer away.
 
@@ -100,7 +100,7 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with tables, read-only task lists (`- [x]`), clickable `http(s)` URLs, syntax-highlighted fenced code blocks, and `mermaid` blocks drawn as diagrams |
 | **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts, labelled fields) |
-| **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
+| **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of what happens in the space (see [The Events panel](#the-events-panel)); runs no loader and needs no approval |
 | **Project file** | **Open file…** in the command palette, or agent (`show_file`) | A Markdown file of your project, in the same form as a note. The panel follows the file as it is saved; closing or removing the panel never changes the file |
 | **Local changes** | Panel picker (**Built-in → Local changes**) or `create_panel` with `combine@1/changes` | The diff of the project's files against a branch or commit, read by the daemon with `git`; needs no approval |
 
@@ -130,6 +130,12 @@ To see what changed in a project file, press **Changes** (the ± button) in its 
 *Changes in a project file come with the release after 0.1.0.*
 
 A link to lines of code shows them when it stands alone on its line or list item and is a GitHub permalink such as `https://github.com/owner/repo/blob/<full commit ID>/src/main.rs#L10-L20`. To get one, open the file on GitHub, press `y` and select the line numbers. A commit your project has is read from its own repository. For any other, the GitHub plugin asks GitHub with your `gh` login, after you approve that with the box's **Review sources** button.
+
+#### The Events panel
+
+Click a tile's `+`, pick **Plugin**, then **Built-in → Events**. Tick what you want to see: agents' status and turns, messages between agents, terminals, panels, layout changes, issues and pull requests, or plugins' events. The first two are ticked for you, so you can press **Place** at once.
+
+To follow single events, tick **Specific topics…** and type their names with a space between them, such as `terminal.finished`, or `agent/build.*` for every name that starts the same way. A panel takes up to 16 names or prefixes (a start with `.*` or `/*` at its end), counting those behind the boxes you ticked. One prefix can stand for any number of events. **Events to keep** is how many lines stay, from 1 to 200. To change what a panel shows, close it and add another.
 
 ### Seeing local changes
 

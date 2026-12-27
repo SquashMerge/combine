@@ -83,6 +83,19 @@ describe('PanelParamsForm', () => {
     expect(screen.queryByRole('textbox', { name: 'label' })).toBeNull();
   });
 
+  it("a_plugins_parameters_keep_their_own_names_even_when_they_are_the_events_panels", () => {
+    const { port } = mount({ type: { ...type, params: [
+      param({ name: 'topics' }), param({ name: 'keep', kind: 'integer', required: false, default: 50 }),
+    ] } });
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('spinbutton')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    expect(screen.getByRole('spinbutton', { name: 'keep' })).toBeTruthy();
+    type_('topics', 'anything at all');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ topics: 'anything at all' });
+  });
+
   it('focuses the first field', () => {
     mount();
     expect(document.activeElement).toBe(field('Repository'));
