@@ -17,6 +17,7 @@ const SHAPES: readonly GlyphShape[] = [
   'cross',
   'check',
   'bang',
+  'flag',
 ];
 
 const TERMINAL_STATES: readonly TerminalState[] = ['running', 'waiting', 'idle', 'exited', 'unknown'];

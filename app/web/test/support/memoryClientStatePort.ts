@@ -7,7 +7,7 @@ import {
   withSpaceOrder,
 } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { PopupBox, PopupBoxes, PopupKind } from '../../src/model/popupBox';
+import type { PopupBox, PopupBoxes, StoredPopup } from '../../src/model/popupBox';
 
 export type ClientStateWrite =
   | { kind: 'space'; hostId: HostId; path: string; state: ClientSpaceState }
@@ -18,13 +18,13 @@ export type ClientStateWrite =
 /** The popups' places, as the app's own file holds them. */
 export class MemoryPopups {
   popups: PopupBoxes = {};
-  readonly popupWrites: { popup: PopupKind; place: PopupBox | null }[] = [];
+  readonly popupWrites: { popup: StoredPopup; place: PopupBox | null }[] = [];
 
   loadPopups(): Promise<PopupBoxes> {
     return Promise.resolve(this.popups);
   }
 
-  setPopup(popup: PopupKind, place: PopupBox | null): Promise<void> {
+  setPopup(popup: StoredPopup, place: PopupBox | null): Promise<void> {
     this.popupWrites.push({ popup, place });
     const { [popup]: _old, ...rest } = this.popups;
     this.popups = place === null ? rest : { ...rest, [popup]: place };

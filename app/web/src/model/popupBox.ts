@@ -1,7 +1,9 @@
 import type { Rect } from './tileDrop';
 
-/** The popups that can be moved and resized. */
-export type PopupKind = 'detail' | 'records';
+/** The popups whose place is kept in a file (popups.rs). */
+export type StoredPopup = 'detail' | 'records';
+/** The popups that can be moved and resized. The Tracker's stays where it was left until the app quits. */
+export type PopupKind = StoredPopup | 'tracker';
 
 /**
  * Where the user left a popup, in CSS pixels from the window's top left corner. An axis the user
@@ -15,7 +17,7 @@ export interface PopupBox {
 }
 
 /** A popup that was never moved, or was put back, has none. */
-export type PopupBoxes = Readonly<Partial<Record<PopupKind, PopupBox>>>;
+export type PopupBoxes = Readonly<Partial<Record<StoredPopup, PopupBox>>>;
 
 export interface Size {
   width: number;
@@ -33,6 +35,7 @@ export const POPUP_MARGIN = 12;
 export const POPUP_MIN: Readonly<Record<PopupKind, Size>> = {
   detail: { width: 360, height: 300 },
   records: { width: 400, height: 400 },
+  tracker: { width: 320, height: 260 },
 };
 
 /** How far an arrow key moves or resizes, and with Shift. */
@@ -55,7 +58,7 @@ export function parsePopupBox(value: unknown): PopupBox | null {
 
 /** The stored boxes. A bad one is left out, so its popup has the standard size and place. */
 export function parsePopupBoxes(value: unknown): PopupBoxes {
-  const boxes: Partial<Record<PopupKind, PopupBox>> = {};
+  const boxes: Partial<Record<StoredPopup, PopupBox>> = {};
   if (typeof value !== 'object' || value === null) return boxes;
   for (const popup of ['detail', 'records'] as const) {
     const box = parsePopupBox((value as Record<string, unknown>)[popup]);

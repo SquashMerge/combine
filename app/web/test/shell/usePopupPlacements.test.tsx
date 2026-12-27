@@ -31,6 +31,17 @@ it('keeps each popup’s own place across a restart, and forgets one put back', 
   expect([popups.current.detail.box, popups.current.records.box]).toEqual([null, MOVED]);
 });
 
+it('keeps the Tracker’s popup where it is left, but not across a restart', async () => {
+  const port = new MemoryClientStatePort();
+  const popups = await start(port);
+  act(() => popups.current.tracker.onBox(MOVED));
+  act(() => vi.advanceTimersByTime(POPUP_WRITE_MS));
+  expect([popups.current.tracker.box, popups.current.detail.box]).toEqual([MOVED, null]);
+  expect(port.popupWrites).toEqual([]);
+  act(() => popups.current.tracker.onBox(null));
+  expect(popups.current.tracker.box).toBeNull();
+});
+
 it('writes a run of changes once', async () => {
   const port = new MemoryClientStatePort();
   const popups = await start(port);

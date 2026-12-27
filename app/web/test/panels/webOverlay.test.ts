@@ -102,6 +102,18 @@ it('watches the document only while a page may be seen', async () => {
   vi.restoreAllMocks();
 });
 
+it('goes below for the popup of a Tracker item, wherever that is moved to', async () => {
+  const popup = box(500, 500, 50, 50);
+  popup.className = 'tracker-popup';
+  document.body.append(popup);
+  await settle();
+  expect(under()).toBe(false);
+  popup.getBoundingClientRect = () => new DOMRect(200, 100, 50, 50);
+  popup.style.left = '200px';
+  await settle();
+  expect(under()).toBe(true);
+});
+
 it('stays above for one that is beside it', async () => {
   document.body.append(box(300, 100, 50, 50, { role: 'menu' }));
   await settle();
