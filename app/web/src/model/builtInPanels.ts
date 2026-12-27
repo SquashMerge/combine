@@ -78,3 +78,12 @@ export function builtInDescription(reference: string): string | null {
   return reference === CHANGES_REFERENCE
     ? "What has changed in this project's files, against a branch or commit" : null;
 }
+
+/**
+ * The label and hint of a built-in panel's parameter that its form asks for in the open, since the
+ * daemon's listing has no words for it. Null for any other, a plugin's included.
+ */
+export function builtInParamText(reference: string, name: string): { label: string; hint: string } | null {
+  return reference === EVENTS_REFERENCE && name === 'keep'
+    ? { label: 'Events to keep', hint: 'From 1 to 200. When there are more, the oldest go.' } : null;
+}

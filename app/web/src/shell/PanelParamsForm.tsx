@@ -1,8 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import type { HostId } from '../model/ids';
 import type { ParamListing, PanelTypeListing, ScalarValue, SettingsListing } from '../model/panels';
+import { EVENTS_REFERENCE, builtInParamText } from '../model/builtInPanels';
+import { defaultEventChoices, eventTopics } from '../model/eventTopics';
 import { neededParams, otherParams, parseField, sameScalar } from '../model/pluginPicker';
 import type { PanelPort } from '../ipc/port';
+import { EventTopicsField } from './EventTopicsField';
 
 interface PanelParamsFormProps {
   hostId: HostId;
@@ -16,6 +20,8 @@ interface PanelParamsFormProps {
   unavailable: string | null;
   /** Why Place must wait, such as a tile the daemon hasn't acknowledged yet; null when it needn't. */
   waiting?: string | null;
+  /** The dialog's Cancel button, drawn beside Place. */
+  cancel?: ReactNode;
   onPlaced: (panel: string) => void;
   onBack: () => void;
   onBusy: (busy: boolean) => void;
@@ -115,6 +121,16 @@ function Control({ id, param, raw, label, describedBy, disabled, onChange }: Fie
   );
 }
 
+/** Whether the Events form's checkboxes ask for `param`, in place of a text field. */
+function askedByChoices(type: PanelTypeListing, param: ParamListing): boolean {
+  return type.reference === EVENTS_REFERENCE && param.name === 'topics';
+}
+
+function initialEventTopics(): string {
+  const result = eventTopics(defaultEventChoices(), null);
+  return 'topics' in result ? result.topics : '';
+}
+
 /**
  * The form step of the picker. It asks only for what the type needs and the space's settings don't
  * give, and "Other parameters" shows the rest. Saving a value for the space and placing the panel
@@ -129,6 +145,7 @@ export function PanelParamsForm({
   port,
   unavailable,
   waiting = null,
+  cancel,
   onPlaced,
   onBack,
   onBusy,
@@ -137,8 +154,11 @@ export function PanelParamsForm({
   const root = useRef<HTMLDivElement>(null);
   const needed = neededParams(type, settings);
   const others = otherParams(type, settings);
+  // A parameter the app has words for is asked in the open; the rest stay under "Other parameters".
+  const worded = others.filter(({ param }) => builtInParamText(type.reference, param.name) !== null);
+  const folded = others.filter((other) => !worded.includes(other));
   const initial = (param: ParamListing, prefill: ScalarValue | null): string =>
-    rawOf(param.constValue ?? prefill, param.kind);
+    askedByChoices(type, param) ? initialEventTopics() : rawOf(param.constValue ?? prefill, param.kind);
   const [raw, setRaw] = useState<Record<string, string>>(() =>
     Object.fromEntries([
       ...needed.map((param) => [param.name, initial(param, null)] as const),
@@ -149,6 +169,8 @@ export function PanelParamsForm({
   const [saves, setSaves] = useState<Record<string, SaveState>>({});
   const [shown, setShown] = useState<ReadonlyMap<string, ScalarValue | null>>(() => new Map(settings.values));
   const [place, setPlace] = useState<PlaceState>({ kind: 'idle' });
+  /** Why the Events form's choices can't be placed. */
+  const [topicsProblem, setTopicsProblem] = useState<string | null>(null);
   const [showOthers, setShowOthers] = useState(false);
   const mounted = useRef(true);
 
@@ -270,7 +292,7 @@ export function PanelParamsForm({
       // An untouched control only shows the setting, the default or nothing; it is never user input.
       if (!touched.has(param.name) || atBaseline(param, prefill)) continue;
       const text = raw[param.name] ?? '';
-      if (text === '') continue;
+      if (text === '' && builtInParamText(type.reference, param.name) === null) continue;
       const result = parseField(param, text);
       if ('error' in result || baseline === null || !sameScalar(baseline, result.value)) out.push({ param, result });
     }
@@ -293,6 +315,7 @@ export function PanelParamsForm({
     return out;
   }
 
+  const topicsProblemId = `${idBase}-topics-problem`;
   const ready = params() !== null;
   const canPlace = ready && !busy && unavailable === null && waiting === null;
 
@@ -320,8 +343,9 @@ export function PanelParamsForm({
 
   function field(param: ParamListing, extras: { saveable: boolean; source?: string }) {
     const id = `${idBase}-${param.name}`;
-    const label = param.title ?? param.name;
-    const note = hint(param);
+    const words = builtInParamText(type.reference, param.name);
+    const label = words?.label ?? param.title ?? param.name;
+    const note = words?.hint ?? hint(param);
     const state = saveState(param.name);
     const error = problem(param);
     const describedBy = [
@@ -401,8 +425,24 @@ export function PanelParamsForm({
       {settings.state === 'unusable' && settings.reason !== null && (
         <p className="panel-params-hint">Space settings can't be used: {settings.reason}</p>
       )}
-      {needed.map((param) => field(param, { saveable: param.setting !== null }))}
-      {others.length > 0 && (
+      {needed.map((param) =>
+        askedByChoices(type, param) ? (
+          <EventTopicsField
+            key={param.name}
+            problemId={topicsProblemId}
+            problem={topicsProblem}
+            disabled={busy}
+            onChange={(chosen) => {
+              setTopicsProblem('error' in chosen ? chosen.error : null);
+              change(param, 'topics' in chosen ? chosen.topics : '');
+            }}
+          />
+        ) : (
+          field(param, { saveable: param.setting !== null })
+        ),
+      )}
+      {worded.map(({ param }) => field(param, { saveable: false }))}
+      {folded.length > 0 && (
         <div className="panel-params-others">
           <button
             type="button"
@@ -413,31 +453,42 @@ export function PanelParamsForm({
             Other parameters
           </button>
           {showOthers && (
-            <div id={`${idBase}-others`}>
-              {others.map(({ param, prefill }) =>
+            <div id={`${idBase}-others`} className="panel-params-fields">
+              {folded.map(({ param, prefill }) =>
                 field(param, { saveable: param.setting !== null && param.constValue === null, source: sourceText(resolution(param, prefill).from) }),
               )}
             </div>
           )}
         </div>
       )}
-      {waiting !== null && <p className="panel-params-hint">{waiting}</p>}
-      {place.kind === 'failed' && (
-        <p className="panel-params-error" role="alert">
-          {place.message}
-        </p>
-      )}
-      <div className="confirm-actions">
-        <button type="button" aria-disabled={busy} onClick={() => !busy && onBack()}>
-          Back
-        </button>
-        <button
-          type="button"
-          aria-disabled={!canPlace}
-          onClick={() => void placePanel()}
-        >
-          {place.kind === 'placing' ? 'Placing…' : 'Place'}
-        </button>
+      {/* Stays in sight while the parameters scroll, with why Place can't be pressed. */}
+      <div className="panel-params-footer">
+        {/* Always there on the Events form, so a screen reader hears its text come. */}
+        {needed.some((param) => askedByChoices(type, param)) && (
+          <p id={topicsProblemId} className="panel-params-error" role="status">
+            {topicsProblem}
+          </p>
+        )}
+        {waiting !== null && <p className="panel-params-hint">{waiting}</p>}
+        {place.kind === 'failed' && (
+          <p className="panel-params-error" role="alert">
+            {place.message}
+          </p>
+        )}
+        <div className="confirm-actions">
+          <button type="button" className="panel-params-back" aria-disabled={busy} onClick={() => !busy && onBack()}>
+            Back
+          </button>
+          {cancel}
+          <button
+            type="button"
+            aria-disabled={!canPlace}
+            aria-describedby={topicsProblem !== null ? topicsProblemId : undefined}
+            onClick={() => void placePanel()}
+          >
+            {place.kind === 'placing' ? 'Placing…' : 'Place'}
+          </button>
+        </div>
       </div>
     </div>
   );

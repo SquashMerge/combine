@@ -7,7 +7,7 @@ import {
   PanelRequestError,
 } from '../model/panels';
 import {
-  BRANCH_REVIEW_KIND, CHANGES_BASE_SETTING, CHANGES_REFERENCE, REVIEWS_PANEL, REVIEWS_SETTING,
+  BRANCH_REVIEW_KIND, CHANGES_BASE_SETTING, CHANGES_REFERENCE, EVENTS_REFERENCE, REVIEWS_PANEL, REVIEWS_SETTING,
 } from '../model/builtInPanels';
 import { LogPause } from '../model/logPause';
 import { NATIVE_SITE } from '../model/panelView';
@@ -1248,6 +1248,9 @@ function DataPanelInstance({
     };
   }
   const shownActions = viewActions;
+  // An empty log says nothing by itself, and an Events panel starts as one.
+  const noEvents = view.content && drawn?.announcement.records === 0 && entry.kind === 'listed'
+    && entry.summary.plugin?.reference === EVENTS_REFERENCE;
   const rendering = state.plugin.rendering;
   // Child readiness runs before our layout sync. Do not commit a candidate for the previous
   // announcement or session, even if its last asset settled in this very render.
@@ -1383,6 +1386,9 @@ function DataPanelInstance({
           {notice}
         </p>
       ))}
+      {noEvents && (
+        <p className="data-panel-status">Nothing yet. The events chosen for this panel appear here as they happen.</p>
+      )}
       {view.content && !view.greyed && relatedProblem?.isLive() === true && (
         <p className="data-panel-status" role="status" data-testid="related-ref-refusal">
           {relatedProblem.message}

@@ -26,8 +26,7 @@
 }
 
 .panel-picker-group,
-.panel-params-field,
-.panel-params-others {
+.panel-params-field {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -63,8 +62,118 @@
   color: var(--text-muted);
 }
 
+.panel-params,
+.panel-params-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.panel-params-others {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.panel-params-fields {
+  align-self: stretch;
+}
+
+.panel-params input:not([type="checkbox"]),
+.panel-params select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--text);
+}
+
+.panel-params input[type="number"] {
+  max-width: 120px;
+}
+
+.panel-params-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.panel-params-choices legend,
+.panel-params-field > label {
+  font-weight: 600;
+}
+
+.panel-params-choices legend {
+  margin-bottom: 8px;
+  padding: 0;
+}
+
+/* The box in a column of its own, with what belongs to it under its label. */
+.panel-params-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: center;
+}
+
+.panel-params input[type="checkbox"] {
+  margin: 0;
+}
+
+.panel-params input[type="checkbox"]:focus-visible {
+  outline-offset: 2px;
+}
+
+.panel-params-choice > :not(input, label) {
+  grid-column: 2;
+}
+
+.panel-params-choice > .panel-params-field {
+  margin-top: 8px;
+}
+
 .panel-params-hint {
   color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* Over the dialog's own padding, so nothing shows below it. The line says that the form goes on under it. */
+.panel-params-footer {
+  position: sticky;
+  bottom: -20px;
+  display: flex;
+  flex-direction: column;
+  margin: 0 -20px -20px;
+  padding: 12px 20px 20px;
+  border-top: 1px solid var(--control-border);
+  background: var(--raised);
+}
+
+.panel-params-footer > p:not(:empty) {
+  margin-bottom: 12px;
+}
+
+/* A field the keyboard reaches is scrolled clear of the footer. */
+.panel-params :is(input, select, button) {
+  scroll-margin-bottom: 120px;
+}
+
+.panel-params-footer button {
+  scroll-margin-bottom: 0;
+}
+
+/* Back at the left end, Cancel and Place at the right. */
+.panel-params-back {
+  margin-right: auto;
 }
 
 .panel-params-saved {
