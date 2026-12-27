@@ -102,9 +102,15 @@ export type DiffPlace =
       at: 'other' | 'unloaded' | 'gone' | 'hidden' | 'outdated';
     };
 
-/** Never with an all-zero ID: the parser takes one for none. */
+/**
+ * The blob ID of a comment on a thread under its line, where the diff doesn't tell that side's version.
+ * It names none, as Git's zeros do; `null` is for a thread without a line.
+ */
+export const UNTOLD = '0'.repeat(ID_CHARACTERS);
+
+/** Never with an all-zero ID: the parser takes one for none, and `UNTOLD` is no start of another. */
 function sameBlob(a: string | null, b: string | null): boolean {
-  if (a === null || b === null) return false;
+  if (a === null || b === null || a === UNTOLD || b === UNTOLD) return false;
   const length = Math.min(a.length, b.length);
   return length >= ID_CHARACTERS && a.slice(0, length) === b.slice(0, length);
 }
@@ -127,7 +133,11 @@ export function locate(anchor: DiffAnchor, { files, subject, complete }: DrawnDi
   for (const file of files) if (file.path === anchor.path) nodes.push(file);
   if (nodes.length === 0) return { place: { at: complete ? 'gone' : 'unloaded' } };
   const sections = nodes.flatMap((node) => parsedFile(node).sections.map((each, section) => (
-    { node, section, hunks: each.hunks, blob: side === 'old' ? each.oldId : each.newId })));
+    {
+      node, section, hunks: each.hunks, blob: side === 'old' ? each.oldId : each.newId,
+      // GitHub's list of files doesn't tell the version before a change (`diff.js`).
+      untold: side === 'old' && (each.oldId === null ? each.newId !== null : anchor.blob === null || anchor.blob === UNTOLD),
+    })));
   let same: BoundDiff | undefined;
   for (const { node, section, hunks, blob } of sections) {
     if (!sameBlob(blob, anchor.blob)) continue;
@@ -138,12 +148,24 @@ export function locate(anchor: DiffAnchor, { files, subject, complete }: DrawnDi
   }
   if (same !== undefined) return { node: same, place: { at: 'hidden' } };
   const lost: Located = { node: nodes[0]!, place: { at: 'outdated' } };
-  // A review thread that was found nowhere has no version, and its quote alone may be a twin's.
+  // A review thread that was listed at the top of its file has no line, whatever is at its numbers.
   if (anchor.about != null && anchor.blob === null) return lost;
   // Compared with another base, the same text is mostly on other lines (#504).
   if (anchor.subject?.label !== subject?.label) return lost;
   const quoted = anchor.lines;
   if (quoted.length !== end - start + 1 || quoted.some(({ cut }) => cut)) return lost;
+  // Where a version isn't told, only the same text at the same numbers is the same lines, never a twin's.
+  const untold = sections.filter((each) => each.untold && each.hunks.some((hunk) => sideLines(hunk, side).length > 0));
+  if (untold.length > 0) {
+    const kept = untold.filter(({ hunks }) => {
+      const at = new Map(hunks.flatMap((hunk) => sideLines(hunk, side)).map(({ line }) => [line.n, line.text]));
+      return quoted.every(({ text }, i) => at.get(start + i) === text);
+    });
+    const [only] = kept;
+    return kept.length !== 1 || only === undefined ? lost
+      : { node: only.node, place: { at: 'moved', side, section: only.section, start, end, blob: only.blob ?? anchor.blob } };
+  }
+  if (anchor.about != null && anchor.blob === UNTOLD) return lost;
   let moved: Located | undefined;
   for (const { node, section, hunks, blob } of sections) {
     for (const hunk of hunks) {

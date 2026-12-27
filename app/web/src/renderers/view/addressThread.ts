@@ -2,7 +2,7 @@
 import { typedLink } from '../../model/commentPrompt';
 import type { AboutThread, DiffAnchor, DiffSubject, QuotedLine, Said } from '../../model/panelThreads';
 import type { BoundDiff, BoundThread } from './binder';
-import { quote, QUOTE_LINES, sideLines, startOf } from './diffComments';
+import { quote, QUOTE_LINES, sideLines, startOf, UNTOLD } from './diffComments';
 import { parsedFile } from './diffList';
 
 /** What the host takes of a thread: an author's name, and both texts together. */
@@ -62,7 +62,9 @@ export function threadAnchor(
     const count = start === undefined ? was?.lines.length ?? 1 : end - start + 1;
     const kept = lastLines(lines.slice(Math.max(0, last + 1 - count), last + 1)
       .map(({ line, changed }) => ({ text: line.text, changed })));
-    return { ...on, section, start: end - kept.length + 1, end, blob: side === 'old' ? of.oldId : of.newId, lines: quote(kept) };
+    // Told from a listed thread's, also once it is stored: this one has a line.
+    const blob = side === 'new' ? of.newId : of.oldId ?? (of.newId === null ? null : UNTOLD);
+    return { ...on, section, start: end - kept.length + 1, end, blob, lines: quote(kept) };
   }
   return null;
 }

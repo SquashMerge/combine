@@ -103,6 +103,7 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
         ['deletions', member('pointer')],
         ['binary', member('pointer')],
         ['threads', member('pointer')],
+        ['url', member('pointer')],
         TOOLTIP,
         ON,
         EMPTY,
@@ -428,6 +429,7 @@ export interface DiffNode {
   deletions?: string;
   binary?: string;
   threads?: string;
+  url?: string;
   tooltip?: string;
   on?: On;
   empty?: EmptyNode;

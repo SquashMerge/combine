@@ -64,6 +64,17 @@ Diff and Pull request detail ask a second source, `github-pr-review`, for what r
 - A deleted account shows as `ghost`. A comment the project hid comes without its text, and a comment or review you haven't submitted yet is left out.
 - If the source isn't approved, fails or is slow, the diff and the details still show, and a note says what is missing. Each request costs one point of GitHub's 5,000 an hour.
 
+## Large pull requests
+
+GitHub refuses the whole diff of a pull request with more than 20,000 changed lines, and Combine one of more than 2,000,000 bytes. **Diff** then asks for the pull request's list of files instead, through `github-pr-files` (`gh api`, a read-only `GET`), 50 files at a time, or 10 when those are too large together. Files look the same, with line numbers, line comments and reviewers' threads. **Load more** gets the next ones.
+
+- A file GitHub sends no changes for says so and links to them on GitHub: a binary or very large file, a file over the lines GitHub puts in one answer, or one with only its name or mode changed. GitHub doesn't say which it is.
+- GitHub lists at most 3,000 files of a pull request. A note says when that many are shown.
+- When a pull request takes several pages, reviewers' comments on files that aren't in its diff any more aren't shown.
+- `gh pr diff` says why it failed only in words that Combine doesn't read, so the list of files is asked for after any such failure. If that fails too, the panel says why: no such pull request, `gh` not signed in, or GitHub's rate limit.
+
+A pull request within the limits is fetched as before, with one request for the diff and one for the threads.
+
 ## Filtering by assignee
 
 Issues and Pull requests take an optional `assignee` parameter, bound to the `github.assignee` space setting:
@@ -106,7 +117,7 @@ You need `gh` installed and signed in on each host whose spaces show these panel
 
 Add these entries to the `cli` list of the host's `settings.json` (in the folder of the daemon's `daemon.json`, usually `~/.config/combine/settings.json`). Before approval, change each `program` to the actual absolute path of `gh` on that host. Run `which gh` to find it: the example uses `/opt/homebrew/bin/gh` (Apple silicon with Homebrew); an Intel Mac may use `/usr/local/bin/gh`. The selection panels use the verified version above.
 
-The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively; Pull request detail and Diff also use `github-pr-review` for the reviews and review threads, and show the rest without it; Branch reviews uses `github-branch-pr` and `github-pr-review`. No panel uses `github-file`: the daemon calls it for a permalink in a Markdown panel (see Lines below a permalink). The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
+The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively; Pull request detail and Diff also use `github-pr-review` for the reviews and review threads, and show the rest without it; Diff uses `github-pr-files` for a pull request whose whole diff can't be had (see Large pull requests); Branch reviews uses `github-branch-pr` and `github-pr-review`. No panel uses `github-file`: the daemon calls it for a permalink in a Markdown panel (see Lines below a permalink). The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
 
 ```json
 {
@@ -349,6 +360,20 @@ The default entries are `github-issues`, `github-prs` and `github-runs` for the 
       "ttl_ms": 0
     },
     {
+      "label": "github-pr-files",
+      "program": "/opt/homebrew/bin/gh",
+      "args": ["api", "--hostname", "github.com", "--method", "GET", "{path}"],
+      "slots": {
+        "path": {
+          "type": "string",
+          "pattern": "repos/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})/pulls/[1-9][0-9]{0,9}/files\\?per_page=(10|50)&page=[1-9][0-9]{0,2}"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 5000,
+      "ttl_ms": 0
+    },
+    {
       "label": "github-pr-review",
       "program": "/opt/homebrew/bin/gh",
       "args": ["api", "graphql", "--hostname", "github.com",
@@ -419,7 +444,7 @@ The default entries are `github-issues`, `github-prs` and `github-runs` for the 
 }
 ```
 
-For a fresh install, add these twenty-one entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
+For a fresh install, add these twenty-two entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
 
 ### 2. Approve the entries
 
@@ -433,6 +458,7 @@ combine approvals approve github-issue-detail
 combine approvals approve github-pr-detail
 combine approvals approve github-pr-checks
 combine approvals approve github-pr-diff
+combine approvals approve github-pr-files
 combine approvals approve github-pr-review
 combine approvals approve github-branch-pr
 # for the lines below permalinks to commits the project does not have:
@@ -465,7 +491,7 @@ From a checkout of this repository:
 combine plugin install plugins/github
 ```
 
-It shows every file with its SHA-256, the eight panel types and the twenty-one CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
+It shows every file with its SHA-256, the eight panel types and the twenty-two CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
 
 ### 4. Add the panels
 
@@ -481,9 +507,11 @@ Whoever writes a Markdown panel or a followed file chooses which file is read: w
 
 ## Upgrading the starter
 
-After upgrading Combine, rerun `combine plugin setup github`. With GitHub 2.4.0, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
+After upgrading Combine, rerun `combine plugin setup github`. With GitHub 2.5.0, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
 
-2.4.0 adds one source, `github-file`, and changes none of the other twenty, so their approvals stay valid. It needs the Combine daemon it ships with.
+2.5.0 adds one source, `github-pr-files`, and changes none of the other twenty-one, so their approvals stay valid: setup asks for the new one only. It needs the Combine daemon it ships with, since an older one refuses a file that links to its changes.
+
+2.4.0 adds one source, `github-file`, and changes none of the other twenty, so their approvals stay valid.
 
 2.3.0 adds two sources, `github-pr-review` and `github-branch-pr`, and changes none of the other eighteen, so their approvals stay valid: setup asks for the new ones only. It needs a daemon that knows review threads, since an older one refuses a diff with them. Setup installs the matching release; take care only when you install this folder by hand.
 
@@ -536,6 +564,6 @@ When a `gh` call fails, the loader reports one error with no records. The panel 
 | `source_timeout` | `gh` took longer than `timeout_ms`. |
 | `rate_limited` | The call failed recently and waits out its backoff (10 s, doubling up to 10 min). |
 
-If only `github-pr-review` fails or isn't approved, Diff and Pull request detail keep their records and add its error, which the panel shows as a note.
+Diff doesn't fail when only `gh pr diff` does: see Large pull requests. If only `github-pr-review` fails or isn't approved, Diff and Pull request detail keep their records and add its error, which the panel shows as a note.
 
 Any other panel whose entry isn't approved fails with the run code `not_approved` instead, and its header says the loader called a CLI source that isn't approved on this host.

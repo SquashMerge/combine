@@ -145,8 +145,8 @@ describe('the summary', () => {
     expect(Object.keys(rows)).toEqual(['Runs with', 'Uses', 'Runs in']);
     const folded = body().querySelector('dd details') as HTMLDetailsElement;
     expect(folded.open).toBe(false);
-    expect(folded.querySelector('summary')!.textContent).toBe('21 commands on build-mini');
-    expect(folded.querySelectorAll('li')).toHaveLength(21);
+    expect(folded.querySelector('summary')!.textContent).toBe('22 commands on build-mini');
+    expect(folded.querySelectorAll('li')).toHaveLength(22);
     expect([...folded.querySelectorAll('p')].map((part) => part.textContent)).toEqual([
       'The plugin lists these for all its panels, and this one may use any of them.',
       'They run with whatever sign-ins are set up there.',

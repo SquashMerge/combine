@@ -194,6 +194,11 @@ describe('buttons', () => {
     });
   });
 
+  it('gives a popup the × of a panel’s tab, always shown', () => {
+    expect(declarations('.popup-close')).toEqual(declarations('.tab-close'));
+    expect(declarations('.popup-close:hover')).toEqual({ color: 'var(--text)', background: 'var(--raised)' });
+  });
+
   it('dims a disabled button with the shared opacity', () => {
     expect(declarations('button:disabled').opacity).toBe('var(--disabled-opacity)');
     expect(declarations('button[aria-disabled="true"]').opacity).toBe('var(--disabled-opacity)');

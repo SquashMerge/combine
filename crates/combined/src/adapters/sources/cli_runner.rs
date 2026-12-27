@@ -4,7 +4,8 @@
 //! The approved program may itself be a script, run by its interpreter, or on macOS by /bin/sh
 //! when it has no `#!` line (the platform's spawn does that; on Linux such a script fails to
 //! start); either way its argv reaches it as literal words. It logs nothing: stderr is sent to the null device and never read, and no output,
-//! argument or environment value is written anywhere.
+//! argument or environment value is written anywhere. Of a failed command's output it keeps only the
+//! HTTP status of a web API's error.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -157,7 +158,13 @@ fn supervise(
             if let Some(code) = exit {
                 return match (code, output) {
                     (Some(0), Some(stdout)) => CommandEnd::Exited { stdout },
-                    (Some(code), _) => CommandEnd::Failed(CommandFailure::Status(code)),
+                    (Some(code), stdout) => {
+                        let http = stdout.as_deref().and_then(http_error);
+                        CommandEnd::Failed(match http {
+                            Some(http) => CommandFailure::Http { status: code, http },
+                            None => CommandFailure::Status(code),
+                        })
+                    }
                     (None, _) => CommandEnd::Failed(CommandFailure::Signal),
                 };
             }
@@ -189,6 +196,28 @@ fn supervise(
             Err(RecvTimeoutError::Disconnected) => return CommandEnd::Failed(CommandFailure::Io),
         }
     }
+}
+
+/// The longest output of a failed command that is looked at for an HTTP status.
+const HTTP_ERROR_MAX_BYTES: usize = 64 * 1024;
+
+/// The HTTP status a failed command's output names: `{ "message": …, "status": "404" }`, the error
+/// GitHub's API answers with and `gh api` prints. Only the number leaves this function.
+fn http_error(stdout: &[u8]) -> Option<u16> {
+    #[derive(serde::Deserialize)]
+    struct ApiError<'a> {
+        #[serde(rename = "message", borrow)]
+        _message: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        status: std::borrow::Cow<'a, str>,
+    }
+    if stdout.len() > HTTP_ERROR_MAX_BYTES {
+        return None;
+    }
+    let error: ApiError = serde_json::from_slice(stdout).ok()?;
+    let digits = error.status.len() == 3 && error.status.bytes().all(|byte| byte.is_ascii_digit());
+    let status = error.status.parse().ok().filter(|_| digits)?;
+    (400..=599).contains(&status).then_some(status)
 }
 
 /// Kills the group, waits at most [`REAP_WAIT`] for the child to be reaped, and gives `end`.

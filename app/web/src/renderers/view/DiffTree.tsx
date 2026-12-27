@@ -4,7 +4,7 @@ import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import type { BoundDiff } from './binder';
 import { commentsLabel } from './diffComments';
 import type { FileCards } from './diffComments';
-import { absentText, CHEVRON_FOLDED, CHEVRON_OPEN, CommentCount, countsOf, DiffIcon, fileLabel, isAbsent, isRename, isViewed, ReviewCount, ViewedIcon } from './diffList';
+import { absentText, CHEVRON_FOLDED, CHEVRON_OPEN, CommentCount, countsOf, DiffIcon, fileLabel, isAbsent, isRename, isUnsent, isViewed, ReviewCount, ViewedIcon } from './diffList';
 import { treeRows } from './diffTreeRows';
 import type { TreeRow } from './diffTreeRows';
 import { openThreads, reviewsLabel } from './reviewThreads';
@@ -270,7 +270,7 @@ export const DiffTree = memo(function DiffTree({ files, cards, viewed, collapsed
         if ((at < drawn.from || at >= drawn.to) && at !== activeRow) return null;
         const node = row.type === 'file' ? files[row.index]! : undefined;
         const on = node === undefined ? undefined : cards.get(node);
-        const inDiff = (row.type === 'file' ? [row.index] : row.files).filter((index) => !isAbsent(files[index]!));
+        const inDiff = (row.type === 'file' ? [row.index] : row.files).filter((index) => !isAbsent(files[index]!) && !isUnsent(files[index]!));
         return (
           <Row key={row.key} row={row} at={at} node={node}
             current={at === currentRow} active={at === activeRow} comments={on?.count ?? 0} waiting={on?.waiting === true}

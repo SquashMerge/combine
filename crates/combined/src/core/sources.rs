@@ -821,12 +821,16 @@ fn failure_answer(label: &str, failure: Failure, timeout_ms: u64) -> CliAnswer {
             CliErrorCode::SourceFailed,
             "the command couldn't be started",
         ),
-        Failure::Command(CommandFailure::Status(status)) => {
-            let mut answer = refused(
-                label,
-                CliErrorCode::SourceFailed,
-                &format!("the command exited with status {status}"),
-            );
+        Failure::Command(
+            end @ (CommandFailure::Status(status) | CommandFailure::Http { status, .. }),
+        ) => {
+            let said = match end {
+                CommandFailure::Http { http, .. } => {
+                    format!("the command exited with status {status} (HTTP {http})")
+                }
+                _ => format!("the command exited with status {status}"),
+            };
+            let mut answer = refused(label, CliErrorCode::SourceFailed, &said);
             if let Err(error) = &mut answer.result {
                 error.status = Some(status);
             }
@@ -873,7 +877,10 @@ fn failure_answer(label: &str, failure: Failure, timeout_ms: u64) -> CliAnswer {
 /// counting.
 fn is_not_found_exit(state: &State, rule: Option<&NotFoundRule>, failure: &Failure) -> bool {
     match (rule, failure) {
-        (Some(rule), Failure::Command(CommandFailure::Status(status))) => {
+        (
+            Some(rule),
+            Failure::Command(CommandFailure::Status(status) | CommandFailure::Http { status, .. }),
+        ) => {
             rule.status == *status
                 && state.admits(&rule.check)
                 && !state.backoff.contains_key(&rule.check)

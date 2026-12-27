@@ -13,7 +13,8 @@
         "additions": "/additions",
         "deletions": "/deletions",
         "binary": "/binary",
-        "threads": "/threads"
+        "threads": "/threads",
+        "url": "/url"
       },
       {
         "node": "list",

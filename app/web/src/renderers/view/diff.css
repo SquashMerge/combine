@@ -763,6 +763,7 @@
 }
 
 .combine-view__diff-thread a[data-combine-open-url],
+.combine-view__diff-body a[data-combine-open-url],
 .combine-view__diff-toolbar a[data-combine-open-url] {
   color: var(--lavender);
   text-decoration: underline;
@@ -770,6 +771,7 @@
 }
 
 .combine-view__diff-thread a[data-combine-open-url]:focus-visible,
+.combine-view__diff-body a[data-combine-open-url]:focus-visible,
 .combine-view__diff-toolbar a[data-combine-open-url]:focus-visible {
   outline: 2px solid var(--lavender);
   outline-offset: 2px;

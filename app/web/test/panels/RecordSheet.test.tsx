@@ -110,6 +110,15 @@ const showFields = (on?: Element, more: KeyboardEventInit = {}) => press('i', { 
 const focus = (element: HTMLElement) => act(() => element.focus());
 const button = (name: string) => within(sheet()!).getByRole('button', { name });
 
+it('closes with the × of a panel’s tab, after the copy button in the Tab order', async () => {
+  await mount(LIST, items(1, 2));
+  focus(row('/1'));
+  showFields();
+  const close = button('Close');
+  expect([close.textContent, close.className, close.title]).toEqual(['×', 'popup-close', 'Close']);
+  expect(within(sheet()!).getAllByRole('button').slice(0, 2).map((each) => each.textContent)).toEqual(['Copy as JSON', '×']);
+});
+
 describe('7, 8, 9: Cmd+I', () => {
   it('shows the row’s record without taking the focus, and closes it again', async () => {
     await mount(LIST, items(1, 2, 3));

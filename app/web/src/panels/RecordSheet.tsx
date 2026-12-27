@@ -445,10 +445,10 @@ function Sheet({ at, recordType, opening, step, gone, panel, layer, inSight, mar
               const { record } = at;
               if (event.detail < 2) void copyJson(record).then((said) => setCopied({ record, said }));
             }}>Copy as JSON</button>
-            <button type="button" onClick={() => {
+            <button type="button" className="popup-close" aria-label="Close" title="Close" onClick={() => {
               ignoreDoubleClick();
               onClose();
-            }}>Close</button>
+            }}>×</button>
             {step !== null && (
               <span className="record-sheet-steps">
                 <button type="button" aria-disabled={step.first} onClick={() => step.by(-1)}>Previous</button>

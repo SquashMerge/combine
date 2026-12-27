@@ -2,6 +2,7 @@
  * The two popups that can be moved and resized, in a real layout engine, over a stand-in for the window:
  * `popups.html?show=diff` is a pull request's popup on its diff (`checks` on its checks, `detail` on its text)
  * and `?show=records` a records popup with a long table, or by `&view=`: `short`, `log`, `chart` or `fields`.
+ * `&unsent` puts two files whose changes GitHub didn't send first in the diff.
  * `&thread` gives it requests and `&ask` opens its request box. `&box=20,30,900,600` starts from a kept place, where `-` leaves the popup
  * its own width or height, and `&light` is the light theme. What is kept is in `window.kept`, and `window.cut()`
  * names the parts under a records popup's panel that aren't wholly in sight. The records and people are made up.
@@ -45,6 +46,8 @@ const patch = (file: number) => {
   return ['index a1a1a1a..b1b1b1b 100644', '@@ -1,60 +1,60 @@ export function invoice(order: Order) {', ...body, ''].join('\n');
 };
 const DIFFS = Array.from({ length: 6 }, (_, at) => ({ path: `src/invoice/part-${at + 1}.ts`, patch: patch(at + 1), status: 'Modified', binary: false, additions: 7, deletions: 7, truncated: false }));
+const UNSENT = [['assets/logo.png', 0, 0], ['package-lock.json', 9412, 8033]].map(([path, additions, deletions]) => ({ path, patch: '', status: 'Modified',
+  binary: false, additions, deletions, truncated: true, url: 'https://github.com/acme/widgets/pull/12/files#diff-1' }));
 const REF = { backend: 'github', site: 'github.com', scope: 'acme/widgets', id: '12' };
 const PULL = { pull_request: { ref: REF, title: 'Round invoice totals half to even', state: 'Open', author: 'ada', assignees: [], labels: ['billing'], head: 'round-totals', base: 'main',
   updated_at: '2026-12-20T09:30:00Z', url: 'https://github.com/acme/widgets/pull/12' }, body_markdown: '## Why\n\nTotals drifted by a cent on long invoices.', comments: [], comments_total: 0 };
@@ -56,7 +59,7 @@ const CHECKS = Array.from({ length: 40 }, (_, at) => ({ ref: { ...REF, id: `chec
 const SHOWN = [
   { name: 'pr-detail', hash: 'ab'.repeat(32), kind: detailKind, records: [PULL] as unknown[] },
   { name: 'checks', hash: 'ef'.repeat(32), kind: checksKind, records: CHECKS },
-  { name: 'diff', hash: 'cd'.repeat(32), kind: diffKind, records: DIFFS },
+  { name: 'diff', hash: 'cd'.repeat(32), kind: diffKind, records: query.has('unsent') ? [...UNSENT, ...DIFFS] : DIFFS },
 ];
 
 class PullPort extends MemoryPanelPort {

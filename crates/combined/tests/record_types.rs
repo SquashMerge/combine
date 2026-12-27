@@ -883,6 +883,26 @@ fn changed(value: &Value, pointer: &str, new: Option<Value>) -> Value {
 }
 
 #[test]
+fn a_diffs_url_is_optional_and_https() {
+    let check = |record: Value| violation(registry().schema(RecordType::Diff), record);
+    let mut record = json!({"path": "a", "status": "Modified", "binary": false, "additions": 0,
+        "deletions": 0, "patch": "", "truncated": true});
+    assert_eq!(check(record.clone()), None);
+    record["url"] = json!("https://example.com/files#diff-1");
+    assert_eq!(check(record.clone()), None);
+    for bad in [
+        json!("http://example.com/1"),
+        json!(""),
+        Value::Null,
+        json!(1),
+    ] {
+        record["url"] = bad.clone();
+        let (at, _) = check(record.clone()).unwrap_or_else(|| panic!("{bad} was taken"));
+        assert_eq!(at, "/url", "{bad}");
+    }
+}
+
+#[test]
 fn a_diffs_threads_are_optional_and_bounded() {
     let check = |record: Value| violation(registry().schema(RecordType::Diff), record);
     let bare = json!({"path": "a", "status": "Modified", "binary": false, "additions": 0,

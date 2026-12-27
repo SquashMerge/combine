@@ -11,14 +11,14 @@ import type { BoundDiff } from './binder';
 import { cardKey, cardsHeight, commentsLabel, DiffCommentsContext } from './diffComments';
 import type { DiffRange, PlacedCard } from './diffComments';
 import { DiffComment } from './DiffComment';
-import { ReviewThread } from './ReviewThread';
+import { BrowserLink, ReviewThread } from './ReviewThread';
 import { inOrder, leftOut, openThreads, placedHeight, placeThreads, reviewsLabel, threadKey, threadsLabel } from './reviewThreads';
 import type { PlacedThread } from './reviewThreads';
 import { OPEN_URL_ATTRIBUTE } from '../links';
 import { useDiffCopy } from './diffCopy';
 import {
-  absentText, BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, CommentCount, countsOf, DiffIcon, DiffRowContext, fileLabel, isAbsent, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
-  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, useControl, useLineKeys, useSelectionEnds, ReviewCount, ViewedIcon,
+  absentText, BINARY_NOTE, CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, CommentCount, countsOf, DiffIcon, DiffRowContext, fileLabel, isAbsent, isRename, isUnsent, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
+  offsetWithin, openSteps, parsedFile, rowsOf, sizeOf, UNSENT_NOTE, useControl, useLineKeys, useSelectionEnds, ReviewCount, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
 import { usePicking } from './diffPick';
@@ -498,6 +498,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const cards = folded ? undefined : listed?.cards;
   const placed = cards?.placed ?? NO_CARDS;
   const absent = isAbsent(node);
+  const unsent = isUnsent(node);
   // A file that has no lines to come near has its threads at once.
   const threads = !folded && listed?.reviewsHidden !== true && node.threads !== undefined && (file !== null || node.patch === '')
     ? placeThreads(node) : null;
@@ -723,7 +724,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
       listed.setSteps(key, steps + 1, root.current);
     } else setOwn({ ...own, files: new Map([[key, steps + 1]]) });
   });
-  const markable = listed?.toggleViewed !== undefined && !absent;
+  const markable = listed?.toggleViewed !== undefined && !absent && !unsent;
   const viewed = markable && isViewed(listed.folds.viewed, node);
   const mark = useControl(() => {
     if (root.current === null) return;
@@ -740,7 +741,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     node.status,
     changed.additions === undefined ? undefined : `+${changed.additions}`,
     changed.deletions === undefined ? undefined : `−${changed.deletions}`,
-    node.truncated ? 'partly loaded' : undefined,
+    node.truncated ? unsent ? 'not loaded' : 'partly loaded' : undefined,
   ];
   const commented = listed?.cards?.count ?? 0;
   const open = openThreads(node);
@@ -832,7 +833,9 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
           onFocus={keys.onFocus}
           onBlur={keys.onBlur}
         >
-          {node.patch === '' ? (
+          {unsent ? (
+            <p className="combine-view__empty">{UNSENT_NOTE} <BrowserLink url={node.url!}>Open in browser</BrowserLink></p>
+          ) : node.patch === '' ? (
             <>
               {node.binary ? <div className="combine-view__diff-note"><span>{BINARY_NOTE}</span></div>
                 : <p className="combine-view__empty">No patch text.</p>}

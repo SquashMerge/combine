@@ -2,6 +2,7 @@ import { ok } from "@combine/loader";
 
 const TYPE = "combine/diff@1";
 const SOURCE = "github-pr-diff";
+const FILES_SOURCE = "github-pr-files";
 const SITE = "github.com";
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$/;
 const PULL_URL = /^https:\/\/([A-Za-z.]+)\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)$/;
@@ -10,6 +11,15 @@ const PATCH_BYTES = 196608;
 const RECORD_BYTES = 262144;
 const RESULT_BYTES = 983040;
 const MAX_FILES = 1000;
+// GitHub lists at most this many files of a pull request.
+const LISTED_FILES = 3000;
+// The witness of a cursor when every file so far was deleted; no file's place in the list.
+const NO_WITNESS = 0xfff;
+// Files asked for at once, and again when their patches are too large together. GitHub leaves out
+// patches once an answer has some 20,000 changed lines, so it isn't asked for its most, 100.
+const FILES_AT_ONCE = [50, 10];
+// A second request for files starts only while there is time for it in a run's 10 s.
+const FILES_RETRY_MS = 4500;
 const THREADS_SOURCE = "github-pr-review";
 const BRANCH_SOURCE = "github-branch-pr";
 // A file's threads take at most this, and never more than its record leaves beside the patch.
@@ -45,11 +55,14 @@ export default async function load(ctx) {
   const selected = selectionOf(ctx);
   if (selected === null) return pageOf([], null);
   const { scope, id } = selected;
+  if (ctx.page.cursor?.startsWith("f1.")) return listedFiles(ctx, scope, id, started);
   let data;
   try {
     data = await ctx.cli.run(SOURCE, { number: Number(id), repo: `${SITE}/${scope}` });
   } catch (error) {
-    return sourceFailure(error);
+    if (ctx.page.cursor === null && mayBeTooLarge(error)) return listedFiles(ctx, scope, id, started);
+    if (error?.name !== "SourceError" || error.code === "not_approved") throw error;
+    return failed(...diffProblem(error, scope, id));
   }
   let page;
   try {
@@ -59,12 +72,15 @@ export default async function load(ctx) {
     if (!(error instanceof Malformed)) throw error;
     return failed("source_failed", "gh pr diff returned an unsupported or malformed diff.");
   }
-  if (page === null) {
-    return failed("source_failed", "Diff continuation is no longer valid; refresh to load the first page.");
-  }
+  if (page === null) return stale(SOURCE);
   // Let go of the patch text before asking for the threads: both can be 2,000,000 bytes. The
   // call that answered `data` still holds the object, so the text has to leave the object.
   data.text = "";
+  return withReviews(ctx, scope, id, started, page);
+}
+
+// The page with the review threads on its files, or with a note why they are missing.
+async function withReviews(ctx, scope, id, started, page) {
   if (page.records.length === 0) return pageOf([], null);
   // From here a failure costs the threads only. (Running out of memory can't be caught.)
   const inTime = () => {
@@ -119,6 +135,191 @@ async function branchReview(ctx, started) {
   }
 }
 
+// Whether gh may have failed because GitHub or the broker refuses a diff this large. GitHub's
+// refusal is told only on stderr, which the daemon doesn't read, so any exit with status 1 counts,
+// and the wait that one earns: the list of files then has the changes, or the reason there are none.
+function mayBeTooLarge(error) {
+  if (error?.name !== "SourceError") return false;
+  return error.code === "rate_limited" || isTooLarge(error) ||
+    (error.code === "source_failed" && /exited with status 1( \(HTTP [0-9]{3}\))?$/.test(error.message));
+}
+
+// One page of the pull request's files as GitHub lists them, each with its own patch. The cursor
+// holds a hash of the head commit, the place of the page's first file in that list in four digits,
+// and in three hexadecimal ones that of a file that names the head commit: the witness.
+async function listedFiles(ctx, scope, id, started) {
+  const { cursor } = ctx.page;
+  const match = cursor === null ? null : /^f1\.([0-9a-f]{8})\.([0-9]{4})([0-9a-f]{3})$/.exec(cursor);
+  const first = match === null ? 0 : Number(match[2]);
+  if (cursor !== null && (match === null || first === 0 || first >= LISTED_FILES)) return stale(FILES_SOURCE);
+  const before = match === null ? { hash: fingerprint(scope, id, ""), witness: NO_WITNESS }
+    : { hash: match[1], witness: parseInt(match[3], 16) };
+  let page;
+  try {
+    const { files, count } = await filesFrom(ctx, scope, id, started, first);
+    page = filesPage(files, first, count, (file) => listedRecord(file, scope, id));
+    if (!await sameHead(ctx, scope, id, files, page, before)) return stale(FILES_SOURCE);
+  } catch (error) {
+    if (error instanceof Malformed) {
+      return failed("source_failed", "gh api returned an unusable list of files.", FILES_SOURCE);
+    }
+    if (error?.name !== "SourceError" || error.code === "not_approved") throw error;
+    return failed(...diffProblem(error, scope, id, `gh api repos/${scope}/pulls/${id}/files`), FILES_SOURCE);
+  }
+  // A list whose length is a multiple of the page's ends with an empty page.
+  if (page.records.length === 0) return pageOf([], null);
+  return withReviews(ctx, scope, id, started, page);
+}
+
+// Whether `page` is of the head commit the pages before it are of, as far as that can be told, and
+// what its own cursor holds about it. A deleted file names a commit of the base, so where a page
+// has nothing else, or no file at all, the witness is asked for again.
+async function sameHead(ctx, scope, id, files, page, before) {
+  Object.assign(page, before);
+  const unknown = fingerprint(scope, id, "");
+  if (before.witness === NO_WITNESS && before.hash !== unknown) return false;
+  const own = files.findIndex((file) => file.status !== "removed");
+  if (own !== -1) {
+    page.hash = fingerprint(scope, id, headOf(files[own]));
+    if (before.witness !== NO_WITNESS) return page.hash === before.hash;
+    page.witness = page.first + own;
+    return true;
+  }
+  if (before.witness === NO_WITNESS) {
+    // So far there are only deleted files. The list still has to reach to this page.
+    return page.first === 0 || files.length > 0 || await listedAt(ctx, scope, id, page.first - 1) !== undefined;
+  }
+  const file = await listedAt(ctx, scope, id, before.witness);
+  return file !== undefined && file.status !== "removed" &&
+    fingerprint(scope, id, headOf(file)) === before.hash;
+}
+
+// The file at `index` of the list now, if there is one.
+async function listedAt(ctx, scope, id, index) {
+  const count = FILES_AT_ONCE.at(-1);
+  const files = await ctx.cli.run(FILES_SOURCE, {
+    path: `repos/${scope}/pulls/${id}/files?per_page=${count}&page=${Math.floor(index / count) + 1}`,
+  });
+  requireDiff(Array.isArray(files) && files.length <= count);
+  return files[index % count] === undefined ? undefined : object(files[index % count]);
+}
+
+// The files of GitHub's page that holds the file at `first`, from that file on.
+async function filesFrom(ctx, scope, id, started, first) {
+  let failure = null;
+  for (const count of FILES_AT_ONCE) {
+    if (failure !== null && Date.now() - started >= FILES_RETRY_MS) break;
+    const page = Math.floor(first / count) + 1;
+    try {
+      const files = await ctx.cli.run(FILES_SOURCE, {
+        path: `repos/${scope}/pulls/${id}/files?per_page=${count}&page=${page}`,
+      });
+      requireDiff(Array.isArray(files) && files.length <= count);
+      return { files: files.splice(first % count), count: count - first % count };
+    } catch (error) {
+      if (!isTooLarge(error) && error?.code !== "rate_limited") throw error;
+      failure = error;
+    }
+  }
+  throw failure;
+}
+
+function filesPage(files, first, count, recordFrom) {
+  const page = { tag: "f1", records: [], sizes: [], paths: new Set(), moved: new Map(), first, next: null, part: true };
+  const after = files.length === count && first + count < LISTED_FILES ? first + count : null;
+  let bytes = 0;
+  files.forEach((raw, index) => {
+    const file = object(raw);
+    if (page.next !== null) return;
+    const record = recordFrom(file);
+    file.patch = undefined;
+    const size = compactBytes(record);
+    const last = after === null && index === files.length - 1;
+    if (bytes + size + (index ? 1 : 0) + (last ? FINAL_BYTES : MORE_BYTES) > RESULT_BYTES) {
+      page.next = first + index;
+      return;
+    }
+    bytes += size + (index ? 1 : 0);
+    page.records.push(record);
+    page.sizes.push(size);
+    page.paths.add(record.path);
+    if (record.status === "Renamed") page.moved.set(record.old_path, record.path);
+  });
+  page.next ??= after;
+  if (page.next === null && first + files.length === LISTED_FILES) {
+    page.note = { source: FILES_SOURCE, code: "source_failed",
+      message: "GitHub lists at most 3,000 files of a pull request; any more aren't shown" };
+  }
+  // Only a page with every file can say that a thread's file isn't in the diff.
+  page.part = first > 0 || page.next !== null;
+  return page;
+}
+
+// The head commit, from the link to the contents of a file that wasn't deleted.
+function headOf(file) {
+  const match = /[?&]ref=([0-9a-f]{40}|[0-9a-f]{64})$/.exec(string(file.contents_url));
+  requireDiff(match !== null);
+  return match[1];
+}
+
+const LISTED_STATUS = {
+  added: "Added", removed: "Deleted", modified: "Modified", renamed: "Renamed", copied: "Copied",
+  changed: "Modified", unchanged: "Modified",
+};
+
+function listedRecord(file, scope, id) {
+  const status = string(file.status);
+  requireDiff(Object.hasOwn(LISTED_STATUS, status) && isCount(file.additions) && isCount(file.deletions));
+  const listed = {
+    path: checkedPath(string(file.filename)), status: LISTED_STATUS[status], binary: false,
+    additions: file.additions, deletions: file.deletions,
+  };
+  if (status === "renamed" || status === "copied") listed.old_path = checkedPath(string(file.previous_filename));
+  const patch = file.patch ?? "";
+  // GitHub's patch starts at its first hunk. It sends none for a binary or large file, for a mere
+  // rename or change of mode, and for an empty file, which only its blob ID tells apart.
+  if (string(patch) !== "") {
+    const text = `${indexLine(file)}${patch}${patch.endsWith("\n") ? "" : "\n"}`;
+    const record = recordOf(text, { ...listed, start: 0, end: text.length });
+    record.patch = copied(record.patch);
+    return record;
+  }
+  const empty = EMPTY_BLOBS.includes(file.sha) && file.additions + file.deletions === 0;
+  const record = recordOf("", { ...listed, start: 0, end: 0 });
+  if (empty) return record;
+  record.truncated = true;
+  record.url = `https://${SITE}/${scope}/pull/${id}/files#diff-${sha256(listed.path)}`;
+  return record;
+}
+
+// Git's line with the blob IDs, by which the app finds a comment's lines again. GitHub tells only the
+// ID after the change, or that of a deleted file before it. Zeros stand for the other.
+function indexLine(file) {
+  if (typeof file.sha !== "string" || !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(file.sha)) return "";
+  const none = "0".repeat(file.sha.length);
+  return file.status === "removed" ? `index ${file.sha}..${none}\n` : `index ${none}..${file.sha}\n`;
+}
+
+// Why the changes, or the list of files with them, couldn't be had, in plain words. The last resort
+// names the command that failed.
+function diffProblem(error, scope, id, command = `gh pr diff ${id} --repo ${SITE}/${scope}`) {
+  const http = Number(/ \(HTTP ([0-9]{3})\)$/.exec(error.message)?.[1]);
+  if (isTooLarge(error)) return ["source_failed", "the changes are too large to load at once"];
+  if (error.code !== "source_failed" || !/exited with status (?!4$)/.test(error.message)) {
+    const { code, message } = problemOf(error, "gh couldn't fetch pull request diff");
+    return [code, message];
+  }
+  if (http === 401) return ["auth_required", "GitHub no longer accepts gh's sign-in on this host: run gh auth login"];
+  if (http === 404) return ["source_failed", "GitHub has no such pull request, or gh's account on this host can't see it"];
+  if (http === 403) {
+    return ["source_failed", "GitHub refused: its rate limit is used up for now, or gh's account on this host has no access"];
+  }
+  if (http === 429) return ["rate_limited", "GitHub's rate limit is used up for now"];
+  if (http >= 500) return ["source_failed", `GitHub had a problem (HTTP ${http}); try again later`];
+  return ["source_failed",
+    `gh couldn't get the pull request's changes. To see why, run on this host: ${command}`];
+}
+
 // One page's records without threads, or null for a cursor that doesn't fit the patch. `sizes`
 // are the records' compact bytes, `paths` and `moved` cover every file of the patch.
 function diffPage(text, scope, id, cursor) {
@@ -131,7 +332,7 @@ function diffPage(text, scope, id, cursor) {
     if (match[1] !== hash) return null;
   }
 
-  const page = { records: [], sizes: [], paths: new Set(), moved: new Map(), hash, first, next: null };
+  const page = { tag: "d1", records: [], sizes: [], paths: new Set(), moved: new Map(), hash, first, next: null };
   let count = 0;
   let bytes = 0;
   for (const { file, last } of files(text)) {
@@ -164,7 +365,8 @@ function diffPage(text, scope, id, cursor) {
 
 // The page's result. Threads or an error take room too, so the last files may have to go to the
 // next page; `extras`, records for files outside the patch, come after the patch's last file only.
-function fitted(page, extras, errors) {
+function fitted(page, extras, problems) {
+  const errors = page.note === undefined ? problems : [page.note, ...(problems ?? [])];
   const more = errors === undefined ? MORE_BYTES : compactBytes(pageOf([], ANY_CURSOR, errors));
   const final = errors === undefined ? FINAL_BYTES : compactBytes(pageOf([], null, errors));
   let bytes = 0;
@@ -187,7 +389,9 @@ function fitted(page, extras, errors) {
       records.push(record);
     }
   }
-  const offer = next === null ? null : `d1.${page.hash}.${String(next).padStart(7, "0")}`;
+  const place = page.witness === undefined ? String(next).padStart(7, "0")
+    : `${String(next).padStart(4, "0")}${page.witness.toString(16).padStart(3, "0")}`;
+  const offer = next === null ? null : `${page.tag}.${page.hash}.${place}`;
   return pageOf(records, offer, errors);
 }
 
@@ -717,6 +921,7 @@ function withThreads(page, { threads, total }, inTime) {
     record.threads = threadsWithin(items, RECORD_BYTES - page.sizes[index], index ? undefined : all);
   });
   const extras = [];
+  if (page.part) return fitted(page, extras);
   // With no file of a patch to say it on, the first record of an absent one gives the whole count.
   let unsaid = page.records.length === 0 ? all : undefined;
   for (const [path, items] of byPath) {
@@ -879,12 +1084,6 @@ function asciiEquals(value, lower) {
   return typeof value === "string" && /^[A-Za-z.]+$/.test(value) && value.toLowerCase() === lower;
 }
 
-function sourceFailure(error) {
-  if (!error || error.name !== "SourceError" || error.code === "not_approved") throw error;
-  const { code, message } = problemOf(error, "gh couldn't fetch pull request diff");
-  return failed(code, message);
-}
-
 function problemOf(error, other) {
   const { code, message } = error;
   if (code === "source_timeout") return { code, message: "gh didn't answer in time" };
@@ -899,8 +1098,61 @@ function pageOf(records, next_cursor, errors) {
   return ok(TYPE, records, { page: { next_cursor, truncated: false }, errors });
 }
 
-function failed(code, message) {
-  return pageOf([], null, [{ source: SOURCE, code, message }]);
+function failed(code, message, source = SOURCE) {
+  return pageOf([], null, [{ source, code, message }]);
+}
+
+function stale(source) {
+  return failed("source_failed", "Diff continuation is no longer valid; refresh to load the first page.", source);
+}
+
+// SHA-256 of the text's UTF-8 bytes in hex: GitHub's page names a file's place by that of its path.
+function sha256(text) {
+  const bytes = [];
+  for (const scalar of text) {
+    const code = scalar.codePointAt(0);
+    const more = utf8Bytes(code) - 1;
+    bytes.push(more === 0 ? code : ((0xff00 >> (more + 1)) & 0xff) | (code >> (6 * more)));
+    for (let i = more - 1; i >= 0; i -= 1) bytes.push(0x80 | ((code >> (6 * i)) & 0x3f));
+  }
+  const bits = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  // A path is at most 4,096 bytes, so its length in bits fits the last word.
+  bytes.push(0, 0, 0, 0, bits >>> 24, (bits >>> 16) & 0xff, (bits >>> 8) & 0xff, bits & 0xff);
+  const roots = (count, power) => {
+    const words = [];
+    for (let n = 2; words.length < count; n += 1) {
+      let prime = true;
+      for (let d = 2; d * d <= n; d += 1) prime &&= n % d !== 0;
+      if (prime) words.push(((n ** power % 1) * 2 ** 32) | 0);
+    }
+    return words;
+  };
+  const k = roots(64, 1 / 3);
+  const state = roots(8, 1 / 2);
+  const turn = (word, by) => (word >>> by) | (word << (32 - by));
+  for (let at = 0; at < bytes.length; at += 64) {
+    const w = [];
+    for (let i = 0; i < 64; i += 1) {
+      if (i < 16) {
+        const from = at + i * 4;
+        w.push((bytes[from] << 24) | (bytes[from + 1] << 16) | (bytes[from + 2] << 8) | bytes[from + 3]);
+        continue;
+      }
+      const [x, y] = [w[i - 15], w[i - 2]];
+      w.push((w[i - 16] + (turn(x, 7) ^ turn(x, 18) ^ (x >>> 3)) + w[i - 7] +
+        (turn(y, 17) ^ turn(y, 19) ^ (y >>> 10))) | 0);
+    }
+    let [a, b, c, d, e, f, g, h] = state;
+    for (let i = 0; i < 64; i += 1) {
+      const one = (h + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i]) | 0;
+      const two = ((turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      [a, b, c, d, e, f, g, h] = [(one + two) | 0, a, b, c, (d + one) | 0, e, f, g];
+    }
+    [a, b, c, d, e, f, g, h].forEach((word, i) => { state[i] = (state[i] + word) | 0; });
+  }
+  return state.map((word) => (word >>> 0).toString(16).padStart(8, "0")).join("");
 }
 
 function requireDiff(condition) {

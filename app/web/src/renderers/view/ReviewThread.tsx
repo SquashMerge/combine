@@ -57,7 +57,7 @@ function useMinutes(): number {
 
 const useStop = () => (useContext(DiffRowContext)?.active === false ? -1 : 0);
 
-function BrowserLink({ url, children }: { url: string; children: string }) {
+export function BrowserLink({ url, children }: { url: string; children: string }) {
   return <a role="link" tabIndex={useStop()} {...{ [OPEN_URL_ATTRIBUTE]: url }}>{children}</a>;
 }
 

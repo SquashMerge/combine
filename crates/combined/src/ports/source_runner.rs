@@ -40,6 +40,9 @@ pub enum CommandFailure {
     Spawn,
     /// It exited with this non-zero status.
     Status(i32),
+    /// It exited with this non-zero status, and its whole output was a web API's error object, as
+    /// `gh api` prints it, with this HTTP status (400 to 599). Nothing else of the output is kept.
+    Http { status: i32, http: u16 },
     /// A signal ended it.
     Signal,
     /// It printed more than [`CLI_OUTPUT_MAX_BYTES`].

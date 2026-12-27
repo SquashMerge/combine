@@ -17,7 +17,8 @@
       "additions": "/additions",
       "deletions": "/deletions",
       "binary": "/binary",
-      "threads": "/threads"
+      "threads": "/threads",
+      "url": "/url"
     },
     "empty": { "node": "empty", "text": "No changed files." }
   }

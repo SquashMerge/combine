@@ -1082,7 +1082,9 @@ li[data-dimmed="true"] > .terminal-entry .name {
   align-items: center;
 }
 
+/* A popup closes with the × of a panel's tab, always shown. */
 .tab-close,
+.popup-close,
 .tab-pin {
   min-height: 24px;
   padding: 0 6px;
@@ -1090,7 +1092,8 @@ li[data-dimmed="true"] > .terminal-entry .name {
   color: var(--text-muted);
 }
 
-.tab-close {
+.tab-close,
+.popup-close {
   width: 24px;
   height: 24px;
   padding: 0;
@@ -1098,6 +1101,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .tab-close:hover:not(:disabled):not([aria-disabled="true"]),
+.popup-close:hover,
 .tab-pin:hover:not(:disabled) {
   color: var(--text);
   background: var(--raised);
