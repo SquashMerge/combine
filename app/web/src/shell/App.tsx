@@ -175,6 +175,7 @@ import { useAgentStatus } from './useAgentStatus';
 import { useAutoOpenTerminal } from './useAutoOpenTerminal';
 import { useHostsSnapshot } from './useHostsSnapshot';
 import { usePinWhenListed } from './usePinWhenListed';
+import { usePopupPlacements } from './usePopupPlacements';
 import './shell.css';
 
 interface AppProps {
@@ -530,6 +531,7 @@ export function App({
   lookController = DEFAULT_LOOK_CONTROLLER,
 }: AppProps) {
   const { snapshot, error, currentSnapshot: currentHosts } = useHostsSnapshot(port);
+  const popupPlacements = usePopupPlacements(clientStatePort);
   const [managementView, setManagementView] = useState<ManagementView | null>(null);
   const managementViewRef = useRef<ManagementView | null>(null);
   const managementTrigger = useRef<HTMLButtonElement>(null);
@@ -3443,6 +3445,7 @@ export function App({
       )}
       {modalPanel !== null && selected !== null && panelPort !== undefined && (
         <RecordsModal
+          placement={popupPlacements.records}
           // One modal for a panel and for the text left of it, so that the box keeps the focus.
           key={`${spaceKeyId(selected)}/${panelOfName(modalPanel.id)}`}
           gone={goneShown}
@@ -3629,6 +3632,7 @@ export function App({
     )}
     {shownDetail !== null && (
       <DetailModal key={shownDetail.route} scope={shownDetail.scope} views={shownDetail.views} port={shownDetail.owner.port}
+        placement={popupPlacements.detail}
         claim={() => claimDetail(shownDetail)} onClose={() => closeDetail(shownDetail)}
         ownerIsLive={() => shownDetail.owner.isLive() && shownDetail.origin.watch()}
         relatedNotice={shownDetail.claimed ? relatedMessage : null} comments={detailComments}

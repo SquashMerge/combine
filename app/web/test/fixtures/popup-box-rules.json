@@ -1,0 +1,74 @@
+{
+  "good": [
+    {
+      "left": 0,
+      "top": 0
+    },
+    {
+      "left": 12,
+      "top": 40,
+      "width": null,
+      "height": 600
+    },
+    {
+      "left": 100000,
+      "top": 100000,
+      "width": 1,
+      "height": 100000
+    },
+    {
+      "left": 1,
+      "top": 2,
+      "width": 3,
+      "height": 4,
+      "later": true
+    }
+  ],
+  "bad": [
+    null,
+    7,
+    "wide",
+    [],
+    {},
+    {
+      "left": 1
+    },
+    {
+      "left": "1",
+      "top": 1
+    },
+    {
+      "left": -1,
+      "top": 1
+    },
+    {
+      "left": 1.5,
+      "top": 1
+    },
+    {
+      "left": 100001,
+      "top": 1
+    },
+    {
+      "left": 1,
+      "top": 1,
+      "width": 0,
+      "height": 100001
+    },
+    {
+      "left": 1,
+      "top": 1,
+      "width": 0
+    },
+    {
+      "left": 1,
+      "top": 1,
+      "height": 100001
+    },
+    {
+      "left": 1,
+      "top": 1,
+      "height": "9"
+    }
+  ]
+}

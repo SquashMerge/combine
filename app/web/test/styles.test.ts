@@ -473,7 +473,7 @@ describe('hidden buttons and the records modal', () => {
 
   it('the records modal leaves the scrolling to the drawn view', () => {
     expect(declarations('.records-modal-body')).toMatchObject({
-      'min-height': 'min(240px, 30vh)',
+      'min-height': 'clamp(0px, 100vh - 260px, min(240px, 30vh))',
       display: 'flex',
       'flex-direction': 'column',
       overflow: 'hidden',
@@ -486,11 +486,12 @@ describe('hidden buttons and the records modal', () => {
     expect(declarations('.records-modal-body .combine-records')).toMatchObject({ flex: '0 1 auto', height: 'auto' });
   });
 
-  it('in a short window the modal gives way by its body, then the thread’s list, and keeps the box and footer', () => {
+  // What this gives in a layout engine is on the manual page `popups.html?show=records` (`window.cut()`).
+  it('the modal gives way by its body, then the thread’s list, and keeps the thread’s line, the box and the footer', () => {
     expect(declarations('.records-modal')).toMatchObject({
       display: 'flex', 'flex-direction': 'column', 'max-height': '80vh',
     });
-    expect(declarations('.records-modal-body')).toMatchObject({ flex: '1 1 auto', 'min-height': 'min(240px, 30vh)' });
+    expect(declarations('.records-modal-body')).toMatchObject({ flex: '1 1000 auto', 'min-height': 'clamp(0px, 100vh - 260px, min(240px, 30vh))' });
     expect(declarations('.records-modal > .request-thread')).toMatchObject({ flex: '0 1 auto', 'min-height': '0' });
     expect(declarations('.records-modal > .request-thread .request-list')).toMatchObject({
       'min-height': '0', 'max-height': '24vh',
@@ -498,6 +499,27 @@ describe('hidden buttons and the records modal', () => {
     for (const kept of ['.request-line', '.request-box', '.records-modal-footer']) {
       expect(declarations(kept).flex).toBe('none');
     }
+  });
+
+  it('with no room left the thread scrolls between its line and Send, and the field’s stretching ends there', () => {
+    const line = '.records-modal > .request-thread > .request-line';
+    const buttons = '.records-modal > .request-thread > .request-box > .request-buttons';
+    expect(declarations(line)).toMatchObject({ position: 'sticky', background: 'var(--surface)', top: '0' });
+    expect(declarations(buttons)).toMatchObject({ position: 'sticky', background: 'var(--surface)', bottom: 'min(0px, (100vh - 240px) * 1000)' });
+    expect(declarations('.records-modal > .request-thread textarea')['max-height'])
+      .toBe('max(54px, min(var(--most) - 300px, 120px), var(--most) - 492px)');
+  });
+
+  it('a moved popup of its own height never passes the window’s margin, with the request box open too', () => {
+    const placed = '.records-modal-backdrop > .records-modal[data-placed]';
+    expect(declarations(placed)['max-height']).toBe('min(80vh + 42px, 100vh - 24px)');
+    expect(declarations(`${placed}:has(.request-box)`)['max-height']).toBe('min(max(80vh + 42px, 480px), 100vh - 24px)');
+    expect(declarations(`${placed}[data-sized="height"]`)['max-height']).toBe('none');
+  });
+
+  it('a View that is one table fills a popup with a height of its own', () => {
+    const table = '[data-sized="height"] > .detail-modal-body .data-panel-content > .combine-view__action-boundary > .combine-view__table';
+    expect(declarations(table)).toMatchObject({ flex: '1 1 0', 'block-size': 'auto' });
   });
 
   it('a long error in the modal wraps and scrolls, and the buttons keep their room', () => {

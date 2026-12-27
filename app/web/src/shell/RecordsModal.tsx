@@ -6,7 +6,9 @@ import type { PanelSummary } from '../model/panels';
 import type { JsonObject } from '../model/records';
 import { DataPanel } from '../panels/DataPanel';
 import { RemovedText, RequestThread, useThreadEntry } from '../panels/RequestThread';
+import { PopupHandles } from './PopupHandles';
 import { useGlobalShortcut } from './useGlobalShortcut';
+import { type PopupPlacement, usePopupBox } from './usePopupBox';
 import { droppedBy } from './ConfirmClosePanel';
 import { unsentComments } from './usePanelThreads';
 import { type ShellThreads, sendHint } from './usePanelThreads';
@@ -52,6 +54,8 @@ interface RecordsModalProps {
   gone?: boolean;
   /** Another panel, removed, whose kept text is named above this one's thread. */
   removed?: string | null;
+  /** Where the user left the popup. Without it the popup can't be moved. */
+  placement?: PopupPlacement;
   onClose: (revision: DecimalU64) => void;
   onPin: () => void;
 }
@@ -84,11 +88,13 @@ export function RecordsModal({
   actionError = null,
   gone = false,
   removed = null,
+  placement,
   onClose,
   onPin,
 }: RecordsModalProps) {
   const [shown, setShown] = useState<DecimalU64 | null>(null);
   const dialog = useRef<HTMLDivElement>(null);
+  const popup = usePopupBox('records', dialog, placement);
   const spaceKey = useMemo(() => ({ hostId, path: space }), [hostId, space]);
   const entry = useThreadEntry(threads, spaceKey, panel.id);
   const lost = droppedBy(entry.thread?.requests.filter(isUnfinished).length ?? 0, unsentComments(entry));
@@ -163,11 +169,12 @@ export function RecordsModal({
       <div
         ref={dialog}
         className="records-modal"
+        {...popup.props}
         role="dialog"
         aria-labelledby="records-modal-title"
         tabIndex={-1}
       >
-        <h2 id="records-modal-title">{title}</h2>
+        <h2 id="records-modal-title" data-popup-header>{title}</h2>
         <div className="records-modal-body">
           {gone ? (
             <p role="status">This panel is gone.</p>
@@ -290,6 +297,7 @@ export function RecordsModal({
             </div>
           )}
         </div>
+        <PopupHandles onKeyDown={popup.onGripKeyDown} />
       </div>
     </div>
   );

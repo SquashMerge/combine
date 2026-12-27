@@ -30,6 +30,7 @@ import type {
 } from '../model/panels';
 import type { NewPanelDraft, NewPanelRequest, StoredThreadEntry, ThreadAction } from '../model/panelThreads';
 import type { JsonObject } from '../model/records';
+import type { PopupBox, PopupBoxes, PopupKind } from '../model/popupBox';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
@@ -55,6 +56,10 @@ export interface ClientStatePort {
   setSpaceOrder(hostId: HostId, spaceOrder: readonly string[]): Promise<void>;
   /** Stores whether the host's rail section is collapsed. */
   setCollapsed(hostId: HostId, collapsed: boolean): Promise<void>;
+  /** Where the user left the app's popups, on this machine and for no host. */
+  loadPopups(): Promise<PopupBoxes>;
+  /** Stores where the user left a popup, or forgets it with null. */
+  setPopup(popup: PopupKind, place: PopupBox | null): Promise<void>;
 }
 
 export interface LayoutPort {

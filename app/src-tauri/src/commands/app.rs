@@ -12,6 +12,7 @@ use super::{
 };
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
+use crate::state::popups::PopupBoxes;
 use crate::state::service::ClientStates;
 
 /// Calls `$then!` with every command the webview may invoke, as `module::function` paths, then
@@ -33,6 +34,8 @@ macro_rules! with_commands {
             state::set_last_space,
             state::set_space_order,
             state::set_host_collapsed,
+            state::popup_boxes,
+            state::set_popup_box,
             look::app_settings,
             look::set_app_settings,
             look::herdr_look,
@@ -155,6 +158,7 @@ pub fn run() {
                 herdr_home,
                 look::sink(app.handle().clone()),
             ));
+            app.manage(PopupBoxes::new(data_dir.clone()));
             app.manage(ClientStates::new(data_dir));
             Ok(())
         })

@@ -765,8 +765,18 @@ describe('App private detail from the committed row', () => {
     }));
     await finishDetail(app.activations[1]!, app.panels, prViews);
     expect(within(screen.getByTestId('detail-modal')).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Detail', 'Checks', 'Diff']);
+    // Where the user leaves the popup is kept for the next one, and in the app's own file.
+    const grip = screen.getByRole('button', { name: 'Move or resize' });
+    fireEvent.keyDown(grip, { key: 'ArrowDown', altKey: true });
+    const placed = screen.getByTestId('detail-modal').style.cssText;
+    expect(placed).toContain('left: 12px');
     fireEvent.click(screen.getByTestId('detail-close'));
     expect(document.activeElement).toBe(row);
+    const kept = app.state as MemoryClientStatePort;
+    await waitFor(() => expect(kept.popupWrites.map(({ popup }) => popup)).toEqual(['detail']));
+    fireEvent.click(row);
+    await finishDetail(app.activations[2]!, app.panels, prViews);
+    expect(screen.getByTestId('detail-modal').style.cssText).toBe(placed);
   });
 
   it.each(['pointer', 'key', 'wheel', 'blur', 'focus', 'palette', 'settings', 'draw', 'clear', 'disconnect'] as const)(
