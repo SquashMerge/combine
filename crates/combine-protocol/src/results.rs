@@ -93,6 +93,9 @@ pub struct ResultChanges {
     /// below; omitted at the top.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
+    /// The worktree the files are in, as git lists it; omitted for the space's own (version 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// What a plugin panel's `panels` entry says about its current result: enough to ask for it with

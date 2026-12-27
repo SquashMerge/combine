@@ -27,6 +27,7 @@ use crate::core::panels::{
     panel_folder_refusal, valid_panel_folder, PanelSkip, MAX_PANELS, PANELS_DIR, PANELS_ENTRIES,
     PANEL_FILE, PANEL_LIST_MAX, PANEL_MAX_BYTES,
 };
+use crate::core::plugins::{chosen_worktree, is_changes_reference, WORKTREE_PARAM};
 use crate::core::records::RecordTypeRegistry;
 use crate::core::records_panel::check_records_file;
 use crate::core::spawn::PanelRead;
@@ -1619,6 +1620,72 @@ impl SpaceState {
         self.view_now(id)
     }
 
+    /// Makes the local changes panel `id` show `worktree`, its `panel.json`'s parameter.
+    fn show_worktree(
+        &mut self,
+        out: &mut Out,
+        id: &str,
+        worktree: Option<&str>,
+        ids: &mut dyn IdSource,
+        wall_ms: u64,
+    ) -> Result<PanelView, PanelApiError> {
+        let Some(rec) = self.records.get(id) else {
+            return self.missing(&out.scratch, id, Missing::Refuse);
+        };
+        if !rec.live() {
+            return Err(PanelApiError::Removed { id: id.to_owned() });
+        }
+        if rec.read_only {
+            return Err(PanelApiError::ReadOnly);
+        }
+        if let Some(unread) = &rec.unread {
+            return Err(unread_refusal(id, unread));
+        }
+        if let Some(reason) = &rec.invalid {
+            return Err(PanelApiError::PanelFileInvalid {
+                reason: reason.clone(),
+            });
+        }
+        let mut file = rec.file.clone();
+        let params = match &mut file.body {
+            PanelBody::Plugin(plugin) if is_changes_reference(&plugin.reference) => {
+                &mut plugin.params
+            }
+            _ => {
+                let why = "only a local changes panel shows a worktree";
+                return Err(invalid_field("worktree", why));
+            }
+        };
+        match worktree {
+            Some(path) => params.insert(WORKTREE_PARAM.to_owned(), path.into()),
+            None => params.remove(WORKTREE_PARAM),
+        };
+        if file == rec.file {
+            return self.view_now(id);
+        }
+        plugin_file_size(&file, "worktree")?;
+
+        let revision = ids.take_id();
+        let dir = self.scratch_dir(id);
+        if let Some(rec) = self.records.get_mut(id) {
+            if rec.lifetime == Lifetime::Scratch || rec.pinning {
+                if let Some(stamp) = out.scratch.stamped.get_mut(&dir) {
+                    stamp.changed_at_ms = wall_ms;
+                }
+                if rec.lifetime == Lifetime::Scratch {
+                    rec.pending.insert(SCRATCH_FILE);
+                }
+            }
+            rec.revision = revision;
+            rec.dropped = None;
+            rec.save_retry_at = None;
+            rec.file = file;
+            rec.pending.insert(PANEL_FILE);
+        }
+        self.service(out, id);
+        self.view_now(id)
+    }
+
     /// Closes the panel. With `expected`, a panel at any other revision is refused first, before
     /// anything is changed or deleted.
     fn close(
@@ -3051,6 +3118,51 @@ impl PanelStore {
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
         result
+    }
+
+    /// Makes a local changes panel show the worktree at `worktree`, or the space's folder.
+    pub fn show_worktree(
+        &mut self,
+        space: &SpaceId,
+        id: &str,
+        worktree: Option<&str>,
+        wall_ms: u64,
+        ids: &mut dyn IdSource,
+    ) -> Result<PanelView, PanelApiError> {
+        let result = self
+            .in_space(space, |state, out| {
+                state.show_worktree(out, id, worktree, ids, wall_ms)
+            })
+            .unwrap_or(Err(PanelApiError::UnknownSpace));
+        self.finish();
+        result
+    }
+
+    /// Whether the `panel.json` of the local changes panel `id` holds the choice of `worktree`,
+    /// asked while nothing is written or read: `Err` with why it couldn't be written, or `None`
+    /// when something else is there.
+    pub fn worktree_saved(
+        &self,
+        space: &SpaceId,
+        id: &str,
+        worktree: Option<&str>,
+    ) -> Result<(), Option<String>> {
+        let rec = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id));
+        let rec = rec.filter(|rec| rec.live()).ok_or(None)?;
+        let chosen = match &rec.file.body {
+            PanelBody::Plugin(file) => chosen_worktree(file),
+            _ => return Err(None),
+        };
+        if chosen.as_deref() != worktree {
+            return Err(None);
+        }
+        match rec.save_failed {
+            true => Err(rec.file_error.clone()),
+            false => Ok(()),
+        }
     }
 
     pub fn remove(

@@ -188,6 +188,7 @@ impl Window {
                 key: reply_to
                     .is_none()
                     .then(|| format!("{:032x}", self.requests)),
+                worktree: None,
             }));
         loop {
             match self.client.recv() {

@@ -329,6 +329,47 @@ pub struct GetSnippet {
     pub url: String,
 }
 
+/// Asks for the worktrees of the space's git repository, for the user to choose what a local
+/// changes panel shows. The daemon answers `worktrees` carrying this `request`, or an `error` with
+/// `unknown_space` or `invalid_request` (a space the connection doesn't watch, or 8 of these and
+/// `choose_worktree` requests unanswered).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWorktrees {
+    pub request: RequestId,
+    pub space: String,
+}
+
+/// Asks when the worktree at `path` last changed and, with `files`, how many files differ there,
+/// for the local changes panel `panel`, which has one such request at a time: another one stops
+/// the one unanswered, which is answered `stopped`. A `null` `path` only stops it, and is answered `stopped` too. The daemon answers
+/// `worktree_count` carrying this `request`, or an `error` with `unknown_space`, `unknown_panel`
+/// or `invalid_request` (a space the connection doesn't watch, a panel that is closed or shows no
+/// local changes, or a connection counting for 4 other panels).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountWorktree {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub path: Option<String>,
+    /// Without it only the time is looked up, in less than half the time.
+    pub files: bool,
+}
+
+/// Makes the local changes panel `panel` show the worktree at `path`, or the space's folder for
+/// `null`. The choice is the `worktree` of the panel's `panel.json`, and git must list the
+/// worktree when it is made. The daemon answers `worktree_chosen` carrying this `request` once the
+/// file is written, or an `error` as for `count_worktree`, or with `read_only` or `internal`. A
+/// connection may have 8 of these and `list_worktrees` unanswered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChooseWorktree {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub path: Option<String>,
+}
+
 /// Saves one space setting, compare before replace. `expected` is the value the client showed
 /// for `key`, or `null` when the key was absent: the daemon refuses with `setting_conflict` when
 /// the file holds another. The daemon answers `setting_saved` carrying this `request` once the
@@ -1160,6 +1201,9 @@ pub enum ClientMessage {
     ListFiles(ListFiles),
     GetFileBase(GetFileBase),
     GetSnippet(GetSnippet),
+    ListWorktrees(ListWorktrees),
+    CountWorktree(CountWorktree),
+    ChooseWorktree(ChooseWorktree),
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
     SelectDetailRow(SelectDetailRow),
@@ -1225,6 +1269,9 @@ impl ClientMessage {
             Self::ListFiles(_) => "list_files",
             Self::GetFileBase(_) => "get_file_base",
             Self::GetSnippet(_) => "get_snippet",
+            Self::ListWorktrees(_) => "list_worktrees",
+            Self::CountWorktree(_) => "count_worktree",
+            Self::ChooseWorktree(_) => "choose_worktree",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
             Self::SelectDetailRow(_) | Self::SelectRelatedDetail(_) => "select_detail_row",

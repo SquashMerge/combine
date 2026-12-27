@@ -12,15 +12,17 @@ use super::canonical::canonical_json;
 use super::event_delivery::{PATTERNS_MAX, PATTERN_MAX_BYTES};
 use super::event_triggers::check_on_event;
 use super::kinds::{Kind, KindRecord};
+use super::params::ParamLevel;
 use super::records::{
     ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry, RunDescriptor, Schema, SchemaRoot,
 };
+use super::threads::is_worktree_path;
 use super::trust::{Problem, ProblemCode};
 use crate::model::{
-    ApprovedPlugin, ChangesHead, ContentHash, EventEmitter, LockEntry, ManifestError,
-    ManifestErrorKind, PanelType, ParamKind, ParamProperty, ParamSchema, PluginInstall, PluginLock,
-    PluginManifest, PluginRef, RefreshPolicy, Release, Scope, Subject, EVENTS_KEEP_DEFAULT,
-    EVENTS_KEEP_MAX,
+    ApprovedPlugin, BaseName, ChangesHead, ChangesTarget, ContentHash, EventEmitter, LockEntry,
+    ManifestError, ManifestErrorKind, PanelType, ParamKind, ParamProperty, ParamSchema,
+    PluginInstall, PluginLock, PluginManifest, PluginPanelFile, PluginRef, RefreshPolicy, Release,
+    Scope, Subject, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
 };
 use crate::ports::LoadedPlugin;
 
@@ -585,6 +587,8 @@ pub const CHANGES_REFERENCE: &str = "combine@1/changes";
 
 /// The space setting that names what a local changes panel compares with.
 pub const BASE_SETTING: &str = "git.base";
+/// The parameter that names the worktree a local changes panel shows.
+pub const WORKTREE_PARAM: &str = "worktree";
 
 /// The space setting that names the panel type that fills Reviews beside local changes.
 pub const REVIEWS_SETTING: &str = "git.reviews";
@@ -599,7 +603,54 @@ pub fn is_built_in_reference(reference: &PluginRef) -> bool {
     is_events_reference(reference) || is_changes_reference(reference)
 }
 
-/// The local changes panel takes no parameters. Its base is a space setting, which every panel
+/// The local changes panel's parameter: `worktree`, the top folder of the worktree it shows. Left
+/// out, it shows the space's folder.
+pub fn changes_param_schema() -> ParamSchema {
+    let worktree = ParamProperty {
+        kind: ParamKind::String,
+        title: Some("Worktree".to_owned()),
+        description: None,
+        enum_values: None,
+        const_value: None,
+        default: None,
+        min_length: None,
+        max_length: None,
+        minimum: None,
+        maximum: None,
+        pattern: None,
+        format: None,
+        setting: None,
+    };
+    ParamSchema {
+        title: None,
+        description: None,
+        required: BTreeSet::new(),
+        properties: BTreeMap::from([(WORKTREE_PARAM.to_owned(), worktree)]),
+    }
+}
+
+/// The worktree the panel `file` was made to show, as its `panel.json` names it, when it is a local
+/// changes panel.
+pub fn chosen_worktree(file: &PluginPanelFile) -> Option<String> {
+    is_changes_reference(&file.reference).then(|| changes_worktree(&file.params).ok().flatten())?
+}
+
+/// The worktree a local changes panel's `params` name.
+pub fn changes_worktree(params: &BTreeMap<String, Value>) -> Result<Option<String>, Problem> {
+    let Some(value) = params.get(WORKTREE_PARAM) else {
+        return Ok(None);
+    };
+    let path = value.as_str().filter(|path| is_worktree_path(path));
+    path.map(|path| Some(path.to_owned())).ok_or(Problem {
+        code: ProblemCode::InvalidParams,
+        message: "\"worktree\" must be the absolute path of a git worktree.".to_owned(),
+        param: Some(WORKTREE_PARAM.to_owned()),
+        level: Some(ParamLevel::Panel),
+        setting: None,
+    })
+}
+
+/// The base of a local changes panel is no parameter of it. It is a space setting, which every panel
 /// of the space follows, so this binds it as a parameter would without offering it to a panel.
 pub fn changes_base_schema() -> ParamSchema {
     let base = ParamProperty {
@@ -633,27 +684,46 @@ pub fn changes_facts() -> PluginFacts {
     }
 }
 
-/// The local changes panel's stand-in for a manifest hash: SHA-256 hex of its reference and
-/// base, so another base drops what the last one drew.
-pub fn changes_digest(base: &str) -> String {
-    let text = format!("{CHANGES_REFERENCE}\n{base}");
+/// The local changes panel's stand-in for a manifest hash: SHA-256 hex of its reference, base and
+/// worktree, so another of either drops what the last one drew.
+pub fn changes_digest(target: &ChangesTarget) -> String {
+    let base = target.base.as_ref().map_or("", BaseName::as_str);
+    let mut text = format!("{CHANGES_REFERENCE}\n{base}");
+    if let Some(worktree) = &target.worktree {
+        text.push('\n');
+        text.push_str(worktree);
+    }
     ContentHash(Sha256::digest(text.as_bytes()).into()).to_hex()
 }
 
-/// What a comment on the local changes panel is filed under: the panel itself, so another base
-/// or branch keeps the drafts. The label says what the old lines were.
+/// What a comment on the local changes panel is filed under: the panel itself and the worktree it
+/// shows, so another base or branch keeps the drafts and another worktree has its own. The label
+/// says what the old lines were.
 pub fn changes_subject(head: &ChangesHead) -> Subject {
-    let mut id = ContentHash(Sha256::digest(CHANGES_REFERENCE.as_bytes()).into()).to_hex();
+    let mut hashed = CHANGES_REFERENCE.to_owned();
+    let mut of = "local changes".to_owned();
+    if let Some(worktree) = &head.worktree {
+        hashed.push('\n');
+        hashed.push_str(worktree);
+        let name = worktree.rsplit('/').next().unwrap_or(worktree);
+        of.push_str(" in ");
+        of.push_str(name);
+    }
+    let mut id = ContentHash(Sha256::digest(hashed.as_bytes()).into()).to_hex();
     id.truncate(16);
     let base = &head.base_name;
     let label = match &head.base_commit {
         Some(commit) => {
             let short: String = commit.chars().take(7).collect();
-            format!("local changes since {base} ({short})")
+            format!("{of} since {base} ({short})")
         }
-        None => format!("local changes since {base}"),
+        None => format!("{of} since {base}"),
     };
-    Subject { id, label }
+    Subject {
+        id,
+        label,
+        worktree: head.worktree.clone(),
+    }
 }
 
 /// The Events panel's parameters: `topics`, a string of 1 to [`PATTERNS_MAX`] patterns separated

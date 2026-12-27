@@ -15,17 +15,19 @@
 //! so it keeps its indentation too. Every other text from a daemon is trimmed.
 
 use combine_protocol::{
-    ApprovePanel, BasePart, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams,
-    CreatedBy, EmitEvent, ErrorCode, EventPayload, ExecutionManifest, FileBaseResult, FollowedFile,
-    GetExecutionManifest, GetFileBase, GetKind, GetPanel, GetPanelResult, GetSnippet, GitOperation,
-    HostId, ListFiles, ManifestParam, OpenFile, PageRefusalCode, PageRequestedOutcome, Panel,
-    PanelError, PanelKind, PanelLifetime, PanelPart, PanelRefresh, PanelRefreshProvenance,
-    PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend, PanelState, PanelSummary,
-    PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
-    PluginPanel, PluginScope, PluginTarget, RecordsJson, RefreshKind, RenderStatus, Renderer,
-    ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultChanges,
-    ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing,
-    SettingsState, SkippedPanel, SkippedPlugin, SnippetResult, SpacePlugins, StringFormat, Subject,
+    ApprovePanel, BasePart, ChooseWorktree, ClientMessage, ClosePanel, ClosedPanel, CountWorktree,
+    CreateAndPlace, CreateParams, CreatedBy, EmitEvent, ErrorCode, EventPayload, ExecutionManifest,
+    FileBaseResult, FollowedFile, GetExecutionManifest, GetFileBase, GetKind, GetPanel,
+    GetPanelResult, GetSnippet, GitOperation, HostId, ListFiles, ListWorktrees, ManifestParam,
+    OpenFile, PageRefusalCode, PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime,
+    PanelPart, PanelRefresh, PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult,
+    PanelResultAppend, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType,
+    PinPanel, PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget, RecordsJson,
+    RefreshKind, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestPage,
+    RequestPanelRefresh, ResultAnnouncement, ResultChanges, ResultDescriptor, ResultJson,
+    ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
+    SkippedPlugin, SnippetResult, SpacePlugins, StringFormat, Subject, WorktreeChosenResult,
+    WorktreeCountResult, WorktreesResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -152,6 +154,9 @@ pub struct IpcResultChanges {
     pub new_files_left_out: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub prefix: String,
+    /// As the daemon names it, since a choice sends it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 impl From<ResultChanges> for IpcResultChanges {
@@ -164,6 +169,99 @@ impl From<ResultChanges> for IpcResultChanges {
             conflicts: changes.conflicts,
             new_files_left_out: changes.new_files_left_out,
             prefix: changes.prefix,
+            worktree: changes.worktree,
+        }
+    }
+}
+
+/// The worktrees of a space's repository, or why git couldn't list them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcWorktrees {
+    List {
+        worktrees: Vec<IpcWorktree>,
+        left_out: u64,
+    },
+    Problem {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcWorktree {
+    /// As the daemon names it, since a choice sends it back.
+    pub path: String,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub changed_ms: Option<u64>,
+    pub locked: bool,
+    pub own: bool,
+}
+
+impl From<WorktreesResult> for IpcWorktrees {
+    fn from(result: WorktreesResult) -> Self {
+        match result {
+            WorktreesResult::List {
+                worktrees,
+                left_out,
+            } => IpcWorktrees::List {
+                worktrees: worktrees
+                    .into_iter()
+                    .map(|worktree| IpcWorktree {
+                        path: worktree.path,
+                        branch: worktree.branch.as_deref().map(display_text),
+                        commit: worktree.commit.as_deref().map(display_text),
+                        changed_ms: worktree.changed_ms,
+                        locked: worktree.locked,
+                        own: worktree.own,
+                    })
+                    .collect(),
+                left_out,
+            },
+            WorktreesResult::Problem { code, message } => IpcWorktrees::Problem {
+                code: display_text(&code),
+                message: display_text(&message),
+            },
+        }
+    }
+}
+
+/// How many files differ in a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcWorktreeCount {
+    Count {
+        files: Option<u64>,
+        changed_ms: Option<u64>,
+    },
+    Stopped,
+    Problem {
+        code: String,
+        message: String,
+    },
+}
+
+impl From<WorktreeCountResult> for IpcWorktreeCount {
+    fn from(result: WorktreeCountResult) -> Self {
+        match result {
+            WorktreeCountResult::Count { files, changed_ms } => {
+                IpcWorktreeCount::Count { files, changed_ms }
+            }
+            WorktreeCountResult::Stopped => IpcWorktreeCount::Stopped,
+            WorktreeCountResult::Problem { code, message } => IpcWorktreeCount::Problem {
+                code: display_text(&code),
+                message: display_text(&message),
+            },
         }
     }
 }
@@ -196,6 +294,7 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
             subject: announcement.subject.map(|subject| Subject {
                 id: display_text(&subject.id),
                 label: display_text(&subject.label),
+                worktree: subject.worktree.clone(),
             }),
             changes: announcement.changes.map(|changes| (*changes).into()),
         }
@@ -218,6 +317,9 @@ pub struct IpcPluginPanel {
     /// The plugin whose source review clears this failure, passed back to the daemon as it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_approval: Option<PluginTarget>,
+    /// The worktree a local changes panel was made to show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 impl From<PluginPanel> for IpcPluginPanel {
@@ -235,6 +337,7 @@ impl From<PluginPanel> for IpcPluginPanel {
             selection_empty: plugin.selection_empty,
             failed_generation: plugin.failed_generation.map(DecimalU64),
             source_approval: plugin.source_approval.map(|target| *target),
+            worktree: plugin.worktree.map(String::from),
         }
     }
 }
@@ -747,6 +850,21 @@ pub enum IpcPanelsEvent {
         host_id: String,
         request: DecimalU64,
         result: SnippetResult,
+    },
+    Worktrees {
+        host_id: String,
+        request: DecimalU64,
+        result: IpcWorktrees,
+    },
+    WorktreeCount {
+        host_id: String,
+        request: DecimalU64,
+        result: IpcWorktreeCount,
+    },
+    WorktreeChosen {
+        host_id: String,
+        request: DecimalU64,
+        result: WorktreeChosenResult,
     },
     SettingSaved {
         host_id: String,
@@ -1273,6 +1391,21 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             request: found.request.into(),
             result: found.result,
         },
+        PanelReply::Worktrees(found) => IpcPanelsEvent::Worktrees {
+            host_id,
+            request: found.request.into(),
+            result: found.result.into(),
+        },
+        PanelReply::WorktreeCount(count) => IpcPanelsEvent::WorktreeCount {
+            host_id,
+            request: count.request.into(),
+            result: count.result.into(),
+        },
+        PanelReply::WorktreeChosen(chosen) => IpcPanelsEvent::WorktreeChosen {
+            host_id,
+            request: chosen.request.into(),
+            result: chosen.result,
+        },
         PanelReply::SettingSaved(saved) => IpcPanelsEvent::SettingSaved {
             host_id,
             request: saved.request.into(),
@@ -1631,6 +1764,57 @@ fn snippet(
                 space,
                 panel,
                 url,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn worktrees(outbound: &Outbound, host_id: String, space: String) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::ListWorktrees(ListWorktrees { request, space })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn worktree_count(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    path: Option<String>,
+    files: bool,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::CountWorktree(CountWorktree {
+                request,
+                space,
+                panel,
+                path,
+                files,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn worktree_choice(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    path: Option<String>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::ChooseWorktree(ChooseWorktree {
+                request,
+                space,
+                panel,
+                path,
             })
         })
         .map(Into::into)
@@ -2190,6 +2374,44 @@ pub fn get_snippet(
     snippet(&service.outbound(), host_id, space, panel, url)
 }
 
+/// Asks a host for the worktrees of a space's git repository. The answer arrives as a
+/// `panels-changed` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn list_worktrees(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+) -> Result<DecimalU64, String> {
+    worktrees(&service.outbound(), host_id, space)
+}
+
+/// Asks a host when a worktree changed and, with `files`, how many files differ in it, for one
+/// local changes panel; no path stops the count that runs for it. The answer arrives as `list_worktrees`'s does.
+#[tauri::command]
+pub fn count_worktree(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    path: Option<String>,
+    files: bool,
+) -> Result<DecimalU64, String> {
+    worktree_count(&service.outbound(), host_id, space, panel, path, files)
+}
+
+/// Makes a local changes panel show a worktree, or the space's folder for no path. The answer
+/// arrives as `list_worktrees`'s does.
+#[tauri::command]
+pub fn choose_worktree(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    path: Option<String>,
+) -> Result<DecimalU64, String> {
+    worktree_choice(&service.outbound(), host_id, space, panel, path)
+}
+
 /// Asks a host to save one of a space's settings, as it was shown: the daemon refuses the save if
 /// the file's value is no longer `expected` (`None` means the key is absent). The answer arrives
 /// as a `panels-changed` event; the result is the request ID it carries.
@@ -2323,6 +2545,7 @@ mod tests {
         announcement.subject = Some(Box::new(Subject {
             id: "0123456789abcdef".into(),
             label: "acme/widgets#12".into(),
+            worktree: None,
         }));
         assert_eq!(
             sent(&announcement)["subject"],
@@ -2381,6 +2604,7 @@ mod tests {
                         selection_empty: false,
                         failed_generation: None,
                         source_approval: None,
+                        worktree: None,
                     },
                 ),
                 summary(
@@ -2405,6 +2629,7 @@ mod tests {
                                 path: "/work".to_string(),
                             },
                         })),
+                        worktree: None,
                     },
                 ),
             ],
@@ -2427,6 +2652,7 @@ mod tests {
             conflicts: 2,
             new_files_left_out: 204,
             prefix: "app/".to_string(),
+            worktree: Some("/tmp/fix-login".to_string()),
         }));
 
         let mut empty = retained.clone();
@@ -2553,6 +2779,18 @@ mod tests {
             stringify!(get_file_base)
         );
         assert_eq!(contract["commands"]["getSnippet"], stringify!(get_snippet));
+        assert_eq!(
+            contract["commands"]["listWorktrees"],
+            stringify!(list_worktrees)
+        );
+        assert_eq!(
+            contract["commands"]["countWorktree"],
+            stringify!(count_worktree)
+        );
+        assert_eq!(
+            contract["commands"]["chooseWorktree"],
+            stringify!(choose_worktree)
+        );
         assert_eq!(
             contract["commands"]["saveSetting"],
             stringify!(save_setting)
@@ -3110,8 +3348,8 @@ mod tests {
                             announcement: None,
                             selection_empty: false,
                             failed_generation: None,
-                            source_approval: None,
-                        },
+                            source_approval: None, worktree: None,
+},
                     }),
                 error: None,
             })))),
@@ -3281,6 +3519,65 @@ mod tests {
                 ),
             ),
             (
+                "worktrees",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::Worktrees(combine_protocol::Worktrees {
+                        request: RequestId(25),
+                        result: WorktreesResult::List {
+                            worktrees: vec![
+                                combine_protocol::Worktree {
+                                    path: "/work".to_string(),
+                                    branch: Some("main".to_string()),
+                                    commit: Some("9c".repeat(20)),
+                                    changed_ms: Some(1_764_579_600_000),
+                                    locked: false,
+                                    own: true,
+                                },
+                                combine_protocol::Worktree {
+                                    path: "/tmp/fix-login".to_string(),
+                                    branch: None,
+                                    commit: None,
+                                    changed_ms: None,
+                                    locked: true,
+                                    own: false,
+                                },
+                            ],
+                            left_out: 3,
+                        },
+                    }),
+                ),
+            ),
+            (
+                "worktreeCount",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::WorktreeCount(combine_protocol::WorktreeCount {
+                        request: RequestId(26),
+                        result: WorktreeCountResult::Count {
+                            files: Some(12),
+                            changed_ms: Some(1_764_579_700_000),
+                        },
+                    }),
+                ),
+            ),
+            (
+                "worktreeChosen",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::WorktreeChosen(combine_protocol::WorktreeChosen {
+                        request: RequestId(27),
+                        result: WorktreeChosenResult::Problem {
+                            code: "changes_failed".to_string(),
+                            message: "This worktree is gone. Choose another one.".to_string(),
+                        },
+                    }),
+                ),
+            ),
+            (
                 "snippetReview",
                 reply_event(
                     &host,
@@ -3392,7 +3689,10 @@ mod tests {
                 "settingSaved",
                 "snippet",
                 "snippetReview",
-                "spacePlugins"
+                "spacePlugins",
+                "worktreeChosen",
+                "worktreeCount",
+                "worktrees"
             ]
         );
     }
@@ -3900,6 +4200,66 @@ mod tests {
                 Some(RequestKind::Panel)
             );
         }
+    }
+
+    #[test]
+    fn worktrees_are_asked_for_as_the_contract_does() {
+        let contract = fixture("ipc-contract.json");
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        let host = || "h".to_string();
+        let args = |invoke: &str| contract[invoke]["args"].clone();
+        let text = |args: &serde_json::Value, field: &str| args[field].as_str().map(str::to_string);
+        let sent = || match rx.try_recv() {
+            Ok(Outgoing::Message(message)) => message,
+            other => panic!("nothing sent: {other:?}"),
+        };
+
+        let list = args("listWorktreesInvoke");
+        worktrees(&outbound, host(), text(&list, "space").unwrap()).expect("sent");
+        assert_eq!(
+            sent(),
+            ClientMessage::ListWorktrees(ListWorktrees {
+                request: RequestId(1),
+                space: "/work".to_string(),
+            })
+        );
+        let count = args("countWorktreeInvoke");
+        let (space, panel) = (text(&count, "space"), text(&count, "panel"));
+        let path = text(&count, "path");
+        let files = count["files"].as_bool().unwrap();
+        worktree_count(
+            &outbound,
+            host(),
+            space.unwrap(),
+            panel.unwrap(),
+            path,
+            files,
+        )
+        .expect("sent");
+        assert_eq!(
+            sent(),
+            ClientMessage::CountWorktree(CountWorktree {
+                request: RequestId(2),
+                space: "/work".to_string(),
+                panel: "changes".to_string(),
+                path: Some("/tmp/fix-login".to_string()),
+                files: true,
+            })
+        );
+        let choice = args("chooseWorktreeInvoke");
+        let (space, panel) = (text(&choice, "space"), text(&choice, "panel"));
+        let path = text(&choice, "path");
+        worktree_choice(&outbound, host(), space.unwrap(), panel.unwrap(), path).expect("sent");
+        assert_eq!(
+            sent(),
+            ClientMessage::ChooseWorktree(ChooseWorktree {
+                request: RequestId(3),
+                space: "/work".to_string(),
+                panel: "changes".to_string(),
+                path: None,
+            })
+        );
     }
 
     #[test]

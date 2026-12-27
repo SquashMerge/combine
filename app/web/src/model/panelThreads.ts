@@ -49,6 +49,8 @@ export interface QuotedLine {
 export interface DiffSubject {
   id: string;
   label: string;
+  /** The git worktree it is of, when that isn't the space's own: an agent told of it works there. */
+  worktree?: string;
 }
 
 /** What one reviewer wrote. */
@@ -250,6 +252,8 @@ export interface NewPanelRequest {
   replyTo?: DecimalU64;
   /** A new request's key: the host stores one request per key, so a send can be made again. */
   key?: string;
+  /** The worktree whose changes a Local changes panel shows, unless that is the space's folder. */
+  worktree?: string;
 }
 
 /**
@@ -300,7 +304,10 @@ function whole(value: unknown, what: string): number {
 
 export function parseDiffSubject(value: unknown, what: string): DiffSubject {
   const r = asRecord(value, what);
-  return { id: str(r['id'], `${what}.id`), label: str(r['label'], `${what}.label`) };
+  return {
+    id: str(r['id'], `${what}.id`), label: str(r['label'], `${what}.label`),
+    ...(r['worktree'] === undefined ? {} : { worktree: str(r['worktree'], `${what}.worktree`) }),
+  };
 }
 
 function parseQuotedLine(value: unknown): QuotedLine {

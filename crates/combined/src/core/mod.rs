@@ -51,11 +51,15 @@ mod threads;
 mod tracker;
 mod trust;
 mod watch_pause;
+mod worktree_list;
 
 pub use crate::model::SelectionContext;
 pub use change_checks::{
-    BaseTicket, ChangeJob, ChangeJobs, ChangesKey, Ended, JobTicket, ReadFate,
+    BaseTicket, ChangeJob, ChangeJobs, ChangesKey, CountFate, CountTicket, Ended, JobTicket,
+    ReadFate,
 };
+
+pub use worktree_list::WorktreeTimes;
 
 pub use agent_programs::{
     agent_program, describe_refusal, dollar, events_refusal, message_box_refusal, typed_text,
@@ -176,9 +180,9 @@ pub use plugin_listing::{
 };
 pub use plugins::{
     check_plugin, chosen_install, events_descriptor, events_facts, events_param_schema,
-    events_params_digest, is_events_reference, kind_descriptor, panel_descriptor, resolve,
-    usable_install, Availability, EventDeclaration, EventInstall, LockInput, PluginEventTopics,
-    PluginFacts, Resolved, EVENTS_REFERENCE,
+    events_params_digest, is_changes_reference, is_events_reference, kind_descriptor,
+    panel_descriptor, resolve, usable_install, Availability, EventDeclaration, EventInstall,
+    LockInput, PluginEventTopics, PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use questions::{
     open_questions, question_title, short_line, OpenQuestion, QUESTIONS_MAX, QUESTION_TEXT_BYTES,
@@ -253,13 +257,13 @@ pub use terminal_actions::{
 };
 pub use terminal_list::{Departure, ListChange, TerminalList};
 pub use threads::{
-    add_draft, add_request, answer_question, close_request, comment_sent, decode_thread,
-    edit_draft, encode_thread, finish_send, hold, keyed, oldest_queued, other_program, release,
-    remove, respond, restore_thread, rewrite_draft, send_drafts, sent_differs, take_prompt,
-    take_start, taken_out, Batch, Hold, HoldFacts, Keyed, Parts, Responded, Response,
-    ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS,
-    HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS, OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES,
-    THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
+    add_draft, add_request, add_request_in, anchor_worktree, answer_question, close_request,
+    comment_sent, decode_thread, edit_draft, encode_thread, finish_send, hold, is_worktree_path,
+    keyed, oldest_queued, other_program, release, remove, respond, restore_thread, rewrite_draft,
+    send_drafts, sent_differs, take_prompt, take_start, taken_out, Batch, Hold, HoldFacts, Keyed,
+    Parts, Responded, Response, ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX,
+    FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
 pub use tracker::{
     decode_items, encode_items, start_text, start_thread_id, started_item, AgentItem, ItemCall,

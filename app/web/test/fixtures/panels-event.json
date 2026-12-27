@@ -255,7 +255,8 @@
                 "doing": "cherry_pick",
                 "conflicts": 2,
                 "newFilesLeftOut": 204,
-                "prefix": "app/"
+                "prefix": "app/",
+                "worktree": "/tmp/fix-login"
               }
             }
           }
@@ -494,6 +495,25 @@
   "snippet": {
     "kind": "snippet", "hostId": "host-1", "request": "23",
     "result": { "type": "lines", "first": 2, "last": 3, "from": "project", "lines": ["two", "three"] }
+  },
+  "worktrees": {
+    "kind": "worktrees", "hostId": "host-1", "request": "25",
+    "result": {
+      "type": "list",
+      "worktrees": [
+        { "path": "/work", "branch": "main", "commit": "9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c", "changedMs": 1764579600000, "locked": false, "own": true },
+        { "path": "/tmp/fix-login", "branch": null, "commit": null, "changedMs": null, "locked": true, "own": false }
+      ],
+      "leftOut": 3
+    }
+  },
+  "worktreeCount": {
+    "kind": "worktree_count", "hostId": "host-1", "request": "26",
+    "result": { "type": "count", "files": 12, "changedMs": 1764579700000 }
+  },
+  "worktreeChosen": {
+    "kind": "worktree_chosen", "hostId": "host-1", "request": "27",
+    "result": { "type": "problem", "code": "changes_failed", "message": "This worktree is gone. Choose another one." }
   },
   "snippetReview": {
     "kind": "snippet", "hostId": "host-1", "request": "24",

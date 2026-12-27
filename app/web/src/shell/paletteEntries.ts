@@ -2,7 +2,7 @@ import { blockedTerminals } from '../model/agent';
 import type { HostView, HostsSnapshot, SessionView, SpaceView } from '../model/hosts';
 import type { HostId, TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
-import type { ClosedPanel, PanelSummary } from '../model/panels';
+import { type ClosedPanel, type PanelSummary, panelLabelMarked } from '../model/panels';
 import { viewKind } from '../model/records';
 import {
   type ActionSession,
@@ -258,8 +258,8 @@ function panelEntries(panels: PalettePanels): PaletteEntry[] {
     entries.push({
       id: `panel:${key}:${summary.id}`,
       group: GROUP_PANEL,
-      label: summary.title ?? summary.id,
-      labelMarked: summary.title ?? [{ code: summary.id }],
+      label: plainText(panelLabelMarked(summary)),
+      labelMarked: panelLabelMarked(summary),
       ...described([
         `${panels.hostName} `,
         { code: folderName(space.path) },

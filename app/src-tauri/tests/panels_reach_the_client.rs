@@ -474,6 +474,7 @@ fn a_panel_request_to_a_changed_session_is_refused() {
             None,
             None,
             Some("0123456789abcdef0123456789abcdef".to_string()),
+            None,
         )
     };
     let close = |expected: &ExpectedSession, id: u64| {
@@ -504,6 +505,7 @@ fn a_panel_request_to_a_changed_session_is_refused() {
             None,
             None,
             Some("0123456789abcdef0123456789abcdef".to_string()),
+            None
         ),
         Err(SessionSendError::Send(SendError::Unencodable(_)))
     ));

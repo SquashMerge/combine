@@ -13,6 +13,7 @@ import {
   parsePanelsChanged,
   tabLabel,
 } from '../../src/model/panels';
+import { changesAnnouncement, changesSummary } from '../support/localChanges';
 import { loadPanelsEventFixture } from '../support/memoryPanelPort';
 
 const fixture = loadPanelsEventFixture();
@@ -403,6 +404,9 @@ describe('parsePanelsChanged', () => {
       'fileBase',
       'fileBaseProblem',
       'snippet',
+      'worktrees',
+      'worktreeCount',
+      'worktreeChosen',
       'snippetReview',
       'settingSaved',
       'spacePlugins',
@@ -548,6 +552,20 @@ describe('panelEntry and tabLabel', () => {
     const l = list([summary({ id: 'a', title: 'Alpha' })]);
     expect(panelEntry(l, 'a')).toMatchObject({ kind: 'listed' });
     expect(tabLabel(l, 'a')).toBe('Alpha');
+  });
+
+  it('names the worktree a local changes panel shows', () => {
+    const labelled = (worktree: string | undefined, branch: string | null, at: string | undefined, title: string | null = 'Local changes') => {
+      const made = changesSummary(changesAnnouncement('10', { branch, ...(at === undefined ? {} : { worktree: at }) }), { title });
+      const plugin = { ...made.plugin!, ...(worktree === undefined ? {} : { worktree }) };
+      return tabLabel(list([{ ...made, plugin }]), made.id);
+    };
+    expect(labelled(undefined, 'topic', undefined)).toBe('Local changes');
+    expect(labelled('/w/one', 'feat/one', '/w/one')).toBe('Local changes · feat/one');
+    expect(labelled('/w/one', null, '/w/one')).toBe('Local changes · one');
+    // The branch of the folder shown before is no name for this one.
+    expect(labelled('/w/one', 'topic', undefined)).toBe('Local changes · one');
+    expect(labelled('/w/one', 'feat/one', '/w/one', null)).toBe('local-changes · feat/one');
   });
 
   it('a removed panel and an unknown id are missing', () => {

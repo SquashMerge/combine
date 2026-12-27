@@ -34,6 +34,7 @@ fn on_lines() -> DiffAnchor {
         subject: Some(Subject {
             id: "0123456789abcdef".into(),
             label: "acme/widgets#12".into(),
+            worktree: None,
         }),
         lost: false,
         about: None,
@@ -165,6 +166,7 @@ fn a_result_announces_its_subject_only_when_it_has_one() {
         Some(Box::new(Subject {
             id: "0123456789abcdef".into(),
             label: String::new(),
+            worktree: None,
         }))
     );
     assert_eq!(serde_json::to_string(&announced).expect("encode"), SUBJECT);

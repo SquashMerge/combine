@@ -273,6 +273,8 @@ export class ThreadStore implements ThreadControls {
   private readonly places = new WeakMap<CommentAnchor, { drawing: Drawing; place: CommentPlace }>();
   /** How to go to a comment in what each panel draws. */
   private readonly reaches = new Map<string, CommentReach>();
+  /** The worktree whose changes each panel shows, unless it is the space's folder. */
+  private readonly worktrees = new Map<string, string>();
   /** How many threads draw each panel now. */
   private readonly drawing = new Map<string, number>();
 
@@ -514,6 +516,11 @@ export class ThreadStore implements ThreadControls {
         }
       });
     };
+  }
+
+  looksAt(space: SpaceKey, panel: string, worktree: string | null): void {
+    if (worktree === null) this.worktrees.delete(keyOf(space, panel));
+    else this.worktrees.set(keyOf(space, panel), worktree);
   }
 
   /** What the panel's diff draws now, or `null` once it draws none. */
@@ -803,6 +810,7 @@ export class ThreadStore implements ThreadControls {
     const { replyTo } = entry;
     const target = draftTarget(entry);
     const text = draftOf(entry);
+    const worktree = this.worktrees.get(keyOf(space, panel));
     // Kept until the host has the request, so that asking again after a lost reply asks once.
     const key = replyTo === null ? entry.askKey ?? newKey() : undefined;
     if (key !== undefined && !entry.out) this.change(space, panel, () => ({ askKey: key }));
@@ -817,6 +825,7 @@ export class ThreadStore implements ThreadControls {
           text,
           ...(terminal === null ? {} : { terminal }),
           ...(replyTo === null ? { key: key! } : { replyTo }),
+          ...(replyTo === null && worktree !== undefined ? { worktree } : {}),
         },
         expected,
       ),

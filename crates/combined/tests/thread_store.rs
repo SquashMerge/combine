@@ -209,6 +209,7 @@ fn a_thread_file_keeps_drafts_and_anchors() {
         subject: Some(Subject {
             id: "0123456789abcdef".to_owned(),
             label: "acme/widgets#12".to_owned(),
+            worktree: None,
         }),
         lost: false,
         about: None,
@@ -283,6 +284,7 @@ fn a_thread_file_keeps_passages_and_parts() {
             subject: Subject {
                 id: "0123456789abcdef".to_owned(),
                 label: "acme/widgets#12".to_owned(),
+                worktree: None,
             },
             part: TextPart::Review,
             id: Some("https://example.com/1".to_owned()),

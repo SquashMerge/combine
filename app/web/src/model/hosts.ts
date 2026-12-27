@@ -49,6 +49,8 @@ export interface TerminalSummary {
   subscribed: SubscriptionDelivery | null;
   /** The daemon's reason Describe can't reach the terminal's agent, `null` when it can or there is no agent. */
   promptRefusal: string | null;
+  /** The folder it runs in. */
+  cwd?: string;
 }
 
 /** A subscribed agent session that is matched to no terminal. */
@@ -268,6 +270,7 @@ function parseTerminal(value: unknown, what: string): TerminalSummary {
     agent: parseAgent(r['agent'], `${what}.agent`),
     subscribed: parseSubscribed(r['subscribed'], `${what}.subscribed`),
     promptRefusal: nullableStr(r['promptRefusal'], `${what}.promptRefusal`),
+    ...(r['cwd'] === undefined ? {} : { cwd: str(r['cwd'], `${what}.cwd`) }),
   };
 }
 

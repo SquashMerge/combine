@@ -65,6 +65,7 @@ fn send(request: u64, text: &str, terminal: Option<&str>, reply_to: Option<u64>)
         key: reply_to
             .is_none()
             .then(|| "0123456789abcdef0123456789abcdef".into()),
+        worktree: None,
     })
 }
 

@@ -101,6 +101,7 @@ pub fn send_panel_request(
     terminal: Option<String>,
     reply_to: Option<DecimalU64>,
     key: Option<String>,
+    worktree: Option<String>,
     expected: ExpectedSession,
 ) -> Result<DecimalU64, String> {
     service
@@ -113,6 +114,7 @@ pub fn send_panel_request(
             terminal.map(TermId),
             reply_to.map(|id| id.0),
             key,
+            worktree,
         )
         .map(Into::into)
         .map_err(|err| err.to_string())
@@ -266,6 +268,7 @@ mod tests {
             subject: Some(Subject {
                 id: "0123456789abcdef".into(),
                 label: "acme/widgets#12".into(),
+                worktree: None,
             }),
             lost: false,
             about: None,

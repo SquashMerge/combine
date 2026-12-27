@@ -16,9 +16,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ChangesReviews, ClientMessage, ClosePanel, DaemonMessage, ErrorCode, GetPanelResult,
-    PanelRefreshProvenance, PanelState, PanelSummary, RequestId, RequestPage, RequestPanelRefresh,
-    ResultAnnouncement, ResultMark, SendPanelRequest, UnwatchLayout, REVIEWS_HANDLE,
+    ChangesReviews, ChooseWorktree, ClientMessage, ClosePanel, DaemonMessage, ErrorCode,
+    GetPanelResult, PanelRefreshProvenance, PanelState, PanelSummary, RequestId, RequestPage,
+    RequestPanelRefresh, ResultAnnouncement, ResultMark, SendPanelRequest, UnwatchLayout,
+    REVIEWS_HANDLE,
 };
 use combined::adapters::git::{default_programs, GitConfig, GitLocalChanges};
 use combined::model::{parse_trust_file, ChangeStatus, ChangedFile, ChangesError, Scope};
@@ -723,6 +724,8 @@ fn reviewed_paths(world: &mut World, told: &ChangesReviews) -> Vec<String> {
 fn running() -> (Arc<FakeLocalChanges>, World, ChangesReviews) {
     let git = scripted("a.rs");
     let mut world = reviewing(&git);
+    // The folder's branch, first known with this read, starts the view anew.
+    entry_of(&mut world, "local", |entry| announcement(entry).is_some());
     set_reviews(&world, "reviewer@1/mine");
     approve(&mut world);
     let shown = answer(&world, 0, "a.rs");
@@ -837,6 +840,65 @@ fn closing_the_panel_stops_reviews() {
     no_more_runs(&world, 1);
 }
 
+/// Reviews are of the branch in the space's folder, so they are read only for a panel of it.
+#[test]
+fn another_worktree_has_no_reviews() {
+    const OTHER: &str = "/elsewhere/other";
+    let (git, mut world, _) = running();
+    git.worktree_at(OTHER, file("other.rs"));
+    let show = |world: &mut World, path: Option<&str>| {
+        let request = world.request();
+        world
+            .client
+            .send(&ClientMessage::ChooseWorktree(ChooseWorktree {
+                request,
+                space: world.space.0.clone(),
+                panel: "local".to_owned(),
+                path: path.map(str::to_owned),
+            }));
+    };
+    show(&mut world, Some(OTHER));
+    told(&world, gone);
+    no_more_runs(&world, 1);
+    show(&mut world, None);
+    // The first read of the folder tells its branch, which starts the view anew.
+    let deadline = Instant::now() + ANSWER_WAIT;
+    let mut finished = 1;
+    let shown = loop {
+        assert!(Instant::now() < deadline, "no reviews");
+        while finished < world.engine.runs() {
+            world.finish(finished, &review("b.rs"));
+            finished += 1;
+        }
+        let shown = world.next(&world.client, Duration::from_millis(50), |message| {
+            let DaemonMessage::ChangesReviews(told) = message else {
+                return None;
+            };
+            has_result(told).then(|| (**told).clone())
+        });
+        if let Some(shown) = shown {
+            break shown;
+        }
+    };
+    assert_eq!(reviewed_paths(&mut world, &shown), ["b.rs"]);
+}
+
+#[test]
+fn the_spaces_own_worktree_has_its_reviews_when_named() {
+    let (_git, mut world, _) = running();
+    let folder = world.space.0.clone();
+    let made = world.mcp.tool(
+        "create_panel",
+        json!({"plugin": "combine@1/changes", "id": "named", "placement": "main", "params": {"worktree": folder}}),
+    );
+    assert!(!made.is_error, "{made:?}");
+    entry_of(&mut world, "named", |entry| announcement(entry).is_some());
+    close(&mut world, "local");
+    no_more_runs(&world, 1);
+    world.rewatch();
+    told(&world, has_result);
+}
+
 #[test]
 fn two_panels_share_one_read() {
     let (_git, mut world, _) = running();
@@ -928,6 +990,7 @@ fn an_open_request_about_the_panel_stays() {
             terminal: None,
             reply_to: None,
             key: Some("1".repeat(32)),
+            worktree: None,
         }));
     let threads = |world: &World| {
         world

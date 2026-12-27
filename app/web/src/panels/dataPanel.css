@@ -156,14 +156,16 @@
   padding: 4px 8px;
 }
 
-.changes-base {
+.changes-base,
+.changes-worktree {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
   gap: 6px;
 }
 
-.changes-base svg {
+.changes-base svg,
+.changes-worktree svg {
   flex: none;
 }
 

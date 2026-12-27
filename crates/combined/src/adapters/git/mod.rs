@@ -8,6 +8,7 @@ mod index;
 mod parse;
 mod process;
 mod program;
+mod worktrees;
 
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
@@ -22,7 +23,8 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    BaseName, Changes, ChangesError, ChangesHead, ContentHash, Fingerprint, FollowedPath, Operation,
+    BaseName, Changes, ChangesCount, ChangesError, ChangesHead, ChangesTarget, ContentHash,
+    Fingerprint, FollowedPath, Operation, Worktrees,
 };
 use crate::ports::{Cancel, CommitFile, FileBase, LocalChanges};
 
@@ -30,11 +32,14 @@ use index::{Found, PrivateFolder};
 use parse::{is_id, lossy, Diff, Status};
 use process::{End, Halt, Limit};
 use program::{os, Environment, Overrides, Private, Program};
+use worktrees::Admitted;
 
 pub use program::default_programs;
 
 const COMMAND_LIMIT: Duration = Duration::from_secs(10);
 const READ_LIMIT: Duration = Duration::from_secs(30);
+/// A worktree whose files take longer to count is shown without a number.
+const COUNT_LIMIT: Duration = Duration::from_secs(5);
 /// The most a command that answers in lines may write.
 const ANSWER_MAX: usize = 1024 * 1024;
 /// The most bytes of new files one read takes: git hashes each one whole, also one it shows as
@@ -85,6 +90,7 @@ pub struct GitConfig {
     pub owns: Option<fn(&Path) -> bool>,
     pub command_limit: Duration,
     pub read_limit: Duration,
+    pub count_limit: Duration,
 }
 
 impl GitConfig {
@@ -97,6 +103,7 @@ impl GitConfig {
             owns: None,
             command_limit: COMMAND_LIMIT,
             read_limit: READ_LIMIT,
+            count_limit: COUNT_LIMIT,
         }
     }
 }
@@ -123,6 +130,8 @@ impl Drop for Running<'_> {
 /// What the check found, which a read goes on from.
 struct Look {
     repository: Repository,
+    /// How the worktree was let in, unless it is the space's own.
+    admitted: Option<Admitted>,
     head: ChangesHead,
     /// The commit compared with `HEAD`; `None` when it is `HEAD`.
     other: Option<String>,
@@ -132,10 +141,19 @@ struct Look {
     fingerprint: Fingerprint,
 }
 
+/// What a diff was made of.
+struct Entered {
+    head: ChangesHead,
+    /// The new files left out of it.
+    skipped: u64,
+}
+
 struct Repository {
     program: PathBuf,
     folder: PathBuf,
     top: PathBuf,
+    /// The folder all worktrees of the repository share.
+    common: PathBuf,
     /// The folder from the top, ending in `/`, or empty.
     prefix: Vec<u8>,
     index: PathBuf,
@@ -191,14 +209,23 @@ impl GitLocalChanges {
         }
     }
 
+    /// Git in `repository` as it was found: told its git folder and top, it looks for no other,
+    /// so a folder put in a linked worktree's place since brings no settings of its own. The main
+    /// worktree holds its git folder; there the look after the last command drops the result.
     fn command(&self, repository: &Repository, private: Private<'_>) -> Command {
-        program::command(
+        let mut command = program::command(
             &repository.program,
             &repository.folder,
             &self.environment(),
             &repository.overrides,
             private,
-        )
+        );
+        if let Some(git_folder) = repository.index.parent() {
+            command
+                .env("GIT_DIR", git_folder)
+                .env("GIT_WORK_TREE", &repository.top);
+        }
+        command
     }
 
     /// The git there is, its version read once.
@@ -237,12 +264,12 @@ impl GitLocalChanges {
     }
 
     /// Commands 1 and 2: what to turn off, and where the repository is.
-    fn open(&self, folder: &str, limit: &Limit<'_>) -> Result<(Repository, bool), ChangesError> {
+    fn open(&self, folder: &Path, limit: &Limit<'_>) -> Result<(Repository, bool), ChangesError> {
         let program = self.program(limit)?;
         if program.version < program::OLDEST {
             return Err(old_git("2.38", program.version));
         }
-        let folder = PathBuf::from(folder);
+        let folder = folder.to_path_buf();
         let mut command = program::command(
             &program.path,
             &folder,
@@ -284,7 +311,8 @@ impl GitLocalChanges {
             "--show-object-format",
             "--show-prefix",
         ]);
-        command.args(["--absolute-git-dir", "--git-path", "objects"]);
+        command.args(["--absolute-git-dir", "--git-common-dir"]);
+        command.args(["--git-path", "objects"]);
         for (name, _) in UNDER_WAY {
             command.args(["--git-path", name]);
         }
@@ -299,7 +327,7 @@ impl GitLocalChanges {
             .split(|byte| *byte == b'\n')
             .collect();
         // A folder name may hold a newline: then the lines aren't the ones asked for.
-        let [top, format, prefix, git_dir, objects, ref states @ ..] = lines[..] else {
+        let [top, format, prefix, git_dir, common, objects, ref states @ ..] = lines[..] else {
             return Err(failed("rev-parse", None));
         };
         let empty = EMPTY.iter().find(|(name, ..)| name.as_bytes() == format);
@@ -317,6 +345,7 @@ impl GitLocalChanges {
             program: program.path,
             folder,
             top,
+            common: real(common)?,
             prefix: prefix.to_vec(),
             index: real(git_dir)?.join("index"),
             objects: program::quoted(objects),
@@ -390,15 +419,17 @@ impl GitLocalChanges {
     fn look(
         &self,
         folder: &str,
-        base: Option<&BaseName>,
+        target: &ChangesTarget,
         limit: &Limit<'_>,
     ) -> Result<Look, ChangesError> {
-        let (repository, partial) = self.open(folder, limit)?;
+        let (repository, partial, entered) =
+            self.enter_worktree(folder, target.worktree.as_deref(), limit)?;
+        let (worktree, admitted) = entered.unzip();
         // Git would follow a link there, or wait on a pipe.
         if fs::symlink_metadata(&repository.index).is_ok_and(|index| !index.is_file()) {
             return Err(failed("index", None));
         }
-        let (base_name, other) = self.base(&repository, base, limit)?;
+        let (base_name, other) = self.base(&repository, target.base.as_ref(), limit)?;
         let private = PrivateFolder::new(&self.indexes).map_err(|_| failed("status", None))?;
         let objects = private.objects();
         let mut command = self.command(
@@ -452,8 +483,10 @@ impl GitLocalChanges {
             doing,
             conflicts: status.conflicts,
             prefix: lossy(&repository.prefix),
+            worktree,
         };
-        for part in [&head.branch, &head.commit, &other] {
+        // Another worktree may be the same but for its path, when a link leads to it now.
+        for part in [&head.branch, &head.commit, &other, &head.worktree] {
             hash.update(part.as_deref().unwrap_or_default());
             hash.update([0]);
         }
@@ -469,8 +502,10 @@ impl GitLocalChanges {
             hash_stat(&mut hash, index::metadata(&repository.top, path));
         }
         let fingerprint = Fingerprint(ContentHash(hash.finalize().into()).to_hex());
+        still_there(admitted.as_ref())?;
         Ok(Look {
             repository,
+            admitted,
             head,
             other,
             status,
@@ -552,10 +587,49 @@ impl GitLocalChanges {
     fn read_within(
         &self,
         folder: &str,
-        base: Option<&BaseName>,
+        target: &ChangesTarget,
         limit: &Limit<'_>,
     ) -> Result<Changes, ChangesError> {
-        let mut look = self.look(folder, base, limit)?;
+        let look = self.look(folder, target, limit)?;
+        let partial = look.partial;
+        let past_the_count = look.status.new_found - look.status.new.len() as u64;
+        let fingerprint = look.fingerprint.clone();
+        let mut diff = Diff::default();
+        let mut malformed = false;
+        let (Entered { head, skipped }, end) =
+            self.diff(look, &["--raw", "-p", "-U3"], limit, |chunk| {
+                let more = diff.push(chunk);
+                malformed = more.is_err();
+                more.unwrap_or(false)
+            })?;
+        match end {
+            End::Exited(Some(0)) => {}
+            End::Enough if !malformed => {}
+            End::Exited(_) if partial => {
+                return Err(ChangesError::NotDownloaded(head.base_name));
+            }
+            End::Exited(status) => return Err(failed("diff", status)),
+            End::Enough => return Err(failed("diff", None)),
+        }
+        let (files, truncated) = diff.finish().map_err(|_| failed("diff", None))?;
+        Ok(Changes {
+            head,
+            files,
+            truncated,
+            omitted_new: past_the_count + skipped,
+            fingerprint,
+        })
+    }
+
+    /// Commands 5 to 7: what differs from the base, new files with it, in the `form` asked for.
+    /// `-U` belongs to a form: it asks for patches too.
+    fn diff(
+        &self,
+        mut look: Look,
+        form: &[&str],
+        limit: &Limit<'_>,
+        push: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(Entered, End), ChangesError> {
         look.head.base_commit = self.base_commit(
             &look.repository,
             &look.head.base_name,
@@ -584,49 +658,26 @@ impl GitLocalChanges {
                 "--submodule=short",
                 "--ignore-submodules=dirty",
                 "-M",
-                "-U3",
                 "--inter-hunk-context=0",
                 "--full-index",
                 "--relative",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
-                "--raw",
-                "-p",
                 "-z",
             ])
+            .args(form)
             .arg(against.unwrap_or(look.repository.empty_tree))
             .arg("--");
-        let mut diff = Diff::default();
-        let mut malformed = false;
         let end = process::stream(
             command,
             None,
             &limit.within(self.config.command_limit),
-            |chunk| {
-                let more = diff.push(chunk);
-                malformed = more.is_err();
-                more.unwrap_or(false)
-            },
+            push,
         )
         .map_err(|halt| halted("diff", halt))?;
-        match end {
-            End::Exited(Some(0)) => {}
-            End::Enough if !malformed => {}
-            End::Exited(_) if look.partial => {
-                return Err(ChangesError::NotDownloaded(look.head.base_name));
-            }
-            End::Exited(status) => return Err(failed("diff", status)),
-            End::Enough => return Err(failed("diff", None)),
-        }
-        let (files, truncated) = diff.finish().map_err(|_| failed("diff", None))?;
-        let past_the_count = look.status.new_found - look.status.new.len() as u64;
-        Ok(Changes {
-            head: look.head,
-            files,
-            truncated,
-            omitted_new: past_the_count + skipped,
-            fingerprint: look.fingerprint,
-        })
+        still_there(look.admitted.as_ref())?;
+        let head = look.head;
+        Ok((Entered { head, skipped }, end))
     }
 }
 
@@ -634,22 +685,51 @@ impl LocalChanges for GitLocalChanges {
     fn check(
         &self,
         folder: &str,
-        base: Option<&BaseName>,
+        target: &ChangesTarget,
         cancel: &Cancel,
     ) -> Result<Fingerprint, ChangesError> {
         let _running = self.enter()?;
-        let look = self.look(folder, base, &self.limit(cancel))?;
+        let look = self.look(folder, target, &self.limit(cancel))?;
         Ok(look.fingerprint)
     }
 
     fn read(
         &self,
         folder: &str,
-        base: Option<&BaseName>,
+        target: &ChangesTarget,
         cancel: &Cancel,
     ) -> Result<Changes, ChangesError> {
         let _running = self.enter()?;
-        self.read_within(folder, base, &self.limit(cancel))
+        self.read_within(folder, target, &self.limit(cancel))
+    }
+
+    fn count(
+        &self,
+        folder: &str,
+        target: &ChangesTarget,
+        files: bool,
+        cancel: &Cancel,
+    ) -> Result<ChangesCount, ChangesError> {
+        let _running = self.enter()?;
+        let limit = self.limit(cancel);
+        let limit = limit.within(self.config.count_limit);
+        self.count_within(folder, target, files, &limit)
+    }
+
+    fn worktrees(&self, folder: &str, cancel: &Cancel) -> Result<Worktrees, ChangesError> {
+        let _running = self.enter()?;
+        self.worktrees_within(folder, &self.limit(cancel))
+    }
+
+    fn worktree(
+        &self,
+        folder: &str,
+        path: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<String>, ChangesError> {
+        let _running = self.enter()?;
+        let (.., worktree) = self.enter_worktree(folder, Some(path), &self.limit(cancel))?;
+        Ok(worktree.map(|(path, _)| path))
     }
 
     fn file_base(
@@ -684,6 +764,10 @@ impl LocalChanges for GitLocalChanges {
             .ended
             .wait_timeout_while(running, COMMAND_LIMIT, |running| *running > 0);
     }
+}
+
+fn still_there(admitted: Option<&Admitted>) -> Result<(), ChangesError> {
+    admitted.map_or(Ok(()), Admitted::still_there)
 }
 
 fn failed(command: &'static str, status: Option<i32>) -> ChangesError {

@@ -17,7 +17,7 @@ use std::time::Duration;
 use combine_protocol::{
     detail_handle_parts, ChangesReviews, DetailModalState, DetailOutcome, DetailRowSelected,
     DetailRowSelectedOutcome, PanelPart, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
-    SetSelection, DETAIL_HANDLE_PREFIX, REVIEWS_HANDLE,
+    SetSelection, WorktreeChosen, DETAIL_HANDLE_PREFIX, REVIEWS_HANDLE,
 };
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EmitEvent,
@@ -124,6 +124,7 @@ mod streams;
 mod subscription;
 mod threads;
 mod tracker;
+mod worktrees;
 
 pub use streams::StreamParts;
 
@@ -1528,6 +1529,10 @@ enum ClientPanelKind {
     /// Shows a closed panel again, in `tile` when it names one.
     Reopen {
         tile: Option<String>,
+    },
+    /// Makes a local changes panel show another worktree, or the space's folder.
+    ShowWorktree {
+        worktree: Option<String>,
     },
 }
 
@@ -3934,6 +3939,9 @@ impl Server {
                     ClientMessage::ListFiles(list) => self.list_files(conn, list),
                     ClientMessage::GetFileBase(get) => self.get_file_base(conn, get),
                     ClientMessage::GetSnippet(get) => self.get_snippet(conn, get),
+                    ClientMessage::ListWorktrees(list) => self.list_worktrees(conn, list),
+                    ClientMessage::CountWorktree(count) => self.count_worktree(conn, count),
+                    ClientMessage::ChooseWorktree(choose) => self.choose_worktree(conn, choose),
                     ClientMessage::SaveSetting(save) => self.save_setting(conn, save),
                     ClientMessage::ClosePanel(ClosePanel {
                         request,
@@ -6157,14 +6165,34 @@ impl Server {
                 .iter()
                 .filter(|answer| answer.conn == conn)
                 .count();
-        unread + waiting + running + self.file_bases_held(conn) + self.snippets_held(conn)
+        unread
+            + waiting
+            + running
+            + self.file_bases_held(conn)
+            + self.snippets_held(conn)
+            + self.worktree_calls_held(conn)
     }
 
     fn run_client_panel_call(&mut self, call: ClientPanelCall) {
         let now = self.clock.now();
+        if let ClientPanelKind::ShowWorktree { .. } = &call.kind {
+            // It may have waited here while its window went to another space.
+            let allowed = self.worktrees_allowed(call.conn, &call.space, Some(&call.panel));
+            if let Err((code, why)) = allowed {
+                return self.refuse_request(call.conn, call.request, code, why);
+            }
+        }
         self.begin_selection_changes();
-        let refused = match call.kind {
-            ClientPanelKind::Close { revision } => {
+        let refused = match &call.kind {
+            ClientPanelKind::ShowWorktree { worktree } => {
+                let wall_ms = self.wall.now_unix_ms();
+                let worktree = worktree.as_deref();
+                let ids = self.driver.core_mut();
+                self.panels
+                    .show_worktree(&call.space, &call.panel, worktree, wall_ms, ids)
+                    .err()
+            }
+            &ClientPanelKind::Close { revision } => {
                 let result = self
                     .panels
                     .close_at_revision(&call.space, &call.panel, revision, now);
@@ -7919,7 +7947,9 @@ impl Server {
                 ClientPanelKind::Close { .. } => {
                     delete_failure(&self.delete_failures, &call.space, &call.panel)
                 }
-                ClientPanelKind::Pin | ClientPanelKind::Reopen { .. } => None,
+                ClientPanelKind::Pin
+                | ClientPanelKind::Reopen { .. }
+                | ClientPanelKind::ShowWorktree { .. } => None,
             });
             let ClientPanelCall {
                 conn,
@@ -7940,6 +7970,13 @@ impl Server {
                         request,
                         space: space.0,
                         panel,
+                    }))
+                }
+                (None, ClientPanelKind::ShowWorktree { worktree }) => {
+                    let result = self.choice_landed(&space, &panel, worktree.as_deref());
+                    PanelOut::Answer(DaemonMessage::WorktreeChosen(WorktreeChosen {
+                        request,
+                        result,
                     }))
                 }
                 (None, ClientPanelKind::Pin) => PanelOut::Answer(pin_answer(

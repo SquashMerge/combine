@@ -421,6 +421,7 @@ impl HostsService {
         terminal: Option<TermId>,
         reply_to: Option<u64>,
         key: Option<String>,
+        worktree: Option<String>,
     ) -> Result<RequestId, SessionSendError> {
         self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
             ClientMessage::SendPanelRequest(SendPanelRequest {
@@ -431,6 +432,7 @@ impl HostsService {
                 terminal,
                 reply_to,
                 key,
+                worktree,
             })
         })
     }

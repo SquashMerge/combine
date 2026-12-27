@@ -285,6 +285,14 @@ impl Diff {
         Ok((self.records, truncated))
     }
 
+    /// How many entries there are, of an output with no patches.
+    pub fn count(self) -> Result<u64, Malformed> {
+        if self.patches || !self.pieces.is_empty() || !self.pending.is_empty() {
+            return Err(Malformed);
+        }
+        Ok(self.found as u64)
+    }
+
     fn field(&mut self, field: Vec<u8>) -> Result<(), Malformed> {
         if self.pending.is_empty() {
             if field.is_empty() && self.found > 0 {

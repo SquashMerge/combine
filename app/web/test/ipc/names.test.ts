@@ -9,6 +9,9 @@ import {
   LIST_FILES_COMMAND,
   GET_FILE_BASE_COMMAND,
   GET_SNIPPET_COMMAND,
+  LIST_WORKTREES_COMMAND,
+  COUNT_WORKTREE_COMMAND,
+  CHOOSE_WORKTREE_COMMAND,
   OPEN_FILE_COMMAND,
   DETAIL_MODAL_CALL_COMMAND,
   CSP_PROBE_REPORT_COMMAND,
@@ -111,6 +114,9 @@ const contract = JSON.parse(
     listFiles: string;
     getFileBase: string;
     getSnippet: string;
+    listWorktrees: string;
+    countWorktree: string;
+    chooseWorktree: string;
     saveSetting: string;
     setSelection: string;
     detailModalCall: string;
@@ -176,6 +182,9 @@ it('matches the shared ipc contract fixture', () => {
   expect(LIST_FILES_COMMAND).toBe(contract.commands.listFiles);
   expect(GET_FILE_BASE_COMMAND).toBe(contract.commands.getFileBase);
   expect(GET_SNIPPET_COMMAND).toBe(contract.commands.getSnippet);
+  expect(LIST_WORKTREES_COMMAND).toBe(contract.commands.listWorktrees);
+  expect(COUNT_WORKTREE_COMMAND).toBe(contract.commands.countWorktree);
+  expect(CHOOSE_WORKTREE_COMMAND).toBe(contract.commands.chooseWorktree);
   expect(SAVE_SETTING_COMMAND).toBe(contract.commands.saveSetting);
   expect(SET_SELECTION_COMMAND).toBe(contract.commands.setSelection);
   expect(DETAIL_MODAL_CALL_COMMAND).toBe(contract.commands.detailModalCall);

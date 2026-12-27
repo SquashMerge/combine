@@ -600,6 +600,16 @@ fn decoding_stays_within_its_allocation_bounds() {
     );
     bounded::<DaemonMessage>("snippet", &snippet, 16 * frame_cap, 32 * frame_cap);
 
+    // Version 25. The daemon lists at most 200.
+    let tree =
+        r#"{"path":"","branch":null,"commit":null,"changed_ms":null,"locked":false,"own":false}"#;
+    let trees = full_control_frame(
+        r#"{"type":"worktrees","request":1,"result":{"type":"list","left_out":0,"worktrees":["#,
+        |_| format!("{tree},"),
+        &format!("{tree}]}}"),
+    );
+    bounded::<DaemonMessage>("worktrees", &trees, 4 * frame_cap, 8 * frame_cap);
+
     let param = r#"{"name":"p","type":"string","title":null,"description":null,"required":false,"default":null,"enum":null,"const":null,"minimum":null,"maximum":null,"min_length":null,"max_length":null,"pattern":null,"format":null,"setting":null}"#;
     let panel_type = format!(
         r#"{{"reference":"a@1/b","panel_type":"b","title":"B","produces":"combine/issue@1","params":[{param}]}}"#

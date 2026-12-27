@@ -227,6 +227,9 @@ pub struct Subject {
     pub id: String,
     /// Such as `acme/widgets#12`; empty when the selection has no name.
     pub label: String,
+    /// The git worktree the diff's files are in, when it isn't the one the space's folder is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// Where what a draft is on is when it is sent, as the app that sends it sees them.
@@ -272,6 +275,10 @@ pub struct PanelRequest {
     pub anchor: Option<Anchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The git worktree a request with no `anchor` is about: the one the panel showed when it was
+    /// made, unless that was the one the space's folder is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// Who wrote a request. `Panel` is text a panel's content generated; nothing makes one yet.

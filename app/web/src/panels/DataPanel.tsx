@@ -5,12 +5,13 @@ import {
   type DetailSource, type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type PanelSummary,
   type RelatedDetailSource, type ResultAnnouncement, type SettingsListing, type SpacePlugins, type ChangesReviews,
   PanelRequestError,
+  worktreeName,
 } from '../model/panels';
 import {
   BRANCH_REVIEW_KIND, CHANGES_BASE_SETTING, CHANGES_REFERENCE, EVENTS_REFERENCE, REVIEWS_PANEL, REVIEWS_SETTING,
 } from '../model/builtInPanels';
 import { LogPause } from '../model/logPause';
-import { NATIVE_SITE } from '../model/panelView';
+import { NATIVE_SITE, WORKTREE_SITES } from '../model/panelView';
 import type { SiteAccess } from '../model/panelView';
 import { coverageOf } from '../model/itemTexts';
 import type { PanelThreads } from '../model/panelThreads';
@@ -56,6 +57,7 @@ import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { attachRenderedLinks } from './renderedLinks';
 import { useNow } from './useNow';
+import type { Resident } from './WorktreePicker';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
 import { forgetPanelView, keepTypedBase, PanelSites, type PopupSites } from './panelViewMemory';
 import { INERT_OPEN_URL } from './ViewPanel';
@@ -112,7 +114,8 @@ export type RelatedRefChange = ViewDrawIdentity & {
 
 /** A private modal View's port has no ordinary panel events, reports or plugin event emits. */
 type DataPanelPort = DetailPanelPort
-  & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender' | 'emitPanelEvent' | 'saveSetting'>>;
+  & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender' | 'emitPanelEvent' | 'saveSetting'
+    | 'listWorktrees' | 'countWorktree' | 'chooseWorktree'>>;
 
 export interface DataPanelProps {
   hostId: HostId;
@@ -135,6 +138,8 @@ export interface DataPanelProps {
   settings?: SettingsListing | null;
   /** What a Local changes panel's Reviews is made of. */
   reviews?: ReviewsSource;
+  /** The host's terminals, which the menu of worktrees names. */
+  residents?: readonly Resident[];
   /** Asked for by the Review and approve button of an untrusted panel. */
   onReviewApprove?: (panel: string) => void;
   /** Asked for by the Review sources button of a failed panel with a source not approved. */
@@ -245,6 +250,8 @@ export interface ReviewsSource {
   plugins: SpacePlugins | null;
 }
 
+const NOBODY: readonly Resident[] = [];
+
 /** The installed panel types that can fill Reviews; null until the plugins are listed. */
 const reviewTypes = (listed: SpacePlugins | null) => (listed === null ? null : listed.plugins
   .filter(({ availability }) => availability === 'available')
@@ -275,6 +282,7 @@ function DataPanelInstance({
   openUrlPort,
   settings = null,
   reviews,
+  residents = NOBODY,
   onReviewApprove,
   onReviewPrivateApprove,
   onReviewSources,
@@ -963,7 +971,18 @@ function DataPanelInstance({
   const changesBar = !privateView && entry.kind === 'listed' && entry.summary.plugin?.reference === CHANGES_REFERENCE
     && view.state !== 'missing-plugin' && saveSetting !== undefined;
   // Unknown while the host is away or the settings are being read, and what is drawn then stays.
-  const chosenReviews = !changesBar ? ''
+  const plugin = entry.kind === 'listed' ? entry.summary.plugin : null;
+  const worktree = changesBar ? plugin?.worktree ?? null : null;
+  const { listWorktrees, countWorktree, chooseWorktree } = port;
+  // A request is about the worktree in view. Before anything of the chosen one is, the host tells
+  // whether it knows that one.
+  const about = drawn !== null ? drawn.announcement.changes?.worktree ?? null : plugin?.worktree ?? null;
+  const threadStore = privateView ? undefined : threads?.store;
+  useEffect(() => {
+    threadStore?.looksAt({ hostId, path: space }, panelId, about);
+  }, [threadStore, hostId, space, panelId, about]);
+  // The host runs the space's one view of reviews for its own folder's branch.
+  const chosenReviews = !changesBar || worktree !== null ? ''
     : settings === null || settings.state === 'loading' ? null : String(settings.values.get(REVIEWS_SETTING) ?? '');
   const compared = view.content ? drawn?.announcement.changes : undefined;
   // Only the automatic base surely holds nothing of the pull request. The setting is remembered
@@ -1263,25 +1282,34 @@ function DataPanelInstance({
     ? rendering.preparing
     : undefined;
   const views = [shown, preparing].flatMap((draw) => draw == null ? [] : [draw]);
-  const sitesOf = ({ hash, definition }: KindDraw['kind']): ViewSites => {
-    let kept = viewSites.current.get(hash);
+  // Folds, viewed marks and the place read belong to the worktree the files were read in.
+  const scopeOf = (draw: KindDraw): string => {
+    const { changes, subject } = (draw === shown ? drawn : rendering?.drawn)?.announcement ?? {};
+    return changes?.worktree === undefined ? '' : `${WORKTREE_SITES}${subject?.id ?? changes.worktree}/`;
+  };
+  if (sites.current !== null && shown != null) sites.current.scope = scopeOf(shown);
+  const sitesOf = (draw: KindDraw): ViewSites => {
+    const { hash, definition } = draw.kind;
+    const scope = scopeOf(draw);
+    const id = scope + hash;
+    let kept = viewSites.current.get(id);
     if (kept === undefined) {
-      const own = popupSites !== undefined && fillsPanel(definition.view) ? sites.current?.site(hash, '') : undefined;
+      const own = popupSites !== undefined && fillsPanel(definition.view) ? sites.current?.site(hash, scope) : undefined;
       const diff = own === undefined ? undefined : popupSites?.diff(own);
       kept = {
-        site: (path) => (path === '' && diff !== undefined ? diff : sites.current?.site(hash, path)),
+        site: (path) => (path === '' && diff !== undefined ? diff : sites.current?.site(hash, scope + path)),
         opened: popupSites?.opened,
         pending: () => pendingRows.current,
         keyAt: (at) => rowKeys.current[Number(at.slice(1))] ?? null,
         focused: new Map(),
         status: host,
       };
-      viewSites.current.set(hash, kept);
+      viewSites.current.set(id, kept);
     }
     return kept;
   };
-  for (const hash of viewSites.current.keys()) {
-    if (!views.some((draw) => draw.kind.hash === hash)) viewSites.current.delete(hash);
+  for (const id of viewSites.current.keys()) {
+    if (!views.some((draw) => scopeOf(draw) + draw.kind.hash === id)) viewSites.current.delete(id);
   }
   const lines = view.content && emitProblem?.isLive() === true
     ? [...view.lines, { text: `Couldn't emit the event: ${emitProblem.message}`, alert: true }] : view.lines;
@@ -1318,6 +1346,13 @@ function DataPanelInstance({
             save: (value, expected) => saveSetting(hostId, space, REVIEWS_SETTING, value, expected),
             approve: onReviewApprove === undefined ? undefined : () => onReviewApprove(REVIEWS_PANEL),
             open: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
+            elsewhere: worktree !== null,
+          }}
+          worktrees={listWorktrees === undefined || countWorktree === undefined || chooseWorktree === undefined ? undefined : {
+            shown: worktree, name: worktreeName(plugin), residents, now,
+            list: () => listWorktrees.call(port, hostId, space),
+            count: (path, files) => countWorktree.call(port, hostId, space, panelId, path, files),
+            choose: (path) => chooseWorktree.call(port, hostId, space, panelId, path),
           }}
         />
       )}
@@ -1418,7 +1453,7 @@ function DataPanelInstance({
           records={draw === shown ? pages?.records : undefined}
           paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
             ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
-          sites={sitesOf(draw.kind)}
+          sites={sitesOf(draw)}
         />
       ))}
       {placedTexts !== undefined && textsDrawing !== null

@@ -248,6 +248,7 @@ mod tests {
             agent: None,
             subscribed: None,
             prompt_refusal: None,
+            cwd: "/work".to_string(),
         }
     }
 

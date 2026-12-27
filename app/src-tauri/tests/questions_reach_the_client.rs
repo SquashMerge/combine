@@ -122,6 +122,7 @@ fn a_question_reaches_the_snapshot_and_the_dock_until_the_host_drops() {
         terminal: Some(term.clone()),
         reply_to: None,
         key: Some("0".repeat(32)),
+        worktree: None,
     }));
     let request = loop {
         match client.recv() {

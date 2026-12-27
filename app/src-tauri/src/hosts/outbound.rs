@@ -2284,6 +2284,7 @@ mod tests {
                     selection_empty: false,
                     failed_generation: None,
                     source_approval: None,
+                    worktree: None,
                 },
             }],
         }
@@ -2751,6 +2752,7 @@ mod tests {
                         selection_empty: false,
                         failed_generation: None,
                         source_approval: None,
+                        worktree: None,
                     },
                 }],
             })

@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { PanelsEvent, SelectionMutation } from '../../src/model/panels';
+import type { PanelsEvent, SelectionMutation, WorktreeList } from '../../src/model/panels';
 import { loadPanelsEventFixture } from '../support/memoryPanelPort';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
@@ -462,6 +462,30 @@ describe('createTauriPanelPort', () => {
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
     emit({ ...fixture.snippet, request: '24' });
     await expect(second).resolves.toEqual(fixture.snippet.result);
+  });
+
+  it('asks about worktrees as the contract says', async () => {
+    const contract = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
+    ) as Record<'listWorktreesInvoke' | 'countWorktreeInvoke' | 'chooseWorktreeInvoke', { args: Record<string, string> }>;
+    let request = 24;
+    invoke.mockImplementation(async () => String(++request));
+    const port = createTauriPanelPort();
+    const { space, panel, path } = contract.countWorktreeInvoke.args;
+
+    const list = port.listWorktrees(host, space!);
+    await vi.waitFor(() => expect(invoke).toHaveBeenLastCalledWith('list_worktrees', { ...contract.listWorktreesInvoke.args, hostId: host }));
+    const count = port.countWorktree(host, space!, panel!, path!, true);
+    await vi.waitFor(() => expect(invoke).toHaveBeenLastCalledWith('count_worktree', { ...contract.countWorktreeInvoke.args, hostId: host }));
+    const choice = port.chooseWorktree(host, space!, panel!, null);
+    await vi.waitFor(() => expect(invoke).toHaveBeenLastCalledWith('choose_worktree', { ...contract.chooseWorktreeInvoke.args, hostId: host }));
+    emit(fixture.worktrees);
+    emit(fixture.worktreeCount);
+    emit(fixture.worktreeChosen);
+    const { worktrees, leftOut } = fixture.worktrees.result as unknown as WorktreeList;
+    await expect(list).resolves.toEqual({ worktrees, leftOut });
+    await expect(count).resolves.toEqual(fixture.worktreeCount.result);
+    await expect(choice).rejects.toMatchObject({ code: 'changes_failed', message: 'This worktree is gone. Choose another one.' });
   });
 
   describe('a file at the base', () => {

@@ -70,10 +70,10 @@ create_panel {"renderer": "records", "title": "Open issues", "columns": [{"id": 
 
 ## Show local changes
 
-`create_panel` with `plugin` `combine@1/changes` makes the built-in Local changes panel: the diff of the project's files, committed or not, against the branch or commit they grew from. It takes no `params` and needs no approval. It reads again by itself while the user looks at it, and `refresh_panel` reads it at once. The space setting `git.base` names another branch or commit to compare with. The result isn't given to you: run git.
+`create_panel` with `plugin` `combine@1/changes` makes the built-in Local changes panel: the diff of the files, committed or not, against the branch or commit they grew from. If you work in another git worktree, name its top folder as `worktree`; else it shows the space's. It needs no approval and reads again by itself. The space setting `git.base` names another base. The result isn't given to you: run git.
 
 ```
-create_panel {"plugin": "combine@1/changes", "placement": "main"}
+create_panel {"plugin": "combine@1/changes", "params": {"worktree": "/tmp/fix-login"}}
 ```
 
 ## Show recent events

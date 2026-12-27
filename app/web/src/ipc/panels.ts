@@ -46,6 +46,9 @@ import {
   EMIT_PANEL_EVENT_COMMAND,
   GET_FILE_BASE_COMMAND,
   GET_SNIPPET_COMMAND,
+  LIST_WORKTREES_COMMAND,
+  COUNT_WORKTREE_COMMAND,
+  CHOOSE_WORKTREE_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
   GET_PANEL_COMMAND,
@@ -498,13 +501,23 @@ export function createTauriPanelPort(): PanelPort {
       asked.then(ended, ended);
       return asked;
     },
+    async listWorktrees(hostId, space) {
+      return replies.waitWorktrees(hostId, await send(LIST_WORKTREES_COMMAND, hostId, { hostId, space }));
+    },
+    async countWorktree(hostId, space, panel, path, files) {
+      return replies.waitWorktreeCount(hostId, await send(COUNT_WORKTREE_COMMAND, hostId, { hostId, space, panel, path, files }));
+    },
+    async chooseWorktree(hostId, space, panel, path) {
+      return replies.waitWorktreeChosen(hostId, await send(CHOOSE_WORKTREE_COMMAND, hostId, { hostId, space, panel, path }));
+    },
     async saveSetting(hostId, space, key, value, expected) {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });
       return replies.waitSettingSaved(hostId, id);
     },
-    async sendPanelRequest(hostId, { space, panel, text, terminal, replyTo, key }, expected) {
+    async sendPanelRequest(hostId, { space, panel, text, terminal, replyTo, key, worktree }, expected) {
       const id = await send(SEND_PANEL_REQUEST_COMMAND, hostId, {
-        hostId, space, panel, text, terminal: terminal ?? null, replyTo: replyTo ?? null, key: key ?? null, expected,
+        hostId, space, panel, text, terminal: terminal ?? null, replyTo: replyTo ?? null, key: key ?? null,
+        worktree: worktree ?? null, expected,
       });
       // An answer makes no new request: it stays the one it answers.
       const done = await replies.waitThreadDone(hostId, id);

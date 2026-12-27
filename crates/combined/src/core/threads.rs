@@ -32,6 +32,8 @@ const QUOTE_TYPED_MAX_BYTES: usize = 4_096;
 /// The same for a comment that is too long for a prompt of its own even with nothing of its review
 /// thread but the link and the count. The user's own words are never cut.
 const QUOTE_TYPED_SMALLER: usize = 3_584;
+/// The same beside a worktree's path.
+const QUOTE_TYPED_SMALLEST: usize = 2_304;
 /// A passage's text, and a part's label.
 const DRAWN_BYTES_MAX: usize = 2_000;
 const DRAWN_LINES_MAX: usize = 40;
@@ -87,12 +89,13 @@ const ROOM: Room = Room {
     quote: QUOTE_TYPED_MAX_BYTES,
 };
 /// What is tried next, in turn, while a comment is too long for a prompt of its own.
-const ROOM_SMALLER: [Room; 5] = [
+const ROOM_SMALLER: [Room; 6] = [
     smaller(1_024, QUOTE_TYPED_MAX_BYTES),
     smaller(512, QUOTE_TYPED_MAX_BYTES),
     smaller(256, QUOTE_TYPED_MAX_BYTES),
     smaller(0, QUOTE_TYPED_MAX_BYTES),
     smaller(0, QUOTE_TYPED_SMALLER),
+    smaller(0, QUOTE_TYPED_SMALLEST),
 ];
 
 const fn smaller(about: usize, quote: usize) -> Room {
@@ -354,6 +357,20 @@ pub fn add_request(
     key: Option<String>,
     now_ms: u64,
 ) -> Result<(), ThreadRefusal> {
+    add_request_in(thread, id, text, agent, key, None, now_ms)
+}
+
+/// [`add_request`] about the git worktree at `worktree`, which the agent is told to work in. One
+/// whose path is too long to type whole isn't named.
+pub fn add_request_in(
+    thread: &mut Thread,
+    id: u64,
+    text: &str,
+    agent: Option<ThreadAgent>,
+    key: Option<String>,
+    worktree: Option<String>,
+    now_ms: u64,
+) -> Result<(), ThreadRefusal> {
     check_user_text(text)?;
     if open_requests(thread) >= OPEN_REQUESTS_MAX {
         return Err(ThreadRefusal::TooManyOpen);
@@ -371,6 +388,7 @@ pub fn add_request(
         updated_ms: now_ms,
         anchor: None,
         key,
+        worktree: worktree.filter(|path| is_worktree_path(path)),
     });
     commit_user(thread, next, &[id], THREAD_MAX_BYTES)
 }
@@ -445,6 +463,15 @@ pub enum Keyed {
     Draft(u64),
     /// A request: a comment that was sent, or a request made by its key.
     Sent(u64),
+}
+
+impl Keyed {
+    pub fn draft(self) -> Option<u64> {
+        match self {
+            Keyed::Draft(id) => Some(id),
+            Keyed::Sent(_) => None,
+        }
+    }
 }
 
 /// What the thread holds under `key`.
@@ -568,6 +595,7 @@ pub fn send_drafts(
             updated_ms: now_ms,
             anchor: Some(anchor),
             key,
+            worktree: None,
         });
         sent.push(*id);
     }
@@ -825,12 +853,20 @@ fn check_subject(subject: &Subject) -> Result<(), ThreadRefusal> {
     if subject.id.len() != 16
         || !subject.id.bytes().all(|byte| byte.is_ascii_hexdigit())
         || subject.label.len() > LABEL_MAX_BYTES
+        || !subject.worktree.as_deref().is_none_or(is_worktree_path)
     {
         return Err(ThreadRefusal::Anchor(
             "the subject isn't one the daemon announces",
         ));
     }
     Ok(())
+}
+
+/// Whether `path` can be typed whole for the agent to work in.
+pub fn is_worktree_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains(char::is_control)
+        && quoted_path(path, Dollar::CallsSkill).len() <= PATH_TYPED_MAX_BYTES
 }
 
 fn check_about(about: &AboutThread) -> Result<(), ThreadRefusal> {
@@ -1568,11 +1604,15 @@ fn prompt_line(request: &PanelRequest, index: usize, max: Room, dollar: Dollar) 
     let Some(ThreadMessage::User { text, .. }) = request.messages.get(index) else {
         return String::new();
     };
+    let worktree = worktree_of(request).map(|path| quoted_path(path, dollar));
     if index == 0 {
+        let within = worktree.map_or_else(String::new, |path| {
+            format!("[about the git worktree {path}: work in that folder, not in the space's] ")
+        });
         return match &request.anchor {
-            None => format!("[request {id}] {text}"),
+            None => format!("[request {id}] {within}{text}"),
             Some(anchor) => format!(
-                "[request {id}] A comment on {}{}The comment: {text}",
+                "[request {id}] {within}A comment on {}{}The comment: {text}",
                 place(anchor, dollar),
                 quote(anchor, max, dollar)
             ),
@@ -1602,7 +1642,26 @@ fn prompt_line(request: &PanelRequest, index: usize, max: Room, dollar: Dollar) 
     if let Some(anchor) = &request.anchor {
         let _ = write!(line, "\n[the comment is on] {}", place(anchor, dollar));
     }
+    if let Some(path) = worktree {
+        let _ = write!(line, "\n[the git worktree to work in] {path}");
+    }
     line
+}
+
+/// The git worktree `request` is about, unless it is the one the space's folder is in.
+fn worktree_of(request: &PanelRequest) -> Option<&str> {
+    match &request.anchor {
+        None => request.worktree.as_deref(),
+        Some(anchor) => anchor_worktree(anchor),
+    }
+}
+
+/// The git worktree whose changes a comment is on, unless it is the one the space's folder is in.
+pub fn anchor_worktree(anchor: &Anchor) -> Option<&str> {
+    match anchor {
+        Anchor::Diff(diff) => diff.subject.as_ref()?.worktree.as_deref(),
+        Anchor::Passage(_) | Anchor::Part(_) => None,
+    }
 }
 
 /// Where a comment points.

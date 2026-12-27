@@ -144,6 +144,7 @@ interface TileTreeProps {
   settings?: SettingsListing | null;
   /** What a Local changes panel's Reviews is made of. */
   reviews?: DataPanelProps['reviews'];
+  residents?: DataPanelProps['residents'];
   /** The request threads of the space's panels, drawn under each. */
   threads?: ShellThreads | undefined;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
@@ -391,6 +392,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     openUrlPort,
     settings,
     reviews,
+    residents,
     threads,
     onCloseTab,
     onPinPanel,
@@ -660,6 +662,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 {...(attempts === undefined ? {} : { pageAttempts: attempts })}
                 {...(settings === undefined ? {} : { settings })}
                 {...(reviews === undefined ? {} : { reviews })}
+                {...(residents === undefined ? {} : { residents })}
                 {...(viewSelection === undefined ? {} : { viewSelection })}
                 {...(relatedDetail === undefined ? {} : { relatedDetail })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}

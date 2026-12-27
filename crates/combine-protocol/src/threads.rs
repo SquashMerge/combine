@@ -22,6 +22,11 @@ pub struct SendPanelRequest {
     /// the send can be made again after a lost reply. `null` with `reply_to`.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub key: Option<String>,
+    /// The worktree whose changes the user was looking at in a local changes panel, as the
+    /// result's `changes` names it; omitted for the space's folder and for any other panel
+    /// (version 25). Refused for a worktree the panel hasn't read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// A new comment on a part of what a panel shows, kept unsent, or with `id` new text for one. A
@@ -310,6 +315,10 @@ pub struct QuotedLine {
 pub struct Subject {
     pub id: String,
     pub label: String,
+    /// The git worktree a local changes panel's files are in, when it isn't the space's own: the
+    /// folder a comment's agent is told to work in (version 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// Where what a draft is on is when it is sent. `at` gives a passage its lines, and nothing else of

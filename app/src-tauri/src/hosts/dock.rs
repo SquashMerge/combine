@@ -211,6 +211,7 @@ mod tests {
             agent,
             subscribed: None,
             prompt_refusal: None,
+            cwd: "/work".to_string(),
         }
     }
 

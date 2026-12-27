@@ -9,11 +9,11 @@ use combine_protocol::{HostId, PanelState, TermId};
 use combined::core::PluginPanelEntry;
 use combined::core::{
     render, select, AppendTime, ApproveRefusal, BaseTicket, BuiltIn, BuiltInNote, ChangeJob,
-    ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, ConnectionId, DependentCacheLimits,
-    Ended, EventBus, EventLimits, IdSource, JobTicket, LastGoodMark, ManifestRefusal,
-    NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelStatus,
-    ProblemCode, ProjectOrder, ReadFate, RecordTypeRegistry, RefreshRefusal, Refreshed,
-    ResultRefusal, ResultShape, RunDescriptor, RunOrder, RunOutcome, RunTicket,
+    ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, ConnectionId, CountFate, CountTicket,
+    DependentCacheLimits, Ended, EventBus, EventLimits, IdSource, JobTicket, LastGoodMark,
+    ManifestRefusal, NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming,
+    PluginPanelStatus, ProblemCode, ProjectOrder, ReadFate, RecordTypeRegistry, RefreshRefusal,
+    Refreshed, ResultRefusal, ResultShape, RunDescriptor, RunOrder, RunOutcome, RunTicket,
     ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
     SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionReadRefusal,
     SelectionRefreshRefusal, SelectionStore, TriggerEvent, UserApproval,
@@ -21,9 +21,9 @@ use combined::core::{
     PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 use combined::model::{
-    BaseName, ChangesError, ChangesHead, ContentHash, EventCursor, EventSource, Fingerprint,
-    Millis, Origin, PluginPanelFile, PluginRef, Provenance, RefreshedEvent, RefreshedTopic, Scope,
-    SpaceFile, SpaceId, Subject, TrustFile, ValueApproval,
+    BaseName, ChangesError, ChangesHead, ChangesTarget, ContentHash, EventCursor, EventSource,
+    Fingerprint, Millis, Origin, PluginPanelFile, PluginRef, Provenance, RefreshedEvent,
+    RefreshedTopic, Scope, SpaceFile, SpaceId, Subject, TrustFile, ValueApproval,
 };
 use combined::ports::{
     DirListing, EntryKind, HostTrust, HostTrustSnapshot, ListedEntry, LoaderOutput, LoaderRun,
@@ -4657,6 +4657,7 @@ impl Rig {
                     base_commit: None,
                     doing: None,
                     conflicts: 0,
+                    worktree: None,
                 },
                 new_files_left_out: 0,
             });
@@ -4910,7 +4911,13 @@ fn the_base_is_the_spaces_setting() {
     let mut rig = Rig::new(spec());
     let space = rig.open("/work/a");
     let list = [("c0", CHANGES, NONE), ("c1", CHANGES, NONE)];
-    let base_of = |order: &ChangesOrder| order.base.as_ref().map(|base| base.as_str().to_owned());
+    let base_of = |order: &ChangesOrder| {
+        order
+            .target
+            .base
+            .as_ref()
+            .map(|base| base.as_str().to_owned())
+    };
     let read_both = |rig: &mut Rig| {
         let mut bases = Vec::new();
         for _ in 0..2 {
@@ -8517,7 +8524,7 @@ fn checked(panels: &[&str]) -> Ended {
 fn watch(jobs: &mut ChangeJobs, panels: &[(&str, bool)], at: u64) {
     let panels = panels
         .iter()
-        .map(|(panel, watched)| (changes_key(panel), None, *watched));
+        .map(|(panel, watched)| (changes_key(panel), ChangesTarget::default(), *watched));
     jobs.panels(panels, Millis(at));
 }
 
@@ -8536,7 +8543,7 @@ fn read(
     at: u64,
 ) -> bool {
     let run = RunTicket(at);
-    jobs.order_read(run, changes_key(panel), None, true);
+    jobs.order_read(run, changes_key(panel), ChangesTarget::default(), true);
     let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(at)) else {
         panic!("a read");
     };
@@ -8653,7 +8660,12 @@ fn a_read_that_keeps_failing_is_asked_for_less_often() {
 fn a_read_cancelled_by_leaving_is_not_published_to_who_came_back() {
     let mut jobs = ChangeJobs::default();
     watch(&mut jobs, &[("a", true)], 0);
-    jobs.order_read(RunTicket(1), changes_key("a"), None, false);
+    jobs.order_read(
+        RunTicket(1),
+        changes_key("a"),
+        ChangesTarget::default(),
+        false,
+    );
     let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(0)) else {
         panic!("a read");
     };
@@ -8678,21 +8690,39 @@ fn another_spaces_check_goes_between_two_reads() {
         panel: "b".to_owned(),
     };
     jobs.panels(
-        [(changes_key("a"), None, true), (other.clone(), None, true)],
+        [
+            (changes_key("a"), ChangesTarget::default(), true),
+            (other.clone(), ChangesTarget::default(), true),
+        ],
         Millis(0),
     );
-    jobs.order_read(RunTicket(1), changes_key("a"), None, false);
+    jobs.order_read(
+        RunTicket(1),
+        changes_key("a"),
+        ChangesTarget::default(),
+        false,
+    );
     let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(0)) else {
         panic!("a read");
     };
     jobs.finished(ticket, print_of("1"), Millis(10));
-    jobs.order_read(RunTicket(2), changes_key("a"), None, false);
+    jobs.order_read(
+        RunTicket(2),
+        changes_key("a"),
+        ChangesTarget::default(),
+        false,
+    );
     let Some(ChangeJob::Check { ticket, space, .. }) = jobs.next(Millis(10_000)) else {
         panic!("the other space's check");
     };
     assert_eq!(space, other.space);
     // It has its turn: a read a check asked for doesn't stop it.
-    jobs.order_read(RunTicket(3), changes_key("a"), None, false);
+    jobs.order_read(
+        RunTicket(3),
+        changes_key("a"),
+        ChangesTarget::default(),
+        false,
+    );
     assert_eq!(jobs.cancelled(), None);
     jobs.finished(ticket, print_of("1"), Millis(10_010));
     assert!(matches!(
@@ -8712,13 +8742,21 @@ fn an_asked_read_goes_first_but_cannot_put_a_check_off_for_ever() {
         panel: "b".to_owned(),
     };
     jobs.panels(
-        [(changes_key("a"), None, true), (other.clone(), None, true)],
+        [
+            (changes_key("a"), ChangesTarget::default(), true),
+            (other.clone(), ChangesTarget::default(), true),
+        ],
         Millis(0),
     );
     let mut run = 0;
     let mut ask = |jobs: &mut ChangeJobs| {
         run += 1;
-        jobs.order_read(RunTicket(run), changes_key("a"), None, true);
+        jobs.order_read(
+            RunTicket(run),
+            changes_key("a"),
+            ChangesTarget::default(),
+            true,
+        );
     };
     let read = |jobs: &mut ChangeJobs, at| {
         let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(at)) else {
@@ -8760,15 +8798,28 @@ fn a_check_does_not_hold_up_a_read_queued_behind_the_ordered_one() {
         panel: "b".to_owned(),
     };
     jobs.panels(
-        [(changes_key("a"), None, true), (other, None, true)],
+        [
+            (changes_key("a"), ChangesTarget::default(), true),
+            (other, ChangesTarget::default(), true),
+        ],
         Millis(0),
     );
-    jobs.order_read(RunTicket(1), changes_key("a"), None, false);
+    jobs.order_read(
+        RunTicket(1),
+        changes_key("a"),
+        ChangesTarget::default(),
+        false,
+    );
     let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(0)) else {
         panic!("a read");
     };
     jobs.finished(ticket, print_of("1"), Millis(10));
-    jobs.order_read(RunTicket(2), changes_key("a"), None, false);
+    jobs.order_read(
+        RunTicket(2),
+        changes_key("a"),
+        ChangesTarget::default(),
+        false,
+    );
     let Some(ChangeJob::Check { ticket, .. }) = jobs.next(Millis(10_000)) else {
         panic!("the other space's check");
     };
@@ -8794,7 +8845,7 @@ fn a_check_put_off_three_times_is_not_passed_again() {
     let panels = |jobs: &mut ChangeJobs, list: &[(&str, &str)], at| {
         let list = list
             .iter()
-            .map(|(space, panel)| (key(space, panel), None, true));
+            .map(|(space, panel)| (key(space, panel), ChangesTarget::default(), true));
         jobs.panels(list, Millis(at));
     };
     let check = |jobs: &mut ChangeJobs, at| {
@@ -8807,7 +8858,12 @@ fn a_check_put_off_three_times_is_not_passed_again() {
     let mut run = 0;
     let mut read = |jobs: &mut ChangeJobs, at| {
         run += 1;
-        jobs.order_read(RunTicket(run), key("/s", "a"), None, true);
+        jobs.order_read(
+            RunTicket(run),
+            key("/s", "a"),
+            ChangesTarget::default(),
+            true,
+        );
         let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(at)) else {
             panic!("a read at {at}");
         };
@@ -8825,7 +8881,7 @@ fn a_check_put_off_three_times_is_not_passed_again() {
     panels(&mut jobs, &all, 10_000);
     assert_eq!(check(&mut jobs, 10_000), "/t");
     // Both of two put off go before the next read, also with no read just ended.
-    jobs.order_read(RunTicket(9), key("/s", "a"), None, true);
+    jobs.order_read(RunTicket(9), key("/s", "a"), ChangesTarget::default(), true);
     assert_eq!(check(&mut jobs, 10_000), "/u");
     assert!(matches!(
         jobs.next(Millis(10_000)),
@@ -8890,6 +8946,176 @@ fn a_look_at_a_file_takes_turns_with_checks_and_reads() {
     let (fifth, base) = look_at(&mut jobs, 10_000);
     assert_eq!(base, BaseTicket(5));
     assert_eq!(jobs.base_finished(fifth), Some(BaseTicket(5)));
+}
+
+#[test]
+fn a_count_makes_way_for_everything_else() {
+    fn count_at(jobs: &mut ChangeJobs, at: u64) -> (JobTicket, CountTicket) {
+        match jobs.next(Millis(at)) {
+            Some(ChangeJob::Count { ticket, count }) => (ticket, count),
+            other => panic!("no count: {other:?}"),
+        }
+    }
+    let target = ChangesTarget::default;
+    let mut jobs = ChangeJobs::default();
+    jobs.order_count(CountTicket(1));
+    jobs.order_count(CountTicket(2));
+    jobs.order_count(CountTicket(3));
+    watch(&mut jobs, &[("a", true)], 0);
+    // What is due goes first, and one job runs at a time.
+    let check = check_at(&mut jobs, 0);
+    assert_eq!(jobs.next(Millis(0)), None);
+    jobs.finished(check, Ok(Fingerprint("1".into())), Millis(0));
+    assert_eq!(jobs.next_deadline(), Some(Millis(0)));
+    let (running, count) = count_at(&mut jobs, 0);
+    assert_eq!((count, jobs.cancelled()), (CountTicket(1), None));
+
+    // A read stops it, runs once its git has ended, and the count waits behind the others.
+    jobs.order_read(RunTicket(1), changes_key("a"), target(), false);
+    assert_eq!(jobs.cancelled(), Some(running));
+    assert_eq!(jobs.next(Millis(0)), None);
+    assert_eq!(jobs.count_finished(running), CountFate::Again);
+    assert_eq!(jobs.count_finished(running), CountFate::Drop);
+    let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(0)) else {
+        panic!("a read");
+    };
+    jobs.finished(ticket, print_of("1"), Millis(10));
+    let (running, count) = count_at(&mut jobs, 10);
+    assert_eq!(count, CountTicket(2));
+
+    // So does a look someone waits for.
+    jobs.order_base(BaseTicket(1));
+    assert_eq!(jobs.count_finished(running), CountFate::Again);
+    let Some(ChangeJob::Base { ticket, .. }) = jobs.next(Millis(10)) else {
+        panic!("a look");
+    };
+    assert_eq!(jobs.base_finished(ticket), Some(BaseTicket(1)));
+
+    // One nobody waits for any more is stopped, or never starts.
+    let (running, count) = count_at(&mut jobs, 10);
+    assert_eq!(count, CountTicket(3));
+    jobs.withdraw_count(CountTicket(3));
+    jobs.withdraw_count(CountTicket(1));
+    assert_eq!(jobs.cancelled(), Some(running));
+    jobs.order_base(BaseTicket(2));
+    assert_eq!(jobs.count_finished(running), CountFate::Drop);
+    let Some(ChangeJob::Base { ticket, .. }) = jobs.next(Millis(10)) else {
+        panic!("a look");
+    };
+    assert_eq!(jobs.base_finished(ticket), Some(BaseTicket(2)));
+    let (running, count) = count_at(&mut jobs, 10);
+    assert_eq!(count, CountTicket(2));
+    assert_eq!(
+        jobs.count_finished(running),
+        CountFate::Answer(CountTicket(2))
+    );
+    // The folder's checks went on as they were.
+    assert_eq!(jobs.next(Millis(10)), None);
+    check_at(&mut jobs, 10_000);
+}
+
+#[test]
+fn a_slow_count_holds_up_no_other_menu_and_ends() {
+    // Two menus ask for their lists in turn, one every 2.5 s. The first one's count takes 4.5 s,
+    // each of the other's 0.1 s.
+    const SLOW: CountTicket = CountTicket(0);
+    let mut jobs = ChangeJobs::default();
+    jobs.order_count(SLOW);
+    jobs.order_count(CountTicket(1));
+    let mut running: Option<(ChangeJob, u64)> = None;
+    let (mut slow, mut quick) = (None, 0);
+    for now in (0..60_000).step_by(100) {
+        if now % 2_500 == 0 {
+            jobs.order_base(BaseTicket(now));
+        }
+        let stopped = jobs.cancelled().is_some();
+        if let Some((job, _)) = running.take_if(|(_, ends)| *ends <= now || stopped) {
+            match job {
+                ChangeJob::Base { ticket, .. } => {
+                    jobs.base_finished(ticket);
+                }
+                ChangeJob::Count { ticket, .. } => match jobs.count_finished(ticket) {
+                    CountFate::Answer(SLOW) => slow = Some(now),
+                    CountFate::Answer(CountTicket(last)) => {
+                        quick += 1;
+                        jobs.order_count(CountTicket(last + 1));
+                    }
+                    _ => {}
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+        if running.is_none() {
+            running = jobs.next(Millis(now)).map(|job| {
+                let slow = matches!(job, ChangeJob::Count { count: SLOW, .. });
+                (job, now + if slow { 4_500 } else { 100 })
+            });
+        }
+    }
+    assert!(slow.is_some_and(|at| at < 30_000), "{slow:?}");
+    assert!(quick > 100, "{quick}");
+}
+
+#[test]
+fn a_read_stops_a_count_however_often_it_was_put_off() {
+    let mut jobs = ChangeJobs::default();
+    jobs.order_count(CountTicket(1));
+    watch(&mut jobs, &[("a", true)], 0);
+    let check = check_at(&mut jobs, 0);
+    jobs.finished(check, Ok(Fingerprint("1".into())), Millis(0));
+    for run in 0..10 {
+        let Some(ChangeJob::Count { ticket, .. }) = jobs.next(Millis(0)) else {
+            panic!("a count");
+        };
+        jobs.order_read(
+            RunTicket(run),
+            changes_key("a"),
+            ChangesTarget::default(),
+            true,
+        );
+        assert_eq!(jobs.cancelled(), Some(ticket), "{run}");
+        assert_eq!(jobs.count_finished(ticket), CountFate::Again);
+        let Some(ChangeJob::Read { ticket, .. }) = jobs.next(Millis(0)) else {
+            panic!("a read");
+        };
+        jobs.finished(ticket, print_of("1"), Millis(0));
+    }
+}
+
+#[test]
+fn worktrees_of_one_space_have_their_own_checks() {
+    let at = |worktree: &str| ChangesTarget {
+        worktree: Some(worktree.to_owned()),
+        base: None,
+    };
+    let mut jobs = ChangeJobs::default();
+    let panels = |jobs: &mut ChangeJobs, b: ChangesTarget, now| {
+        jobs.panels(
+            [
+                (changes_key("a"), at("/w/1"), true),
+                (changes_key("b"), b, true),
+                (changes_key("c"), ChangesTarget::default(), false),
+            ],
+            Millis(now),
+        );
+    };
+    let check = |jobs: &mut ChangeJobs, now| match jobs.next(Millis(now)) {
+        Some(ChangeJob::Check { ticket, target, .. }) => {
+            jobs.finished(ticket, print_of("1"), Millis(now));
+            target.worktree
+        }
+        other => panic!("no check: {other:?}"),
+    };
+    panels(&mut jobs, at("/w/2"), 0);
+    let mut seen = [check(&mut jobs, 0), check(&mut jobs, 0)];
+    seen.sort();
+    assert_eq!(seen, [Some("/w/1".to_owned()), Some("/w/2".to_owned())]);
+    // Nothing shows the space's folder, so it isn't looked at.
+    assert_eq!(jobs.next(Millis(0)), None);
+    // The other panel shows the same one now: one check, and none of the one it showed.
+    panels(&mut jobs, at("/w/1"), 10_000);
+    assert_eq!(check(&mut jobs, 10_000).as_deref(), Some("/w/1"));
+    assert_eq!(jobs.next(Millis(10_000)), None);
 }
 
 /// What the server and the scheduler do around [`ChangeJobs`], over a made-up disk.
@@ -9005,7 +9231,14 @@ impl Model {
             .map(|at| {
                 let panel = &self.panels[at];
                 let base = BaseName::parse(MODEL_BASES[panel.base].unwrap_or("")).unwrap();
-                (self.key(at), base, panel.watched)
+                (
+                    self.key(at),
+                    ChangesTarget {
+                        worktree: None,
+                        base,
+                    },
+                    panel.watched,
+                )
             })
             .collect();
         self.jobs.panels(list, now);
@@ -9023,11 +9256,11 @@ impl Model {
                 ChangeJob::Check {
                     ticket,
                     space,
-                    base,
+                    target,
                 } => {
                     assert!(self.git.is_none(), "two git jobs");
                     let space: usize = space.0[1..].parse().unwrap();
-                    let base = usize::from(base.is_some());
+                    let base = usize::from(target.base.is_some());
                     assert!(self.folder_watched(space, base), "an unwatched check");
                     assert!(
                         !self.read_next || self.put_off[space][base] >= 3,
@@ -9057,7 +9290,9 @@ impl Model {
                     let space = self.panels[ordered.panel].space;
                     self.start(ticket, true, space, ordered.base);
                 }
-                ChangeJob::Base { .. } => unreachable!("no look at a file was ordered"),
+                ChangeJob::Base { .. } | ChangeJob::Count { .. } => {
+                    unreachable!("no look at a file or count was ordered")
+                }
                 ChangeJob::Abandon { run, fate } => {
                     self.give_back(run, fate);
                     gave_back = true;
@@ -9152,7 +9387,11 @@ impl Model {
         let asked = self.panels[panel].asked;
         let running = self.git.as_ref().filter(|git| !git.read);
         let check = running.map(|git| (git.ticket, git.space, git.base));
-        self.jobs.order_read(run, self.key(panel), name, asked);
+        let target = ChangesTarget {
+            worktree: None,
+            base: name,
+        };
+        self.jobs.order_read(run, self.key(panel), target, asked);
         if let Some((ticket, space, base)) = check.filter(|_| asked) {
             if self.jobs.cancelled() != Some(ticket) {
                 assert!(self.put_off[space][base] >= 3, "an asked read waits");

@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use combine_protocol::{
     Attach, AttachRequestOptions, Attached, AttachmentId, AutomaticReply, BackendGeneration,
-    ClientMessage, CloseReason, Cursor, DaemonMessage, Display, Epoch, ErrorCode, ErrorMessage,
-    Gap, Ownership, OwnershipGeneration, PluginManagementResult, PluginOutcome, PluginRefusalCode,
-    RequestId, Resumed, SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult,
-    TermId,
+    ChooseWorktree, ClientMessage, CloseReason, CountWorktree, Cursor, DaemonMessage, Display,
+    Epoch, ErrorCode, ErrorMessage, Gap, ListWorktrees, Ownership, OwnershipGeneration,
+    PluginManagementResult, PluginOutcome, PluginRefusalCode, RequestId, Resumed,
+    SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, TermId,
 };
 
 use super::config::{validate, ConfigError, CoreConfig};
@@ -590,6 +590,15 @@ impl Core {
                 ErrorCode::InvalidRequest,
                 UNEXPECTED_PANEL,
                 Some(get.request),
+                None,
+            ),
+            ClientMessage::ListWorktrees(ListWorktrees { request, .. })
+            | ClientMessage::CountWorktree(CountWorktree { request, .. })
+            | ClientMessage::ChooseWorktree(ChooseWorktree { request, .. }) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(request),
                 None,
             ),
             ClientMessage::SaveSetting(save) => self.send_error(

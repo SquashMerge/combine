@@ -107,6 +107,7 @@ it('sends a request and an answer and resolves with the request they belong to',
       ...(terminal === null ? {} : { terminal }),
       ...(replyTo === null ? {} : { replyTo }),
       ...(sample.args.key === null ? {} : { key: sample.args.key }),
+      ...(sample.args.worktree === null ? {} : { worktree: sample.args.worktree }),
     };
     const settled = vi.fn();
     const sending = port.sendPanelRequest(hostId, request, expected).then(settled);

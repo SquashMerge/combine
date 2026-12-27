@@ -249,6 +249,7 @@ impl Window {
                 terminal: terminal.cloned(),
                 reply_to: None,
                 key: Some(new_key()),
+                worktree: None,
             }));
         self.reply(request).unwrap().unwrap()
     }
