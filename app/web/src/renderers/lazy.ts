@@ -64,6 +64,7 @@ interface RecordsOptions {
   table?: TableSession<DocumentFragment>;
   memory?: SiteAccess;
   status?: TableToolbarSlot;
+  events?: boolean;
 }
 
 const loadRecords = () => import('./records/render');

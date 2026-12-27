@@ -732,6 +732,7 @@ fn ordinary_gesture(draw: &mut Draw, request: u64, value: &Value) {
         value: SelectionJson::new(value.to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     receive(&draw.owner, ANSWER_WAIT, |message| match message {
         DaemonMessage::SelectionSet(reply) if reply.request == RequestId(request) => {
@@ -981,6 +982,7 @@ fn related_ref_current_entry() {
         value: SelectionJson::new(held.to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     let old_id = source.offer.result_id;
     source.offer = receive(&draw.owner, ANSWER_WAIT, |message| match message {
@@ -1228,6 +1230,7 @@ fn assert_related_value_held(draw: &mut Draw, request: u64, expected: &Value) {
         value: SelectionJson::new(draw.value.to_string()).unwrap(),
         reason: SelectionReason::Restore,
         expected: None,
+        chosen_in: None,
     }));
     receive(&draw.owner, ANSWER_WAIT, |message| match message {
         DaemonMessage::SelectionSet(reply) if reply.request == RequestId(request) => {
@@ -3717,6 +3720,7 @@ fn ordinary_restore_refusal_and_clear_do_not_open_a_detail() {
             reason,
             value: SelectionJson::new(value.to_string()).unwrap(),
             expected: expected.map(|value| SelectionJson::new(value.to_string()).unwrap()),
+            chosen_in: None,
         })
     };
     draw.owner

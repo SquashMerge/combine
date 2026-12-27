@@ -123,6 +123,14 @@ impl<T: AsRef<str>> DependentCache<T> {
             .map(|entry| &entry.result)
     }
 
+    /// Every result kept for a space.
+    pub fn of_space<'a>(&'a self, space: &'a SpaceId) -> impl Iterator<Item = &'a T> {
+        self.by_id
+            .values()
+            .filter(move |entry| entry.space == *space)
+            .map(|entry| &entry.result.value)
+    }
+
     /// Newest completion for an exact input, then highest ID. A read does not change eviction
     /// order or freshness.
     pub fn newest(

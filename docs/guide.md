@@ -137,6 +137,10 @@ Click a tile's `+`, pick **Plugin**, then **Built-in → Events**. Tick what you
 
 To follow single events, tick **Specific topics…** and type their names with a space between them, such as `terminal.finished`, or `agent/build.*` for every name that starts the same way. A panel takes up to 16 names or prefixes (a start with `.*` or `/*` at its end), counting those behind the boxes you ticked. One prefix can stand for any number of events. **Events to keep** is how many lines stay, from 1 to 200. To change what a panel shows, close it and add another.
 
+A line about an agent or a terminal starts with its name as it was then. Look for **blocked** in amber: that agent needs you. Click the name to go to the terminal, if it is still in this space. When two terminals have names that look the same, their IDs stand behind it.
+
+Text between quotation marks comes from another program: what an agent says it is doing, the start of a message one agent sent the others, a panel's ID, or an issue's title. Combine doesn't check it.
+
 ### Seeing local changes
 
 Open a tile's `+` → **Plugin** → **Built-in → Local changes** to see what has changed in the project's files: committed on this branch or not, staged or not, new files included. Files that git ignores aren't shown. The panel follows the folder while you look at it, usually within a few seconds and less often in a large repository. **Refresh** reads it at once. Your place, your folds and your **Viewed** marks stay, but a file that changes loses its mark.

@@ -231,6 +231,7 @@ fn default_selection_status_never_borrows_a_client_run(era: Era) {
             .unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
     world
         .next(&world.client, ANSWER_WAIT, |message| match message {
@@ -521,6 +522,7 @@ fn select_issue(world: &mut plugin_support::World, id: Option<&str>, request: u6
             value: SelectionJson::new(value.to_string()).unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
     world
         .next(&world.client, ANSWER_WAIT, |message| match message {

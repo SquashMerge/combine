@@ -5,9 +5,12 @@ import { type ClientState, defaultClientState, emptySpaceState } from '../../src
 import type { HostView, TrackerItem } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutTab } from '../../src/model/layout';
+import type { PanelSummary } from '../../src/model/panels';
+import { parseDescriptor, parseResult } from '../../src/model/records';
 import { filterTracker } from '../../src/model/tracker';
 import { ACTIVE_TERMINAL_TAB, TRACKER_TAB } from '../../src/model/terminalTabs';
 import { App } from '../../src/shell/App';
+import { eventRecord } from '../support/eventLines';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -87,7 +90,7 @@ async function mountApp(root: LayoutNode | LayoutTab[], focusedTile = 't1', item
     await act(async () => {});
   };
   const mutations = () => layoutPort.calls.flatMap((call) => (call.kind === 'mutate' ? [call.ops] : []));
-  return { hostsPort, layoutPort, terminalPort, actions, lay, push, mutations };
+  return { hostsPort, layoutPort, panelPort, terminalPort, actions, lay, push, mutations };
 }
 
 const tileOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"]`)!;
@@ -251,6 +254,103 @@ describe('a press on the line of a row', () => {
     const { mutations } = await mountApp(BESIDE, 't2', [FROM_BUILD]);
     await click(railTerminal(BUILD.id));
     expect(mutations()[0]?.[0]).toMatchObject({ op: 'split_tile', tile: 't2' });
+  });
+
+  it('as does a press on a name in an Events panel, from the tile it is in', async () => {
+    const summary: PanelSummary = {
+      id: 'log', title: 'Events', renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null, lifetime: 'persistent',
+      plugin: {
+        reference: 'combine@1/events', kind: null, refresh: { policy: 'manual', intervalSecs: null }, manifestHash: null, topics: 'agent.*',
+        announcement: {
+          resultId: '1' as DecimalU64, generation: '1' as DecimalU64, targetGeneration: '1' as DecimalU64, descriptorHash: 'h', recordType: 'combine/log@1',
+          bytes: 9, records: 2, errors: 0, recordsCapped: false, asOfMs: NOW, finishedMs: NOW, mark: 'current',
+        },
+      },
+    };
+    const { mutations, panelPort, lay } = await mountApp(split(tile('t1', [ACTIVE_TERMINAL_TAB]), split(tile('t2', ['log']), tile('t3', []))), 't3');
+    act(() => panelPort.emit({
+      kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+      list: { space: HERE, panels: [summary], closedPanels: [], skipped: [], error: null },
+    }));
+    const status = (terminal: string, name: string) => eventRecord('agent.status', `${name}: blocked`, { terminal, name, state: 'blocked' });
+    const draw = async (pull: number) => {
+      await waitFor(() => expect(panelPort.resultSends).toHaveLength(pull));
+      act(() => panelPort.resultSends[pull - 1]!.resolve({
+        space: HERE, panel: 'log', resultId: '1' as DecimalU64, descriptorHash: 'h', kindHash: null,
+        descriptor: parseDescriptor({ record_type: 'combine/log@1' })!,
+        // The second is a terminal of another space of the host, which no line of this one may lead to.
+        result: parseResult({ records: [status(BUILD.id, 'builder'), status(codex.id, 'codex')] })!,
+        appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
+      }));
+      await waitFor(() => expect(document.querySelectorAll('.records-event-name')).toHaveLength(2));
+    };
+    await draw(1);
+    const [here, elsewhere] = document.querySelectorAll('.records-event-name');
+    expect(focusedTile()).toBe('t3');
+    expect(elsewhere!.getAttribute('role')).toBeNull();
+    await click(elsewhere!);
+    expect(within(tileOf('t1')).getByRole('tab').textContent).toBe('Active: claude');
+    await click(here!);
+    expect(mutations()).toEqual([]);
+    expect(focusedTile()).toBe('t1');
+    expect(within(tileOf('t1')).getByRole('tab').textContent).toBe('Active: build');
+
+    // With no tile that follows, it opens beside the panel, not beside the focused tile.
+    await lay(split(tile('t2', ['log']), tile('t3', [])));
+    await draw(2);
+    await click(tileOf('t3'));
+    await click(document.querySelector('.records-event-name')!);
+    expect(mutations()).toMatchObject([[{ op: 'split_tile', tile: 't2' }, { op: 'add_panel', panel: `.terminal/core-a/${BUILD.id}`, tile: 't-new' }]]);
+  });
+
+  it('and a name of a line from before a reconnect leads nowhere when another backend has its ID', async () => {
+    const summary = (result: string): PanelSummary => ({
+      id: 'log', title: 'Events', renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null, lifetime: 'persistent',
+      plugin: {
+        reference: 'combine@1/events', kind: null, refresh: { policy: 'manual', intervalSecs: null }, manifestHash: null, topics: 'agent.*',
+        announcement: {
+          resultId: result as DecimalU64, generation: result as DecimalU64, targetGeneration: result as DecimalU64, descriptorHash: 'h', recordType: 'combine/log@1',
+          bytes: 9, records: 1, errors: 0, recordsCapped: false, asOfMs: NOW, finishedMs: NOW, mark: 'current',
+        },
+      },
+    });
+    const root = split(tile('t2', ['log']), tile('t3', []));
+    const { mutations, panelPort, layoutPort, lay, push } = await mountApp(root, 't3');
+    const announce = (nativeSession: string, result: string) => act(() => panelPort.emit({
+      kind: 'list', nativeSession: nativeSession as DecimalU64, hostId: HOST_A, request: null,
+      list: { space: HERE, panels: [summary(result)], closedPanels: [], skipped: [], error: null },
+    }));
+    const answer = async (pull: number, instance: string) => {
+      await waitFor(() => expect(panelPort.resultSends).toHaveLength(pull));
+      await act(async () => panelPort.resultSends[pull - 1]!.resolve({
+        space: HERE, panel: 'log', resultId: String(pull) as DecimalU64, descriptorHash: 'h', kindHash: null,
+        descriptor: parseDescriptor({ record_type: 'combine/log@1' })!,
+        result: parseResult({ records: [eventRecord('agent.status', 'builder: idle', { terminal: BUILD.id, instance, name: 'builder', state: 'idle' })] })!,
+        appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
+      }));
+    };
+    const name = () => document.querySelector('.records-event-name')!;
+    announce('1', '1');
+    await answer(1, 'core-a');
+    await waitFor(() => expect(name().getAttribute('role')).toBe('link'));
+
+    await push(ITEMS, { connection: { kind: 'reconnecting', attempt: 1 } });
+    act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
+    await push(ITEMS, { connectionNumber: '2' as DecimalU64, backend: { id: 'herdr-core', instance: 'core-b' } });
+    await lay(root);
+    announce('2', '2');
+    // The old line is still shown while the new result is on its way, and its ID is listed again.
+    await waitFor(() => expect(panelPort.resultSends).toHaveLength(2));
+    expect(name().textContent).toBe('builder');
+    expect(name().getAttribute('role')).toBeNull();
+    await click(name());
+    expect(mutations()).toEqual([]);
+
+    await answer(2, 'core-b');
+    await waitFor(() => expect(name().getAttribute('role')).toBe('link'));
+    await click(name());
+    expect(mutations()).toMatchObject([[{ op: 'split_tile' }, { op: 'add_panel', panel: `.terminal/core-b/${BUILD.id}` }]]);
   });
 
   it('and the second half of a double click does not reach what the first one showed', async () => {

@@ -717,6 +717,7 @@ mod tests {
             count: 0,
             as_of: "2023-11-14T22:13:20.123Z",
             refs: &[],
+            titles: &[],
         };
         let root = bus
             .prepare_refreshed(&space, input(), at, None, || Some(41))

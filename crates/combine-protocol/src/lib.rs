@@ -41,14 +41,14 @@ mod tracker;
 
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, BasePart, ChooseWorktree,
-    ClientMessage, ClosePanel, CountWorktree, CreateAndPlace, Detach, EmitEvent, EndSubscription,
-    EndTerminal, EventPayload, Focus, GetExecutionManifest, GetFileBase, GetKind, GetPanel,
-    GetPanelResult, GetSnippet, Hello, ImageData, ImageFormat, Input, ListFiles, ListTemplates,
-    ListWorktrees, McpOpen, MutateLayout, OpenFile, PanelPart, PanelRefreshProvenance, PasteImage,
-    PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage,
-    RequestPanelRefresh, Resize, Resume, SaveSetting, SelectionJson, SelectionReason, SendPrompt,
-    SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
-    MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
+    ChosenIn, ClientMessage, ClosePanel, CountWorktree, CreateAndPlace, Detach, EmitEvent,
+    EndSubscription, EndTerminal, EventPayload, Focus, GetExecutionManifest, GetFileBase, GetKind,
+    GetPanel, GetPanelResult, GetSnippet, Hello, ImageData, ImageFormat, Input, ListFiles,
+    ListTemplates, ListWorktrees, McpOpen, MutateLayout, OpenFile, PanelPart,
+    PanelRefreshProvenance, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
+    RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting, SelectionJson,
+    SelectionReason, SendPrompt, SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout,
+    WatchLayout, WatchTerminals, MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
 };
 pub use client::{
     RelatedDetailList, RelatedDetailLocator, RetireDetailModal, SelectDetailRow,

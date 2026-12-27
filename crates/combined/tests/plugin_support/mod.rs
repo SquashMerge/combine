@@ -15,7 +15,7 @@ use combined::core::{PanelTiming, SchedulerLimits, SchedulerSettings};
 use combined::model::{Scope, SpaceId, ACTIVE_TERMINAL_TAB};
 use combined::ports::{LocalChanges, PluginHost};
 use combined::rpc::ServeOptions;
-use combined::testing::{FixedHostTrust, HeldLoaderEngine, WireClient, TEST_TIMING};
+use combined::testing::{FakeConfig, FixedHostTrust, HeldLoaderEngine, WireClient, TEST_TIMING};
 use serde_json::{json, Value};
 
 use crate::mcp_era::Era;
@@ -188,6 +188,15 @@ impl World {
                 plugin_host: Some(host),
                 ..config
             })
+        })
+    }
+
+    /// A world whose terminals' agents have a status.
+    pub fn with_agents() -> World {
+        World::build_with(wire_options(), None, |config| {
+            let mut backend = FakeConfig::default();
+            backend.capabilities.agent_state = true;
+            PanelRig::with_config_and_backend(config, backend)
         })
     }
 

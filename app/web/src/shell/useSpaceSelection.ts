@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { DetailActivation, PanelPort } from '../ipc/port';
 import { storedSpaceState, type ClientState } from '../model/clientState';
 import { compareDecimalU64, type DecimalU64, type HostId } from '../model/ids';
-import { isRelatedSelectionKey, type DetailScope, type PanelList, type PanelsEvent, type SelectionMutation, type SelectionReply } from '../model/panels';
+import { isRelatedSelectionKey, type ChosenIn, type DetailScope, type PanelList, type PanelsEvent, type SelectionMutation, type SelectionReply } from '../model/panels';
 import { sameSpace, spaceKeyId, type SpaceKey } from '../model/space';
 import type { DataPanelProps, RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
 import type { SelectionIntakeResult } from '../panels/viewActionDispatcher';
@@ -25,6 +25,7 @@ interface ValueIntent {
   /** The list showed later pages when the gesture was made, so it owns no absence evidence. */
   paged?: true;
   expectedJson?: string;
+  chosenIn?: ChosenIn;
   applicable: () => boolean;
   afterAuthority?: number;
   detail?: ArmedDetail;
@@ -276,6 +277,7 @@ class SpaceSelections implements SelectionLifecycle {
         const request: SelectionMutation = {
           ...address, key: intent.key, valueJson: intent.valueJson, reason: intent.reason,
           ...(intent.expectedJson === undefined ? {} : { expectedJson: intent.expectedJson }),
+          ...(intent.chosenIn === undefined || detail !== undefined ? {} : { chosenIn: intent.chosenIn }),
         };
         enqueue = detail === undefined ? port.setSelection(request) :
           detail.owner.enqueue(request, () => current() && detail.current());
@@ -484,6 +486,7 @@ class SpaceSelections implements SelectionLifecycle {
       ...(state.paged.has(request.panelId) ? { paged: true as const } : {}),
       clearEpoch: state.clears.get(request.key) ?? 0,
       applicable: detail !== undefined ? () => true : request.applicable ?? (() => true),
+      ...(request.chosenIn === undefined || valueJson === null ? {} : { chosenIn: request.chosenIn }),
       ...(detail === undefined ? {} : { detail }),
     });
     this.drain(state);

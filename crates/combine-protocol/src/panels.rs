@@ -187,6 +187,16 @@ pub struct PluginPanel {
         deserialize_with = "crate::codec::deserialize_present"
     )]
     pub worktree: Option<Box<str>>,
+    /// The topics an Events panel shows, as its `topics` parameter holds them: 1 to 16 names and
+    /// prefixes of at most 128 bytes, separated by single spaces. Omitted while its parameters
+    /// can't be used, and for every other panel (version 25). Boxed, as few panels have it and a
+    /// long list of them is decoded within a bound.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::deserialize_present"
+    )]
+    pub topics: Option<Box<String>>,
 }
 
 pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";

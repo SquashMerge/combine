@@ -371,6 +371,57 @@
   overflow-wrap: anywhere;
 }
 
+/* A line of the Events panel. What an agent does stands out; what happens around it doesn't. */
+.records-log-line[data-quiet] .records-log-text {
+  color: var(--text-muted);
+}
+
+.records-event-name {
+  font-weight: 600;
+}
+
+.records-event-name[role='link'] {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--control-border);
+  text-underline-offset: 3px;
+}
+
+.records-event-name[role='link']:hover {
+  text-decoration-color: currentColor;
+}
+
+.records-event-name:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+.records-event-state .records-glyph {
+  margin-right: 0.4em;
+  vertical-align: -1px;
+}
+
+.records-event-state:is([data-state='blocked'], [data-state='error']) {
+  font-weight: 700;
+}
+
+.records-event-quote {
+  color: var(--text-muted);
+  quotes: '\201c' '\201d';
+  unicode-bidi: isolate;
+}
+
+/* Told to a screen reader; the quotation marks tell it to everyone else. */
+.records-event-said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .records-log-pause {
   background: var(--raised);
   color: var(--text);

@@ -316,6 +316,7 @@ fn an_unlisted_selection_request_is_correlated_and_leaves_the_bridge_live() {
         value: SelectionJson::new("null".into()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     let DaemonMessage::Error(error) = bridge.recv() else {
         panic!("expected a selection refusal");

@@ -2,7 +2,9 @@ import { logLine } from '../../model/records';
 import { LogPause } from '../../model/logPause';
 import { BARE_ENVELOPE_BYTES, LogRetention, recordBytes } from '../../model/logRetention';
 import type { JsonObject } from '../../model/records';
-import { el, stateNode } from './dom';
+import { EVENT_STATES, eventFields, eventLine } from '../../model/eventLines';
+import { el, glyph, stateNode } from './dom';
+import { INSTANCE_ATTRIBUTE, TERMINAL_ATTRIBUTE } from '../eventNames';
 import { registerPlainRecords } from '../plainRecords';
 
 /** Within this many pixels of the end, the log is following its tail. */
@@ -28,6 +30,51 @@ export function lineRow(record: JsonObject): HTMLElement {
   return row;
 }
 
+/**
+ * One row of the Events panel's log. Combine's own words are plain; another program's stand between
+ * quotation marks, and are named as such to a screen reader, whatever they say. Each name and quote
+ * has its own text direction, so none moves the words around it.
+ */
+export function eventRow(record: JsonObject): HTMLElement {
+  const line = eventLine(record);
+  const row = el('div', 'records-log-line');
+  if (line.quiet) row.dataset.quiet = '';
+  recordOfLine.set(row, eventFields(record));
+  const time = el('span', 'records-log-time', line.time);
+  time.title = line.title;
+  const text = el('span', 'records-log-text');
+  if (line.who !== null) {
+    const name = el('bdi', 'records-event-name', line.who.name);
+    name.setAttribute(TERMINAL_ATTRIBUTE, line.who.terminal);
+    if (line.who.instance !== null) name.setAttribute(INSTANCE_ATTRIBUTE, line.who.instance);
+    name.dataset.focusId = `event/${String(record['at'])}/${String(record['source'])}/${line.who.terminal}`;
+    text.append(name);
+  }
+  line.parts.forEach(({ text: words, theirs }, index) => {
+    if (theirs) {
+      const quote = el('q', 'records-event-quote', words);
+      quote.dir = 'auto';
+      quote.title = 'Text from another program';
+      text.append(el('span', 'records-event-said', 'Text from another program: '), quote);
+    } else if (index === 0 && line.state !== null) {
+      const { shape, tone } = EVENT_STATES[line.state];
+      const [, before = '', said = words, after = ''] = /^(: )?(.*?)( ?)$/s.exec(words) ?? [];
+      const state = el('span', `records-event-state records-tone-${tone}`);
+      state.dataset.state = line.state;
+      state.append(glyph(shape), el('span', 'records-event-words', said));
+      text.append(before, state, after);
+    } else {
+      // What follows a program's own word for its state is still about the state.
+      const tone = line.state === null ? '' : ` records-tone-${EVENT_STATES[line.state].tone}`;
+      text.append(el('span', `records-event-words${tone}`, words));
+    }
+  });
+  row.append(time);
+  if (line.level) row.append(stateNode(line.level));
+  row.append(text);
+  return row;
+}
+
 function droppedLabel(n: number): string {
   return `${n} ${n === 1 ? 'line' : 'lines'} dropped`;
 }
@@ -44,6 +91,7 @@ export function drawLog(
   panelPause?: LogPause<DocumentFragment>,
   envelope: number = BARE_ENVELOPE_BYTES,
   recordType = 'combine/log@1',
+  rowOf: (record: JsonObject) => HTMLElement = lineRow,
 ): HTMLElement {
   const pause = panelPause ?? new LogPause<DocumentFragment>();
   const root = el('div', 'records-log');
@@ -70,7 +118,7 @@ export function drawLog(
   scroller.tabIndex = 0;
   scroller.dataset.focusId = 'log-scroller';
 
-  for (const record of records) scroller.append(lineRow(record));
+  for (const record of records) scroller.append(rowOf(record));
 
   // Only the user's scroll away from the tail pauses it. A scroll event our own jump to the tail
   // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
@@ -161,7 +209,7 @@ export function drawLog(
     const kept = out > scroller.childElementCount ? more.slice(out - scroller.childElementCount) : more;
     for (let i = Math.min(out, scroller.childElementCount); i > 0; i--) scroller.firstElementChild?.remove();
     const rows = document.createDocumentFragment();
-    for (const record of kept) rows.append(lineRow(record));
+    for (const record of kept) rows.append(rowOf(record));
     scroller.append(rows);
     toEnd();
     return retention.count;

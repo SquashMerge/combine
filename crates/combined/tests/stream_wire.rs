@@ -577,6 +577,7 @@ fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_check
         value: SelectionJson::new(r#""held""#.to_owned()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     let mut offered = None;
     let mut last_panels = None;
@@ -677,6 +678,7 @@ fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_check
         value: SelectionJson::new(r#""changed""#.to_owned()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     assert!(
         wait_until(ANSWER_WAIT, || {

@@ -320,6 +320,9 @@ pub struct IpcPluginPanel {
     /// The worktree a local changes panel was made to show.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
+    /// The topics an Events panel shows, separated by spaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topics: Option<String>,
 }
 
 impl From<PluginPanel> for IpcPluginPanel {
@@ -338,6 +341,8 @@ impl From<PluginPanel> for IpcPluginPanel {
             failed_generation: plugin.failed_generation.map(DecimalU64),
             source_approval: plugin.source_approval.map(|target| *target),
             worktree: plugin.worktree.map(String::from),
+            // Whole: the webview reads its topics, and the protocol checked and bounded them.
+            topics: plugin.topics.map(|topics| *topics),
         }
     }
 }
@@ -1908,6 +1913,25 @@ pub enum IpcDetailSelection {
     Related(#[serde(deserialize_with = "detail_object")] IpcRelatedDetail),
 }
 
+/// Where a plain gesture's value was chosen: a record of one result of a panel.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpcChosenIn {
+    panel: String,
+    result_id: DecimalU64,
+    row: u16,
+}
+
+impl From<IpcChosenIn> for combine_protocol::ChosenIn {
+    fn from(chosen: IpcChosenIn) -> Self {
+        Self {
+            panel: chosen.panel,
+            result_id: chosen.result_id.0,
+            row: chosen.row,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IpcDetailRow {
@@ -2031,6 +2055,7 @@ pub fn set_selection(
     value_json: Option<String>,
     reason: combine_protocol::SelectionReason,
     expected_json: Option<String>,
+    chosen_in: Option<IpcChosenIn>,
     detail: Option<IpcDetailSelection>,
 ) -> Result<DecimalU64, String> {
     if let Some(IpcDetailSelection::Related(detail)) = detail {
@@ -2084,6 +2109,7 @@ pub fn set_selection(
                 value,
                 reason,
                 expected,
+                chosen_in: chosen_in.map(Into::into),
             }
         })
         .map(Into::into)
@@ -2605,6 +2631,7 @@ mod tests {
                         failed_generation: None,
                         source_approval: None,
                         worktree: None,
+                        topics: None,
                     },
                 ),
                 summary(
@@ -2630,6 +2657,7 @@ mod tests {
                             },
                         })),
                         worktree: None,
+                        topics: Some(Box::new("agent.status agent/*".to_owned())),
                     },
                 ),
             ],
@@ -3306,6 +3334,16 @@ mod tests {
     }
 
     #[test]
+    fn an_events_panels_topics_reach_the_webview_whole() {
+        // Sixteen of the longest patterns the daemon takes.
+        let topics = vec![format!("agent/{}.*", "a".repeat(120)); 16].join(" ");
+        assert!(topics.len() > crate::hosts::text::DISPLAY_TEXT_MAX_CHARS);
+        let mut plugin = plugin_list().panels[1].plugin.clone().unwrap();
+        plugin.topics = Some(Box::new(topics.clone()));
+        assert_eq!(IpcPluginPanel::from(plugin).topics, Some(topics));
+    }
+
+    #[test]
     fn panels_event_shapes_match_fixture() {
         let fixture = fixture("panels-event.json");
         let host = HostId("host-1".to_string());
@@ -3348,7 +3386,7 @@ mod tests {
                             announcement: None,
                             selection_empty: false,
                             failed_generation: None,
-                            source_approval: None, worktree: None,
+                            source_approval: None, worktree: None, topics: None,
 },
                     }),
                 error: None,

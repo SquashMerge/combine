@@ -2286,6 +2286,7 @@ mod tests {
                     failed_generation: None,
                     source_approval: None,
                     worktree: None,
+                    topics: None,
                 },
             }],
         }
@@ -2754,6 +2755,7 @@ mod tests {
                         failed_generation: None,
                         source_approval: None,
                         worktree: None,
+                        topics: None,
                     },
                 }],
             })
@@ -2855,6 +2857,7 @@ mod tests {
             .unwrap(),
             reason: combine_protocol::SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }
     }
 

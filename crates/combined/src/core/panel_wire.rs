@@ -15,6 +15,7 @@ use combine_protocol::{
 };
 
 use super::snippet_source::{snippet_answer, SnippetAnswer};
+use crate::core::event_projection::parse_topics_param;
 use crate::core::panel_file::{frame_len, panel_reply_len};
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
 use crate::core::params::ParamLevel;
@@ -22,7 +23,7 @@ use crate::core::plugin_listing::{
     ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
 };
 use crate::core::plugins::{
-    chosen_worktree, events_param_schema, CHANGES_REFERENCE, EVENTS_REFERENCE,
+    chosen_worktree, events_param_schema, is_events_reference, CHANGES_REFERENCE, EVENTS_REFERENCE,
 };
 use crate::core::records_panel::{records_parts, run_result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
@@ -75,6 +76,7 @@ fn summary(
     let mut summary = summary_of(view, announcement, settings);
     if let Some(plugin) = &mut summary.plugin {
         plugin.worktree = shown_worktree(&view.file.body, announcement);
+        plugin.topics = shown_topics(&view.file.body).map(Box::new);
     }
     summary
 }
@@ -111,6 +113,7 @@ fn summary_of(
                     failed_generation: None,
                     source_approval: None,
                     worktree: None,
+                    topics: None,
                 }),
             ),
         },
@@ -167,7 +170,18 @@ fn plugin_panel(announced: &PanelAnnouncement, settings: Option<&HostSettings>) 
             .and_then(|settings| announced.sources.as_ref()?.to_review(settings))
             .map(Box::new),
         worktree: None,
+        topics: None,
     }
+}
+
+/// What an Events panel's `topics` are, when they can be used.
+fn shown_topics(body: &PanelBody) -> Option<String> {
+    let PanelBody::Plugin(file) = body else {
+        return None;
+    };
+    let topics = file.params.get("topics")?.as_str()?;
+    (is_events_reference(&file.reference) && parse_topics_param(topics).is_ok())
+        .then(|| topics.to_owned())
 }
 
 /// The worktree a local changes panel was made to show: the path git lists once it was read, and

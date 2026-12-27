@@ -15,9 +15,9 @@ use std::sync::{mpsc as thread_channel, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use combine_protocol::{
-    detail_handle_parts, ChangesReviews, DetailModalState, DetailOutcome, DetailRowSelected,
-    DetailRowSelectedOutcome, PanelPart, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
-    SetSelection, WorktreeChosen, DETAIL_HANDLE_PREFIX, REVIEWS_HANDLE,
+    detail_handle_parts, ChangesReviews, ChosenIn, DetailModalState, DetailOutcome,
+    DetailRowSelected, DetailRowSelectedOutcome, PanelPart, RetireDetailModal, SelectDetailRow,
+    SelectRelatedDetail, SetSelection, WorktreeChosen, DETAIL_HANDLE_PREFIX, REVIEWS_HANDLE,
 };
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EmitEvent,
@@ -1143,6 +1143,11 @@ fn row_selection(row: &SelectDetailRow) -> SetSelection {
         value: row.value.clone(),
         reason: combine_protocol::SelectionReason::Gesture,
         expected: None,
+        chosen_in: Some(ChosenIn {
+            panel: row.source_panel.clone(),
+            result_id: row.row_result_id,
+            row: row.row_index,
+        }),
     }
 }
 
@@ -2000,6 +2005,9 @@ pub async fn serve_watched(
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
     let event_limits = options.events;
+    let mut bus = EventBus::new(event_host, event_limits);
+    bus.set_instance(driver.backend().instance());
+    bus.name_terminals(terminals.event_names());
     #[cfg(not(feature = "test-support"))]
     let plugin_offer_ttl = plugin_management::PLUGIN_OFFER_TTL;
     #[cfg(feature = "test-support")]
@@ -2038,7 +2046,7 @@ pub async fn serve_watched(
         layout_armed: false,
         status_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         status_armed: false,
-        bus: EventBus::new(event_host, event_limits),
+        bus,
         event_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         event_armed: false,
         spawns: Spawns::new(project_dirs),
@@ -2644,7 +2652,7 @@ impl Server {
         }
         self.mark_panel_watchers(&report.space);
         if let Some(selected) = report.selected_event() {
-            self.publish_selected(selected);
+            self.publish_selected(selected, None);
         }
         self.queue_selection(
             report.connection,
@@ -2664,9 +2672,17 @@ impl Server {
         );
     }
 
-    fn publish_selected(&mut self, event: SelectedEvent) {
+    fn publish_selected(&mut self, event: SelectedEvent, chosen_in: Option<&ChosenIn>) {
         let at = self.append_time();
-        self.bus.publish_selected(event, at, self.driver.core_mut());
+        let title = event.payload.get("value").and_then(|value| {
+            let scheduler = &self.scheduler;
+            let title = chosen_in
+                .and_then(|row| scheduler.row_title(&event.space, row, value))
+                .or_else(|| scheduler.item_title(&event.space, value));
+            Some(title?.to_owned())
+        });
+        self.bus
+            .publish_selected(event, title, at, self.driver.core_mut());
     }
 
     fn queue_selection(&mut self, conn: ConnectionId, message: DaemonMessage) {
@@ -2814,7 +2830,7 @@ impl Server {
         let outcome = match outcome {
             SelectionOutcome::Applied { selected, .. } => {
                 if let Some(selected) = selected {
-                    self.publish_selected(selected);
+                    self.publish_selected(selected, set.chosen_in.as_ref());
                 }
                 let value = SelectionJson::new(held).ok()?;
                 SelectionSetOutcome::Applied { value }
@@ -3028,6 +3044,7 @@ impl Server {
             value: destination.value.clone(),
             reason: combine_protocol::SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         };
         let proof = (|| {
             let layout_tab = request.layout_tab.clone();
@@ -3525,9 +3542,13 @@ impl Server {
                     self.terminals.apply_event(&event);
                     let departures = self.terminals.take_departures();
                     let notes = self.terminals.take_notes();
+                    let change = self.terminals.take_change();
+                    if change == ListChange::Terminals {
+                        self.bus.name_terminals(self.terminals.event_names());
+                    }
                     self.publish_departures(departures);
                     self.publish(notes);
-                    match self.terminals.take_change() {
+                    match change {
                         ListChange::Terminals => {
                             self.follow_mcp_terminals();
                             for state in self.conns.values_mut().filter(|state| state.watching) {
@@ -10697,6 +10718,7 @@ mod tests {
                         value: combine_protocol::SelectionJson::new(value).unwrap(),
                         reason,
                         expected: None,
+                        chosen_in: None,
                     }),
                 ));
             }
@@ -13134,6 +13156,7 @@ mod tests {
                         .unwrap(),
                     reason: combine_protocol::SelectionReason::Gesture,
                     expected: None,
+                    chosen_in: None,
                 }),
             ));
             finish_writer_reread(&mut rig).await;
@@ -13474,6 +13497,7 @@ mod tests {
                         }),
                         reason,
                         expected: cleared.then(|| json(issue_row(7)["ref"].to_string())),
+                        chosen_in: None,
                     }),
                 ));
                 finish_writer_reread(&mut rig).await;
@@ -19043,6 +19067,7 @@ mod tests {
                                         .unwrap(),
                                     reason: combine_protocol::SelectionReason::Gesture,
                                     expected: None,
+                                    chosen_in: None,
                                 }),
                                 rig.server.clock.now(),
                             );

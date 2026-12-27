@@ -1782,7 +1782,7 @@ fn v2_events_and_single_source_panels_keep_their_own_checks() {
     assert_eq!(result.descriptor.record_type, "combine/log@1");
     assert_eq!(
         result.result.as_str(),
-        r#"{"type":"combine/log@1","records":[{"at":"2023-11-14T22:13:20.000Z","level":"info","source":"agent/v2-proof","text":"agent/v2-proof"}]}"#
+        r#"{"type":"combine/log@1","records":[{"at":"2023-11-14T22:13:20.000Z","level":"info","source":"agent/v2-proof","text":"an agent with no terminal sent agent/v2-proof","ext":{"combine":{}}}]}"#
     );
     assert_eq!(engine.runs(), 0);
 }
@@ -2066,6 +2066,7 @@ fn v2_terminal_matrix_cannot_publish_over_a_checked_selected_draw() {
             expected: Some(
                 combine_protocol::SelectionJson::new(selection_ref("7").to_string()).unwrap(),
             ),
+            chosen_in: None,
         },
     ));
     assert_eq!(page_reply(&world, 281), PageRequestedOutcome::Superseded);
@@ -3476,6 +3477,7 @@ fn select_dot_and_wait_for_panels(
         value: SelectionJson::new("42".into()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
 
     // A changed panels push can precede the reply in the same flush. Wait for both
@@ -3519,6 +3521,7 @@ fn set_selection(
             reason,
             expected: expected
                 .map(|value| combine_protocol::SelectionJson::new(value.to_string()).unwrap()),
+            chosen_in: None,
         },
     ));
     let DaemonMessage::SelectionSet(reply) = message_until(
@@ -4508,6 +4511,7 @@ fn successful_layout_watches_activate_observed_transports_in_either_order() {
         value: SelectionJson::new(selection_ref("7").to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     world
         .next(&earlier, ANSWER_WAIT, |message| match message {
@@ -4640,6 +4644,7 @@ fn last_pr_setter_clears_each_holder_including_an_unwatched_client() {
             value: combine_protocol::SelectionJson::new("null".to_owned()).unwrap(),
             reason: Reason::Gesture,
             expected: None,
+            chosen_in: None,
         },
     ));
     let unwatched = world
@@ -4780,6 +4785,7 @@ fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
             value: SelectionJson::new(selection_ref("8").to_string()).unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
     let error = world
         .next(&world.client, ANSWER_WAIT, |message| match message {
@@ -5035,6 +5041,7 @@ fn layout_loading_is_not_selection_authority_and_the_first_ready_list_accepts_re
         value: SelectionJson::new(selection_ref("7").to_string()).unwrap(),
         reason: SelectionReason::Restore,
         expected: None,
+        chosen_in: None,
     }));
     let error = world
         .next(&client, ANSWER_WAIT, |message| match message {
@@ -5197,6 +5204,7 @@ fn a_queued_pull_cannot_gain_a_new_offer_when_clear_and_reselection_reuse_its_id
                 value: SelectionJson::new(value.to_string()).unwrap(),
                 reason: SelectionReason::Gesture,
                 expected: None,
+                chosen_in: None,
             }));
     }
     let mut order = Vec::new();
@@ -6407,6 +6415,7 @@ fn the_largest_result_reply_fits_one_frame() {
         errors: Some(0),
         bytes: text.len(),
         row_refs: None,
+        row_titles: None,
         text: Arc::from(text.as_str()),
         descriptor_hash: descriptor_hash(&descriptor),
         descriptor: Arc::new(RunDescriptor::Registry(descriptor)),

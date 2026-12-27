@@ -5,11 +5,12 @@
 //! clock. Time comes in as arguments, files are read by the caller (`ReadSpaceFile`) and loaders
 //! are run by the caller (`Run`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::canonical::{canonical_json, sha256_hex};
 use super::effects::ConnectionId;
@@ -59,7 +60,7 @@ use crate::ports::{
     HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
     StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
 };
-use combine_protocol::{KindDefinition, PanelKind, PanelState, REVIEWS_HANDLE};
+use combine_protocol::{ChosenIn, KindDefinition, PanelKind, PanelState, REVIEWS_HANDLE};
 
 mod detail_modal;
 pub(crate) use detail_modal::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
@@ -69,6 +70,56 @@ mod updated_panels;
 pub use updated_panels::UPDATED_PANELS_BYTES_MAX;
 
 pub type RefDigest = [u8; 32];
+
+/// The start of each record's title in a result, found by its place or by its ref without going
+/// through the records. It is made off the server loop, with what it is charged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowTitles {
+    rows: Box<[(RefDigest, Box<str>)]>,
+    /// Where each ref's last record is, for those with a title.
+    by_ref: HashMap<RefDigest, usize>,
+    bytes: usize,
+}
+
+impl RowTitles {
+    pub fn new(rows: impl IntoIterator<Item = (RefDigest, String)>) -> RowTitles {
+        let rows: Box<[_]> = rows
+            .into_iter()
+            .map(|(digest, title)| (digest, title.into_boxed_str()))
+            .collect();
+        let titled = rows.iter().enumerate();
+        let by_ref: HashMap<_, _> = titled
+            .filter(|(_, (_, title))| !title.is_empty())
+            .map(|(at, (digest, _))| (*digest, at))
+            .collect();
+        let bytes = std::mem::size_of_val(rows.as_ref())
+            + rows.iter().map(|(_, title)| title.len()).sum::<usize>()
+            + by_ref.len() * std::mem::size_of::<(RefDigest, usize)>();
+        RowTitles {
+            rows,
+            by_ref,
+            bytes,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The title of the record at `index`, when it is `digest`'s and has one.
+    pub fn at(&self, index: usize, digest: &RefDigest) -> Option<&str> {
+        let (row, title) = self.rows.get(index)?;
+        (row == digest && !title.is_empty()).then_some(&**title)
+    }
+
+    pub fn of(&self, digest: &RefDigest) -> Option<&str> {
+        self.at(*self.by_ref.get(digest)?, digest)
+    }
+}
+
+fn ref_digest(reference: &Value) -> RefDigest {
+    Sha256::digest(canonical_json(reference).as_bytes()).into()
+}
 
 pub use paging::{KeptPage, PageRefusal, PageRunState, PAGES_MAX, RESTORE_PAGES_MAX};
 use paging::{PendingPage, TargetPages, LATER_PAGE_FAILED};
@@ -239,6 +290,7 @@ pub struct ValidatedScheduledCompletion {
     refreshed: Option<ValidatedRefresh>,
     page: Option<ResultPage>,
     row_refs: Option<Arc<[RefDigest]>>,
+    row_titles: Option<Arc<RowTitles>>,
     changes: Option<Box<ChangesSummary>>,
 }
 
@@ -246,6 +298,8 @@ pub(in crate::core) struct ValidatedRefresh {
     pub topic: RefreshedTopic,
     pub as_of: String,
     pub refs: Vec<Value>,
+    /// The first records' titles, for the event's line.
+    pub titles: Vec<String>,
 }
 
 impl ScheduledValidation {
@@ -268,6 +322,7 @@ impl ScheduledValidation {
             refreshed,
             page: None,
             row_refs: None,
+            row_titles: None,
             changes: None,
         }
     }
@@ -306,8 +361,14 @@ impl ValidatedScheduledCompletion {
         self
     }
 
-    pub(in crate::core) fn with_row_refs(mut self, row_refs: Option<Arc<[RefDigest]>>) -> Self {
+    /// `titles` are those of the records `row_refs` holds, in the same order.
+    pub(in crate::core) fn with_row_refs(
+        mut self,
+        row_refs: Option<Arc<[RefDigest]>>,
+        titles: Option<Arc<RowTitles>>,
+    ) -> Self {
         self.row_refs = row_refs;
+        self.row_titles = titles;
         self
     }
 }
@@ -543,6 +604,8 @@ pub struct LastGood {
     pub bytes: usize,
     /// Ref digests in the result's original record order; not part of its wire bytes.
     pub row_refs: Option<Arc<[RefDigest]>>,
+    /// The start of each of those records' titles, for the line of an event that names one.
+    pub row_titles: Option<Arc<RowTitles>>,
     /// What the result is drawn by, and its hash.
     pub descriptor: Arc<RunDescriptor>,
     pub descriptor_hash: String,
@@ -568,6 +631,7 @@ impl LastGood {
                 .row_refs
                 .as_ref()
                 .map_or(0, |refs| std::mem::size_of_val(refs.as_ref()))
+            + self.row_titles.as_ref().map_or(0, |titles| titles.bytes())
             + self.effective_input.as_ref().map_or(0, |input| input.len())
             + self.kind.as_ref().map_or(0, |kind| {
                 kind.hash.len()
@@ -1153,6 +1217,15 @@ struct PanelSched {
 const READ_WORKTREES_MAX: usize = 16;
 
 impl PanelSched {
+    /// Whether it is a runnable Events panel.
+    fn projects(&self) -> bool {
+        self.eval
+            .as_ref()
+            .filter(|eval| eval.runnable())
+            .and_then(|eval| eval.launch.as_ref())
+            .is_some_and(|launch| matches!(launch.kind, LaunchKind::Projection { .. }))
+    }
+
     /// The path git lists for the worktree `panel.json` calls `name`, once it was read.
     fn worktree_named(&self, name: &str) -> Option<&Option<String>> {
         let mut known = self.worktrees.iter();
@@ -2128,6 +2201,46 @@ const TOPICS_REFUSAL: &str = "topics must be 1 to 16 topics separated by single 
 type SelectionInputs<'a> = (Option<LockInput<'a>>, &'a HostTrustSnapshot, &'a KindIndex);
 
 impl Scheduler {
+    /// The start of the title of the issue or pull request `reference` names, from the newest of
+    /// the space's kept results that holds it, later pages included. It looks once into each
+    /// result, however many records it has.
+    pub fn item_title<'a>(&'a self, space: &'a SpaceId, reference: &Value) -> Option<&'a str> {
+        if reference.is_null() {
+            return None;
+        }
+        let digest = ref_digest(reference);
+        let shared = self.spaces.get(space).into_iter().flat_map(|sched| {
+            let panels = sched.panels.values();
+            panels.filter_map(|panel| panel.last_good.as_ref())
+        });
+        shared
+            .chain(self.selection.cache.of_space(space))
+            .chain(self.selection.pages.of_space(space))
+            .filter_map(|good| Some((good.result_id, good.row_titles.as_ref()?.of(&digest)?)))
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, title)| title)
+    }
+
+    /// The same from the row it was chosen in, of a first or a later page. `None` when the
+    /// result is gone or its row names something else.
+    pub fn row_title(&self, space: &SpaceId, row: &ChosenIn, reference: &Value) -> Option<&str> {
+        let (panel, result_id) = (row.panel.as_str(), row.result_id);
+        let shared = self
+            .spaces
+            .get(space)
+            .and_then(|sched| sched.panels.get(panel)?.last_good.as_ref())
+            .filter(|good| good.result_id == result_id);
+        let good = shared.or_else(|| {
+            let kept = [&self.selection.cache, &self.selection.pages];
+            kept.into_iter()
+                .find_map(|cache| cache.get_by_id(space, panel, result_id))
+                .map(|kept| &kept.value)
+        })?;
+        good.row_titles
+            .as_ref()?
+            .at(usize::from(row.row), &ref_digest(reference))
+    }
+
     pub fn is_dependent(&self, space: &SpaceId, panel: &str) -> bool {
         self.panel(&(space.clone(), panel.to_owned()))
             .is_some_and(|panel| panel.dependent)
@@ -4484,8 +4597,9 @@ impl Scheduler {
     /// The first call after a space becomes known only anchors at its ring head. A matching
     /// event is dropped, and counted on the panel, while the panel has a run queued, deferred or
     /// running or a projection wanted or in flight, and, for an `agent` or `automatic` event, within [`EVENT_RUN_GAP_MS`] of the
-    /// start of its last event run. A drop changes nothing else: it never bumps a generation or
-    /// withdraws a run. An admitted event captures its envelope now and queues a jump.
+    /// start of its last event run. A drop bumps no generation and withdraws no run. An Events
+    /// panel is projected once more for its drops, when none is in flight and the gap is over, so
+    /// what it left out shows without another event. An admitted event captures its envelope now and queues a jump.
     ///
     /// [`EVENT_RUN_GAP_MS`]: super::event_triggers::EVENT_RUN_GAP_MS
     pub fn pull_events(&mut self, bus: &EventBus, now: Millis) {
@@ -4556,6 +4670,8 @@ impl Scheduler {
                         if panel.gate.offer(event.provenance, pending, now) == GateDecision::Admit {
                             panel.shared.trigger = Some(TriggerEvent::of(cursor.epoch, event));
                             admitted.push(id.clone());
+                        } else if panel.projects() {
+                            panel.shared.due = panel.gate.follow_up(now);
                         }
                     }
                 }
@@ -5413,13 +5529,7 @@ impl Scheduler {
     /// panel is an Events panel.
     fn admit_projection(&mut self, key: &Key) -> Option<bool> {
         let panel = self.panel(key)?;
-        let projects = panel
-            .eval
-            .as_ref()
-            .filter(|eval| eval.runnable())
-            .and_then(|eval| eval.launch.as_ref())
-            .is_some_and(|launch| matches!(launch.kind, LaunchKind::Projection { .. }));
-        if !projects {
+        if !panel.projects() {
             return None;
         }
         let Some(generation) = self.allocate_generation() else {
@@ -5477,10 +5587,12 @@ impl Scheduler {
             let Some(panel) = self.panel_mut(&key) else {
                 continue;
             };
-            let trigger = panel.shared.trigger.take().map(|trigger| {
+            // It reads every event up to now, so those dropped before it are in it too.
+            let trigger = panel.shared.trigger.take().map(|trigger| trigger.cursor);
+            if trigger.is_some() || panel.gate.dropped() > 0 {
                 panel.gate.started(now);
-                trigger.cursor
-            });
+            }
+            panel.shared.due = None;
             panel.projection.in_flight = Some(ticket);
             let generation = panel.shared.generation;
             let order = ProjectOrder {
@@ -6004,6 +6116,7 @@ impl Scheduler {
         if result.outcome != RunOutcome::Failed {
             let mut good = last_good(&slot.ran(), &result, replied_at);
             good.row_refs = completion.row_refs;
+            good.row_titles = completion.row_titles;
             attach_changes(&mut good, completion.changes);
             if !self.publish_validated(
                 &slot,
@@ -6121,6 +6234,7 @@ impl Scheduler {
                 count,
                 as_of: &refresh.as_of,
                 refs: &refresh.refs,
+                titles: &refresh.titles,
             });
         let topic = event.as_ref().map(|event| event.topic);
         let prepared = if slot.key.audience == Audience::Shared {
@@ -6389,7 +6503,11 @@ impl Scheduler {
             .map(|(key, _)| key)
             .collect();
         for key in &due {
-            self.admit(key, Priority::Interval, Cause::Automatic);
+            if key.audience == Audience::Shared {
+                self.admit_shared(&key.panel, Priority::Interval, Cause::Automatic);
+            } else {
+                self.admit(key, Priority::Interval, Cause::Automatic);
+            }
         }
         self.pump(now);
     }
@@ -6422,6 +6540,10 @@ impl Scheduler {
             || (key.audience != Audience::Shared
                 && !self.spaces.get(&key.panel.0)?.inputs_current())
         {
+            return None;
+        }
+        // An Events panel's follow-up waits for the projection in flight.
+        if self.panel(&key.panel)?.projection.busy() {
             return None;
         }
         let target = self.target(key)?;
@@ -6605,6 +6727,7 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         errors: result.errors,
         bytes: text.len(),
         row_refs: None,
+        row_titles: None,
         changes: None,
         text,
         descriptor_hash: ran.descriptor.hash(),

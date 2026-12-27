@@ -952,7 +952,8 @@ describe('App private detail from the committed row', () => {
     app.authority(null, false, [summary('a', '10'), summary('b', '20')]);
     expect(panels.selections).toHaveLength(2);
     const retried = panels.selections[1]!;
-    expect(retried).toEqual({ ...first, mutation: expect.any(String) });
+    // Without the detail's own source, it says itself where the row was.
+    expect(retried).toEqual({ ...first, mutation: expect.any(String), chosenIn: { panel: 'a', resultId: '10', row: 0 } });
     expect(retried.mutation).not.toBe(first.mutation);
     unavailable(panels, first); // The original receipt cannot settle the ordinary retry.
     applied(panels, retried);

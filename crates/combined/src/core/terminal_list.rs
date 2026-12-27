@@ -9,7 +9,7 @@ use combine_protocol::{
 };
 
 use super::event_bus::{BuiltIn, BuiltInNote, StatusChange};
-use super::names::terminal_name;
+use super::names::{seen_name, terminal_name};
 use super::spaces::Spaces;
 use crate::model::{
     AgentKind, AgentState, AgentStatus, RootKind, Space, SpaceId, TermEvent, TermInfo, TermState,
@@ -329,6 +329,58 @@ impl TerminalList {
     /// The space a listed terminal was placed in.
     pub fn space_of_terminal(&self, terminal: &TermId) -> Option<SpaceId> {
         self.spaces.space_of(terminal).cloned()
+    }
+
+    /// The terminals' names as an event's line has them: as the rail shows them, with the ID after
+    /// one that reads like another terminal's of the space, and the ID alone for one that draws
+    /// nothing. No two of a space read the same.
+    pub fn event_names(&self) -> Vec<(TermId, String)> {
+        struct Shown<'a> {
+            info: &'a TermInfo,
+            space: Option<&'a SpaceId>,
+            label: String,
+            plain: bool,
+        }
+        let mut names: Vec<Shown<'_>> = self
+            .terminals
+            .iter()
+            .map(|info| {
+                let name = terminal_name(info);
+                let plain = !seen_name(&name).is_empty();
+                Shown {
+                    info,
+                    space: self.spaces.space_of(&info.id),
+                    label: if plain { name } else { info.id.0.clone() },
+                    plain,
+                }
+            })
+            .collect();
+        // An ID put after a name can make it read like a third one, so this looks again until
+        // nothing changes. Each round marks at least one more name, and a name with its own ID
+        // can't read like another with its own.
+        loop {
+            let mut taken: BTreeMap<(Option<&SpaceId>, String), usize> = BTreeMap::new();
+            for name in &names {
+                *taken
+                    .entry((name.space, seen_name(&name.label)))
+                    .or_default() += 1;
+            }
+            let mut changed = false;
+            for name in names.iter_mut().filter(|name| name.plain) {
+                if taken.get(&(name.space, seen_name(&name.label))) > Some(&1) {
+                    name.label = format!("{} \u{b7} {}", name.label, name.info.id.0);
+                    name.plain = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        names
+            .into_iter()
+            .map(|name| (name.info.id.clone(), name.label))
+            .collect()
     }
 
     /// The state of a listed terminal, running or exited; `None` for one the list doesn't hold.

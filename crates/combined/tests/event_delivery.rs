@@ -1165,6 +1165,7 @@ fn event(topic: &str, source: EventSource, payload: &str) -> BusEvent {
         schema_digest: None,
         emitter: None,
         program: None,
+        about: Default::default(),
     }
 }
 

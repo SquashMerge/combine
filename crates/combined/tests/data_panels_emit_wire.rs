@@ -615,6 +615,7 @@ fn first_dependent_draw(world: &mut World, text: &str) -> (String, ResultAnnounc
             .unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
     assert!(
         wait_until(ANSWER_WAIT, || world.engine.runs() >= 2),

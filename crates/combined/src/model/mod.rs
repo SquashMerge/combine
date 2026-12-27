@@ -43,8 +43,9 @@ pub use event_trigger::{
     parse_on_event, EventTrigger, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX, ON_EVENT_MAX,
 };
 pub use events::{
-    BusEvent, EventAncestor, EventCause, EventCursor, EventSource, Provenance,
-    RefreshAppendRefusal, RefreshedEvent, RefreshedTopic, EVENT_HOPS_MAX,
+    event_title, BusEvent, EventAbout, EventAncestor, EventCause, EventCursor, EventSource,
+    Provenance, RefreshAppendRefusal, RefreshedEvent, RefreshedTopic, EVENT_HOPS_MAX,
+    EVENT_TITLE_CHARS,
 };
 pub use followed_path::{names_git, FollowedPath, FollowedPathRefusal, FOLLOWED_PATH_MAX_BYTES};
 pub use kind_id::{valid_kind_name, KindId, KindRef};
@@ -57,10 +58,10 @@ pub use local_changes::{
     ChangesTarget, Fingerprint, NotABase, Operation, Worktree, Worktrees, BASE_MAX_BYTES,
     WORKTREES_MAX, WORKTREE_PATH_MAX_BYTES,
 };
-pub(crate) use names::is_bidi;
+pub(crate) use names::{draws_nothing, is_bidi};
 pub use names::{
-    folder_name, group_space_name, plain_name, terminal_name, NAME_LABEL, NAME_LABEL_MAX_BYTES,
-    NAME_MAX_CHARS,
+    folder_name, group_space_name, plain_name, seen_name, terminal_name, NAME_LABEL,
+    NAME_LABEL_MAX_BYTES, NAME_MAX_CHARS,
 };
 pub use panel::{Lifetime, PanelBody, PluginPanelFile, ViewPanelFile};
 pub use panel_links::{PanelLinks, PANEL_LINKS_MAX};

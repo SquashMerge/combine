@@ -741,6 +741,16 @@ pub enum SelectionReason {
     Restore,
 }
 
+/// The record a selection was chosen in: its place in one result of a panel, a first or a later
+/// page. It says what the user saw, and proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChosenIn {
+    pub panel: String,
+    pub result_id: u64,
+    pub row: u16,
+}
+
 /// Sets or clears the connection's selection. The daemon answers `selection_set` or `error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetSelection {
@@ -751,6 +761,8 @@ pub struct SetSelection {
     pub reason: SelectionReason,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected: Option<SelectionJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chosen_in: Option<ChosenIn>,
 }
 
 impl SetSelection {
@@ -767,6 +779,8 @@ impl SetSelection {
             reason: SelectionReason,
             #[serde(default, deserialize_with = "deserialize_present")]
             expected: Option<SelectionJson>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            chosen_in: Option<ChosenIn>,
         }
 
         let Frame {
@@ -777,6 +791,7 @@ impl SetSelection {
             value,
             reason,
             expected,
+            chosen_in,
         } = parse(text)?;
         let message = Self {
             request,
@@ -785,6 +800,7 @@ impl SetSelection {
             value,
             reason,
             expected,
+            chosen_in,
         };
         message.validate().map_err(|detail| bad_json(&detail))?;
         Ok(message)
@@ -792,6 +808,11 @@ impl SetSelection {
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         validate_selection_key(&self.key)?;
+        if self.chosen_in.is_some()
+            && (self.reason != SelectionReason::Gesture || self.value.is_null())
+        {
+            return Err("only a gesture that sets a value may say where it was chosen");
+        }
         match self.reason {
             SelectionReason::Cleared
                 if !self.value.is_null()

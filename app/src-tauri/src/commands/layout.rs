@@ -652,6 +652,7 @@ mod tests {
                         failed_generation: None,
                         source_approval: None,
                         worktree: None,
+                        topics: None,
                     },
                 }],
             };

@@ -2,7 +2,8 @@
 //! Direct proofs of dependent result retention, without a scheduler or event bus.
 
 use combined::core::{
-    canonical_json, DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult,
+    canonical_json, DependentCache, DependentCacheLimits, RefDigest, RetainedOutcome,
+    RetainedResult, RowTitles,
 };
 use combined::model::{Millis, SpaceId};
 use serde_json::json;
@@ -266,4 +267,25 @@ fn purge_panel_returns_only_its_ids_and_reclaims_their_charge() {
     assert!(cache.get_by_id(&space, "nearby", 3).is_some());
     assert!(cache.get_by_id(&space, PANEL, 2).is_none());
     assert!(cache.get_by_id(&space, PANEL, 4).is_none());
+}
+
+/// #524: a line's title is found by its place or its ref, and what the titles are charged is
+/// known when they are made, so neither goes through a result's records again.
+#[test]
+fn a_results_titles_are_indexed_and_charged_once() {
+    let digest = |n: u8| -> RefDigest { [n; 32] };
+    let rows = [(1, "One"), (2, ""), (1, "One again"), (3, "Three"), (3, "")];
+    let titles = RowTitles::new(rows.map(|(n, title)| (digest(n), title.to_owned())));
+    assert_eq!(titles.at(0, &digest(1)), Some("One"));
+    assert_eq!(titles.at(2, &digest(1)), Some("One again"));
+    // A place that holds another ref, or no title, or nothing.
+    assert_eq!(titles.at(0, &digest(3)), None);
+    assert_eq!(titles.at(1, &digest(2)), None);
+    assert_eq!(titles.at(5, &digest(1)), None);
+    assert_eq!(titles.of(&digest(1)), Some("One again"));
+    assert_eq!(titles.of(&digest(3)), Some("Three"));
+    assert_eq!(titles.of(&digest(2)), None);
+    let refs = (rows.len() + 2) * std::mem::size_of::<RefDigest>();
+    let text: usize = rows.iter().map(|(_, title)| title.len()).sum();
+    assert!(titles.bytes() >= refs + text, "{}", titles.bytes());
 }

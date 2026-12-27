@@ -12,7 +12,7 @@ import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
-import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { holdDetailActivations, MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space } from '../support/snapshots';
 import { geometry } from '../support/viewGeometry';
@@ -238,6 +238,20 @@ describe('App paging and the selection', () => {
     await app.pullLater('10', '11', [row(3), row(4)], 'c3');
     fireEvent.click(app.rowOf(4));
     expect(app.panels.selections[0]).toMatchObject({ valueJson: JSON.stringify(ref(4)) });
+  });
+
+  it('says in which result a row was chosen when no detail can open', async () => {
+    const app = await mount();
+    const owners = holdDetailActivations(app.panels);
+    await app.draw('10', [row(1), row(2)], 'c2');
+    await app.pullLater('10', '11', [row(3), row(4)], 'c3');
+    const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    fireEvent.click(app.rowOf(4));
+    focused.mockRestore();
+    expect(owners).toEqual([]);
+    expect(app.panels.selections).toMatchObject([
+      { valueJson: JSON.stringify(ref(4)), chosenIn: { panel: 'a', resultId: '11', row: 1 } },
+    ]);
   });
 
   /** Selects a row of page 2 and has the daemon apply it. */
