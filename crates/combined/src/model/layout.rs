@@ -12,6 +12,9 @@ pub const ACTIVE_TERMINAL_TAB: &str = ".active-terminal";
 /// The tab that shows the user's Tracker, over all their hosts (#381).
 pub const TRACKER_TAB: &str = ".tracker";
 
+/// The tab that holds the space's web pages in a strip of its own (#458).
+pub const WEB_TAB: &str = ".web";
+
 /// Why a tile or panel ID was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidId {

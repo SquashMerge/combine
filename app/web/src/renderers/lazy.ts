@@ -1,6 +1,7 @@
 import type { SiteAccess } from '../model/panelView';
 import type { LogPause } from '../model/logPause';
 import type { TableSession, TableToolbarSlot } from '../model/tableSession';
+import { NO_WEB_PAGES } from '../model/render';
 import type { DiagramOutcome, RenderOutcome, Renderer, RendererName } from '../model/render';
 import type { RecordsDescriptor, RecordsResult } from '../model/records';
 import { failure, failureFrom } from './outcome';
@@ -12,6 +13,7 @@ const NOT_AVAILABLE: Record<RendererName, string> = {
   mermaid: 'The mermaid renderer is not available.',
   markdown: 'The markdown renderer is not available.',
   records: 'The records renderer is not available.',
+  web: NO_WEB_PAGES,
 };
 
 const loadMermaid = () => import('./mermaid/render');
@@ -26,6 +28,7 @@ export async function renderSource(
   maxBytes?: number,
 ): Promise<RenderOutcome> {
   if (renderer === 'records') return failure(RECORDS_THROUGH_DATA_PANEL);
+  if (renderer === 'web') return failure(NO_WEB_PAGES);
   let render: Renderer;
   try {
     render =

@@ -173,6 +173,7 @@ fn two_statuses_back_to_back_are_both_shown() {
 fn a_restarted_daemon_knows_the_names_of_the_terminals_it_finds() {
     let mut world = status_panel();
     world.rig.restart();
+    world.rig.wait_panels_served();
     world.client = world.rig.client();
     agent(&world, 0, AgentState::Blocked);
     let line = records(&mut world, |records| records.len() == 1).remove(0);

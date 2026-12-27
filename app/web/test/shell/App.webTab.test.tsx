@@ -1,0 +1,255 @@
+/** Web pages in the whole app (#458): the Web tab, a page in a tab of its own, and what ends one. */
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { LayoutNode } from '../../src/model/layout';
+import type { PanelSummary } from '../../src/model/panels';
+import { ACTIVE_TERMINAL_TAB, WEB_TAB } from '../../src/model/terminalTabs';
+import { App } from '../../src/shell/App';
+import { fakeXtermFactory } from '../support/fakeXterm';
+import { filesUnder, read, srcRoot } from '../support/css';
+import { MemoryAppUrlPort } from '../support/memoryAppUrlPort';
+import { MemoryClientStatePort } from '../support/memoryClientStatePort';
+import { MemoryHostsPort } from '../support/memoryHostsPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
+import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
+import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { MemoryWebPagePort } from '../support/memoryWebPagePort';
+import { HOST_A, agent, snapshot, space, terminal } from '../support/snapshots';
+import { installTerminalDom } from '../support/terminalDom';
+import { trackerHost } from '../support/trackerItems';
+
+const HERE = '/src/alpha';
+const CLAUDE = terminal('term-2', 'claude', 'claude', 'running', agent('idle'));
+const n = (value: number): DecimalU64 => String(value) as DecimalU64;
+const page = (id: string): PanelSummary => ({
+  id, title: `Page ${id}`, renderer: 'web', revision: n(1), state: 'validated', error: null, createdBy: { type: 'agent', slot: null },
+  lifetime: 'persistent', plugin: null,
+  page: { version: 'v1', hosts: [], files: n(1), bytes: n(10), madeHere: true, ask: null, newHosts: [], changed: [], changedMore: n(0), problem: null },
+});
+const tile = (id: string, panels: string[]): LayoutNode => ({ type: 'tile', id, panels, active: panels[0] ?? null });
+const split = (a: LayoutNode, b: LayoutNode): LayoutNode => ({ type: 'split', dir: 'h', ratio: 0.5, a, b });
+
+async function mount(root: LayoutNode, panels: PanelSummary[] = [page('a'), page('b')], webPagePort: MemoryWebPagePort | null = new MemoryWebPagePort(), appUrlPort?: MemoryAppUrlPort) {
+  const layoutPort = new MemoryLayoutPort();
+  const panelPort = new MemoryPanelPort();
+  const state: ClientState = {
+    ...defaultClientState(),
+    lastSpace: { spaceId: HERE, selectedAtMs: n(5) },
+    spaces: { [HERE]: { ...emptySpaceState(HERE), focusedTile: 't1', activeTerminal: CLAUDE.id } },
+  };
+  render(
+    <App
+      port={new MemoryHostsPort(snapshot([trackerHost([], { spaces: [space(HOST_A, HERE, [CLAUDE])] })]))}
+      clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, state]]))}
+      layoutPort={layoutPort}
+      terminalPort={new MemoryTerminalPort()}
+      createAdapter={fakeXtermFactory().factory}
+      terminalActionPort={new MemoryTerminalActionPort()}
+      openUrlPort={new MemoryOpenUrlPort()}
+      panelPort={panelPort}
+      {...(webPagePort === null ? {} : { webPagePort })}
+      {...(appUrlPort === undefined ? {} : { appUrlPort })}
+      newTileId={() => 't-new'}
+    />,
+  );
+  await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
+  let revision = 0;
+  const lay = async (next: LayoutNode) => {
+    revision += 1;
+    act(() => layoutPort.push(HOST_A, { space: HERE, layoutRevision: n(revision), tabs: oneTab(next), readOnly: false, error: null, dropped: null }, null));
+    await act(async () => {});
+  };
+  let request: DecimalU64 | null = '1' as DecimalU64;
+  const list = async (next: PanelSummary[]) => {
+    act(() => panelPort.emit({ kind: 'list', nativeSession: n(1), hostId: HOST_A, request,
+      list: { space: HERE, panels: next, closedPanels: [], skipped: [], error: null } }));
+    request = null;
+    await act(async () => {});
+  };
+  await lay(root);
+  await list(panels);
+  const ops = () => layoutPort.calls.flatMap((call) => (call.kind === 'mutate' ? call.ops : []));
+  return { lay, list, ops, port: webPagePort };
+}
+
+const tileOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"]`)!;
+const strip = () => screen.getByRole('tablist', { name: 'Web pages' });
+const click = async (element: Element, detail = 1) => {
+  fireEvent.click(element, { detail });
+  await act(async () => {});
+};
+
+beforeEach(() => installTerminalDom());
+afterEach(() => { document.body.innerHTML = ''; });
+
+it('adds the Web tab from the chooser and from the palette', async () => {
+  const { ops, lay } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [])));
+  await click(within(tileOf('t2')).getByRole('button', { name: 'Add panel' }));
+  await click(document.querySelector('[data-chooser-option="web"]')!);
+  expect(ops()).toEqual([{ op: 'add_panel', panel: WEB_TAB, tile: 't2' }]);
+  await lay(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [WEB_TAB])));
+  expect(within(strip()).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Page a', 'Page b']);
+  await click(tileOf('t1').querySelector('.tile-body')!);
+  fireEvent.keyDown(window, { key: 'k', metaKey: true });
+  await screen.findByRole('listbox');
+  expect(document.querySelector('[data-palette-entry="show-web"]')?.textContent).toContain('Show the web pages here');
+});
+
+it('chooses a page in the strip, and asks before it closes one', async () => {
+  const { port, list } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [WEB_TAB])));
+  expect(port!.of('open').map((call) => 'panel' in call && call.panel)).toEqual(['a']);
+  await click(within(strip()).getAllByRole('tab')[1]!);
+  expect(port!.last('open')).toMatchObject({ panel: 'b' });
+  await click(screen.getByRole('button', { name: 'Close page Page b' }));
+  expect(screen.getByRole('alertdialog').textContent).toContain('Close panel?');
+  await click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' }));
+  expect(port!.of('drop')).toEqual([]);
+  // Closed by anyone, its page ends, and the strip shows the first.
+  await list([page('a')]);
+  expect(port!.last('drop')).toMatchObject({ panel: 'b' });
+  expect(within(strip()).getByRole('tab').textContent).toBe('Page a');
+});
+
+it('shows a page in a tab of its own, which has the page then, and presses focus that tile', async () => {
+  const { port } = await mount(split(tile('t1', [WEB_TAB]), tile('t2', ['a'])));
+  expect(port!.of('open')).toHaveLength(1);
+  expect(within(tileOf('t1')).getByRole('button', { name: 'Show here' })).toBeTruthy();
+  act(() => port!.say('a', { type: 'pressed' }));
+  await act(async () => {});
+  expect(document.querySelector('.tile[aria-current="true"]')?.getAttribute('data-tile-id')).toBe('t2');
+});
+
+const SHOP_PANEL = 'app/http://localhost:3000/';
+
+it('takes a panel called app:notes for a page and not for an app URL', async () => {
+  const apps = new MemoryAppUrlPort();
+  const { port, lay, list } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [WEB_TAB])), [page('app:notes')], new MemoryWebPagePort(), apps);
+  expect(port!.last('open')).toMatchObject({ panel: 'app:notes' });
+  // The app URLs' list and the end of their tab say nothing of it.
+  act(() => apps.list(HOST_A, HERE, []));
+  await lay(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['app:notes'])));
+  expect(port!.of('drop')).toEqual([]);
+  expect(port!.of('open')).toHaveLength(1);
+  expect(apps.of('open')).toEqual([]);
+  await list([]);
+  expect(port!.last('drop')).toMatchObject({ panel: 'app:notes' });
+});
+
+it('keeps an app URL while its space has the Web tab, and ends it with that', async () => {
+  const apps = new MemoryAppUrlPort();
+  const { port, lay, list } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [WEB_TAB])), [page('a')], new MemoryWebPagePort(), apps);
+  act(() => apps.list(HOST_A, HERE, [{ name: 'Shop', url: 'http://localhost:3000/', ports: [], allowed: true }]));
+  await act(async () => {});
+  const panel = 'app/http://localhost:3000/';
+  await click(within(strip()).getByRole('tab', { name: 'Shop' }));
+  expect(apps.of('open')).toHaveLength(1);
+  // The panels' list doesn't know it, and another tab in front of it only hides it.
+  await list([page('a')]);
+  await lay(split(tile('t1', [ACTIVE_TERMINAL_TAB]), { type: 'tile', id: 't2', panels: ['a', WEB_TAB], active: 'a' }));
+  expect(port!.of('drop', panel)).toEqual([]);
+  await lay(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['a'])));
+  expect(port!.of('drop', panel)).toHaveLength(1);
+});
+
+// What the user types for a page goes nowhere once the page is gone: Combine's page then has the
+// keyboard, and whatever has the focus in it gets the next key.
+it.each<[string, (app: Awaited<ReturnType<typeof mount>>) => Promise<void>]>([
+  ['crashes', async ({ port }) => { act(() => port!.say('a', { type: 'crashed' })); }],
+  ['crashes for good', async ({ port }) => {
+    act(() => port!.say('a', { type: 'crashed' }));
+    act(() => port!.say('a', { type: 'crashed' }));
+  }],
+  ['is revoked', async ({ port }) => { act(() => port!.say('a', { type: 'not_allowed' })); }],
+  ['is removed', async ({ list }) => { await list([page('b')]); }],
+  ['has its tile moved', async ({ lay }) => { await lay(split(tile('t3', ['a', 'b']), tile('t1', [ACTIVE_TERMINAL_TAB]))); }],
+  ['has its tile closed', async ({ lay }) => { await lay(tile('t1', [ACTIVE_TERMINAL_TAB])); }],
+])('takes the focus from the terminal for a pressed page, and gives it none back when the page %s', async (_what, end) => {
+  const app = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['a'])));
+  act(() => app.port!.say('a', { type: 'loaded', version: 'v1' }));
+  const typed = document.createElement('textarea');
+  tileOf('t1').querySelector('.tile-body')!.append(typed);
+  typed.focus();
+  expect(document.activeElement).toBe(typed);
+  act(() => app.port!.say('a', { type: 'pressed' }));
+  await act(async () => {});
+  expect(document.activeElement).toBe(within(tileOf('t2')).getByRole('tab'));
+  await end(app);
+  await act(async () => {});
+  const at = document.activeElement!;
+  expect(at === document.body || at.getAttribute('role') === 'tab').toBe(true);
+  expect(at.closest('[data-tile-id="t1"]')).toBeNull();
+});
+
+it.each<[string, (app: { port: MemoryWebPagePort; apps: MemoryAppUrlPort }) => void]>([
+  ['crashes', ({ port }) => port.say(SHOP_PANEL, { type: 'crashed' })],
+  ['is stopped by the host', ({ port }) => port.say(SHOP_PANEL, { type: 'app', app: { type: 'not_approved' } })],
+  ['loses its host', ({ port }) => port.say(SHOP_PANEL, { type: 'waiting' })],
+  ['is removed', ({ apps }) => apps.list(HOST_A, HERE, [])],
+])('gives a terminal nothing of what was typed for an app when it %s', async (_what, end) => {
+  const apps = new MemoryAppUrlPort();
+  const web = new MemoryWebPagePort();
+  apps.onOpen = (opened) => { void web.open(opened, { x: 0, y: 0, width: 0, height: 0, under: false }); };
+  await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [WEB_TAB])), [], web, apps);
+  act(() => apps.list(HOST_A, HERE, [{ name: 'Shop', url: 'http://localhost:3000/', ports: [], allowed: true }]));
+  await act(async () => {});
+  act(() => web.say(SHOP_PANEL, { type: 'loaded', version: '' }));
+  const typed = document.createElement('textarea');
+  tileOf('t1').querySelector('.tile-body')!.append(typed);
+  typed.focus();
+  act(() => web.say(SHOP_PANEL, { type: 'pressed' }));
+  await act(async () => {});
+  expect(document.activeElement).toBe(within(strip()).getByRole('tab', { name: 'Shop' }));
+  act(() => end({ port: web, apps }));
+  await act(async () => {});
+  const at = document.activeElement!;
+  expect(at === document.body || at.getAttribute('role') === 'tab').toBe(true);
+  expect(at.closest('[data-tile-id="t1"]')).toBeNull();
+});
+
+it('keeps the shown page when an agent makes another', async () => {
+  const { port, list } = await mount(tile('t1', [WEB_TAB]), [page('panel-9')]);
+  await list([page('panel-10'), page('panel-9')]);
+  expect(within(strip()).getByRole('tab', { selected: true }).textContent).toBe('Page panel-9');
+  expect(port!.of('open')).toHaveLength(1);
+  // It goes to another only when it is gone.
+  await list([page('panel-10')]);
+  expect(port!.last('open')).toMatchObject({ panel: 'panel-10' });
+});
+
+it('says so without web pages', async () => {
+  const memory = await mount(tile('t1', [WEB_TAB]), [page('a')], null);
+  expect(memory.port).toBeNull();
+  expect(tileOf('t1').textContent).toContain('is missing');
+});
+
+it('every shortcut of the app is one the keyboard monitor takes from a page', () => {
+  const { appShortcuts } = JSON.parse(readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8')) as { appShortcuts: [string, boolean][] };
+  const used = filesUnder(srcRoot, ['.ts', '.tsx']).flatMap((path) =>
+    [...read(path).matchAll(/useGlobalShortcut\('([^']+)', [^)]*?(shift: true)?[^)]*\)/g)].map((found) => `${found[1]} ${/shift: true/.test(found[0])}`));
+  expect([...new Set(used)].sort()).toEqual(appShortcuts.map(([key, shift]) => `${key} ${shift}`).sort());
+});
+
+it('lets no shortcut past a dialog or a question of an app URL', async () => {
+  const apps = new MemoryAppUrlPort();
+  await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [WEB_TAB])), [], new MemoryWebPagePort(), apps);
+  act(() => apps.list(HOST_A, HERE, [{ name: 'Shop', url: 'http://localhost:3000/', ports: [], allowed: true }]));
+  await act(async () => {});
+  const palette = () => {
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    return document.querySelector('.palette-backdrop');
+  };
+  await click(screen.getByRole('button', { name: 'Add app URL…' }));
+  expect(palette()).toBeNull();
+  await click(screen.getByRole('button', { name: 'Cancel' }));
+  await click(screen.getByRole('button', { name: 'Page actions' }));
+  await click(screen.getByRole('menuitem', { name: 'Remove…' }));
+  expect(palette()).toBeNull();
+  await click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(palette()).not.toBeNull();
+});

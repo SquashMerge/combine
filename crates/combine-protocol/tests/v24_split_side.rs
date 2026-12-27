@@ -69,7 +69,7 @@ fn a_new_first_that_isnt_a_boolean_is_malformed() {
 }
 
 #[test]
-fn the_split_side_takes_protocol_25() {
+fn the_split_side_is_in_this_protocol() {
     assert_eq!(PROTOCOL_VERSION, 25);
     let hello = control_frame(r#"{"type":"hello","protocol_version":25}"#);
     let welcome = control_frame(&format!(

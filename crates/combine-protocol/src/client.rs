@@ -6,12 +6,17 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use crate::app_urls::{
+    ApproveAppUrl, OpenStream, SaveAppUrls, StartForward, StopForward, StreamClosed, StreamData,
+    StreamEnd, StreamRoom, StreamsArrived,
+};
 use crate::codec::{bad_json, deserialize_present, parse};
 use crate::display::Display;
 use crate::error::DecodeError;
 use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, TermId};
 use crate::layout::LayoutOp;
 use crate::mcp::{Mcp, McpCaller};
+use crate::pages::{AllowPageChanges, ApprovePage, PageVersion, ReadPageFile, RevokePage};
 use crate::panels::{PanelError, RenderStatus};
 use crate::plugin_management::PluginManagement;
 use crate::plugins::{CreateParams, ScalarValue};
@@ -1244,6 +1249,20 @@ pub enum ClientMessage {
     PanelThreadAction(PanelThreadAction),
     SavePanelDraft(SavePanelDraft),
     ActOnItem(ActOnItem),
+    PageVersion(PageVersion),
+    ReadPageFile(ReadPageFile),
+    ApprovePage(ApprovePage),
+    AllowPageChanges(AllowPageChanges),
+    RevokePage(RevokePage),
+    SaveAppUrls(SaveAppUrls),
+    ApproveAppUrl(ApproveAppUrl),
+    StartForward(StartForward),
+    StopForward(StopForward),
+    OpenStream(OpenStream),
+    StreamRoom(StreamRoom),
+    StreamsArrived(StreamsArrived),
+    StreamEnd(StreamEnd),
+    StreamClosed(StreamClosed),
     PasteImage(PasteImage),
     RemoveTerminal(RemoveTerminal),
     EndSubscription(EndSubscription),
@@ -1256,6 +1275,8 @@ pub enum ClientMessage {
     AutomaticReply(AutomaticReply),
     #[serde(skip)]
     ImageData(ImageData),
+    #[serde(skip)]
+    StreamData(StreamData),
 }
 
 impl ClientMessage {
@@ -1310,6 +1331,21 @@ impl ClientMessage {
             Self::PanelThreadAction(_) => "panel_thread_action",
             Self::ActOnItem(_) => "act_on_item",
             Self::SavePanelDraft(_) => "save_panel_draft",
+            Self::PageVersion(_) => "page_version",
+            Self::ReadPageFile(_) => "read_page_file",
+            Self::ApprovePage(_) => "approve_page",
+            Self::AllowPageChanges(_) => "allow_page_changes",
+            Self::RevokePage(_) => "revoke_page",
+            Self::SaveAppUrls(_) => "save_app_urls",
+            Self::ApproveAppUrl(_) => "approve_app_url",
+            Self::StartForward(_) => "start_forward",
+            Self::StopForward(_) => "stop_forward",
+            Self::OpenStream(_) => "open_stream",
+            Self::StreamRoom(_) => "stream_room",
+            Self::StreamsArrived(_) => "streams_arrived",
+            Self::StreamEnd(_) => "stream_end",
+            Self::StreamClosed(_) => "stream_closed",
+            Self::StreamData(_) => "stream_data",
             Self::PasteImage(_) => "paste_image",
             Self::RemoveTerminal(_) => "remove_terminal",
             Self::EndSubscription(_) => "end_subscription",

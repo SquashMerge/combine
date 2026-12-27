@@ -595,6 +595,13 @@ describe('approval sheet', () => {
   });
 });
 
+describe('app URL dialog', () => {
+  it('ends above the lower edge of a low window, and scrolls', () => {
+    expect(declarations('.confirm-backdrop')['padding-top']).toBe('15vh');
+    expect(declarations('.app-url-dialog')).toMatchObject({ 'max-height': 'calc(85vh - 16px)', 'overflow-y': 'auto' });
+  });
+});
+
 describe('plugins screen', () => {
   it('holds one height and wraps what a host sends, so its buttons stay on screen', () => {
     expect(declarations('.plugins')).toMatchObject({

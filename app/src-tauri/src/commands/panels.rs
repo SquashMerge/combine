@@ -19,15 +19,15 @@ use combine_protocol::{
     CreateAndPlace, CreateParams, CreatedBy, EmitEvent, ErrorCode, EventPayload, ExecutionManifest,
     FileBaseResult, FollowedFile, GetExecutionManifest, GetFileBase, GetKind, GetPanel,
     GetPanelResult, GetSnippet, GitOperation, HostId, ListFiles, ListWorktrees, ManifestParam,
-    OpenFile, PageRefusalCode, PageRequestedOutcome, Panel, PanelError, PanelKind, PanelLifetime,
-    PanelPart, PanelRefresh, PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult,
-    PanelResultAppend, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType,
-    PinPanel, PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget, RecordsJson,
-    RefreshKind, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestPage,
-    RequestPanelRefresh, ResultAnnouncement, ResultChanges, ResultDescriptor, ResultJson,
-    ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, SnippetResult, SpacePlugins, StringFormat, Subject, WorktreeChosenResult,
-    WorktreeCountResult, WorktreesResult,
+    OpenFile, PageAskReason, PageRefusalCode, PageRequestedOutcome, PageSummary, Panel, PanelError,
+    PanelKind, PanelLifetime, PanelPart, PanelRefresh, PanelRefreshProvenance,
+    PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend, PanelState, PanelSummary,
+    PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
+    PluginPanel, PluginScope, PluginTarget, RecordsJson, RefreshKind, RenderStatus, Renderer,
+    ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultChanges,
+    ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing,
+    SettingsState, SkippedPanel, SkippedPlugin, SnippetResult, SpacePlugins, StringFormat, Subject,
+    WorktreeChosenResult, WorktreeCountResult, WorktreesResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -46,7 +46,7 @@ use crate::hosts::panels::{
 };
 use crate::hosts::record_bytes::{array_bytes, result_bytes, ResultBytes};
 use crate::hosts::service::HostsService;
-use crate::hosts::text::{display_text, is_blank, panel_error_text};
+use crate::hosts::text::{display_text, is_blank, panel_error_text, whole_text};
 
 /// The event the webview listens on for every panel list, fetched panel, refusal and
 /// disconnect.
@@ -340,7 +340,7 @@ impl From<PluginPanel> for IpcPluginPanel {
             selection_empty: plugin.selection_empty,
             failed_generation: plugin.failed_generation.map(DecimalU64),
             source_approval: plugin.source_approval.map(|target| *target),
-            worktree: plugin.worktree.map(String::from),
+            worktree: plugin.worktree.map(|name| *name),
             // Whole: the webview reads its topics, and the protocol checked and bounded them.
             topics: plugin.topics.map(|topics| *topics),
         }
@@ -361,6 +361,43 @@ pub struct IpcPanelSummary {
     pub plugin: Option<IpcPluginPanel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<IpcFollowedFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<IpcPageSummary>,
+}
+
+/// A web panel's page: what the tile says of it, and what the user is asked. The name of its
+/// stored data stays here: only the pages themselves need it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcPageSummary {
+    pub version: Option<String>,
+    pub hosts: Vec<String>,
+    pub files: DecimalU64,
+    pub bytes: DecimalU64,
+    pub made_here: bool,
+    pub ask: Option<PageAskReason>,
+    pub new_hosts: Vec<String>,
+    pub changed: Vec<String>,
+    pub changed_more: DecimalU64,
+    pub problem: Option<String>,
+}
+
+impl From<PageSummary> for IpcPageSummary {
+    fn from(page: PageSummary) -> Self {
+        let shown = |texts: Vec<String>| texts.iter().map(|text| whole_text(text)).collect();
+        IpcPageSummary {
+            version: page.version,
+            hosts: shown(page.hosts),
+            files: DecimalU64(page.files),
+            bytes: DecimalU64(page.bytes),
+            made_here: page.made_here,
+            ask: page.ask,
+            new_hosts: shown(page.new_hosts),
+            changed: shown(page.changed),
+            changed_more: DecimalU64(page.changed_more),
+            problem: page.problem.map(|problem| panel_error_text(&problem)),
+        }
+    }
 }
 
 /// The project file a panel shows, and why its last text is all there is to show now. The path is
@@ -398,6 +435,7 @@ impl From<PanelSummary> for IpcPanelSummary {
             lifetime: summary.lifetime,
             plugin: summary.plugin.map(Into::into),
             file: summary.file.map(|file| (*file).into()),
+            page: summary.page.map(|page| (*page).into()),
         }
     }
 }
@@ -2504,6 +2542,7 @@ mod tests {
                 lifetime: PanelLifetime::Persistent,
                 plugin: None,
                 file: None,
+                page: None,
             },
             PanelSummary {
                 id: "notes".to_string(),
@@ -2516,6 +2555,7 @@ mod tests {
                 lifetime: PanelLifetime::Scratch,
                 plugin: None,
                 file: None,
+                page: None,
             },
         ]
     }
@@ -2591,6 +2631,7 @@ mod tests {
             lifetime: PanelLifetime::Persistent,
             plugin: Some(plugin),
             file: None,
+            page: None,
         };
         let mut listing = Panels {
             request: None,
@@ -3824,6 +3865,7 @@ mod tests {
             lifetime: PanelLifetime::Scratch,
             plugin: None,
             file: None,
+            page: None,
         };
         let panels: IpcPanelList = Panels {
             request: None,
@@ -3919,6 +3961,53 @@ mod tests {
     }
 
     #[test]
+    fn a_web_panel_says_what_its_page_is_as_the_contract_does() {
+        let entry = |page: PageSummary| {
+            let summary = PanelSummary {
+                id: "board".to_string(),
+                title: Some("Board".to_string()),
+                renderer: Renderer::Web,
+                revision: 3,
+                state: PanelState::Validated,
+                error: None,
+                created_by: None,
+                lifetime: PanelLifetime::Persistent,
+                plugin: None,
+                file: None,
+                page: Some(Box::new(page)),
+            };
+            serde_json::to_value(IpcPanelSummary::from(summary)).expect("it serializes")
+        };
+        let made = PageSummary {
+            version: Some("v2".to_string()),
+            hosts: vec!["api.example.com".to_string()],
+            files: 3,
+            bytes: 2048,
+            made_here: true,
+            ask: None,
+            new_hosts: Vec::new(),
+            changed: Vec::new(),
+            changed_more: 0,
+            problem: None,
+            key: Some("secret".to_string()),
+        };
+        let asks = PageSummary {
+            hosts: vec!["*".to_string()],
+            made_here: false,
+            ask: Some(PageAskReason::Sites),
+            new_hosts: vec!["*".to_string()],
+            changed: vec!["app.js".to_string()],
+            changed_more: 4,
+            problem: Some("index.html is missing".to_string()),
+            ..made.clone()
+        };
+        assert_eq!(
+            json!([entry(made), entry(asks)]),
+            fixture("ipc-contract.json")["webPanels"]
+        );
+    }
+
+    #[test]
     fn a_file_panel_names_its_file_as_the_contract_does() {
         let entry = |path: &str, problem: Option<&str>| {
             let summary = PanelSummary {
@@ -3935,6 +4024,7 @@ mod tests {
                     path: path.to_string(),
                     problem: problem.map(str::to_string),
                 })),
+                page: None,
             };
             serde_json::to_value(IpcPanelSummary::from(summary)).expect("it serializes")
         };

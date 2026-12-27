@@ -38,6 +38,15 @@ impl HostRegistry {
         self.hosts.iter().find(|h| h.name == name)
     }
 
+    /// The name `hosts.json` gives the host with this ID.
+    pub fn name_of(&self, host_id: &HostId) -> Option<&str> {
+        let host = self
+            .hosts
+            .iter()
+            .find(|host| host.host_id.as_ref() == Some(host_id));
+        host.map(|host| host.name.as_str())
+    }
+
     pub fn set_connection(&mut self, name: &str, state: ConnectionState) {
         let state = state.for_display();
         if let Some(host) = self.host_mut(name) {

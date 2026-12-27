@@ -10,7 +10,7 @@ import {
   actionSessionOf,
   sessionKey,
 } from '../model/terminalActions';
-import { ACTIVE_TERMINAL_TAB, TRACKER_TAB } from '../model/terminalTabs';
+import { ACTIVE_TERMINAL_TAB, TRACKER_TAB, WEB_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
 import { describeConnection } from './connectionText';
@@ -28,6 +28,7 @@ export type PaletteAction =
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
   | { kind: 'show-tracker'; space: SpaceKey; tile: string }
+  | { kind: 'show-web'; space: SpaceKey; tile: string }
   | { kind: 'move-panel'; space: SpaceKey; tile: string; panel: string }
   | { kind: 'move-tile'; space: SpaceKey; tile: string }
   | { kind: 'add-panel'; space: SpaceKey; tile: string }
@@ -63,6 +64,7 @@ export interface PaletteHandlers {
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
   onShowTracker?: (space: SpaceKey, tile: string) => void;
+  onShowWeb?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
   /** Opens the move picker for one tab; `opener` says whether Enter ran the entry. */
   onMovePanel?: (space: SpaceKey, tile: string, panel: string, opener: CloseOpener) => void;
@@ -106,6 +108,8 @@ export interface PalettePanels {
   editable: boolean;
   /** Whether the app has a Tracker to put in a tile. */
   tracker?: boolean;
+  /** Whether the app can show web pages, and so has a Web tab. */
+  web?: boolean;
   /** The layout tabs not shown, in their order; offered offline and read-only too. */
   otherTabs?: readonly { id: string; label: string }[];
   /** The shown layout tab and what may be done with it; absent offline and read-only. */
@@ -197,6 +201,15 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
       label: 'Show the tracker here',
       ...described(['in ', { code: folder }]),
       action: { kind: 'show-tracker', space, tile: focusedTile },
+    });
+  }
+  if (panels.web === true && focusedTile !== null && focused?.panel !== WEB_TAB) {
+    entries.push({
+      id: `show-web:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Show the web pages here',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'show-web', space, tile: focusedTile },
     });
   }
   if (focused !== null && panels.canMove?.tab === true) {
@@ -474,6 +487,9 @@ export function runPaletteAction(
       return;
     case 'show-tracker':
       handlers.onShowTracker?.(action.space, action.tile);
+      return;
+    case 'show-web':
+      handlers.onShowWeb?.(action.space, action.tile);
       return;
     case 'move-panel':
       handlers.onMovePanel?.(action.space, action.tile, action.panel, opener);

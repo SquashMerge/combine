@@ -13,6 +13,7 @@ use combine_protocol::{
 };
 use serde::Deserialize;
 
+use super::app_urls::AppUrlTraffic;
 use super::attachments::Attachments;
 use super::outbound::{
     is_private_request, ManagementFailure, Outbound, Outgoing, Registration, RequestKind, SendError,
@@ -25,6 +26,7 @@ use super::supervisor::{SessionEnd, SessionIo, SessionPhase};
 use super::terminal_actions::TerminalActionReply;
 use super::terminals::{backend_view, space_views};
 use super::text::display_text;
+use super::web_pages::PageTraffic;
 
 /// Where a host's layout traffic goes, with the panel list that rides the layout watch and the
 /// replies to the watched space's end and remove. The methods mirror the layout and panel methods of [`HostEvents`](super::supervisor::HostEvents).
@@ -49,6 +51,9 @@ pub trait LayoutSink: Send + Sync {
     fn space_plugins(&self, _host_id: &HostId, _plugins: SpacePlugins) {}
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
+    /// What the host says of its web pages, in order. The registration's lock isn't held.
+    fn page_traffic(&self, _host_id: &HostId, _native_session: u64, _traffic: PageTraffic) {}
+    fn app_urls(&self, _host_id: &HostId, _native_session: u64, _traffic: AppUrlTraffic) {}
     fn panel_result_append(&self, _host_id: &HostId, _append: &PanelResultAppend) {}
 }
 
@@ -230,7 +235,19 @@ impl SessionPhase for LivePhase {
         let mut tracked = false;
         // And so for the questions that wait.
         let mut asked = false;
+        // Whether the pages were told that the host answers.
+        let mut answers = false;
         let native_session = registration.generation();
+        // Only while this session is the host's: a replaced one still reads what was on its way.
+        let page_traffic = |traffic| {
+            registration.notify(|| events.page_traffic(host_id, native_session, traffic));
+        };
+        let app_urls = |traffic| {
+            registration.notify(|| events.app_urls(host_id, native_session, traffic));
+        };
+        // Not under the registry's lock, which the answers to them take. The ways tell by the number
+        // that they are of a session before.
+        let streams = |traffic| events.app_urls(host_id, native_session, traffic);
         let management_reply = |reply| events.management_reply(reply);
         let plugin_reply = |reply| events.plugin_management_reply(reply);
         let panel_reply = |reply| {
@@ -364,6 +381,11 @@ impl SessionPhase for LivePhase {
                                 space_views(host_id, &list),
                                 backend_view(&list),
                             );
+                            if !answers {
+                                answers = true;
+                                page_traffic(PageTraffic::Connected);
+                                app_urls(AppUrlTraffic::Connected);
+                            }
                         }
                         DaemonMessage::Layout(reply) => {
                             if let Some(request) = reply.request {
@@ -549,6 +571,49 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::SettingSaved(saved) => {
                             panel_reply(PanelReply::SettingSaved(saved));
                         }
+                        DaemonMessage::AppUrls(list) => app_urls(AppUrlTraffic::List(list)),
+                        DaemonMessage::AppUrlsSaved(saved) => app_urls(AppUrlTraffic::Saved {
+                            request: saved.request,
+                            approved: saved.approved,
+                        }),
+                        DaemonMessage::AppUrlApproved(approved) => {
+                            app_urls(AppUrlTraffic::Approved(approved.request));
+                        }
+                        DaemonMessage::ForwardStarted(started) => {
+                            app_urls(AppUrlTraffic::ForwardStarted(started.request));
+                        }
+                        DaemonMessage::ForwardEnded(ended) => {
+                            app_urls(AppUrlTraffic::ForwardEnded(ended));
+                        }
+                        DaemonMessage::StreamData(data) => streams(AppUrlTraffic::Data(data)),
+                        DaemonMessage::StreamRoom(room) => streams(AppUrlTraffic::Room(room)),
+                        DaemonMessage::StreamsArrived(arrived) => {
+                            streams(AppUrlTraffic::Arrived(arrived.bytes));
+                        }
+                        DaemonMessage::StreamEnd(end) => {
+                            streams(AppUrlTraffic::ProgramEnded(end.stream));
+                        }
+                        DaemonMessage::StreamClosed(closed) => {
+                            streams(AppUrlTraffic::Closed(closed));
+                        }
+                        DaemonMessage::PageChanged(change) => {
+                            page_traffic(PageTraffic::Changed(change));
+                        }
+                        DaemonMessage::PageFiles(files) => {
+                            page_traffic(PageTraffic::Files(files));
+                        }
+                        DaemonMessage::PageProblem(problem) => {
+                            page_traffic(PageTraffic::Problem(problem));
+                        }
+                        DaemonMessage::PageData(data) => {
+                            page_traffic(PageTraffic::Data(data));
+                        }
+                        DaemonMessage::PageApproved(approved) => {
+                            page_traffic(PageTraffic::Decided(approved.request));
+                        }
+                        DaemonMessage::PageRevoked(revoked) => {
+                            page_traffic(PageTraffic::Decided(revoked.request));
+                        }
                         DaemonMessage::TerminalEnded(ended) => {
                             events
                                 .terminal_action_reply(host_id, TerminalActionReply::Ended(ended));
@@ -666,6 +731,16 @@ impl SessionPhase for LivePhase {
                                                 message: display_text(error.trimmed_message()),
                                             },
                                         ),
+                                    Some(RequestKind::AppUrl) => app_urls(AppUrlTraffic::Error {
+                                        request,
+                                        code: error.code,
+                                        message: display_text(error.trimmed_message()),
+                                    }),
+                                    Some(RequestKind::Page) => page_traffic(PageTraffic::Error {
+                                        request,
+                                        code: error.code,
+                                        message: display_text(error.trimmed_message()),
+                                    }),
                                     Some(RequestKind::Spawn) => events.spawn_reply(
                                         host_id,
                                         SpawnReply::Error {
@@ -711,6 +786,12 @@ impl SessionPhase for LivePhase {
                 management_reply,
                 plugin_reply,
             );
+            if answers {
+                // Also of a session that was replaced: the pages tell by its number, and must hear
+                // it when the one in its place never answers.
+                events.page_traffic(host_id, native_session, PageTraffic::Disconnected);
+                events.app_urls(host_id, native_session, AppUrlTraffic::Disconnected);
+            }
             events.spawn_reply(host_id, SpawnReply::Disconnected);
             events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);
             // The reads are over, so nothing the writer still holds will be answered. End the
@@ -3295,6 +3376,116 @@ mod tests {
         assert_eq!(recv(&received), (host_id(HOST_A), SpawnReply::Disconnected));
     }
 
+    struct PageEvents(mpsc::Sender<(u64, PageTraffic)>);
+
+    impl HostEvents for PageEvents {
+        fn connection(&self, _: &str, _: ConnectionState) {}
+        fn host_id(&self, _: &str, _: &HostId) {}
+        fn spaces(&self, _: &HostId, _: Vec<SpaceView>, _: BackendView) {}
+        fn page_traffic(&self, _: &HostId, native_session: u64, traffic: PageTraffic) {
+            self.0.send((native_session, traffic)).unwrap();
+        }
+    }
+
+    #[test]
+    fn page_traffic_goes_on_from_the_first_list_to_the_end_of_the_session() {
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(PageEvents(tx)));
+        read_client(&mut rig.daemon);
+        let changed = combine_protocol::PageChanged {
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            version: Some("v".to_string()),
+            allowed: true,
+            key: Some("k".to_string()),
+        };
+        write_daemon(&mut rig, DaemonMessage::Terminals(list()));
+        write_daemon(&mut rig, DaemonMessage::Terminals(list()));
+        write_daemon(&mut rig, DaemonMessage::PageChanged(changed.clone()));
+        let (session, first) = recv(&rx);
+        assert_eq!(first, PageTraffic::Connected);
+        assert_eq!(recv(&rx), (session, PageTraffic::Changed(changed)));
+
+        let request = rig
+            .outbound
+            .send(&host_id(HOST_A), RequestKind::Page, |request| {
+                ClientMessage::PageVersion(combine_protocol::PageVersion {
+                    request,
+                    space: "/work".to_string(),
+                    panel: "page".to_string(),
+                    version: "v".to_string(),
+                })
+            })
+            .expect("registered");
+        read_client(&mut rig.daemon);
+        let files = combine_protocol::PageFiles {
+            request,
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            version: "v".to_string(),
+            key: "k".to_string(),
+            hosts: Vec::new(),
+            files: Vec::new(),
+        };
+        let data = combine_protocol::PageData {
+            request,
+            offset: 0,
+            size: 1,
+            bytes: vec![1],
+        };
+        write_daemon(&mut rig, DaemonMessage::PageFiles(files.clone()));
+        write_daemon(&mut rig, DaemonMessage::PageData(data.clone()));
+        let problem = combine_protocol::PageProblem {
+            request,
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            version: "v".to_string(),
+            key: "k".to_string(),
+        };
+        write_daemon(&mut rig, DaemonMessage::PageProblem(problem.clone()));
+        write_daemon(
+            &mut rig,
+            error_for(request, ErrorCode::VersionChanged, "it\nchanged"),
+        );
+        assert_eq!(recv(&rx), (session, PageTraffic::Files(files)));
+        assert_eq!(recv(&rx), (session, PageTraffic::Data(data)));
+        assert_eq!(recv(&rx), (session, PageTraffic::Problem(problem)));
+        let error = PageTraffic::Error {
+            request,
+            code: ErrorCode::VersionChanged,
+            message: "it changed".to_string(),
+        };
+        assert_eq!(recv(&rx), (session, error));
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        assert_eq!(recv(&rx), (session, PageTraffic::Disconnected));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn page_traffic_of_a_replaced_session_ends_with_the_replacement() {
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(PageEvents(tx)));
+        read_client(&mut rig.daemon);
+        write_daemon(&mut rig, DaemonMessage::Terminals(list()));
+        let (session, first) = recv(&rx);
+        assert_eq!(first, PageTraffic::Connected);
+        // The next session took the host over and hasn't said anything yet.
+        let (next, _queue) = mpsc::channel();
+        let replacement = rig.outbound.register(&host_id(HOST_A), next);
+        let revoked = combine_protocol::PageChanged {
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            version: Some("v".to_string()),
+            allowed: false,
+            key: None,
+        };
+        write_daemon(&mut rig, DaemonMessage::PageChanged(revoked));
+        end_session(rig);
+        assert_eq!(recv(&rx), (session, PageTraffic::Disconnected));
+        assert!(rx.try_recv().is_err());
+        drop(replacement);
+    }
+
     fn panel_content(request: RequestId) -> Panel {
         Panel {
             request,
@@ -3335,6 +3526,7 @@ mod tests {
                 lifetime: PanelLifetime::Scratch,
                 plugin: None,
                 file: None,
+                page: None,
             }],
             closed: Vec::new(),
             skipped: Vec::new(),

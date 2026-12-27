@@ -502,7 +502,15 @@ fn kind_batches_release_their_slots_and_keep_materialized_replies_behind_a_block
             })
         };
         let mut paused = PausedClient::watching(&world);
-        while !matches!(paused.recv(), DaemonMessage::SpacePlugins(_)) {}
+        // Everything the watch brings, so that the next bytes are the pull's.
+        let (mut plugins, mut app_urls) = (false, false);
+        while !(plugins && app_urls) {
+            match paused.recv() {
+                DaemonMessage::SpacePlugins(_) => plugins = true,
+                DaemonMessage::AppUrls(_) => app_urls = true,
+                _ => {}
+            }
+        }
         let stats = world.rig.server.stats();
         let connections = stats.connections();
         paused.send(&[paused.pull(10, id)]);

@@ -25,6 +25,7 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine plugin setup <github|jira|linear> [--config <daemon.json>] [--show-files]
        combine trust list [--project <path>] [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
+       combine trust revoke <panel> [--project <path>] [--config <path>]
        combine --version";
 
 /// What the command line asks for.
@@ -397,12 +398,14 @@ fn parse_trust(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, S
     let Some(action) = args.next() else {
         return Err("trust needs list or approve <manifest hash>".to_string());
     };
+    let revokes = action == "revoke";
     let takes_hash = match action.to_str() {
-        Some("list") => false,
+        Some("list" | "revoke") => false,
         Some("approve") => true,
         _ => return Err(format!("unknown trust action {}", action.to_string_lossy())),
     };
     let mut hash: Option<String> = None;
+    let mut panel: Option<String> = None;
     let mut project = None;
     let mut socket = None;
     let mut config = None;
@@ -421,6 +424,9 @@ fn parse_trust(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, S
                 Some(value) => *slot = Some(PathBuf::from(value)),
                 None => return Err(format!("{name} needs a value")),
             }
+        } else if revokes && panel.is_none() && !arg.to_string_lossy().starts_with("--") {
+            let text = arg.to_str().filter(|text| !text.is_empty());
+            panel = Some(text.ok_or("a panel ID is text")?.to_owned());
         } else if takes_hash && hash.is_none() && !arg.to_string_lossy().starts_with("--") {
             let text = arg.to_string_lossy().into_owned();
             if !trust::valid_hash(&text) {
@@ -432,6 +438,12 @@ fn parse_trust(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, S
         }
     }
     let action = match (takes_hash, hash) {
+        _ if revokes => {
+            if socket.is_some() {
+                return Err("trust revoke takes no --socket".to_string());
+            }
+            TrustAction::Revoke(panel.ok_or("trust revoke needs the ID of a web page's panel")?)
+        }
         (false, _) => TrustAction::List,
         (true, Some(hash)) => TrustAction::Approve(hash),
         (true, None) => return Err("trust needs list or approve <manifest hash>".to_string()),
@@ -877,8 +889,24 @@ mod tests {
                 Err("trust needs list or approve <manifest hash>".into()),
             ),
             (
+                vec!["trust", "drop"],
+                Err("unknown trust action drop".into()),
+            ),
+            (
                 vec!["trust", "revoke"],
-                Err("unknown trust action revoke".into()),
+                Err("trust revoke needs the ID of a web page's panel".into()),
+            ),
+            (
+                vec!["trust", "revoke", "map", "--project", "/p"],
+                trust_invocation(TrustAction::Revoke("map".into()), Some("/p"), None, None),
+            ),
+            (
+                vec!["trust", "revoke", "map", "docs"],
+                Err("unexpected argument docs".into()),
+            ),
+            (
+                vec!["trust", "revoke", "map", "--socket", "/s"],
+                Err("trust revoke takes no --socket".into()),
             ),
             (
                 vec!["trust", "approve"],
@@ -957,11 +985,12 @@ mod tests {
             "combine plugin setup <github|jira|linear> [--config <daemon.json>] [--show-files]",
             "combine trust list [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
+            "combine trust revoke <panel> [--project <path>] [--config <path>]",
             "combine --version",
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 16);
+        assert_eq!(USAGE.lines().count(), 17);
     }
 
     #[test]

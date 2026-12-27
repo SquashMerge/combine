@@ -580,6 +580,14 @@ describe('TileTree authored refresh', () => {
 });
 
 describe('TileTree panel tabs', () => {
+  it('says that a web page can not be shown yet, and asks for none', () => {
+    const { port } = mount(['map'], view([{ ...summary('map', 'Map', 'validated'), renderer: 'web' }]));
+    expect(tab('map').textContent).toContain('Map');
+    expect(body().textContent).toBe("This window can't show web pages.");
+    expect(section()).toBeNull();
+    expect(port.sends).toEqual([]);
+  });
+
   it('tabs_show_titles', () => {
     mount(['a', 'b'], view([summary('a', 'Alpha doc'), summary('b', 'Beta')]));
     expect(tab('a').textContent).toBe('Alpha doc');

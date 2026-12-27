@@ -16,6 +16,7 @@ use crate::adapters::fs::file_store::{FsFileStore, FsHostDirectories};
 use crate::adapters::fs::git_probe::FsGitProbe;
 use crate::adapters::fs::host_id;
 use crate::adapters::fs::host_trust::FsHostTrust;
+use crate::adapters::fs::page_files::FsPageFiles;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::project_files::FsProjectFiles;
 use crate::adapters::fs::scratch_store::FsScratchStore;
@@ -23,6 +24,7 @@ use crate::adapters::fs::thread_store::FsThreadStore;
 use crate::adapters::fs::tracker_store::FsTrackerStore;
 use crate::adapters::git::{GitConfig, GitLocalChanges};
 use crate::adapters::loader::{DiagramLimits, LoaderLimits};
+use crate::adapters::loopback::HostLoopback;
 use crate::core::{
     Core, CoreConfig, Driver, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
     TerminalList,
@@ -266,6 +268,8 @@ pub fn server_parts_with_panels(
         wall_clock: panels.wall_clock,
         scratch: panels.scratch,
         project_files: Arc::new(project_files),
+        page_files: Arc::new(FsPageFiles),
+        loopback: Arc::new(HostLoopback),
         panel_timing: panels.timing,
         panel_calls: None,
         caller_identity: None,

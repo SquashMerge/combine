@@ -4,6 +4,11 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Deserializer};
 
+use crate::app_urls::{
+    AppUrlApproved, AppUrls, AppUrlsSaved, ApproveAppUrl, ForwardEnded, ForwardStarted, OpenStream,
+    SaveAppUrls, StartForward, StopForward, StreamClosed, StreamData, StreamEnd, StreamOpened,
+    StreamRoom, StreamsArrived, STREAM_CHUNK,
+};
 use crate::client::{
     validate_selection_key, Ack, ApprovePanel, Attach, AutomaticReply, ChooseWorktree,
     ClientMessage, ClosePanel, CountWorktree, CreateAndPlace, Detach, EmitEvent, EndSubscription,
@@ -25,10 +30,14 @@ use crate::daemon::{
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
     split_frame, KIND_AUTOMATIC_REPLY, KIND_CONTROL, KIND_DATA, KIND_IMAGE_DATA, KIND_INPUT,
-    MAX_ERROR_DETAIL, MAX_FRAME_LEN,
+    KIND_PAGE_DATA, KIND_STREAM_DATA, MAX_ERROR_DETAIL, MAX_FRAME_LEN,
 };
 use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Seq};
 use crate::mcp::Mcp;
+use crate::pages::{
+    AllowPageChanges, ApprovePage, PageApproved, PageChanged, PageData, PageFiles, PageProblem,
+    PageRevoked, PageVersion, ReadPageFile, RevokePage,
+};
 use crate::plugin_management::{PluginManagement, PluginManagementResult};
 use crate::plugins::SpacePlugins;
 use crate::results::LATER_PAGES_MAX;
@@ -214,6 +223,23 @@ fn be_u64(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(word)
 }
 
+fn stream_data(payload: &[u8]) -> Result<StreamData, DecodeError> {
+    short(KIND_STREAM_DATA, 8, payload)?;
+    let (stream, bytes) = payload.split_at(8);
+    if bytes.len() > STREAM_CHUNK {
+        // The kind counts too.
+        let of = |bytes: usize| u32::try_from(9 + bytes).unwrap_or(u32::MAX);
+        return Err(DecodeError::FrameTooLarge {
+            length: of(bytes.len()),
+            max: of(STREAM_CHUNK),
+        });
+    }
+    Ok(StreamData {
+        stream: be_u64(stream),
+        bytes: bytes.to_vec(),
+    })
+}
+
 fn binary(kind: u8, header: &[u64], bytes: &[u8]) -> (u8, Vec<u8>) {
     let mut payload = Vec::with_capacity(header.len() * 8 + bytes.len());
     for word in header {
@@ -295,6 +321,22 @@ impl sealed::Sealed for ClientMessage {
                     }
                     "act_on_item" => Self::ActOnItem(parse::<ActOnItem>(text)?),
                     "save_panel_draft" => Self::SavePanelDraft(parse::<SavePanelDraft>(text)?),
+                    "page_version" => Self::PageVersion(parse::<PageVersion>(text)?),
+                    "read_page_file" => Self::ReadPageFile(parse::<ReadPageFile>(text)?),
+                    "approve_page" => Self::ApprovePage(parse::<ApprovePage>(text)?),
+                    "allow_page_changes" => {
+                        Self::AllowPageChanges(parse::<AllowPageChanges>(text)?)
+                    }
+                    "revoke_page" => Self::RevokePage(parse::<RevokePage>(text)?),
+                    "save_app_urls" => Self::SaveAppUrls(parse::<SaveAppUrls>(text)?),
+                    "approve_app_url" => Self::ApproveAppUrl(parse::<ApproveAppUrl>(text)?),
+                    "start_forward" => Self::StartForward(parse::<StartForward>(text)?),
+                    "stop_forward" => Self::StopForward(parse::<StopForward>(text)?),
+                    "open_stream" => Self::OpenStream(parse::<OpenStream>(text)?),
+                    "stream_room" => Self::StreamRoom(parse::<StreamRoom>(text)?),
+                    "streams_arrived" => Self::StreamsArrived(parse::<StreamsArrived>(text)?),
+                    "stream_end" => Self::StreamEnd(parse::<StreamEnd>(text)?),
+                    "stream_closed" => Self::StreamClosed(parse::<StreamClosed>(text)?),
                     "paste_image" => Self::PasteImage(parse::<PasteImage>(text)?),
                     "remove_terminal" => Self::RemoveTerminal(parse::<RemoveTerminal>(text)?),
                     "end_subscription" => Self::EndSubscription(parse::<EndSubscription>(text)?),
@@ -326,12 +368,14 @@ impl sealed::Sealed for ClientMessage {
                     bytes: payload[8..].to_vec(),
                 }))
             }
+            KIND_STREAM_DATA => stream_data(payload).map(Self::StreamData),
             kind => Err(DecodeError::UnknownKind { kind }),
         }
     }
 
     fn to_frame(&self) -> Result<(u8, Vec<u8>), EncodeError> {
         match self {
+            Self::StreamData(m) => Ok(binary(KIND_STREAM_DATA, &[m.stream], &m.bytes)),
             Self::ImageData(m) => Ok(binary(KIND_IMAGE_DATA, &[m.request.0], &m.bytes)),
             Self::Input(m) => Ok(binary(KIND_INPUT, &[m.attachment.0], &m.bytes)),
             Self::AutomaticReply(m) => Ok(binary(
@@ -432,6 +476,21 @@ impl sealed::Sealed for DaemonMessage {
                     "tracker" => Self::Tracker(parse::<Tracker>(text)?),
                     "questions" => Self::Questions(parse::<Questions>(text)?),
                     "item_set" => Self::ItemSet(parse::<ItemSet>(text)?),
+                    "page_files" => Self::PageFiles(parse::<PageFiles>(text)?),
+                    "page_problem" => Self::PageProblem(parse::<PageProblem>(text)?),
+                    "page_approved" => Self::PageApproved(parse::<PageApproved>(text)?),
+                    "page_revoked" => Self::PageRevoked(parse::<PageRevoked>(text)?),
+                    "page_changed" => Self::PageChanged(parse::<PageChanged>(text)?),
+                    "app_urls" => Self::AppUrls(parse::<AppUrls>(text)?),
+                    "app_urls_saved" => Self::AppUrlsSaved(parse::<AppUrlsSaved>(text)?),
+                    "app_url_approved" => Self::AppUrlApproved(parse::<AppUrlApproved>(text)?),
+                    "forward_started" => Self::ForwardStarted(parse::<ForwardStarted>(text)?),
+                    "forward_ended" => Self::ForwardEnded(parse::<ForwardEnded>(text)?),
+                    "stream_opened" => Self::StreamOpened(parse::<StreamOpened>(text)?),
+                    "stream_room" => Self::StreamRoom(parse::<StreamRoom>(text)?),
+                    "streams_arrived" => Self::StreamsArrived(parse::<StreamsArrived>(text)?),
+                    "stream_end" => Self::StreamEnd(parse::<StreamEnd>(text)?),
+                    "stream_closed" => Self::StreamClosed(parse::<StreamClosed>(text)?),
                     "image_pasted" => Self::ImagePasted(parse::<ImagePasted>(text)?),
                     "terminal_removed" => Self::TerminalRemoved(parse::<TerminalRemoved>(text)?),
                     "subscription_ended" => {
@@ -459,6 +518,16 @@ impl sealed::Sealed for DaemonMessage {
                     bytes: payload[24..].to_vec(),
                 }))
             }
+            KIND_PAGE_DATA => {
+                short(kind, 24, payload)?;
+                Ok(Self::PageData(PageData {
+                    request: RequestId(be_u64(payload)),
+                    offset: be_u64(&payload[8..]),
+                    size: be_u64(&payload[16..]),
+                    bytes: payload[24..].to_vec(),
+                }))
+            }
+            KIND_STREAM_DATA => stream_data(payload).map(Self::StreamData),
             kind => Err(DecodeError::UnknownKind { kind }),
         }
     }
@@ -469,6 +538,14 @@ impl sealed::Sealed for DaemonMessage {
                 return Ok(binary(
                     KIND_DATA,
                     &[m.cursor.attachment.0, m.cursor.epoch.0, m.cursor.seq.0],
+                    &m.bytes,
+                ));
+            }
+            Self::StreamData(m) => return Ok(binary(KIND_STREAM_DATA, &[m.stream], &m.bytes)),
+            Self::PageData(m) => {
+                return Ok(binary(
+                    KIND_PAGE_DATA,
+                    &[m.request.0, m.offset, m.size],
                     &m.bytes,
                 ));
             }

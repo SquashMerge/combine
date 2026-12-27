@@ -1,8 +1,8 @@
 //! `panel.json`, `scratch.json` and the encoded size of a `panel` reply.
 
 use combine_protocol::{
-    CreatedBy, DaemonMessage, Panel, PanelError, PanelState, Renderer, RequestId, ResultDescriptor,
-    ResultJson, WireMessage, MAX_FRAME_LEN,
+    CreatedBy, DaemonMessage, PageHosts, Panel, PanelError, PanelState, Renderer, RequestId,
+    ResultDescriptor, ResultJson, WireMessage, MAX_FRAME_LEN,
 };
 use combined::core::{
     content_file, encode_scratch_meta, encode_view_panel, followed_path, panel_file_bound,
@@ -89,7 +89,7 @@ fn a_records_panels_reply_is_measured_with_its_descriptor_and_raw_result() {
 
 #[test]
 fn the_records_file_is_records_json_and_the_renderer_parses() {
-    assert_eq!(content_file(Renderer::Records), RECORDS_FILE);
+    assert_eq!(content_file(Renderer::Records), Some(RECORDS_FILE));
     assert_eq!(RECORDS_FILE, "records.json");
     assert_eq!(panel_file_bound(RECORDS_FILE), 1_048_576);
     assert_eq!(
@@ -168,6 +168,46 @@ fn a_file_goes_only_with_the_markdown_renderer() {
         "file: the path leads outside the project"
     );
     assert!(refused(r#"{"version":1,"renderer":"markdown","file":7}"#).contains("must be a string"));
+}
+
+#[test]
+fn a_web_panel_names_its_sites() {
+    let hosts = |json: &str| parse(json).map(|file| file.body);
+    let none = Ok(PanelBody::Web(PageHosts::default()));
+    assert_eq!(hosts(r#"{"version":1,"renderer":"web"}"#), none);
+    assert_eq!(hosts(r#"{"version":1,"renderer":"web","hosts":[]}"#), none);
+    assert_eq!(
+        hosts(r#"{"version":1,"renderer":"web","hosts":["*"]}"#),
+        Ok(PanelBody::Web(PageHosts::Any))
+    );
+    let names = r#"{"version":1,"renderer":"web","hosts":["b.example","a.example"]}"#;
+    let two = PageHosts::parse(&["a.example", "b.example"]).unwrap();
+    assert_eq!(hosts(names), Ok(PanelBody::Web(two)));
+    let file = parse(names).unwrap();
+    assert_eq!(parse_view_panel("p", &encode_view_panel(&file)), Ok(file));
+
+    let refused = |json: &str| parse(json).unwrap_err().reason();
+    for bad in [
+        r#""a.example""#,
+        "[7]",
+        r#"["localhost"]"#,
+        r#"["*","a.example"]"#,
+        r#"["127.0.0.1"]"#,
+    ] {
+        let why = refused(&format!(
+            r#"{{"version":1,"renderer":"web","hosts":{bad}}}"#
+        ));
+        assert!(why.starts_with("hosts"), "{bad}: {why}");
+    }
+    let elsewhere = refused(r#"{"version":1,"renderer":"markdown","hosts":[]}"#);
+    assert!(
+        elsewhere.contains("goes only with a web panel"),
+        "{elsewhere}"
+    );
+    assert_eq!(
+        refused(r#"{"version":1,"renderer":"web","file":"a.md"}"#),
+        "only a markdown panel can name a file"
+    );
 }
 
 #[test]
@@ -262,7 +302,7 @@ fn view_panel_parse_checks_run_in_order_with_their_texts() {
         parse(r#"{"version":1,"renderer":"nope"}"#)
             .unwrap_err()
             .to_string(),
-        "renderer must be \"mermaid\", \"markdown\" or \"records\""
+        "renderer must be \"mermaid\", \"markdown\", \"records\" or \"web\""
     );
     assert_eq!(
         parse(r#"{"version":1,"renderer":"markdown","title":""}"#)
@@ -344,8 +384,8 @@ fn scratch_meta_round_trips_and_refuses_with_its_reasons() {
 
 #[test]
 fn files_and_bounds() {
-    assert_eq!(content_file(Renderer::Mermaid), "diagram.mmd");
-    assert_eq!(content_file(Renderer::Markdown), "content.md");
+    assert_eq!(content_file(Renderer::Mermaid), Some("diagram.mmd"));
+    assert_eq!(content_file(Renderer::Markdown), Some("content.md"));
     assert_eq!(panel_file_bound("panel.json"), 8_192);
     assert_eq!(panel_file_bound("scratch.json"), 8_192);
     assert_eq!(panel_file_bound("content.md"), 1_048_576);

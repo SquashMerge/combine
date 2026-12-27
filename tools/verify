@@ -38,6 +38,11 @@ fi
 
 step() { printf '\n== %s\n' "$*"; }
 
+# Tests that can't run here add a line to this file, and this script ends with them.
+COMBINE_VERIFY_NOT_RUN=$(mktemp "${TMPDIR:-/tmp}/combine-not-run.XXXXXX")
+export COMBINE_VERIFY_NOT_RUN
+trap 'rm -f "$COMBINE_VERIFY_NOT_RUN"' EXIT
+
 rustc --version
 step "rust: format"
 cargo fmt --all --check
@@ -83,7 +88,7 @@ elif command -v trellis >/dev/null 2>&1; then
   # no layer) is for the review AGENTS.md asks of new unknowns; it decides nothing.
   report="${TMPDIR:-/tmp}/combine-trellis-$$.json"
   status=0
-  trellis rules check --format json >"$report" || status=$?
+  python3 -I -B tools/trellis-check/rules_check.py >"$report" || status=$?
   if [ -s "$report" ]; then
     python3 -I -B tools/trellis-check/summary.py "$report" || :
   fi
@@ -133,4 +138,12 @@ if [ -f app/web/package-lock.json ]; then
   npm run --prefix app/web check -- --maxWorkers=50%
 fi
 
-printf '\nverify: all checks passed\n'
+if [ -s "$COMBINE_VERIFY_NOT_RUN" ]; then
+  # tools/ci_verify.sh looks for these lines and then records no pass.
+  printf '\n****************************************************************\n'
+  sort -u "$COMBINE_VERIFY_NOT_RUN" | sed 's/^/verify: NOT RUN: /'
+  printf 'verify: what ran passed; run the rest where it can run before you merge\n'
+  printf '****************************************************************\n'
+else
+  printf '\nverify: all checks passed\n'
+fi

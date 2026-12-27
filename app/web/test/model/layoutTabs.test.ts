@@ -140,6 +140,7 @@ describe('tab names and what closing loses', () => {
   });
 
   it('the tracker tab is no terminal', () => {
+    expect(closingLoses(['.web', '.tracker', 'a'])).toEqual({ panels: 1, terminals: 0 });
     expect(closingLoses(['.tracker'])).toEqual({ panels: 0, terminals: 0 });
     expect(closingLoses(['.tracker', '.active-terminal', 'a'])).toEqual({ panels: 1, terminals: 0 });
     const tabs = [tab('main', tile('t1', ['.tracker'])), tab('two', tile('t2', ['.tracker'])), tab('three', tile('t3'))];

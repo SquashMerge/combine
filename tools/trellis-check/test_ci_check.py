@@ -1,5 +1,5 @@
-"""Tests for tools/trellis-check: which trellis failures CI retries, how often, and the summary
-of a report (summary.py).
+"""Tests for tools/trellis-check: which trellis failures CI retries, how often, the summary
+of a report (summary.py), and the check in parts (rules_check.py).
 
     python3 -I -B tools/trellis-check/test_ci_check.py
 
@@ -255,6 +255,145 @@ class RetryLoop(unittest.TestCase):
 
     def test_a_retry_after_a_non_retryable_answer_never_happens(self):
         self.check([NOT_READY, DEVIATION, SUCCESS], 1, 2)
+
+
+PARTS_TRELLIS = """#!{python}
+import json, os, sys
+asked = sys.argv[5:]
+with open(os.environ["STUB"] + "/asked", "a") as log:
+    log.write(" ".join(asked) + "\\n")
+answers = json.load(open(os.environ["STUB"] + "/answers"))
+report, error, status = answers[asked[1] if asked else ""]
+sys.stdout.write(json.dumps(report) if report else "")
+sys.stderr.write(error)
+sys.stdout.flush()
+if status < 0:
+    os.kill(os.getpid(), -status)
+sys.exit(status)
+"""
+
+
+def part(conforms: int, deviates: int = 0, unassigned: tuple = ()) -> dict:
+    counts = {"conforms": conforms, "deviates": deviates, "excepted": 0, "unknown": 1}
+    return {
+        "catchingUp": False,
+        "payload": {
+            "counts": counts,
+            "testCounts": {"conforms": 1, "deviates": 0, "excepted": 0, "unknown": 0},
+            "indexGeneration": "gen",
+            "indexRevision": 7,
+            "instances": [{"status": "conforms"}] + [{"status": "deviates", "rule": "core"}] * deviates,
+            "testOnly": [],
+            "unassigned": [{"kind": "file", "path": path} for path in unassigned],
+            "unassignedFileCount": len(unassigned),
+        },
+    }
+
+
+class Parts(unittest.TestCase):
+    """rules_check.py when the whole answer is too large."""
+
+    LARGE = (None, "Error: response_too_large\n", 1)
+
+    def check(self, answers: dict, untracked: tuple = (), cwd: str = "") -> tuple[subprocess.CompletedProcess, list[str]]:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("a/x.rs", "b/one/y.rs", "b/two/z.rs", "b/lib.rs", "Cargo.toml"):
+                (root / "repo" / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / "repo" / name).write_text("")
+            for command in (["init", "-q"], ["add", "."]):
+                subprocess.run(["git", *command], cwd=root / "repo", check=True)
+            (root / "repo" / ".git" / "info" / "exclude").write_text("late/\n")
+            (root / "repo" / "a" / ".gitignore").write_text("out/\n")
+            for name in untracked:
+                (root / "repo" / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / "repo" / name).write_text("")
+            (root / "bin").mkdir()
+            stub = root / "bin" / "trellis"
+            stub.write_text(PARTS_TRELLIS.replace("{python}", sys.executable))
+            stub.chmod(0o755)
+            (root / "answers").write_text(json.dumps(answers))
+            env = {**os.environ, "STUB": temp, "PATH": f"{root / 'bin'}:{os.environ['PATH']}"}
+            done = subprocess.run(
+                [sys.executable, "-I", "-B", str(HERE / "rules_check.py")],
+                cwd=root / "repo" / cwd, env=env, capture_output=True, text=True,
+            )
+            return done, (root / "asked").read_text().splitlines()
+
+    def test_a_whole_answer_is_passed_on(self):
+        for answer in ((part(3), "", 0), (part(3, 1), "Error: deviations\n", 1), (None, "Error: x\n", 1)):
+            done, asked = self.check({"": answer})
+            self.assertEqual((done.returncode, done.stderr, asked), (answer[2], answer[1], [""]))
+            self.assertEqual(done.stdout, json.dumps(answer[0]) if answer[0] else "")
+
+    def test_every_file_is_in_one_part_and_the_parts_are_one_report(self):
+        done, asked = self.check({
+            "": self.LARGE,
+            "Cargo.toml": (part(0), "", 0),
+            "a/**": (part(2, unassigned=("a/x.rs",)), "", 0),
+            "b/**": self.LARGE,
+            "b/lib.rs": (part(3, unassigned=("a/x.rs", "b/lib.rs")), "", 0),
+            "b/one/**": (part(4), "", 0),
+            "b/two/**": (part(5), "", 0),
+        })
+        self.assertEqual(done.returncode, 0, done.stderr)
+        pinned = " --pin gen:7"
+        self.assertEqual(asked, [
+            "", "--path Cargo.toml", "--path a/**" + pinned, "--path b/**" + pinned,
+            "--path b/lib.rs" + pinned, "--path b/one/**" + pinned, "--path b/two/**" + pinned,
+        ])
+        self.assertEqual(summary.summarize(json.loads(done.stdout)), [
+            "trellis: production: 14 conform, 0 deviate, 0 excepted, 5 unknown",
+            "trellis: test only: 5 conform, 0 deviate, 0 excepted, 0 unknown",
+            "trellis: 2 unassigned files, 0 unassigned external packages",
+            "  a/x.rs",
+            "  b/lib.rs",
+        ])
+
+    def test_a_deviation_in_one_part_fails(self):
+        done, asked = self.check({
+            "": self.LARGE,
+            "Cargo.toml": (part(0), "", 0),
+            "a/**": (part(2, 1), "Error: architecture deviations\n", 1),
+            "b/**": (part(9), "", 0),
+        })
+        self.assertEqual((done.returncode, len(asked)), (1, 4))
+        payload = json.loads(done.stdout)["payload"]
+        self.assertEqual(payload["counts"]["deviates"], 1)
+        self.assertEqual(payload["deviating"], [{"status": "deviates", "rule": "core"}])
+
+    def test_a_part_that_a_signal_ended_after_its_report_fails(self):
+        done, _ = self.check({
+            "": self.LARGE,
+            "Cargo.toml": (part(0), "", 0),
+            "a/**": (part(2), "", -15),
+            "b/**": (part(9), "", 0),
+        })
+        self.assertEqual(done.returncode, 143)
+
+    def test_all_that_is_on_disk_is_asked_for_from_any_folder(self):
+        answers = {"": self.LARGE, **{name: (part(1), "", 0) for name in ("Cargo.toml", "a/**", "b/**")}}
+        new = {"new/**": (part(1, 1), "Error: architecture deviations\n", 1), "new.rs": (part(1), "", 0), "late/**": (part(1), "", 0),
+               ".hidden/**": (part(1), "", 0)}
+        done, asked = self.check(answers | new, untracked=("new/deep/x.rs", "new.rs", "a/out/x.rs", "late/x.rs", ".hidden/x.rs"),
+                                 cwd="b/one")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual([each.split()[1] for each in asked[1:]], [".hidden/**", "Cargo.toml", "a/**", "b/**", "late/**", "new.rs", "new/**"])
+
+    def test_only_the_exact_answer_leads_to_parts(self):
+        for error, status in (("Error: response_too_large_x\n", 1), ("Error: response_too_large\n", 2)):
+            done, asked = self.check({"": (None, error, status)})
+            self.assertEqual((done.returncode, asked), (status, [""]))
+
+    def test_an_error_of_a_part_is_the_answer_and_can_be_retried(self):
+        error = "Error: deadline_exceeded\n"
+        done, _ = self.check({"": self.LARGE, "Cargo.toml": (part(0), "", 0), "a/**": (None, error, 1)})
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (1, "", error))
+        self.assertEqual(classify.classify(1, b"", done.stderr.encode())[0], "deadline_exceeded")
+
+    def test_a_single_file_that_is_too_large_fails(self):
+        done, _ = self.check({"": self.LARGE, "Cargo.toml": self.LARGE})
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
 
 
 class Classify(unittest.TestCase):

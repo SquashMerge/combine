@@ -50,7 +50,7 @@ use crate::model::{
     PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
 };
 use crate::ports::{
-    HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError, ViewCheck,
+    HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError, ViewCheck,
 };
 
 /// How often the file and the store are read again even when the watch reported nothing, and a
@@ -327,14 +327,33 @@ impl HostTrust for FsHostTrust {
     fn record_all(&self, approvals: Vec<ManifestApproval>) -> Result<(), TrustWriteError> {
         let result = self.inner.write_with(|file| {
             let add = |file: TrustFile, approval| file.with_approval(approval);
-            approvals.into_iter().fold(file.clone(), add)
+            Some(approvals.into_iter().fold(file.clone(), add))
         });
         self.reread();
         result
     }
 
     fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
-        let result = self.inner.write_with(|file| file.with_value(approval));
+        let result = self
+            .inner
+            .write_with(|file| Some(file.with_value(approval)));
+        self.reread();
+        result
+    }
+
+    fn forget_value(&self, approval: &ValueApproval) -> Result<(), TrustWriteError> {
+        let ValueApproval {
+            space, key, value, ..
+        } = approval;
+        let result = self
+            .inner
+            .write_with(|file| Some(file.without_value(space, key, value)));
+        self.reread();
+        result
+    }
+
+    fn write_page(&self, write: PageWrite) -> Result<(), TrustWriteError> {
+        let result = self.inner.write_with(|file| write.apply(file));
         self.reread();
         result
     }
@@ -582,10 +601,11 @@ impl Inner {
         verdicts
     }
 
-    /// Writes the file `edit` makes of the current one, under the file's lock.
+    /// Writes the file `edit` makes of the current one, under the file's lock; an edit that
+    /// makes none finds the file changed.
     fn write_with(
         &self,
-        edit: impl FnOnce(&TrustFile) -> TrustFile,
+        edit: impl FnOnce(&TrustFile) -> Option<TrustFile>,
     ) -> Result<(), TrustWriteError> {
         let io_error = |error: io::Error| TrustWriteError::Io(format!("{:?}", error.kind()));
         fs::DirBuilder::new()
@@ -609,7 +629,7 @@ impl Inner {
             Found::Unreadable(detail) => return Err(TrustWriteError::Io(detail.clone())),
             Found::Bytes(bytes) => parse_trust_file(bytes).map_err(TrustWriteError::Invalid)?,
         };
-        let next = edit(&current);
+        let next = edit(&current).ok_or(TrustWriteError::Changed)?;
         let encoded = next.encode();
         if encoded == current.encode() {
             return Ok(());

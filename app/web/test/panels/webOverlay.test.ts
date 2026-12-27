@@ -1,0 +1,168 @@
+/** What lies over a web page's tile (#458): while anything does, the page is below, seen through a hole. */
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { OVERLAYS, canvasClip } from '../../src/panels/webCover';
+import { WebPages } from '../../src/panels/webPages';
+import { cssFiles, filesUnder, parseRules, read, srcRoot } from '../support/css';
+import { HOST_A } from '../support/snapshots';
+import { MemoryWebPagePort } from '../support/memoryWebPagePort';
+
+const PAGE = { hostId: HOST_A, space: '/work', panel: 'a' };
+let port: MemoryWebPagePort;
+let pages: WebPages;
+let hole: HTMLElement;
+
+function box(left: number, top: number, width: number, height: number, attributes: Record<string, string> = {}): HTMLElement {
+  const node = document.createElement('div');
+  node.getBoundingClientRect = () => new DOMRect(left, top, width, height);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  return node;
+}
+const settle = async (): Promise<void> => { for (let i = 0; i < 4; i += 1) await Promise.resolve(); };
+const under = (): unknown => {
+  const last = port.last('place');
+  return last !== undefined && 'place' in last ? last.place.under : undefined;
+};
+
+beforeEach(async () => {
+  port = new MemoryWebPagePort();
+  pages = new WebPages(port);
+  await settle();
+  hole = box(100, 100, 200, 200);
+  document.body.append(hole);
+  pages.attach(PAGE, { hole, onPress: () => undefined, onLeave: () => undefined });
+  port.say('a', { type: 'loaded', version: 'v1' });
+});
+
+afterEach(() => {
+  pages.dispose();
+  document.body.replaceChildren();
+});
+
+it('comes back only after the last of two overlays', async () => {
+  expect(under()).toBe(false);
+  const [menu, dialog] = [box(150, 150, 50, 50, { role: 'menu' }), box(0, 0, 400, 400, { role: 'dialog' })];
+  document.body.append(menu);
+  await settle();
+  expect(under()).toBe(true);
+  document.body.append(dialog);
+  await settle();
+  menu.remove();
+  await settle();
+  expect(under()).toBe(true);
+  dialog.remove();
+  await settle();
+  expect(under()).toBe(false);
+});
+
+it('follows an overlay that moves, and is not asked by a terminal that draws', async () => {
+  const tooltip = box(300, 100, 50, 50, { role: 'menu' });
+  const terminal = box(0, 0, 90, 90, { class: 'terminal-view' });
+  document.body.append(tooltip, terminal);
+  await settle();
+  expect(under()).toBe(false);
+  let asked = 0;
+  hole.getBoundingClientRect = () => { asked += 1; return new DOMRect(100, 100, 200, 200); };
+  terminal.append(document.createElement('div'));
+  terminal.style.top = '1px';
+  await settle();
+  expect(asked).toBe(0);
+  tooltip.getBoundingClientRect = () => new DOMRect(200, 100, 50, 50);
+  tooltip.style.left = '200px';
+  await settle();
+  expect(under()).toBe(true);
+});
+
+it('goes below for one that is moved by its class alone', async () => {
+  const menu = box(300, 100, 50, 50, { role: 'menu' });
+  document.body.append(menu);
+  await settle();
+  expect(under()).toBe(false);
+  menu.getBoundingClientRect = () => new DOMRect(200, 100, 50, 50);
+  menu.className = 'moved';
+  await settle();
+  expect(under()).toBe(true);
+});
+
+it('watches the document only while a page may be seen', async () => {
+  const [watch, stop] = [vi.spyOn(MutationObserver.prototype, 'observe'), vi.spyOn(MutationObserver.prototype, 'disconnect')];
+  pages.stop(PAGE);
+  expect(stop).toHaveBeenCalledTimes(1);
+  // Its tile stays, and nothing of it can be seen: stopped, waiting, or with a card.
+  pages.load(PAGE);
+  for (const event of [{ type: 'waiting' }, { type: 'not_allowed' }, { type: 'loading', version: 'v1' }] as const) port.say('a', event);
+  expect(watch).not.toHaveBeenCalled();
+  port.say('a', { type: 'loaded', version: 'v1' });
+  expect(watch).toHaveBeenCalledTimes(1);
+  // What came over it in the meantime counts at once.
+  port.say('a', { type: 'crashed' });
+  document.body.append(box(200, 100, 50, 50, { role: 'menu' }));
+  port.say('a', { type: 'loaded', version: 'v1' });
+  expect(under()).toBe(true);
+  expect(watch).toHaveBeenCalledTimes(2);
+  vi.restoreAllMocks();
+});
+
+it('stays above for one that is beside it', async () => {
+  document.body.append(box(300, 100, 50, 50, { role: 'menu' }));
+  await settle();
+  expect(under()).toBe(false);
+});
+
+it('stays below through a drag, a reload and a hidden tab while something is over it', async () => {
+  const divider = box(0, 0, 5, 5);
+  document.body.append(divider);
+  divider.setAttribute('data-dragging', 'true');
+  await settle();
+  expect(under()).toBe(true);
+  pages.reload(PAGE);
+  port.say('a', { type: 'loading', version: 'v1' });
+  port.say('a', { type: 'loaded', version: 'v1' });
+  expect(under()).toBe(true);
+  const dialog = box(0, 0, 400, 400, { role: 'alertdialog' });
+  document.body.append(dialog);
+  divider.removeAttribute('data-dragging');
+  await settle();
+  expect(under()).toBe(true);
+  hole.remove();
+  await settle();
+  expect(port.last('show')).toMatchObject({ visible: false });
+  document.body.append(hole);
+  await settle();
+  expect(port.last('show')).toMatchObject({ visible: true });
+  expect(under()).toBe(true);
+  dialog.remove();
+  await settle();
+  expect(under()).toBe(false);
+});
+
+it('cuts a hole only for a page that is drawn', async () => {
+  const canvas = document.querySelector<HTMLElement>('.web-canvas')!;
+  expect(document.documentElement.hasAttribute('data-web-hole')).toBe(true);
+  expect(canvasClip([{ left: 100, top: 100, right: 300, bottom: 300 }])).toBe(
+    'polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, 100px 100px, 300px 100px, 300px 300px, 100px 300px, 100px 100px, 0 0)',
+  );
+  port.say('a', { type: 'crashed' });
+  expect(document.documentElement.hasAttribute('data-web-hole')).toBe(false);
+  expect(canvas.style.clipPath).toBe('');
+});
+
+it('knows every fixed layer and every popup of the app', () => {
+  // A layer drawn over the window, or over more than its own panel, is fixed or has one of these roles.
+  const known = new Set<string>(OVERLAYS);
+  // The canvas is the ground; the preview is only drawn within a drag; the detail sheet and the pickers are dialogs.
+  const exempt = new Set(['.web-canvas', '.tile-drop-preview']);
+  const fixed = cssFiles().flatMap((path) => parseRules(read(path)))
+    .filter((rule) => rule.declarations['position'] === 'fixed')
+    .flatMap((rule) => rule.selector.split(',').map((part) => part.trim()));
+  // A selector that ends in a known one, such as a menu's role, picks out some of its elements.
+  const listed = (selector: string) => [...known].some((one) => selector.endsWith(one));
+  expect(fixed.filter((selector) => !listed(selector) && !exempt.has(selector))).toEqual([]);
+  const roles = new Set(filesUnder(srcRoot, ['.tsx']).flatMap((path) =>
+    [...read(path).matchAll(/aria-modal|role="(dialog|alertdialog|menu|listbox)"/g)].flatMap((found) => found[1] ?? [])));
+  expect([...roles].filter((role) => !known.has(`[role="${role}"]`))).toEqual([]);
+});
+
+it('counts the edge of a page menu in the height it is given, so that it fits a very low window', () => {
+  const rules = cssFiles().flatMap((path) => parseRules(read(path))).filter(({ selector }) => selector === '.web-menu > [role="menu"]');
+  expect(rules.map(({ declarations }) => declarations['box-sizing'])).toEqual(['border-box']);
+});

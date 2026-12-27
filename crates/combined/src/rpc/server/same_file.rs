@@ -31,7 +31,7 @@ impl TurnedCreate {
             TurnedCreate::Agent(PanelCall::Create { space, create, .. }) => {
                 match &mut create.body {
                     PanelBody::File(path) => Some((space, path)),
-                    PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+                    PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_) => None,
                 }
             }
             TurnedCreate::Agent(_) => None,

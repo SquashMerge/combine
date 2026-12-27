@@ -122,14 +122,20 @@ fn a_save_reaches_the_client_as_a_new_revision() {
         (first.revision, "one".to_owned())
     );
 
+    // The save empties the file before it writes the text, and that may be a revision too.
     write(&rig, "two, and longer");
-    let next = pushed(&client, |entry| entry.revision > first.revision);
-    assert_eq!(next.state, PanelState::Validated);
-    assert_eq!(next.file, file(None));
-    assert_eq!(
-        source(&rig, &mut client, 6),
-        (next.revision, "two, and longer".to_owned())
-    );
+    let mut before = first.revision;
+    loop {
+        let next = pushed(&client, |entry| entry.revision > before);
+        assert_eq!(next.state, PanelState::Validated);
+        assert_eq!(next.file, file(None));
+        let (revision, text) = source(&rig, &mut client, 6);
+        if text == "two, and longer" {
+            break;
+        }
+        assert_eq!((revision, text.as_str()), (next.revision, ""));
+        before = next.revision;
+    }
 }
 
 #[test]
@@ -180,7 +186,7 @@ fn a_restart_reads_the_file_again() {
     assert_eq!(text, "");
     assert_eq!(view.error.unwrap().code, "file_missing");
     // It is followed though it was never there for this daemon.
-    write(&rig, "back");
+    save(&rig, "back");
     assert_eq!(rig.wait_state("plan", PanelState::Validated).1, "back");
 }
 

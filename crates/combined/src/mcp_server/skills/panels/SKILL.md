@@ -12,7 +12,7 @@ Most panels are tabs beside this terminal in the Combine app. A panel belongs to
 - `markdown`: CommonMark without raw HTML. A fence with the language `mermaid` is drawn as a diagram.
 - `records`: records you pass in, drawn as a table, a log or a chart for supported types. It opens in a window over the app rather than in a tab: see Show records.
 
-A plugin panel runs a loader instead of taking static content, and the built-in Events panel shows space events. See `skill://combine/plugins/SKILL.md`.
+A plugin panel runs a loader instead: see `skill://combine/plugins/SKILL.md`. For a web page of your own (`web`), see `skill://combine/web-pages/SKILL.md`.
 
 ## Draw and repair a diagram
 
@@ -23,7 +23,7 @@ A plugin panel runs a loader instead of taking static content, and the built-in 
    - `validating`: the check is still running. Ask `panel_status` later.
 3. Repeat step 2 until the state is `validated`. Revisions only go up.
 
-Always repair the same panel with `update_panel`. Creating a new panel for each attempt leaves the failed ones behind.
+Always repair the same panel with `update_panel`: a new one for each attempt leaves the failed ones.
 
 After the user said where:
 

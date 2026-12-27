@@ -32,6 +32,11 @@ describe('renderSource', () => {
     });
     expect(RECORDS_THROUGH_DATA_PANEL).toBe('records panels draw through the data panel');
   });
+
+  it('draws no web page', async () => {
+    const outcome = await renderSource('web', '<h1>x</h1>');
+    expect(outcome).toEqual({ ok: false, error: { message: "This window can't show web pages." } });
+  });
 });
 
 describe('renderRecords', () => {

@@ -56,6 +56,7 @@ fn plugin_entry() -> PanelSummary {
             topics: None,
         }),
         file: None,
+        page: None,
     }
 }
 

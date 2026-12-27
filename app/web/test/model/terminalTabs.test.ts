@@ -4,6 +4,7 @@ import type { HostId, TermId } from '../../src/model/ids';
 import {
   ACTIVE_TERMINAL_TAB,
   TRACKER_TAB,
+  WEB_TAB,
   type TerminalTabsContext,
   parseTerminalTabId,
   terminalTabEntry,
@@ -171,6 +172,8 @@ it('the tracker tab is no terminal', () => {
     expect(entry).toEqual({ kind: 'tracker' });
     expect([terminalTabLabel(TRACKER_TAB, entry!), terminalTabKind(entry!)]).toEqual(['Tracker', 'tracker']);
   }
+  expect(terminalTabEntry(WEB_TAB, context({ backend: null }))).toEqual({ kind: 'web' });
+  expect([terminalTabLabel(WEB_TAB, { kind: 'web' }), terminalTabKind({ kind: 'web' })]).toEqual(['Web', 'web']);
   expect(terminalTabEntry('.tracker/x', context())).toEqual({ kind: 'unknown' });
   expect(parseTerminalTabId(TRACKER_TAB)).toBeNull();
 });

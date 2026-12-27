@@ -44,6 +44,8 @@ const UNEXPECTED_TERMINAL_ACTION: &str =
 const UNEXPECTED_PANEL_THREAD: &str = "panel requests aren't served here";
 const UNEXPECTED_ITEM: &str = "act_on_item is answered by the server, not by core";
 const UNEXPECTED_PROMPT: &str = "send_prompt is answered by the server, not by core";
+const UNEXPECTED_APP_URL: &str = "app URLs are handled by the server, not by core";
+const UNEXPECTED_WEB_PAGE: &str = "web pages are handled by the server, not by core";
 const UNEXPECTED_IMAGE_PASTE: &str = "paste_image is answered by the server, not by core";
 const UNEXPECTED_END_SUBSCRIPTION: &str = "end_subscription is answered by the server, not by core";
 const UNKNOWN_TERMINAL: &str = "unknown terminal";
@@ -714,6 +716,62 @@ impl Core {
                 Some(save.request),
                 None,
             ),
+            ClientMessage::PageVersion(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::ReadPageFile(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::ApprovePage(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::AllowPageChanges(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::RevokePage(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::SaveAppUrls(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_APP_URL,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::ApproveAppUrl(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_APP_URL,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::StartForward(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_APP_URL,
+                Some(ask.request),
+                None,
+            ),
             ClientMessage::PasteImage(paste) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
@@ -735,8 +793,15 @@ impl Core {
                 Some(remove.request),
                 None,
             ),
-            // The server answers mcp_open and mcp, records report_render itself and takes the image data of a paste_image (rpc/server.rs); they never reach core.
+            // The server answers mcp_open and mcp, records report_render itself, takes the image data of a paste_image and moves the forwarded streams (rpc/server.rs); they never reach core.
             ClientMessage::McpOpen(_)
+            | ClientMessage::StopForward(_)
+            | ClientMessage::OpenStream(_)
+            | ClientMessage::StreamData(_)
+            | ClientMessage::StreamRoom(_)
+            | ClientMessage::StreamsArrived(_)
+            | ClientMessage::StreamEnd(_)
+            | ClientMessage::StreamClosed(_)
             | ClientMessage::ReportRender(_)
             | ClientMessage::Mcp(_)
             | ClientMessage::ImageData(_) => {}

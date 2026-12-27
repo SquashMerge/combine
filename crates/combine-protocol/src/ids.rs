@@ -37,7 +37,7 @@ numeric_id!(
 );
 
 /// The daemon's UUID, lowercase and hyphenated. The codec does not validate it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HostId(pub String);
 

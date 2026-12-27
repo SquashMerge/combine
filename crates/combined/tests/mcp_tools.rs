@@ -351,7 +351,7 @@ fn create_panel_states_the_records_form(era: Era) {
     }
     assert_eq!(
         properties["renderer"]["enum"],
-        json!(["mermaid", "markdown", "records"])
+        json!(["mermaid", "markdown", "records", "web"])
     );
     assert_eq!(properties["records"]["type"], "object");
     assert_eq!(properties["columns"]["type"], "array");
@@ -511,6 +511,63 @@ fn create_refuses_kind_and_group_for_good(era: Era) {
 }
 
 both_eras!(create_refuses_kind_and_group_for_good);
+
+fn create_panel_checks_a_web_page(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let page = |more: Value| {
+        let mut args = json!({"renderer": "web", "id": "map", "content": "<h1>x</h1>"});
+        for (key, value) in more.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args
+    };
+    for (args, code) in [
+        (json!({"renderer": "web", "id": "map"}), "invalid_arguments"),
+        (page(json!({"lifetime": "scratch"})), "invalid_field"),
+        (page(json!({"params": {}})), "invalid_arguments"),
+        (page(json!({"hosts": ["localhost"]})), "invalid_field"),
+        (
+            page(json!({"hosts": ["https://a.example"]})),
+            "invalid_field",
+        ),
+        (page(json!({"hosts": ["*", "a.example"]})), "invalid_field"),
+        (
+            page(json!({"hosts": vec!["a.example"; 33]})),
+            "invalid_field",
+        ),
+        (
+            json!({"renderer": "markdown", "id": "map", "content": "x", "hosts": []}),
+            "invalid_arguments",
+        ),
+    ] {
+        let refused = wire.tool("create_panel", args.clone());
+        assert_eq!(refused.code(), code, "{args}");
+    }
+    assert!(rig.list_ids().is_empty());
+
+    let made = wire.tool("create_panel", page(json!({"hosts": ["a.example"]})));
+    assert!(!made.is_error, "{made:?}");
+    assert_eq!(made.body["renderer"], "web");
+    assert_eq!(made.body["state"], "validated");
+    assert_eq!(made.body["page"]["hosts"], json!(["a.example"]));
+    let index = rig.bytes("panels/map/page/index.html");
+    assert_eq!(index.as_deref(), Some(&b"<h1>x</h1>"[..]));
+
+    let update = json!({"panel": "map", "content": "<h1>y</h1>", "hosts": [], "title": "Map"});
+    let changed = wire.tool("update_panel", update);
+    assert!(!changed.is_error, "{changed:?}");
+    assert_eq!(changed.body["page"]["hosts"], json!([]));
+    assert_eq!(changed.body["title"], "Map");
+    let index = rig.bytes("panels/map/page/index.html");
+    assert_eq!(index.as_deref(), Some(&b"<h1>y</h1>"[..]));
+
+    let note = wire.tool("create_panel", markdown_args("note", "x"));
+    assert!(!note.is_error && note.body.get("page").is_none());
+    let refused = wire.tool("update_panel", json!({"panel": "note", "hosts": []}));
+    assert!(refused.is_error, "{refused:?}");
+}
+
+both_eras!(create_panel_checks_a_web_page);
 
 fn create_refuses_terminals(era: Era) {
     let (rig, mut wire) = rig_and_wire(era);
@@ -1121,23 +1178,29 @@ fn list_tiles_gives_each_tabs_tiles_in_reading_order(era: Era) {
 
 both_eras!(list_tiles_gives_each_tabs_tiles_in_reading_order);
 
-fn list_tiles_names_the_tracker(era: Era) {
+fn list_tiles_names_the_tracker_and_the_web_pages(era: Era) {
     let (rig, mut wire) = rig_and_wire(era);
-    let layout = r#"{"version":1,"root":{"type":"tile","id":"main",
-        "panels":[".active-terminal",".tracker"],"active":".tracker"}}"#;
+    let layout = r#"{"version":1,"root":{"type":"split","dir":"h","ratio":0.5,
+        "a":{"type":"tile","id":"main","panels":[".active-terminal",".tracker"],"active":".tracker"},
+        "b":{"type":"tile","id":"side","panels":[".web"],"active":".web"}}}"#;
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, layout.as_bytes().to_vec());
 
     let listed = wire.tool("list_tiles", json!({}));
 
     assert!(!listed.is_error, "{:?}", listed.body);
+    let shown = |tile: usize| &listed.body["tabs"][0]["tiles"][tile]["shown"];
     assert_eq!(
-        listed.body["tabs"][0]["tiles"][0]["shown"],
+        *shown(0),
         json!({"panel": ".tracker", "title": "the user's tracker"})
+    );
+    assert_eq!(
+        *shown(1),
+        json!({"panel": ".web", "title": "the space's web pages"})
     );
 }
 
-both_eras!(list_tiles_names_the_tracker);
+both_eras!(list_tiles_names_the_tracker_and_the_web_pages);
 
 /// A two by two grid whose tree goes column by column, and a tab with a tile in its middle.
 const GRIDS: &str = r#"{"version":2,"tabs":[

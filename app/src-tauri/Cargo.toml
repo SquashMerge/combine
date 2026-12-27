@@ -13,6 +13,8 @@ csp-probe = []
 combine-protocol = { path = "../../crates/combine-protocol" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+# The hashes a web page's files are kept by (src/pages/).
+sha2 = "=0.11.3"
 tauri = { version = "=2.13.0", features = [] }
 url = "=2.5.9"
 
@@ -21,15 +23,30 @@ url = "=2.5.9"
 [target.'cfg(target_os = "macos")'.dependencies]
 # `exception` puts an Objective-C exception boundary around each AppKit call.
 objc2 = { version = "=0.6.5", features = ["exception"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSEvent", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDate", "NSDictionary", "NSError", "NSGeometry", "NSKeyValueObserving", "NSProcessInfo", "NSRange", "NSSet", "NSString", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSValue", "objc2-core-foundation"] }
+# The native view of a web page (src/pages/mac/, and nowhere else: tools/arch-guard), at the
+# versions Tauri itself builds on.
+block2 = "=0.6.2"
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKContentRuleList", "WKContentRuleListStore", "WKDownload", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKOpenPanelParameters", "WKPreferences", "WKScriptMessage", "WKScriptMessageHandler", "WKSecurityOrigin", "WKUIDelegate", "WKURLSchemeHandler", "WKURLSchemeTask", "WKUserContentController", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures"] }
+raw-window-handle = "=0.6.2"
+wry = { version = "=0.58.2", default-features = false }
 
 [dev-dependencies]
 combined = { path = "../../crates/combined", version = "=0.1.0", features = ["test-support"] }
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
+regex = "=1.13.2"
+# The made-up sites pages_mac reaches are https, with a certificate it makes.
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12"] }
 # The mock runtime, for the terminal commands' argument test. A dev-dependency feature, so the
 # shipped build doesn't have it.
 tauri = { version = "=2.13.0", features = ["test"] }
+
+# Real WebKit views need the main thread, so it brings a harness of its own.
+[[test]]
+name = "pages_mac"
+path = "tests/pages_mac/main.rs"
+harness = false
 
 [build-dependencies]
 tauri-build = { version = "=2.8.1", features = [] }

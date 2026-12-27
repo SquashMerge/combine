@@ -48,7 +48,7 @@ impl Record {
     fn followed_path(&self) -> Option<&FollowedPath> {
         match &self.file.body {
             PanelBody::File(path) => Some(path),
-            PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+            PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_) => None,
         }
     }
 

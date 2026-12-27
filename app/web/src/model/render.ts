@@ -1,4 +1,7 @@
-export type RendererName = 'mermaid' | 'markdown' | 'records';
+export type RendererName = 'mermaid' | 'markdown' | 'records' | 'web';
+
+/** What a web panel shows in a window without the app's native views. */
+export const NO_WEB_PAGES = "This window can't show web pages.";
 
 /** `line` and `column` are 1-based and left out when unknown. */
 export interface RenderError {

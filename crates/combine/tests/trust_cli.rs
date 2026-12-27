@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 use combine_cli::approvals::{Confirm, ConfirmError};
 use combine_cli::daemon_tools::Channel;
 use combine_cli::trust::{run, TrustAction};
-use combine_cli::trust_file::{parse_trust_file, Origin, TrustFile};
+use combine_cli::trust_file::{parse_trust_file, Origin, PageGrant, PageRecord, TrustFile};
 use combine_protocol::{
     daemon_handshake, read_message, write_message, BackendInfo, ClientMessage, DaemonMessage,
-    ErrorCode, ErrorMessage, HostId, JsonRpcMessage, Mcp, McpOpened, SpaceInfo, SpaceKind,
-    Terminals,
+    ErrorCode, ErrorMessage, HostId, JsonRpcMessage, Mcp, McpOpened, PageHosts, SpaceInfo,
+    SpaceKind, Terminals,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::model::SpaceId;
@@ -848,4 +848,89 @@ fn approve_records_the_hash_and_the_panel_runs() {
     assert_eq!(after["trust"]["origin"], "user");
     let again = world.run(&approve(hash), Some(world.space()), true);
     assert_eq!(again.out, format!("{hash} is already approved\n"));
+}
+
+/// A page record of trust.json.
+fn page(space: &str, panel: &str, grant: PageGrant) -> PageRecord {
+    PageRecord {
+        space: space.to_owned(),
+        panel: panel.to_owned(),
+        folder: "1a2b-3c".to_owned(),
+        origin: Origin::User,
+        grant,
+        hosts: PageHosts::parse(&["api.example.com".to_owned()]).unwrap(),
+        version: "a".repeat(64),
+        key: "b".repeat(64),
+        at_ms: 1,
+    }
+}
+
+/// `combine trust` with trust.json holding `pages`, and no daemon.
+fn with_pages(
+    pages: Vec<PageRecord>,
+) -> (ShortTempDir, impl Fn(TrustAction, Option<&Path>) -> Outcome) {
+    let dir = ShortTempDir::new();
+    let cfg = dir.path().to_path_buf();
+    let mut file = TrustFile::empty();
+    for page in pages {
+        file = file.with_page(page);
+    }
+    fs::write(cfg.join("trust.json"), file.encode()).unwrap();
+    (dir, move |action, project: Option<&Path>| {
+        let socket = cfg.join("none.sock");
+        trust(
+            &action,
+            project,
+            &socket,
+            &cfg,
+            &mut Scripted::answering(false),
+        )
+    })
+}
+
+#[test]
+fn list_shows_the_saved_approvals_of_web_pages_with_no_daemon_too() {
+    let mut made = page("/w/one", "map", PageGrant::Changes);
+    made.origin = Origin::Agent;
+    made.hosts = PageHosts::Any;
+    let (_dir, run) = with_pages(vec![
+        page("/w/two", "docs", PageGrant::Version),
+        made,
+        page("/w/two", "gone", PageGrant::Revoked),
+    ]);
+    let listed = run(TrustAction::List, None);
+    assert_eq!(listed.code, 2, "there is no daemon to list the panels");
+    assert_eq!(
+        listed.out,
+        "\nmap: saved approval of a web page, for a page made here by an agent, with its later changes\n  space: /w/one\n  sites: every site\n\ndocs: saved approval of a web page, for one version, given by you\n  space: /w/two\n  sites: api.example.com\n"
+    );
+}
+
+#[test]
+fn revoke_takes_one_page_back_and_keeps_its_key() {
+    let (dir, run) = with_pages(vec![
+        page("/w/one", "map", PageGrant::Changes),
+        page("/w/two", "map", PageGrant::Version),
+        page("/w/two", "docs", PageGrant::Version),
+    ]);
+    let read = || parse_trust_file(&fs::read(dir.path().join("trust.json")).unwrap()).unwrap();
+    let grant = |space: &str, panel: &str| read().page(space, panel).unwrap().grant;
+
+    let both = run(TrustAction::Revoke("map".into()), None);
+    assert_eq!(both.code, 1);
+    assert!(both.err.contains("name one with --project"), "{}", both.err);
+    let none = run(TrustAction::Revoke("nope".into()), None);
+    assert_eq!(none.code, 1);
+    assert_eq!(grant("/w/one", "map"), PageGrant::Changes);
+
+    // Neither project folder exists here.
+    let one = run(TrustAction::Revoke("map".into()), Some(Path::new("/w/one")));
+    assert_eq!((one.code, one.err.as_str()), (0, ""));
+    assert_eq!(one.out, "revoked the web page map in /w/one in trust.json; a running daemon closes it once it sees the change\n");
+    assert_eq!(grant("/w/one", "map"), PageGrant::Revoked);
+    assert_eq!(grant("/w/two", "map"), PageGrant::Version);
+    assert_eq!(read().page("/w/one", "map").unwrap().key, "b".repeat(64));
+
+    assert_eq!(run(TrustAction::Revoke("docs".into()), None).code, 0);
+    assert_eq!(run(TrustAction::Revoke("docs".into()), None).code, 1);
 }

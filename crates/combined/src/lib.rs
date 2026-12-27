@@ -6,6 +6,7 @@ pub mod adapters {
     pub mod herdr_core;
     pub mod inbox;
     pub mod loader;
+    pub mod loopback;
     pub mod plugin_host;
     pub mod sources;
 }

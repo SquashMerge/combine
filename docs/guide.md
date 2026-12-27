@@ -102,7 +102,32 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts, labelled fields) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of what happens in the space (see [The Events panel](#the-events-panel)); runs no loader and needs no approval |
 | **Project file** | **Open file…** in the command palette, or agent (`show_file`) | A Markdown file of your project, in the same form as a note. The panel follows the file as it is saved; closing or removing the panel never changes the file |
+| **Web page** | Agent (`create_panel` with `renderer: "web"`) or `.workspace/panels/` | A page of your project's own HTML, CSS and JavaScript files (macOS 14 or later). See [Web pages](#web-pages) |
 | **Local changes** | Panel picker (**Built-in → Local changes**) or `create_panel` with `combine@1/changes` | The diff of the project's files against a branch or commit, read by the daemon with `git`; needs no approval |
+
+### Web pages
+
+An agent can build a page for you: an explainer, a small tool, a dashboard. It opens in the tile you chose. To see all pages of a space in one place, click a tile's `+` and pick **Web**, or run **Show the web pages here** in the command palette.
+
+- **What it may reach:** the button above the page names its sites. `any site` means the whole internet. A page can't reach Combine, your terminals or your files.
+- **Approval:** a page an agent made on that host opens by itself. One that came with a repository asks first: check who made it and its sites, then press **Open page**, which takes a press once the card has been there for a second. Tick **Allow changes** to let later versions open too. To take it back, choose **Stop allowing this page** in the `⋯` menu.
+- **Keyboard:** click the page to type in it, or press `Enter` on its tab. `Escape` leaves it, and Combine's own shortcuts keep working. If a page closes while you type in it, the rest of what you type goes nowhere, not into a terminal.
+- **Links** in a page don't open by themselves. Combine shows the address with **Open in browser**.
+- **Data** a page saves stays on your Mac until you choose **Clear page data…**.
+- **Changes:** when an agent changes the page, `New version.` appears above it. Press **Reload**.
+
+### Your running app as a tab
+
+If your project runs a local server, its page can be a fixed tab in **Web**. Press **Add app URL…** there, and enter a name and the address as you would on the machine the project is on, such as `http://localhost:3000`.
+
+- **Another machine:** `localhost` is the machine the space is on. The page works as if you sat there, live reload included. Combine doesn't start the app: when nothing answers, the tab says so and opens the page once the app runs.
+- **Other ports:** if the page itself calls another port, such as an API on 4000, add it under **Other ports**.
+- **Port in use:** for an app on another machine, Combine needs the same port on your Mac. If a program has it, the tab names the program. Two machines' apps with the same port can't be open at the same time.
+- **Who else can reach it:** while the page of another machine's app is open, programs and websites on your Mac can reach that app on `localhost` too, as with `ssh -L`. **Stop the page** in the `⋯` menu ends this.
+- **Shared:** the list is in `.workspace/settings.json`. An app URL that came with a repository opens only after you press **Open**. One you remove in Combine waits for **Open** again if the repository brings it back.
+- **Not yet:** `https` with a certificate your Mac doesn't trust.
+
+### How panels update
 
 When an agent updates a Markdown note, the block you are reading stays where it is, and the blocks that changed get a bar on their left for 2 seconds. A note you left at the top stays at the top. Switch tabs or spaces and come back, and the note is where you left it, until you quit the app.
 
@@ -426,6 +451,10 @@ When a panel runs code or reaches an external tool on your host, Combine enforce
    ```
    After a plugin update, the [Plugins screen](#the-plugins-screen) can approve the panels you already use together.
    The sheet in the app is a summary; its **Details** say exactly when Combine asks again and hold the same text as `combine trust approve`. Approving a panel also approves the space-setting values it reads. It doesn't approve the panel's sources: those need their own approval (1 and 2 above). Combine asks again when the plugin's files or anything else in the manifest changes. If only the value of one of those settings changes, and you already approved it or save it in Combine, it doesn't ask. Selecting something else doesn't ask either. Placing a panel from the picker — or an agent creating one with `create_panel` — auto-approves its initial manifest only when every setting value it reads is already user-approved; otherwise it waits as **Needs your approval**.
+5. **Web pages:** a page an agent makes on a host with `create_panel` may load there, with its later changes, for the sites its `panel.json` names. Any other page, such as one that came with a repository or a copy, waits for you. You approve or stop one in its tile. On the host, `combine trust list` also names the saved approvals of pages, and this takes one back; a running daemon closes the page when it sees the change:
+   ```sh
+   combine trust revoke <panel> [--project <path>]
+   ```
 
 ## The agents' MCP server
 
@@ -444,7 +473,7 @@ Register `combine mcp` per project (never user-global) as shown in [install.md](
 
 Modern MCP clients (protocol `2026-07-28`) also receive:
 
-- **Built-in skills:** `skill://combine/panels/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/space-events/SKILL.md` and `skill://combine/plugins/SKILL.md` (with `references/view-language.md` and the record JSON schemas).
+- **Built-in skills:** `skill://combine/panels/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/space-events/SKILL.md`, `skill://combine/web-pages/SKILL.md` and `skill://combine/plugins/SKILL.md` (with `references/view-language.md` and the record JSON schemas).
 - **Events extension:** `events/list`, `events/poll` and `events/stream` for polling or streaming space events without typing prompts into the terminal.
 
 A shared OpenCode or Codex service runs the agents of many terminals, so `combine mcp` doesn't trust the terminal ID it inherits from one, and matches that agent by its folder instead. An MCP server inside a Claude Code, Antigravity or `opencode --standalone` terminal is matched to the terminal.
@@ -530,7 +559,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | --- | --- |
 | `<daemon config>/daemon.json` | Optional startup config (`herdr_core_socket`, `data_dir`, `socket`) |
 | `<daemon config>/settings.json` | CLI allowlist, stored MCP servers, and their approvals |
-| `<daemon config>/trust.json` | Installed plugins, panel execution manifest approvals, and space-setting value approvals |
+| `<daemon config>/trust.json` | Installed plugins, panel execution manifest approvals, space-setting value approvals, and the web pages that may load |
 | `<daemon config>/plugins/<hash>/` | Installed plugin files, stored by content hash |
 | `<daemon data>/host.json` | Stable host UUID (written once on first start) |
 | `<daemon data>/combined.sock` | The daemon's Unix socket |

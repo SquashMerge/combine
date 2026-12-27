@@ -7,17 +7,20 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::codec::is_false;
+use crate::pages::PageSummary;
 use crate::plugin_management::PluginTarget;
 use crate::results::ResultAnnouncement;
 
 /// How a panel's source is drawn. `records` is a panel of typed records: a plugin panel's
-/// loader result, or a static panel's records file.
+/// loader result, or a static panel's records file. `web` is a panel whose source is a folder of
+/// files: `panels` says which version of them it is at, and no panel reply carries them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Renderer {
     Mermaid,
     Markdown,
     Records,
+    Web,
 }
 
 /// Where a panel's revision is in the daemon's checks. `validated_parser_only`
@@ -186,7 +189,7 @@ pub struct PluginPanel {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::codec::deserialize_present"
     )]
-    pub worktree: Option<Box<str>>,
+    pub worktree: Option<Box<String>>,
     /// The topics an Events panel shows, as its `topics` parameter holds them: 1 to 16 names and
     /// prefixes of at most 128 bytes, separated by single spaces. Omitted while its parameters
     /// can't be used, and for every other panel (version 25). Boxed, as few panels have it and a
@@ -251,6 +254,9 @@ pub struct PanelSummary {
     pub plugin: Option<PluginPanel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<Box<FollowedFile>>,
+    /// What is known of a web panel's page; left out for every other panel. Boxed as `file` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<PageSummary>>,
 }
 
 /// The project file a panel shows. `path` is relative to the project's folder. `problem` says why

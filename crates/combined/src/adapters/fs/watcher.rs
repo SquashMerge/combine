@@ -25,8 +25,10 @@
 //! files at its top, `panels/`, each panel folder and its panel files, and reports what changed
 //! since the check before. It never looks through a symlink, as the file store doesn't. It
 //! checks the panel folders the daemon serves, which the daemon tells the file store, and every
-//! panel folder among the entries the daemon's own listing reads. A space costs at most 1,429
-//! stats a check, and a listing of `panels/` only when `panels/` itself changed or the last
+//! panel folder among the entries the daemon's own listing reads. It
+//! checks the files of web pages too, up to [`PAGE_ENTRIES_MAX`] entries a space, in the panels'
+//! order; past that a page's change is known from its event alone. A space costs at most 1,785
+//! stats a check besides those, and a listing of `panels/` only when `panels/` itself changed or the last
 //! listing failed.
 
 use std::collections::BTreeMap;
@@ -42,15 +44,18 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::file_store::read_listing;
 use super::file_watch::{Stamp, CHECK};
+use super::page_files::page_digest;
 use crate::core::{valid_panel_folder, MAX_PANELS, PANELS_ENTRIES, PANEL_LIST_MAX};
 use crate::model::SpaceId;
-use crate::ports::{EntryKind, FileChange, StoreError};
+use crate::ports::{EntryKind, FileChange, StoreError, PAGE_DIR};
 
 const LAYOUT_FILE: &str = "layout.json";
 const WORKSPACE: &str = ".workspace";
 const PANELS_DIR: &str = "panels";
 const SETTINGS_FILE: &str = "settings.json";
 const LOCKFILE: &str = "plugins.lock.json";
+/// The most entries of web pages one check of a space looks at.
+const PAGE_ENTRIES_MAX: usize = 2_500;
 const PANEL_FILES: [&str; 3] = ["panel.json", "diagram.mmd", "content.md"];
 
 /// How often every watch is compared with the disk: a `.workspace/` that failed to arm is tried
@@ -164,6 +169,7 @@ impl WatchRoots {
 ///   `panels`;
 /// - `panels/<id>/<file>` for `panel.json`, `diagram.mmd` and `content.md` reports
 ///   `panels/<id>/<file>`;
+/// - `panels/<id>/page` and anything in it, the files of a web page, report `panels/<id>/page`;
 /// - `settings.json` and `plugins.lock.json` report themselves.
 ///
 /// A path with any segment starting with `.` (a temp file, `.DS_Store`, a folder renamed away)
@@ -227,7 +233,16 @@ fn panel_or_layout_change(space: &SpaceId, relative: &Path) -> Option<FileChange
             space: space.clone(),
             path: format!("{PANELS_DIR}/{id}/{file}"),
         }),
+        // One name for the whole page: its files are read together, whichever of them changed.
+        [PANELS_DIR, id, PAGE_DIR, ..] => Some(page_change(space, id)),
         _ => None,
+    }
+}
+
+fn page_change(space: &SpaceId, id: &str) -> FileChange {
+    FileChange {
+        space: space.clone(),
+        path: format!("{PANELS_DIR}/{id}/{PAGE_DIR}"),
     }
 }
 
@@ -440,6 +455,9 @@ struct SeenFolder {
     /// `panel.json`, `diagram.mmd` and `content.md`, in [`PANEL_FILES`] order; missing unless
     /// the folder is a real directory.
     files: [Stamp; 3],
+    /// What its web page holds ([`page_digest`]); `None` while the check before it, too, was
+    /// left out of the space's [`PAGE_ENTRIES_MAX`].
+    page: Option<u64>,
 }
 
 impl SeenFolder {
@@ -457,7 +475,7 @@ fn look(space: &SpaceId, previous: Option<&Seen>, served: &[String]) -> Seen {
 /// while `panels/` is unchanged, so `panels/` is listed only when it changed or the last listing
 /// failed. `served` names the panel folders the daemon serves. The folders checked are those
 /// [`cover`] picks: at most [`MAX_PANELS`] served and [`PANEL_LIST_MAX`] listed, so a check
-/// costs at most 5 + 4 x 356 = 1,429 stats.
+/// costs at most 5 + 5 x 356 = 1,785 stats, and [`PAGE_ENTRIES_MAX`] for the files of web pages.
 fn look_with(
     space: &SpaceId,
     previous: Option<&Seen>,
@@ -501,6 +519,7 @@ fn look_with(
     } else {
         Vec::new()
     };
+    let mut budget = PAGE_ENTRIES_MAX;
     let folders = names
         .into_iter()
         .map(|name| {
@@ -511,9 +530,20 @@ fn look_with(
             } else {
                 [Stamp::Missing, Stamp::Missing, Stamp::Missing]
             };
+            let page = if folder.is_dir() {
+                page_digest(&path.join(PAGE_DIR), &mut budget)
+            } else {
+                None
+            };
+            // Left out this time: what was known stays, for the next check to compare with.
+            let page = page.or_else(|| {
+                let before = &previous?.folders;
+                before.iter().find(|before| before.name == name)?.page
+            });
             SeenFolder {
                 folder,
                 files,
+                page,
                 name,
             }
         })
@@ -635,6 +665,9 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
                     path: format!("{PANELS_DIR}/{}/{file}", now.name),
                 });
             }
+        }
+        if before.page != now.page {
+            changes.push(page_change(space, &now.name));
         }
     }
     changes
@@ -1905,6 +1938,52 @@ mod tests {
         std::fs::write(rig.workspace.join("panels/p/other.txt"), "x").unwrap();
         std::fs::write(rig.workspace.join("panels/p/.panel.json.tmp"), "x").unwrap();
         assert!(polled(&mut rig, &mut seen).is_empty());
+    }
+
+    #[test]
+    fn the_check_reports_a_change_anywhere_in_a_page_with_no_event() {
+        let (mut rig, mut seen) = checked_rig();
+        let page = rig.workspace.join("panels/p/page");
+        let mut told = |what: &str, change: &dyn Fn()| {
+            change();
+            assert_eq!(polled(&mut rig, &mut seen), ["panels/p/page"], "{what}");
+            assert!(polled(&mut rig, &mut seen).is_empty(), "{what}, once");
+        };
+        let deep = page.join("js/lib/app.js");
+        told("a new page", &|| {
+            std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
+            std::fs::write(page.join("index.html"), "one").unwrap();
+        });
+        told("a new file", &|| std::fs::write(&deep, "one").unwrap());
+        told("another size", &|| std::fs::write(&deep, "three").unwrap());
+        told("a rename", &|| {
+            std::fs::rename(&deep, page.join("js/app.js")).unwrap()
+        });
+        told("a link in a file's place", &|| {
+            std::fs::remove_file(page.join("js/app.js")).unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", page.join("js/app.js")).unwrap();
+        });
+        told("no page", &|| std::fs::remove_dir_all(&page).unwrap());
+        std::fs::create_dir_all(&page).unwrap();
+        polled(&mut rig, &mut seen);
+        std::fs::write(page.join(".index.html.swp"), "x").unwrap();
+        assert!(polled(&mut rig, &mut seen).is_empty(), "a dot name");
+    }
+
+    #[test]
+    fn a_page_past_what_a_check_looks_at_keeps_what_was_known() {
+        let (mut rig, mut seen) = checked_rig();
+        let page = rig.workspace.join("panels/p/page");
+        std::fs::create_dir_all(&page).unwrap();
+        std::fs::write(page.join("index.html"), "one").unwrap();
+        polled(&mut rig, &mut seen);
+        let known = seen[&rig.space].folders[0].page;
+        assert!(known.is_some());
+        for n in 0..PAGE_ENTRIES_MAX {
+            std::fs::write(page.join(format!("f{n}")), "").unwrap();
+        }
+        assert!(polled(&mut rig, &mut seen).is_empty());
+        assert_eq!(seen[&rig.space].folders[0].page, known);
     }
 
     #[test]

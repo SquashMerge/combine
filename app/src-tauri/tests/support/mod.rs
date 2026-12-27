@@ -3,6 +3,8 @@
 //! fake backend with its panel API, the hosts file, and a layout sink that records panel
 //! and picker traffic. No ssh, no network listener and no herdr-core.
 
+pub mod app_urls;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,6 +17,7 @@ use combine_protocol::{
     ErrorCode, HostId, LayoutSnapshot, PanelThreadPush, Panels, RequestId, SpacePlugins, TermId,
 };
 use combined::adapters::fs::data_dir::DataDir;
+use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::adapters::fs::tracker_store::FsTrackerStore;
 use combined::core::LayoutTiming;
 use combined::model::{Scope, SpaceId, SpawnSpec};
@@ -64,6 +67,8 @@ pub struct PanelDaemon {
     /// The caller identity the server resolves MCP callers with, when the test asked for one.
     callers: Option<Arc<FakeCallerIdentity>>,
     keeps_tracker: bool,
+    /// Where approvals are kept, when the test wants any.
+    trust: Option<PathBuf>,
     server: Option<ServerHandle>,
 }
 
@@ -106,6 +111,7 @@ impl PanelDaemon {
             term,
             callers: None,
             keeps_tracker: false,
+            trust: None,
             server: None,
         }
     }
@@ -121,6 +127,19 @@ impl PanelDaemon {
     /// there, as the installed daemon does.
     pub fn keep_tracker(&mut self, keep: bool) {
         self.keeps_tracker = keep;
+    }
+
+    /// Keeps what is approved in `trust.json`, as the installed daemon does; call it before
+    /// start.
+    pub fn keep_trust(&mut self) {
+        let config = self.data_dir.with_file_name("config");
+        fs::create_dir_all(&config).expect("create the config dir");
+        self.trust = Some(config);
+    }
+
+    pub fn trust_file(&self) -> PathBuf {
+        let config = self.trust.as_ref().expect("the daemon keeps its trust");
+        config.join("trust.json")
     }
 
     /// The daemon's socket, as an MCP caller names it.
@@ -168,6 +187,7 @@ impl PanelDaemon {
         let host_id = self.host_id.clone();
         let callers = self.callers.clone();
         let tracker = self.keeps_tracker.then(|| data_dir.tracker_json());
+        let trust = self.trust.clone();
         let server = rpc::spawn(
             socket,
             move || {
@@ -179,6 +199,9 @@ impl PanelDaemon {
                 }
                 if let Some(path) = tracker {
                     parts.tracker = Arc::new(FsTrackerStore::new(path));
+                }
+                if let Some(config) = trust {
+                    parts.host_trust = FsHostTrust::unwatched(&config, Arc::new(|_: &str| {}));
                 }
                 parts
             },

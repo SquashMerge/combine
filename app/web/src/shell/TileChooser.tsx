@@ -58,6 +58,10 @@ interface TileChooserProps {
   onPlugin: (byKey: boolean, opener: Element | null) => void;
   /** The Tracker option; absent when the app has no Tracker. */
   tracker?: ChooserOption;
+  /** The Web option; absent when the app can't show web pages. */
+  web?: ChooserOption;
+  /** Web was chosen, on the Tracker's terms. */
+  onWeb?: () => void;
   /** Tracker was chosen, and the focus is out of the dialog: the caller places it and closes the chooser. */
   onTracker?: () => void;
   /** `stands`: the tile was in the shown layout tab for as long as the start was out. */
@@ -75,7 +79,7 @@ interface TileChooserProps {
 }
 
 type Step = 'choices' | 'herdr' | 'describe';
-type OptionKey = 'herdr' | 'plugin' | 'tracker' | 'describe';
+type OptionKey = 'herdr' | 'plugin' | 'tracker' | 'web' | 'describe';
 
 const FOCUSABLE =
   'button, input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled])';
@@ -231,7 +235,7 @@ function HerdrStep({
 }
 
 /**
- * The "Add to this tile" dialog: Herdr terminal, Plugin, Tracker or Describe for one tile. It takes the
+ * The "Add to this tile" dialog: Herdr terminal, Plugin, Tracker, Web or Describe for one tile. It takes the
  * focus only when a gesture opens it, and gives it back on close.
  */
 export function TileChooser({
@@ -250,6 +254,8 @@ export function TileChooser({
   onPlugin,
   tracker,
   onTracker,
+  web,
+  onWeb,
   onSpawned,
   existing,
   onPickExisting,
@@ -639,6 +645,16 @@ export function TileChooser({
       pick: () => {
         giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
         onTracker?.();
+      },
+    }]),
+    ...(web === undefined ? [] : [{
+      key: 'web' as const,
+      title: 'Web',
+      detail: 'The web pages your agents made here',
+      reason: web.enabled ? (waiting ? WAITING_NOTE : null) : web.reason,
+      pick: () => {
+        giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
+        onWeb?.();
       },
     }]),
     {

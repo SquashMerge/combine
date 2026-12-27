@@ -17,6 +17,8 @@ import {
   createTauriOpenUrlPort,
 } from './ipc/tauri';
 import { createTauriTerminalPort, startTerminalPage } from './ipc/tauriTerminal';
+import { createTauriAppUrlPort } from './ipc/appUrls';
+import { createTauriWebPagePort } from './ipc/webPage';
 import { fontLoadSpecs } from './model/look';
 import { App } from './shell/App';
 import { renderAfterFonts } from './shell/fontLoad';
@@ -60,6 +62,8 @@ void look.ready.then(() =>
           panelPort,
           openUrlPort: createTauriOpenUrlPort(),
           quitPort: createTauriQuitPort(),
+          webPagePort: createTauriWebPagePort(),
+          appUrlPort: createTauriAppUrlPort(),
           lookController: look,
         }),
       );

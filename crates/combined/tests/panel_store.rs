@@ -1758,7 +1758,7 @@ fn conflicted(rig: &mut Rig) -> u64 {
 fn conflict_checks(rig: &mut Rig, r: u64) {
     let fx = rig.fx();
     let expected = String::from(
-        "the panel x of /work/app isn't created: .workspace/panels/x/panel.json changed while it was written; the folder is read instead"
+        "the panel x of /work/app isn't created: .workspace/panels/x already holds a panel's files; the folder is read instead"
     );
     assert_eq!(logs(&fx), [expected]);
     assert_eq!(reads(&fx), [("x".to_owned(), "panel.json")]);
@@ -2265,9 +2265,9 @@ fn api_errors_display_their_texts() {
         (
             PanelApiError::InvalidField {
                 field: "update",
-                rule: "must change the content or the title".into(),
+                rule: "must change the content or the title, or a web panel's hosts".into(),
             },
-            "update must change the content or the title",
+            "update must change the content or the title, or a web panel's hosts",
         ),
         (
             PanelApiError::ReadOnly,
@@ -2362,7 +2362,7 @@ fn field_rules_refuse_before_any_work() {
         )
         .unwrap_err()
         .to_string(),
-        "update must change the content or the title"
+        "update must change the content or the title, or a web panel's hosts"
     );
     assert!(rig.fx().is_empty());
 }
@@ -5131,7 +5131,7 @@ fn plugin_panels_lists_live_plugin_panels_with_the_last_good_spec() {
             revision: made.revision,
             file: match plugin_body("PROJ") {
                 PanelBody::Plugin(file) => file,
-                PanelBody::Static(_) | PanelBody::File(_) => unreachable!(),
+                PanelBody::Static(_) | PanelBody::File(_) | PanelBody::Web(_) => unreachable!(),
             },
             created_by: None,
         }]

@@ -34,6 +34,8 @@ import type { NewPanelDraft, NewPanelRequest, StoredThreadEntry, ThreadAction } 
 import type { JsonObject } from '../model/records';
 import type { PopupBox, PopupBoxes, PopupKind } from '../model/popupBox';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
+import type { AppUrl, AppUrlsEvent } from '../model/appUrls';
+import type { OpenedPage, PageDecision, PagePlace, PageRef, WebPageEvent } from '../model/webPage';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
 import type { ActionSession, ItemAction, SubscriptionTarget, PromptOutcome } from '../model/terminalActions';
@@ -74,6 +76,52 @@ export interface LayoutPort {
     ops: LayoutOp[],
   ): Promise<DecimalU64>;
   onLayoutEvent(listener: (event: LayoutEvent) => void): Promise<Unsubscribe>;
+}
+
+/**
+ * Web pages, each drawn by the app in a view of its own over Combine's page. `opened` in an
+ * OpenedPage is a number the tile picks, new each time it opens a page: a call with an older one
+ * does nothing, and events carry it.
+ */
+export interface WebPagePort {
+  open(page: OpenedPage, place: PagePlace, visible: boolean): Promise<void>;
+  place(page: OpenedPage, place: PagePlace): Promise<void>;
+  show(page: OpenedPage, visible: boolean): Promise<void>;
+  /** Starts the page again, at its newest version. */
+  reload(page: OpenedPage): Promise<void>;
+  /** Ends the page. What it stored stays. */
+  drop(page: OpenedPage): Promise<void>;
+  /** Deletes what the page stored in this app, whether it is open or not. Rejects with the reason, as a
+   * string, when it is all still there, or when it was begun and isn't known to be done after 10 s. */
+  clearData(page: PageRef): Promise<void>;
+  /** Gives the page the keyboard, as the user asked with a key. */
+  focus(page: OpenedPage): Promise<void>;
+  /** Gives Combine's own page the keyboard back, for something the user asked for there. */
+  focusApp(): Promise<void>;
+  /** Sends the host what the user decided. A `decided` event answers it. */
+  decide(page: OpenedPage, decision: PageDecision): Promise<void>;
+  /** `onInvalid` gets the parse error of a payload the model refused. */
+  onEvent(
+    listener: (event: WebPageEvent) => void,
+    onInvalid: (cause: unknown) => void,
+  ): Promise<Unsubscribe>;
+}
+
+/**
+ * The spaces' app URLs (#520). A page of one is a web page like any other, by the panel
+ * `appPanel(url)`; only opening it is its own.
+ */
+export interface AppUrlPort {
+  open(page: OpenedPage, app: AppUrl, place: PagePlace, visible: boolean): Promise<void>;
+  /** Goes back or forward in the page. */
+  step(page: OpenedPage, url: string, step: 'back' | 'forward'): Promise<void>;
+  /** Deletes what the page of a removed URL stored in this app. */
+  forget(hostId: HostId, space: string, url: string): Promise<void>;
+  /** Replaces the list, provided the host still has `expected`. An event answers the number. */
+  save(hostId: HostId, space: string, expected: readonly AppUrl[], urls: readonly AppUrl[]): Promise<DecimalU64>;
+  /** Lets one open that came with the project. An event answers the number. */
+  approve(hostId: HostId, space: string, app: AppUrl): Promise<DecimalU64>;
+  onEvent(listener: (event: AppUrlsEvent) => void, onInvalid: (cause: unknown) => void): Promise<Unsubscribe>;
 }
 
 export interface SpawnPort {
