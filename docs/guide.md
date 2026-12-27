@@ -20,15 +20,17 @@ Combine puts all of your machines in one window. The left column is the **rail**
 
 ### The Tracker
 
-Agents can leave you a note of what they need: a decision, a review, or work they suggest. Combine lists these for all your hosts in the **Tracker**, at the bottom of the rail above **Settings**. It appears with the first item. The number beside its name is how many items wait for you.
+Agents can leave you a note of what they need: a decision, a review, or work they suggest. Combine lists these for all your hosts in the **Tracker**, at the bottom of the rail above **Settings**. It appears with the first item. The number beside its name is how many items wait for you, in all spaces.
 
+- **By space:** a flag with a number on a space's row says how many wait for you there. Click it to select the space and see them. The list shows **This space** or **All**; when this space has nothing, it says how many wait in others.
 - **Groups:** **Waiting for you** and **To do** are open at first; **In progress**, **Blocked**, **Postponed** and **Done** are closed. Click a group's name to open or close it.
-- **Read an item:** click its title for the details. Web links open in your browser. A link to a panel shows that panel, and a link to a Markdown file opens it as **Open file…** does, in the item's space.
-- **Go to the agent:** click the line under the title. It shows the agent's terminal, or the space if the terminal is gone. Nothing is sent.
-- **Start** (on a to-do) tells the agent to begin. The row then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
+- **Read an item:** click it to open it in a popup, with its details, links and buttons. Drag the popup by its header, or resize it at an edge. It follows the item while it is open. Web links open in your browser. A link to a panel shows that panel, and a link to a Markdown file opens it as **Open file…** does, in the item's space.
+- **Answer a question:** click it, then **Answer on the panel**. In a tile, a click on the question goes there at once.
+- **Go to the agent:** press **Go to terminal** in the popup, or click the line under the title in a tile. It shows the agent's terminal, or the space if the terminal is gone. Nothing is sent.
+- **Start** (on a to-do) tells the agent to begin. The item then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
 - **Done** closes an item, and **Reopen** in the **Done** group brings it back.
 - **Postpone** puts an item away until later: in 1 hour, tomorrow or Monday at 9:00, or a date and time of your own, at most a year ahead. It waits in **Postponed**, isn't counted in the list or on the dock icon, and returns by itself at its time, without a sound or a notice. **Bring back** returns it at once. Questions can't be postponed.
-- **In a tile:** click a tile's `+` and pick **Tracker**, or run **Show the tracker here** in the command palette, to have the list beside your terminals. While it is empty, it says what shows up there. Above it, **Show** picks all items, those of this space, or those of the selected agent, the one whose terminal is active. The rail always lists all.
+- **In a tile:** click a tile's `+` and pick **Tracker**, or run **Show the tracker here** in the command palette, to have the list beside your terminals. While it is empty, it says what shows up there. Above it, **Show** picks all items, those of this space, or those of the selected agent, the one whose terminal is active. The rail has its own choice.
 
 A new item never takes the keyboard, opens anything or moves the row you are pointing at. While your pointer is in the rail the list keeps its size: scroll it to see what has come in, or move the pointer away.
 
