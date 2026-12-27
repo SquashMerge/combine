@@ -36,7 +36,7 @@ A new item never takes the keyboard, opens anything or moves the row you are poi
 
 Two actions in the rail manage the herdr spaces that herdr-core keeps on a connected host:
 
-- **New space…** picks a connected host, asks for a name and an existing folder on it: type an absolute path, or click **Browse** to pick one. **Create** checks the folder, adds the space and tries to start one shell in that folder. If the shell doesn't start, Combine tells you and leaves the space in place; inspect it from **Manage spaces…** to start a shell later.
+- **New space…** picks a connected host, asks for a name and an existing folder on it: type an absolute path, or click **Browse** to pick one. **Create** checks the folder, adds the space and tries to start one shell in that folder. If the shell doesn't start, Combine tells you and leaves the space in place; inspect it from **Manage…** to start a shell later.
 - **Manage…** (Manage spaces) lists every herdr space on the host, including empty ones. **Close space…** previews every terminal session that will end — both sessions in that space and dependent sessions started from a terminal in it (with their own space names) — and closes only after you confirm. Your project files on disk are not touched.
 - If herdr-core can't confirm whether a create, start or close succeeded, Combine reports the outcome as unknown and never retries automatically. Open **Manage…** and click **Refresh** to check the current list.
 
@@ -357,9 +357,20 @@ Panels in a space coordinate through **selection keys** such as `selected_issue`
   - **Closing with comments not sent** asks first: **Keep open**, or **Discard and close**. If the popup goes for another reason, such as a related link or another space, the comments stay: open the pull request again, or press **Show** on the line in the space.
   - **Quitting** (`Cmd+Q`), closing the window and reloading also ask while a popup's comments aren't sent. Quitting from the Dock or the app switcher, and logging out, don't ask, and drop them. If the window has hung, quit again after 2 seconds.
   - If Combine can't tell whether a message arrived, it says so. Look in the agent's terminal before you press **Send again**.
+  - **Move and resize:** drag the popup by its header, and its edges or corners to resize it, for example to give a side-by-side diff the whole window. It opens again where you left it. Double-click the header for the standard size. See [Popups](#moving-and-resizing-popups).
   - Dismiss with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
   - If the popup's execution manifest isn't approved yet, click **Review and approve** right inside the popup.
 - Press `Escape` on a focused list row to clear the selection, where the list's View supports clearing it.
+
+### Moving and resizing popups
+
+The detail popup and the records popup each remember one place and size on this machine, for all your spaces.
+
+- **Move:** drag the header. **Resize:** drag an edge or a corner. `Escape` while you drag puts the popup back.
+- **Standard size:** double-click the header.
+- **With the keyboard:** press `Tab` until the grip in the lower right corner shows (`Shift+Tab` from **Close** in the detail popup gets there at once). The arrow keys resize, `Alt` with an arrow key moves, `Shift` takes bigger steps, and `Home` restores the standard size.
+
+A popup always stays inside the window. In a smaller window it shrinks, and it gets its size back when the window grows. Until you resize it, it is as large as what it shows.
 
 ## Clickable related links
 
@@ -472,6 +483,7 @@ A terminal with a subscription has a mark in the rail that says which way events
 | **Diffs** | `Shift+C` on a line | Comment on its old side |
 | **Diffs** | `Escape` on a line | Go back to the file (a popup stays open) |
 | **Detail popup** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Switch tabs (**Detail**, **Checks**, **Diff**) |
+| **Popup's grip** | Arrow keys (`Alt` to move, `Shift` for bigger steps, `Home` for the standard size) | Resize or move the detail or records popup |
 | **Dialogs & popups** | `Escape` | Close the active dialog, picker, palette or detail popup |
 | **Terminals (macOS)** | `Cmd+V` or `Ctrl+V` | Paste an image from the clipboard into the host terminal folder when no plain text is on the clipboard |
 
@@ -489,6 +501,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | `hosts.json` | Configured hosts, SSH destinations or local socket path, rail order, and recorded `host_id`s |
 | `settings.json` | App-wide theme and font settings, including **Follow herdr** (enabled by default; reads `$HERDR_APP_HOME` or `~/.config/herdr-app/`) |
 | `hosts/<host-id>.json` | Per-client UI state: last space, space order, collapsed state, active tabs, active terminal, selection state, table view state, and the shown layout tab with each tab's focused tile |
+| `popups.json` | Where you left the detail popup and the records popup, and their sizes |
 
 ### Agent host (daemon and CLI)
 

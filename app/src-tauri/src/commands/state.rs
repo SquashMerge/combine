@@ -8,6 +8,7 @@ use tauri::State;
 
 use crate::hosts::model::DecimalU64;
 use crate::state::model::{ClientSpaceState, ClientStateFile, LastSpace};
+use crate::state::popups::{Popup, PopupBox, PopupBoxes};
 use crate::state::service::{ClientStateView, ClientStates};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -202,6 +203,24 @@ pub fn set_host_collapsed(
         .map_err(|err| err.to_string())
 }
 
+/// Where the user left the app's popups; a popup that was never moved is left out.
+#[tauri::command]
+pub fn popup_boxes(boxes: State<'_, PopupBoxes>) -> BTreeMap<Popup, PopupBox> {
+    boxes.load()
+}
+
+/// Stores where the user left one popup, or forgets it when `place` is null.
+#[tauri::command]
+pub fn set_popup_box(
+    boxes: State<'_, PopupBoxes>,
+    popup: Popup,
+    place: Option<PopupBox>,
+) -> Result<(), String> {
+    boxes
+        .set(popup, place)
+        .map_err(|err| format!("could not write the popups' places: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +283,23 @@ mod tests {
         let json = serde_json::to_value(state).unwrap();
         assert!(json.get("selectionState").is_none());
         assert!(json.get("groupState").is_none());
+    }
+
+    #[test]
+    fn popup_places_cross_as_the_webview_reads_and_sends_them() {
+        let fixture = |name: &str| -> Value {
+            let path = format!("{}/../web/test/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture is readable"))
+                .expect("fixture is JSON")
+        };
+        let places = fixture("popup-boxes.json");
+        let read: BTreeMap<Popup, PopupBox> =
+            serde_json::from_value(places.clone()).expect("reads");
+        assert_eq!(read.len(), 2);
+        assert_eq!(serde_json::to_value(read).expect("serialize"), places);
+        let commands = &fixture("ipc-contract.json")["commands"];
+        assert_eq!(commands["popupBoxes"], "popup_boxes");
+        assert_eq!(commands["setPopupBox"], "set_popup_box");
     }
 
     #[test]

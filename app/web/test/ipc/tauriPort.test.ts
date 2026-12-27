@@ -10,7 +10,9 @@ import {
   HOSTS_SNAPSHOT_COMMAND,
   RETRY_HOST_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
+  POPUP_BOXES_COMMAND,
   SET_HOST_COLLAPSED_COMMAND,
+  SET_POPUP_BOX_COMMAND,
   SET_LAST_SPACE_COMMAND,
   SET_SPACE_ORDER_COMMAND,
 } from '../../src/ipc/names';
@@ -172,6 +174,26 @@ describe('createTauriClientStatePort', () => {
     expect(calls).toEqual([
       { cmd: SET_SPACE_ORDER_COMMAND, args: { hostId, spaceOrder: ['/work/b', '/work/a'] } },
       { cmd: SET_HOST_COLLAPSED_COMMAND, args: { hostId, collapsed: true } },
+    ]);
+  });
+
+  it("reads and sends the popups' places", async () => {
+    const places = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'popup-boxes.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const calls: { cmd: string; args: unknown }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+      return cmd === POPUP_BOXES_COMMAND ? places : null;
+    });
+    const port = createTauriClientStatePort();
+    expect(await port.loadPopups()).toEqual(places);
+    const place = { left: 40, top: 60, width: null, height: null };
+    await port.setPopup('records', place);
+    await port.setPopup('detail', null);
+    expect(calls.slice(1)).toEqual([
+      { cmd: SET_POPUP_BOX_COMMAND, args: { popup: 'records', place } },
+      { cmd: SET_POPUP_BOX_COMMAND, args: { popup: 'detail', place: null } },
     ]);
   });
 });

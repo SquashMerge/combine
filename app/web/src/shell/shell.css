@@ -1223,6 +1223,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .records-modal {
+  position: relative;
   display: flex;
   flex-direction: column;
   width: min(960px, 90vw);
@@ -1246,6 +1247,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .detail-modal {
+  position: relative;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -1388,10 +1390,12 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 .records-modal-body {
   display: flex;
-  flex: 1 1 auto;
+  /* Gives up its room before the request thread under it: a long table never cuts Ask off. */
+  flex: 1 1000 auto;
   flex-direction: column;
-  /* Less in a short window, so a footer holding an error keeps Pin and Close in view. */
-  min-height: min(240px, 30vh);
+  /* Less in a short window, so a footer holding an error keeps Pin and Close in view, and none in one
+     with room for little else than the buttons. */
+  min-height: clamp(0px, 100vh - 260px, min(240px, 30vh));
   overflow: hidden;
 }
 
@@ -1728,7 +1732,6 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .records-modal:has(.request-box) > .records-modal-body {
-  flex-shrink: 1000;
   /* A tall window keeps some of the panel in sight; a short one none. */
   min-height: clamp(0px, 100vh - 520px, 192px);
 }
@@ -1738,13 +1741,212 @@ li[data-dimmed="true"] > .terminal-entry .name {
   max-height: 24vh;
 }
 
-/* Shrinks with a short window, so that Pin and Close stay inside the modal. */
+/*
+ * Shrinks with a short window, so that Pin and Close stay inside the modal. Once the list has given all
+ * its room the thread scrolls, between its line and the box's buttons: Ask and Send stay in reach.
+ */
 .records-modal > .request-thread {
   flex: 0 1 auto;
   min-height: 0;
   padding: 8px 0 0;
+  /* What takes the focus isn't left under either of them. */
+  scroll-padding: 36px 0;
+}
+
+.records-modal > .request-thread > .request-line,
+.records-modal > .request-thread > .request-box > .request-buttons {
+  position: sticky;
+  z-index: 1;
+  background: var(--surface);
+}
+
+.records-modal > .request-thread > .request-line {
+  top: 0;
+  /* Over what scrolls by in the padding above it. */
+  box-shadow: 0 -8px var(--surface);
+}
+
+/* A window under 240px may not hold the whole row: there it scrolls with the rest, so all of it can be reached. */
+.records-modal > .request-thread > .request-box > .request-buttons {
+  bottom: min(0px, (100vh - 240px) * 1000);
+}
+
+/* A window under 340px has no room for both and the field between them: there the line scrolls too. */
+.records-modal > .request-thread:has(> .request-box) {
+  scroll-padding: clamp(0px, (100vh - 340px) * 1000, 36px) 0 clamp(0px, (100vh - 239px) * 1000, 36px);
+}
+
+.records-modal > .request-thread:has(> .request-box) > .request-line {
+  top: min(0px, (100vh - 340px) * 1000);
+}
+
+/* The agents' menu gives way before the buttons take a second row. */
+.records-modal > .request-thread .request-buttons > select {
+  flex: 1 1 100px;
+  max-width: 240px;
+}
+
+/* Pulled taller, the field leaves the title, the panel's least height, the thread's line, the buttons and the
+   footer their room, so its own corner stays in sight. */
+.records-modal > .request-thread textarea {
+  --most: var(--popup-height, min(80vh + 42px, 100vh - 24px));
+  max-height: max(54px, min(var(--most) - 300px, 120px), var(--most) - 492px);
 }
 
 .request-row + .request-row {
   border-top: 1px solid var(--raised);
+}
+
+/*
+ * A popup the user moved or resized (usePopupBox.ts). `left` and `top`, and the sizes the user chose, are
+ * in its style; an axis without one keeps the popup's own size. `data-sized` marks a chosen height,
+ * which `--popup-height` repeats: what is in the popup then fills it.
+ */
+.detail-modal[data-placed],
+.records-modal-backdrop > .records-modal[data-placed] {
+  position: absolute;
+  box-sizing: border-box;
+}
+
+.detail-modal[data-placed] {
+  width: min(960px, 100vw - 24px);
+  max-height: calc(100vh - 24px);
+}
+
+.records-modal[data-placed] {
+  width: min(min(960px, 90vw) + 42px, 100vw - 24px);
+}
+
+.records-modal-backdrop > .records-modal[data-placed] {
+  max-height: min(80vh + 42px, 100vh - 24px);
+}
+
+.records-modal-backdrop > .records-modal[data-placed]:has(.request-box) {
+  max-height: min(max(80vh + 42px, 480px), 100vh - 24px);
+}
+
+.records-modal-backdrop > .records-modal[data-placed][data-sized="height"] {
+  max-height: none;
+}
+
+[data-sized="height"] > .detail-modal-body,
+[data-sized="height"] > .detail-modal-body > .data-panel[data-fill],
+[data-sized="height"] > .records-modal-body > .data-panel,
+[data-sized="height"] > .records-modal-body .combine-records {
+  flex: 1 1 auto;
+}
+
+/* A View that is one table takes the height too, and scrolls by itself. */
+[data-sized="height"] > .detail-modal-body > .data-panel:has(> .data-panel-page > .data-panel-content:not([hidden]) > .combine-view__action-boundary > .combine-view__table) {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+[data-sized="height"] > .detail-modal-body .data-panel-content:not([hidden]):has(> .combine-view__action-boundary > .combine-view__table) {
+  display: flex;
+  flex-direction: column;
+}
+
+[data-sized="height"] > .detail-modal-body .data-panel-content > .combine-view__action-boundary > .combine-view__table {
+  flex: 1 1 0;
+  block-size: auto;
+  min-block-size: 7rem;
+}
+
+[data-sized="height"] > .detail-comments {
+  max-height: 40%;
+}
+
+/* A long title leaves room for the rest. */
+[data-sized="height"] > .detail-modal-header h2 {
+  max-height: 78px;
+}
+
+.records-modal[data-sized="height"] > h2 {
+  flex: none;
+  max-height: 78px;
+  overflow: auto;
+}
+
+/* The body takes what the thread and the footer leave, and gives way to the request box first. */
+.records-modal[data-sized="height"] > .records-modal-body {
+  flex: 1 1 0;
+  min-height: clamp(0px, var(--popup-height) - 420px, 192px);
+}
+
+/* With a record's fields open the panel keeps the room they need, so a low popup scrolls it. */
+.records-modal[data-sized="height"] > .records-modal-body:has(> .record-sheet-layer) {
+  overflow: auto;
+}
+
+.records-modal[data-sized="height"] > .request-thread {
+  max-height: none;
+}
+
+.popup-edge {
+  position: absolute;
+  touch-action: none;
+}
+
+.popup-edge:is([data-popup-edge="n"], [data-popup-edge="s"]) {
+  left: 12px;
+  right: 12px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.popup-edge:is([data-popup-edge="w"], [data-popup-edge="e"]) {
+  top: 12px;
+  bottom: 12px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.popup-edge:is([data-popup-edge="nw"], [data-popup-edge="ne"], [data-popup-edge="sw"], [data-popup-edge="se"]) {
+  /* Square past the popup's round corner, so that a press just off the curve doesn't close the popup. */
+  width: 14px;
+  height: 14px;
+}
+
+.popup-edge:is([data-popup-edge="nw"], [data-popup-edge="se"]) {
+  cursor: nwse-resize;
+}
+
+.popup-edge:is([data-popup-edge="ne"], [data-popup-edge="sw"]) {
+  cursor: nesw-resize;
+}
+
+.popup-edge[data-popup-edge^="n"] {
+  top: -1px;
+}
+
+.popup-edge[data-popup-edge^="s"] {
+  bottom: -1px;
+}
+
+.popup-edge[data-popup-edge$="w"] {
+  left: -1px;
+}
+
+.popup-edge[data-popup-edge$="e"] {
+  right: -1px;
+}
+
+/* For the keyboard: the pointer has the corner under it. */
+.popup-grip {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  min-height: 0;
+  padding: 1px;
+  border: 0;
+  border-radius: 4px;
+  color: transparent;
+  pointer-events: none;
+}
+
+.popup-grip:focus-visible {
+  color: var(--text);
+  outline-offset: 0;
 }

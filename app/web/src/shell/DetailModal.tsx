@@ -11,6 +11,8 @@ import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { ApproveSheet, trapDialogTab } from './ApproveSheet';
 import { CloseQuestion, CommentStrip } from './DetailComments';
 import { giveFocusTo } from './dialogFocus';
+import { PopupHandles } from './PopupHandles';
+import { type PopupPlacement, usePopupBox } from './usePopupBox';
 import { type DetailCommentsOffer, type DetailKey, unsent, useDetailEntry, usePopupComments } from './useDetailComments';
 
 interface DetailModalProps {
@@ -23,6 +25,8 @@ interface DetailModalProps {
   relatedNotice?: string | null;
   /** The comments on what popups show. Without it there is no commenting. */
   comments?: DetailCommentsOffer | undefined;
+  /** Where the user left the popup. Without it the popup can't be moved. */
+  placement?: PopupPlacement;
   /** Claim immediately before moving focus. The activating gesture may have lost the race. */
   claim(): boolean;
   ownerIsLive?(): boolean;
@@ -80,7 +84,7 @@ const DRAWS: Readonly<Record<string, PopupAnchor['type']>> = {
   'combine/issue-detail': 'passage', 'combine/pr-detail': 'passage', 'combine/diff': 'diff',
 };
 
-export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, comments, claim, ownerIsLive, onClose }: DetailModalProps) {
+export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, comments, placement, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
   const [title] = useState(() => views[0]?.title || 'Detail');
   // The next popup starts with the reviewers' threads shown and closed.
@@ -96,6 +100,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
   const returnFromReview = useRef<typeof review>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
+  const popup = usePopupBox('detail', dialog, placement);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   const backdrop = useRef<{ pointer: number; released: boolean } | null>(null);
   const claimRef = useRef(claim);
@@ -222,7 +227,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
           if (close && reviewing === null) requestClose();
         }}
       >
-        <div className="detail-modal" ref={dialog} role="dialog" aria-modal={reviewing === null}
+        <div className="detail-modal" ref={dialog} {...popup.props} role="dialog" aria-modal={reviewing === null}
           aria-labelledby={`${id}-title`} data-testid="detail-modal"
           onFocus={(event) => {
             if (!asking) lastFocus.current = event.target;
@@ -238,7 +243,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
             } else trapDialogTab(event, dialog.current, heading.current);
           }}
         >
-          <header className="detail-modal-header">
+          <header className="detail-modal-header" data-popup-header>
             <h2 ref={heading} id={`${id}-title`} tabIndex={-1}>{title}</h2>
             <button type="button" data-testid="detail-close" onClick={requestClose}>Close</button>
           </header>
@@ -246,7 +251,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
             <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
           )}
           {multi && (
-            <div className="detail-modal-tabs" role="tablist" aria-label="Detail views">
+            <div className="detail-modal-tabs" role="tablist" aria-label="Detail views" data-popup-header>
               {tabs.map((tab, at) => (
                 <button key={at} ref={(button) => { buttons.current[at] = button; }}
                   type="button" role="tab" id={`${id}-tab-${at}`} aria-controls={`${id}-view-${at}`}
@@ -280,6 +285,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
             store?.discard(commentKey!);
             onClose();
           }} />}
+          <PopupHandles onKeyDown={popup.onGripKeyDown} />
         </div>
       </div>
       {reviewing !== null && (

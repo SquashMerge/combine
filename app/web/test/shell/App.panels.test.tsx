@@ -15,6 +15,7 @@ import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
+import type { PopupBoxes } from '../../src/model/popupBox';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { MemoryPanelPort, loadPanelsEventFixture } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
@@ -62,14 +63,16 @@ function hostsPortOf(): MemoryHostsPort {
   return new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH), space(HOST_A, '/src/beta')])]));
 }
 
-async function mount(panelPort: MemoryPanelPort, hostsPort: MemoryHostsPort = hostsPortOf()) {
+async function mount(panelPort: MemoryPanelPort, hostsPort: MemoryHostsPort = hostsPortOf(), popups: PopupBoxes = {}) {
   const layoutPort = new MemoryLayoutPort();
+  const clientStatePort = new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, saved()]]));
+  clientStatePort.popups = popups;
   layoutPort.onWatch = (_host, _space, request) => { panelPort.watchRequest = request; };
   render(
     <App
       terminalPort={new MemoryTerminalPort()}
       port={hostsPort}
-      clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, saved()]]))}
+      clientStatePort={clientStatePort}
       layoutPort={layoutPort}
       panelPort={panelPort}
       newTileId={() => 't-new'}
@@ -823,11 +826,11 @@ describe('App records modal and approval', () => {
     b: { type: 'tile', id: 't2', panels: [], active: null },
   };
 
-  async function setup() {
+  async function setup(popups?: PopupBoxes) {
     const panelPort = new MemoryPanelPort();
     panelPort.autoAnswer((panel) => (panel === 'p0' ? content('p0') : recordsContent(panel, '3')));
     const hostsPort = hostsPortOf();
-    const layoutPort = await mount(panelPort, hostsPort);
+    const layoutPort = await mount(panelPort, hostsPort, popups);
     act(() => layoutPort.push(HOST_A, layoutOf(modalRoot)));
     return { panelPort, layoutPort, hostsPort };
   }
@@ -843,6 +846,13 @@ describe('App records modal and approval', () => {
     expect(screen.getByText('1 more waiting')).toBeTruthy();
     await waitFor(() => expect(dialog().querySelector('[data-view-state="current"]')).not.toBeNull());
     expect(dialog().textContent).toContain('hello');
+  });
+
+  it('opens where the user left the popup, and not where the detail popup was', async () => {
+    const detail = { left: 500, top: 300, width: 400, height: 300 };
+    const { panelPort } = await setup({ detail, records: { left: 40, top: 60, width: 640, height: 420 } });
+    emitList(panelPort, [base(), records('a')]);
+    await waitFor(() => expect(dialog().style.cssText).toContain('left: 40px; top: 60px; width: 640px; height: 420px'));
   });
 
   it('modal_close_sends_the_revision_shown', async () => {
