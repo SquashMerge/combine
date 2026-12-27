@@ -2,6 +2,10 @@
 
 Combine is one desktop window over the herdr-core agent terminals on each of your machines, plus panels the agents build next to them. `SPEC.md` is the source of truth for what to build: read the relevant section before starting work, and update it in the same change when a decision changes.
 
+## Telling the operator what you need
+
+If the Combine tools are available (`tracker_add` and the others of `combine mcp`): when you need the operator to decide, review or do something, add it with `tracker_add`, and mark it done with `tracker_update` as soon as it is dealt with. Don't add your own plan, progress reports, or a question you already asked in the terminal or with `respond`: Combine shows those by itself.
+
 ## Before writing code
 
 - **Terminal backend:** herdr-core, the `hc` CLI. Read its API with `hc schema`. Ignore the older `herdr` TUI app and its `herdr api schema`.
