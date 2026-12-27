@@ -4,7 +4,7 @@ import { FONT_FAMILY } from '../src/model/tokens';
 import { cssFiles, filesUnder, parseRules, read, relativeToWeb, srcRoot, stripComments } from './support/css';
 
 const NOT_SET_BY_THE_LOOK = ['--font-display', '--disabled-opacity'];
-const OTHER_ALLOWED = ['--records-columns'];
+const OTHER_ALLOWED = ['--popup-height', '--records-columns', '--sheet-room'];
 
 const tokensPath = `${srcRoot}/shell/tokens.css`;
 const tokenNames = Object.keys(parseRules(read(tokensPath))[0]?.declarations ?? {});
@@ -25,7 +25,7 @@ const references = (text: string): string[] =>
 describe('look CSS variables', () => {
   it('equal tokens.css declarations with the two the look does not set', () => {
     expect([...LOOK_VARIABLE_NAMES, ...NOT_SET_BY_THE_LOOK].sort()).toEqual([...tokenNames].sort());
-    expect(tokenNames).toHaveLength(26);
+    expect(tokenNames).toHaveLength(31);
   });
 
   it('--font-ui and --font-mono are set by the look', () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ParamListing, PanelTypeListing, SettingsListing, SpacePlugins } from '../../src/model/panels';
-import { EVENTS_PANEL_TYPE } from '../../src/model/builtInPanels';
+import { CHANGES_PANEL_TYPE, EVENTS_PANEL_TYPE } from '../../src/model/builtInPanels';
 import { builtInGroups, neededParams, otherParams, parseField, pickerGroups, sameScalar } from '../../src/model/pluginPicker';
 
 function param(change: Partial<ParamListing> & { name: string }): ParamListing {
@@ -140,7 +140,7 @@ describe('sameScalar', () => {
 });
 
 describe('builtInGroups', () => {
-  it('lists_the_built_in_group_with_the_events_type', () => {
+  it('lists_the_built_in_group_with_its_types', () => {
     expect(builtInGroups()).toEqual([
       {
         id: 'combine@1',
@@ -148,7 +148,7 @@ describe('builtInGroups', () => {
         description: 'Panels that come with Combine',
         enabled: true,
         reason: null,
-        types: [EVENTS_PANEL_TYPE],
+        types: [EVENTS_PANEL_TYPE, CHANGES_PANEL_TYPE],
       },
     ]);
   });

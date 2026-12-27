@@ -106,9 +106,13 @@ fn shipped_daemon_ignores_the_test_app_variable() {
 }
 
 #[test]
-fn shipped_binary_has_no_mcp_fixture_override() {
+fn shipped_binary_has_no_test_overrides() {
     let binary = fs::read(env!("CARGO_BIN_EXE_combined")).unwrap();
-    for name in ["COMBINE_TEST_MCP_CA_FILE", "COMBINE_TEST_MCP_HTTPS_URL"] {
+    for name in [
+        "COMBINE_TEST_MCP_CA_FILE",
+        "COMBINE_TEST_MCP_HTTPS_URL",
+        "COMBINE_TEST_AGENT_HOME",
+    ] {
         assert!(
             !binary
                 .windows(name.len())

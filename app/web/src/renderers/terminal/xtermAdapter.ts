@@ -12,9 +12,12 @@ import {
   KittyFlagStack,
   PaintStartScanner,
 } from './kittyKeyboard';
-import { blankImagePlaceholders } from './imagePlaceholders';
+import { ImageLayer } from './imageLayer';
+import { keepImagePlaceholders } from './imagePlaceholders';
+import { GraphicsScanner } from './kittyGraphics';
 import { isSgrMotionReport, isX10MotionReport } from './mouseReport';
 import { TERMINAL_HISTORY_LINES } from './settings';
+import { decodeWithWebview, GraphicsCommands, TerminalImages } from './terminalImages';
 
 const encoder = new TextEncoder();
 
@@ -23,6 +26,8 @@ function isFocusReport(data: string): boolean {
 }
 
 const CONTROL_V = '\x16';
+/** How long a paint that doesn't go on keeps modified keys legacy (#397). */
+const PAINT_MAIN_HALF_MS = 500;
 
 /** A Ctrl+V keydown with no other modifier: the key xterm turns into ^V, read from its key code. */
 function isControlV(event: KeyboardEvent): boolean {
@@ -36,7 +41,7 @@ function isControlV(event: KeyboardEvent): boolean {
   );
 }
 
-export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, initial) => {
+export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, initial, kept) => {
   const child = document.createElement('div');
   child.className = 'terminal-view__xterm';
   host.appendChild(child);
@@ -60,7 +65,27 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   const unicode11 = new Unicode11Addon();
   terminal.loadAddon(unicode11);
   terminal.unicode.activeVersion = '11';
-  blankImagePlaceholders(terminal);
+
+  // Inline images (#441): the kitty graphics commands in the output fill `images`, and the layer
+  // draws them over the placeholder cells the program printed. RIS clears them; a paint doesn't,
+  // since it repeats the cells and not the images.
+  const images = kept ?? new TerminalImages(decodeWithWebview);
+  const graphicsCommands = new GraphicsCommands(images);
+  const imageLayer = new ImageLayer(terminal, keepImagePlaceholders(terminal), images);
+  // Once a frame, however many commands the output holds.
+  let imageFrame: number | null = null;
+  const stopImages = images.subscribe(() => {
+    imageFrame ??= requestAnimationFrame(() => {
+      imageFrame = null;
+      imageLayer.drawAll();
+    });
+  });
+  terminal.onRender(({ start, end }) => imageLayer.draw(start, end));
+  terminal.onSelectionChange(() => imageLayer.drawAll());
+  terminal.parser.registerEscHandler({ final: 'c' }, () => {
+    graphicsCommands.reset();
+    return false;
+  });
 
   // xterm answers DECXCPR through onData synchronously, right after this handler returns false.
   let capturing = false;
@@ -145,8 +170,15 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   const c1Controls = new C1Detector();
   let suspended = false;
   let paintPending = false;
+  // A paint of the alternate screen restores the main screen and its flags first, and may arrive
+  // in pieces (#397). So from its `CSI ? 1049 l` keys send their legacy bytes until the switch to
+  // the alternate screen, or `CSI ? 9001 h/l`, which herdr-core writes last in every paint. That
+  // is a mode and no promised end, so the wait has a limit too. No key is held back for it.
+  let mainHalfUntil = 0;
   const paintStart = (): void => {
     kittyReset();
+    mainHalfUntil = 0;
+    graphicsCommands.dropUpload();
     paintPending = true;
   };
   const c1Control = (): void => {
@@ -158,13 +190,24 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       paintPending = false;
       suspended = false;
       kittyReset();
+      mainHalfUntil = performance.now() + PAINT_MAIN_HALF_MS;
     }
+    if (params.includes(9001)) mainHalfUntil = 0;
     return false;
   });
+  terminal.parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => {
+    if (params.includes(1049) || params.includes(9001)) mainHalfUntil = 0;
+    return false;
+  });
+  const graphics = new GraphicsScanner();
   const writeOutput = (bytes: Uint8Array, done?: () => void): void => {
     const cuts = [
       ...paintStarts.scan(bytes).map((at) => ({ at, apply: paintStart })),
       ...c1Controls.scan(bytes).map((at) => ({ at, apply: c1Control })),
+      ...graphics.scan(bytes).map(({ at, command }) => ({
+        at,
+        apply: () => (command === null ? graphicsCommands.dropUpload() : graphicsCommands.apply(command)),
+      })),
     ].sort((a, b) => a.at - b.at);
     let from = 0;
     for (const cut of cuts) {
@@ -224,6 +267,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       domEvent.keyCode !== 229 &&
       !domEvent.metaKey &&
       !suspended &&
+      performance.now() >= mainHalfUntil &&
       (kittyStack().current() & DISAMBIGUATE) !== 0
         ? encodeDisambiguated(domEvent)
         : null;
@@ -413,6 +457,11 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       disposed = true;
       child.removeEventListener('focusin', callbacks.onFocus);
       child.removeEventListener('paste', onPaste, true);
+      imageLayer.dispose();
+      stopImages();
+      if (imageFrame !== null) cancelAnimationFrame(imageFrame);
+      graphicsCommands.end();
+      if (kept === undefined) images.dispose();
       webgl?.dispose();
       webgl = null;
       unicode11.dispose();

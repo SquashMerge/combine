@@ -4,6 +4,7 @@ import { parseClientState } from '../model/clientState';
 import { type HostsSnapshot, parseHostsSnapshot } from '../model/hosts';
 import { parseDecimalU64 } from '../model/ids';
 import { parseLayoutEvent } from '../model/layout';
+import { parsePopupBoxes } from '../model/popupBox';
 import {
   CLIENT_STATE_COMMAND,
   HOSTS_EVENT,
@@ -11,10 +12,12 @@ import {
   LAYOUT_EVENT,
   MUTATE_LAYOUT_COMMAND,
   OPEN_URL_COMMAND,
+  POPUP_BOXES_COMMAND,
   RETRY_HOST_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
   SET_HOST_COLLAPSED_COMMAND,
   SET_LAST_SPACE_COMMAND,
+  SET_POPUP_BOX_COMMAND,
   SET_SPACE_ORDER_COMMAND,
   UNWATCH_LAYOUT_COMMAND,
   WATCH_LAYOUT_COMMAND,
@@ -61,6 +64,12 @@ export function createTauriClientStatePort(): ClientStatePort {
     async setCollapsed(hostId, collapsed) {
       await invoke(SET_HOST_COLLAPSED_COMMAND, { hostId, collapsed });
     },
+    async loadPopups() {
+      return parsePopupBoxes(await invoke(POPUP_BOXES_COMMAND));
+    },
+    async setPopup(popup, place) {
+      await invoke(SET_POPUP_BOX_COMMAND, { popup, place });
+    },
   };
 }
 
@@ -89,7 +98,7 @@ export function createTauriOpenUrlPort(): OpenUrlPort {
       try {
         await invoke(OPEN_URL_COMMAND, { url });
       } catch {
-        // Refused or failed: the link stays inert.
+        return false;
       }
     },
   };

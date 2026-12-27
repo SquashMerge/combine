@@ -9,6 +9,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use combined::adapters::loader::{DiagramLimits, PeleDiagramCheck, MEMORY_LIMIT};
+use combined::core::NOTE_DIAGRAM_LIMITS;
+use combined::ports::{BlockCheck, DiagramCheck};
 use diagram_support::{
     calibrate_time_limit, class_diagram, class_diagram_of_bytes, slow_input,
     smallest_memory_limit_that_starts, smallest_memory_limit_that_validates, timed, CLASS, MIB,
@@ -208,4 +210,58 @@ async fn diagram_validation_benchmark() {
         "diagram_bench go={go} warm_p95_200_kb_ms={p95:.1} limit_ms=5000 smallest_cap_200_kb_mib={} limit_mib={LIMIT_MIB}",
         mib_or_over(cap200)
     );
+}
+
+/// `from` nodes joined to `to` nodes with `&`, each with a label of `label` bytes.
+fn dense_block(from: usize, to: usize, label: usize) -> String {
+    let side = |prefix: &str, n: usize| {
+        let nodes: Vec<String> = (0..n)
+            .map(|i| format!("{prefix}{i}[{}]", "word ".repeat(label / 5)))
+            .collect();
+        nodes.join(" & ")
+    };
+    format!("flowchart LR\n{} --> {}\n", side("a", from), side("b", to))
+}
+
+/// The most a block of a document can ask of the engine (#501). Run it alone with
+/// `cargo test --release -p combined --test diagram_bench note_blocks -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "benchmark: run under heavy.sh, release"]
+async fn note_blocks_benchmark() {
+    let chain: String = (0..500).map(|i| format!("n{i} --> n{}\n", i + 1)).collect();
+    let nodes: String = (0..3_300).map(|i| format!("n{i}\n")).collect();
+    let inputs = [
+        ("500_edges_fan_out", dense_block(20, 25, 5)),
+        ("500_edges_long_labels", dense_block(20, 25, 400)),
+        ("500_edges_1_to_500", dense_block(1, 500, 5)),
+        ("500_edges_chain", format!("flowchart TD\n{chain}")),
+        ("3300_nodes", format!("flowchart TD\n{nodes}")),
+        ("20_kb_classes", class_diagram_of_bytes(20_000)),
+    ];
+    let check = warm_checker(DiagramLimits::default()).await;
+    for (name, source) in inputs {
+        let mut samples = Vec::new();
+        let mut last = None;
+        for run in 0..23 {
+            let started = std::time::Instant::now();
+            let answer = check.check_block(BlockCheck {
+                source: source.clone(),
+                limits: NOTE_DIAGRAM_LIMITS.block,
+                within: Duration::from_secs(60),
+            });
+            last = Some(answer.recv().expect("an answer"));
+            if run >= 3 {
+                samples.push(ms(started.elapsed()));
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "diagram_bench metric=note_block input={name} bytes={} unit=ms n={} p50={:.1} p95={:.1} max={:.1} answer={last:?}",
+            source.len(),
+            samples.len(),
+            percentile(&samples, 0.5),
+            percentile(&samples, 0.95),
+            samples[samples.len() - 1],
+        );
+    }
 }

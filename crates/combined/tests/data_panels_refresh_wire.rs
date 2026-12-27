@@ -239,6 +239,7 @@ fn a_followed_refresh_uses_only_the_requesters_offered_base_and_generation() {
             .unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
     assert!(world.engine.wait_for_runs(3));
     world.finish(2, "[]");
@@ -535,6 +536,7 @@ fn select(world: &mut World, request: u64, id: &str) {
             .unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
 }
 

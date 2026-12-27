@@ -9,7 +9,7 @@ import { App } from '../../src/shell/App';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { type ClientStateWrite, MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -20,7 +20,7 @@ const connected = { kind: 'connected' } as const;
 const layout: LayoutSnapshot = {
   space: PATH,
   layoutRevision: '1' as DecimalU64,
-  root: { type: 'tile', id: 't1', panels: ['rec'], active: 'rec' },
+  tabs: oneTab({ type: 'tile', id: 't1', panels: ['rec'], active: 'rec' }),
   readOnly: false,
   error: null,
   dropped: null,
@@ -108,7 +108,7 @@ async function mount(state: ClientState, panels: PanelList | null = list(['rec']
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   act(() => layoutPort.push(HOST_A, layout));
   if (panels !== null) emitList(panelPort, panels);
   return { panelPort, clientStatePort, layoutPort };
@@ -284,7 +284,7 @@ describe('App table view state', () => {
         />,
       );
       await waitFor(() => expect(clientStatePort.loads).toHaveLength(1));
-      await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+      await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
       fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
       await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
       act(() => layoutPort.push(HOST_A, layout));

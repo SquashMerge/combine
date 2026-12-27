@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { DetailActivation, PanelPort } from '../ipc/port';
 import { storedSpaceState, type ClientState } from '../model/clientState';
 import { compareDecimalU64, type DecimalU64, type HostId } from '../model/ids';
-import { isRelatedSelectionKey, type DetailScope, type PanelList, type PanelsEvent, type SelectionMutation, type SelectionReply } from '../model/panels';
+import { isRelatedSelectionKey, type ChosenIn, type DetailScope, type PanelList, type PanelsEvent, type SelectionMutation, type SelectionReply } from '../model/panels';
 import { sameSpace, spaceKeyId, type SpaceKey } from '../model/space';
 import type { DataPanelProps, RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
 import type { SelectionIntakeResult } from '../panels/viewActionDispatcher';
@@ -22,7 +22,10 @@ interface ValueIntent {
   version: number;
   clearEpoch: number;
   panel?: string;
+  /** The list showed later pages when the gesture was made, so it owns no absence evidence. */
+  paged?: true;
   expectedJson?: string;
+  chosenIn?: ChosenIn;
   applicable: () => boolean;
   afterAuthority?: number;
   detail?: ArmedDetail;
@@ -66,9 +69,13 @@ interface SpaceSession {
   queue: Intent[];
   flight: { intent: Intent; mutation: string; authority: number; timer: ReturnType<typeof setTimeout> } | null;
   values: Map<string, string>;
+  /** The keys whose value the app itself sent again from the client state, not a gesture. */
+  resent: Set<string>;
   versions: Map<string, number>;
   clears: Map<string, number>;
   owners: Map<string, { panel: string; version: number }>;
+  /** The panels whose newest list entry names later pages. A refresh of one is never a whole list. */
+  paged: Set<string>;
   consumed: Set<string>;
 }
 
@@ -128,8 +135,8 @@ class SpaceSelections implements SelectionLifecycle {
     if (state === undefined) {
       state = {
         space, nativeSession, authority: null, revision: 0, restored: false,
-        queue: [], flight: null, values: new Map(), versions: new Map(), clears: new Map(),
-        owners: new Map(), consumed: new Set(),
+        queue: [], flight: null, values: new Map(), resent: new Set(), versions: new Map(), clears: new Map(),
+        owners: new Map(), paged: new Set(), consumed: new Set(),
       };
       this.spaces.set(id, state);
     }
@@ -149,6 +156,15 @@ class SpaceSelections implements SelectionLifecycle {
     if (!this.live(space.hostId, nativeSession)) return;
     const state = this.get(space, nativeSession);
     state.authority = list === null ? null : ++state.revision;
+    if (list !== null) {
+      // Kept here, not read from the drawn pages, which are lost when the panel unmounts.
+      state.paged = new Set(list.panels
+        .filter((panel) => (panel.plugin?.announcement?.laterPages?.length ?? 0) > 0)
+        .map((panel) => panel.id));
+      for (const [key, owner] of state.owners) {
+        if (state.paged.has(owner.panel)) state.owners.delete(key);
+      }
+    }
     if (this.detail?.state === state
       && (!this.detail.armed.current() || (this.detail.row !== undefined && list === null))) this.cancelDetail();
     this.drain(state);
@@ -173,6 +189,7 @@ class SpaceSelections implements SelectionLifecycle {
       state.clears.set(event.key, (state.clears.get(event.key) ?? 0) + 1);
       state.versions.set(event.key, (state.versions.get(event.key) ?? 0) + 1);
       state.values.delete(event.key);
+      state.resent.delete(event.key);
       state.owners.delete(event.key);
       state.queue = state.queue.filter((intent) => {
         if (intent.reason === 'related' || intent.key !== event.key) return true;
@@ -260,6 +277,7 @@ class SpaceSelections implements SelectionLifecycle {
         const request: SelectionMutation = {
           ...address, key: intent.key, valueJson: intent.valueJson, reason: intent.reason,
           ...(intent.expectedJson === undefined ? {} : { expectedJson: intent.expectedJson }),
+          ...(intent.chosenIn === undefined || detail !== undefined ? {} : { chosenIn: intent.chosenIn }),
         };
         enqueue = detail === undefined ? port.setSelection(request) :
           detail.owner.enqueue(request, () => current() && detail.current());
@@ -294,6 +312,7 @@ class SpaceSelections implements SelectionLifecycle {
       if (intent.detail.watch()) {
         if ('valueJson' in reply && reply.valueJson !== null) {
           state.values.set(reply.key, reply.valueJson);
+          state.resent.delete(reply.key);
           // Even a same-Ref Gesture no longer belongs to a setting list's absence witness.
           state.owners.delete(reply.key);
           this.ports().save(state.space, reply.key, reply.valueJson);
@@ -335,13 +354,16 @@ class SpaceSelections implements SelectionLifecycle {
       }
     } else if ('valueJson' in reply && (state.clears.get(intent.key) ?? 0) === intent.clearEpoch) {
       const text = reply.valueJson;
+      if (text !== null && intent.reason === 'restore') state.resent.add(intent.key);
+      else state.resent.delete(intent.key);
       if (text === null) {
         state.values.delete(intent.key);
         state.owners.delete(intent.key);
       } else {
         state.values.set(intent.key, text);
         if (reply.outcome === 'applied' && intent.reason === 'gesture' && intent.panel !== undefined) {
-          state.owners.set(intent.key, { panel: intent.panel, version: intent.version });
+          if (intent.paged === true || state.paged.has(intent.panel)) state.owners.delete(intent.key);
+          else state.owners.set(intent.key, { panel: intent.panel, version: intent.version });
         }
       }
       this.ports().save(state.space, intent.key, text);
@@ -461,8 +483,10 @@ class SpaceSelections implements SelectionLifecycle {
     state.queue.push({
       key: request.key, valueJson,
       reason: 'gesture', version, panel: request.panelId,
+      ...(state.paged.has(request.panelId) ? { paged: true as const } : {}),
       clearEpoch: state.clears.get(request.key) ?? 0,
       applicable: detail !== undefined ? () => true : request.applicable ?? (() => true),
+      ...(request.chosenIn === undefined || valueJson === null ? {} : { chosenIn: request.chosenIn }),
       ...(detail === undefined ? {} : { detail }),
     });
     this.drain(state);
@@ -495,7 +519,7 @@ class SpaceSelections implements SelectionLifecycle {
       } catch { /* Invalid saved text cannot be a parsed held value. */ }
     }
     return {
-      scope: { hostId: space.hostId, space: space.path, session }, held,
+      scope: { hostId: space.hostId, space: space.path, session }, held, resent: new Set(state?.resent),
       detailRows: armDetail !== undefined && this.ports().port?.beginDetail !== undefined,
       requestSelection: (request) => this.request(space, request, armDetail),
     };

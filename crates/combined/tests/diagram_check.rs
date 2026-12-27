@@ -10,10 +10,11 @@ use combined::adapters::loader::{
     MEMORY_LIMIT, TIME_LIMIT,
 };
 use combined::ports::{
-    DiagramCheck, DiagramCheckError, DiagramFailure, DiagramVerdict, FailureCode,
+    BlockAnswer, BlockCheck, BlockLimits, DiagramCheck, DiagramCheckError, DiagramFailure,
+    DiagramVerdict, FailureCode,
 };
 use diagram_support::{
-    class_diagram, class_diagram_of_bytes, nested_subgraphs, pad_to, CLASS, MIB, SUCCESS,
+    class_diagram, class_diagram_of_bytes, fan_out, nested_subgraphs, pad_to, CLASS, MIB, SUCCESS,
 };
 use sha2::{Digest, Sha256};
 
@@ -351,4 +352,51 @@ fn rquickjs_is_pinned_exactly() {
         .find(|line| line.trim_start().starts_with("rquickjs"))
         .expect("the manifest names rquickjs");
     assert!(line.contains("version = \"="), "not an exact pin: {line}");
+}
+
+fn block(source: &str, within: Duration) -> BlockCheck {
+    BlockCheck {
+        source: source.to_owned(),
+        limits: BlockLimits {
+            source_bytes: 204_800,
+            edges: 500,
+            svg_chars: 500_000,
+        },
+        within,
+    }
+}
+
+#[tokio::test]
+async fn a_block_has_limits_of_its_own_and_says_how_much_it_draws() {
+    let check = warm().await;
+    let minute = Duration::from_secs(60);
+    let answer = |block| check.check_block(block).recv().expect("an answer");
+    let Ok(BlockAnswer::Drawn { svg_chars }) = answer(block(&fan_out(22), minute)) else {
+        panic!("484 edges are drawn");
+    };
+    assert!((50_000..500_000).contains(&svg_chars), "{svg_chars}");
+    for limits in [
+        BlockLimits {
+            edges: 483,
+            ..block("", minute).limits
+        },
+        BlockLimits {
+            svg_chars: 50_000,
+            ..block("", minute).limits
+        },
+        BlockLimits {
+            source_bytes: 100,
+            ..block("", minute).limits
+        },
+    ] {
+        let refused = answer(BlockCheck {
+            limits,
+            ..block(&fan_out(22), minute)
+        });
+        assert!(
+            matches!(&refused, Ok(BlockAnswer::Failed(failure)) if failure.code == FailureCode::Limit),
+            "{limits:?}: {refused:?}"
+        );
+    }
+    assert_eq!(check.stats().await.unwrap().builds, 1);
 }

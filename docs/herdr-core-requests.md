@@ -148,6 +148,13 @@ herdr writes `<herdr home>/theme.json` atomically on each look change:
 
 Combine reads the file and drops its preset copies and its derivation, and follows layout options too.
 
+## 4. Images in a first paint (already asked upstream)
+
+Combine makes no request of its own here. It is [herdrdev/herdr-core#234](https://github.com/herdrdev/herdr-core/issues/234), with an open pull request, [#237](https://github.com/herdrdev/herdr-core/pull/237).
+
+- **Today (0.1.23):** a paint repeats the cells that show a kitty graphics image, but not the image. Combine's app remembers the images it has seen (SPEC.md, "Inline images"). One sent while no panel showed the terminal stays blank until the program sends it again.
+- **When it lands:** the herdr-core run's `images_are_relayed_live_and_not_repainted_by_herdr_core` fails and lists what to change. The app already reads the commands #237 sends.
+
 ## Not requested
 
 Combine accepts the rest of what M0 found and works around one item:

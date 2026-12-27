@@ -12,6 +12,11 @@
   --danger: #ff8a80;
   --selection: #aba5ff4d;
   --scrim: #0b0c1099;
+  --diff-added: #233c37;
+  --diff-removed: #35363f;
+  --diff-changed: #32324a;
+  --diff-mark: #504f77;
+  --diff-muted: var(--text-muted);
   --font-display: 'Manrope', system-ui, sans-serif;
   --font-ui: 'Inter', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', Menlo, monospace;

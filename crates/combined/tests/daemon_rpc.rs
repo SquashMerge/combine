@@ -1308,6 +1308,7 @@ fn worst_case_agent_text_fits_one_frame_up_to_the_bound() {
         title: None,
         agent: None,
         subscribed: None,
+        prompt_refusal: None,
         ..entry.clone()
     };
     let base = encoded(&base_entry);

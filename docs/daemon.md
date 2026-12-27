@@ -8,7 +8,7 @@ To install from a release, on macOS or Linux, follow [install.md](install.md); i
 
 | Name | Path | Holds |
 | --- | --- | --- |
-| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, CLI and MCP sources and their approvals; `trust.json`, plugin installs and panel approvals; `plugins/`, installed plugin files |
+| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, CLI and MCP sources and their approvals; `trust.json`, plugin installs, panel approvals and the web pages that may load; `plugins/`, installed plugin files |
 | `<daemon data>` | `~/Library/Application Support/com.squashmerge.combined/`, mode 0700 | `host.json`, `ids.json`, `combined.lock`, `combined.sock`, `combined.sock.lock` |
 | `<daemon cache>` | `~/Library/Caches/com.squashmerge.combined/` | cached source data (later milestones) |
 | log | `~/Library/Logs/combined.log` | stdout and stderr when run by launchd |
@@ -49,8 +49,8 @@ Optional. With no file at `~/.config/combine/daemon.json`, every default applies
 From the repository root:
 
 ```sh
-cargo build --release -p combined
-install -m 0755 target/release/combined /opt/homebrew/bin/combined
+cargo build --release -p combined -p combine@0.1.0
+install -m 0755 target/release/combined target/release/combine /opt/homebrew/bin/
 mkdir -p /opt/homebrew/share/doc/combined
 install -m 0644 LICENSE THIRD-PARTY-NOTICES.txt /opt/homebrew/share/doc/combined/
 mkdir -p ~/Library/Logs
@@ -61,6 +61,8 @@ launchctl print gui/$(id -u)/com.squashmerge.combined
 ```
 
 The plist runs `/opt/homebrew/bin/combined serve` at load and keeps it running (`RunAtLoad`, `KeepAlive`, `ThrottleInterval` 10). Change the path in the installed copy if you put the binary elsewhere.
+
+The app's Plugins screen runs `combine` from the folder that holds the real `combined` file (after symlinks are followed), so install both there. A build from source like this has no `combine-starters/` folder beside them, so the screen can't offer the starter plugins; [install.md](install.md) installs them.
 
 `combined` has third-party code compiled in (Pele, under its MIT notice and Lucide's ISC notice), so keep `LICENSE` and `THIRD-PARTY-NOTICES.txt` with it. If the binary goes elsewhere, put both files in that prefix's `share/doc/combined/`.
 
@@ -99,14 +101,14 @@ SIGTERM and SIGINT stop the daemon cleanly. It writes every pending layout chang
 
 ## Check the bridge over ssh
 
-This is a manual check. It is not part of the automated pass criteria: no automated test runs ssh or reads `~/.ssh`. `sh tools/verify-herdr-core` runs `combined connect` as a subprocess with piped stdio, which is what `ssh -T` runs on the far side. The general form is `ssh -T -o BatchMode=yes localhost <path>/combined connect`. Keep the daemon's `daemon.json` at `~/.config/combine/daemon.json`, or pass `--socket <path>` to `combined connect`. With Remote Login on, this sends a `hello` for protocol version 23 through `combined connect` and prints the reply:
+This is a manual check. It is not part of the automated pass criteria: no automated test runs ssh or reads `~/.ssh`. `sh tools/verify-herdr-core` runs `combined connect` as a subprocess with piped stdio, which is what `ssh -T` runs on the far side. The general form is `ssh -T -o BatchMode=yes localhost <path>/combined connect`. Keep the daemon's `daemon.json` at `~/.config/combine/daemon.json`, or pass `--socket <path>` to `combined connect`. With Remote Login on, this sends a `hello` for protocol version 25 through `combined connect` and prints the reply:
 
 ```sh
-printf '\000\000\000\047\001{"type":"hello","protocol_version":23}' \
+printf '\000\000\000\047\001{"type":"hello","protocol_version":25}' \
   | ssh -T -o BatchMode=yes localhost /opt/homebrew/bin/combined connect | xxd | head
 ```
 
-Use the absolute path of `combined` on that machine in place of `<path>`. The frame is a 4-byte big-endian length (39), the kind byte (1, control) and a 38-byte JSON payload `{"type":"hello","protocol_version":23}`. The reply is a control frame holding `{"type":"welcome","protocol_version":23,"host_id":"..."}`, and the `host_id` is this host's ID, the one in `host.json`. Use matching builds of the app, daemons and latency client: `combined connect` forwards frames unchanged, and the handshake rejects a different version.
+Use the absolute path of `combined` on that machine in place of `<path>`. The frame is a 4-byte big-endian length (39), the kind byte (1, control) and a 38-byte JSON payload `{"type":"hello","protocol_version":25}`. The reply is a control frame holding `{"type":"welcome","protocol_version":25,"host_id":"..."}`, and the `host_id` is this host's ID, the one in `host.json`. Use matching builds of the app, daemons and latency client: `combined connect` forwards frames unchanged, and the handshake rejects a different version.
 
 ## Which ssh to use for the bridge
 
@@ -139,18 +141,35 @@ Host mini
 
 ## Plugins and panel approvals
 
-Three commands manage plugins and the approvals of plugin panels. All three take `--config <path of daemon.json>` to name the directory of `trust.json` (default `~/.config/combine/`), and none has a flag that skips its question.
+The app's **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0.
+
+In the app, **Plugins…** installs, updates, uninstalls and approves sources for plugins on a host (see [guide.md](guide.md#the-plugins-screen)). On the host, these commands manage plugins and the approvals of plugin panels. All of them take `--config <path of daemon.json>` to name the directory of `trust.json` (default `~/.config/combine/`), and none has a flag that skips its question.
 
 ```
-combine plugin install <dir> [--project <path>] [--config <path>]
+combine plugin install <dir> [--project <path>] [--config <path>] [--show-files]
+combine plugin uninstall <name> [--project <dir>] [--config <path>]
 combine trust list [--project <path>] [--socket <path>] [--config <path>]
 combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
+combine trust revoke <panel> [--project <path>] [--config <path>]
 ```
 
 - **Files.** `<daemon config>/trust.json` holds the installs and the approvals (mode 0600), `<daemon config>/.trust.json.lock` is held while it is written, and `<daemon config>/plugins/<plugin hash>/` holds each installed plugin's files. A project holds `.workspace/settings.json` (space settings) and `.workspace/plugins.lock.json`, both meant to be committed.
-- **`plugin install`** shows the plugin and asks on `/dev/tty` before it records anything. It doesn't need the daemon.
+- **`plugin install`** shows a summary of the plugin (`--show-files` adds the files, panel types, kinds and events) and asks on `/dev/tty` before it records anything. It doesn't need the daemon.
+- **`plugin uninstall`** shows what is removed and what stays, then asks on `/dev/tty`. It removes the install record and, unless another install uses it, the installed copy. Sources, approvals and placed panels stay. It works for a project whose folder is gone, and doesn't need the daemon.
+- **The Plugins screen.** For each request the daemon runs the `combine` next to it, so `combine` must be installed beside the real `combined` file. The daemon's log has one line for each part of a confirmed change:
+
+  ```
+  combined: plugin install name=github release=2.2.1 scope=host hash=<hash> outcome=done origin=user
+  combined: plugin uninstall name=github release=2.2.1 scope=project:"/path" outcome=done origin=user
+  combined: source approve kind=cli label=<label> plugin=github outcome=done origin=user
+  combined: source approve kind=mcp label=linear tools=list_issues,get_issue plugin=linear outcome=done origin=user
+  ```
+
+  `outcome` is `done`, `partial`, `unknown` or `refused`. When only part of a change happened, each line describes its own part, and `refused` means that part was not changed. No command, environment name or value is logged.
 - **`trust list` and `trust approve` need the daemon running.** They ask it over the same socket `combine mcp` uses (`--socket`, else the `socket` or `data_dir` of the `daemon.json` in use), one space at a time. With no daemon they exit 2 (`can't reach the Combine daemon`). Without `--project` they cover every space the daemon's terminal list names, so a space with no terminal in it can't be reached until one runs there.
 - **`trust approve <hash>`** shows the execution manifest the daemon hashed, checks that its SHA-256 is the hash, and asks `Approve? [y/N] ` on `/dev/tty`. It exits 2 when no terminal is attached.
+- **Web pages.** `trust list` ends with the web page approvals saved in `trust.json`, and shows them with no daemon running too. They are what the file says: a page can still ask, because its files or sites changed. `trust revoke <panel>` takes one back by its panel's ID; it needs no daemon and doesn't ask. A running daemon closes the page in every app when it sees the file change: usually within a second, and within 30 when the system reports no change. Name the space with `--project` when two have a page with that ID. The daemon logs `combined: trust space=<space> page=<panel> version=<version> changes=<true|false> origin=user` for an approval and `combined: trust space=<space> page=<panel> revoked origin=user` for a revoke in the app.
+- **Update `combine` and `combined` together.** An older one refuses a `trust.json` that has a web page's record.
 - **Exit codes.** 0 done or already done; 1 refused, declined or not found; 2 usage, config or IO, no terminal, no daemon, or a refused channel.
 
 ## MCP sources for plugin panels
@@ -163,6 +182,19 @@ For HTTPS, set `bearer_env` to the exact variable name the daemon should read. U
 
 Stdio uses the approved executable, arguments, working directory and environment overrides. On macOS an executable script needs a shebang; there's no shell fallback. The stdio launcher is not supported on Linux; HTTPS is available there.
 
+## Events sent to agents' inboxes
+
+For an agent that subscribed to space events, the daemon reaches the agent's own inbox. It reads these only then, and only files its own user owns:
+
+| Agent | Reads | Connects to |
+| --- | --- | --- |
+| Claude Code (macOS) | `$CLAUDE_CONFIG_DIR/sessions/<pid>.json`, else `~/.claude/sessions/<pid>.json` | the session's message socket, a Unix socket |
+| OpenCode | `$XDG_STATE_HOME/opencode/service.json`, else `~/.local/state/opencode/service.json` | the local HTTP service that file names, on the loopback address |
+
+The variables are the daemon's own, and only absolute paths count. A daemon run by launchd doesn't see those set in your shell, so set them in the plist's `EnvironmentVariables` if your agents use them. The password in OpenCode's service file is sent only to that service and is never logged.
+
+Each delivery writes a `combined: event delivery` line to the log with `route=inbox` or `route=typed` and a `result`. `queued` is OpenCode accepting the events. `written` means every byte reached Claude Code's socket, not that the agent read them. `not_delivered` has a `reason`, such as `session_file`, `connect` or `service_file`; `unknown` means the events may or may not have arrived, and they aren't sent again. A `not_delivered` reason that lasts is logged once, until the result changes.
+
 ## Check that no network port is open
 
 ```sh
@@ -170,7 +202,7 @@ lsof -nP -a -p "$(pgrep -x combined)" -iTCP
 lsof -a -p "$(pgrep -x combined)" -U    # lists combined.sock
 ```
 
-The first has no `LISTEN` rows. An idle daemon has no network socket; a daemon calling an approved HTTPS source can have an outbound TCP connection. The second lists `combined.sock` and the daemon's other Unix sockets (its connections to herdr-core, its clients' connections and the runtime's internal socket pair), none of them a network socket.
+The first has no `LISTEN` rows. An idle daemon has no network socket; a daemon calling an approved HTTPS source can have an outbound TCP connection, and one delivering events to OpenCode has a connection to OpenCode's service on the loopback address. The second lists `combined.sock` and the daemon's other Unix sockets (its connections to herdr-core, its clients' connections and the runtime's internal socket pair), none of them a network socket.
 
 ## Exit codes
 

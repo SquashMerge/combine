@@ -189,6 +189,15 @@ impl Declarations {
         self.cli.iter().map(|(program, _)| *program).collect()
     }
 
+    /// The programs of the CLI definitions whose label `wanted` picks.
+    pub(super) fn programs_of(&self, wanted: impl Fn(&str) -> bool) -> BTreeSet<Program> {
+        self.cli
+            .iter()
+            .filter(|(_, definition)| definition["label"].as_str().is_some_and(&wanted))
+            .map(|(program, _)| *program)
+            .collect()
+    }
+
     pub(super) fn resolve(self, paths: &BTreeMap<Program, String>) -> Result<Sources, String> {
         let cli = self
             .cli

@@ -6,16 +6,24 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use crate::app_urls::{
+    ApproveAppUrl, OpenStream, SaveAppUrls, StartForward, StopForward, StreamClosed, StreamData,
+    StreamEnd, StreamRoom, StreamsArrived,
+};
 use crate::codec::{bad_json, deserialize_present, parse};
 use crate::display::Display;
 use crate::error::DecodeError;
 use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, TermId};
 use crate::layout::LayoutOp;
 use crate::mcp::{Mcp, McpCaller};
+use crate::pages::{AllowPageChanges, ApprovePage, PageVersion, ReadPageFile, RevokePage};
 use crate::panels::{PanelError, RenderStatus};
+use crate::plugin_management::PluginManagement;
 use crate::plugins::{CreateParams, ScalarValue};
 use crate::space_management::SpaceManagement;
 use crate::spawn::SpawnSource;
+use crate::threads::{PanelThreadAction, SavePanelDraft, SendPanelRequest};
+use crate::tracker::ActOnItem;
 
 /// The client's first frame. See the handshake in [`crate::client_handshake`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,12 +185,24 @@ pub struct SpawnTerminal {
 
 /// Asks for one panel of a space, with its source. The daemon answers `panel`
 /// carrying this `request`, or an `error` with `unknown_space`,
-/// `unknown_panel` or `invalid_request`.
+/// `unknown_panel` or `invalid_request`. `from` asks for a later part of a file panel's text, and
+/// is ignored for any other panel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetPanel {
     pub request: RequestId,
     pub space: String,
     pub panel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PanelPart>,
+}
+
+/// Where a part of a file panel's text starts: the revision being read and the byte `offset` its
+/// last part gave as `next`. The answer is the first part of the current revision when that is
+/// another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelPart {
+    pub revision: u64,
+    pub offset: u32,
 }
 
 /// Asks for the current result of a plugin panel. `result_id` is the one the panel's `panels`
@@ -247,6 +267,112 @@ pub struct CreateAndPlace {
     pub title: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub tile: Option<String>,
+}
+
+/// Opens a Markdown file of the project in a panel and places the panel. `path` is relative to the
+/// project's folder, or absolute and under it. A file has at most one open panel: when it has one
+/// already, that panel is the answer, and one that is in a tile stays there. `tile` is required and
+/// may be `null`; it is the placement hint, as in `create_and_place`. The file needn't exist yet.
+/// The daemon answers `panel_created` carrying this `request`, or an `error` with
+/// `invalid_request` (a path a panel can't show, a malformed tile ID, a space the connection
+/// doesn't watch, a panel that couldn't be written, or one closed or changed meanwhile),
+/// `unknown_space` or `panel_limit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFile {
+    pub request: RequestId,
+    pub space: String,
+    pub path: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub tile: Option<String>,
+}
+
+/// Asks for the project's Markdown files, for a person to choose from. The daemon answers `files`
+/// carrying this `request`, or an `error` with `invalid_request` (a space the connection doesn't
+/// watch, a listing of this connection still running, or a project folder that can't be read) or
+/// `unknown_space`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFiles {
+    pub request: RequestId,
+    pub space: String,
+}
+
+/// Asks for the text a file panel's file has at the base commit its space compares with
+/// (`git.base`). `known` is a blob the client has: the answer is then `same` if it is still that
+/// one. `from` asks for a later part of a text, and `known` is then ignored. The daemon answers
+/// `file_base` carrying this `request`, or an `error` with `unknown_space`, `unknown_panel` or
+/// `invalid_request` (a space the connection doesn't watch, a panel that is closed or shows no
+/// project file, 4 of these requests unanswered, or a `from` that is no place in the text).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetFileBase {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<BasePart>,
+}
+
+/// Where a part of a text at the base starts: the blob being read and the byte `offset` its last
+/// part gave as `next`. The answer is the first part of the current blob when that is another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasePart {
+    pub blob: String,
+    pub offset: u32,
+}
+
+/// Asks for the lines a permalink in a Markdown panel names. `url` is the link as the panel draws
+/// it, and the panel's text must hold it. The daemon answers `snippet` carrying this `request`,
+/// or an `error` with `unknown_space`, `unknown_panel` or `invalid_request` (a space the
+/// connection doesn't watch, a panel that is closed, draws no Markdown or doesn't hold the link,
+/// a `url` that is no permalink, or 16 of these requests unanswered).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetSnippet {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub url: String,
+}
+
+/// Asks for the worktrees of the space's git repository, for the user to choose what a local
+/// changes panel shows. The daemon answers `worktrees` carrying this `request`, or an `error` with
+/// `unknown_space` or `invalid_request` (a space the connection doesn't watch, or 8 of these and
+/// `choose_worktree` requests unanswered).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWorktrees {
+    pub request: RequestId,
+    pub space: String,
+}
+
+/// Asks when the worktree at `path` last changed and, with `files`, how many files differ there,
+/// for the local changes panel `panel`, which has one such request at a time: another one stops
+/// the one unanswered, which is answered `stopped`. A `null` `path` only stops it, and is answered `stopped` too. The daemon answers
+/// `worktree_count` carrying this `request`, or an `error` with `unknown_space`, `unknown_panel`
+/// or `invalid_request` (a space the connection doesn't watch, a panel that is closed or shows no
+/// local changes, or a connection counting for 4 other panels).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountWorktree {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub path: Option<String>,
+    /// Without it only the time is looked up, in less than half the time.
+    pub files: bool,
+}
+
+/// Makes the local changes panel `panel` show the worktree at `path`, or the space's folder for
+/// `null`. The choice is the `worktree` of the panel's `panel.json`, and git must list the
+/// worktree when it is made. The daemon answers `worktree_chosen` carrying this `request` once the
+/// file is written, or an `error` as for `count_worktree`, or with `read_only` or `internal`. A
+/// connection may have 8 of these and `list_worktrees` unanswered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChooseWorktree {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub path: Option<String>,
 }
 
 /// Saves one space setting, compare before replace. `expected` is the value the client showed
@@ -620,6 +746,16 @@ pub enum SelectionReason {
     Restore,
 }
 
+/// The record a selection was chosen in: its place in one result of a panel, a first or a later
+/// page. It says what the user saw, and proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChosenIn {
+    pub panel: String,
+    pub result_id: u64,
+    pub row: u16,
+}
+
 /// Sets or clears the connection's selection. The daemon answers `selection_set` or `error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetSelection {
@@ -630,6 +766,8 @@ pub struct SetSelection {
     pub reason: SelectionReason,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected: Option<SelectionJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chosen_in: Option<ChosenIn>,
 }
 
 impl SetSelection {
@@ -646,6 +784,8 @@ impl SetSelection {
             reason: SelectionReason,
             #[serde(default, deserialize_with = "deserialize_present")]
             expected: Option<SelectionJson>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            chosen_in: Option<ChosenIn>,
         }
 
         let Frame {
@@ -656,6 +796,7 @@ impl SetSelection {
             value,
             reason,
             expected,
+            chosen_in,
         } = parse(text)?;
         let message = Self {
             request,
@@ -664,6 +805,7 @@ impl SetSelection {
             value,
             reason,
             expected,
+            chosen_in,
         };
         message.validate().map_err(|detail| bad_json(&detail))?;
         Ok(message)
@@ -671,6 +813,11 @@ impl SetSelection {
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         validate_selection_key(&self.key)?;
+        if self.chosen_in.is_some()
+            && (self.reason != SelectionReason::Gesture || self.value.is_null())
+        {
+            return Err("only a gesture that sets a value may say where it was chosen");
+        }
         match self.reason {
             SelectionReason::Cleared
                 if !self.value.is_null()
@@ -708,6 +855,21 @@ pub struct SelectDetailRow {
         skip_serializing_if = "Option::is_none"
     )]
     pub target_generation: Option<u64>,
+    /// The layout tab the clicking window shows (#289): only a detail panel in it counts as visible.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub layout_tab: Option<String>,
+}
+
+fn validate_layout_tab(tab: Option<&str>) -> Result<(), &'static str> {
+    if tab.is_some_and(|tab| tab.is_empty() || tab.len() > 256 || tab.chars().any(char::is_control))
+    {
+        return Err("layout_tab must be 1 to 256 bytes with no control character");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -740,6 +902,7 @@ impl SelectDetailRow {
             row_result_id,
             row_index,
             target_generation,
+            layout_tab: None,
         }
     }
 
@@ -751,7 +914,7 @@ impl SelectDetailRow {
         if self.row_index >= 1000 {
             return Err("row_index must be less than 1000");
         }
-        Ok(())
+        validate_layout_tab(self.layout_tab.as_deref())
     }
 }
 
@@ -773,6 +936,13 @@ pub struct SelectRelatedDetail {
     pub target_generation: Option<u64>,
     #[serde(deserialize_with = "related_locator")]
     pub related: RelatedDetailLocator,
+    /// As on `SelectDetailRow`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub layout_tab: Option<String>,
 }
 
 fn related_locator<'de, D: serde::Deserializer<'de>>(
@@ -824,6 +994,7 @@ impl SelectRelatedDetail {
             first_result_id,
             target_generation,
             related,
+            layout_tab: None,
         }
     }
 
@@ -831,7 +1002,7 @@ impl SelectRelatedDetail {
         if self.related.index >= 32 {
             return Err("related index must be less than 32");
         }
-        Ok(())
+        validate_layout_tab(self.layout_tab.as_deref())
     }
 }
 
@@ -963,15 +1134,19 @@ pub struct RemoveTerminal {
     pub terminal: TermId,
 }
 
-/// Ends the event subscription of a terminal in the space the connection
-/// watches. The daemon answers `subscription_ended` carrying this `request`,
-/// or an `error` with `unknown_space`, `invalid_request` or
-/// `unknown_terminal`.
+/// Ends the event subscription of a terminal, or of a session with no
+/// terminal, in the space the connection watches. Exactly one of the two is
+/// named; both are always present on the wire (version 24). The daemon answers
+/// `subscription_ended` carrying this `request`, or an `error` with
+/// `unknown_space`, `invalid_request` or `unknown_terminal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndSubscription {
     pub request: RequestId,
     pub space: String,
-    pub terminal: TermId,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub terminal: Option<TermId>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub session: Option<String>,
 }
 
 /// Opens the MCP channel on this connection for the agent `caller`
@@ -1041,12 +1216,20 @@ pub enum ClientMessage {
     ListTemplates(ListTemplates),
     SpawnTerminal(SpawnTerminal),
     SpaceManagement(SpaceManagement),
+    PluginManagement(PluginManagement),
     GetPanel(GetPanel),
     GetPanelResult(GetPanelResult),
     GetKind(GetKind),
     GetExecutionManifest(GetExecutionManifest),
     ApprovePanel(ApprovePanel),
     CreateAndPlace(CreateAndPlace),
+    OpenFile(OpenFile),
+    ListFiles(ListFiles),
+    GetFileBase(GetFileBase),
+    GetSnippet(GetSnippet),
+    ListWorktrees(ListWorktrees),
+    CountWorktree(CountWorktree),
+    ChooseWorktree(ChooseWorktree),
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
     SelectDetailRow(SelectDetailRow),
@@ -1062,6 +1245,24 @@ pub enum ClientMessage {
     ReopenPanel(ReopenPanel),
     EndTerminal(EndTerminal),
     SendPrompt(SendPrompt),
+    SendPanelRequest(SendPanelRequest),
+    PanelThreadAction(PanelThreadAction),
+    SavePanelDraft(SavePanelDraft),
+    ActOnItem(ActOnItem),
+    PageVersion(PageVersion),
+    ReadPageFile(ReadPageFile),
+    ApprovePage(ApprovePage),
+    AllowPageChanges(AllowPageChanges),
+    RevokePage(RevokePage),
+    SaveAppUrls(SaveAppUrls),
+    ApproveAppUrl(ApproveAppUrl),
+    StartForward(StartForward),
+    StopForward(StopForward),
+    OpenStream(OpenStream),
+    StreamRoom(StreamRoom),
+    StreamsArrived(StreamsArrived),
+    StreamEnd(StreamEnd),
+    StreamClosed(StreamClosed),
     PasteImage(PasteImage),
     RemoveTerminal(RemoveTerminal),
     EndSubscription(EndSubscription),
@@ -1074,6 +1275,8 @@ pub enum ClientMessage {
     AutomaticReply(AutomaticReply),
     #[serde(skip)]
     ImageData(ImageData),
+    #[serde(skip)]
+    StreamData(StreamData),
 }
 
 impl ClientMessage {
@@ -1097,12 +1300,20 @@ impl ClientMessage {
             Self::ListTemplates(_) => "list_templates",
             Self::SpawnTerminal(_) => "spawn_terminal",
             Self::SpaceManagement(_) => "space_management",
+            Self::PluginManagement(_) => "plugin_management",
             Self::GetPanel(_) => "get_panel",
             Self::GetPanelResult(_) => "get_panel_result",
             Self::GetKind(_) => "get_kind",
             Self::GetExecutionManifest(_) => "get_execution_manifest",
             Self::ApprovePanel(_) => "approve_panel",
             Self::CreateAndPlace(_) => "create_and_place",
+            Self::OpenFile(_) => "open_file",
+            Self::ListFiles(_) => "list_files",
+            Self::GetFileBase(_) => "get_file_base",
+            Self::GetSnippet(_) => "get_snippet",
+            Self::ListWorktrees(_) => "list_worktrees",
+            Self::CountWorktree(_) => "count_worktree",
+            Self::ChooseWorktree(_) => "choose_worktree",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
             Self::SelectDetailRow(_) | Self::SelectRelatedDetail(_) => "select_detail_row",
@@ -1116,6 +1327,25 @@ impl ClientMessage {
             Self::ReopenPanel(_) => "reopen_panel",
             Self::EndTerminal(_) => "end_terminal",
             Self::SendPrompt(_) => "send_prompt",
+            Self::SendPanelRequest(_) => "send_panel_request",
+            Self::PanelThreadAction(_) => "panel_thread_action",
+            Self::ActOnItem(_) => "act_on_item",
+            Self::SavePanelDraft(_) => "save_panel_draft",
+            Self::PageVersion(_) => "page_version",
+            Self::ReadPageFile(_) => "read_page_file",
+            Self::ApprovePage(_) => "approve_page",
+            Self::AllowPageChanges(_) => "allow_page_changes",
+            Self::RevokePage(_) => "revoke_page",
+            Self::SaveAppUrls(_) => "save_app_urls",
+            Self::ApproveAppUrl(_) => "approve_app_url",
+            Self::StartForward(_) => "start_forward",
+            Self::StopForward(_) => "stop_forward",
+            Self::OpenStream(_) => "open_stream",
+            Self::StreamRoom(_) => "stream_room",
+            Self::StreamsArrived(_) => "streams_arrived",
+            Self::StreamEnd(_) => "stream_end",
+            Self::StreamClosed(_) => "stream_closed",
+            Self::StreamData(_) => "stream_data",
             Self::PasteImage(_) => "paste_image",
             Self::RemoveTerminal(_) => "remove_terminal",
             Self::EndSubscription(_) => "end_subscription",

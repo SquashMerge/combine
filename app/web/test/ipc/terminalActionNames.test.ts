@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import {
+  ACT_ON_ITEM_COMMAND,
   END_SUBSCRIPTION_COMMAND,
   END_TERMINAL_COMMAND,
   REMOVE_TERMINAL_COMMAND,
@@ -13,7 +14,13 @@ const contract = JSON.parse(
   readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
 ) as {
   terminalActionsEvent: string;
-  commands: { endTerminal: string; removeTerminal: string; sendPrompt: string; endSubscription: string };
+  commands: {
+    endTerminal: string;
+    removeTerminal: string;
+    sendPrompt: string;
+    endSubscription: string;
+    actOnItem: string;
+  };
 };
 
 it('matches the terminal action keys of the shared ipc contract fixture', () => {
@@ -22,4 +29,5 @@ it('matches the terminal action keys of the shared ipc contract fixture', () => 
   expect(REMOVE_TERMINAL_COMMAND).toBe(contract.commands.removeTerminal);
   expect(SEND_PROMPT_COMMAND).toBe(contract.commands.sendPrompt);
   expect(END_SUBSCRIPTION_COMMAND).toBe(contract.commands.endSubscription);
+  expect(ACT_ON_ITEM_COMMAND).toBe(contract.commands.actOnItem);
 });

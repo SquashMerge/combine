@@ -154,6 +154,9 @@ fn view(slot: u32) -> DetailModalView {
             announcement: None,
             selection_empty: false,
             failed_generation: None,
+            source_approval: None,
+            worktree: None,
+            topics: None,
         },
     }
 }

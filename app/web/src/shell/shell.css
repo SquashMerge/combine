@@ -112,6 +112,11 @@ button[aria-disabled="true"] {
   color: var(--danger);
 }
 
+/* All that a question over the whole page makes inert. It takes no box. */
+.shell-layers {
+  display: contents;
+}
+
 .shell {
   display: flex;
   height: 100vh;
@@ -130,7 +135,7 @@ button[aria-disabled="true"] {
   overflow-y: auto;
 }
 
-:where(.shell > nav) p {
+:where(.shell > nav, .tracker-tile) p {
   margin: 0;
   padding: 0 8px;
   font-size: 12px;
@@ -138,7 +143,7 @@ button[aria-disabled="true"] {
   color: var(--text-muted);
 }
 
-:where(.shell > nav) ul {
+:where(.shell > nav, .tracker-tile) ul {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -150,6 +155,28 @@ button[aria-disabled="true"] {
 .rail-settings {
   align-self: flex-start;
   margin: auto 8px 0;
+}
+
+/* With the Tracker the hosts scroll by themselves, so that it and Settings stay in sight (#381). */
+.shell > nav:has(> .rail-scroll) {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.rail-scroll {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 20px;
+  min-height: 0;
+  padding: 16px 12px;
+  overflow-y: auto;
+}
+
+.rail-scroll ~ .rail-settings {
+  flex: none;
+  margin: 8px 20px 16px;
 }
 
 .rail-header {
@@ -260,18 +287,18 @@ button[aria-disabled="true"] {
   color: var(--text);
 }
 
-nav[aria-label="Spaces"] > section {
+nav[aria-label="Spaces"] section[data-connection] {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-nav[aria-label="Spaces"] > section > .host-header {
+nav[aria-label="Spaces"] section[data-connection] > .host-header {
   display: flex;
   align-items: center;
 }
 
-nav[aria-label="Spaces"] > section > .host-header > h2 {
+nav[aria-label="Spaces"] section[data-connection] > .host-header > h2 {
   margin: 0;
   padding: 0 8px;
   font-size: 12px;
@@ -290,7 +317,7 @@ nav[aria-label="Spaces"] > section > .host-header > h2 {
 }
 
 /* A collapsed host's list: `hidden` has to beat the list's own display. */
-:where(.shell > nav) ul[hidden] {
+:where(.shell > nav, .tracker-tile) ul[hidden] {
   display: none;
 }
 
@@ -310,7 +337,7 @@ nav[aria-label="Spaces"] > section > .host-header > h2 {
 }
 
 /* Moving a space row by dragging it: the row is raised and a line shows where it would land. */
-nav[aria-label="Spaces"] > section[data-dragging="true"] {
+nav[aria-label="Spaces"] section[data-connection][data-dragging="true"] {
   cursor: grabbing;
   -webkit-user-select: none;
   user-select: none;
@@ -344,19 +371,19 @@ li[data-drop="after"]::before {
   bottom: -3px;
 }
 
-nav[aria-label="Spaces"] > section > [role="status"] {
+nav[aria-label="Spaces"] section[data-connection] > [role="status"] {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
 /* Danger text on the rail uses --chrome-danger, which reaches 4.5:1 on --chrome (docs/design/contrast.md). */
-nav[aria-label="Spaces"] > section[data-connection="failed"] > [role="status"],
+nav[aria-label="Spaces"] section[data-connection="failed"] > [role="status"],
 .shell > nav [role="alert"] {
   color: var(--chrome-danger);
 }
 
-nav[aria-label="Spaces"] > section > button {
+nav[aria-label="Spaces"] section[data-connection] > button {
   align-self: flex-start;
   margin: 0 8px;
 }
@@ -555,8 +582,153 @@ button[aria-current="true"] .read-only {
   background: var(--ink);
 }
 
+.layout-tab-panel {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* The layout tabs, on the canvas above the tiles. With one unnamed tab the row holds only New tab. */
+.layout-tabs {
+  min-width: 0;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  margin: -8px 0 0;
+}
+
+.layout-tabs[data-single] {
+  height: 24px;
+  margin: -8px 0;
+}
+
+/* The padding keeps the focus ring from being cut off where the tabs scroll. */
+.layout-tab-list {
+  display: flex;
+  flex: 0 1 auto;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+  overflow-x: auto;
+}
+
+.layout-tab-wrap {
+  flex: 0 1 auto;
+  box-sizing: border-box;
+  /* "Tab 16" in the shown tab's bold, beside its close button. */
+  min-width: 80px;
+  max-width: 200px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.layout-tab-wrap:hover {
+  background: var(--raised);
+}
+
+.layout-tab-wrap:has(> [role="tab"][aria-selected="true"]) {
+  background: var(--raised);
+  border-color: var(--lavender);
+}
+
+.layout-tab {
+  flex: 1 1 auto;
+  justify-content: flex-start;
+  gap: 4px;
+  min-width: 0;
+  min-height: 0;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.layout-tab-wrap:hover > .layout-tab {
+  color: var(--text);
+}
+
+.layout-tab[aria-selected="true"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.layout-tab-mark {
+  flex: none;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.layout-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.layout-tab-wrap > .tab-close {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+}
+
+.layout-tab-name {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  width: 160px;
+  min-width: 0;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--ink);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* One width with and without "new", so that a mark never narrows the list. */
+.layout-tab-arrow {
+  flex: none;
+  gap: 4px;
+  width: 44px;
+  min-height: 24px;
+  padding: 0;
+}
+
+/* Read out and not seen. */
+.visually-hidden {
+  position: absolute;
+  overflow: hidden;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  white-space: nowrap;
+}
+
+.layout-tab-add {
+  flex: none;
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+  font-size: 16px;
+}
+
+.layout-tab-new {
+  min-height: 24px;
+  height: 24px;
+  border: 0;
+  color: var(--text-muted);
+}
+
 .layout > .split,
-.layout > .tile {
+.layout > .tile,
+.layout-tab-panel > .split,
+.layout-tab-panel > .tile {
   flex: 1 1 0;
   min-height: 0;
 }
@@ -688,6 +860,8 @@ button[aria-current="true"] .read-only {
   min-height: 40px;
   padding: 0 14px;
   border-bottom: 1px solid var(--raised);
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .tile-bar [role="tablist"] {
@@ -698,14 +872,33 @@ button[aria-current="true"] .read-only {
   min-width: 0;
 }
 
-.tile-bar > button,
+.tile-actions > button,
 .tile-bar .tab-wrap {
   flex: none;
   white-space: nowrap;
 }
 
-.tile-bar > button {
-  font-size: 12px;
+/* The bar's own buttons wrap as one group; they wrap among themselves only in a tile narrower than
+   the group. */
+.tile-actions {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* The buttons are all icons, so they are one size. The + and a tab's × are text glyphs, drawn larger
+   to weigh as much as the drawn icons beside them. */
+.tile-actions > button {
+  width: 34px;
+  padding: 0;
+  font-size: 16px;
+}
+
+.tile-actions > button[aria-pressed="true"] {
+  background: var(--raised);
+  border-color: var(--lavender);
 }
 
 .tile-bar [role="tab"] {
@@ -738,7 +931,7 @@ button[aria-current="true"] .read-only {
   padding: 8px;
 }
 
-.tile-body:has(> .terminal-panel) {
+.tile-body:has(> .terminal-panel, > .tracker-tile) {
   padding: 0;
 }
 
@@ -822,6 +1015,23 @@ button[aria-current="true"] .read-only {
   color: var(--text-muted);
 }
 
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 4px 13px;
+  font-size: 14px;
+}
+
+.session-row .name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .agent-badge[data-attention="true"] {
   color: var(--text);
 }
@@ -884,6 +1094,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   width: 24px;
   height: 24px;
   padding: 0;
+  font-size: 16px;
 }
 
 .tab-close:hover:not(:disabled):not([aria-disabled="true"]),
@@ -892,12 +1103,74 @@ li[data-dimmed="true"] > .terminal-entry .name {
   background: var(--raised);
 }
 
+/* A tab's × shows while its tab is pointed at, the tab has the keyboard focus or the × has the focus,
+   however it got it: a dialog can hand it back after a click, and Enter would act on it. Hidden, it
+   keeps its space and its place in the Tab order and takes no click. Without hover (touch) it always
+   shows. */
+@media (hover: hover) {
+  .tab-wrap:not(:hover):not(:has(> [role="tab"]:focus-visible, > .tab-close:focus)) > .tab-close {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
 .layout-offline {
   border-bottom: 1px solid var(--raised);
 }
 
 .layout[data-offline] .tile {
   opacity: 0.85;
+}
+
+/* Dragging a tab or a tile: a shield keeps the gesture from what is under it, terminals included,
+   and a preview shows where the drop would land. The layer takes no box, so the tiles keep theirs. */
+.tile-drop-layer {
+  display: contents;
+}
+
+.tile-drop-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  cursor: grabbing;
+  background: transparent;
+}
+
+.tile-drop-preview {
+  position: fixed;
+  z-index: 901;
+  pointer-events: none;
+  box-sizing: border-box;
+  background: var(--selection);
+  border: 2px solid var(--lavender);
+  border-radius: 4px;
+}
+
+/* Held over a layout tab's label: the bar says a switch is coming. */
+.tile-drop-preview[data-holding="true"]::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 4px;
+  background: var(--lavender);
+}
+
+/* Over a layout tab's label only the outline, so the tab's name stays readable. */
+.tile-drop-preview[data-zone="label"] {
+  background: transparent;
+}
+
+.tile-drop-preview[data-zone="tab"] {
+  background: var(--lavender);
+  border: 0;
+  border-radius: 0;
+}
+
+[role="tab"][data-dragging="true"],
+.tile[data-dragging="true"] > .tile-bar {
+  opacity: var(--disabled-opacity);
 }
 
 .confirm-backdrop {
@@ -950,6 +1223,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .records-modal {
+  position: relative;
   display: flex;
   flex-direction: column;
   width: min(960px, 90vw);
@@ -973,6 +1247,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .detail-modal {
+  position: relative;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -1037,25 +1312,72 @@ li[data-dimmed="true"] > .terminal-entry .name {
   overflow-wrap: anywhere;
 }
 
+.detail-modal-body:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+
 .detail-modal-body > .data-panel {
+  flex: 0 0 auto;
   height: auto;
   overflow: visible;
 }
 
-.detail-modal-body .combine-view__diff-body {
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
+/* The comments made in a popup (#382): at most 40% of it with the box and the list open. */
+.detail-comments {
+  box-sizing: border-box;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc((100vh - 24px) * 0.4);
+  overflow-y: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--raised);
+  overflow-wrap: anywhere;
 }
 
-.detail-modal-body .combine-view__diff-code {
-  white-space: pre;
-  overflow-wrap: normal;
+.detail-comments p {
+  margin: 0;
+}
+
+.detail-comments.request-line {
+  flex-direction: row;
+}
+
+.detail-comments.request-line,
+.detail-comments > .request-line {
+  align-items: center;
+}
+
+.detail-comments[hidden],
+.detail-comments-left[hidden] {
+  display: none;
+}
+
+.detail-comments-left {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  max-height: 40%;
+  overflow-y: auto;
+}
+
+.detail-comments-left > .detail-comments {
+  max-height: none;
+  padding: 8px 14px;
+  border-top: 0;
+}
+
+/* A list of files is the one scroller; the panel scrolls only when a long alert leaves no room. */
+.detail-modal-body > .data-panel[data-fill] {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
 }
 
 .detail-approval-backdrop .approve-sheet {
-  box-sizing: border-box;
   max-height: 100%;
-  overflow: auto;
 }
 
 .records-modal h2 {
@@ -1066,10 +1388,12 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 .records-modal-body {
   display: flex;
-  flex: 1 1 auto;
+  /* Gives up its room before the request thread under it: a long table never cuts Ask off. */
+  flex: 1 1000 auto;
   flex-direction: column;
-  /* Less in a short window, so a footer holding an error keeps Pin and Close in view. */
-  min-height: min(240px, 30vh);
+  /* Less in a short window, so a footer holding an error keeps Pin and Close in view, and none in one
+     with room for little else than the buttons. */
+  min-height: clamp(0px, 100vh - 260px, min(240px, 30vh));
   overflow: hidden;
 }
 
@@ -1127,18 +1451,610 @@ li[data-dimmed="true"] > .terminal-entry .name {
   color: var(--danger);
 }
 
+/*
+ * The text scrolls, so the buttons stay in sight. It gives way first but always keeps enough height
+ * to read, then a long error does, then the title. In a window too small even for that, the whole
+ * sheet scrolls. The frame is top-aligned at 15vh.
+ */
 .approve-sheet {
-  width: min(720px, 90vw);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 24px));
+  max-height: calc(85vh - 16px);
+  padding: min(20px, 4vh) 20px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+/* Three lines at most. */
+.approve-sheet > h2 {
+  flex: 0 1 auto;
+  min-height: 26px;
+  margin-bottom: min(12px, 3vh);
+  max-height: 78px;
+  overflow: auto;
+}
+
+.approve-sheet-body {
+  flex: 0 1000 auto;
+  min-height: min(120px, 25vh);
+  margin-bottom: min(12px, 3vh);
+  overflow: auto;
+}
+
+.approve-sheet-state {
+  flex: 0 100 auto;
+  max-height: 25vh;
+  overflow: auto;
+}
+
+.approve-sheet-state:not(:empty) {
+  min-height: 22px;
+}
+
+.approve-sheet .confirm-actions {
+  flex: none;
+}
+
+.approve-sheet-body :is(p, ul, dl, dd) {
+  margin: 0;
+}
+
+.approve-sheet .approve-sheet-body > * + * {
+  margin-top: 12px;
+}
+
+.approve-sheet-body ul {
+  padding: 0;
+  list-style: none;
+}
+
+.approve-sheet-body summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.approve-sheet-body dl {
+  display: grid;
+  gap: 10px;
+}
+
+.approve-sheet-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+
+.approve-sheet-row dt {
+  flex: 0 0 104px;
+}
+
+.approve-sheet-row dt,
+.approve-sheet-source {
+  color: var(--text-muted);
+}
+
+/* In a narrow window it goes below its label. */
+.approve-sheet-row dd {
+  display: grid;
+  flex: 1 1 260px;
+  min-width: 0;
+  gap: 4px;
+}
+
+/* A plugin's, a project's or a host's text, set apart from Combine's own words. */
+.approve-sheet-data {
+  padding: 0 4px;
+  background: var(--raised);
+  border-radius: 4px;
+  /* A run of spaces stays one. */
+  white-space: break-spaces;
+}
+
+.approve-sheet-attention {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--amber);
+  border-radius: 8px;
+}
+
+.approve-sheet-attention h3 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
 }
 
 .approve-sheet-lines {
-  max-height: 50vh;
-  margin: 0 0 16px;
+  margin: 8px 0 0;
   padding: 8px 12px;
-  overflow: auto;
   background: var(--ink);
   border-radius: 8px;
   font-family: var(--font-mono);
+  font-size: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* A panel's request thread (#378), under its panel: it takes what it needs up to half the tile and
+   scrolls inside itself, so the tile keeps its size. */
+.request-thread {
+  box-sizing: border-box;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 50%;
+  overflow-y: auto;
+  padding: 8px 14px;
+  border-top: 1px solid var(--raised);
+  overflow-wrap: anywhere;
+}
+
+.request-thread p {
+  margin: 0;
+}
+
+.request-line {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+/* The closed thread is at most two lines of the newest request. */
+.request-summary {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: flex-end;
+  align-self: center;
+  gap: 8px;
+}
+
+.request-state {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.request-more {
+  flex: none;
+  white-space: nowrap;
+}
+
+.request-state > * + *,
+.request-status > * + * {
+  margin-left: 8px;
+}
+
+.request-line > button {
+  flex: none;
+}
+
+/* A button that sends is wide: in a narrow tile it goes under the count, and doesn't cut it. */
+.request-line-wraps {
+  flex-wrap: wrap;
+}
+
+.request-line-wraps > .request-summary {
+  flex-basis: 12em;
+}
+
+/* The list alone scrolls, so the line stays at the top and the box at the foot. */
+.request-list {
+  display: flex;
+  flex: 0 1 auto;
+  min-height: 3em;
+  overflow-y: auto;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.request-row,
+.request-box {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Which lines a comment is on; a long path wraps rather than widening the tile. */
+.request-place {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.request-about {
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+/* The words of a passage, at most four lines, with what stands around them fainter. */
+.request-words {
+  max-height: 72px;
+  margin: 0;
+  padding-left: 8px;
+  overflow: auto;
+  border-left: 2px solid var(--control-border);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.request-words > span {
+  color: var(--text-muted);
+}
+
+.request-place > .request-note {
+  margin-left: 8px;
+}
+
+:is(.request-place, .request-about) > button {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+.request-group {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-muted);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.request-drafts {
+  flex: none;
+}
+
+/* What the user and the agent wrote keeps its line breaks. */
+.request-message {
+  white-space: pre-wrap;
+}
+
+.request-author {
+  display: block;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: normal;
+}
+
+.request-note {
+  color: var(--text-muted);
+  white-space: pre-wrap;
+}
+
+/* The quoted question is at most two lines. */
+.request-heading {
+  display: -webkit-box;
+  flex: none;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.request-hint {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.request-error {
+  color: var(--danger);
+}
+
+.request-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.request-thread select,
+.request-thread textarea {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--ink);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+.request-thread select {
+  flex: 0 1 240px;
+  min-height: 28px;
+}
+
+.request-thread textarea {
+  flex: none;
+  width: 100%;
+  min-height: 52px;
+  padding: 6px 8px;
+  resize: vertical;
+}
+
+.request-removed {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--raised);
+}
+
+.records-modal > .request-removed {
+  padding: 8px 0 0;
+}
+
+.request-spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border: 2px solid var(--control-border);
+  border-top-color: var(--lavender);
+  border-radius: 50%;
+  animation: request-spin 1s linear infinite;
+}
+
+@keyframes request-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/*
+ * In a short window the panel's body gives way first, then the list, so that the box and the
+ * footer's buttons stay in sight.
+ */
+.records-modal-backdrop > .records-modal:has(.request-box) {
+  box-sizing: border-box;
+  max-height: max(80vh + 42px, min(480px, 100vh - 16px));
+}
+
+.records-modal-backdrop:has(.request-box) {
+  padding-top: clamp(8px, 100vh - 460px, 8vh);
+}
+
+.records-modal:has(.request-box) > .records-modal-body {
+  /* A tall window keeps some of the panel in sight; a short one none. */
+  min-height: clamp(0px, 100vh - 520px, 192px);
+}
+
+.records-modal > .request-thread .request-list {
+  min-height: 0;
+  max-height: 24vh;
+}
+
+/*
+ * Shrinks with a short window, so that Pin and Close stay inside the modal. Once the list has given all
+ * its room the thread scrolls, between its line and the box's buttons: Ask and Send stay in reach.
+ */
+.records-modal > .request-thread {
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 8px 0 0;
+  /* What takes the focus isn't left under either of them. */
+  scroll-padding: 36px 0;
+}
+
+.records-modal > .request-thread > .request-line,
+.records-modal > .request-thread > .request-box > .request-buttons {
+  position: sticky;
+  z-index: 1;
+  background: var(--surface);
+}
+
+.records-modal > .request-thread > .request-line {
+  top: 0;
+  /* Over what scrolls by in the padding above it. */
+  box-shadow: 0 -8px var(--surface);
+}
+
+/* A window under 240px may not hold the whole row: there it scrolls with the rest, so all of it can be reached. */
+.records-modal > .request-thread > .request-box > .request-buttons {
+  bottom: min(0px, (100vh - 240px) * 1000);
+}
+
+/* A window under 340px has no room for both and the field between them: there the line scrolls too. */
+.records-modal > .request-thread:has(> .request-box) {
+  scroll-padding: clamp(0px, (100vh - 340px) * 1000, 36px) 0 clamp(0px, (100vh - 239px) * 1000, 36px);
+}
+
+.records-modal > .request-thread:has(> .request-box) > .request-line {
+  top: min(0px, (100vh - 340px) * 1000);
+}
+
+/* The agents' menu gives way before the buttons take a second row. */
+.records-modal > .request-thread .request-buttons > select {
+  flex: 1 1 100px;
+  max-width: 240px;
+}
+
+/* Pulled taller, the field leaves the title, the panel's least height, the thread's line, the buttons and the
+   footer their room, so its own corner stays in sight. */
+.records-modal > .request-thread textarea {
+  --most: var(--popup-height, min(80vh + 42px, 100vh - 24px));
+  max-height: max(54px, min(var(--most) - 300px, 120px), var(--most) - 492px);
+}
+
+.request-row + .request-row {
+  border-top: 1px solid var(--raised);
+}
+
+/*
+ * A popup the user moved or resized (usePopupBox.ts). `left` and `top`, and the sizes the user chose, are
+ * in its style; an axis without one keeps the popup's own size. `data-sized` marks a chosen height,
+ * which `--popup-height` repeats: what is in the popup then fills it.
+ */
+.detail-modal[data-placed],
+.records-modal-backdrop > .records-modal[data-placed] {
+  position: absolute;
+  box-sizing: border-box;
+}
+
+.detail-modal[data-placed] {
+  width: min(960px, 100vw - 24px);
+  max-height: calc(100vh - 24px);
+}
+
+.records-modal[data-placed] {
+  width: min(min(960px, 90vw) + 42px, 100vw - 24px);
+}
+
+.records-modal-backdrop > .records-modal[data-placed] {
+  max-height: min(80vh + 42px, 100vh - 24px);
+}
+
+.records-modal-backdrop > .records-modal[data-placed]:has(.request-box) {
+  max-height: min(max(80vh + 42px, 480px), 100vh - 24px);
+}
+
+.records-modal-backdrop > .records-modal[data-placed][data-sized="height"] {
+  max-height: none;
+}
+
+[data-sized="height"] > .detail-modal-body,
+[data-sized="height"] > .detail-modal-body > .data-panel[data-fill],
+[data-sized="height"] > .records-modal-body > .data-panel,
+[data-sized="height"] > .records-modal-body .combine-records {
+  flex: 1 1 auto;
+}
+
+/* A View that is one table takes the height too, and scrolls by itself. */
+[data-sized="height"] > .detail-modal-body > .data-panel:has(> .data-panel-page > .data-panel-content:not([hidden]) > .combine-view__action-boundary > .combine-view__table) {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+[data-sized="height"] > .detail-modal-body .data-panel-content:not([hidden]):has(> .combine-view__action-boundary > .combine-view__table) {
+  display: flex;
+  flex-direction: column;
+}
+
+[data-sized="height"] > .detail-modal-body .data-panel-content > .combine-view__action-boundary > .combine-view__table {
+  flex: 1 1 0;
+  block-size: auto;
+  min-block-size: 7rem;
+}
+
+[data-sized="height"] > .detail-comments {
+  max-height: 40%;
+}
+
+/* A long title leaves room for the rest. */
+[data-sized="height"] > .detail-modal-header h2 {
+  max-height: 78px;
+}
+
+.records-modal[data-sized="height"] > h2 {
+  flex: none;
+  max-height: 78px;
+  overflow: auto;
+}
+
+/* The body takes what the thread and the footer leave, and gives way to the request box first. */
+.records-modal[data-sized="height"] > .records-modal-body {
+  flex: 1 1 0;
+  min-height: clamp(0px, var(--popup-height) - 420px, 192px);
+}
+
+/* With a record's fields open the panel keeps the room they need, so a low popup scrolls it. */
+.records-modal[data-sized="height"] > .records-modal-body:has(> .record-sheet-layer) {
+  overflow: auto;
+}
+
+.records-modal[data-sized="height"] > .request-thread {
+  max-height: none;
+}
+
+.popup-edge {
+  position: absolute;
+  touch-action: none;
+}
+
+.popup-edge:is([data-popup-edge="n"], [data-popup-edge="s"]) {
+  left: 12px;
+  right: 12px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.popup-edge:is([data-popup-edge="w"], [data-popup-edge="e"]) {
+  top: 12px;
+  bottom: 12px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.popup-edge:is([data-popup-edge="nw"], [data-popup-edge="ne"], [data-popup-edge="sw"], [data-popup-edge="se"]) {
+  /* Square past the popup's round corner, so that a press just off the curve doesn't close the popup. */
+  width: 14px;
+  height: 14px;
+}
+
+.popup-edge:is([data-popup-edge="nw"], [data-popup-edge="se"]) {
+  cursor: nwse-resize;
+}
+
+.popup-edge:is([data-popup-edge="ne"], [data-popup-edge="sw"]) {
+  cursor: nesw-resize;
+}
+
+.popup-edge[data-popup-edge^="n"] {
+  top: -1px;
+}
+
+.popup-edge[data-popup-edge^="s"] {
+  bottom: -1px;
+}
+
+.popup-edge[data-popup-edge$="w"] {
+  left: -1px;
+}
+
+.popup-edge[data-popup-edge$="e"] {
+  right: -1px;
+}
+
+/* For the keyboard: the pointer has the corner under it. */
+.popup-grip {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  min-height: 0;
+  padding: 1px;
+  border: 0;
+  border-radius: 4px;
+  color: transparent;
+  pointer-events: none;
+}
+
+.popup-grip:focus-visible {
+  color: var(--text);
+  outline-offset: 0;
 }

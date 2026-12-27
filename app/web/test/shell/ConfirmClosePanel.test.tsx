@@ -19,6 +19,22 @@ function mount(lifetime: 'persistent' | 'scratch' = 'persistent', keyHeld = true
 }
 
 describe('ConfirmClosePanel', () => {
+  const question = (lifetime: 'persistent' | 'scratch', unfinished: number) => {
+    const view = render(
+      <ConfirmClosePanel label="notes" lifetime={lifetime} unfinished={unfinished} onConfirm={vi.fn()} onCancel={vi.fn()} />,
+    );
+    const text = screen.getByRole('alertdialog').textContent ?? '';
+    view.unmount();
+    return text;
+  };
+
+  it('names the unfinished requests a scratch close drops, and only then', () => {
+    expect(question('scratch', 0)).not.toContain('request');
+    expect(question('scratch', 2)).toContain('keep it in the project. It also drops 2 unfinished requests.');
+    expect(question('scratch', 1)).toContain('It also drops 1 unfinished request.');
+    expect(question('persistent', 2)).toBe(question('persistent', 0));
+  });
+
   it('Cancel has the focus first', () => {
     const { cancel } = mount();
     expect(document.activeElement).toBe(cancel);
@@ -109,5 +125,22 @@ describe('ConfirmClosePanel', () => {
       "Closing notes deletes its content, and it can't be restored. Pin it first to keep it in the project.",
     );
     expect(close.className).toContain('button-danger');
+  });
+});
+
+describe('comments not sent', () => {
+  it('30: a scratch close counts the drafts it drops, with the unfinished requests or alone', () => {
+    const question = (lifetime: 'persistent' | 'scratch', unfinished: number, drafts: number) => {
+      const view = render(
+        <ConfirmClosePanel label="notes" lifetime={lifetime} unfinished={unfinished} drafts={drafts}
+          onConfirm={vi.fn()} onCancel={vi.fn()} />,
+      );
+      const text = screen.getByRole('alertdialog').textContent ?? '';
+      view.unmount();
+      return text;
+    };
+    expect(question('scratch', 0, 3)).toContain("It also drops 3 comments you haven't sent.");
+    expect(question('scratch', 1, 1)).toContain("It also drops 1 unfinished request and 1 comment you haven't sent.");
+    expect(question('persistent', 0, 3)).toBe(question('persistent', 0, 0));
   });
 });

@@ -1,0 +1,15 @@
+<!doctype html>
+<!--
+  Checks in a real browser what jsdom can't: the marks, the sticky bar and the speed of find in a
+  Markdown panel. Run `npx vite --port <port>` in app/web and open /test/manual/markdown-find.html;
+  the results are JSON in #result. `?doc=<url>` searches that Markdown file instead of a made-up
+  one. No build includes this page.
+-->
+<html lang="en">
+  <head><meta charset="UTF-8" /><title>Find in a Markdown panel</title></head>
+  <body>
+    <div class="tile-body" id="tile" data-tile-id="t" style="height: 300px; width: 460px; background: var(--surface)"></div>
+    <pre id="result" style="font-size: 11px; line-height: 14px">running</pre>
+    <script type="module" src="./markdown-find.tsx"></script>
+  </body>
+</html>

@@ -1,3 +1,5 @@
+import { focusGivenBack } from '../renderers/view/viewEvents';
+
 /**
  * A user action's request to put the keyboard focus in one terminal panel (#295): a click on a
  * space in the rail, or a terminal picked from a tile's dropdown. The panel it is for may not be
@@ -8,14 +10,17 @@
  * one that had the focus when it was made, or when the window loses the focus, even if it gets it
  * back before the terminal is ready. Taking the focus also needs the window to have it, and
  * the focus to be where the request found it, on the page body or nowhere, or already in the panel.
+ * A list that a refresh replaced giving its focus back is no change of the user's: the request
+ * stays, and that element is then where it found the focus.
  * Only a user action makes one, so nothing automatic ever moves the focus this way. The same
- * choice takes input from another viewer (#311) while it stands (see `chosen`).
+ * choice takes input from another viewer (#311) while it stands (see `chosen`), unless it was made
+ * not to: a step along the layout tabs (#289) only takes the focus of a terminal this viewer owns.
  */
 export class FocusRequest {
   private live = true;
   /** It was claimed and the panel took the focus. */
   private taken = false;
-  private readonly origin: Element | null;
+  private origin: Element | null;
 
   /**
    * `onEnd` runs once, when the request is claimed, lapses or is cancelled. `stands` says, as the
@@ -28,6 +33,8 @@ export class FocusRequest {
     private readonly onEnd: () => void = () => undefined,
     private readonly stands: () => boolean = () => true,
     private readonly latest: () => boolean = () => true,
+    /** False: the panel focuses the terminal only once this viewer owns it, and never takes it. */
+    readonly takesInput: boolean = true,
   ) {
     this.origin = document.activeElement;
     document.addEventListener('pointerdown', this.lapse, true);
@@ -89,7 +96,9 @@ export class FocusRequest {
   };
 
   private readonly onFocusIn = (event: FocusEvent): void => {
-    if (event.target !== this.origin) this.cancel();
+    if (event.target === this.origin) return;
+    if (focusGivenBack() !== null && event.target instanceof Element) this.origin = event.target;
+    else this.cancel();
   };
 
   /** The window's own blur only: an element's blur doesn't bubble up to the window. */

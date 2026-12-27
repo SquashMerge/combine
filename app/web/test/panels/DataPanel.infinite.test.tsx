@@ -130,6 +130,18 @@ it('ignores a native callback queued for the retired first-page offer', async ()
   expect(port.pageRequests.map(({ cursor }) => cursor)).toEqual(['B']);
 });
 
+it('asks for no page from the old list while its replacement loads, and one after the swap', async () => {
+  const { port, appear, showEnd, announce, pull } = await mount();
+  await announce(['21'], '20');
+  await pull('20', [issue(2)], 'B');
+  await showEnd();
+  expect(screen.getByText('Issue 1')).toBeTruthy();
+  expect(port.pageRequests).toHaveLength(0);
+  await pull('21', [issue(3)], 'C');
+  await appear();
+  expect(port.pageRequests.map(({ cursor }) => cursor)).toEqual(['C']);
+});
+
 it('retires the marker when the panel disconnects during the scroll-quiet wait', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const { io, port, frame, appear, rerender, panel } = await mount();

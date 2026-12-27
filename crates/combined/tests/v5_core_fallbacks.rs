@@ -1,8 +1,9 @@
 //! Core's fallbacks for messages the server handles: `list_templates` and `spawn_terminal`, and
 //! the version 5 messages `mcp_open` and `mcp`, `get_panel`, `close_panel`, `pin_panel` and
 //! `report_render`, version 8's `reopen_panel`, and version 10's `end_terminal` and
-//! `remove_terminal`, and version 11's `get_panel_result`, `get_execution_manifest` and
-//! `approve_panel`. A real connection never reaches them.
+//! `remove_terminal`, version 11's `get_panel_result`, `get_execution_manifest` and
+//! `approve_panel`, and `space_management` and `plugin_management`. A real connection never reaches
+//! them.
 
 use combine_protocol as wire;
 use combined::core::{Core, CoreConfig};
@@ -45,6 +46,7 @@ fn panel_request(request: u64) -> (wire::GetPanel, wire::ClosePanel, wire::PinPa
             request: wire::RequestId(request),
             space: space.clone(),
             panel: panel.clone(),
+            from: None,
         },
         wire::ClosePanel {
             request: wire::RequestId(request + 1),
@@ -202,6 +204,48 @@ fn space_management_reaching_core_is_correlated_and_effect_free() {
 }
 
 #[test]
+fn plugin_management_reaching_core_is_correlated_and_effect_free() {
+    let mut core = core();
+    let connection = core.connect();
+    for (i, op) in [
+        wire::PluginOp::List {},
+        wire::PluginOp::Preview {
+            of: wire::PluginPreview::Folder {
+                folder: "/work/plugin".into(),
+            },
+        },
+        wire::PluginOp::Confirm { offer: 1 },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = wire::RequestId(i as u64 + 1);
+        core.client_message(
+            connection,
+            wire::ClientMessage::PluginManagement(wire::PluginManagement {
+                request,
+                host_id: wire::HostId("host".into()),
+                op,
+            }),
+            Millis(0),
+        );
+        assert_eq!(
+            core.pull(connection, usize::MAX, Millis(0)),
+            vec![wire::DaemonMessage::PluginManagementResult(
+                wire::PluginManagementResult {
+                    request,
+                    result: wire::PluginOutcome::Refused {
+                        code: wire::PluginRefusalCode::Unavailable,
+                        message: None,
+                    },
+                }
+            )]
+        );
+        assert!(core.take_effects().is_empty());
+    }
+}
+
+#[test]
 fn core_leaves_the_mcp_channel_to_the_server() {
     let messages = [
         wire::ClientMessage::McpOpen(wire::McpOpen {
@@ -210,6 +254,8 @@ fn core_leaves_the_mcp_channel_to_the_server() {
                 terminal_id: Some("t8".to_string()),
                 terminal_socket: None,
                 cwd: None,
+                agent_socket: None,
+                agent_program: None,
             },
         }),
         wire::ClientMessage::Mcp(wire::Mcp {
@@ -273,7 +319,8 @@ fn v15_end_subscription_gets_invalid_request_from_core() {
     let end = wire::ClientMessage::EndSubscription(wire::EndSubscription {
         request: wire::RequestId(51),
         space: "/work/repo".to_string(),
-        terminal: wire::TermId("fake:t1".to_string()),
+        terminal: Some(wire::TermId("fake:t1".to_string())),
+        session: None,
     });
     let mut core = core();
     let connection = core.connect();
@@ -328,7 +375,7 @@ fn v11_result_manifest_and_approval_requests_get_invalid_request_from_core() {
 }
 
 #[test]
-fn v12_create_and_save_requests_get_invalid_request_from_core() {
+fn create_open_list_and_save_requests_get_invalid_request_from_core() {
     let requests = [
         (
             wire::ClientMessage::CreateAndPlace(wire::CreateAndPlace {
@@ -350,6 +397,32 @@ fn v12_create_and_save_requests_get_invalid_request_from_core() {
                 expected: None,
             }),
             error(PANEL, 42),
+        ),
+        (
+            wire::ClientMessage::OpenFile(wire::OpenFile {
+                request: wire::RequestId(43),
+                space: "/work/repo".to_string(),
+                path: "docs/plan.md".to_string(),
+                tile: None,
+            }),
+            error(PANEL, 43),
+        ),
+        (
+            wire::ClientMessage::GetFileBase(wire::GetFileBase {
+                request: wire::RequestId(45),
+                space: "/work/repo".to_string(),
+                panel: "plan".to_string(),
+                known: None,
+                from: None,
+            }),
+            error(PANEL, 45),
+        ),
+        (
+            wire::ClientMessage::ListFiles(wire::ListFiles {
+                request: wire::RequestId(44),
+                space: "/work/repo".to_string(),
+            }),
+            error(PANEL, 44),
         ),
     ];
     for (message, reply) in requests {

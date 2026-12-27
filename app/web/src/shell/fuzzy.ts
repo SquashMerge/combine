@@ -15,6 +15,16 @@ function isSeparator(char: string): boolean {
   return SEPARATORS.includes(char);
 }
 
+function isSubsequence(q: string, t: string): boolean {
+  let from = 0;
+  for (let j = 0; j < q.length; j += 1) {
+    const at = t.indexOf(q.charAt(j), from);
+    if (at < 0) return false;
+    from = at + 1;
+  }
+  return true;
+}
+
 /**
  * Best score of `query` as a case-insensitive subsequence of `text`, or null
  * when it is not one. Every matched character earns a bonus at index 0, after a
@@ -22,9 +32,13 @@ function isSeparator(char: string): boolean {
  * two matches costs 1.
  */
 export function fuzzyScore(query: string, text: string): number | null {
-  const q = query.toLowerCase();
-  const t = text.toLowerCase();
+  return scoreLowered(query.toLowerCase(), text.toLowerCase());
+}
+
+function scoreLowered(q: string, t: string): number | null {
   if (q === '') return 0;
+  // Most of a long list doesn't match: those texts are left without allocating a row.
+  if (!isSubsequence(q, t)) return null;
   let previous: (number | null)[] | null = null;
   for (let j = 0; j < q.length; j += 1) {
     const row: (number | null)[] = new Array<number | null>(t.length).fill(null);
@@ -71,10 +85,11 @@ export function fuzzyFilter<T extends Searchable>(
   query: string,
   limit: number = MAX_RESULTS,
 ): T[] {
-  if (query.trim() === '') return items.slice(0, limit);
+  const q = query.trim().toLowerCase();
+  if (q === '') return items.slice(0, limit);
   const scored: { item: T; score: number }[] = [];
   for (const item of items) {
-    const score = fuzzyScore(query.trim(), `${item.label} ${item.detail}`);
+    const score = scoreLowered(q, `${item.label} ${item.detail}`.toLowerCase());
     if (score !== null) scored.push({ item, score });
   }
   scored.sort((a, b) => {

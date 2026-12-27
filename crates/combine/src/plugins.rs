@@ -4,6 +4,8 @@
 //! commit point: a store folder no install names is garbage, and is removed under the lock.
 //! A store folder is reused, and a plugin reported as already installed, only when the daemon
 //! would run it (`plugin_store`); otherwise it is written again from the bytes just read.
+//! What the user is shown is computed first (`review`) and printed separately,
+//! `plugin uninstall` is in `uninstall`, and the app's requests are answered by `helper`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -13,6 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use combine_protocol::{PluginReview, SourceReview};
 use serde_json::{Map, Number, Value};
 
 use crate::approvals::{quote_word, Confirm, ConfirmError};
@@ -29,8 +32,11 @@ use crate::plugin_manifest::{
 use crate::plugin_store::{self, PLUGINS_DIR};
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
 
+pub mod helper;
+mod review;
 pub mod setup;
 mod starter_sources;
+pub mod uninstall;
 
 const TRUST_FILE: &str = "trust.json";
 const TRUST_LOCK: &str = ".trust.json.lock";
@@ -1099,8 +1105,20 @@ fn commit(
     tree: &Tree,
     shown: Option<Shown>,
 ) -> Step<TrustFile> {
+    let lock = lock_trust(trust_dir, &trust_dir.join(TRUST_FILE))?;
+    let next = commit_locked(trust_dir, install, tree, shown)?;
+    drop(lock);
+    Ok(next)
+}
+
+/// [`commit`] for a caller that holds the trust lock.
+fn commit_locked(
+    trust_dir: &Path,
+    install: PluginInstall,
+    tree: &Tree,
+    shown: Option<Shown>,
+) -> Step<TrustFile> {
     let path = trust_dir.join(TRUST_FILE);
-    let lock = lock_trust(trust_dir, &path)?;
     let (first, current) = read_trust(&path)?;
     if shown_of(find_install(&current, &install.scope, &install.name)) != shown {
         return refused(format!(
@@ -1117,7 +1135,6 @@ fn commit(
     }
     let next = outcome?;
     clean_store(&store, &next);
-    drop(lock);
     Ok(next)
 }
 
@@ -1127,9 +1144,15 @@ fn commit(
 /// it read doesn't name may be one a newer trust.json does. `write_store` removes its own temp
 /// and moved-aside folders.
 fn repair(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
-    let path = trust_dir.join(TRUST_FILE);
-    let lock = lock_trust(trust_dir, &path)?;
-    let (_, current) = read_trust(&path)?;
+    let lock = lock_trust(trust_dir, &trust_dir.join(TRUST_FILE))?;
+    repair_locked(trust_dir, install, tree)?;
+    drop(lock);
+    Ok(())
+}
+
+/// [`repair`] for a caller that holds the trust lock.
+fn repair_locked(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
+    let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
     if shown_of(find_install(&current, &install.scope, &install.name)) != shown_of(Some(install)) {
         return refused(format!(
             "the installed {} changed while this ran; run install again",
@@ -1138,7 +1161,6 @@ fn repair(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
     }
     let store = Store::open(trust_dir)?;
     write_store(&store, install, tree)?;
-    drop(lock);
     Ok(())
 }
 
@@ -1151,6 +1173,13 @@ fn write_record(
     let next = current
         .with_install(install)
         .map_err(|e| Stop::Refused(e.detail))?;
+    write_trust(path, &next, first, "trust.json changed; run install again")?;
+    Ok(next)
+}
+
+/// Replaces trust.json with `next` when it still holds the bytes `first`, else refuses with
+/// `changed`. The caller holds the trust lock.
+fn write_trust(path: &Path, next: &TrustFile, first: Option<&[u8]>, changed: &str) -> Step<()> {
     let encoded = next.encode();
     if encoded.len() > TRUST_MAX_BYTES {
         return failed(format!(
@@ -1164,24 +1193,59 @@ fn write_record(
     let now = host_files::read_bytes(path, TRUST_MAX_BYTES)
         .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?;
     if now.as_deref() != first {
-        return refused("trust.json changed; run install again");
+        return refused(changed);
     }
-    staged.commit().map_err(write_error)?;
-    Ok(next)
+    staged.commit().map_err(write_error)
 }
 
-/// The decisions of one install, after the arguments are understood.
-fn install(
-    dir: &Path,
-    project: Option<&Path>,
-    trust_dir: &Path,
-    confirm: &mut dyn Confirm,
-    out: &mut dyn Write,
-) -> Step<()> {
-    let scope = match project {
-        Some(project) => project_scope(project)?,
-        None => Scope::Host,
-    };
+/// A plugin folder read and checked against what is installed for one scope: everything a
+/// review shows and a commit writes.
+struct Prepared {
+    tree: Tree,
+    checked: Checked,
+    /// The install record a commit writes.
+    record: PluginInstall,
+    previous: Option<PluginInstall>,
+    /// The previous install's store copy, when it can be used.
+    before: Option<Installed>,
+}
+
+impl Prepared {
+    /// The install already there, when it is this plugin hash and release.
+    fn same(&self) -> Option<&PluginInstall> {
+        self.previous.as_ref().filter(|previous| {
+            previous.hash == self.record.hash && previous.release == self.record.release
+        })
+    }
+
+    fn review(&self, sources: Vec<SourceReview>) -> PluginReview {
+        let previous = self
+            .previous
+            .as_ref()
+            .map(|previous| (previous, self.before.as_ref()));
+        review::install_review(&self.record, &self.checked, &self.tree, previous, sources)
+    }
+
+    /// The files, panel types, kinds, events and hash, or what changes of them.
+    fn detail(&self) -> String {
+        let scope = &self.record.scope;
+        match &self.previous {
+            None => fresh_display(scope, &self.checked, &self.tree),
+            Some(old) => {
+                reinstall_display(scope, old, self.before.as_ref(), &self.checked, &self.tree)
+            }
+        }
+    }
+}
+
+/// Reads and checks the folder `dir` for `scope`. It writes nothing.
+fn prepare(dir: &Path, scope: Scope, trust_dir: &Path) -> Step<Prepared> {
+    let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
+    prepare_from(dir, scope, trust_dir, &current)
+}
+
+/// [`prepare`] against the trust.json the caller has read.
+fn prepare_from(dir: &Path, scope: Scope, trust_dir: &Path, current: &TrustFile) -> Step<Prepared> {
     let tree = walk(dir).map_err(|stop| match stop {
         Stop::Refused(detail) => {
             Stop::Refused(format!("{} can't be installed: {detail}", dir.display()))
@@ -1189,53 +1253,85 @@ fn install(
         other => other,
     })?;
     let checked = check_tree(dir, &tree)?;
-    let manifest = &checked.manifest;
-    let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
     check_store_root(trust_dir)?;
-    let existing = find_install(&current, &scope, &manifest.name);
-    if let Some(existing) = existing {
-        if existing.hash == checked.hash && existing.release == manifest.release {
-            if plugin_store::load(trust_dir, existing).is_ok() {
-                let _ = writeln!(
-                    out,
-                    "{} {} is already installed for {} with this plugin hash",
-                    manifest.name,
-                    existing.release,
-                    scope_text(&scope)
-                );
-                return Ok(());
-            }
-            repair(trust_dir, existing, &tree)?;
-            let _ = writeln!(
-                out,
-                "{} {} is already installed for {}; its store copy couldn't be used, so it was written again (plugin hash {})",
-                manifest.name,
-                existing.release,
-                scope_text(&scope),
-                checked.hash
-            );
-            return Ok(());
-        }
-    }
+    let previous = find_install(current, &scope, &checked.manifest.name).cloned();
     let record = PluginInstall {
-        scope: scope.clone(),
-        name: manifest.name.clone(),
-        release: manifest.release,
+        scope,
+        name: checked.manifest.name.clone(),
+        release: checked.manifest.release,
         hash: checked.hash.clone(),
         at_ms: now_ms(),
     };
-    current
-        .with_install(record.clone())
-        .map_err(|e| Stop::Refused(e.detail))?;
-    let display = match existing {
-        None => fresh_display(&scope, &checked, &tree),
-        Some(old) => {
-            let before = read_installed(trust_dir, old);
-            reinstall_display(&scope, old, before.as_ref(), &checked, &tree)
-        }
+    let before = previous
+        .as_ref()
+        .and_then(|previous| read_installed(trust_dir, previous));
+    let prepared = Prepared {
+        tree,
+        checked,
+        record,
+        previous,
+        before,
     };
-    let shown = shown_of(existing);
-    match confirm.confirm(&display) {
+    if prepared.same().is_none() {
+        current
+            .with_install(prepared.record.clone())
+            .map_err(|e| Stop::Refused(e.detail))?;
+    }
+    Ok(prepared)
+}
+
+/// What the terminal shows before asking: the summary of the review, and with `show_files` the
+/// details after it.
+fn terminal_review(prepared: &Prepared, trust_dir: &Path, show_files: bool) -> String {
+    let settings = review::read_settings(trust_dir);
+    let sources = review::declared_sources(&prepared.checked.manifest, settings.as_ref());
+    let mut text = review::summary(&prepared.review(sources), settings.is_some());
+    if show_files {
+        text.push('\n');
+        text.push_str(&prepared.detail());
+    }
+    text
+}
+
+/// The decisions of one install, after the arguments are understood.
+fn install(
+    dir: &Path,
+    project: Option<&Path>,
+    trust_dir: &Path,
+    show_files: bool,
+    confirm: &mut dyn Confirm,
+    out: &mut dyn Write,
+) -> Step<()> {
+    let scope = match project {
+        Some(project) => project_scope(project)?,
+        None => Scope::Host,
+    };
+    let prepared = prepare(dir, scope, trust_dir)?;
+    let record = &prepared.record;
+    if let Some(existing) = prepared.same() {
+        if prepared.before.is_some() {
+            let _ = writeln!(
+                out,
+                "{} {} is already installed for {} with this plugin hash",
+                record.name,
+                existing.release,
+                scope_text(&record.scope)
+            );
+            return Ok(());
+        }
+        repair(trust_dir, existing, &prepared.tree)?;
+        let _ = writeln!(
+            out,
+            "{} {} is already installed for {}; its store copy couldn't be used, so it was written again (plugin hash {})",
+            record.name,
+            existing.release,
+            scope_text(&record.scope),
+            record.hash
+        );
+        return Ok(());
+    }
+    let shown = shown_of(prepared.previous.as_ref());
+    match confirm.confirm(&terminal_review(&prepared, trust_dir, show_files)) {
         Ok(true) => {}
         Ok(false) => return refused("not installed; nothing changed"),
         Err(ConfirmError::NoTerminal) => {
@@ -1245,16 +1341,28 @@ fn install(
         }
         Err(ConfirmError::Io(e)) => return failed(format!("cannot ask on the terminal: {e}")),
     }
-    commit(trust_dir, record, &tree, shown)?;
-    let _ = writeln!(
-        out,
+    let Prepared { tree, record, .. } = prepared;
+    let installed = format!(
         "installed {} {} for {} (plugin hash {})",
-        manifest.name,
-        manifest.release,
-        scope_text(&scope),
-        checked.hash
+        record.name,
+        record.release,
+        scope_text(&record.scope),
+        record.hash
     );
+    commit(trust_dir, record, &tree, shown)?;
+    let _ = writeln!(out, "{installed}");
     Ok(())
+}
+
+/// The exit code of a command's outcome, with why it stopped written to `err`.
+fn exit_code(outcome: Step<()>, err: &mut dyn Write) -> u8 {
+    let (code, message) = match outcome {
+        Ok(()) => return 0,
+        Err(Stop::Refused(message)) => (1, message),
+        Err(Stop::Failed(message)) => (2, message),
+    };
+    let _ = writeln!(err, "combine: {message}");
+    code
 }
 
 /// Runs `combine plugin install <dir>` with the trust files in `trust_dir`. Returns the exit
@@ -1264,21 +1372,13 @@ pub fn run(
     dir: &Path,
     project: Option<&Path>,
     trust_dir: &Path,
+    show_files: bool,
     confirm: &mut dyn Confirm,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    match install(dir, project, trust_dir, confirm, out) {
-        Ok(()) => 0,
-        Err(Stop::Refused(message)) => {
-            let _ = writeln!(err, "combine: {message}");
-            1
-        }
-        Err(Stop::Failed(message)) => {
-            let _ = writeln!(err, "combine: {message}");
-            2
-        }
-    }
+    let outcome = install(dir, project, trust_dir, show_files, confirm, out);
+    exit_code(outcome, err)
 }
 
 /// The folder holding trust.json and the plugin store: beside the daemon.json in use.
@@ -1345,7 +1445,7 @@ mod tests {
         ] {
             write_plugin(&plugin, capabilities);
             assert!(matches!(
-                install(&plugin, None, &cfg, &mut prompt, &mut Vec::new()),
+                install(&plugin, None, &cfg, true, &mut prompt, &mut Vec::new()),
                 Err(Stop::Refused(message)) if message == "not installed; nothing changed"
             ));
             assert_eq!(prompt.capabilities(), expected);
@@ -1366,7 +1466,7 @@ mod tests {
             &plugin,
             json!({ "cli": ["jira-search"], "mcp": ["jira/search", "jira/Issue.Read"] }),
         );
-        assert!(install(&plugin, None, &cfg, &mut prompt, &mut Vec::new()).is_ok());
+        assert!(install(&plugin, None, &cfg, true, &mut prompt, &mut Vec::new()).is_ok());
         assert_eq!(
             prompt.capabilities(),
             "cli jira-search; mcp jira/Issue.Read, jira/search"
@@ -1384,13 +1484,13 @@ mod tests {
 
         prompt.answer = false;
         let mut out = Vec::new();
-        assert!(install(&plugin, None, &cfg, &mut prompt, &mut out).is_ok());
+        assert!(install(&plugin, None, &cfg, true, &mut prompt, &mut out).is_ok());
         assert!(String::from_utf8(out)
             .unwrap()
             .contains("with this plugin hash"));
         fs::remove_file(&installed_loader).unwrap();
         let mut out = Vec::new();
-        assert!(install(&plugin, None, &cfg, &mut prompt, &mut out).is_ok());
+        assert!(install(&plugin, None, &cfg, true, &mut prompt, &mut out).is_ok());
         assert!(String::from_utf8(out)
             .unwrap()
             .contains("so it was written again"));
@@ -1405,7 +1505,7 @@ mod tests {
             json!({ "cli": ["gh"], "mcp": ["jira/search", "jira/Issue.Write"] }),
         );
         assert!(matches!(
-            install(&plugin, None, &cfg, &mut prompt, &mut Vec::new()),
+            install(&plugin, None, &cfg, true, &mut prompt, &mut Vec::new()),
             Err(Stop::Refused(message)) if message == "not installed; nothing changed"
         ));
         assert_eq!(prompt.shown.len(), 2);

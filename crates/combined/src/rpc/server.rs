@@ -15,22 +15,24 @@ use std::sync::{mpsc as thread_channel, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use combine_protocol::{
-    detail_handle_parts, DetailModalState, DetailOutcome, DetailRowSelected,
-    DetailRowSelectedOutcome, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
-    SetSelection, DETAIL_HANDLE_PREFIX,
+    detail_handle_parts, ChangesReviews, ChosenIn, DetailModalState, DetailOutcome,
+    DetailRowSelected, DetailRowSelectedOutcome, PanelPart, RetireDetailModal, SelectDetailRow,
+    SelectRelatedDetail, SetSelection, WorktreeChosen, DETAIL_HANDLE_PREFIX, REVIEWS_HANDLE,
 };
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EmitEvent,
     EndTerminal, ErrorCode, ErrorMessage, EventEmitted, GetExecutionManifest, GetKind, GetPanel,
     GetPanelResult, HostId, JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened,
     PageRefusalCode, PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelKind,
-    PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
-    PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
-    Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh,
-    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
-    SpaceManagementResult, SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
+    PanelManifest, PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome,
+    PanelReopened, PanelResultAppend, PanelState, Panels, PinPanel, PluginManagement,
+    PluginManagementResult, PluginOp, PluginOutcome, PluginRefusalCode, PluginReview, PluginTarget,
+    RecordsJson, RemoveTerminal, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestId,
+    RequestPage, RequestPanelRefresh, SessionInfo, SpaceManagement, SpaceManagementOp,
+    SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, SpacePlugins,
+    SubscriptionDelivery, TermId, WireMessage,
 };
-use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
+use futures::future::{AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::StreamExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -40,68 +42,96 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::connection::{self, ConnEvent, ManagementWire, WriterCmd};
 use super::flush::{FlushAt, FlushSchedule};
-use super::layout_lane::{LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, WatchSetup};
+use super::layout_lane::{
+    LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, SetupWork, WatchSetup,
+};
 use super::mcp_channel::{self, ChannelStart, McpLink, Offer};
 use super::panel_calls::{PanelCall, PanelHandle};
 use super::panel_lane::{LaneOutcome, PanelIo};
+use super::plugin_management::{self, PluginConnection, PluginDone, PluginLane};
 use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
-    execution_manifest_reply, finish_run, layout_snapshot, loader_events, merge_listened,
-    ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
-    panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
-    resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn, ActionEffect,
-    ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience, AutomaticClear,
-    BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender, ConnectionId,
-    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal,
-    EventAttribution, EventBus, EventDelivery, EventStreams, LastGood, LayoutEffect, LayoutOp,
-    Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
-    NonNullSelectionValue, PageRefusal, PageRunState, PanelAnnouncement, PanelApiError,
-    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends,
-    PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry,
-    RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome, ResultShape,
-    RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
-    ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
+    execution_manifest_reply, finish_run, has_tile, layout_snapshot, loader_events, merge_listened,
+    ops_from_wire, panel_error_code, panel_folder_refusal, panel_part, panel_reply, panel_result,
+    panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
+    render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
+    ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
+    AutomaticClear, BuiltIn, BuiltInNote, CallSource, CheckedPluginEvent, ClearReason,
+    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryResult,
+    Departure, Driver, EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams,
+    LastGood, LayoutEffect, LayoutOp, LayoutUnread, Layouts, ListChange, ListenedTopic, Listeners,
+    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
+    PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
+    PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
+    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, Responded,
+    ResultOutcome, ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport,
+    RunTicket, ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
     SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
     SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
     StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
     TerminalActions, TerminalList, TopicList, TopicRefusal, UserApproval,
-    ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING,
-    PAGES_MAX, PANELS_DIR,
+    ValidatedScheduledCompletion, WatchError, WatchPause, BUILT_IN_TOPICS, LAYOUT_FILE,
+    MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR, UPDATED_PANELS_BYTES_MAX,
 };
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
-use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
+use crate::core::{PanelFolder, SaveEnd, WebPages};
+use crate::mcp_server::{
+    id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan, RespondError,
+};
 use crate::model::{
-    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, LayoutRevision,
-    Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId, TermEvent, TermInfo,
-    TileId,
+    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, FollowedPath,
+    HostSettings, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile,
+    SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
-    space_management_refused, BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError,
-    DiagramVerdict, FileChange, FileMark, HostDirectories, HostTrust, HostTrustSnapshot,
-    LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt,
-    LoaderViewVerdict, PromptOutcome, ReadHostDirectory, RunFence, ScheduledLoaderRequest,
-    ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork,
-    StoreError, TerminalBackend, Trace, TrustState, TrustWriteError, WallClock,
+    space_management_refused, AgentInbox, BackendResult, CallerIdentity, CliSources, DiagramCheck,
+    DiagramCheckError, DiagramVerdict, FileChange, FileMark, FollowedChange, HostDirectories,
+    HostTrust, HostTrustSnapshot, LoadedPlugin, LoaderEmission, LoaderEmitError, LoaderEngine,
+    LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun,
+    LoaderView, LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, Monotonic, ProjectFiles,
+    ReadHostDirectory, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
+    SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork, StoreError, TerminalBackend,
+    Trace, TrustState, TrustWriteError, WallClock,
 };
 #[cfg(feature = "test-support")]
 use crate::ports::{LoaderEmitProbe, LoaderMailbox};
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
+pub(super) use app_urls::approvals as app_url_approvals;
+use app_urls::{AppUrlConn, AppUrlLane, StreamNote};
 use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
+use local_changes::{LocalDone, LocalLane};
 use mcp_events::{push_event_streams, DirectEventBudget};
-use picker::{ClientCreateAnswer, ClientCreateCall};
+use picker::{ClientCreateAnswer, ClientCreateCall, FilesListed};
 use prompt::PromptCall;
+use questions::KeptQuestions;
+use reviews::{reviews_owed, reviews_target};
+use same_file::{FileLookedUp, TurnedCreate};
 use streams::{StreamHost, StreamWake};
+use threads::{Look, ThreadKey, Threads};
+use tracker::KeptTracker;
+use web_pages::{PageDone, PageLane, PageRead, PageWritten};
 
+mod app_urls;
+mod file_base;
 mod image_paste;
+mod inbox;
+mod local_changes;
 mod mcp_events;
 mod picker;
 mod prompt;
+mod questions;
+mod reviews;
+mod same_file;
+mod snippet;
 mod streams;
 mod subscription;
+mod threads;
+mod tracker;
+mod web_pages;
+mod worktrees;
 
 pub use streams::StreamParts;
 
@@ -116,6 +146,11 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const RESULT_REQUESTS_MAX: usize = 4;
 /// How many `approve_panel` requests a connection may have waiting for their write.
 const APPROVALS_MAX: usize = 4;
+/// The time from manifest intake allowed for a known settings or lockfile reread.
+const MANIFEST_HOLD_MAX: Millis = Millis(5_000);
+/// How long a related link, or a clicked row's detail, waits for its space's layout to be read
+/// again.
+const DETAIL_HOLD_MAX: Millis = Millis(5_000);
 /// How long a private approval waits for its space's panel input to settle before it is
 /// withdrawn: a stream of panel changes can't hold it forever.
 const DETAIL_APPROVAL_HOLD_MAX: Millis = Millis(10_000);
@@ -192,12 +227,23 @@ struct ConnState {
     /// Replies to `end_terminal` and `remove_terminal`, in the order they arose.
     terminal_out: VecDeque<DaemonMessage>,
     management: ManagementConnection,
+    /// Its replies share `management`'s queue and unread count.
+    plugins: PluginConnection,
     /// The connection's MCP channel, once its `mcp_open` was accepted. Dropping it closes the
     /// channel.
     mcp: Option<McpLink>,
     /// Panel control replies, in the order they arose.
     panel_out: VecDeque<PanelOut>,
+    /// The threads to push at the next flush.
+    threads_out: BTreeSet<ThreadKey>,
+    /// The revision of the Tracker the connection has.
+    tracker_sent: u64,
+    questions_sent: u64,
+    /// Manifest reads fenced by settings or lockfile I/O. These share the control reply cap.
+    held_manifests: VecDeque<ManifestAsk>,
     selection_out: VecDeque<DaemonMessage>,
+    /// The last `changes_reviews`, and the watch it was sent under.
+    reviews_sent: Option<(u64, ChangesReviews)>,
     detail: DetailConnection,
     /// The ordinary `request_page` requests admitted and not answered. With the private ones in
     /// `detail.pages` they are at most [`PAGE_REQUESTS_MAX`].
@@ -207,6 +253,11 @@ struct ConnState {
     page_asks_due: bool,
     /// The `get_panel_result` requests not handed to the writer yet.
     result_out: VecDeque<ResultOut>,
+    /// The `read_page_file` requests not answered whole yet.
+    page_reads: VecDeque<PageRead>,
+    /// The web pages that changed since the last flush, in whatever space.
+    pages_changed: BTreeSet<(SpaceId, String)>,
+    app_urls: AppUrlConn,
     /// One shared writer slot, charged to both result quotas until the writer releases it.
     results_unwritten: Arc<AtomicUsize>,
     /// The appends each watched stream owes the connection, flushed after its `panels`. Cleared
@@ -220,6 +271,10 @@ struct ConnState {
     image_paste: Option<ImagePaste>,
     /// The `save_setting` requests not answered yet, at most [`SETTING_SAVES_MAX`].
     saves: usize,
+    /// Whether a `list_files` of the connection is being answered.
+    listing: bool,
+    /// The `open_file`s of the connection whose file is being looked for.
+    file_lookups: usize,
     /// The plugin listing of the watched space may have changed since the connection's last
     /// `space_plugins`.
     plugins_stale: bool,
@@ -227,6 +282,11 @@ struct ConnState {
     plugins_sent: Option<SpacePlugins>,
     /// The panels of the watched space changed since the connection's last `panels` message.
     panels_stale: bool,
+    /// Why `panels_stale` is set: only the connection's own view of the space changed.
+    panels_view_only: bool,
+    /// The connection's last `panels`, without its request, so a push for its view alone that
+    /// says the same is not sent.
+    panels_sent: Option<Panels>,
     /// The connection's last `panels` message was the loading form, so it is owed another once
     /// the space has loaded.
     panels_loading_sent: bool,
@@ -343,6 +403,39 @@ impl ManagementLane {
     }
 }
 
+const PLACEMENT_REQUIRED: &str = "is required: ask the user where to put the panel, then pass that tile's ID. list_tiles lists this space's tabs and tiles";
+
+/// An agent's new panel needs a tile of the space's layout to go in.
+fn check_placement(
+    layouts: &mut Layouts,
+    space: &SpaceId,
+    placement: Option<&str>,
+    now: Millis,
+) -> Result<(), PanelApiError> {
+    let refused = |rule: String| PanelApiError::InvalidField {
+        field: "placement",
+        rule,
+    };
+    let Some(id) = placement else {
+        return Err(refused(PLACEMENT_REQUIRED.to_owned()));
+    };
+    let layout = layouts.open(space, now).map_err(unread)?;
+    if TileId::new(id).is_ok_and(|tile| has_tile(layout, &tile)) {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "names no tile in this space ({id}): ask the user where to put the panel. list_tiles lists this space's tabs and tiles"
+        )))
+    }
+}
+
+fn unread(why: LayoutUnread) -> PanelApiError {
+    match why {
+        LayoutUnread::Loading => PanelApiError::LayoutLoading,
+        LayoutUnread::Unusable(why) => PanelApiError::LayoutUnusable { why },
+    }
+}
+
 fn management_access(op: &SpaceManagementOp) -> ManagementAccess {
     use SpaceManagementOp::*;
     match op {
@@ -403,6 +496,10 @@ struct ManagementDone {
 
 fn management_receipt(request: RequestId, result: SpaceManagementOutcome) -> DaemonMessage {
     DaemonMessage::SpaceManagementResult(SpaceManagementResult { request, result })
+}
+
+fn plugin_receipt(request: RequestId, result: PluginOutcome) -> DaemonMessage {
+    DaemonMessage::PluginManagementResult(PluginManagementResult { request, result })
 }
 
 fn management_directories(
@@ -476,23 +573,16 @@ enum PanelOut {
         request: RequestId,
         space: SpaceId,
         panel: String,
+        from: Option<PanelPart>,
     },
     /// Answered from the scheduler when it is flushed.
-    Manifest {
-        request: RequestId,
-        space: SpaceId,
-        panel: String,
-    },
+    Manifest(ManifestRequest),
+    BoundManifest(ManifestAsk),
     Kind(KindOut),
     /// A kind both public authority and a captured private grant allowed at intake. It keeps
     /// its place here while either can answer, and only moves to `detail.kinds` (letting later
     /// replies pass) once it must wait for private readiness.
     PairedKind(DetailKindAsk),
-    DetailManifest {
-        get: GetExecutionManifest,
-        activation: RequestId,
-        hash: String,
-    },
     DetailApproved {
         reply: PanelApproved,
         activation: RequestId,
@@ -505,6 +595,26 @@ enum PanelOut {
     Error(ErrorMessage),
     /// A reply that is already complete.
     Answer(DaemonMessage),
+}
+
+struct ManifestRequest {
+    request: RequestId,
+    space: SpaceId,
+    panel: String,
+}
+
+enum ManifestTarget {
+    Panel(u64),
+    Detail { activation: RequestId, epoch: u64 },
+}
+
+struct ManifestAsk {
+    read: ManifestRequest,
+    target: ManifestTarget,
+    watch: u64,
+    identity: Arc<()>,
+    deadline: Millis,
+    waited: bool,
 }
 
 struct KindOut {
@@ -791,10 +901,12 @@ impl ResultOut {
 
 const DETAIL_HANDLES_MAX: usize = 64;
 
-/// Panel control replies a connection is owed: those queued in order and the private kind
-/// reads parked for readiness. One `watch_answer_limit` bounds them together.
+/// Panel control replies a connection is owed, whether ordered or parked for readiness.
 fn panel_replies(state: &ConnState) -> usize {
-    state.panel_out.len() + state.detail.kinds.len()
+    state.panel_out.len()
+        + state.detail.kinds.len()
+        + state.held_manifests.len()
+        + state.detail.held.len()
 }
 
 /// Admitted `request_page` asks, ordinary and private. [`PAGE_REQUESTS_MAX`] bounds them together.
@@ -814,10 +926,48 @@ struct DetailConnection {
     /// the page ask limit with the ordinary lanes; only their order is separate.
     kinds: VecDeque<DetailKindAsk>,
     pages: Vec<DetailPageAsk>,
+    /// Row and related gestures made while the watched space's layout was being read again,
+    /// oldest first. They count against the panel control reply limit.
+    held: VecDeque<HeldDetail>,
+}
+
+struct HeldDetail {
+    gesture: HeldGesture,
+    deadline: Millis,
+}
+
+enum HeldGesture {
+    /// A row already selected: only its detail, and so the receipt, waits.
+    Row {
+        row: SelectDetailRow,
+        receipt: Box<DaemonMessage>,
+    },
+    /// A related link, whose Ref isn't known until it is proved.
+    Related(SelectRelatedDetail),
+}
+
+impl HeldGesture {
+    fn activation(&self) -> (RequestId, &str) {
+        match self {
+            Self::Row { row, .. } => (row.request, &row.space),
+            Self::Related(related) => (related.request, &related.space),
+        }
+    }
+
+    /// The answer to a gesture that opens nothing.
+    fn refusal(self, outcome: DetailOutcome) -> DaemonMessage {
+        match self {
+            Self::Row { row, mut receipt } => {
+                set_detail_outcome(&mut receipt, row.request, outcome);
+                *receipt
+            }
+            Self::Related(related) => related_refusal(related.request),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct DetailSource {
+struct EvaluatedSource {
     incarnation: u64,
     revision: u64,
     manifest: String,
@@ -829,12 +979,15 @@ struct DetailProposal {
     selection: SetSelection,
     anchor: DetailAnchor,
     slots: usize,
+    /// The layout tab the gesture was made in, for a row and a related link alike.
+    layout_tab: Option<String>,
 }
 
 struct ActiveDetail {
     epoch: u64,
     selection: SetSelection,
     anchor: DetailAnchor,
+    layout_tab: Option<String>,
     handles: Vec<String>,
     sent: DetailModalState,
     offers: BTreeMap<String, ResultOffer>,
@@ -843,7 +996,7 @@ struct ActiveDetail {
 enum DetailAnchor {
     Row {
         row: SelectDetailRow,
-        source: DetailSource,
+        source: EvaluatedSource,
     },
     Related(RelatedDetailRoute),
 }
@@ -877,6 +1030,7 @@ impl DetailWorld<'_> {
         space: &SpaceId,
         key: &str,
         destination: Option<&RelatedDetailRef>,
+        layout_tab: Option<&str>,
     ) -> Result<(), DetailOutcome> {
         if !self.scheduler.selection_ready(space) {
             return Err(DetailOutcome::NotReady);
@@ -888,20 +1042,22 @@ impl DetailWorld<'_> {
             .layouts
             .authoritative(space)
             .ok_or(DetailOutcome::NotReady)?;
+        let compatible = |panel: &str| {
+            destination.map_or(Some(true), |destination| {
+                self.scheduler.related_detail_pin(space, panel, destination)
+            })
+        };
         match self
             .selections
-            .detail_pin(space, key, &layout.root, self.panels, |panel| {
-                destination.map_or(Some(true), |destination| {
-                    self.scheduler.related_detail_pin(space, panel, destination)
-                })
-            }) {
+            .detail_pin(space, key, layout, self.panels, compatible, layout_tab)
+        {
             Some(false) => Ok(()),
             Some(true) => Err(DetailOutcome::Pinned),
             None => Err(DetailOutcome::NotReady),
         }
     }
 
-    fn source(&self, space: &SpaceId, row: &SelectDetailRow) -> Option<DetailSource> {
+    fn source(&self, space: &SpaceId, row: &SelectDetailRow) -> Option<EvaluatedSource> {
         self.layouts.authoritative(space)?;
         if !self
             .layouts
@@ -913,7 +1069,7 @@ impl DetailWorld<'_> {
         let (revision, manifest, kind) =
             self.scheduler
                 .detail_source_identity(space, row, self.selections)?;
-        (live_revision == revision).then_some(DetailSource {
+        (live_revision == revision).then_some(EvaluatedSource {
             incarnation: member.number(),
             revision,
             manifest,
@@ -974,6 +1130,44 @@ fn displace_detail(state: &mut ConnState) {
             );
         }
     }
+}
+
+/// Answers the matching gestures still waiting for a layout reread, before whatever overtook
+/// them: a newer gesture, a change to the selection or the end of the watch.
+fn displace_held(state: &mut ConnState, overtaken: impl Fn(&HeldGesture) -> bool) {
+    for held in std::mem::take(&mut state.detail.held) {
+        if overtaken(&held.gesture) {
+            let answer = held.gesture.refusal(DetailOutcome::Superseded);
+            state.selection_out.push_back(answer);
+        } else {
+            state.detail.held.push_back(held);
+        }
+    }
+}
+
+/// The ordinary Gesture a clicked row makes.
+fn row_selection(row: &SelectDetailRow) -> SetSelection {
+    SetSelection {
+        request: row.request,
+        space: row.space.clone(),
+        key: row.key.clone(),
+        value: row.value.clone(),
+        reason: combine_protocol::SelectionReason::Gesture,
+        expected: None,
+        chosen_in: Some(ChosenIn {
+            panel: row.source_panel.clone(),
+            result_id: row.row_result_id,
+            row: row.row_index,
+        }),
+    }
+}
+
+fn related_refusal(request: RequestId) -> DaemonMessage {
+    detail_error(
+        request,
+        ErrorCode::InvalidRequest,
+        "the related link is not a supported Ref in the current detail draw",
+    )
 }
 
 fn same_selection(
@@ -1133,6 +1327,9 @@ impl ResultOffer {
 struct PanelReadWorld<'a> {
     panels: &'a PanelStore,
     scheduler: &'a Scheduler,
+    /// The host's settings as the loaders run with them; `None` names no source to review.
+    settings: Option<&'a HostSettings>,
+    pages: &'a WebPages,
     now: Millis,
 }
 
@@ -1157,12 +1354,15 @@ enum LayoutOut {
 
 enum Wake {
     Management(ManagementDone),
+    Plugins(PluginDone),
     Shutdown,
     Accept(io::Result<UnixStream>),
     Inbox(ConnEvent),
     Driver,
     Watch(Option<TermEvent>),
     File(Option<FileChange>),
+    /// A project file a panel follows may have changed.
+    Followed(Option<FollowedChange>),
     Flush,
     Layout,
     StatusPush,
@@ -1170,7 +1370,12 @@ enum Wake {
     Spawned(SpawnTicket, BackendResult<TermId>),
     TerminalAction(ActionTicket, BackendResult<()>),
     /// A prompt send ended: with its outcome, or `Aborted` when delivery cancelled it.
-    Delivered(SendTicket, Result<BackendResult<PromptOutcome>, Aborted>),
+    Delivered(SendTicket, Result<DeliveryResult, Aborted>),
+    SubscribeChecked(inbox::CheckedSubscribe),
+    /// A project's Markdown files were listed.
+    FilesListed(FilesListed),
+    /// The file of a create was looked for among the space's file panels.
+    FileLookedUp(FileLookedUp),
     /// An image paste's write ended.
     ImagePut(ImagePutDone),
     /// A scheduled loader run ended, or the engine had no place for it.
@@ -1182,6 +1387,8 @@ enum Wake {
     StreamTimer,
     /// An Events panel's projection was made.
     Projected(Projected),
+    Local(LocalDone),
+    LocalCheck,
     /// The host's trust.json or plugin store changed.
     TrustChanged,
     /// A user's approval was written, or refused.
@@ -1190,11 +1397,20 @@ enum Wake {
     Checked(CheckDone),
     Panel,
     PanelCall(Option<PanelCall>),
+    /// A web page was read, one of its files was, or its record was written.
+    Page(PageDone),
+    PageWritten(PageWritten),
+    /// A web page's changed files have rested.
+    PageDue,
     PanelIo(Result<LaneOutcome, JoinError>),
     LayoutIo(Result<LayoutOutcome, JoinError>),
-    SetupDone(Result<WatchSetup, JoinError>),
+    SetupDone(Result<Option<WatchSetup>, JoinError>),
     Housekeeping,
     WatchRetry,
+    ThreadStored(ThreadKey),
+    /// A step of looking at a terminal whose messages are held for its menu or draft.
+    Looked(TermId, Look),
+    AppStream(StreamNote),
 }
 
 type EmitRemaining = Arc<dyn Fn() -> Duration + Send + Sync>;
@@ -1316,10 +1532,15 @@ struct CheckDone {
 /// Panel work that arrived while the lane was busy, applied in arrival order once it is idle.
 enum Deferred {
     Change(SpaceId, String),
+    Followed(FollowedChange),
+    /// The space's panels are read again at once: nothing watched them for a while.
+    Reread(SpaceId),
     Check(CheckDone),
     AddSpaces,
     Client(ClientPanelCall),
     ClientCreate(ClientCreateCall),
+    /// A create of a file panel whose file was looked for.
+    LookedUp(FileLookedUp),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1332,6 +1553,10 @@ enum ClientPanelKind {
     /// Shows a closed panel again, in `tile` when it names one.
     Reopen {
         tile: Option<String>,
+    },
+    /// Makes a local changes panel show another worktree, or the space's folder.
+    ShowWorktree {
+        worktree: Option<String>,
     },
 }
 
@@ -1363,6 +1588,10 @@ struct ClientAnswer {
 
 /// A reply to a panel call, held until the call's file work has run.
 enum PanelAnswer {
+    Responded(
+        oneshot::Sender<Result<Result<Responded, RespondError>, PanelApiError>>,
+        Result<Result<Responded, RespondError>, PanelApiError>,
+    ),
     /// The answer to a close or remove, which becomes an error when the panel's scratch folder
     /// couldn't be deleted.
     Ended(
@@ -1439,6 +1668,7 @@ impl PanelAnswer {
             PanelAnswer::Unsubscribed(reply, result) => drop(reply.send(result)),
             PanelAnswer::PluginPanels(reply, result) => drop(reply.send(result)),
             PanelAnswer::Refreshed(reply, result) => drop(reply.send(result)),
+            PanelAnswer::Responded(reply, result) => drop(reply.send(result)),
         }
     }
 }
@@ -1462,14 +1692,15 @@ type Watch = BoxStream<'static, TermEvent>;
 type Changes = BoxStream<'static, FileChange>;
 type Spawning = FuturesUnordered<BoxFuture<'static, (SpawnTicket, BackendResult<TermId>)>>;
 type TerminalCalls = FuturesUnordered<BoxFuture<'static, (ActionTicket, BackendResult<()>)>>;
-type Delivering = FuturesUnordered<
-    BoxFuture<'static, (SendTicket, Result<BackendResult<PromptOutcome>, Aborted>)>,
->;
+type Delivering =
+    FuturesUnordered<BoxFuture<'static, (SendTicket, Result<DeliveryResult, Aborted>)>>;
+type Subscribing = FuturesUnordered<BoxFuture<'static, inbox::CheckedSubscribe>>;
 type Checking = FuturesUnordered<BoxFuture<'static, CheckDone>>;
 
 struct Server {
     driver: Driver,
     management: ManagementLane,
+    plugins: PluginLane,
     terminals: TerminalList,
     host_id: HostId,
     ids: IdReservation,
@@ -1506,12 +1737,23 @@ struct Server {
     event_streams: EventStreams<CancelKey>,
     /// The subscribed terminals as the last `terminals` push showed them.
     subscribed_pushed: BTreeMap<String, SubscriptionDelivery>,
+    /// The session rows the last push showed.
+    sessions_pushed: Vec<(SpaceId, SessionInfo)>,
     /// The prompt sends running beside the loop, each abortable.
     delivering: Delivering,
     /// How to cancel each send in `delivering`.
     send_aborts: BTreeMap<SendTicket, AbortHandle>,
+    /// The agents' own inboxes.
+    agent_inbox: Arc<dyn AgentInbox>,
+    /// The subscriptions whose inbox is being checked beside the loop.
+    subscribing: Subscribing,
     /// The `send_prompt` requests whose send is running, to answer when it ends.
     prompt_calls: BTreeMap<SendTicket, PromptCall>,
+    /// The request threads of panels, and their sends that are running.
+    threads: Threads,
+    /// What agents registered for the user.
+    tracker: KeptTracker,
+    questions: KeptQuestions,
     /// The image pastes whose write is running, answered when each ends.
     image_puts: ImagePuts,
     /// The uploading and writing image pastes of every connection, at most
@@ -1521,6 +1763,8 @@ struct Server {
     paste_names: u64,
     next_detail: u64,
     host_trust: Arc<dyn HostTrust>,
+    /// The sources this loop calls itself (`server/snippet.rs`).
+    sources: Arc<dyn CliSources>,
     applied_host_trust: Option<HostTrustSnapshot>,
     /// Serializes private write entry with trust revalidation, not with the trust write itself.
     detail_approval_claim: Arc<Mutex<()>>,
@@ -1546,6 +1790,10 @@ struct Server {
     stream_armed: bool,
     /// How a projection made on a blocking thread reports back.
     projections_tx: mpsc::UnboundedSender<Projected>,
+    local: LocalLane,
+    local_reads: mpsc::UnboundedReceiver<LocalDone>,
+    local_timer: Pin<Box<Sleep>>,
+    local_armed: bool,
     projections: mpsc::UnboundedReceiver<Projected>,
     /// Each scheduled run in flight's fence, cancelled when the scheduler withdraws the run.
     run_fences: BTreeMap<RunTicket, RunFence>,
@@ -1564,21 +1812,31 @@ struct Server {
     /// one, and an agent's create marks it, only once its write won (see `pump_scheduler`).
     pending_creates: BTreeMap<(SpaceId, String), PendingCreate>,
     panels: PanelStore,
+    page_lane: PageLane,
+    app_url_lane: AppUrlLane,
     layout_io: LayoutIo,
     /// The layout or template file work running on a blocking thread, if any.
     layout_running: Option<BoxFuture<'static, Result<LayoutOutcome, JoinError>>>,
     /// Layout and template work asked for and not started yet, in the order asked.
     layout_queue: VecDeque<LayoutQueued>,
     /// The watch setup running on its own blocking thread, if any.
-    setup_running: Option<BoxFuture<'static, Result<WatchSetup, JoinError>>>,
-    /// The space `setup_running` is setting up.
-    setup_space: Option<SpaceId>,
-    /// Spaces waiting for a watch setup, each at most once, in the order asked.
-    setup_queue: VecDeque<SpaceId>,
+    setup_running: Option<BoxFuture<'static, Result<Option<WatchSetup>, JoinError>>>,
+    /// What `setup_running` is doing.
+    setup_work: Option<SetupWork>,
+    /// Watches waiting to be started or stopped, each space's in the order asked. No two in a
+    /// row for one space, the running one included, ask the same.
+    setup_queue: VecDeque<SetupWork>,
+    /// The space whose first watch, in the watch-setup queue, the panel lane waits for.
+    panel_watch: Option<SpaceId>,
     panel_io: PanelIo,
     /// The workspace panels the file store was last told each space serves
     /// ([`PanelIo::served_panels`]).
     served_told: BTreeMap<SpaceId, Vec<String>>,
+    /// The project files each space was last said to follow ([`PanelIo::follow`]); a space that
+    /// follows none isn't here.
+    follow_told: BTreeMap<SpaceId, Vec<FollowedPath>>,
+    /// The changes of the followed files.
+    followed: Option<BoxStream<'static, FollowedChange>>,
     /// The panel file effect running on a blocking thread, if any.
     panel_running: Option<BoxFuture<'static, Result<LaneOutcome, JoinError>>>,
     /// Effects taken from the panel store and not started yet.
@@ -1587,6 +1845,8 @@ struct Server {
     panel_deferred: VecDeque<Deferred>,
     /// A `create` waiting for its new space to load.
     parked_create: Option<PanelCall>,
+    /// The tool calls that wait for a followed file to be read, by panel.
+    file_reads: Vec<(SpaceId, String, std::sync::mpsc::Sender<()>)>,
     /// Panels a close or remove may have deleted: each is taken out of its space's layout at the
     /// next idle point, if the store then holds it removed.
     removals: Vec<(SpaceId, String)>,
@@ -1596,6 +1856,11 @@ struct Server {
     client_answers: Vec<ClientAnswer>,
     /// Client creates the store has taken, answered at the next idle point.
     client_creates: Vec<ClientCreateAnswer>,
+    project_files: Arc<dyn ProjectFiles>,
+    /// The `list_files` listings that run beside the loop.
+    listings: FuturesUnordered<BoxFuture<'static, FilesListed>>,
+    /// The lookups of creates of file panels that run beside the loop.
+    file_lookups: FuturesUnordered<BoxFuture<'static, FileLookedUp>>,
     render: RenderStatuses,
     diagram_check: Arc<dyn DiagramCheck>,
     wall: Arc<dyn WallClock>,
@@ -1608,8 +1873,12 @@ struct Server {
     housekeeping: Interval,
     /// The spaces the file store could not watch, with the error of the last attempt.
     unwatched: BTreeMap<SpaceId, String>,
-    /// The spaces some watch has succeeded for, by the panels or a watch setup.
+    /// The spaces some watch has succeeded for, by the panels or a watch setup, since they were
+    /// last paused.
     ever_watched: BTreeSet<SpaceId>,
+    /// Decides which spaces' watches rest while nothing uses them.
+    watch_pause: WatchPause,
+    unused_clock: Arc<dyn Monotonic>,
     watch_retry: Interval,
     callers: Option<Arc<dyn CallerIdentity>>,
     audit: Arc<dyn McpAudit>,
@@ -1682,21 +1951,31 @@ pub async fn serve_watched(
         host_id,
         ids,
         clock,
+        unused_clock,
         file_store,
+        threads,
+        tracker,
         layout_timing,
         project_dirs,
         host_directories,
         diagram_check,
         wall_clock,
         scratch,
+        project_files,
+        page_files,
+        loopback,
         panel_timing,
         panel_calls,
         caller_identity,
         mcp_audit,
         loader_engine,
+        local_changes,
         host_trust,
         scheduler: scheduler_settings,
         streams,
+        plugin_host,
+        agent_inbox,
+        sources,
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
@@ -1734,6 +2013,7 @@ pub async fn serve_watched(
         probe: loader_engine.emit_probe(),
     };
     let (projections_tx, projections) = mpsc::unbounded_channel();
+    let (local_tx, local_reads) = mpsc::unbounded_channel();
     let (stream_tx, stream_rx) = mpsc::unbounded_channel();
     let stream_host = streams.map(|parts| {
         StreamHost::new(
@@ -1747,6 +2027,13 @@ pub async fn serve_watched(
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
     let event_limits = options.events;
+    let mut bus = EventBus::new(event_host, event_limits);
+    bus.set_instance(driver.backend().instance());
+    bus.name_terminals(terminals.event_names());
+    #[cfg(not(feature = "test-support"))]
+    let plugin_offer_ttl = plugin_management::PLUGIN_OFFER_TTL;
+    #[cfg(feature = "test-support")]
+    let plugin_offer_ttl = options.plugin_offer_ttl;
     let mut housekeeping = tokio::time::interval(options.housekeeping);
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut watch_retry =
@@ -1755,6 +2042,12 @@ pub async fn serve_watched(
     let mut server = Server {
         driver,
         management: ManagementLane::new(host_directories),
+        plugins: PluginLane::new(
+            plugin_host,
+            Arc::clone(&host_trust),
+            Arc::clone(&mcp_audit),
+            plugin_offer_ttl,
+        ),
         terminals,
         host_id,
         ids,
@@ -1775,7 +2068,7 @@ pub async fn serve_watched(
         layout_armed: false,
         status_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         status_armed: false,
-        bus: EventBus::new(event_host, event_limits),
+        bus,
         event_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         event_armed: false,
         spawns: Spawns::new(project_dirs),
@@ -1785,14 +2078,21 @@ pub async fn serve_watched(
         delivery,
         event_streams: EventStreams::new(event_limits.streams_per_channel),
         subscribed_pushed: BTreeMap::new(),
+        sessions_pushed: Vec::new(),
         delivering: FuturesUnordered::new(),
+        agent_inbox,
+        subscribing: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
         prompt_calls: BTreeMap::new(),
+        threads: Threads::load(threads),
+        tracker: KeptTracker::load(tracker, wall_clock.now_unix_ms()),
+        questions: KeptQuestions::default(),
         image_puts: FuturesUnordered::new(),
         image_pastes_open: 0,
         paste_names: 0,
         next_detail: 1,
         host_trust,
+        sources,
         applied_host_trust: None,
         detail_approval_claim: Arc::default(),
         panel_turn_open: false,
@@ -1810,6 +2110,10 @@ pub async fn serve_watched(
         stream_armed: false,
         projections_tx,
         projections,
+        local: LocalLane::new(local_changes, local_tx),
+        local_reads,
+        local_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        local_armed: false,
         run_fences: BTreeMap::new(),
         trust_wake,
         approvals_tx,
@@ -1819,22 +2123,36 @@ pub async fn serve_watched(
         scheduler_dirty: BTreeSet::new(),
         pending_creates: BTreeMap::new(),
         panels: PanelStore::new(panel_timing),
+        page_lane: PageLane::new(Arc::clone(&page_files)),
+        app_url_lane: AppUrlLane::new(loopback),
         layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane), lane_trust),
         layout_running: None,
         layout_queue: VecDeque::new(),
         setup_running: None,
-        setup_space: None,
+        setup_work: None,
         setup_queue: VecDeque::new(),
-        panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch),
+        panel_watch: None,
+        followed: Some(project_files.changes()),
+        panel_io: PanelIo::new(
+            Arc::clone(&file_store_for_lane),
+            scratch,
+            Arc::clone(&project_files),
+            page_files,
+        ),
         served_told: BTreeMap::new(),
+        follow_told: BTreeMap::new(),
         panel_running: None,
         panel_queue: VecDeque::new(),
         panel_deferred: VecDeque::new(),
         parked_create: None,
+        file_reads: Vec::new(),
         removals: Vec::new(),
         delete_failures: Vec::new(),
         client_answers: Vec::new(),
         client_creates: Vec::new(),
+        project_files,
+        listings: FuturesUnordered::new(),
+        file_lookups: FuturesUnordered::new(),
         render: RenderStatuses::new(),
         diagram_check,
         wall: wall_clock,
@@ -1846,6 +2164,8 @@ pub async fn serve_watched(
         housekeeping,
         unwatched: BTreeMap::new(),
         ever_watched: BTreeSet::new(),
+        watch_pause: WatchPause::new(),
+        unused_clock,
         watch_retry,
         callers: caller_identity,
         audit: mcp_audit,
@@ -1874,6 +2194,7 @@ pub async fn serve_watched(
         Some(Ok(())) => server.run(shutdown.as_mut()).await,
     };
     drop(server.loader_emits.take());
+    server.local.shutdown();
     // The panel file work in flight is awaited, so nothing is left running on a blocking
     // thread. Nothing more starts.
     if let Some(running) = server.panel_running.take() {
@@ -1883,6 +2204,7 @@ pub async fn serve_watched(
     if let Some(running) = server.setup_running.take() {
         let _ = running.await;
     }
+    server.finish_pages().await;
     server.setup_queue.clear();
     // A write that found an outside edit is rebased by the conflict and written by the second
     // pass. Panels have nothing to flush: a save retry still held here is lost, and a call
@@ -1890,6 +2212,9 @@ pub async fn serve_watched(
     let flushed = server.finish_layouts().await;
     server.stop_streams();
     server.close_all();
+    // Its last writes land while the data directory is still this daemon's.
+    server.threads.close();
+    server.tracker.close();
     drop(lock);
     result.and(flushed)
 }
@@ -2247,6 +2572,14 @@ async fn next_item<T>(watch: &mut Option<BoxStream<'static, T>>) -> Option<T> {
     }
 }
 
+/// The record's write that is running.
+async fn page_write_next(writing: &mut Option<BoxFuture<'static, PageWritten>>) -> PageWritten {
+    match writing {
+        Some(writing) => writing.await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn lane_next<T>(
     running: &mut Option<BoxFuture<'static, Result<T, JoinError>>>,
 ) -> Result<T, JoinError> {
@@ -2348,9 +2681,12 @@ impl Server {
     }
 
     fn selection_clear(&mut self, report: AutomaticClear) {
+        if let Some(state) = self.conns.get_mut(&report.connection) {
+            displace_held(state, |held| matches!(held, HeldGesture::Row { .. }));
+        }
         self.mark_panel_watchers(&report.space);
         if let Some(selected) = report.selected_event() {
-            self.publish_selected(selected);
+            self.publish_selected(selected, None);
         }
         self.queue_selection(
             report.connection,
@@ -2370,9 +2706,17 @@ impl Server {
         );
     }
 
-    fn publish_selected(&mut self, event: SelectedEvent) {
+    fn publish_selected(&mut self, event: SelectedEvent, chosen_in: Option<&ChosenIn>) {
         let at = self.append_time();
-        self.bus.publish_selected(event, at, self.driver.core_mut());
+        let title = event.payload.get("value").and_then(|value| {
+            let scheduler = &self.scheduler;
+            let title = chosen_in
+                .and_then(|row| scheduler.row_title(&event.space, row, value))
+                .or_else(|| scheduler.item_title(&event.space, value));
+            Some(title?.to_owned())
+        });
+        self.bus
+            .publish_selected(event, title, at, self.driver.core_mut());
     }
 
     fn queue_selection(&mut self, conn: ConnectionId, message: DaemonMessage) {
@@ -2442,6 +2786,13 @@ impl Server {
     }
 
     fn set_selection(&mut self, conn: ConnectionId, set: SetSelection) {
+        let gesture = set.reason == combine_protocol::SelectionReason::Gesture;
+        if let Some(state) = self.conns.get_mut(&conn) {
+            // A waiting row is selected already, so its receipt goes before any later one.
+            displace_held(state, |held| {
+                gesture || matches!(held, HeldGesture::Row { .. })
+            });
+        }
         if let Some(reply) = self.apply_selection(conn, set) {
             self.queue_selection(conn, reply);
         }
@@ -2513,7 +2864,7 @@ impl Server {
         let outcome = match outcome {
             SelectionOutcome::Applied { selected, .. } => {
                 if let Some(selected) = selected {
-                    self.publish_selected(selected);
+                    self.publish_selected(selected, set.chosen_in.as_ref());
                 }
                 let value = SelectionJson::new(held).ok()?;
                 SelectionSetOutcome::Applied { value }
@@ -2587,18 +2938,46 @@ impl Server {
             return;
         }
         if let Some(state) = self.conns.get_mut(&conn) {
+            displace_held(state, |_| true);
             displace_detail(state);
         }
-        let set = SetSelection {
-            request: row.request,
-            space: row.space.clone(),
-            key: row.key.clone(),
-            value: row.value.clone(),
-            reason: combine_protocol::SelectionReason::Gesture,
-            expected: None,
-        };
-        let proof = self.detail_proposal(conn, &space, row, &set);
-        self.apply_detail_selection(conn, set, proof);
+        let set = row_selection(&row);
+        if !self.holds_detail(conn, &space) {
+            let proof = self.detail_proposal(conn, &space, row, &set);
+            let receipt = self.apply_detail_selection(conn, set, proof);
+            return self.queue_selection(conn, receipt);
+        }
+        let deadline = self.clock.now().saturating_add(DETAIL_HOLD_MAX);
+        let receipt = self.apply_detail_selection(conn, set, Err(DetailOutcome::NotReady));
+        let selected = matches!(
+            &receipt,
+            DaemonMessage::DetailRowSelected(DetailRowSelected {
+                outcome: DetailRowSelectedOutcome::Applied { value, .. }
+                    | DetailRowSelectedOutcome::Ignored { value, .. },
+                ..
+            }) if same_selection(&row.value, value)
+        );
+        match self.conns.get_mut(&conn) {
+            Some(state) if selected => state.detail.held.push_back(HeldDetail {
+                gesture: HeldGesture::Row {
+                    row,
+                    receipt: Box::new(receipt),
+                },
+                deadline,
+            }),
+            _ => self.queue_selection(conn, receipt),
+        }
+    }
+
+    /// Whether a detail gesture made now waits. The daemon's own layout write comes back as a
+    /// change to read again, so a good row or link chosen just after any layout change would
+    /// fail its proof.
+    fn holds_detail(&self, conn: ConnectionId, space: &SpaceId) -> bool {
+        self.conns.get(&conn).is_some_and(|state| {
+            state.watch_unanswered.is_none()
+                && state.mcp.is_none()
+                && (self.layouts.rereading(space) || !state.detail.held.is_empty())
+        })
     }
 
     fn select_related_detail(&mut self, conn: ConnectionId, request: SelectRelatedDetail) {
@@ -2606,15 +2985,89 @@ impl Server {
         if !self.begin_detail_selection(conn, request.request, &space) {
             return;
         }
+        if self.holds_detail(conn, &space) {
+            let deadline = self.clock.now().saturating_add(DETAIL_HOLD_MAX);
+            let state = self.conns.get_mut(&conn).expect("holding connection");
+            return state.detail.held.push_back(HeldDetail {
+                gesture: HeldGesture::Related(request),
+                deadline,
+            });
+        }
+        self.apply_related_detail(conn, request);
+    }
+
+    /// Settles, in order, the gestures whose layout has been read again, each against the
+    /// watch, draw and row or link of now, and refuses those that waited too long. Whether it
+    /// answered any.
+    fn settle_held_details(&mut self, now: Millis) -> bool {
+        let mut answered = false;
+        let waiting: Vec<ConnectionId> = self
+            .conns
+            .iter()
+            .filter(|(_, state)| !state.detail.held.is_empty())
+            .map(|(conn, _)| *conn)
+            .collect();
+        for conn in waiting {
+            while let Some(held) = self
+                .conns
+                .get_mut(&conn)
+                .and_then(|state| state.detail.held.pop_front())
+            {
+                let (request, space) = held.gesture.activation();
+                let space = SpaceId(space.to_owned());
+                if now >= held.deadline {
+                    self.queue_selection(conn, held.gesture.refusal(DetailOutcome::NotReady));
+                } else if self.layouts.rereading(&space) {
+                    let state = self.conns.get_mut(&conn).expect("holding connection");
+                    state.detail.held.push_front(held);
+                    break;
+                } else {
+                    match held.gesture {
+                        HeldGesture::Row { row, receipt } => {
+                            self.open_held_row(conn, &space, row, *receipt)
+                        }
+                        HeldGesture::Related(related) => {
+                            match self.selection_refusal(conn, &space) {
+                                Some((code, message)) => {
+                                    self.queue_selection(conn, detail_error(request, code, message))
+                                }
+                                None => self.apply_related_detail(conn, related),
+                            }
+                        }
+                    }
+                }
+                answered = true;
+            }
+        }
+        answered
+    }
+
+    /// Proves a selected row's detail once its wait is over, and answers the gesture.
+    fn open_held_row(
+        &mut self,
+        conn: ConnectionId,
+        space: &SpaceId,
+        row: SelectDetailRow,
+        mut receipt: DaemonMessage,
+    ) {
+        let request = row.request;
+        let set = row_selection(&row);
+        let outcome = match self.detail_proposal(conn, space, row, &set) {
+            Ok(proposal) => {
+                let state = self.conns.get_mut(&conn).expect("checked connection");
+                state.detail.proposal = Some(proposal);
+                DetailOutcome::Opened
+            }
+            Err(outcome) => outcome,
+        };
+        set_detail_outcome(&mut receipt, request, outcome);
+        self.queue_selection(conn, receipt);
+    }
+
+    fn apply_related_detail(&mut self, conn: ConnectionId, request: SelectRelatedDetail) {
+        let space = SpaceId(request.space.clone());
         let Some(destination) = self.prove_related_detail(conn, &space, &request) else {
-            return self.queue_selection(
-                conn,
-                detail_error(
-                    request.request,
-                    ErrorCode::InvalidRequest,
-                    "the related link is not a supported Ref in the current detail draw",
-                ),
-            );
+            return self.queue_selection(conn, related_refusal(request.request));
         };
         // A refused source must not displace even an opening still waiting for the writer.
         displace_detail(self.conns.get_mut(&conn).expect("checked connection"));
@@ -2625,18 +3078,25 @@ impl Server {
             value: destination.value.clone(),
             reason: combine_protocol::SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         };
         let proof = (|| {
-            self.detail_world()
-                .no_pin(&space, &set.key, Some(&destination))?;
+            let layout_tab = request.layout_tab.clone();
+            self.detail_world().no_pin(
+                &space,
+                &set.key,
+                Some(&destination),
+                layout_tab.as_deref(),
+            )?;
             let route = self
                 .scheduler
                 .related_detail_route(&space, destination)
                 .ok_or(DetailOutcome::Unavailable)?;
             let slots = route.slots();
-            self.detail_capacity(conn, &set, DetailAnchor::Related(route), slots)
+            self.detail_capacity(conn, &set, DetailAnchor::Related(route), layout_tab, slots)
         })();
-        self.apply_detail_selection(conn, set, proof);
+        let receipt = self.apply_detail_selection(conn, set, proof);
+        self.queue_selection(conn, receipt);
     }
 
     fn prove_related_detail(
@@ -2692,26 +3152,24 @@ impl Server {
         )
     }
 
+    /// Applies the Gesture and proposes the detail it proved. Returns the gesture's answer.
     fn apply_detail_selection(
         &mut self,
         conn: ConnectionId,
         set: SetSelection,
         proof: Result<DetailProposal, DetailOutcome>,
-    ) {
+    ) -> DaemonMessage {
         use combine_protocol::SelectionSetOutcome;
         let request = set.request;
         let requested_value = set.value.clone();
         let reply = match self.apply_selection(conn, set) {
             Some(DaemonMessage::SelectionSet(reply)) => reply,
-            Some(other) => return self.queue_selection(conn, other),
+            Some(other) => return other,
             None => {
-                return self.queue_selection(
-                    conn,
-                    detail_error(
-                        request,
-                        ErrorCode::InvalidRequest,
-                        "selection is not available",
-                    ),
+                return detail_error(
+                    request,
+                    ErrorCode::InvalidRequest,
+                    "selection is not available",
                 )
             }
         };
@@ -2751,15 +3209,12 @@ impl Server {
                 }
             }
         };
-        self.queue_selection(
-            conn,
-            DaemonMessage::DetailRowSelected(DetailRowSelected {
-                request: reply.request,
-                space: reply.space,
-                key: reply.key,
-                outcome,
-            }),
-        );
+        DaemonMessage::DetailRowSelected(DetailRowSelected {
+            request: reply.request,
+            space: reply.space,
+            key: reply.key,
+            outcome,
+        })
     }
 
     fn detail_proposal(
@@ -2783,12 +3238,14 @@ impl Server {
         if !world.proves(conn, space, &row, state) {
             return Err(DetailOutcome::StaleSource);
         }
-        world.no_pin(space, &row.key, None)?;
+        let layout_tab = row.layout_tab.clone();
+        world.no_pin(space, &row.key, None, layout_tab.as_deref())?;
         let slots = self
             .scheduler
             .detail_slots(space, conn, &row, &self.selections)
             .ok_or(DetailOutcome::Unavailable)?;
-        self.detail_capacity(conn, selection, DetailAnchor::Row { row, source }, slots)
+        let anchor = DetailAnchor::Row { row, source };
+        self.detail_capacity(conn, selection, anchor, layout_tab, slots)
     }
 
     fn detail_world(&self) -> DetailWorld<'_> {
@@ -2805,6 +3262,7 @@ impl Server {
         conn: ConnectionId,
         selection: &SetSelection,
         anchor: DetailAnchor,
+        layout_tab: Option<String>,
         slots: usize,
     ) -> Result<DetailProposal, DetailOutcome> {
         let state = &self.conns[&conn];
@@ -2822,6 +3280,7 @@ impl Server {
             selection: selection.clone(),
             anchor,
             slots,
+            layout_tab,
         })
     }
 
@@ -2829,6 +3288,9 @@ impl Server {
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
+        displace_held(state, |held| {
+            held.activation() == (retire.activation, retire.space.as_str())
+        });
         if state.detail.proposal.as_ref().is_some_and(|proposal| {
             proposal.selection.request == retire.activation
                 && proposal.selection.space == retire.space
@@ -2866,6 +3328,7 @@ impl Server {
     fn end_detail_watch(&mut self, conn: ConnectionId) {
         self.withdraw_detail(conn, false);
         if let Some(state) = self.conns.get_mut(&conn) {
+            displace_held(state, |_| true);
             displace_detail(state);
             state.detail.retired = None;
             if let Some(next) = state.detail.epoch.checked_add(1) {
@@ -2889,8 +3352,8 @@ impl Server {
         }
     }
 
-    fn pause_detail_owner(&mut self, owner: ConnectionId, space: &SpaceId) {
-        let state = self.conns.get_mut(&owner).expect("detail owner");
+    fn pause_detail_workers(&mut self, owner: ConnectionId, space: &SpaceId) {
+        let state = &self.conns[&owner];
         let Some(active) = &state.detail.active else {
             return;
         };
@@ -2898,17 +3361,27 @@ impl Server {
         for ticket in self.scheduler.pause_detail(space, owner, &active.handles) {
             cancel_fence(&self.run_fences, ticket);
         }
-        // Unlike passive draws, a manifest read cannot cross a readiness fence. This also
-        // covers a writer that stays occupied until after the reread has settled.
+    }
+
+    fn pause_detail_owner(&mut self, owner: ConnectionId, space: &SpaceId) {
+        self.pause_detail_workers(owner, space);
+        // Without an input fence, a pause still refuses queued private manifests, even
+        // behind a busy writer.
+        if self.scheduler.manifest_inputs_reading(space) {
+            return;
+        }
+        let state = self.conns.get_mut(&owner).expect("detail owner");
+        let Some(active) = &state.detail.active else {
+            return;
+        };
         for item in &mut state.panel_out {
-            if let PanelOut::DetailManifest {
-                get, activation, ..
-            } = item
-            {
-                if *activation == active.selection.request {
-                    if let Err(why) = self.scheduler.detail_manifest(space, owner, &get.panel) {
-                        *item = PanelOut::Answer(detail_manifest_refusal(get, why));
-                    }
+            if let PanelOut::BoundManifest(ask) = item {
+                if ask.read.space == *space
+                    && matches!(ask.target,
+                    ManifestTarget::Detail { activation, epoch }
+                        if activation == active.selection.request && epoch == active.epoch)
+                {
+                    *item = PanelOut::Answer(ask.read.reread_refusal());
                 }
             }
         }
@@ -2940,6 +3413,7 @@ impl Server {
         self.scheduler
             .trust_changed(snapshot.clone(), self.clock.now(), wall);
         self.applied_host_trust = Some(snapshot);
+        self.page_trust_changed();
 
         if approvals_only {
             // Even unrelated-looking records can displace the source's value-derived approval.
@@ -3014,7 +3488,12 @@ impl Server {
                 scheduler: &self.scheduler,
                 selections: &self.selections,
             };
-            match world.no_pin(&space, &active.selection.key, active.anchor.destination()) {
+            match world.no_pin(
+                &space,
+                &active.selection.key,
+                active.anchor.destination(),
+                active.layout_tab.as_deref(),
+            ) {
                 Err(DetailOutcome::NotReady) => {
                     self.pause_detail_owner(owner, &space);
                 }
@@ -3046,9 +3525,11 @@ impl Server {
                 accepted = self.listener.accept() => Wake::Accept(accepted.map(|(stream, _)| stream)),
                 Some(event) = self.inbox.recv() => Wake::Inbox(event),
                 Some(done) = self.management.running.next(), if !self.management.running.is_empty() => Wake::Management(done),
+                Some(done) = self.plugins.running.next(), if !self.plugins.running.is_empty() => Wake::Plugins(done),
                 () = std::future::poll_fn(|cx| self.driver.poll_event(cx, clock.now())) => Wake::Driver,
                 item = next_item(&mut self.watch), if self.watch.is_some() => Wake::Watch(item),
                 item = next_item(&mut self.changes), if self.changes.is_some() => Wake::File(item),
+                item = next_item(&mut self.followed), if self.followed.is_some() => Wake::Followed(item),
                 () = &mut self.flush_timer, if self.flush_armed => Wake::Flush,
                 () = &mut self.layout_timer, if self.layout_armed => Wake::Layout,
                 () = &mut self.status_timer, if self.status_armed => Wake::StatusPush,
@@ -3056,17 +3537,28 @@ impl Server {
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
+                Some(key) = self.threads.recoveries.next(), if !self.threads.recoveries.is_empty() => Wake::ThreadStored(key),
+                Some((terminal, look)) = self.threads.looks.next(), if !self.threads.looks.is_empty() => Wake::Looked(terminal, look),
+                Some(done) = self.subscribing.next(), if !self.subscribing.is_empty() => Wake::SubscribeChecked(done),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
+                Some(done) = self.listings.next(), if !self.listings.is_empty() => Wake::FilesListed(done),
+                Some(done) = self.file_lookups.next(), if !self.file_lookups.is_empty() => Wake::FileLookedUp(done),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
                 Some(intent) = async { self.loader_emits.as_mut()?.recv().await }, if loader_mailbox_ready => Wake::LoaderEmit(intent),
                 Some(wake) = self.stream_rx.recv() => Wake::Stream(wake),
                 () = &mut self.stream_timer, if self.stream_armed => Wake::StreamTimer,
                 Some(done) = self.projections.recv() => Wake::Projected(done),
+                Some(done) = self.local_reads.recv() => Wake::Local(done),
+                () = &mut self.local_timer, if self.local_armed => Wake::LocalCheck,
                 Some(()) = self.trust_wake.recv() => Wake::TrustChanged,
                 Some(done) = self.approvals.recv() => Wake::Approved(done),
                 () = &mut self.scheduler_timer, if self.scheduler_armed => Wake::SchedulerTick,
                 Some(done) = self.checking.next(), if !self.checking.is_empty() => Wake::Checked(done),
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
+                Some(note) = self.app_url_lane.notes.recv() => Wake::AppStream(note),
+                Some(done) = self.page_lane.running.next(), if !self.page_lane.running.is_empty() => Wake::Page(done),
+                done = page_write_next(&mut self.page_lane.writing), if self.page_lane.writing.is_some() => Wake::PageWritten(done),
+                () = &mut self.page_lane.timer, if self.page_lane.armed => Wake::PageDue,
                 item = next_item(&mut self.panel_calls), if self.panel_calls.is_some() && self.panel_lane_idle() && self.parked_create.is_none() => Wake::PanelCall(item),
                 result = lane_next(&mut self.panel_running), if self.panel_running.is_some() => Wake::PanelIo(result),
                 result = lane_next(&mut self.layout_running), if self.layout_running.is_some() => Wake::LayoutIo(result),
@@ -3083,14 +3575,19 @@ impl Server {
                 }
                 Wake::Inbox(event) => self.handle_event(event),
                 Wake::Management(done) => self.finish_management(done),
+                Wake::Plugins(done) => self.finish_plugins(done),
                 Wake::Driver => {}
                 Wake::Watch(Some(event)) => {
                     self.terminals.apply_event(&event);
                     let departures = self.terminals.take_departures();
                     let notes = self.terminals.take_notes();
+                    let change = self.terminals.take_change();
+                    if change == ListChange::Terminals {
+                        self.bus.name_terminals(self.terminals.event_names());
+                    }
                     self.publish_departures(departures);
                     self.publish(notes);
-                    match self.terminals.take_change() {
+                    match change {
                         ListChange::Terminals => {
                             self.follow_mcp_terminals();
                             for state in self.conns.values_mut().filter(|state| state.watching) {
@@ -3119,6 +3616,13 @@ impl Server {
                 }
                 Wake::File(Some(change)) => self.file_changed(change),
                 Wake::File(None) => self.changes = None,
+                Wake::Page(done) => self.page_done(done),
+                Wake::PageWritten(done) => self.page_written(done),
+                Wake::AppStream(note) => self.stream_notes(note),
+                // The settle that follows starts the reads.
+                Wake::PageDue => self.page_lane.armed = false,
+                Wake::Followed(Some(change)) => self.followed_changed(change),
+                Wake::Followed(None) => self.followed = None,
                 Wake::Layout => {
                     self.layout_armed = false;
                     self.layouts.tick(self.clock.now());
@@ -3143,16 +3647,10 @@ impl Server {
                 Wake::TerminalAction(ticket, result) => {
                     self.terminal_actions.apply_result(ticket, result)
                 }
-                Wake::Delivered(ticket, result) => {
-                    self.send_aborts.remove(&ticket);
-                    if let Some(call) = self.prompt_calls.remove(&ticket) {
-                        self.prompt_outcome(call, &result);
-                    }
-                    if let Ok(result) = result {
-                        let at = self.append_time();
-                        self.delivery.outcome(ticket, result, at);
-                    }
-                }
+                Wake::Delivered(ticket, result) => self.delivered(ticket, result),
+                Wake::ThreadStored(key) => self.thread_recovered(&key),
+                Wake::Looked(terminal, look) => self.looked(terminal, look),
+                Wake::SubscribeChecked(done) => self.subscribe_checked(done),
                 Wake::ImagePut(done) => self.image_put_done(done),
                 Wake::LoaderEmit(intent) => self.loader_emit(intent),
                 Wake::RunDone(done) => {
@@ -3218,8 +3716,12 @@ impl Server {
                     self.scheduler
                         .apply_projection(&order, result, through, self.clock.now());
                 }
+                Wake::Local(done) => self.local_done(done),
+                Wake::LocalCheck => self.local_armed = false,
                 Wake::TrustChanged => self.reread_host_trust(),
                 Wake::Approved(done) => self.approval_done(done),
+                Wake::FilesListed(done) => self.files_listed(done),
+                Wake::FileLookedUp(done) => self.file_looked_up(done),
                 Wake::SchedulerTick => {
                     self.scheduler_armed = false;
                     self.scheduler.tick(self.clock.now());
@@ -3249,11 +3751,13 @@ impl Server {
                 }
                 Wake::SetupDone(result) => {
                     self.setup_running = None;
-                    self.setup_space = None;
-                    let setup = lane_result(result, "the watch setup was cancelled")?;
-                    self.apply_watch_setup(setup);
+                    self.setup_work = None;
+                    if let Some(setup) = lane_result(result, "the watch setup was cancelled")? {
+                        self.apply_watch_setup(setup);
+                    }
                 }
                 Wake::Housekeeping => {
+                    self.close_idle_streams();
                     self.driver.core_mut().tick(self.clock.now());
                     let now = Instant::now();
                     for state in self.conns.values_mut() {
@@ -3265,6 +3769,7 @@ impl Server {
                         {
                             state.management.offer = None;
                         }
+                        state.plugins.expire(now.into_std());
                     }
                 }
                 Wake::WatchRetry => self.retry_watches(),
@@ -3275,39 +3780,47 @@ impl Server {
     }
 
     fn file_changed(&mut self, change: FileChange) {
-        if [
-            LAYOUT_FILE,
-            SpaceFile::Settings.path(),
-            SpaceFile::Lock.path(),
-        ]
-        .contains(&change.path.as_str())
-        {
-            let owners: Vec<_> = self
-                .conns
-                .iter()
-                .filter_map(|(owner, state)| {
-                    state
-                        .detail
-                        .active
-                        .as_ref()
-                        .filter(|active| active.selection.space == change.space.0)?;
-                    Some(*owner)
-                })
-                .collect();
-            for owner in owners {
+        if change.path == SpaceFile::Settings.path() {
+            self.reread_manifest_inputs(&change.space, &[SpaceFile::Settings]);
+        } else if change.path == SpaceFile::Lock.path() {
+            self.reread_manifest_inputs(&change.space, &[SpaceFile::Lock]);
+        } else if change.path == LAYOUT_FILE {
+            for owner in self.detail_owners(&change.space) {
                 self.pause_detail_owner(owner, &change.space);
             }
-        }
-        if change.path == LAYOUT_FILE {
             self.layouts.apply_change(&change.space);
-        } else if change.path == SpaceFile::Settings.path() {
-            self.scheduler
-                .space_file_changed(&change.space, SpaceFile::Settings);
-        } else if change.path == SpaceFile::Lock.path() {
-            self.scheduler
-                .space_file_changed(&change.space, SpaceFile::Lock);
         } else if change.path == PANELS_DIR || change.path.starts_with(&format!("{PANELS_DIR}/")) {
+            let now = self.clock.now();
+            self.page_lane.changed(&change.space, &change.path, now);
             self.panel_change(change.space, change.path);
+        }
+    }
+
+    fn detail_owners(&self, space: &SpaceId) -> Vec<ConnectionId> {
+        self.conns
+            .iter()
+            .filter_map(|(owner, state)| {
+                state
+                    .detail
+                    .active
+                    .as_ref()
+                    .filter(|active| active.selection.space == space.0)
+                    .map(|_| *owner)
+            })
+            .collect()
+    }
+
+    fn reread_manifest_inputs(&mut self, space: &SpaceId, files: &[SpaceFile]) {
+        // Close private worker fences before the scheduler marks the orders withdrawn;
+        // after withdrawal pause_detail will no longer return those tickets.
+        for owner in self.detail_owners(space) {
+            self.pause_detail_workers(owner, space);
+        }
+        for &file in files {
+            self.scheduler.space_file_changed(space, file);
+        }
+        if self.scheduler.manifest_inputs_reading(space) {
+            self.park_manifest_reads(space);
         }
     }
 
@@ -3371,21 +3884,34 @@ impl Server {
                 spawn_out: VecDeque::new(),
                 terminal_out: VecDeque::new(),
                 management,
+                plugins: PluginConnection::default(),
                 panel_out: VecDeque::new(),
+                threads_out: BTreeSet::new(),
+                tracker_sent: 0,
+                questions_sent: 0,
+                held_manifests: VecDeque::new(),
                 selection_out: VecDeque::new(),
+                reviews_sent: None,
                 detail: DetailConnection::default(),
                 page_asks: Vec::new(),
                 page_asks_due: false,
                 result_out: VecDeque::new(),
+                page_reads: VecDeque::new(),
+                pages_changed: BTreeSet::new(),
+                app_urls: AppUrlConn::default(),
                 results_unwritten,
                 stream_appends: BTreeMap::new(),
                 approvals: 0,
                 prompts: 0,
                 image_paste: None,
                 saves: 0,
+                listing: false,
+                file_lookups: 0,
                 plugins_stale: false,
                 plugins_sent: None,
                 panels_stale: false,
+                panels_view_only: false,
+                panels_sent: None,
                 panels_loading_sent: false,
                 result_offers: BTreeMap::new(),
                 view_emits: BTreeMap::new(),
@@ -3439,6 +3965,7 @@ impl Server {
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
                             state.result_offers.clear();
+                            state.panels_sent = None;
                             state.view_emits.clear();
                         }
                     }
@@ -3463,6 +3990,7 @@ impl Server {
                         );
                     }
                     ClientMessage::SpaceManagement(manage) => self.manage_spaces(conn, manage),
+                    ClientMessage::PluginManagement(manage) => self.manage_plugins(conn, manage),
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),
                     ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
@@ -3480,11 +4008,28 @@ impl Server {
                     }
                     ClientMessage::EmitEvent(emit) => self.emit_from_view(conn, emit, now),
                     ClientMessage::GetExecutionManifest(get) => {
-                        self.get_execution_manifest(conn, get)
+                        self.get_execution_manifest(conn, get, now)
                     }
                     ClientMessage::ApprovePanel(approve) => self.approve_panel(conn, approve),
                     ClientMessage::CreateAndPlace(create) => self.create_and_place(conn, create),
+                    ClientMessage::OpenFile(open) => self.open_file(conn, open),
+                    ClientMessage::ListFiles(list) => self.list_files(conn, list),
+                    ClientMessage::GetFileBase(get) => self.get_file_base(conn, get),
+                    ClientMessage::GetSnippet(get) => self.get_snippet(conn, get),
+                    ClientMessage::ListWorktrees(list) => self.list_worktrees(conn, list),
+                    ClientMessage::CountWorktree(count) => self.count_worktree(conn, count),
+                    ClientMessage::ChooseWorktree(choose) => self.choose_worktree(conn, choose),
                     ClientMessage::SaveSetting(save) => self.save_setting(conn, save),
+                    ClientMessage::SaveAppUrls(save) => self.save_app_urls(conn, save),
+                    ClientMessage::ApproveAppUrl(ask) => self.approve_app_url(conn, ask),
+                    ClientMessage::StartForward(ask) => self.start_forward(conn, ask),
+                    ClientMessage::StopForward(stop) => self.stop_forward(conn, stop),
+                    ClientMessage::OpenStream(open) => self.open_stream(conn, open),
+                    ClientMessage::StreamData(data) => self.stream_data(conn, data),
+                    ClientMessage::StreamRoom(room) => self.stream_room(conn, room),
+                    ClientMessage::StreamsArrived(bytes) => self.streams_arrived(conn, bytes),
+                    ClientMessage::StreamEnd(end) => self.stream_end(conn, end),
+                    ClientMessage::StreamClosed(closed) => self.stream_closed(conn, closed),
                     ClientMessage::ClosePanel(ClosePanel {
                         request,
                         space,
@@ -3543,6 +4088,17 @@ impl Server {
                         TerminalAction::Remove,
                     ),
                     ClientMessage::SendPrompt(prompt) => self.send_prompt(conn, prompt),
+                    ClientMessage::SendPanelRequest(send) => self.send_panel_request(conn, send),
+                    ClientMessage::SavePanelDraft(save) => self.save_panel_draft(conn, save),
+                    ClientMessage::PanelThreadAction(action) => {
+                        self.panel_thread_action(conn, action)
+                    }
+                    ClientMessage::ActOnItem(act) => self.act_on_item(conn, act),
+                    ClientMessage::PageVersion(ask) => self.page_version(conn, ask),
+                    ClientMessage::ReadPageFile(ask) => self.read_page_file(conn, ask),
+                    ClientMessage::ApprovePage(ask) => self.approve_page(conn, ask),
+                    ClientMessage::AllowPageChanges(ask) => self.allow_page_changes(conn, ask),
+                    ClientMessage::RevokePage(ask) => self.revoke_page(conn, ask),
                     ClientMessage::PasteImage(paste) => self.paste_image(conn, paste),
                     ClientMessage::ImageData(data) => self.image_data(conn, data),
                     ClientMessage::EndSubscription(end) => self.end_subscription(conn, end),
@@ -3560,6 +4116,12 @@ impl Server {
                     | ClientMessage::RequestOwnership(_)
                     | ClientMessage::Input(_)
                     | ClientMessage::AutomaticReply(_)) => {
+                        // What the terminal answers to a key is not to wait behind a download.
+                        if matches!(message, ClientMessage::Input(_)) {
+                            if let Some(state) = self.conns.get_mut(&conn) {
+                                state.app_urls.terminal_used(now);
+                            }
+                        }
                         self.driver.core_mut().client_message(conn, message, now)
                     }
                 }
@@ -3586,6 +4148,7 @@ impl Server {
                     return;
                 }
                 state.closing = true;
+                state.app_urls = AppUrlConn::default();
                 state.watching = false;
                 state.answers.clear();
                 state.stale = false;
@@ -3596,10 +4159,13 @@ impl Server {
                 state.terminal_out.clear();
                 state.management.close();
                 state.management.replies.clear();
+                state.plugins.retire_offer();
                 state.panel_out.clear();
+                state.held_manifests.clear();
                 state.selection_out.clear();
                 state.detail.kinds.clear();
                 state.detail.pages.clear();
+                state.detail.held.clear();
                 state.page_asks.clear();
                 state.page_asks_due = false;
                 state.result_out.clear();
@@ -3607,6 +4173,7 @@ impl Server {
                 state.plugins_stale = false;
                 state.plugins_sent = None;
                 state.panels_stale = false;
+                state.panels_sent = None;
                 state.panels_loading_sent = false;
                 state.watch_unanswered = None;
                 state.mcp_out.clear();
@@ -3656,6 +4223,160 @@ impl Server {
         }
     }
 
+    /// Counts a management or plugin reply the connection is now owed, or closes a connection
+    /// that has left too many unread.
+    fn admit_management_reply(&mut self, conn: ConnectionId) -> bool {
+        let Some(state) = self.conns.get(&conn) else {
+            return false;
+        };
+        let limit = self.options.watch_answer_limit.min(MANAGEMENT_REPLIES);
+        let unread = &state.management.wire.replies;
+        if unread.load(Ordering::SeqCst) >= limit {
+            eprintln!(
+                "combined: connection {} left {limit} management replies unread; disconnecting",
+                conn.0
+            );
+            self.driver.core_mut().disconnect(conn, self.clock.now());
+            self.remove(conn);
+            return false;
+        }
+        unread.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// The app's plugin requests. An MCP channel is an agent's, so it is refused here, and no
+    /// MCP tool or loader reaches the lane any other way.
+    fn manage_plugins(&mut self, conn: ConnectionId, manage: PluginManagement) {
+        if !self.admit_management_reply(conn) {
+            return;
+        }
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let PluginManagement {
+            request,
+            host_id,
+            op,
+        } = manage;
+        let open = state.management.wire.open.load(Ordering::SeqCst);
+        let answered = if state.mcp.is_some() || !open || host_id != self.host_id {
+            Some(plugin_management::refused(PluginRefusalCode::Unavailable))
+        } else if let PluginOp::ApprovePanels { panels } = op {
+            self.approve_updated_panels(conn, request, panels)
+        } else {
+            self.plugins.start(conn, &mut state.plugins, request, op)
+        };
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        if let Some(result) = answered {
+            state
+                .management
+                .replies
+                .push_back(plugin_receipt(request, result));
+        }
+    }
+
+    /// Approves the panels of an update the user accepted, each at the manifest they were shown.
+    /// It needs no watch on the panels' spaces: an offer names panels of all of them.
+    fn approve_updated_panels(
+        &mut self,
+        conn: ConnectionId,
+        request: RequestId,
+        panels: Vec<PanelManifest>,
+    ) -> Option<PluginOutcome> {
+        if self.plugins.busy(&self.conns.get(&conn)?.plugins) {
+            return Some(plugin_management::refused(PluginRefusalCode::Busy));
+        }
+        for asked in &panels {
+            self.sync_scheduler_space(&SpaceId(asked.space.clone()));
+        }
+        let wall = self.wall.now_unix_ms();
+        let (approvals, not_approved) = self.scheduler.approve_updated(panels, wall);
+        let state = self.conns.get_mut(&conn)?;
+        self.plugins
+            .approve(conn, &mut state.plugins, request, approvals, not_approved);
+        None
+    }
+
+    /// Adds what only the daemon knows to a list or the review of an update: the panels the user
+    /// approved before that wait, or would wait, for nothing but the update.
+    fn offer_updated_panels(&mut self, outcome: &mut PluginOutcome, next: Option<LoadedPlugin>) {
+        let dirty: Vec<SpaceId> = self.scheduler_dirty.iter().cloned().collect();
+        for space in &dirty {
+            self.sync_scheduler_space(space);
+        }
+        let titled = |space: &SpaceId, panel: &str| {
+            let (view, _) = self.panels.get(space, panel).ok()?;
+            view.file.title.clone()
+        };
+        let mut room = UPDATED_PANELS_BYTES_MAX;
+        // `hash` is the copy the answer is about, which another window may have replaced since.
+        let mut offer = |target: &PluginTarget, hash: &str, next: Option<&LoadedPlugin>| {
+            let scope = plugin_management::scope_of(target);
+            self.scheduler
+                .updated_panels(&target.name, &scope, hash, next, titled, &mut room)
+        };
+        match outcome {
+            PluginOutcome::Listed { installed, .. } => {
+                for plugin in installed {
+                    plugin.updated_panels = offer(&plugin.target, &plugin.plugin_hash, None);
+                }
+            }
+            PluginOutcome::Review {
+                review,
+                updated_panels,
+                ..
+            } => {
+                *updated_panels = match (&**review, &next) {
+                    (
+                        PluginReview::Install {
+                            target,
+                            plugin_hash,
+                            ..
+                        },
+                        Some(next),
+                    ) => offer(target, plugin_hash, Some(next)),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_plugins(&mut self, done: PluginDone) {
+        let connection = self.conns.get_mut(&done.conn).filter(|state| {
+            !state.closing
+                && state.mcp.is_none()
+                && state.management.wire.open.load(Ordering::SeqCst)
+        });
+        let finished = self
+            .plugins
+            .finish(done, connection.map(|state| &mut state.plugins));
+        if finished.committed {
+            self.reread_host_trust();
+            // A grant or an install can change what any space's panels and plugins say.
+            let watched: Vec<SpaceId> = self
+                .conns
+                .keys()
+                .filter_map(|conn| self.layouts.watched(*conn).cloned())
+                .collect();
+            for space in watched {
+                self.mark_panel_watchers(&space);
+                self.mark_plugin_watchers(&space);
+            }
+        }
+        if let Some((request, mut result)) = finished.reply {
+            self.offer_updated_panels(&mut result, finished.next);
+            if let Some(state) = self.conns.get_mut(&finished.conn) {
+                state
+                    .management
+                    .replies
+                    .push_back(plugin_receipt(request, result));
+            }
+        }
+    }
+
     fn manage_spaces(&mut self, conn: ConnectionId, manage: SpaceManagement) {
         use SpaceManagementOp::{
             ConfirmEndRecovery, InspectSpace, PreviewClose, PreviewEndRecovery,
@@ -3673,14 +4394,13 @@ impl Server {
         if replacing {
             management.retire_offer();
         }
-        let limit = self.options.watch_answer_limit.min(MANAGEMENT_REPLIES);
-        if management.wire.replies.load(Ordering::SeqCst) >= limit {
-            eprintln!("combined: connection {} left {limit} space management replies unread; disconnecting", conn.0);
-            self.driver.core_mut().disconnect(conn, self.clock.now());
-            self.remove(conn);
+        if !self.admit_management_reply(conn) {
             return;
         }
-        management.wire.replies.fetch_add(1, Ordering::SeqCst);
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let management = &mut state.management;
         let backend = self.driver.backend();
         let access = management_access(&manage.op);
         let watched = match &manage.op {
@@ -3775,6 +4495,14 @@ impl Server {
             access,
             answer,
         } = done;
+        if let Ok(Some(SpaceManagementAnswer {
+            result: SpaceManagementOutcome::Closed { space, .. },
+            ..
+        })) = &answer
+        {
+            let now = self.unused_clock.now();
+            self.watch_pause.closed(SpaceId(space.folder.clone()), now);
+        }
         let live = self
             .conns
             .get_mut(&conn)
@@ -3887,6 +4615,7 @@ impl Server {
             );
         };
         let space = caller.space.clone();
+        let folder = caller.folder.clone();
         let started = mcp_channel::start(ChannelStart {
             conn,
             caller,
@@ -3894,6 +4623,7 @@ impl Server {
             inbox: self.inbox_tx.clone(),
             audit: Arc::clone(&self.audit),
             loader: Arc::clone(&self.loader_engine),
+            diagram_check: Arc::clone(&self.diagram_check),
             wall: Arc::clone(&self.wall),
             options: McpOptions {
                 wait: self.options.mcp_wait,
@@ -3916,12 +4646,19 @@ impl Server {
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
+        displace_held(state, |_| true);
         displace_detail(state);
+        state.app_urls = AppUrlConn::default();
         state.mcp = Some(link);
         state.management.close();
         self.mcp_slots += 1;
         self.stats.mcp_started();
         self.ensure_mcp_space(&space);
+        // A call that ignores its terminal claim acts in the folder's space, which no client
+        // may have opened.
+        if let Some(folder) = folder.filter(|folder| *folder != space) {
+            self.ensure_mcp_space(&folder);
+        }
         self.queue_mcp_out(
             conn,
             DaemonMessage::McpOpened(McpOpened {
@@ -4016,6 +4753,7 @@ impl Server {
             state.stream_appends.clear();
             state.result_offers.clear();
         }
+        self.offer_threads(conn, &space);
         let watched = space.clone();
         self.end_detail_watch(conn);
         match self.layouts.watch(conn, space, request.0, known, now) {
@@ -4033,6 +4771,7 @@ impl Server {
                         state.selected_watch_generation.wrapping_add(1);
                     state.plugins_sent = None;
                     state.plugins_stale = false;
+                    state.app_urls.follow(&watched);
                 }
                 self.check_layout_backlog(conn)
             }
@@ -4196,7 +4935,7 @@ impl Server {
     }
 
     /// Disconnects `conn` once it holds more than `watch_answer_limit` panel control replies,
-    /// counting the private kind reads parked for readiness with the ordered ones.
+    /// counting the reads parked for readiness with the ordered ones.
     fn shed_panel_overflow(&mut self, conn: ConnectionId) {
         if self
             .conns
@@ -4226,6 +4965,7 @@ impl Server {
                 request: get.request,
                 space: SpaceId(get.space),
                 panel: get.panel,
+                from: get.from,
             },
         };
         self.queue_panel_out(conn, item);
@@ -4272,8 +5012,7 @@ impl Server {
         } else {
             None
         };
-        if let Some(why) = private
-            .is_none()
+        if let Some(why) = (private.is_none() && get.panel != REVIEWS_HANDLE)
             .then(|| panel_folder_refusal(&get.panel))
             .flatten()
         {
@@ -4412,7 +5151,12 @@ impl Server {
             scheduler: &self.scheduler,
             selections: &self.selections,
         };
-        let ready = match world.no_pin(&space, &active.selection.key, active.anchor.destination()) {
+        let ready = match world.no_pin(
+            &space,
+            &active.selection.key,
+            active.anchor.destination(),
+            active.layout_tab.as_deref(),
+        ) {
             Ok(()) if self.scheduler_dirty.contains(&space) => false,
             Ok(()) if world.source_current(&space, &active.anchor) => true,
             Err(DetailOutcome::NotReady) => false,
@@ -4839,47 +5583,222 @@ impl Server {
         self.queue_panel_out(conn, PanelOut::Kind(item));
     }
 
-    /// Queues the answer to a `get_execution_manifest`, read from the scheduler when it is
-    /// flushed.
-    fn get_execution_manifest(&mut self, conn: ConnectionId, get: GetExecutionManifest) {
-        if get.panel.starts_with(DETAIL_HANDLE_PREFIX) {
-            let Some(state) = self.conns.get(&conn) else {
-                return;
-            };
-            let space = SpaceId(get.space.clone());
-            let item = match detail_scope(
+    /// Captures comparison evidence, not a manifest or permission to send one.
+    fn get_execution_manifest(
+        &mut self,
+        conn: ConnectionId,
+        get: GetExecutionManifest,
+        now: Millis,
+    ) {
+        let Some(state) = self.conns.get(&conn).filter(|state| !state.closing) else {
+            return;
+        };
+        let read = ManifestRequest {
+            request: get.request,
+            space: SpaceId(get.space),
+            panel: get.panel,
+        };
+        let reading = self.scheduler.manifest_inputs_reading(&read.space);
+        let proof = if read.panel.starts_with(DETAIL_HANDLE_PREFIX) {
+            let active = match detail_scope(
                 &self.terminals,
                 &self.layouts,
                 conn,
-                &space,
-                &get.panel,
+                &read.space,
+                &read.panel,
                 state.detail.active.as_ref(),
                 None,
             ) {
-                Ok(active) => match self.scheduler.detail_manifest(&space, conn, &get.panel) {
-                    Ok(view) => PanelOut::DetailManifest {
-                        get,
+                Ok(active) => active,
+                Err((code, message)) => {
+                    return self.queue_panel_out(conn, PanelOut::Answer(read.error(code, message)));
+                }
+            };
+            let identity = self
+                .scheduler
+                .detail_manifest_identity(&read.space, conn, &read.panel);
+            match identity.filter(|_| {
+                reading
+                    || self
+                        .scheduler
+                        .detail_manifest_ready(&read.space, conn, &read.panel)
+            }) {
+                Some(identity) => Some((
+                    ManifestTarget::Detail {
                         activation: active.selection.request,
-                        hash: view.hash,
+                        epoch: active.epoch,
                     },
-                    Err(why) => PanelOut::Answer(detail_manifest_refusal(&get, why)),
-                },
-                Err((code, message)) => PanelOut::Answer(detail_error(get.request, code, message)),
+                    identity,
+                )),
+                None => {
+                    let answer = if reading {
+                        read.reread_refusal()
+                    } else {
+                        self.scheduler
+                            .detail_manifest(&read.space, conn, &read.panel)
+                            .err()
+                            .map_or_else(
+                                || read.reread_refusal(),
+                                |why| read.manifest_refusal(why, true),
+                            )
+                    };
+                    return self.queue_panel_out(conn, PanelOut::Answer(answer));
+                }
+            }
+        } else {
+            if let Some(why) = (read.panel != REVIEWS_HANDLE)
+                .then(|| panel_folder_refusal(&read.panel))
+                .flatten()
+            {
+                return self.queue_panel_out(
+                    conn,
+                    PanelOut::Error(invalid_request(
+                        read.request,
+                        format!("the panel ID isn't valid: {why}"),
+                    )),
+                );
+            }
+            match read.plugin_revision(
+                &self.terminals,
+                &self.panels,
+                &self.layouts,
+                &self.scheduler,
+                conn,
+            ) {
+                Ok(revision) => self
+                    .scheduler
+                    .manifest_identity(&read.space, &read.panel, revision)
+                    .map(|identity| (ManifestTarget::Panel(revision), identity)),
+                Err((code, message)) if reading => {
+                    return self.queue_panel_out(conn, PanelOut::Answer(read.error(code, message)));
+                }
+                Err(_) => None,
+            }
+        };
+        let Some((target, identity)) = proof else {
+            let item = if reading {
+                PanelOut::Answer(read.reread_refusal())
+            } else {
+                PanelOut::Manifest(read)
             };
             return self.queue_panel_out(conn, item);
-        }
-        let item = match panel_folder_refusal(&get.panel) {
-            Some(why) => PanelOut::Error(invalid_request(
-                get.request,
-                format!("the panel ID isn't valid: {why}"),
-            )),
-            None => PanelOut::Manifest {
-                request: get.request,
-                space: SpaceId(get.space),
-                panel: get.panel,
-            },
         };
-        self.queue_panel_out(conn, item);
+        let ask = ManifestAsk {
+            read,
+            target,
+            watch: state.selected_watch_generation,
+            identity,
+            deadline: now.saturating_add(MANIFEST_HOLD_MAX),
+            waited: reading,
+        };
+        if reading {
+            self.conns
+                .get_mut(&conn)
+                .unwrap()
+                .held_manifests
+                .push_back(ask);
+            self.shed_panel_overflow(conn);
+        } else {
+            self.queue_panel_out(conn, PanelOut::BoundManifest(ask));
+        }
+    }
+
+    fn park_manifest_reads(&mut self, space: &SpaceId) {
+        for (conn, state) in &mut self.conns {
+            if state.closing {
+                continue;
+            }
+            for _ in 0..state.panel_out.len() {
+                let item = match state.panel_out.pop_front().unwrap() {
+                    PanelOut::BoundManifest(mut ask) if ask.read.space == *space => {
+                        if let Err((code, message)) = ask.read.check_space(&self.terminals) {
+                            PanelOut::Answer(ask.read.error(code, message))
+                        } else {
+                            ask.waited = true;
+                            state.held_manifests.push_back(ask);
+                            continue;
+                        }
+                    }
+                    PanelOut::Manifest(read) if read.space == *space => {
+                        let answer = match read.plugin_revision(
+                            &self.terminals,
+                            &self.panels,
+                            &self.layouts,
+                            &self.scheduler,
+                            *conn,
+                        ) {
+                            Ok(_) => read.reread_refusal(),
+                            Err((code, message)) => read.error(code, message),
+                        };
+                        PanelOut::Answer(answer)
+                    }
+                    item => item,
+                };
+                state.panel_out.push_back(item);
+            }
+        }
+    }
+
+    fn settle_held_manifests(&mut self, now: Millis) {
+        for (conn, state) in &mut self.conns {
+            if state.held_manifests.is_empty() {
+                continue;
+            }
+            let reader = DetailReader {
+                terminals: &self.terminals,
+                layouts: &self.layouts,
+                scheduler: &self.scheduler,
+                conn: *conn,
+                epoch: state.detail.epoch,
+                watch_generation: state.watch_generation,
+                active: state.detail.active.as_ref(),
+            };
+            for _ in 0..state.held_manifests.len() {
+                let ask = state.held_manifests.pop_front().unwrap();
+                let item = if now >= ask.deadline {
+                    PanelOut::Answer(ask.read.reread_refusal())
+                } else if let Some(refusal) =
+                    ask.refusal(&self.panels, reader, state.selected_watch_generation)
+                {
+                    PanelOut::Answer(refusal)
+                } else if self.scheduler.manifest_inputs_reading(&ask.read.space) {
+                    state.held_manifests.push_back(ask);
+                    continue;
+                } else if matches!(ask.target, ManifestTarget::Detail { .. })
+                    && !self.scheduler.detail_manifest_ready(
+                        &ask.read.space,
+                        *conn,
+                        &ask.read.panel,
+                    )
+                {
+                    PanelOut::Answer(ask.read.reread_refusal())
+                } else {
+                    PanelOut::BoundManifest(ask)
+                };
+                state.panel_out.push_back(item);
+            }
+        }
+    }
+
+    /// Brings the scheduler's timer forward to the earliest deadline of a parked manifest
+    /// read or detail gesture, which no I/O may ever wake.
+    fn arm_manifest_expiry(&mut self) {
+        let Some(deadline) = self
+            .conns
+            .values()
+            .flat_map(|state| {
+                let manifests = state.held_manifests.iter().map(|ask| ask.deadline);
+                manifests.chain(state.detail.held.iter().map(|held| held.deadline))
+            })
+            .min()
+        else {
+            return;
+        };
+        let at = Instant::from_std(self.clock.instant_at(deadline));
+        if !self.scheduler_armed || at < self.scheduler_timer.deadline() {
+            self.scheduler_timer.as_mut().reset(at);
+            self.scheduler_armed = true;
+        }
     }
 
     /// Approves a plugin panel's manifest as the user: checks the hash against the manifest now,
@@ -4915,21 +5834,30 @@ impl Server {
         if panel.starts_with(DETAIL_HANDLE_PREFIX) {
             return self.approve_detail_panel(conn, request, space, panel, manifest_hash);
         }
-        if let Some(why) = panel_folder_refusal(&panel) {
+        let is_reviews = panel == REVIEWS_HANDLE;
+        if let Some(why) = (!is_reviews)
+            .then(|| panel_folder_refusal(&panel))
+            .flatten()
+        {
             let message = format!("the panel ID isn't valid: {why}");
             return refuse(self, ErrorCode::InvalidRequest, message);
         }
         self.sync_scheduler_space(&space);
         let nothing_to_approve =
             || format!("the panel {panel} runs no code; there is nothing to approve");
-        if let Err((code, message)) = plugin_target(
-            &self.panels,
-            &self.layouts,
-            conn,
-            &space,
-            &panel,
-            nothing_to_approve,
-        ) {
+        let target = if is_reviews {
+            reviews_target(&self.scheduler, &self.layouts, conn, &space)
+        } else {
+            plugin_target(
+                &self.panels,
+                &self.layouts,
+                conn,
+                &space,
+                &panel,
+                nothing_to_approve,
+            )
+        };
+        if let Err((code, message)) = target {
             return refuse(self, code, message);
         }
         let wall = self.wall.now_unix_ms();
@@ -5204,7 +6132,7 @@ impl Server {
             && !self
                 .panel_deferred
                 .iter()
-                .any(|item| matches!(item, Deferred::Change(changed, _) if changed == space))
+                .any(|item| matches!(item, Deferred::Change(changed, _) | Deferred::Reread(changed) if changed == space))
             && self.panels.input_settled(space)
     }
 
@@ -5384,7 +6312,12 @@ impl Server {
     /// The panel replies `conn` is owed or has left unread.
     fn client_replies_held(&self, conn: ConnectionId) -> usize {
         let unread = self.conns.get(&conn).map_or(0, |state| {
-            panel_replies(state) + state.selection_out.len() + state.approvals + state.saves
+            panel_replies(state)
+                + state.selection_out.len()
+                + state.approvals
+                + state.saves
+                + usize::from(state.listing)
+                + state.file_lookups
         });
         let waiting = self
             .panel_deferred
@@ -5392,6 +6325,7 @@ impl Server {
             .filter(|item| match item {
                 Deferred::Client(call) => call.conn == conn,
                 Deferred::ClientCreate(call) => call.conn() == conn,
+                Deferred::LookedUp(done) => done.conn() == Some(conn),
                 _ => false,
             })
             .count();
@@ -5405,14 +6339,34 @@ impl Server {
                 .iter()
                 .filter(|answer| answer.conn == conn)
                 .count();
-        unread + waiting + running
+        unread
+            + waiting
+            + running
+            + self.file_bases_held(conn)
+            + self.snippets_held(conn)
+            + self.worktree_calls_held(conn)
     }
 
     fn run_client_panel_call(&mut self, call: ClientPanelCall) {
         let now = self.clock.now();
+        if let ClientPanelKind::ShowWorktree { .. } = &call.kind {
+            // It may have waited here while its window went to another space.
+            let allowed = self.worktrees_allowed(call.conn, &call.space, Some(&call.panel));
+            if let Err((code, why)) = allowed {
+                return self.refuse_request(call.conn, call.request, code, why);
+            }
+        }
         self.begin_selection_changes();
-        let refused = match call.kind {
-            ClientPanelKind::Close { revision } => {
+        let refused = match &call.kind {
+            ClientPanelKind::ShowWorktree { worktree } => {
+                let wall_ms = self.wall.now_unix_ms();
+                let worktree = worktree.as_deref();
+                let ids = self.driver.core_mut();
+                self.panels
+                    .show_worktree(&call.space, &call.panel, worktree, wall_ms, ids)
+                    .err()
+            }
+            &ClientPanelKind::Close { revision } => {
                 let result = self
                     .panels
                     .close_at_revision(&call.space, &call.panel, revision, now);
@@ -5480,11 +6434,12 @@ impl Server {
 
     /// Appends the built-in events core derived, each to its own space.
     /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
-    /// panels), the space of an open MCP channel, the space of an event subscription, or the
-    /// space an open event stream was opened in (which it keeps when its channel follows its
-    /// terminal elsewhere). Every other space's interval and event-triggered runs wait until it
-    /// is used again.
-    fn mark_active_spaces(&mut self) {
+    /// panels), the space of an open MCP channel and the folder a stamped call of it acted in,
+    /// the space of an event subscription, or the space an open event stream was opened in
+    /// (which it keeps when its channel follows its terminal elsewhere). Every other space's
+    /// interval and event-triggered runs wait until it is used again. Returns whether a space's
+    /// watch was resumed, so there is work to start in this pass.
+    fn mark_active_spaces(&mut self) -> bool {
         let mut active: BTreeSet<SpaceId> = self.terminals.space_ids().into_iter().collect();
         active.extend(self.layouts.watched_spaces().cloned());
         active.extend(
@@ -5493,9 +6448,83 @@ impl Server {
                 .filter_map(|state| state.mcp.as_ref())
                 .map(McpLink::space),
         );
+        active.extend(
+            self.conns
+                .values()
+                .filter_map(|state| state.mcp.as_ref())
+                .filter_map(McpLink::visited),
+        );
         active.extend(self.delivery.subscribed_spaces().cloned());
         active.extend(self.event_streams.spaces());
         self.scheduler.set_active(&active);
+        self.pause_unused_watches(active)
+    }
+
+    /// Stops the watches of the spaces unused for [`WATCH_GRACE`](crate::core::WATCH_GRACE), and
+    /// watches again the ones used again; returns whether there were any. A channel's folder
+    /// counts as used here, though not for the runs: its first stamped call must find the
+    /// folder's panels as they are.
+    ///
+    /// A space whose watch is being set up isn't paused: it would count as watched once that
+    /// ended, though the stop came after.
+    fn pause_unused_watches(&mut self, mut used: BTreeSet<SpaceId>) -> bool {
+        used.extend(
+            self.conns
+                .values()
+                .flat_map(|state| state.app_urls.spaces())
+                .cloned(),
+        );
+        used.extend(
+            self.conns
+                .values()
+                .filter_map(|state| state.mcp.as_ref())
+                .filter_map(McpLink::folder)
+                .cloned(),
+        );
+        let rested = self.watch_pause.paused().clone();
+        let changes = self.watch_pause.update(
+            self.ever_watched.iter().chain(self.unwatched.keys()),
+            &used,
+            |space| {
+                self.setup_work.as_ref().map(SetupWork::space) != Some(space)
+                    && !self.setup_queue.iter().any(|work| work.space() == space)
+            },
+            self.unused_clock.now(),
+        );
+        for space in changes.pause {
+            self.ever_watched.remove(&space);
+            self.unwatched.remove(&space);
+            self.queue_setup(SetupWork::Unwatch(space));
+        }
+        let resumed = !changes.resume.is_empty();
+        for space in changes.resume {
+            // The reads are asked for before anything that uses the space is answered. The
+            // files are read again once the watch is in place (`apply_watch_setup`), so an edit
+            // that lands between a read and the watch is seen too.
+            for file in [
+                SpaceFile::Settings.path(),
+                SpaceFile::Lock.path(),
+                LAYOUT_FILE,
+            ] {
+                self.file_changed(FileChange {
+                    space: space.clone(),
+                    path: file.to_string(),
+                });
+            }
+            self.change_panels(Deferred::Reread(space.clone()));
+            self.queue_watch(space);
+        }
+        // A resting space follows no files, and one that is back follows its panels' again: each
+        // file is then read once, so an edit made meanwhile shows.
+        let turned: Vec<SpaceId> = rested
+            .symmetric_difference(self.watch_pause.paused())
+            .cloned()
+            .collect();
+        for space in turned {
+            self.tell_followed(&space);
+        }
+        self.start_watch_setup();
+        resumed
     }
 
     /// Moves each MCP channel opened for a verified terminal to the space its terminal is listed
@@ -5591,6 +6620,7 @@ impl Server {
         self.panel_deferred.retain(|item| match item {
             Deferred::Client(call) => call.conn != conn,
             Deferred::ClientCreate(call) => call.conn() != conn,
+            Deferred::LookedUp(done) => done.conn() != Some(conn),
             _ => true,
         });
         self.client_answers
@@ -5627,6 +6657,14 @@ impl Server {
         self.flush_armed = true;
     }
 
+    /// The host's settings as the loaders run with them: the last good ones while the file is
+    /// invalid. `None` for a server without them.
+    fn host_settings(&self) -> Option<Arc<HostSettings>> {
+        self.stream_host
+            .as_ref()
+            .map(|host| host.settings().settings)
+    }
+
     fn has_pending(&self, now: Millis) -> bool {
         let core = self.driver.core();
         self.conns.iter().any(|(conn, state)| {
@@ -5642,6 +6680,8 @@ impl Server {
             core.has_output(*conn)
                 || !state.answers.is_empty()
                 || state.stale
+                || self.tracker.owed(state)
+                || self.questions.owed(state)
                 || self.status_due(state, now)
                 || !state.layout_out.is_empty()
                 || state.layout_stale
@@ -5649,6 +6689,7 @@ impl Server {
                 || !state.terminal_out.is_empty()
                 || !state.management.replies.is_empty()
                 || !state.panel_out.is_empty()
+                || (!state.threads_out.is_empty() && state.watch_unanswered.is_none())
                 || !state.selection_out.is_empty()
                 || state.detail.retired.is_some()
                 || state.detail.active.as_ref().is_some_and(|active| {
@@ -5656,8 +6697,17 @@ impl Server {
                         &SpaceId(active.selection.space.clone()),
                         *conn,
                         &active.handles,
+                        self.host_settings().as_deref(),
                     ).is_some_and(|views| views != active.sent.views)
                 })
+                || reviews_owed(
+                    &self.scheduler,
+                    &self.layouts,
+                    self.host_settings().as_deref(),
+                    *conn,
+                    state,
+                )
+                .is_some()
                 || state.page_asks_due
                 || state.detail.pages.iter().any(|ask| ask.answer(reader).is_some())
                 || state.detail.kinds.iter().any(|ask| {
@@ -5672,6 +6722,10 @@ impl Server {
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || (state.plugins_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
+                || !state.pages_changed.is_empty()
+                || state.page_reads.front().is_some_and(PageRead::ready)
+                || (state.app_urls.owes_lists() && state.watch_unanswered.is_none())
+                || state.app_urls.owes_streams(now)
                 || Self::events_list_changed(state, &self.scheduler).is_some()
                 || (!state.stream_appends.is_empty() && state.watch_unanswered.is_none())
                 || (!state.closing && self.event_streams.pending(*conn, &self.bus, now))
@@ -5753,43 +6807,72 @@ impl Server {
 
     /// Queues a watch setup for `space`, unless one is running or queued for it already.
     fn queue_watch(&mut self, space: SpaceId) {
-        if self.setup_space.as_ref() == Some(&space) || self.setup_queue.contains(&space) {
-            return;
-        }
-        self.setup_queue.push_back(space);
+        self.queue_setup(SetupWork::Watch(space));
     }
 
-    /// Starts the next queued watch setup if none is running. Setups run one at a time on a
-    /// thread of their own, so a slow one holds neither the loop nor the layout lane.
+    /// Queues `work`, unless the last item running or queued for its space asks the same.
+    fn queue_setup(&mut self, work: SetupWork) {
+        let last = self
+            .setup_queue
+            .iter()
+            .rev()
+            .chain(&self.setup_work)
+            .find(|queued| queued.space() == work.space());
+        if last != Some(&work) {
+            self.setup_queue.push_back(work);
+        }
+    }
+
+    /// Moves `space`'s queued setups to the front, in the order asked: the panel lane waits for
+    /// its watch, and a stop asked before it still comes first.
+    fn setups_first(&mut self, space: &SpaceId) {
+        let (mut first, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.setup_queue)
+            .into_iter()
+            .partition(|work| work.space() == space);
+        first.extend(rest);
+        self.setup_queue = first;
+    }
+
+    /// Starts the next queued watch setup or stop if none is running. They run one at a time on
+    /// a thread of their own, so a slow one holds neither the loop nor the layout lane.
     fn start_watch_setup(&mut self) {
         if self.setup_running.is_some() {
             return;
         }
-        if let Some(space) = self.setup_queue.pop_front() {
-            self.setup_space = Some(space.clone());
-            self.setup_running = Some(self.layout_io.watch(space));
+        if let Some(work) = self.setup_queue.pop_front() {
+            self.setup_work = Some(work.clone());
+            self.setup_running = Some(self.layout_io.setup(work));
         }
     }
 
-    /// Reports what a watch setup found. A space watched for the first time is read again,
-    /// since an edit made while the watch was being set up raised no event: the layout here, and
-    /// its settings and lock in `watched` if this is the space's first watch. A recovery already
-    /// re-reads the layout and the panels.
+    /// Reports what a watch setup found. A space watched for the first time, or again after a
+    /// pause, is read again, since an edit made before the watch was in place raised no event: the
+    /// layout and the panels here, and its settings and lock in `watched`. A recovery already
+    /// re-reads the layout and the panels, and panels whose first listing waited for this watch
+    /// haven't been read yet. A setup for a space that is watched already, as a client's first
+    /// `watch_layout` asks for, doesn't list its panels again: the watch has reported their
+    /// changes all along.
     fn apply_watch_setup(&mut self, setup: WatchSetup) {
+        let unlisted = self.panel_watch.as_ref() == Some(&setup.space);
+        if unlisted {
+            self.panel_watch = None;
+        }
         let ok = setup.result.is_ok();
+        let first = !self.ever_watched.contains(&setup.space);
         let recovered = ok && self.unwatched.contains_key(&setup.space);
         self.watched(&setup.space, setup.result);
         if ok && !recovered {
             self.layouts.apply_change(&setup.space);
+            if first && !unlisted {
+                self.panel_change(setup.space, PANELS_DIR.to_string());
+            }
         }
     }
 
     /// Reads the space's `settings.json` and `plugins.lock.json` again, as a change event to
     /// each would. A read that finds what the scheduler holds changes nothing a client is shown.
     fn read_space_files(&mut self, space: &SpaceId) {
-        self.scheduler
-            .space_file_changed(space, SpaceFile::Settings);
-        self.scheduler.space_file_changed(space, SpaceFile::Lock);
+        self.reread_manifest_inputs(space, &[SpaceFile::Settings, SpaceFile::Lock]);
     }
 
     /// Takes what the layouts and the spawns asked for. A watch joins the watch-setup queue;
@@ -5887,6 +6970,7 @@ impl Server {
                 }
                 LayoutQueued::SpaceFile { space, file } => LayoutWork::SpaceFile { space, file },
                 LayoutQueued::SaveSetting(job) => LayoutWork::SaveSetting(job),
+                LayoutQueued::AppUrls(job) => LayoutWork::AppUrls(job),
             };
             self.layout_running = Some(self.layout_io.start(work));
         }
@@ -5912,6 +6996,11 @@ impl Server {
                 self.scheduler
                     .apply_space_file(&space, file, read, now, wall);
             }
+            LayoutOutcome::AppUrls {
+                job,
+                outcome,
+                approved,
+            } => self.app_url_job_done(job, outcome, approved),
             LayoutOutcome::SettingSaved { job, outcome } => {
                 if let Ok(saved) = &outcome {
                     if saved.approved.is_ok() {
@@ -6062,18 +7151,7 @@ impl Server {
         self.delivery.pump(&self.bus, &self.terminals, at);
         for effect in self.delivery.take_effects() {
             match effect {
-                DeliveryEffect::Send {
-                    ticket,
-                    terminal,
-                    text,
-                } => {
-                    let backend = Arc::clone(self.driver.backend());
-                    let (send, abort) =
-                        abortable(async move { backend.send_prompt(&terminal, &text).await });
-                    self.send_aborts.insert(ticket, abort);
-                    self.delivering
-                        .push(Box::pin(async move { (ticket, send.await) }));
-                }
+                DeliveryEffect::Send { ticket, to, text } => self.start_delivery(ticket, to, text),
                 DeliveryEffect::Cancel { ticket } => {
                     if let Some(abort) = self.send_aborts.remove(&ticket) {
                         abort.abort();
@@ -6192,6 +7270,7 @@ impl Server {
                         let _ = done.send(project(&*wall, order, input));
                     });
                 }
+                SchedulerEffect::ReadChanges(order) => self.read_changes(order),
                 SchedulerEffect::Cancel(ticket) => cancel_fence(&self.run_fences, ticket),
                 SchedulerEffect::RecordApproval(approval) => {
                     let trust = Arc::clone(&self.host_trust);
@@ -6218,7 +7297,7 @@ impl Server {
         // A space whose announcements changed is pushed its panels: only a change in what a
         // client is shown, never a clock.
         for space in self.scheduler.take_wire_changes() {
-            self.mark_panel_watchers(&space);
+            self.mark_announced(&space);
             self.mark_page_asks(&space);
         }
         for space in self.scheduler.take_page_ends() {
@@ -6369,7 +7448,7 @@ impl Server {
         space: &SpaceId,
         topic: &str,
         payload: &str,
-        terminal: Option<TermId>,
+        source: CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         // Don't consult request cancellation here. A started tool still executes;
         // only a closed channel loses authority to append.
@@ -6407,7 +7486,8 @@ impl Server {
             }
             if let Some(declaration) = declaration {
                 let event = CheckedPluginEvent::check(declaration, payload, self.bus.limits())?;
-                return self.bus.emit_plugin(
+                let CallSource { terminal, session } = source;
+                let append = self.bus.prepare_plugin(
                     space,
                     event,
                     EventAttribution {
@@ -6417,14 +7497,15 @@ impl Server {
                     },
                     at,
                     self.driver.core_mut(),
-                );
+                )?;
+                return Ok(append.with_session(session).commit());
             }
             self.sync_scheduler_space(space);
             self.scheduler
                 .check_payload(space, topic, payload)
                 .map_err(|rejection| EmitRefusal::Rejected(Box::new(rejection)))?;
             self.bus
-                .emit(space, topic, payload, terminal, at, self.driver.core_mut())
+                .emit_from(space, topic, payload, source, at, self.driver.core_mut())
         })();
         Ok(result)
     }
@@ -6450,6 +7531,8 @@ impl Server {
             PanelCall::Create {
                 space,
                 create,
+                needs_placement,
+                creator,
                 reply,
             } => {
                 self.panels.add_space(&space, now);
@@ -6459,26 +7542,76 @@ impl Server {
                     self.parked_create = Some(PanelCall::Create {
                         space,
                         create,
+                        needs_placement,
+                        creator,
                         reply,
                     });
                     return;
                 }
-                self.create_panel(space, create, reply)
+                let call = PanelCall::Create {
+                    space,
+                    create,
+                    needs_placement,
+                    creator,
+                    reply,
+                };
+                let Some(TurnedCreate::Agent(PanelCall::Create {
+                    space,
+                    create,
+                    needs_placement,
+                    creator,
+                    reply,
+                })) = self.past_file_lookup(TurnedCreate::Agent(call), &[])
+                else {
+                    return;
+                };
+                self.create_panel(space, create, needs_placement, creator, reply)
+            }
+            PanelCall::Respond { space, args, reply } => {
+                PanelAnswer::Responded(reply, Ok(self.answer_requests(space, args)))
+            }
+            PanelCall::Tracker {
+                space,
+                by,
+                call,
+                reply,
+            } => {
+                drop(reply.send(Ok(self.call_tracker(&space, by, call))));
+                return;
+            }
+            PanelCall::TrackerList { space, by, reply } => {
+                drop(reply.send(Ok(self.list_items(&space, by))));
+                return;
             }
             PanelCall::Update {
                 space,
                 id,
                 update,
+                hosts,
                 reply,
             } => {
                 let wall_ms = self.wall.now_unix_ms();
-                let result =
-                    self.panels
-                        .update(&space, &id, update, now, wall_ms, self.driver.core_mut());
+                let before = self.panel_revision(&space, &id);
+                let result = self.panels.update_page(
+                    &space,
+                    &id,
+                    update,
+                    hosts.clone(),
+                    wall_ms,
+                    self.driver.core_mut(),
+                );
+                if let Ok(view) = &result {
+                    self.page_lane
+                        .updated(&space, &id, before, view.revision, hosts);
+                }
                 PanelAnswer::View(reply, result)
             }
             PanelCall::Remove { space, id, reply } => {
+                self.page_lane.remove_asked(&space, &id);
                 let result = self.panels.remove(&space, &id, now);
+                if matches!(result, Ok(_) | Err(PanelApiError::UnknownPanel { .. })) {
+                    self.drop_hidden_thread(&(space.clone(), id.clone()));
+                }
                 if result.is_ok() {
                     self.removals.push((space.clone(), id));
                 }
@@ -6491,12 +7624,35 @@ impl Server {
                 }
                 PanelAnswer::Ended(space, reply, result)
             }
+            PanelCall::Layout { space, reply } => {
+                let result = self.layouts.open(&space, now).cloned().map_err(unread);
+                drop(reply.send(result));
+                return;
+            }
+            PanelCall::Placed { space, id, reply } => {
+                let answer =
+                    match self.layouts.open(&space, now) {
+                        Ok(_) => Ok(PanelId::new(id)
+                            .is_ok_and(|panel| self.layouts.is_placed(&space, &panel))),
+                        // An unusable layout doesn't tell where the user has the panel.
+                        Err(why) => Err(unread(why)),
+                    };
+                drop(reply.send(answer));
+                return;
+            }
             PanelCall::Pin { space, id, reply } => {
                 PanelAnswer::View(reply, self.panels.pin(&space, &id, now))
             }
             PanelCall::List { space, reply } => PanelAnswer::List(reply, self.panels.list(&space)),
             PanelCall::Status { space, id, reply } => {
                 PanelAnswer::View(reply, self.panels.get(&space, &id).map(|(view, _)| view))
+            }
+            PanelCall::ReadFile { space, id, reply } => {
+                if self.panels.read_followed_now(&space, &id) {
+                    self.file_reads.push((space, id, reply));
+                    self.pump_panels();
+                }
+                return;
             }
             PanelCall::SelectedStatus {
                 space,
@@ -6530,13 +7686,13 @@ impl Server {
             PanelCall::Emit {
                 conn,
                 space,
-                terminal,
+                source,
                 topic,
                 payload,
                 reply,
             } => PanelAnswer::Emitted(
                 reply,
-                self.emit_event(conn, &space, &topic, &payload, terminal),
+                self.emit_event(conn, &space, &topic, &payload, source),
             ),
             PanelCall::ListTopics { space, reply } => {
                 self.sync_scheduler_space(&space);
@@ -6590,35 +7746,20 @@ impl Server {
             PanelCall::Subscribe {
                 space,
                 conn,
-                terminal,
+                source,
                 patterns,
                 reply,
             } => {
-                let result = if !self.channel_open(conn) {
-                    Err(PanelApiError::Stopped)
-                } else if self.event_streams.has_terminal(&terminal) {
-                    Ok(Err(SubscribeRefusal::EventStreamOpen))
-                } else {
-                    let at = self.append_time();
-                    let facts = DeliveryFacts {
-                        terminals: &self.terminals,
-                        capabilities: self.driver.backend().capabilities(),
-                    };
-                    let request = SubscribeRequest {
-                        space,
-                        conn,
-                        terminal,
-                        patterns,
-                    };
-                    Ok(self.delivery.subscribe(
-                        request,
-                        facts,
-                        &mut self.bus,
-                        at,
-                        self.driver.core_mut(),
-                    ))
+                let request = SubscribeRequest {
+                    space,
+                    conn,
+                    source,
+                    patterns,
                 };
-                PanelAnswer::Subscribed(reply, result)
+                match self.subscribe_call(request, reply) {
+                    Some(answer) => answer,
+                    None => return,
+                }
             }
             PanelCall::OpenEventStream {
                 space,
@@ -6632,8 +7773,8 @@ impl Server {
                 drop(reply.send(result));
                 return;
             }
-            PanelCall::Unsubscribe { terminal, reply } => {
-                PanelAnswer::Unsubscribed(reply, Ok(self.delivery.unsubscribe(&terminal)))
+            PanelCall::Unsubscribe { source, reply } => {
+                PanelAnswer::Unsubscribed(reply, Ok(self.delivery.end_caller(&source)))
             }
             PanelCall::PluginPanels { space, reply } => {
                 self.sync_scheduler_space(&space);
@@ -6714,6 +7855,8 @@ impl Server {
         &mut self,
         space: SpaceId,
         create: PanelCreate,
+        needs_placement: bool,
+        creator: Option<TermId>,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
     ) -> PanelAnswer {
         let now = self.clock.now();
@@ -6732,21 +7875,39 @@ impl Server {
                     }
                 }
             }
-            PanelBody::Plugin(_) | PanelBody::Static(_) => None,
+            PanelBody::Plugin(_)
+            | PanelBody::Static(_)
+            | PanelBody::File(_)
+            | PanelBody::Web(_) => None,
         };
         let selections = &self.selections;
         let scheduler = &self.scheduler;
+        let layouts = &mut self.layouts;
+        let placement = create.placement.clone();
+        let placement_asked = create.placement.clone();
         let result = self.panels.create_guarded(
             &space,
             create,
             now,
             wall_ms,
             self.driver.core_mut(),
+            || {
+                if needs_placement {
+                    check_placement(layouts, &space, placement.as_deref(), now)
+                } else {
+                    Ok(())
+                }
+            },
             |file| selections.check_create(&space, file, scheduler),
         );
         if let Ok(outcome) = &result {
             if outcome.created {
-                self.place(&space, &outcome.view, now);
+                self.place(&space, &outcome.view, needs_placement, now);
+                self.start_thread((space.clone(), outcome.view.id.clone()), creator);
+                if let (true, PanelBody::Web(hosts)) = (by_agent, &outcome.view.file.body) {
+                    let (id, revision) = (&outcome.view.id, outcome.view.revision);
+                    self.page_lane.created(&space, id, revision, hosts.clone());
+                }
                 if matches!(outcome.view.file.body, PanelBody::Plugin(_)) {
                     self.pending_creates.insert(
                         (space.clone(), outcome.view.id.clone()),
@@ -6758,6 +7919,14 @@ impl Server {
                     );
                 }
                 self.removals.push((space, outcome.view.id.clone()));
+            } else if outcome.same_file {
+                // The file has a panel already. It goes where this call asks, not where its
+                // own `placement` says, and stays in the tile it is in.
+                let mut view = outcome.view.clone();
+                view.file.placement = placement_asked;
+                if !needs_placement || view.file.placement.is_some() {
+                    self.place(&space, &view, needs_placement, now);
+                }
             }
         }
         PanelAnswer::View(reply, result.map(|outcome| outcome.view))
@@ -6914,8 +8083,8 @@ impl Server {
     }
 
     /// Adds an MCP-created panel the store just made to its space's layout, in the tile its
-    /// placement names.
-    fn place(&mut self, space: &SpaceId, view: &PanelView, now: Millis) {
+    /// placement names. A `strict` one goes there or nowhere.
+    fn place(&mut self, space: &SpaceId, view: &PanelView, strict: bool, now: Millis) {
         // A scratch records panel opens over the window, not in a tile.
         if view.lifetime == Lifetime::Scratch
             && view.file.body.renderer() == Some(Renderer::Records)
@@ -6930,7 +8099,10 @@ impl Server {
             .placement
             .clone()
             .and_then(|tile| TileId::new(tile).ok());
-        self.layouts.place(space, panel, hint, now);
+        match hint {
+            Some(tile) if strict => self.layouts.place_in(space, panel, tile, now),
+            hint => self.layouts.place(space, panel, hint, now),
+        }
     }
 
     /// Adds a reopened panel to its space's layout, in `tile` when the client named one, else in
@@ -6984,7 +8156,9 @@ impl Server {
                 ClientPanelKind::Close { .. } => {
                     delete_failure(&self.delete_failures, &call.space, &call.panel)
                 }
-                ClientPanelKind::Pin | ClientPanelKind::Reopen { .. } => None,
+                ClientPanelKind::Pin
+                | ClientPanelKind::Reopen { .. }
+                | ClientPanelKind::ShowWorktree { .. } => None,
             });
             let ClientPanelCall {
                 conn,
@@ -7005,6 +8179,13 @@ impl Server {
                         request,
                         space: space.0,
                         panel,
+                    }))
+                }
+                (None, ClientPanelKind::ShowWorktree { worktree }) => {
+                    let result = self.choice_landed(&space, &panel, worktree.as_deref());
+                    PanelOut::Answer(DaemonMessage::WorktreeChosen(WorktreeChosen {
+                        request,
+                        result,
                     }))
                 }
                 (None, ClientPanelKind::Pin) => PanelOut::Answer(pin_answer(
@@ -7038,17 +8219,20 @@ impl Server {
         }
     }
 
-    /// Runs the create that was waiting for its space to load. The lane is idle.
-    fn run_parked_create(&mut self, call: PanelCall) {
-        let PanelCall::Create {
+    /// Runs a create that was waiting for its space to load, or for its file to be looked for.
+    /// The lane is idle. `known` is as [`Server::past_file_lookup`] takes it.
+    fn run_agent_create(&mut self, call: PanelCall, known: &[FollowedPath]) {
+        let Some(TurnedCreate::Agent(PanelCall::Create {
             space,
             create,
+            needs_placement,
+            creator,
             reply,
-        } = call
+        })) = self.past_file_lookup(TurnedCreate::Agent(call), known)
         else {
             return;
         };
-        let answer = self.create_panel(space, create, reply);
+        let answer = self.create_panel(space, create, needs_placement, creator, reply);
         self.panel_answers.push(answer);
         self.pump_panels();
     }
@@ -7071,19 +8255,22 @@ impl Server {
         }
     }
 
-    /// No panel file effect is running or waiting its turn.
+    /// No panel file effect is running or waiting its turn, and none waits for a watch.
     fn panel_lane_idle(&self) -> bool {
-        self.panel_running.is_none() && self.panel_queue.is_empty()
+        self.panel_running.is_none() && self.panel_watch.is_none() && self.panel_queue.is_empty()
     }
 
     /// Starts the next panel effect when none is running. The effects the store asked for are
     /// started one at a time, in the order they were asked, and each outcome is applied before
     /// the next starts, so the store applies reads in the order it asked them and knows the
     /// hashes of its own writes before their echoes arrive. A check is started and not awaited:
-    /// its verdict arrives as `Wake::Checked`, so a slow diagram never holds terminal output.
+    /// its verdict arrives as `Wake::Checked`, so a slow diagram never holds terminal output. A
+    /// watch joins the watch-setup queue, so it can't overtake a stop of the same space, and the
+    /// next effect, the space's first listing, waits until it ends. So that watch goes ahead
+    /// of the other spaces' setups.
     fn pump_panels(&mut self) {
         loop {
-            if self.panel_running.is_some() {
+            if self.panel_running.is_some() || self.panel_watch.is_some() {
                 return;
             }
             if self.panel_queue.is_empty() {
@@ -7127,7 +8314,20 @@ impl Server {
                     if started {
                         self.take_back_started_writes();
                     }
-                    self.panel_running = Some(self.panel_io.start(effect));
+                    if let PanelEffect::Watch { space } = effect {
+                        self.panel_watch = Some(space.clone());
+                        self.queue_watch(space.clone());
+                        self.setups_first(&space);
+                    } else {
+                        let page = match &effect {
+                            PanelEffect::Delete {
+                                at: PanelFolder::Workspace { space, panel },
+                                ..
+                            } => self.page_lane.take_removing(space, panel),
+                            _ => None,
+                        };
+                        self.panel_running = Some(self.panel_io.start(effect, page));
+                    }
                     return;
                 }
             }
@@ -7143,7 +8343,6 @@ impl Server {
     fn apply_lane_effect(&mut self, outcome: LaneOutcome) {
         let now = self.clock.now();
         match outcome {
-            LaneOutcome::Watched { space, result } => self.watched(&space, result),
             LaneOutcome::Listed { space, listing } => {
                 self.panels.apply_listing(&space, listing, now);
                 // A listing can drop workspace panels as well as a missing panel.json.
@@ -7185,8 +8384,45 @@ impl Server {
                     }
                 }
             }
-            LaneOutcome::Saved { ticket, report } => self.panels.apply_saved(ticket, report, now),
-            LaneOutcome::Deleted { ticket, report } => {
+            LaneOutcome::Followed {
+                space,
+                panel,
+                path,
+                read,
+            } => {
+                self.panels.apply_followed(
+                    &space,
+                    &panel,
+                    &path,
+                    read,
+                    now,
+                    self.driver.core_mut(),
+                );
+                // A call is only taken while the lane is idle, so this is the read it asked for.
+                self.file_reads.retain(|(of, id, reply)| {
+                    let ended = *of == space && *id == panel;
+                    if ended {
+                        let _ = reply.send(());
+                    }
+                    !ended
+                });
+            }
+            LaneOutcome::Saved {
+                ticket,
+                at,
+                folder,
+                report,
+            } => {
+                if let PanelFolder::Workspace { space, panel } = &at {
+                    self.page_saved(space, panel, folder, &report);
+                }
+                self.panels.apply_saved(ticket, report, now)
+            }
+            LaneOutcome::Deleted { ticket, at, report } => {
+                if let (PanelFolder::Workspace { space, panel }, SaveEnd::Done) = (&at, &report.end)
+                {
+                    self.page_removed(space, panel);
+                }
                 self.panels.apply_deleted(ticket, report, now)
             }
         }
@@ -7195,17 +8431,31 @@ impl Server {
     /// A file under `.workspace/` of `space` changed. It is applied at once when the lane is
     /// idle, and when it is next idle otherwise.
     fn panel_change(&mut self, space: SpaceId, path: String) {
+        self.change_panels(Deferred::Change(space, path));
+    }
+
+    /// A file that panels follow may have changed. It is only noted, now or once the lane is
+    /// idle: the store reads it once the changes settle.
+    fn followed_changed(&mut self, change: FollowedChange) {
+        let item = Deferred::Followed(change);
         if self.panel_lane_idle() {
-            self.panel_turn(|server| {
-                let now = server.clock.now();
-                server.panels.apply_change(&space, &path, now);
-            });
+            self.apply_deferred(item);
+        } else {
+            self.panel_deferred.push_back(item);
+        }
+    }
+
+    /// Applies `item`, a [`Deferred::Change`] or [`Deferred::Reread`], now or once the lane is
+    /// idle.
+    fn change_panels(&mut self, item: Deferred) {
+        if self.panel_lane_idle() {
+            self.apply_deferred(item);
         } else {
             // Queued and taken back under one claim lock (an open turn holds it already), so
             // no worker claims between the change becoming known and its take-back.
             let claim = Arc::clone(&self.detail_approval_claim);
             let _checking = (!self.panel_turn_open).then(|| claim.lock().unwrap());
-            self.panel_deferred.push_back(Deferred::Change(space, path));
+            self.panel_deferred.push_back(item);
             self.hold_unsettled_detail_writes();
         }
     }
@@ -7225,10 +8475,20 @@ impl Server {
                 let now = server.clock.now();
                 server.panels.apply_change(&space, &path, now);
             }),
+            Deferred::Followed(change) => {
+                self.panels
+                    .apply_followed_change(&change.space, &change.path, self.clock.now())
+            }
+            Deferred::Reread(space) => self.panel_turn(|server| {
+                let now = server.clock.now();
+                server.page_lane.changed(&space, PANELS_DIR, now);
+                server.panels.reread(&space, now);
+            }),
             Deferred::Check(done) => self.apply_check(done),
             Deferred::AddSpaces => self.add_terminal_spaces(self.clock.now()),
             Deferred::Client(call) => self.run_client_panel_call(call),
-            Deferred::ClientCreate(call) => self.run_client_create(call),
+            Deferred::ClientCreate(call) => self.run_client_create(call, &[]),
+            Deferred::LookedUp(done) => self.run_looked_up(done),
         }
     }
 
@@ -7274,6 +8534,8 @@ impl Server {
             changed.insert(space);
         }
         for space in changed {
+            self.tell_followed(&space);
+            self.follow_pages(&space);
             self.tell_served_panels(space);
         }
     }
@@ -7288,11 +8550,49 @@ impl Server {
         }
     }
 
+    /// Sets which project files of `space` are checked for changes, when that differs from what
+    /// was last set: those its live panels follow, and none while the space rests. The store then
+    /// reads none of them either.
+    fn tell_followed(&mut self, space: &SpaceId) {
+        let rests = self.watch_pause.paused().contains(space);
+        self.panels.rest_followed(space, rests);
+        let files = if rests {
+            Vec::new()
+        } else {
+            self.panels.followed_files(space)
+        };
+        if self.follow_told.get(space).map_or(&[][..], Vec::as_slice) == files {
+            return;
+        }
+        self.panel_io.follow(space, &files);
+        if files.is_empty() {
+            self.follow_told.remove(space);
+        } else {
+            self.follow_told.insert(space.clone(), files);
+        }
+    }
+
     /// Marks the watchers of `space`, so each is sent its panels.
     fn mark_panel_watchers(&mut self, space: &SpaceId) {
         for conn in self.layouts.subscribers(space) {
             if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
                 state.panels_stale = true;
+                state.panels_view_only = false;
+            }
+        }
+    }
+
+    /// Marks who a space from `take_wire_changes` is owed to: every watcher, or only the
+    /// connections whose own view changed (#345).
+    fn mark_announced(&mut self, space: &SpaceId) {
+        let Some(conns) = self.scheduler.take_client_changes(space) else {
+            return self.mark_panel_watchers(space);
+        };
+        for conn in conns {
+            if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
+                if !std::mem::replace(&mut state.panels_stale, true) {
+                    state.panels_view_only = true;
+                }
             }
         }
     }
@@ -7319,6 +8619,7 @@ impl Server {
                         Err(PanelApiError::SpaceLoading | PanelApiError::UnknownSpace)
                     ) {
                         state.panels_stale = true;
+                        state.panels_view_only = false;
                     }
                 }
                 None => state.panels_loading_sent = false,
@@ -7340,7 +8641,7 @@ impl Server {
             self.answer_panel_requests();
             self.delete_failures.clear();
             if let Some(call) = self.parked_create.take() {
-                self.run_parked_create(call);
+                self.run_agent_create(call, &[]);
                 continue;
             }
             match self.panel_deferred.pop_front() {
@@ -7371,6 +8672,8 @@ impl Server {
             self.pump_terminal_actions();
             self.queue_terminal_action_replies();
             self.settle_panels();
+            self.pump_pages();
+            self.pump_app_urls();
             // A removed connection's unwatch can flush a layout.
             for conn in self.driver.take_disconnects() {
                 self.remove(conn);
@@ -7378,8 +8681,13 @@ impl Server {
             self.accept_selection_changes();
             self.release_selection_changes();
             self.drive_detail_approvals();
+            self.pump_threads();
+            self.pump_tracker();
+            self.pump_questions();
             self.pump_deliveries();
-            self.mark_active_spaces();
+            if self.mark_active_spaces() {
+                continue;
+            }
             self.scheduler.pull_events(&self.bus, self.clock.now());
             self.pump_scheduler();
             // A stream that asked for a reload has a run for the scheduler to dispatch.
@@ -7387,6 +8695,18 @@ impl Server {
                 self.pump_scheduler();
             }
             self.arm_streams();
+            // A read given back unread leaves the scheduler one to dispatch.
+            while self.sync_local_changes() {
+                self.pump_scheduler();
+            }
+            self.arm_local_changes();
+            if self.sync_reviews() {
+                self.pump_scheduler();
+            }
+            // A held gesture's selection has to be released and its runs dispatched in this pass too.
+            if self.settle_held_details(self.clock.now()) {
+                continue;
+            }
             // Panel calls and answers place and unplace panels, and an unwatch flushes. Run that
             // layout work in this pass, so it is read and written without waiting for another
             // wake.
@@ -7401,6 +8721,8 @@ impl Server {
                 })?;
             self.mark_subscription_changes();
             let now = self.clock.now();
+            self.settle_held_manifests(now);
+            self.arm_manifest_expiry();
             self.arm_status_push(now);
             self.arm_event_flush(now);
             if self.flush_armed || !self.has_pending(now) {
@@ -7445,10 +8767,20 @@ impl Server {
         self.stats.flush_pass(gap);
         let max_bytes = self.options.max_pull_bytes;
         let wall_ms = self.wall.now_unix_ms();
+        let settings = self.host_settings();
+        let thread_messages = self.thread_messages();
+        let mut tracker_message: Option<DaemonMessage> = None;
+        let mut questions_message: Option<DaemonMessage> = None;
         let panel_world = PanelReadWorld {
             panels: &self.panels,
             scheduler: &self.scheduler,
+            settings: settings.as_deref(),
+            pages: self.page_lane.pages(),
             now,
+        };
+        let page_trust = match &self.applied_host_trust {
+            Some(snapshot) => Arc::clone(&snapshot.file),
+            None => Arc::new(crate::model::TrustFile::empty()),
         };
         let detail_world = DetailWorld {
             layouts: &self.layouts,
@@ -7468,12 +8800,25 @@ impl Server {
         // Each space's plugin listing is built once per pass too.
         let mut listings: BTreeMap<SpaceId, SpaceListing> = BTreeMap::new();
         for conn in conns {
-            let Some(state) = self.conns.get_mut(&conn) else {
+            let Some(state) = self.conns.get(&conn) else {
                 continue;
             };
             if state.closing || state.writer.capacity() != state.writer.max_capacity() {
                 continue;
             }
+            // Built once, for the first that is owed it. A writer looked at only here can't turn
+            // idle between two looks, which would send `terminals` without the list.
+            let tracker = self
+                .tracker
+                .owed(state)
+                .then(|| tracker_message.get_or_insert_with(|| self.tracker_message()))
+                .cloned();
+            let questions = self
+                .questions
+                .owed(state)
+                .then(|| questions_message.get_or_insert_with(|| self.questions.message()))
+                .cloned();
+            let state = self.conns.get_mut(&conn).expect("just seen");
             let mut batch: Vec<DaemonMessage> = state
                 .answers
                 .iter()
@@ -7498,6 +8843,17 @@ impl Server {
             if !batch.is_empty() {
                 state.status_stale = false;
                 state.terminals_sent = Some(now);
+            }
+            // Before the `terminals`, as the Tracker's list is.
+            if let Some(message) = questions {
+                batch.insert(0, message);
+                state.questions_sent = self.questions.revision();
+            }
+            if let Some(message) = tracker {
+                // Before the `terminals`: a client whose first one comes without a list knows
+                // that there is none.
+                batch.insert(0, message);
+                state.tracker_sent = self.tracker.revision();
             }
             state.answers.clear();
             state.stale = false;
@@ -7555,7 +8911,8 @@ impl Server {
                 watched.is_some(),
             ) {
                 if let Some(space) = watched {
-                    batch.push(DaemonMessage::Panels(panels_for(
+                    let last = state.panels_sent.take();
+                    let push = panels_for(
                         panel_world,
                         &mut bodies,
                         &mut offered,
@@ -7563,8 +8920,33 @@ impl Server {
                         state,
                         space,
                         None,
-                    )));
+                    );
+                    // The view may have changed only in a panel trimmed from the frame (#345).
+                    // Every other push goes out even unchanged: the app retries a selection
+                    // refused while the space's bindings load on the next `panels`.
+                    if !state.panels_view_only || last.as_ref() != Some(&push) {
+                        batch.push(DaemonMessage::Panels(push));
+                    }
                 }
+            }
+            if state.watch_unanswered.is_none() {
+                // After the watch's `panels`, so a client knows a panel before its thread.
+                batch.extend(
+                    std::mem::take(&mut state.threads_out)
+                        .iter()
+                        .filter(|key| watched == Some(&key.0))
+                        .filter_map(|key| thread_messages.get(key).cloned()),
+                );
+            }
+            if let Some(message) = reviews_owed(
+                &self.scheduler,
+                &self.layouts,
+                settings.as_deref(),
+                conn,
+                state,
+            ) {
+                state.reviews_sent = Some((state.selected_watch_generation, message.clone()));
+                batch.push(DaemonMessage::ChangesReviews(Box::new(message)));
             }
             if state.plugins_stale && state.watch_unanswered.is_none() && !plugins_answered {
                 if let Some(space) = watched {
@@ -7598,6 +8980,7 @@ impl Server {
                             &space,
                             &proposal.selection.key,
                             proposal.anchor.destination(),
+                            proposal.layout_tab.as_deref(),
                         )?;
                         if !detail_world.source_current(&space, &proposal.anchor)
                             || matches!(&proposal.anchor, DetailAnchor::Row { row, .. }
@@ -7650,6 +9033,7 @@ impl Server {
                             epoch: proposal.epoch,
                             selection: proposal.selection,
                             anchor: proposal.anchor,
+                            layout_tab: proposal.layout_tab,
                             sent: snapshot,
                         };
                         opening = Some((active, plan, message));
@@ -7701,6 +9085,7 @@ impl Server {
                             &SpaceId(active.selection.space.clone()),
                             conn,
                             &active.handles,
+                            settings.as_deref(),
                         )
                         .filter(|views| *views != active.sent.views)
                     {
@@ -7719,6 +9104,10 @@ impl Server {
                         }
                     }
                 }
+            }
+            batch.extend(Self::page_notices(&self.page_lane, state));
+            if state.watch_unanswered.is_none() {
+                batch.extend(state.app_urls.take_lists());
             }
             batch.extend(state.spawn_out.drain(..));
             batch.extend(state.terminal_out.drain(..));
@@ -7744,11 +9133,9 @@ impl Server {
                         request,
                         space,
                         panel,
+                        from,
                     } => match self.panels.get(&space, &panel) {
-                        Ok((view, source)) => match panel_reply(request, &view, source) {
-                            Some(reply) => DaemonMessage::Panel(reply),
-                            None => DaemonMessage::Error(plugin_panel_get(request, &panel)),
-                        },
+                        Ok((view, source)) => panel_answer(request, &view, source, from),
                         Err(error) => DaemonMessage::Error(ErrorMessage {
                             code: panel_error_code(&error),
                             message: error.to_string(),
@@ -7756,19 +9143,28 @@ impl Server {
                             attachment: None,
                         }),
                     },
-                    PanelOut::Manifest {
-                        request,
-                        space,
-                        panel,
-                    } => manifest_answer(
-                        &self.panels,
-                        &self.layouts,
-                        &self.scheduler,
-                        conn,
-                        request,
-                        &space,
-                        &panel,
-                    ),
+                    PanelOut::Manifest(read) => read.answer(&self.panels, reader, false),
+                    PanelOut::BoundManifest(mut ask) => {
+                        let reading = self.scheduler.manifest_inputs_reading(&ask.read.space);
+                        let private = matches!(ask.target, ManifestTarget::Detail { .. });
+                        if !private && !ask.waited && !reading {
+                            // Ordinary reads that never encountered an input fence still
+                            // ask for whatever the panel exposes at the flush.
+                            ask.read.answer(&self.panels, reader, false)
+                        } else if let Some(refusal) = ask.refusal(&self.panels, reader, state.selected_watch_generation) {
+                            refusal
+                        } else if reading {
+                            if now >= ask.deadline {
+                                ask.read.reread_refusal()
+                            } else {
+                                ask.waited = true;
+                                state.held_manifests.push_back(ask);
+                                continue;
+                            }
+                        } else {
+                            ask.read.answer(&self.panels, reader, private)
+                        }
+                    }
                     PanelOut::Kind(ask) => kind_answer(
                         ask,
                         conn,
@@ -7784,10 +9180,6 @@ impl Server {
                             continue;
                         }
                     },
-                    PanelOut::DetailManifest { get, activation, hash } => detail_manifest_answer(
-                        &self.terminals, &self.layouts, &self.scheduler, conn, private,
-                        get, activation, &hash,
-                    ),
                     PanelOut::DetailApproved { reply, activation } => detail_approved_answer(
                         &self.terminals, &self.layouts, &self.scheduler, conn, private,
                         reply, activation,
@@ -7897,6 +9289,19 @@ impl Server {
                     results = 1;
                     state.results_unwritten.fetch_add(1, Ordering::SeqCst);
                     batch.push(answer);
+                } else if let Some(part) = self.page_lane.next_part(state, &page_trust) {
+                    // A part of a page's file is as large as a result, so it takes its place.
+                    results = 1;
+                    state.results_unwritten.fetch_add(1, Ordering::SeqCst);
+                    batch.push(part);
+                } else {
+                    // The app URLs' bytes too, and fewer of them while a terminal is in use.
+                    let parts = Self::stream_parts(state, &batch, now);
+                    if !parts.is_empty() {
+                        results = 1;
+                        state.results_unwritten.fetch_add(1, Ordering::SeqCst);
+                        batch.extend(parts);
+                    }
                 }
             }
             if batch.is_empty() {
@@ -7948,6 +9353,25 @@ impl Server {
     }
 }
 
+/// The answer to a `get_panel` of a panel the space has.
+fn panel_answer(
+    request: RequestId,
+    view: &PanelView,
+    source: &str,
+    from: Option<PanelPart>,
+) -> DaemonMessage {
+    if matches!(view.file.body, PanelBody::File(_)) {
+        return match panel_part(request, view, source, from) {
+            Ok(part) => DaemonMessage::Panel(part),
+            Err(why) => DaemonMessage::Error(invalid_request(request, why.to_owned())),
+        };
+    }
+    match panel_reply(request, view, source) {
+        Some(reply) => DaemonMessage::Panel(reply),
+        None => DaemonMessage::Error(plugin_panel_get(request, &view.id)),
+    }
+}
+
 /// The error for a `get_panel` naming a plugin panel: its result is fetched with
 /// `get_panel_result`.
 fn plugin_panel_get(request: RequestId, panel: &str) -> ErrorMessage {
@@ -7995,7 +9419,9 @@ fn plugin_target(
     }
     match view.file.body {
         PanelBody::Plugin(_) => Ok(view.revision),
-        PanelBody::Static(_) => Err((ErrorCode::InvalidRequest, static_text())),
+        PanelBody::Static(_) | PanelBody::File(_) | PanelBody::Web(_) => {
+            Err((ErrorCode::InvalidRequest, static_text()))
+        }
     }
 }
 
@@ -8284,6 +9710,7 @@ fn result_answer(
         panels,
         scheduler,
         now,
+        ..
     } = world;
     let ResultOut {
         request,
@@ -8309,6 +9736,27 @@ fn result_answer(
             ErrorCode::UnknownSpace,
             "the host lists no such space".to_owned(),
         );
+    }
+    if panel == REVIEWS_HANDLE {
+        if let Err((code, message)) = reviews_target(scheduler, layouts, conn, space) {
+            return refused(code, message);
+        }
+        let Some(good) = scheduler
+            .reviews_result(space)
+            .filter(|good| good.result_id == result_id)
+        else {
+            return refused(
+                ErrorCode::ResultGone,
+                format!("the result {result_id} is no longer the panel's current result"),
+            );
+        };
+        return match panel_result(request, space, panel, good, None) {
+            Ok(result) => DaemonMessage::PanelResult(result),
+            Err(detail) => refused(
+                ErrorCode::Internal,
+                format!("the result of panel {panel} can't be sent: {detail}"),
+            ),
+        };
     }
     if let Err((code, message)) = plugin_target(panels, layouts, conn, space, panel, no_result) {
         return refused(code, message);
@@ -8393,90 +9841,176 @@ fn append_message(key: &StreamKey, append: AppendMessage) -> Option<DaemonMessag
     }))
 }
 
-/// The answer to a `get_execution_manifest`, read from the scheduler at the flush.
-fn manifest_answer(
-    panels: &PanelStore,
-    layouts: &Layouts,
-    scheduler: &Scheduler,
-    conn: ConnectionId,
-    request: RequestId,
-    space: &SpaceId,
-    panel: &str,
-) -> DaemonMessage {
-    let refused = |code, message| {
-        DaemonMessage::Error(ErrorMessage {
-            code,
-            message,
-            request: Some(request),
-            attachment: None,
+impl ManifestRequest {
+    fn check_space(&self, terminals: &TerminalList) -> Result<(), (ErrorCode, &'static str)> {
+        if terminals.space_listed(&self.space) {
+            Ok(())
+        } else {
+            Err((ErrorCode::UnknownSpace, "the host lists no such space"))
+        }
+    }
+
+    fn plugin_revision(
+        &self,
+        terminals: &TerminalList,
+        panels: &PanelStore,
+        layouts: &Layouts,
+        scheduler: &Scheduler,
+        conn: ConnectionId,
+    ) -> Result<u64, (ErrorCode, String)> {
+        self.check_space(terminals)
+            .map_err(|(code, message)| (code, message.to_owned()))?;
+        if self.panel == REVIEWS_HANDLE {
+            return reviews_target(scheduler, layouts, conn, &self.space);
+        }
+        plugin_target(panels, layouts, conn, &self.space, &self.panel, || {
+            format!(
+                "the panel {} runs no code; it has no execution manifest",
+                self.panel
+            )
         })
-    };
-    let runs_no_code = || format!("the panel {panel} runs no code; it has no execution manifest");
-    if let Err((code, message)) = plugin_target(panels, layouts, conn, space, panel, runs_no_code) {
-        return refused(code, message);
     }
-    match scheduler.execution_manifest(space, panel) {
-        Ok(view) => {
-            DaemonMessage::ExecutionManifest(execution_manifest_reply(request, space, panel, view))
-        }
-        Err(ManifestRefusal::NotPluginPanel) => refused(
+
+    fn error(&self, code: ErrorCode, message: impl Into<String>) -> DaemonMessage {
+        detail_error(self.request, code, message)
+    }
+
+    fn reread_refusal(&self) -> DaemonMessage {
+        self.error(
             ErrorCode::InvalidRequest,
-            no_manifest_yet(panel, MANIFEST_STILL_READING),
-        ),
-        Err(ManifestRefusal::NoManifest(why)) => {
-            refused(ErrorCode::InvalidRequest, no_manifest_yet(panel, &why))
+            no_manifest_yet(&self.panel, Scheduler::MANIFEST_INPUTS_READING),
+        )
+    }
+
+    fn manifest_refusal(&self, why: ManifestRefusal, private: bool) -> DaemonMessage {
+        match why {
+            ManifestRefusal::NotPluginPanel if private => self.error(
+                ErrorCode::UnknownPanel,
+                "the detail panel is no longer available",
+            ),
+            ManifestRefusal::NotPluginPanel => self.error(
+                ErrorCode::InvalidRequest,
+                no_manifest_yet(&self.panel, MANIFEST_STILL_READING),
+            ),
+            ManifestRefusal::NoManifest(why) => self.error(
+                ErrorCode::InvalidRequest,
+                no_manifest_yet(&self.panel, &why),
+            ),
+        }
+    }
+
+    fn answer(
+        &self,
+        panels: &PanelStore,
+        reader: DetailReader<'_>,
+        private: bool,
+    ) -> DaemonMessage {
+        let view = if private {
+            reader
+                .scheduler
+                .detail_manifest(&self.space, reader.conn, &self.panel)
+        } else {
+            if let Err((code, message)) = self.plugin_revision(
+                reader.terminals,
+                panels,
+                reader.layouts,
+                reader.scheduler,
+                reader.conn,
+            ) {
+                return self.error(code, message);
+            }
+            reader
+                .scheduler
+                .execution_manifest(&self.space, &self.panel)
+        };
+        match view {
+            Ok(view) => DaemonMessage::ExecutionManifest(execution_manifest_reply(
+                self.request,
+                &self.space,
+                &self.panel,
+                view,
+            )),
+            Err(why) => self.manifest_refusal(why, private),
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn detail_manifest_answer(
-    terminals: &TerminalList,
-    layouts: &Layouts,
-    scheduler: &Scheduler,
-    conn: ConnectionId,
-    active: Option<&ActiveDetail>,
-    get: GetExecutionManifest,
-    activation: RequestId,
-    hash: &str,
-) -> DaemonMessage {
-    let space = SpaceId(get.space.clone());
-    if let Err((code, message)) = detail_scope(
-        terminals,
-        layouts,
-        conn,
-        &space,
-        &get.panel,
-        active,
-        Some(activation),
-    ) {
-        return detail_error(get.request, code, message);
-    }
-    match scheduler.detail_manifest(&space, conn, &get.panel) {
-        Ok(view) if view.hash == hash => DaemonMessage::ExecutionManifest(
-            execution_manifest_reply(get.request, &space, &get.panel, view),
-        ),
-        Ok(_) => detail_error(
-            get.request,
-            ErrorCode::ManifestChanged,
-            "the execution manifest changed before it could be read",
-        ),
-        Err(why) => detail_manifest_refusal(&get, why),
-    }
-}
-
-fn detail_manifest_refusal(get: &GetExecutionManifest, why: ManifestRefusal) -> DaemonMessage {
-    match why {
-        ManifestRefusal::NoManifest(why) => detail_error(
-            get.request,
-            ErrorCode::InvalidRequest,
-            no_manifest_yet(&get.panel, &why),
-        ),
-        ManifestRefusal::NotPluginPanel => detail_error(
-            get.request,
-            ErrorCode::UnknownPanel,
-            "the detail panel is no longer available",
-        ),
+impl ManifestAsk {
+    /// Verify the intake scope and publication, even when the manifest isn't readable yet.
+    /// The private scope is the one allowed by this batch, not a prepared replacement.
+    fn refusal(
+        &self,
+        panels: &PanelStore,
+        reader: DetailReader<'_>,
+        watch: u64,
+    ) -> Option<DaemonMessage> {
+        let read = &self.read;
+        let identity = match self.target {
+            ManifestTarget::Panel(revision) => {
+                let live = match read.plugin_revision(
+                    reader.terminals,
+                    panels,
+                    reader.layouts,
+                    reader.scheduler,
+                    reader.conn,
+                ) {
+                    Ok(live) => live,
+                    Err((code, message)) => return Some(read.error(code, message)),
+                };
+                (live == revision)
+                    .then(|| {
+                        reader
+                            .scheduler
+                            .manifest_identity(&read.space, &read.panel, revision)
+                    })
+                    .flatten()
+            }
+            ManifestTarget::Detail { activation, epoch } => {
+                if let Err((code, message)) = detail_scope(
+                    reader.terminals,
+                    reader.layouts,
+                    reader.conn,
+                    &read.space,
+                    &read.panel,
+                    reader
+                        .active
+                        .filter(|active| active.epoch == epoch && reader.epoch == epoch),
+                    Some(activation),
+                ) {
+                    return Some(read.error(code, message));
+                }
+                reader
+                    .scheduler
+                    .detail_manifest_identity(&read.space, reader.conn, &read.panel)
+            }
+        };
+        if self.watch != watch {
+            return Some(read.error(
+                ErrorCode::InvalidRequest,
+                "the connection's watch of that space changed; request the manifest again",
+            ));
+        }
+        if identity.is_some_and(|current| Arc::ptr_eq(&current, &self.identity)) {
+            return None;
+        }
+        if !self.waited && matches!(self.target, ManifestTarget::Detail { .. }) {
+            let why = reader
+                .scheduler
+                .detail_manifest(&read.space, reader.conn, &read.panel)
+                .err();
+            return Some(why.map_or_else(
+                || {
+                    read.error(
+                        ErrorCode::ManifestChanged,
+                        "the execution manifest changed before it could be read",
+                    )
+                },
+                |why| read.manifest_refusal(why, true),
+            ));
+        }
+        Some(read.error(ErrorCode::InvalidRequest, format!(
+            "the execution manifest of panel {} changed before it could be read; request it again", read.panel,
+        )))
     }
 }
 
@@ -8607,13 +10141,16 @@ fn panels_for(
     let PanelReadWorld {
         panels,
         scheduler,
+        settings,
+        pages,
         now,
     } = world;
     let (body, loading, announced) = bodies
         .entry((space.clone(), conn))
-        .or_insert_with(|| panels_body(panels, scheduler, space, conn, now));
+        .or_insert_with(|| panels_body(panels, scheduler, settings, pages, space, conn, now));
     offered.push((conn, space.clone(), announced.clone()));
     state.panels_loading_sent = *loading;
+    state.panels_sent = Some(body.clone());
     state.result_offers = body
         .panels
         .iter()
@@ -8639,6 +10176,8 @@ fn panels_for(
 fn panels_body(
     panels: &PanelStore,
     scheduler: &Scheduler,
+    settings: Option<&HostSettings>,
+    pages: &WebPages,
     space: &SpaceId,
     conn: ConnectionId,
     now: Millis,
@@ -8650,7 +10189,7 @@ fn panels_body(
         Ok(list) => {
             let announced = scheduler.client_announcements(space, conn, now);
             (
-                panels_message(None, space, list, &announced),
+                panels_message_with_settings(None, space, list, &announced, settings, pages),
                 false,
                 announced,
             )
@@ -8947,7 +10486,7 @@ mod tests {
     }
 
     #[cfg(feature = "test-support")]
-    mod acceptance {
+    pub(in crate::rpc::server) mod acceptance {
         use super::*;
         use crate::core::{
             DependentCacheLimits, PanelFolder, PanelRead, SchedulerSettings, PANEL_FILE,
@@ -8955,15 +10494,16 @@ mod tests {
         use crate::model::{PluginPanelFile, PluginRef, Scope, SpawnSpec};
         use crate::ports::FileStore;
         use crate::testing::{
-            FakeBackend, FakeCallerIdentity, FakeConfig, FakeDiagramCheck, FakeWallClock,
-            FixedHostTrust, HeldLoaderEngine, MemoryFileStore, MemoryScratchStore, ShortTempDir,
-            START_WALL_MS, TEST_TIMING,
+            FakeBackend, FakeCallerIdentity, FakeConfig, FakeDiagramCheck, FakeMonotonic,
+            FakeWallClock, FixedHostTrust, HeldLoaderEngine, MemoryFileStore, MemoryScratchStore,
+            ShortTempDir, START_WALL_MS, TEST_TIMING,
         };
+        use combine_protocol::ManagedSpace;
         use serde_json::{json, Value};
 
-        struct Rig {
-            server: Server,
-            space: SpaceId,
+        pub(in crate::rpc::server) struct Rig {
+            pub(in crate::rpc::server) server: Server,
+            pub(in crate::rpc::server) space: SpaceId,
             store: Arc<MemoryFileStore>,
             trust: Arc<FixedHostTrust>,
             engine: HeldLoaderEngine,
@@ -8984,7 +10524,7 @@ mod tests {
         }
 
         impl Rig {
-            async fn new() -> Self {
+            pub(in crate::rpc::server) async fn new() -> Self {
                 Self::with_issue_paging(None).await
             }
 
@@ -9201,8 +10741,20 @@ mod tests {
                 for _ in 0..64 {
                     self.server.settle_panels();
                     let Some(running) = self.server.panel_running.take() else {
-                        assert!(self.server.panel_lane_idle());
-                        return;
+                        self.server.start_watch_setup();
+                        let Some(setup) = self.server.setup_running.take() else {
+                            assert!(self.server.panel_lane_idle());
+                            return;
+                        };
+                        let setup = tokio::time::timeout(Duration::from_secs(5), setup)
+                            .await
+                            .expect("watch setup deadline")
+                            .unwrap();
+                        self.server.setup_work = None;
+                        if let Some(setup) = setup {
+                            self.server.apply_watch_setup(setup);
+                        }
+                        continue;
                     };
                     let outcome = tokio::time::timeout(Duration::from_secs(5), running)
                         .await
@@ -9210,7 +10762,7 @@ mod tests {
                         .unwrap();
                     self.server.apply_lane_outcome(outcome);
                 }
-                panic!("panel lane did not settle in 64 outcomes");
+                panic!("the panels and watches did not settle in 64 outcomes");
             }
 
             async fn read_outside_change(&mut self, path: &str) {
@@ -9324,6 +10876,7 @@ mod tests {
                         value: combine_protocol::SelectionJson::new(value).unwrap(),
                         reason,
                         expected: None,
+                        chosen_in: None,
                     }),
                 ));
             }
@@ -9336,6 +10889,8 @@ mod tests {
                 let (panels, loading, _) = panels_body(
                     &self.server.panels,
                     &self.server.scheduler,
+                    None,
+                    &WebPages::default(),
                     &self.space,
                     conn,
                     now,
@@ -9433,6 +10988,8 @@ mod tests {
                                 placement: Some("main".to_owned()),
                                 content: String::new(),
                             },
+                            false,
+                            None,
                             reply,
                         ) else {
                             unreachable!()
@@ -9478,6 +11035,152 @@ mod tests {
                     read,
                 });
             }
+        }
+
+        /// A space closed in Combine rests as soon as nothing uses its folder; one left any other
+        /// way gets the grace.
+        #[tokio::test]
+        async fn a_closed_space_rests_once_nothing_uses_its_folder() {
+            for closed in [true, false] {
+                let mut rig = Rig::new().await;
+                rig.drain_panels().await;
+                rig.server.setup_queue.clear();
+                rig.server.unused_clock = Arc::new(FakeMonotonic::new(0));
+                assert!(rig.server.ever_watched.contains(&rig.space));
+                if closed {
+                    rig.server.finish_management(ManagementDone {
+                        conn: ConnectionId(999),
+                        request: RequestId(1),
+                        serial: 0,
+                        instance: String::new(),
+                        access: ManagementAccess::Mutate,
+                        answer: Ok(Some(
+                            SpaceManagementOutcome::Closed {
+                                space: ManagedSpace {
+                                    id: "sp1".to_owned(),
+                                    name: "app".to_owned(),
+                                    folder: rig.space.0.clone(),
+                                },
+                                ended_count: 1,
+                            }
+                            .into(),
+                        )),
+                    });
+                }
+                rig.server.mark_active_spaces();
+                assert_eq!(rig.server.setup_work, None, "a terminal is listed in it");
+                rig.server.terminals.apply_list(&[]);
+                rig.server.mark_active_spaces();
+                let stop = SetupWork::Unwatch(rig.space.clone());
+                assert_eq!(rig.server.setup_work, closed.then_some(stop));
+                assert_eq!(rig.server.ever_watched.contains(&rig.space), !closed);
+            }
+        }
+
+        /// A watch that ended after a pause would mark the space as watched while the stop waits
+        /// behind it, and its next use would then not watch it again.
+        #[tokio::test]
+        async fn a_space_whose_watch_is_running_or_queued_is_not_paused() {
+            let mut rig = Rig::new().await;
+            rig.drain_panels().await;
+            let clock = Arc::new(FakeMonotonic::new(0));
+            rig.server.unused_clock = clock.clone();
+            let watch = SetupWork::Watch(rig.space.clone());
+            let other = SetupWork::Watch(SpaceId("/other".to_owned()));
+            rig.server.setup_queue.clear();
+            rig.server.setup_running = Some(Box::pin(std::future::pending()));
+            rig.server.setup_work = Some(watch.clone());
+            rig.server.terminals.apply_list(&[]);
+            rig.server.mark_active_spaces();
+            clock.advance(crate::core::WATCH_GRACE.0);
+            rig.server.mark_active_spaces();
+            assert!(rig.server.setup_queue.is_empty(), "paused under its watch");
+            rig.server.setup_work = Some(other);
+            rig.server.setup_queue.push_back(watch.clone());
+            rig.server.mark_active_spaces();
+            assert_eq!(rig.server.setup_queue, [watch], "paused behind its watch");
+            assert!(rig.server.ever_watched.contains(&rig.space));
+            rig.server.setup_queue.clear();
+            rig.server.mark_active_spaces();
+            assert_eq!(
+                rig.server.setup_queue,
+                [SetupWork::Unwatch(rig.space.clone())]
+            );
+        }
+
+        /// A start asked while a stop of its space waits in the queue comes after it.
+        #[tokio::test]
+        async fn a_start_stays_behind_a_waiting_stop() {
+            let mut rig = Rig::new().await;
+            rig.drain_panels().await;
+            let space = rig.space.clone();
+            let (stop, start) = (
+                SetupWork::Unwatch(space.clone()),
+                SetupWork::Watch(space.clone()),
+            );
+            let other = SetupWork::Unwatch(SpaceId("/other".to_owned()));
+            rig.server.setup_queue.clear();
+            rig.server.setup_running = Some(Box::pin(std::future::pending()));
+            rig.server.setup_work = Some(other.clone());
+            rig.server.queue_setup(stop.clone());
+            rig.server.queue_watch(space.clone());
+            rig.server.queue_watch(space);
+            assert_eq!(rig.server.setup_queue, [stop, start]);
+        }
+
+        /// The panel lane waits for a space's first watch, so it goes ahead of the other spaces'
+        /// setups, though not of a stop of its own.
+        #[tokio::test]
+        async fn a_first_watch_goes_ahead_of_other_spaces_setups() {
+            for stopping in [false, true] {
+                let mut rig = Rig::new().await;
+                rig.drain_panels().await;
+                let new = SpaceId("/new".to_owned());
+                let stop = SetupWork::Unwatch(new.clone());
+                let others =
+                    ["/a", "/b"].map(|other| SetupWork::Unwatch(SpaceId(other.to_owned())));
+                rig.server.setup_queue.clear();
+                rig.server.setup_running = Some(Box::pin(std::future::pending()));
+                rig.server.setup_work = Some(SetupWork::Unwatch(SpaceId("/run".to_owned())));
+                for other in &others {
+                    rig.server.queue_setup(other.clone());
+                }
+                if stopping {
+                    rig.server.queue_setup(stop.clone());
+                }
+                rig.server.panels.add_space(&new, Millis(0));
+                rig.server.pump_panels();
+                assert_eq!(rig.server.panel_watch.as_ref(), Some(&new));
+                let own = [stop, SetupWork::Watch(new)];
+                let own = &own[usize::from(!stopping)..];
+                assert_eq!(rig.server.setup_queue, [own, &others].concat());
+            }
+        }
+
+        /// The pass that sees a space used again has its panels' reads under way when it ends, so
+        /// a tool call, taken only when the lane is idle, waits for them.
+        #[tokio::test]
+        async fn a_return_has_its_reads_running_when_the_pass_ends() {
+            let mut rig = Rig::new().await;
+            rig.drain_panels().await;
+            rig.server.settle().await.unwrap();
+            rig.drain_panels().await;
+            let clock = Arc::new(FakeMonotonic::new(0));
+            rig.server.unused_clock = clock.clone();
+            rig.server.setup_running = None;
+            rig.server.setup_work = None;
+            rig.server.setup_queue.clear();
+            let listed = rig.server.driver.backend().list().await.unwrap();
+            rig.server.terminals.apply_list(&[]);
+            rig.server.mark_active_spaces();
+            clock.advance(crate::core::WATCH_GRACE.0);
+            rig.server.mark_active_spaces();
+            assert!(!rig.server.ever_watched.contains(&rig.space), "not paused");
+
+            rig.server.terminals.apply_list(&listed);
+            assert!(rig.server.panel_lane_idle());
+            rig.server.settle().await.unwrap();
+            assert!(!rig.server.panel_lane_idle(), "the reads wait for a wake");
         }
 
         #[tokio::test]
@@ -9871,6 +11574,137 @@ mod tests {
             rig.server.release_selection_changes();
         }
 
+        /// #345: while a watcher's writer is full it keeps an older offer, so it differs on
+        /// every pass. The other watchers are sent nothing for it.
+        #[tokio::test]
+        async fn a_slow_watcher_pushes_no_unchanged_panels_to_the_others() {
+            fn pass(rig: &mut Rig) -> bool {
+                let marked = rig.server.scheduler.take_wire_changes();
+                for space in &marked {
+                    rig.server.mark_announced(space);
+                }
+                rig.server.flush(rig.server.clock.now());
+                !marked.is_empty()
+            }
+            fn panels(writer: &mut HeldWriter) -> usize {
+                let mut count = 0;
+                while let Ok(command) = writer.queue.try_recv() {
+                    if let WriterCmd::Batch { messages, .. } = command {
+                        count += messages
+                            .iter()
+                            .filter(|message| matches!(message, DaemonMessage::Panels(_)))
+                            .count();
+                    }
+                }
+                count
+            }
+
+            let (mut rig, slow, mut slow_writer, _) = detail_writer_draw().await;
+            let other = rig.connect();
+            let mut other_writer = HeldWriter::attach(&mut rig, other);
+            rig.watch(other, 1);
+            rig.server.queue_layouts();
+            rig.server.flush(rig.server.clock.now());
+            for _ in 0..8 {
+                panels(&mut slow_writer);
+                panels(&mut other_writer);
+                if !pass(&mut rig) {
+                    break;
+                }
+            }
+            panels(&mut slow_writer);
+            panels(&mut other_writer);
+
+            hold_writer(&mut rig, slow, 30);
+            // The selection itself sends every watcher its panels once.
+            rig.select(slow, "7", combine_protocol::SelectionReason::Gesture);
+            pass(&mut rig);
+            panels(&mut other_writer);
+            for _ in 0..3 {
+                // A turn that changes nothing compares the views again.
+                rig.server.scheduler_dirty.insert(rig.space.clone());
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                assert!(pass(&mut rig), "the slow watcher's view differs");
+                assert_eq!(panels(&mut other_writer), 0, "an unchanged list was pushed");
+            }
+
+            // Drained, the slow watcher is sent what it missed, once.
+            assert_eq!(panels(&mut slow_writer), 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(panels(&mut slow_writer), 1);
+            pass(&mut rig);
+            assert_eq!(panels(&mut slow_writer), 0);
+            assert_eq!(panels(&mut other_writer), 0);
+        }
+
+        /// A writer that turns idle while a flush runs: its first `terminals` still has the list
+        /// before it, or waits for the next flush with it.
+        #[tokio::test]
+        async fn a_writer_idle_in_mid_flush_gets_the_list_first() {
+            use crate::core::{ItemFields, TrackerCall};
+
+            let mut rig = Rig::new().await;
+            let call = TrackerCall::Add {
+                key: None,
+                fields: ItemFields {
+                    title: Some("One".to_owned()),
+                    status: Some(crate::model::ItemStatus::Todo),
+                    ..ItemFields::default()
+                },
+            };
+            let space = rig.space.clone();
+            rig.server.call_tracker(&space, None, call).unwrap();
+            for _ in 0..50 {
+                // The first's batch tells that the flush is under way; the others take it time.
+                let first = rig.connect();
+                let mut signal = HeldWriter::attach(&mut rig, first);
+                let mut others = Vec::new();
+                for _ in 0..20 {
+                    let other = rig.connect();
+                    others.push((other, HeldWriter::attach(&mut rig, other)));
+                }
+                let late = rig.connect();
+                let mut held = HeldWriter::attach(&mut rig, late);
+                let filler = WriterCmd::Batch {
+                    messages: Vec::new(),
+                    results: 0,
+                };
+                rig.server.conns[&late].writer.try_send(filler).unwrap();
+                for (conn, id) in others.iter().map(|(conn, _)| (*conn, 1)).chain([(late, 2)]) {
+                    let watch = combine_protocol::WatchTerminals {
+                        request: RequestId(id),
+                    };
+                    let watch = ClientMessage::WatchTerminals(watch);
+                    rig.server.handle_event(ConnEvent::Message(conn, watch));
+                }
+                // Not the list: with it owed to one that is idle, it would be there for all.
+                for (conn, _) in &others {
+                    let state = rig.server.conns.get_mut(conn).unwrap();
+                    state.tracker_sent = rig.server.tracker.revision();
+                }
+                let state = rig.server.conns.get_mut(&first).unwrap();
+                state.answers.push_back(RequestId(3));
+
+                let drain = std::thread::spawn(move || {
+                    signal.queue.blocking_recv();
+                    held.batch();
+                    held
+                });
+                rig.server.flush(rig.server.clock.now());
+                let mut held = drain.join().unwrap();
+                if held.queue.is_empty() {
+                    rig.server.flush(rig.server.clock.now());
+                }
+                let batch = held.batch();
+                assert!(matches!(batch[0], DaemonMessage::Tracker(_)), "{batch:?}");
+                assert!(matches!(batch[1], DaemonMessage::Terminals(_)), "{batch:?}");
+                for conn in others.iter().map(|(conn, _)| *conn).chain([first, late]) {
+                    rig.server.conns.remove(&conn);
+                }
+            }
+        }
+
         fn hold_writer(rig: &mut Rig, owner: ConnectionId, id: u64) {
             rig.server.handle_event(ConnEvent::Message(
                 owner,
@@ -9891,6 +11725,1245 @@ mod tests {
                 )),
                 "missing {code:?} for {request}: {messages:?}"
             );
+        }
+
+        fn writer_manifest_answer(message: &DaemonMessage, request: u64) -> bool {
+            match message {
+                DaemonMessage::ExecutionManifest(reply) => reply.request == RequestId(request),
+                DaemonMessage::Error(reply) => reply.request == Some(RequestId(request)),
+                _ => false,
+            }
+        }
+
+        fn assert_no_writer_manifest_answer(messages: &[DaemonMessage], request: u64) {
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| writer_manifest_answer(message, request)),
+                "manifest {request} answered before the reread settled: {messages:?}"
+            );
+        }
+
+        fn assert_writer_manifest(messages: &[DaemonMessage], request: u64, hash: &str) {
+            let mut replies = messages
+                .iter()
+                .filter(|message| writer_manifest_answer(message, request));
+            assert!(
+                matches!(replies.next(), Some(DaemonMessage::ExecutionManifest(reply)) if reply.manifest_hash == hash),
+                "missing manifest {request} with hash {hash}: {messages:?}"
+            );
+            assert!(replies.next().is_none(), "duplicate answer for {request}");
+        }
+
+        fn writer_manifest(rig: &mut Rig, conn: ConnectionId, id: u64, panel: &str) {
+            rig.server.handle_event(ConnEvent::Message(
+                conn,
+                ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request: RequestId(id),
+                    space: rig.space.0.clone(),
+                    panel: panel.to_owned(),
+                }),
+            ));
+        }
+
+        fn manifest_notification(rig: &mut Rig, path: &str) {
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: path.to_owned(),
+            });
+        }
+
+        async fn settled_manifest_writer(rig: &mut Rig, writer: &mut HeldWriter) {
+            rig.server.schedule = FlushSchedule::new(Duration::from_secs(1));
+            tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.drain_layout_lane())
+                .await
+                .unwrap()
+                .unwrap();
+            rig.server.settle().await.unwrap();
+            while !writer.queue.is_empty() {
+                writer.batch();
+            }
+        }
+
+        fn manifest_barrier_batch(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            writer: &mut HeldWriter,
+            id: u64,
+        ) -> Vec<DaemonMessage> {
+            let mut prior = Vec::new();
+            while !writer.queue.is_empty() {
+                prior.extend(writer.batch());
+            }
+            writer_kind(rig, owner, id, "not a hash");
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert_writer_error(&batch, id, ErrorCode::InvalidRequest);
+            prior.extend(batch);
+            prior
+        }
+
+        #[track_caller]
+        fn assert_manifest_refusal(messages: &[DaemonMessage], request: u64, reason: &str) {
+            let mut replies = messages
+                .iter()
+                .filter(|message| writer_manifest_answer(message, request));
+            assert!(
+                matches!(replies.next(), Some(DaemonMessage::Error(error))
+                if error.code == ErrorCode::InvalidRequest && error.message.contains(reason)),
+                "missing manifest refusal for {request} ({reason}): {messages:?}"
+            );
+            assert!(replies.next().is_none(), "duplicate answer for {request}");
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_private_companions_keep_exact_activation() {
+            for file in [SpaceFile::Settings, SpaceFile::Lock] {
+                input_notification_cancels_private_worker_before_effect_drain(file).await;
+            }
+            for first_arm in [false, true] {
+                unchanged_private_companions(first_arm).await;
+            }
+
+            #[derive(Clone, Copy)]
+            enum End {
+                Changed,
+                Retired,
+                Watch,
+                Source,
+                Selection,
+                Replacement,
+                LayoutStillReading,
+            }
+            for end in [
+                End::Changed,
+                End::Retired,
+                End::Watch,
+                End::Source,
+                End::Selection,
+                End::Replacement,
+                End::LayoutStillReading,
+            ] {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                let view = published_private_view(&mut rig, owner, &mut writer, source);
+                let hash = view.plugin.manifest_hash.unwrap();
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                if matches!(end, End::Changed) {
+                    rig.store.write_quiet(
+                        &rig.space,
+                        SpaceFile::Settings.path(),
+                        br#"{"version":1,"settings":{"focus.mode":"after"}}"#.to_vec(),
+                    );
+                }
+                hold_writer(&mut rig, owner, 30);
+                manifest_notification(&mut rig, SpaceFile::Settings.path());
+                writer_manifest(&mut rig, owner, 20, &view.panel);
+                rig.server.settle().await.unwrap();
+                match end {
+                    End::Retired => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::RetireDetailModal(RetireDetailModal {
+                            activation: RequestId(3),
+                            space: rig.space.0.clone(),
+                        }),
+                    )),
+                    End::Watch => rig.watch(owner, 22),
+                    End::Source => {
+                        rig.store
+                            .remove_outside(&rig.space, "panels/issues/panel.json");
+                        rig.read("issues", PanelRead::Missing);
+                        rig.server.consume_panel_events();
+                    }
+                    End::LayoutStillReading => manifest_notification(&mut rig, LAYOUT_FILE),
+                    _ => {}
+                }
+                finish_writer_reread(&mut rig).await;
+                match end {
+                    End::Selection => {
+                        rig.select(owner, "8", combine_protocol::SelectionReason::Gesture);
+                        rig.server.release_selection_changes();
+                    }
+                    End::Replacement => writer_row(&mut rig, owner, 23, source, 0),
+                    _ => {}
+                }
+                writer.batch();
+                rig.server.flush(rig.server.clock.now());
+                let batch = writer.batch();
+                match end {
+                    End::Changed => {
+                        assert_manifest_refusal(
+                            &batch,
+                            20,
+                            "changed before it could be read; request it again",
+                        );
+                        let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+                        assert_eq!(active.handles, [view.panel]);
+                        assert_ne!(
+                            active.sent.views[0].plugin.manifest_hash.as_deref(),
+                            Some(hash.as_str())
+                        );
+                    }
+                    End::LayoutStillReading => {
+                        assert_manifest_refusal(&batch, 20, Scheduler::MANIFEST_INPUTS_READING);
+                        finish_writer_reread(&mut rig).await;
+                        let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 32);
+                        assert_no_writer_manifest_answer(&batch, 20);
+                        writer_manifest(&mut rig, owner, 24, &view.panel);
+                        rig.server.flush(rig.server.clock.now());
+                        assert_writer_manifest(&writer.batch(), 24, &hash);
+                    }
+                    End::Replacement => {
+                        assert_writer_error(&batch, 20, ErrorCode::UnknownPanel);
+                        assert_eq!(writer_receipt(&batch, 23).0, DetailOutcome::Opened);
+                        let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+                        assert_ne!(active.handles, [view.panel]);
+                        assert_eq!(
+                            active.sent.views[0].plugin.manifest_hash.as_deref(),
+                            Some(hash.as_str())
+                        );
+                    }
+                    _ => {
+                        assert_writer_error(&batch, 20, ErrorCode::UnknownPanel);
+                        assert!(rig.server.conns[&owner].detail.active.is_none());
+                    }
+                }
+                assert!(rig.server.conns[&owner].held_manifests.is_empty());
+            }
+
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            // This View commits but never publishes a manifest: its mode is the wrong type.
+            rig.store.write_quiet(
+                &rig.space,
+                SpaceFile::Settings.path(),
+                br#"{"version":1,"settings":{"focus.mode":42}}"#.to_vec(),
+            );
+            manifest_notification(&mut rig, SpaceFile::Settings.path());
+            rig.server.settle().await.unwrap();
+            finish_writer_reread(&mut rig).await;
+            while !writer.queue.is_empty() {
+                writer.batch();
+            }
+            writer_row(&mut rig, owner, 3, source, 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(writer_receipt(&writer.batch(), 3).0, DetailOutcome::Opened);
+            let view = rig.server.conns[&owner]
+                .detail
+                .active
+                .as_ref()
+                .unwrap()
+                .sent
+                .views[0]
+                .clone();
+            assert!(view.plugin.manifest_hash.is_none());
+            manifest_notification(&mut rig, SpaceFile::Lock.path());
+            writer_manifest(&mut rig, owner, 20, &view.panel);
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 30);
+            assert_manifest_refusal(&batch, 20, Scheduler::MANIFEST_INPUTS_READING);
+            assert!(rig.server.conns[&owner].held_manifests.is_empty());
+        }
+
+        async fn input_notification_cancels_private_worker_before_effect_drain(file: SpaceFile) {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            let offered = view.plugin.announcement.as_ref().unwrap();
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                    request: RequestId(20),
+                    space: rig.space.0.clone(),
+                    panel: view.panel.clone(),
+                    result_id: Some(offered.result_id),
+                    revision: None,
+                    target_generation: offered.target_generation,
+                    provenance: PanelRefreshProvenance::Gesture,
+                }),
+            ));
+            rig.server.pump_scheduler();
+            let [(&ticket, fence)] = rig.server.run_fences.iter().collect::<Vec<_>>()[..] else {
+                panic!("the refresh must dispatch one private worker");
+            };
+            let fence = fence.clone();
+            let engine = rig.engine.clone();
+            assert!(tokio::task::spawn_blocking(move || engine.wait_for_runs(1))
+                .await
+                .unwrap());
+            assert!(!fence.is_cancelled());
+            writer_manifest(&mut rig, owner, 21, &view.panel);
+
+            manifest_notification(&mut rig, file.path());
+            // Attempt the worker's real claim before settle drains SchedulerEffect::Cancel.
+            assert!(
+                !fence.claim_start(),
+                "{file:?}: a private worker claimed stale inputs before the effect drain"
+            );
+            assert!(rig.engine.cancelled(0));
+            assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+            assert_eq!(rig.server.conns[&owner].held_manifests.len(), 1);
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 30);
+            assert_no_writer_manifest_answer(&batch, 21);
+
+            rig.engine.finish(0, Err(LoaderEngineError::Cancelled));
+            let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.runs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(done, RunDone::Skipped { ticket: skipped } if skipped == ticket));
+            rig.server.run_fences.remove(&ticket);
+            rig.server
+                .scheduler
+                .apply_skipped(ticket, rig.server.clock.now());
+            rig.server.settle().await.unwrap();
+            finish_writer_reread(&mut rig).await;
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+            assert_writer_manifest(&batch, 21, view.plugin.manifest_hash.as_deref().unwrap());
+        }
+
+        async fn unchanged_private_companions(first_arm: bool) {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            let hash = view.plugin.manifest_hash.unwrap();
+            settled_manifest_writer(&mut rig, &mut writer).await;
+
+            manifest_notification(&mut rig, LAYOUT_FILE);
+            writer_manifest(&mut rig, owner, 20, &view.panel);
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 30);
+            assert_manifest_refusal(&batch, 20, Scheduler::MANIFEST_INPUTS_READING);
+
+            if first_arm {
+                rig.store.write_quiet(
+                    &rig.space,
+                    SpaceFile::Lock.path(),
+                    br#"{"version":1,"plugins":{}}"#.to_vec(),
+                );
+            }
+            for path in [
+                PANELS_DIR,
+                SpaceFile::Settings.path(),
+                SpaceFile::Lock.path(),
+            ] {
+                manifest_notification(&mut rig, path);
+            }
+            writer_manifest(&mut rig, owner, 21, &view.panel);
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+            assert_no_writer_manifest_answer(&batch, 21);
+            rig.server.settle().await.unwrap();
+            finish_writer_reread(&mut rig).await; // layout
+            finish_writer_reread(&mut rig).await; // settings
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 32);
+            assert_no_writer_manifest_answer(&batch, 21);
+            finish_writer_reread(&mut rig).await; // lock
+            rig.server.flush(rig.server.clock.now());
+            assert_writer_manifest(&writer.batch(), 21, &hash);
+            let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+            assert_eq!(active.selection.request, RequestId(3));
+            assert_eq!(active.handles, [view.panel]);
+        }
+
+        /// The store's own watch reads both files again without a change notification: the
+        /// first time it watches a space, and when a watch it refused recovers.
+        #[tokio::test]
+        async fn manifest_reread_store_watch_holds_an_unchanged_ask() {
+            for recovered in [false, true] {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                published_private_view(&mut rig, owner, &mut writer, source);
+                let hash = rig
+                    .server
+                    .scheduler
+                    .execution_manifest(&rig.space, "issues")
+                    .unwrap()
+                    .hash;
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                let space = rig.space.clone();
+                if recovered {
+                    let refused = StoreError::Unavailable("offline".to_owned());
+                    rig.server.watched(&space, Err(refused));
+                } else {
+                    rig.server.ever_watched.remove(&space);
+                }
+
+                // One ask is already queued behind a busy writer, one arrives during the read.
+                hold_writer(&mut rig, owner, 30);
+                writer_manifest(&mut rig, owner, 20, "issues");
+                rig.server.watched(&space, Ok(()));
+                assert!(rig.server.scheduler.manifest_inputs_reading(&space));
+                writer_manifest(&mut rig, owner, 21, "issues");
+                assert_eq!(rig.server.conns[&owner].held_manifests.len(), 2);
+                writer.batch();
+                let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+                for id in [20, 21] {
+                    assert_no_writer_manifest_answer(&batch, id);
+                }
+
+                rig.server.settle().await.unwrap();
+                while rig.server.layout_running.is_some() {
+                    finish_writer_reread(&mut rig).await;
+                }
+                let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 32);
+                for id in [20, 21] {
+                    assert_writer_manifest(&batch, id, &hash);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_held_writer_preserves_authority() {
+            unchanged_manifest_reads_cross_two_fences().await;
+
+            #[derive(Clone, Copy, Debug)]
+            enum Publication {
+                Discarded,
+                Changed,
+                Absent,
+                PrivateAbsent,
+                Recreated,
+            }
+            for publication in [
+                Publication::Discarded,
+                Publication::Changed,
+                Publication::Absent,
+                Publication::PrivateAbsent,
+                Publication::Recreated,
+            ] {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                let view = published_private_view(&mut rig, owner, &mut writer, source);
+                let private_hash = view.plugin.manifest_hash.as_deref().unwrap();
+                read_plugin(&mut rig, "ordinary", "focus@1/popup");
+                let hash = rig
+                    .server
+                    .scheduler
+                    .execution_manifest(&rig.space, "ordinary")
+                    .unwrap()
+                    .hash;
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                hold_writer(&mut rig, owner, 30);
+                writer_manifest(&mut rig, owner, 20, "ordinary");
+                let check_private = matches!(
+                    publication,
+                    Publication::Discarded | Publication::Changed | Publication::PrivateAbsent
+                );
+                if check_private {
+                    writer_manifest(&mut rig, owner, 21, &view.panel);
+                }
+
+                let settings = SpaceFile::Settings.path();
+                let lock = SpaceFile::Lock.path();
+                let clean_settings = br#"{"version":1,"settings":{}}"#;
+                let clean_lock = br#"{"version":1,"plugins":{}}"#;
+                let first = match publication {
+                    Publication::Discarded | Publication::Changed => {
+                        rig.store.write_quiet(
+                            &rig.space,
+                            settings,
+                            br#"{"version":1,"settings":{"focus.mode":"new"}}"#.to_vec(),
+                        );
+                        settings
+                    }
+                    Publication::Absent => {
+                        rig.store.write_quiet(&rig.space, lock, b"[".to_vec());
+                        lock
+                    }
+                    Publication::PrivateAbsent => {
+                        // Only the popup reads this setting. The source remains valid and
+                        // the exact committed private handle stays in place.
+                        rig.store.write_quiet(
+                            &rig.space,
+                            settings,
+                            br#"{"version":1,"settings":{"focus.mode":42}}"#.to_vec(),
+                        );
+                        settings
+                    }
+                    Publication::Recreated => settings,
+                };
+                manifest_notification(&mut rig, first);
+                rig.server.settle().await.unwrap();
+                let initial = rig.server.layout_running.take().unwrap().await.unwrap();
+                assert!(
+                    matches!(&initial, LayoutOutcome::SpaceFile { file, .. } if file.path() == first)
+                );
+                match publication {
+                    Publication::Discarded => {
+                        rig.store
+                            .write_quiet(&rig.space, settings, clean_settings.to_vec());
+                        manifest_notification(&mut rig, settings);
+                        manifest_notification(&mut rig, lock);
+                    }
+                    Publication::Changed | Publication::PrivateAbsent => {
+                        manifest_notification(&mut rig, lock)
+                    }
+                    Publication::Absent => manifest_notification(&mut rig, settings),
+                    Publication::Recreated => {
+                        rig.store
+                            .remove_outside(&rig.space, "panels/ordinary/panel.json");
+                        rig.read("ordinary", PanelRead::Missing);
+                        rig.server.consume_panel_events();
+                        rig.server.accept_selection_changes();
+                        read_plugin(&mut rig, "ordinary", "focus@1/popup");
+                    }
+                }
+                rig.server.apply_layout_outcome(initial);
+                rig.server.settle().await.unwrap();
+                if matches!(
+                    publication,
+                    Publication::Changed | Publication::Absent | Publication::PrivateAbsent
+                ) {
+                    assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+                    assert!(rig.server.conns[&owner].panel_out.iter().any(|item|
+                        matches!(item, PanelOut::Answer(answer) if writer_manifest_answer(answer, 20))),
+                        "{publication:?} must retire the identity before the sibling read ends");
+                }
+                while rig.server.layout_running.is_some() {
+                    finish_writer_reread(&mut rig).await;
+                }
+                if matches!(publication, Publication::PrivateAbsent) {
+                    let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+                    assert_eq!(active.selection.request, RequestId(3));
+                    assert_eq!(active.handles, [view.panel.as_str()]);
+                    assert!(
+                        matches!(
+                            rig.server.scheduler.detail_manifest(&rig.space, owner, &view.panel),
+                            Err(ManifestRefusal::NoManifest(why)) if why.contains("params.mode")
+                        ),
+                        "the same committed handle must authoritatively publish an absent manifest"
+                    );
+                }
+                if matches!(
+                    publication,
+                    Publication::Changed | Publication::Absent | Publication::PrivateAbsent
+                ) {
+                    let (path, clean) = if first == settings {
+                        (settings, clean_settings.as_slice())
+                    } else {
+                        (lock, clean_lock.as_slice())
+                    };
+                    rig.store.write_quiet(&rig.space, path, clean.to_vec());
+                    manifest_notification(&mut rig, path);
+                    rig.server.settle().await.unwrap();
+                    finish_writer_reread(&mut rig).await;
+                }
+                assert_eq!(
+                    rig.server
+                        .scheduler
+                        .execution_manifest(&rig.space, "ordinary")
+                        .unwrap()
+                        .hash,
+                    hash
+                );
+                writer_manifest(&mut rig, owner, 22, "ordinary");
+                writer.batch();
+                rig.server.flush(rig.server.clock.now());
+                let batch = writer.batch();
+                assert_writer_manifest(&batch, 22, &hash);
+                if matches!(publication, Publication::Discarded) {
+                    assert_writer_manifest(&batch, 20, &hash);
+                    assert_writer_manifest(&batch, 21, private_hash);
+                } else {
+                    assert_manifest_refusal(
+                        &batch,
+                        20,
+                        "changed before it could be read; request it again",
+                    );
+                    if check_private {
+                        let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+                        assert_eq!(active.selection.request, RequestId(3));
+                        assert_eq!(active.handles, [view.panel.as_str()]);
+                        assert_manifest_refusal(
+                            &batch,
+                            21,
+                            "changed before it could be read; request it again",
+                        );
+                        writer_manifest(&mut rig, owner, 23, &view.panel);
+                        rig.server.flush(rig.server.clock.now());
+                        assert_writer_manifest(&writer.batch(), 23, private_hash);
+                    }
+                }
+            }
+        }
+
+        async fn unchanged_manifest_reads_cross_two_fences() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            let hash = rig
+                .server
+                .scheduler
+                .execution_manifest(&rig.space, "issues")
+                .unwrap()
+                .hash;
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            hold_writer(&mut rig, owner, 30);
+            writer_manifest(&mut rig, owner, 20, "issues");
+            writer_manifest(&mut rig, owner, 21, &view.panel);
+            manifest_notification(&mut rig, SpaceFile::Settings.path());
+            assert_eq!(rig.server.conns[&owner].held_manifests.len(), 2);
+            rig.server.settle().await.unwrap();
+            finish_writer_reread(&mut rig).await;
+            assert!(rig.server.conns[&owner].held_manifests.is_empty());
+            assert_eq!(panel_replies(&rig.server.conns[&owner]), 2);
+
+            // A new fence can catch even a ready answer before the writer takes it.
+            rig.server
+                .scheduler
+                .space_file_changed(&rig.space, SpaceFile::Lock);
+            writer.batch();
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+            for id in [20, 21] {
+                assert_no_writer_manifest_answer(&batch, id);
+            }
+            assert_eq!(rig.server.conns[&owner].held_manifests.len(), 2);
+            rig.server.settle().await.unwrap();
+            finish_writer_reread(&mut rig).await;
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert_writer_manifest(&batch, 20, &hash);
+            assert_writer_manifest(&batch, 21, view.plugin.manifest_hash.as_deref().unwrap());
+
+            read_plugin(&mut rig, "ordinary", "focus@1/log");
+            let before = rig
+                .server
+                .scheduler
+                .execution_manifest(&rig.space, "ordinary")
+                .unwrap();
+            hold_writer(&mut rig, owner, 32);
+            writer_manifest(&mut rig, owner, 22, "ordinary");
+            read_plugin(&mut rig, "ordinary", "focus@1/popup");
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            // With no input fence the ordinary call still reads the live panel at flush.
+            let current = rig
+                .server
+                .scheduler
+                .execution_manifest(&rig.space, "ordinary")
+                .unwrap();
+            assert_ne!(current.hash, before.hash);
+            assert_writer_manifest(&writer.batch(), 22, &current.hash);
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_private_baseline_retires_under_a_continuous_fence() {
+            const SETTINGS: &[u8] = br#"{"version":1,"settings":{}}"#;
+            const LOCK: &[u8] = br#"{"version":1,"plugins":{}}"#;
+            let cases: [(SpaceFile, &[u8], bool); 4] = [
+                (
+                    SpaceFile::Settings,
+                    br#"{"version":1,"settings":{"focus.mode":"new"}}"#,
+                    true,
+                ),
+                (SpaceFile::Lock, b"[", true),
+                (
+                    SpaceFile::Settings,
+                    br#"{"version":1,"settings":{"unused.key":"x"}}"#,
+                    false,
+                ),
+                (SpaceFile::Lock, br#"{"version": 1, "plugins": {}}"#, false),
+            ];
+            for (file, accepted, changes) in cases {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                let view = published_private_view(&mut rig, owner, &mut writer, source);
+                let hash = view.plugin.manifest_hash.as_deref().unwrap();
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                hold_writer(&mut rig, owner, 30);
+                writer_manifest(&mut rig, owner, 20, &view.panel);
+                let (sibling, restored) = match file {
+                    SpaceFile::Settings => (SpaceFile::Lock, SETTINGS),
+                    SpaceFile::Lock => (SpaceFile::Settings, LOCK),
+                };
+
+                rig.store
+                    .write_quiet(&rig.space, file.path(), accepted.to_vec());
+                manifest_notification(&mut rig, file.path());
+                rig.server.settle().await.unwrap();
+                let initial = rig.server.layout_running.take().unwrap().await.unwrap();
+                manifest_notification(&mut rig, sibling.path());
+                rig.server.apply_layout_outcome(initial);
+                rig.server.settle().await.unwrap();
+                assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+
+                // Restored before the sibling read ends, so the fence never lifts.
+                rig.store
+                    .write_quiet(&rig.space, file.path(), restored.to_vec());
+                manifest_notification(&mut rig, file.path());
+                rig.server.settle().await.unwrap();
+                finish_writer_reread(&mut rig).await;
+                assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+                finish_writer_reread(&mut rig).await;
+                assert!(!rig.server.scheduler.manifest_inputs_reading(&rig.space));
+
+                writer.batch();
+                rig.server.flush(rig.server.clock.now());
+                let batch = writer.batch();
+                if changes {
+                    assert_manifest_refusal(
+                        &batch,
+                        20,
+                        "changed before it could be read; request it again",
+                    );
+                } else {
+                    assert_writer_manifest(&batch, 20, hash);
+                }
+                writer_manifest(&mut rig, owner, 21, &view.panel);
+                rig.server.flush(rig.server.clock.now());
+                assert_writer_manifest(&writer.batch(), 21, hash);
+            }
+        }
+
+        /// Holds a private manifest ask on a lockfile read, applies `accept` and then `restore`
+        /// before that read lands, and returns the answer with the hash the View was opened with.
+        async fn private_ask_across<T>(
+            accept: impl FnOnce(&mut Rig) -> T,
+            restore: impl FnOnce(&mut Rig, T),
+        ) -> (Vec<DaemonMessage>, String) {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            hold_writer(&mut rig, owner, 30);
+            writer_manifest(&mut rig, owner, 20, &view.panel);
+            manifest_notification(&mut rig, SpaceFile::Lock.path());
+            rig.server.settle().await.unwrap();
+
+            let accepted = accept(&mut rig);
+            rig.server.settle().await.unwrap();
+            restore(&mut rig, accepted);
+            rig.server.settle().await.unwrap();
+            assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+            while rig.server.layout_running.is_some() {
+                finish_writer_reread(&mut rig).await;
+            }
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            (writer.batch(), view.plugin.manifest_hash.unwrap())
+        }
+
+        fn restore_trust(rig: &mut Rig, original: HostTrustSnapshot) {
+            rig.trust
+                .set((*original.file).clone(), (*original.plugins).clone());
+            rig.server.reread_host_trust();
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_refuses_a_private_ask_across_a_changed_plugin() {
+            let (batch, _) = private_ask_across(
+                |rig| {
+                    let original = rig.trust.current();
+                    let mut plugins = (*original.plugins).clone();
+                    let approved = plugins
+                        .iter_mut()
+                        .filter_map(|plugin| plugin.approved.as_mut().ok())
+                        .find(|approved| approved.manifest.name == "focus")
+                        .unwrap();
+                    let popup = Arc::make_mut(approved)
+                        .manifest
+                        .panels
+                        .get_mut("popup")
+                        .unwrap();
+                    popup.params.properties.get_mut("mode").unwrap().default = Some(json!("after"));
+                    rig.trust.set((*original.file).clone(), plugins);
+                    rig.server.reread_host_trust();
+                    original
+                },
+                restore_trust,
+            )
+            .await;
+            assert_manifest_refusal(&batch, 20, "changed before it could be read");
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_refuses_a_private_ask_across_a_removed_plugin() {
+            let (batch, _) = private_ask_across(
+                |rig| {
+                    let original = rig.trust.current();
+                    rig.trust.uninstall(&Scope::Host, "focus");
+                    rig.server.reread_host_trust();
+                    original
+                },
+                restore_trust,
+            )
+            .await;
+            assert_manifest_refusal(&batch, 20, "changed before it could be read");
+        }
+
+        /// A save installs its settings itself, with the trust state when it recorded the
+        /// value's approval.
+        fn save_settings(rig: &mut Rig, bytes: &[u8], approval_recorded: bool) {
+            rig.store
+                .write_quiet(&rig.space, SpaceFile::Settings.path(), bytes.to_vec());
+            let trust = approval_recorded.then(|| rig.trust.current());
+            rig.server.scheduler.setting_saved(
+                &rig.space,
+                crate::model::parse_space_settings(bytes).unwrap(),
+                ContentHash([bytes.len() as u8; 32]),
+                trust,
+                rig.server.clock.now(),
+                START_WALL_MS,
+            );
+        }
+
+        /// Both saves land before the queued read, so only they ever install the change.
+        async fn private_ask_across_a_saved_setting(approval_recorded: bool) {
+            let (batch, _) = private_ask_across(
+                |rig| {
+                    let bytes = br#"{"version":1,"settings":{"focus.mode":"new"}}"#;
+                    save_settings(rig, bytes, approval_recorded);
+                },
+                |rig, ()| {
+                    let bytes = br#"{"version":1,"settings":{}}"#;
+                    save_settings(rig, bytes, approval_recorded);
+                },
+            )
+            .await;
+            assert_manifest_refusal(&batch, 20, "changed before it could be read");
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_refuses_a_private_ask_across_a_saved_setting() {
+            private_ask_across_a_saved_setting(false).await;
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_refuses_a_private_ask_across_an_approved_saved_setting() {
+            private_ask_across_a_saved_setting(true).await;
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_answers_a_private_ask_across_unrelated_trust_updates() {
+            let (batch, hash) = private_ask_across(
+                |rig| {
+                    rig.trust.approve(
+                        &"abc0".repeat(16),
+                        &rig.space.0,
+                        "unrelated",
+                        BTreeMap::new(),
+                    );
+                    rig.server.reread_host_trust();
+                },
+                |rig, ()| {
+                    rig.trust.install(
+                        Scope::Host,
+                        &[
+                            (
+                                "plugin.json",
+                                r#"{"version":1,"name":"other","release":"1.0.0","panels":{
+                                "log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#,
+                            ),
+                            ("l.js", "export default () => [];"),
+                        ],
+                    );
+                    rig.server.reread_host_trust();
+                },
+            )
+            .await;
+            assert_writer_manifest(&batch, 20, &hash);
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_expiry_and_backlog_are_isolated() {
+            manifest_expiry_wins_at_settlement().await;
+            reparking_keeps_the_original_manifest_deadline().await;
+            manifest_backlog_does_not_follow_other_output().await;
+            ordinary_manifest_scope_uses_the_live_space_list().await;
+            for renewed in [false, true] {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                let view = published_private_view(&mut rig, owner, &mut writer, source);
+                let hash = rig
+                    .server
+                    .scheduler
+                    .execution_manifest(&rig.space, "issues")
+                    .unwrap()
+                    .hash;
+                let other = add_manifest_test_space(&mut rig).await;
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                hold_writer(&mut rig, owner, 30);
+                manifest_notification(&mut rig, SpaceFile::Settings.path());
+                for (request, panel) in [(20, "issues"), (21, view.panel.as_str())] {
+                    rig.server.get_execution_manifest(
+                        owner,
+                        GetExecutionManifest {
+                            request: RequestId(request),
+                            space: rig.space.0.clone(),
+                            panel: panel.to_owned(),
+                        },
+                        Millis(200),
+                    );
+                }
+                rig.server.apply_layout_outcome(LayoutOutcome::SpaceFile {
+                    space: rig.space.clone(),
+                    file: SpaceFile::Settings,
+                    read: Ok(None),
+                });
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                rig.server.reconcile_detail_modals();
+                rig.server.settle_held_manifests(Millis(5_199));
+                assert!(rig.server.conns[&owner].held_manifests.is_empty());
+                assert_eq!(panel_replies(&rig.server.conns[&owner]), 2);
+                if renewed {
+                    rig.server
+                        .watch_layout(owner, RequestId(31), other.0, Millis(5_200));
+                    rig.watch(owner, 32);
+                    rig.server.queue_layouts();
+                }
+                writer.batch();
+                rig.server.flush(Millis(5_201));
+                let batch = writer.batch();
+                if renewed {
+                    assert_manifest_refusal(&batch, 20, "watch of that space changed");
+                    assert_writer_error(&batch, 21, ErrorCode::UnknownPanel);
+                } else {
+                    assert_writer_manifest(&batch, 20, &hash);
+                    assert_writer_manifest(
+                        &batch,
+                        21,
+                        view.plugin.manifest_hash.as_deref().unwrap(),
+                    );
+                }
+            }
+        }
+
+        async fn reparking_keeps_the_original_manifest_deadline() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            hold_writer(&mut rig, owner, 30);
+
+            let intake = Millis(200);
+            let deadline = intake.saturating_add(MANIFEST_HOLD_MAX);
+            manifest_notification(&mut rig, SpaceFile::Settings.path());
+            for (request, panel) in [(20, "issues"), (21, view.panel.as_str())] {
+                rig.server.get_execution_manifest(
+                    owner,
+                    GetExecutionManifest {
+                        request: RequestId(request),
+                        space: rig.space.0.clone(),
+                        panel: panel.to_owned(),
+                    },
+                    intake,
+                );
+            }
+            rig.server.pump_scheduler();
+            let read = rig.server.layout_running.take().expect("settings read");
+            let outcome = tokio::time::timeout(crate::testing::ANSWER_WAIT, read)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                LayoutOutcome::SpaceFile {
+                    file: SpaceFile::Settings,
+                    ..
+                }
+            ));
+            rig.server.apply_layout_outcome(outcome);
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            rig.server.reconcile_detail_modals();
+            rig.server.settle_held_manifests(Millis(deadline.0 - 2));
+            let state = &rig.server.conns[&owner];
+            assert_eq!(state.panel_out.len(), 2);
+            assert!(state
+                .panel_out
+                .iter()
+                .all(|item| matches!(item, PanelOut::BoundManifest(_))));
+            assert!(state.held_manifests.is_empty());
+
+            // A real lockfile notification catches the ready replies behind the busy writer.
+            manifest_notification(&mut rig, SpaceFile::Lock.path());
+            rig.server.pump_scheduler();
+            assert!(rig.server.layout_running.is_some());
+            rig.server.settle_held_manifests(Millis(deadline.0 - 1));
+            let state = &rig.server.conns[&owner];
+            assert!(state.panel_out.is_empty());
+            assert_eq!(state.held_manifests.len(), 2);
+            rig.server.settle_held_manifests(deadline);
+            writer.batch();
+            rig.server.flush(deadline);
+            assert!(
+                !writer.queue.is_empty(),
+                "the re-parked replies must expire at their original deadline"
+            );
+            let batch = writer.batch();
+            for id in [20, 21] {
+                assert_manifest_refusal(&batch, id, Scheduler::MANIFEST_INPUTS_READING);
+            }
+            assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+            finish_writer_reread(&mut rig).await;
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+            for id in [20, 21] {
+                assert_no_writer_manifest_answer(&batch, id);
+            }
+        }
+
+        async fn manifest_expiry_wins_at_settlement() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            let intake = Millis(200);
+            let deadline = Millis(5_200);
+            manifest_notification(&mut rig, SpaceFile::Settings.path());
+            for (request, panel) in [(20, "issues"), (21, view.panel.as_str())] {
+                rig.server.get_execution_manifest(
+                    owner,
+                    GetExecutionManifest {
+                        request: RequestId(request),
+                        space: rig.space.0.clone(),
+                        panel: panel.to_owned(),
+                    },
+                    intake,
+                );
+            }
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 30);
+            for id in [20, 21] {
+                assert_no_writer_manifest_answer(&batch, id);
+            }
+            assert_eq!(panel_replies(&rig.server.conns[&owner]), 2);
+            rig.server.settle_held_manifests(Millis(5_199));
+            assert_eq!(rig.server.conns[&owner].held_manifests.len(), 2);
+            assert!(!rig.server.has_pending(Millis(5_199)));
+            hold_writer(&mut rig, owner, 31);
+
+            // A second notification supersedes the first result but doesn't renew the wait.
+            manifest_notification(&mut rig, SpaceFile::Settings.path());
+            for _ in 0..2 {
+                rig.server.apply_layout_outcome(LayoutOutcome::SpaceFile {
+                    space: rig.space.clone(),
+                    file: SpaceFile::Settings,
+                    read: Ok(None),
+                });
+            }
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            rig.server.reconcile_detail_modals();
+            assert!(rig.server.scheduler.selection_ready(&rig.space));
+            rig.server.settle_held_manifests(deadline);
+            let state = &rig.server.conns[&owner];
+            assert!(state.held_manifests.is_empty());
+            assert_eq!(panel_replies(state), 2);
+            writer.batch();
+            rig.server.flush(deadline);
+            let batch = writer.batch();
+            for id in [20, 21] {
+                assert_manifest_refusal(&batch, id, Scheduler::MANIFEST_INPUTS_READING);
+            }
+        }
+
+        async fn add_manifest_test_space(rig: &mut Rig) -> SpaceId {
+            let dir = rig._dir.path().join("other");
+            std::fs::create_dir_all(&dir).unwrap();
+            let space = SpaceId(dir.to_str().unwrap().to_owned());
+            rig.store.write_quiet(
+                &space,
+                "panels/issues/panel.json",
+                br#"{"version":1,"plugin":"focus@1/log"}"#.to_vec(),
+            );
+            let backend = rig.server.driver.backend();
+            backend
+                .spawn(SpawnSpec {
+                    argv: vec!["sh".to_owned()],
+                    cwd: space.0.clone(),
+                    env: BTreeMap::new(),
+                    labels: BTreeMap::new(),
+                    group: None,
+                    cols: 80,
+                    rows: 24,
+                })
+                .await
+                .unwrap();
+            rig.server
+                .terminals
+                .apply_list(&backend.list().await.unwrap());
+            rig.server.add_terminal_spaces(rig.server.clock.now());
+            rig.drain_panels().await;
+            rig.ready();
+            space
+        }
+
+        async fn manifest_backlog_does_not_follow_other_output() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            let other = add_manifest_test_space(&mut rig).await;
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            let now = rig.server.clock.now();
+            rig.server
+                .watch_layout(witness, RequestId(1), other.0.clone(), now);
+            rig.server
+                .layouts
+                .apply_read(&other, crate::core::LayoutRead::Missing, now);
+            rig.server.queue_layouts();
+            rig.server.flush(now);
+            witness_writer.batch();
+
+            manifest_notification(&mut rig, SpaceFile::Settings.path());
+            writer_manifest(&mut rig, owner, 20, "issues");
+            writer_manifest(&mut rig, owner, 21, &view.panel);
+            writer_manifest(&mut rig, owner, 22, "missing");
+            writer_manifest(&mut rig, owner, 23, "../invalid");
+            writer_manifest(&mut rig, witness, 24, "issues");
+            rig.server.handle_event(ConnEvent::Message(
+                witness,
+                ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request: RequestId(25),
+                    space: other.0.clone(),
+                    panel: "issues".to_owned(),
+                }),
+            ));
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 30);
+            for id in [20, 21] {
+                assert_no_writer_manifest_answer(&batch, id);
+            }
+            assert_writer_error(&batch, 22, ErrorCode::UnknownPanel);
+            assert_writer_error(&batch, 23, ErrorCode::InvalidRequest);
+            let witnessed = witness_writer.batch();
+            assert_manifest_refusal(&witnessed, 24, "isn't watching that space");
+            assert_writer_manifest(
+                &witnessed,
+                25,
+                &rig.server
+                    .scheduler
+                    .execution_manifest(&other, "issues")
+                    .unwrap()
+                    .hash,
+            );
+            assert!(rig.server.conns[&witness].held_manifests.is_empty());
+
+            // The two parked asks fill the control lane exactly. The next reply, even
+            // unrelated, applies the existing overflow policy rather than a second cap.
+            assert_eq!(panel_replies(&rig.server.conns[&owner]), 2);
+            rig.server.options.watch_answer_limit = 2;
+            writer_kind(&mut rig, owner, 31, "not a hash");
+            assert!(!rig.server.conns.contains_key(&owner));
+            assert!(matches!(
+                writer.queue.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+
+            let closed = rig.connect();
+            let mut closed_writer = HeldWriter::attach(&mut rig, closed);
+            rig.watch(closed, 1);
+            rig.server.queue_layouts();
+            rig.server.flush(now);
+            closed_writer.batch();
+            writer_manifest(&mut rig, closed, 20, "issues");
+            assert_eq!(panel_replies(&rig.server.conns[&closed]), 1);
+            rig.server.handle_event(ConnEvent::Closed(closed));
+            assert!(!rig.server.conns.contains_key(&closed));
+            assert!(matches!(
+                closed_writer.queue.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+            rig.server.apply_layout_outcome(LayoutOutcome::SpaceFile {
+                space: rig.space.clone(),
+                file: SpaceFile::Settings,
+                read: Ok(None),
+            });
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            rig.server.settle_held_manifests(now);
+            let survivor = manifest_barrier_batch(&mut rig, witness, &mut witness_writer, 32);
+            for id in [20, 21] {
+                assert_no_writer_manifest_answer(&survivor, id);
+            }
+        }
+
+        async fn ordinary_manifest_scope_uses_the_live_space_list() {
+            #[derive(Clone, Copy, Debug)]
+            enum Unlisted {
+                AtIntake,
+                BeforeParking,
+                WhileHeld,
+                AtSend,
+            }
+
+            for unlisted in [
+                Unlisted::AtIntake,
+                Unlisted::BeforeParking,
+                Unlisted::WhileHeld,
+                Unlisted::AtSend,
+            ] {
+                let (mut rig, owner, mut writer, _) = detail_writer_draw().await;
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                let revision = rig
+                    .server
+                    .panels
+                    .get(&rig.space, "issues")
+                    .unwrap()
+                    .0
+                    .revision;
+                hold_writer(&mut rig, owner, 30);
+                if matches!(unlisted, Unlisted::BeforeParking) {
+                    writer_manifest(&mut rig, owner, 20, "issues");
+                }
+                if matches!(unlisted, Unlisted::BeforeParking | Unlisted::AtIntake) {
+                    rig.server.terminals.apply_list(&[]);
+                }
+                manifest_notification(&mut rig, SpaceFile::Settings.path());
+                if !matches!(unlisted, Unlisted::BeforeParking) {
+                    writer_manifest(&mut rig, owner, 20, "issues");
+                }
+                if matches!(unlisted, Unlisted::WhileHeld | Unlisted::AtSend) {
+                    assert_eq!(rig.server.conns[&owner].held_manifests.len(), 1);
+                    if matches!(unlisted, Unlisted::AtSend) {
+                        rig.server.settle().await.unwrap();
+                        finish_writer_reread(&mut rig).await;
+                        assert!(matches!(
+                            rig.server.conns[&owner].panel_out.front(),
+                            Some(PanelOut::BoundManifest(_))
+                        ));
+                    }
+                    rig.server.terminals.apply_list(&[]);
+                } else {
+                    assert!(
+                        rig.server.conns[&owner].held_manifests.is_empty(),
+                        "{unlisted:?}: an unlisted space must not be admitted"
+                    );
+                }
+                assert!(!rig.server.terminals.space_listed(&rig.space));
+                assert_eq!(rig.server.layouts.watched(owner), Some(&rig.space));
+                assert_eq!(
+                    rig.server
+                        .panels
+                        .get(&rig.space, "issues")
+                        .unwrap()
+                        .0
+                        .revision,
+                    revision
+                );
+                match unlisted {
+                    Unlisted::WhileHeld => {
+                        assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+                        rig.server.settle_held_manifests(rig.server.clock.now());
+                        assert!(
+                            rig.server.conns[&owner].held_manifests.is_empty(),
+                            "the space was lost while the read was still held"
+                        );
+                    }
+                    Unlisted::AtSend => {
+                        assert!(rig
+                            .server
+                            .scheduler
+                            .execution_manifest(&rig.space, "issues")
+                            .is_ok());
+                    }
+                    _ => {}
+                }
+                writer.batch();
+                let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+                assert_writer_error(&batch, 20, ErrorCode::UnknownSpace);
+                assert_eq!(
+                    batch
+                        .iter()
+                        .filter(|msg| writer_manifest_answer(msg, 20))
+                        .count(),
+                    1,
+                    "{unlisted:?}"
+                );
+                if rig.server.scheduler.manifest_inputs_reading(&rig.space) {
+                    rig.server.settle().await.unwrap();
+                    finish_writer_reread(&mut rig).await;
+                }
+                let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 32);
+                assert_no_writer_manifest_answer(&batch, 20);
+            }
         }
 
         fn read_plugin(rig: &mut Rig, id: &str, plugin: &str) {
@@ -10081,6 +13154,7 @@ mod tests {
                     revision,
                     vec![LayoutOp::RemovePanel {
                         panel: PanelId::new("linked").unwrap(),
+                        tile: None,
                     }],
                     now,
                 )
@@ -10119,6 +13193,588 @@ mod tests {
             rig.server.flush(now);
             assert_writer_error(&writer.batch(), 12, ErrorCode::InvalidRequest);
             assert_eq!(related_held(&rig, owner), accepted);
+        }
+
+        /// Starts a layout reread, as the daemon's own layout write does when it comes back
+        /// through the watcher, then chooses `source` as request 3: it waits, unanswered.
+        async fn hold_related(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            writer: &mut HeldWriter,
+            source: &SelectRelatedDetail,
+        ) {
+            settle_writer_idle(rig, writer).await;
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: LAYOUT_FILE.to_owned(),
+            });
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            let before = related_held(rig, owner);
+            writer_related(rig, owner, source, 3);
+            rig.server.settle().await.unwrap();
+            assert_eq!(related_held(rig, owner), before);
+            assert_eq!(rig.server.conns[&owner].detail.held.len(), 1);
+            let answers = drain_writer(writer);
+            assert!(
+                answers.iter().all(|message| !answers_related(message, 3)),
+                "{answers:?}"
+            );
+        }
+
+        fn answers_related(message: &DaemonMessage, request: u64) -> bool {
+            match message {
+                DaemonMessage::DetailRowSelected(reply) => reply.request == RequestId(request),
+                DaemonMessage::Error(error) => error.request == Some(RequestId(request)),
+                _ => false,
+            }
+        }
+
+        #[tokio::test]
+        async fn related_link_waits_for_a_layout_reread() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            hold_related(&mut rig, owner, &mut writer, &source).await;
+            // A second link, wrong whatever the layout says, keeps its place behind the first.
+            let mut absent = source.clone();
+            absent.related.index = 1;
+            writer_related(&mut rig, owner, &absent, 4);
+            finish_writer_reread(&mut rig).await;
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Opened);
+            assert_writer_error(&messages, 4, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "8");
+            let detail = &rig.server.conns[&owner].detail;
+            assert_eq!(
+                detail.active.as_ref().unwrap().selection.request,
+                RequestId(3)
+            );
+            assert!(detail.held.is_empty());
+        }
+
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_is_checked_against_what_it_finds() {
+            for case in ["unplaced", "unreadable", "rewatched", "retired", "too long"] {
+                let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                hold_related(&mut rig, owner, &mut writer, &source).await;
+                let before = related_held(&rig, owner);
+                let now = rig.server.clock.now();
+                match case {
+                    "unplaced" => {
+                        let status = rig.server.layouts.status(&rig.space).unwrap();
+                        let panel = PanelId::new("linked").unwrap();
+                        rig.server
+                            .layouts
+                            .mutate(
+                                owner,
+                                &rig.space,
+                                9,
+                                status.layout_revision,
+                                vec![LayoutOp::RemovePanel { panel, tile: None }],
+                                now,
+                            )
+                            .unwrap();
+                        finish_writer_reread(&mut rig).await;
+                    }
+                    "unreadable" => {
+                        let failed = crate::core::LayoutRead::Failed("transient".to_owned());
+                        rig.server.layouts.apply_read(&rig.space, failed, now);
+                    }
+                    "rewatched" => rig.watch(owner, 9),
+                    "retired" => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::RetireDetailModal(RetireDetailModal {
+                            space: rig.space.0.clone(),
+                            activation: RequestId(3),
+                        }),
+                    )),
+                    _ => {
+                        let state = rig.server.conns.get_mut(&owner).unwrap();
+                        state.detail.held[0].deadline = now;
+                    }
+                }
+                rig.server.settle().await.unwrap();
+                let messages = drain_writer(&mut writer);
+                assert_writer_error(&messages, 3, ErrorCode::InvalidRequest);
+                assert_eq!(related_held(&rig, owner), before, "{case}");
+                let detail = &rig.server.conns[&owner].detail;
+                assert!(detail.held.is_empty(), "{case}");
+                assert!(detail.active.is_none(), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_gives_way_to_a_newer_gesture() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            hold_related(&mut rig, owner, &mut writer, &source).await;
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::SetSelection(SetSelection {
+                    request: RequestId(4),
+                    space: rig.space.0.clone(),
+                    key: "selected_issue".to_owned(),
+                    value: combine_protocol::SelectionJson::new(issue_row(9)["ref"].to_string())
+                        .unwrap(),
+                    reason: combine_protocol::SelectionReason::Gesture,
+                    expected: None,
+                    chosen_in: None,
+                }),
+            ));
+            finish_writer_reread(&mut rig).await;
+            assert_writer_error(&drain_writer(&mut writer), 3, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "9");
+        }
+
+        /// #289: a held related link keeps the tab named at the click, and is held to the layout
+        /// the reread finds.
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_keeps_the_layout_tab_it_named() {
+            let main = || TileId::new("main").unwrap();
+            let other = || TileId::new("t-1").unwrap();
+            for (case, from, to, expected) in [
+                ("moved in", other(), main(), DetailOutcome::Pinned),
+                ("moved out", main(), other(), DetailOutcome::Opened),
+            ] {
+                let (mut rig, owner, mut writer, mut source) = related_writer_draw().await;
+                // A follower of the linked issue: the plugin's detail panel, declared as one.
+                rig.trust.install(Scope::Host, &[
+                    ("plugin.json", r#"{"version":1,"name":"github","release":"2.0.0",
+                        "detail_panels":[{"source":"list","targets":["issue-detail"]}],"panels":{
+                        "list":{"title":"Issues","kind":"combine@1/issue-list","loader":"l.js"},
+                        "issue-detail":{"title":"Issue detail","kind":"combine@1/issue-detail","loader":"l.js"}}}"#),
+                    ("l.js", "export default () => [];"),
+                ]);
+                rig.server.reread_host_trust();
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                let panel = PanelId::new("inspector").unwrap();
+                let change = |rig: &mut Rig, request: u64, ops: Vec<LayoutOp>| {
+                    let now = rig.server.clock.now();
+                    let revision = rig
+                        .server
+                        .layouts
+                        .status(&rig.space)
+                        .unwrap()
+                        .layout_revision;
+                    rig.server
+                        .layouts
+                        .mutate(owner, &rig.space, request, revision, ops, now)
+                        .unwrap();
+                };
+                change(
+                    &mut rig,
+                    8,
+                    vec![
+                        LayoutOp::AddTab {
+                            new_tab: crate::model::LayoutTabId::new("lt-1").unwrap(),
+                            new_tile: other(),
+                        },
+                        LayoutOp::AddPanel {
+                            panel: panel.clone(),
+                            tile: Some(from.clone()),
+                            activate: true,
+                        },
+                    ],
+                );
+                rig.server.queue_layouts();
+                rig.store
+                    .write_outside(&rig.space, "panels/inspector/panel.json", b"{}".to_vec());
+                let listing = rig.store.list_dir(&rig.space, PANELS_DIR, 100).await;
+                rig.server.apply_lane_outcome(LaneOutcome::Listed {
+                    space: rig.space.clone(),
+                    listing,
+                });
+                read_plugin(&mut rig, "inspector", "github@2/issue-detail");
+                source.layout_tab = Some("main".to_owned());
+                hold_related(&mut rig, owner, &mut writer, &source).await;
+                change(
+                    &mut rig,
+                    9,
+                    vec![LayoutOp::MovePanel {
+                        panel,
+                        from: Some(from),
+                        to_tile: to,
+                        index: 0,
+                    }],
+                );
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                assert_eq!(writer_receipt(&messages, 3).0, expected, "{case}");
+                let opened = expected == DetailOutcome::Opened;
+                assert_eq!(!openings(&messages).is_empty(), opened, "{case}");
+            }
+        }
+
+        /// Starts a layout reread and clicks the first row as request 3: the row is selected at
+        /// once, and the answer that would open its detail waits.
+        async fn click_during_reread(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            writer: &mut HeldWriter,
+            result: u64,
+        ) {
+            settle_writer_idle(rig, writer).await;
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: LAYOUT_FILE.to_owned(),
+            });
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            writer_row(rig, owner, 3, result, 0);
+            rig.server.settle().await.unwrap();
+            assert_eq!(related_held(rig, owner).state["selected_issue"]["id"], "7");
+            let answers = drain_writer(writer);
+            assert!(
+                answers.iter().all(|message| !answers_related(message, 3)),
+                "{answers:?}"
+            );
+        }
+
+        /// The activations whose detail the messages open.
+        fn openings(messages: &[DaemonMessage]) -> Vec<RequestId> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    DaemonMessage::DetailModalState(state) if !state.views.is_empty() => {
+                        Some(state.activation)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn row_detail_waits_for_a_layout_reread() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            // Nothing else waits with it.
+            writer_pull(&mut rig, owner, 4, "issues", result);
+            rig.server.settle().await.unwrap();
+            assert!(drain_writer(&mut writer).iter().any(|message| matches!(
+                message, DaemonMessage::PanelResult(reply) if reply.request == RequestId(4)
+            )));
+            finish_writer_reread(&mut rig).await;
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Opened);
+            assert_eq!(openings(&messages), [RequestId(3)]);
+            assert!(rig.server.conns[&owner].detail.held.is_empty());
+        }
+
+        /// The tab named at the click is held to the layout the reread finds.
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_finds_the_detail_panel_in_the_named_tab_or_out_of_it()
+        {
+            let main = || TileId::new("main").unwrap();
+            let other = || TileId::new("t-1").unwrap();
+            for (case, from, to, expected) in [
+                ("moved in", other(), main(), DetailOutcome::Pinned),
+                ("moved out", main(), other(), DetailOutcome::Opened),
+            ] {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                install_inspector(&mut rig);
+                let panel = PanelId::new("inspector").unwrap();
+                let change = |rig: &mut Rig, request: u64, ops: Vec<LayoutOp>| {
+                    let now = rig.server.clock.now();
+                    let revision = rig
+                        .server
+                        .layouts
+                        .status(&rig.space)
+                        .unwrap()
+                        .layout_revision;
+                    rig.server
+                        .layouts
+                        .mutate(owner, &rig.space, request, revision, ops, now)
+                        .unwrap();
+                };
+                change(
+                    &mut rig,
+                    8,
+                    vec![
+                        LayoutOp::AddTab {
+                            new_tab: crate::model::LayoutTabId::new("lt-1").unwrap(),
+                            new_tile: other(),
+                        },
+                        LayoutOp::AddPanel {
+                            panel: panel.clone(),
+                            tile: Some(from.clone()),
+                            activate: true,
+                        },
+                    ],
+                );
+                rig.server.queue_layouts();
+                rig.store
+                    .write_outside(&rig.space, "panels/inspector/panel.json", b"{}".to_vec());
+                let listing = rig.store.list_dir(&rig.space, PANELS_DIR, 100).await;
+                rig.server.apply_lane_outcome(LaneOutcome::Listed {
+                    space: rig.space.clone(),
+                    listing,
+                });
+                read_plugin(&mut rig, "inspector", "inspect@1/detail");
+                settle_writer_idle(&mut rig, &mut writer).await;
+                rig.server.file_changed(FileChange {
+                    space: rig.space.clone(),
+                    path: LAYOUT_FILE.to_owned(),
+                });
+                assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+                let value = issue_row(7)["ref"].to_string();
+                let mut click = SelectDetailRow::new(
+                    RequestId(3),
+                    rig.space.0.clone(),
+                    "selected_issue".to_owned(),
+                    combine_protocol::SelectionJson::new(value).unwrap(),
+                    "issues".to_owned(),
+                    result,
+                    result,
+                    0,
+                    None,
+                );
+                click.layout_tab = Some("main".to_owned());
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::SelectDetailRow(click),
+                ));
+                rig.server.settle().await.unwrap();
+                assert_eq!(rig.server.conns[&owner].detail.held.len(), 1, "{case}");
+                // Left undrained, the writer stays busy and the zero schedule never settles.
+                drain_writer(&mut writer);
+                change(
+                    &mut rig,
+                    9,
+                    vec![LayoutOp::MovePanel {
+                        panel,
+                        from: Some(from),
+                        to_tile: to,
+                        index: 0,
+                    }],
+                );
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                assert_eq!(writer_receipt(&messages, 3).0, expected, "{case}");
+                let opened = expected == DetailOutcome::Opened;
+                assert_eq!(!openings(&messages).is_empty(), opened, "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_is_checked_against_what_it_finds() {
+            for (case, expected) in [
+                ("unplaced", DetailOutcome::StaleSource),
+                ("unreadable", DetailOutcome::NotReady),
+                ("rewatched", DetailOutcome::Superseded),
+                ("unwatched", DetailOutcome::Superseded),
+                ("retired", DetailOutcome::Superseded),
+                ("too long", DetailOutcome::NotReady),
+            ] {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                click_during_reread(&mut rig, owner, &mut writer, result).await;
+                let now = rig.server.clock.now();
+                match case {
+                    "unplaced" => {
+                        let status = rig.server.layouts.status(&rig.space).unwrap();
+                        let panel = PanelId::new("issues").unwrap();
+                        rig.server
+                            .layouts
+                            .mutate(
+                                owner,
+                                &rig.space,
+                                9,
+                                status.layout_revision,
+                                vec![LayoutOp::RemovePanel { panel, tile: None }],
+                                now,
+                            )
+                            .unwrap();
+                        finish_writer_reread(&mut rig).await;
+                    }
+                    "unreadable" => {
+                        let failed = crate::core::LayoutRead::Failed("transient".to_owned());
+                        rig.server.layouts.apply_read(&rig.space, failed, now);
+                    }
+                    "rewatched" => rig.watch(owner, 9),
+                    "unwatched" => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::UnwatchLayout(combine_protocol::UnwatchLayout {}),
+                    )),
+                    "retired" => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::RetireDetailModal(RetireDetailModal {
+                            space: rig.space.0.clone(),
+                            activation: RequestId(3),
+                        }),
+                    )),
+                    _ => {
+                        let state = rig.server.conns.get_mut(&owner).unwrap();
+                        state.detail.held[0].deadline = now;
+                    }
+                }
+                rig.server.settle().await.unwrap();
+                let messages = drain_writer(&mut writer);
+                let (outcome, value) = writer_receipt(&messages, 3);
+                assert_eq!(outcome, expected, "{case}");
+                assert_eq!(serde_json::from_str::<Value>(value).unwrap()["id"], "7");
+                assert!(openings(&messages).is_empty(), "{case}");
+                let detail = &rig.server.conns[&owner].detail;
+                assert!(detail.held.is_empty(), "{case}");
+                assert!(detail.active.is_none(), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_gives_way_to_a_newer_row() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            writer_row(&mut rig, owner, 4, result, 1);
+            rig.server.settle().await.unwrap();
+            // The older row is answered at once: the app sends one selection at a time.
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+            assert!(!messages.iter().any(|message| answers_related(message, 4)));
+            finish_writer_reread(&mut rig).await;
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 4).0, DetailOutcome::Opened);
+            assert_eq!(openings(&messages), [RequestId(4)]);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "8");
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_is_answered_before_a_later_selection() {
+            use combine_protocol::SelectionReason;
+            for (reason, held) in [
+                (SelectionReason::Gesture, "9"),
+                (SelectionReason::Cleared, ""),
+            ] {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                click_during_reread(&mut rig, owner, &mut writer, result).await;
+                let json = |value: String| combine_protocol::SelectionJson::new(value).unwrap();
+                let cleared = reason == SelectionReason::Cleared;
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::SetSelection(SetSelection {
+                        request: RequestId(4),
+                        space: rig.space.0.clone(),
+                        key: "selected_issue".to_owned(),
+                        value: json(if cleared {
+                            "null".to_owned()
+                        } else {
+                            issue_row(9)["ref"].to_string()
+                        }),
+                        reason,
+                        expected: cleared.then(|| json(issue_row(7)["ref"].to_string())),
+                        chosen_in: None,
+                    }),
+                ));
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+                let place = |found: &dyn Fn(&DaemonMessage) -> bool| {
+                    messages.iter().position(found).expect("answered")
+                };
+                assert!(
+                    place(&|message| answers_related(message, 3))
+                        < place(&|message| matches!(
+                            message, DaemonMessage::SelectionSet(reply) if reply.request == RequestId(4)
+                        ))
+                );
+                assert!(openings(&messages).is_empty());
+                let state = related_held(&rig, owner).state;
+                let id = state
+                    .get("selected_issue")
+                    .map_or("", |value| value["id"].as_str().unwrap());
+                assert_eq!(id, held);
+            }
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_ends_with_an_automatic_clear() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            let kind = json!({
+                "version":1, "title":"Title setter", "record":"combine/issue@1", "view":{},
+                "selection":{"sets":"selected_issue","value":"/title","schema":{"type":"string"}}
+            })
+            .to_string();
+            rig.trust.install(Scope::Host, &[
+                ("plugin.json", r#"{"version":1,"name":"titles","release":"1.0.0","kinds":["setter"],"panels":{
+                    "list":{"title":"Titles","kind":"titles@1/setter","loader":"l.js"}}}"#),
+                ("kinds/setter.json", &kind),
+                ("l.js", "export default () => [];"),
+            ]);
+            rig.server.reread_host_trust();
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            // A setter with another schema comes and goes during the wait. It clears the
+            // selection, and leaves the clicked row as provable as it was.
+            read_plugin(&mut rig, "other-setter", "titles@1/list");
+            assert!(related_held(&rig, owner).state.is_empty());
+            rig.server.settle().await.unwrap();
+            let mut messages = drain_writer(&mut writer);
+            rig.store
+                .remove_outside(&rig.space, "panels/other-setter/panel.json");
+            rig.read("other-setter", PanelRead::Missing);
+            finish_writer_reread(&mut rig).await;
+            assert!(rig
+                .server
+                .selections
+                .agrees_on_starter_ref(&rig.space, crate::core::RefKey::Issue));
+            messages.extend(drain_writer(&mut writer));
+            assert!(openings(&messages).is_empty(), "{messages:?}");
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+            let place = |found: &dyn Fn(&DaemonMessage) -> bool| {
+                messages.iter().position(found).expect("sent")
+            };
+            assert!(
+                place(&|message| answers_related(message, 3))
+                    < place(&|message| matches!(message, DaemonMessage::SelectionCleared(_)))
+            );
+        }
+
+        #[tokio::test]
+        async fn details_held_by_a_reread_are_answered_before_the_connection_turns_mcp() {
+            for linked in [false, true] {
+                let (mut rig, owner, mut writer) = if linked {
+                    let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                    hold_related(&mut rig, owner, &mut writer, &source).await;
+                    (rig, owner, writer)
+                } else {
+                    let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                    click_during_reread(&mut rig, owner, &mut writer, result).await;
+                    (rig, owner, writer)
+                };
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::McpOpen(McpOpen {
+                        request: RequestId(4),
+                        caller: combine_protocol::McpCaller {
+                            terminal_id: None,
+                            terminal_socket: None,
+                            cwd: Some(rig.space.0.clone()),
+                            agent_socket: None,
+                            agent_program: None,
+                        },
+                    }),
+                ));
+                assert!(rig.server.conns[&owner].mcp.is_some());
+                assert!(rig.server.conns[&owner].detail.held.is_empty());
+                finish_writer_reread(&mut rig).await;
+                let messages = drain_writer(&mut writer);
+                let place = |found: &dyn Fn(&DaemonMessage) -> bool| {
+                    messages.iter().position(found).expect("answered")
+                };
+                assert!(
+                    place(&|message| answers_related(message, 3))
+                        < place(&|message| matches!(message, DaemonMessage::McpOpened(_)))
+                );
+                if linked {
+                    assert_writer_error(&messages, 3, ErrorCode::InvalidRequest);
+                } else {
+                    assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+                }
+                assert!(openings(&messages).is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn row_detail_held_by_a_reread_ends_with_its_connection() {
+            let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+            click_during_reread(&mut rig, owner, &mut writer, result).await;
+            rig.server.handle_event(ConnEvent::Closed(owner));
+            assert!(!rig.server.conns.contains_key(&owner));
+            finish_writer_reread(&mut rig).await;
+            assert!(openings(&drain_writer(&mut writer)).is_empty());
         }
 
         #[tokio::test]
@@ -10223,11 +13879,9 @@ mod tests {
             }
         }
 
-        #[tokio::test]
-        async fn detail_writer_placed_membership_distinguishes_pending_retained_and_excluded() {
-            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
-            let witness = rig.connect();
-            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+        /// Installs `inspect@1`, whose detail panel follows `selected_issue`, and the contract
+        /// kind it reads. Returns the contract.
+        fn install_inspector(rig: &mut Rig) -> String {
             let setter = json!({
                 "version":1, "title":"Issues", "record":"combine/issue@1", "view":{},
                 "selection":{"sets":"selected_issue","value":"/ref","schema":
@@ -10254,6 +13908,15 @@ mod tests {
             rig.server.reread_host_trust();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+            contract
+        }
+
+        #[tokio::test]
+        async fn detail_writer_placed_membership_distinguishes_pending_retained_and_excluded() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            let contract = install_inspector(&mut rig);
             let id = PanelId::new("inspector").unwrap();
             rig.server
                 .layouts
@@ -10531,7 +14194,7 @@ mod tests {
             assert!(rig
                 .server
                 .scheduler
-                .detail_views(&rig.space, owner, std::slice::from_ref(handle))
+                .detail_views(&rig.space, owner, std::slice::from_ref(handle), None)
                 .is_none());
             assert!(rig
                 .server
@@ -10739,10 +14402,7 @@ mod tests {
                 if ask.owner.0 == RequestId(3) && !ask.grants.is_empty()));
             // Keep a second admitted grant for the recheck with an already-committed successor.
             let queued_grant = state.detail.kinds.pop_back().unwrap();
-            assert!(matches!(
-                state.panel_out[0],
-                PanelOut::DetailManifest { .. }
-            ));
+            assert!(matches!(state.panel_out[0], PanelOut::BoundManifest(_)));
             assert_eq!(
                 state.result_out.front().unwrap().private,
                 Some((RequestId(3), state.detail.epoch))
@@ -11911,6 +15571,7 @@ mod tests {
                     request: RequestId(request),
                     space: space.clone(),
                     panel: "issues".to_owned(),
+                    from: None,
                 })
             };
             let position = |batch: &[DaemonMessage], request| {
@@ -12034,6 +15695,7 @@ mod tests {
                     request: RequestId(request),
                     space: space.clone(),
                     panel: "issues".to_owned(),
+                    from: None,
                 })
             };
             rig.server.handle_event(ConnEvent::Message(owner, get(23)));
@@ -12655,10 +16317,7 @@ mod tests {
                 writer_row(&mut rig, owner, 5, source, 0);
                 let state = &rig.server.conns[&owner];
                 assert!(state.detail.proposal.is_some());
-                assert!(matches!(
-                    state.panel_out[0],
-                    PanelOut::DetailManifest { .. }
-                ));
+                assert!(matches!(state.panel_out[0], PanelOut::BoundManifest(_)));
                 assert_eq!(
                     state.result_out.front().unwrap().private,
                     Some((RequestId(3), state.detail.epoch))
@@ -12695,9 +16354,14 @@ mod tests {
                 rig.server.flush(rig.server.clock.now());
                 let batch = writer.batch();
                 assert_eq!(writer_receipt(&batch, 5).0, DetailOutcome::NotReady);
-                assert_writer_error(&batch, 6, ErrorCode::InvalidRequest);
+                for id in [6, 11] {
+                    if layout {
+                        assert_writer_error(&batch, id, ErrorCode::InvalidRequest);
+                    } else {
+                        assert_no_writer_manifest_answer(&batch, id);
+                    }
+                }
                 assert_writer_error(&batch, 10, ErrorCode::InvalidRequest);
-                assert_writer_error(&batch, 11, ErrorCode::InvalidRequest);
                 assert_writer_error(&batch, 12, ErrorCode::InvalidRequest);
                 assert!(batch
                     .iter()
@@ -12753,12 +16417,23 @@ mod tests {
                     .iter()
                     .any(|message| matches!(message, DaemonMessage::Kind(kind)
                     if kind.request == RequestId(8) && kind.hash == *hash)));
+                if !layout {
+                    for id in [6, 11] {
+                        assert_writer_manifest(&batch, id, manifest_hash);
+                    }
+                }
+                assert_eq!(
+                    batch
+                        .iter()
+                        .filter(|message| matches!(message, DaemonMessage::ExecutionManifest(_)))
+                        .count(),
+                    if layout { 0 } else { 2 }
+                );
                 assert!(batch.iter().all(|message| !matches!(
                     message,
                     DaemonMessage::DetailModalState(_)
                         | DaemonMessage::PanelApproved(_)
                         | DaemonMessage::DetailRowSelected(_)
-                        | DaemonMessage::ExecutionManifest(_)
                         | DaemonMessage::PanelRefreshRequested(_)
                 )));
 
@@ -12799,6 +16474,41 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_second_listing_waits_for_the_first() {
+            let mut rig = Rig::new().await;
+            let conn = rig.connect();
+            rig.watch(conn, 1);
+            let ask = |rig: &mut Rig, request| {
+                let before = rig.server.conns[&conn].panel_out.len();
+                let list = combine_protocol::ListFiles {
+                    request: RequestId(request),
+                    space: rig.space.0.clone(),
+                };
+                rig.server
+                    .handle_event(ConnEvent::Message(conn, ClientMessage::ListFiles(list)));
+                rig.server.conns[&conn].panel_out.len() - before
+            };
+            assert_eq!(ask(&mut rig, 2), 0);
+            assert_eq!(rig.server.client_replies_held(conn), 1);
+            // The first runs until the loop takes its answer.
+            assert_eq!(ask(&mut rig, 3), 1);
+            assert!(matches!(
+                rig.server.conns[&conn].panel_out.back(),
+                Some(PanelOut::Error(error))
+                    if error.request == Some(RequestId(3))
+                        && error.message == "the project's files are still being listed"
+            ));
+            let done = rig.server.listings.next().await.unwrap();
+            rig.server.files_listed(done);
+            assert_eq!(rig.server.conns[&conn].panel_out.len(), 2);
+            assert_eq!(ask(&mut rig, 4), 0);
+            // An answer whose connection left goes nowhere.
+            rig.server.remove(conn);
+            let done = rig.server.listings.next().await.unwrap();
+            rig.server.files_listed(done);
+        }
+
+        #[tokio::test]
         async fn detail_writer_recreated_source_cannot_inherit_its_pending_admission() {
             let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
             let view = published_private_view(&mut rig, owner, &mut writer, source);
@@ -12826,7 +16536,7 @@ mod tests {
             ));
             assert!(matches!(
                 rig.server.conns[&owner].panel_out[0],
-                PanelOut::DetailManifest { .. }
+                PanelOut::BoundManifest(_)
             ));
             writer_row(&mut rig, owner, 5, source, 0);
             let DetailAnchor::Row {
@@ -13073,9 +16783,13 @@ mod tests {
                 self.trust.on_change(wake);
             }
 
-            fn record(
+            fn write_page(&self, write: crate::ports::PageWrite) -> Result<(), TrustWriteError> {
+                self.trust.write_page(write)
+            }
+
+            fn record_all(
                 &self,
-                approval: crate::model::ManifestApproval,
+                approvals: Vec<crate::model::ManifestApproval>,
             ) -> Result<(), TrustWriteError> {
                 if let Some((entered, release)) = self.gate.lock().unwrap().take() {
                     let _ = entered.send(());
@@ -13083,7 +16797,7 @@ mod tests {
                         .recv_timeout(Duration::from_secs(2))
                         .expect("the test releases the entered write");
                 }
-                self.trust.record(approval)
+                self.trust.record_all(approvals)
             }
 
             fn record_value(
@@ -13091,6 +16805,13 @@ mod tests {
                 approval: crate::model::ValueApproval,
             ) -> Result<(), TrustWriteError> {
                 self.trust.record_value(approval)
+            }
+
+            fn forget_value(
+                &self,
+                approval: &crate::model::ValueApproval,
+            ) -> Result<(), TrustWriteError> {
+                self.trust.forget_value(approval)
             }
         }
 
@@ -14036,6 +17757,26 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_new_panel_drops_the_hidden_thread_under_its_id() {
+            for route in [CreateRoute::Mcp, CreateRoute::Picker] {
+                let mut rig = Rig::new().await;
+                let conn = rig.connect();
+                rig.watch(conn, 1);
+                rig.ready();
+                // The daemon's next panel takes one of these IDs.
+                let next = rig.server.driver.core().high_water();
+                let left: Vec<String> = (next..next + 8).map(|n| format!("panel-{n}")).collect();
+                for panel in &left {
+                    rig.server.test_hide_thread(&rig.space, panel);
+                }
+                let id = rig.create(route, conn, "focus@1/log").unwrap();
+                assert!(left.contains(&id), "{route:?}: {id} isn't in {left:?}");
+                rig.server.pump_threads();
+                assert!(!rig.server.test_has_thread(&rig.space, &id), "{route:?}");
+            }
+        }
+
+        #[tokio::test]
         async fn both_create_guards_use_first_ready_and_the_winning_lock_not_empty_facts() {
             for route in [CreateRoute::Mcp, CreateRoute::Picker] {
                 let mut rig = Rig::new().await;
@@ -14066,6 +17807,8 @@ mod tests {
                             placement: None,
                             content: "# Static".to_owned(),
                         },
+                        false,
+                        None,
                         reply,
                     );
                     assert!(matches!(answer, PanelAnswer::View(_, Ok(_))));
@@ -14150,6 +17893,8 @@ mod tests {
                         placement: None,
                         content: String::new(),
                     },
+                    false,
+                    None,
                     reply,
                 );
                 let PanelAnswer::View(_, Err(error)) = answer else {
@@ -14470,6 +18215,44 @@ mod tests {
             }
         }
 
+        // #289: the placement requirement outlives the park.
+        #[tokio::test]
+        async fn a_parked_agents_create_still_needs_a_placement() {
+            let mut rig = Rig::new().await;
+            rig.ready();
+            let space = SpaceId("/elsewhere".to_owned());
+            let (reply, mut answer) = oneshot::channel();
+            rig.server.panel_call(PanelCall::Create {
+                space: space.clone(),
+                create: PanelCreate {
+                    id: Some("quiet".to_owned()),
+                    lifetime: Lifetime::Persistent,
+                    body: PanelBody::Static(Renderer::Markdown),
+                    title: None,
+                    idempotency_key: None,
+                    created_by: None,
+                    placement: None,
+                    content: "x".to_owned(),
+                },
+                needs_placement: true,
+                creator: None,
+                reply,
+            });
+            assert!(rig.server.parked_create.is_some());
+            rig.drain_panels().await;
+            let answer = answer.try_recv().unwrap();
+            assert!(
+                matches!(
+                    answer,
+                    Err(PanelApiError::InvalidField {
+                        field: "placement",
+                        ..
+                    })
+                ),
+                "{answer:?}"
+            );
+        }
+
         #[tokio::test]
         async fn scratch_shadow_release_expiry_and_noop_inputs_do_not_clear_a_persistent_setter() {
             use crate::ports::{ScratchDir, ScratchListing};
@@ -14540,6 +18323,8 @@ mod tests {
                     placement: None,
                     content: "# Temporary".to_owned(),
                 },
+                needs_placement: false,
+                creator: None,
                 reply,
             });
             rig.drain_panels().await;
@@ -14652,6 +18437,8 @@ mod tests {
                             terminal_id: None,
                             terminal_socket: None,
                             cwd: Some(rig.space.0.clone()),
+                            agent_socket: None,
+                            agent_program: None,
                         },
                     }),
                 ));
@@ -14802,6 +18589,8 @@ mod tests {
                 PanelReadWorld {
                     panels: &rig.server.panels,
                     scheduler: &rig.server.scheduler,
+                    settings: None,
+                    pages: &WebPages::default(),
                     now,
                 },
                 &mut BTreeMap::new(),
@@ -15449,6 +19238,7 @@ mod tests {
                                         .unwrap(),
                                     reason: combine_protocol::SelectionReason::Gesture,
                                     expected: None,
+                                    chosen_in: None,
                                 }),
                                 rig.server.clock.now(),
                             );
@@ -15464,6 +19254,8 @@ mod tests {
                                     terminal_id: None,
                                     terminal_socket: None,
                                     cwd: Some(rig.space.0.clone()),
+                                    agent_socket: None,
+                                    agent_program: None,
                                 },
                             }),
                         ));
@@ -15821,10 +19613,18 @@ mod tests {
                 let members = panels.plugin_panels(&space);
                 let called = Cell::new(0);
                 let error = panels
-                    .create_guarded(&space, create, Millis(1), 1, &mut ids, |_| {
-                        called.set(called.get() + 1);
-                        Err(conflict())
-                    })
+                    .create_guarded(
+                        &space,
+                        create,
+                        Millis(1),
+                        1,
+                        &mut ids,
+                        || Ok(()),
+                        |_| {
+                            called.set(called.get() + 1);
+                            Err(conflict())
+                        },
+                    )
                     .unwrap_err();
                 match case {
                     "invalid_id" => assert!(matches!(error, PanelApiError::InvalidId { .. })),
@@ -15864,7 +19664,15 @@ mod tests {
         fn prospective_guard_does_not_revalidate_live_idempotent_creates() {
             let (mut panels, space, mut ids) = fixture();
             let made = panels
-                .create_guarded(&space, candidate(), Millis(1), 1, &mut ids, |_| Ok(()))
+                .create_guarded(
+                    &space,
+                    candidate(),
+                    Millis(1),
+                    1,
+                    &mut ids,
+                    || Ok(()),
+                    |_| Ok(()),
+                )
                 .unwrap();
             assert!(made.created);
             let original = made.view;
@@ -15904,9 +19712,15 @@ mod tests {
                 });
                 retry.placement = Some("other".to_owned());
                 let retried = panels
-                    .create_guarded(&space, retry, Millis(4), 4, &mut ids, |_| {
-                        panic!("a pending or failed live retry must not call the guard")
-                    })
+                    .create_guarded(
+                        &space,
+                        retry,
+                        Millis(4),
+                        4,
+                        &mut ids,
+                        || Ok(()),
+                        |_| panic!("a pending or failed live retry must not call the guard"),
+                    )
                     .unwrap();
                 assert!(!retried.created);
                 assert_eq!(retried.view.id, original.id);
@@ -15935,11 +19749,18 @@ mod tests {
             panels.take_events_and_notes();
             let before = panels.list(&space).unwrap();
             let called = Cell::new(false);
-            let result =
-                panels.create_guarded(&space, candidate(), Millis(5_005), 5_005, &mut ids, |_| {
+            let result = panels.create_guarded(
+                &space,
+                candidate(),
+                Millis(5_005),
+                5_005,
+                &mut ids,
+                || Ok(()),
+                |_| {
                     called.set(true);
                     Err(conflict())
-                });
+                },
+            );
             assert_eq!(result.unwrap_err(), conflict());
             assert!(
                 called.get(),

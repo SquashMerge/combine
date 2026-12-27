@@ -25,6 +25,7 @@ import {
   type TimerName,
 } from './attachmentMachine';
 import type { FocusRequest } from './focusRequest';
+import { terminalImageMemory, type ImageLease, type TerminalImageMemory } from './terminalImageMemory';
 
 const focusEpochs = new WeakMap<Document, number>();
 
@@ -44,6 +45,8 @@ export interface TerminalControllerOptions {
   look?: TerminalLook;
   /** Re-encodes an image that isn't PNG or JPEG as PNG; rejects when it can't. */
   convertImage?: (image: Blob) => Promise<Blob>;
+  /** Where inline images outlive an xterm instance; defaults to the app's own. */
+  imageMemory?: TerminalImageMemory;
 }
 
 /** The byte Ctrl+V sends when it pastes no image. */
@@ -121,6 +124,10 @@ export class TerminalController {
   private stream: TerminalStream | null = null;
   private host: HTMLElement | null = null;
   private adapter: XtermAdapter | null = null;
+  /** The live instance's use of the terminal's remembered images. */
+  private images: ImageLease | null = null;
+  /** The backend instance the last connection named; null when it named none. */
+  private served: string | null = null;
   private instanceToken = 0;
   private requestSeq = 0;
   private pendingSeq: number | null = null;
@@ -223,6 +230,9 @@ export class TerminalController {
    * The same choice takes input (#311) for the same attach, at its first `ownership`, if another
    * viewer has it then, while the request still stands or took the focus. A live instance's choice
    * takes input only once it has taken the focus.
+   *
+   * A request that takes no input (#289) waits to learn who owns the terminal (see
+   * `focusIfOwned`), and ends the earlier choice this panel holds.
    */
   requestFocus(request: FocusRequest): void {
     if (this.focusRequest !== request) this.focusRequest?.cancel();
@@ -234,6 +244,17 @@ export class TerminalController {
       return;
     }
     this.focusRequest = request;
+    if (!request.takesInput) {
+      this.dropSelection();
+      if (phase === 'ended') {
+        this.abandonFocusRequest();
+        return;
+      }
+      const attached = phase === 'attaching' || phase === 'live' || phase === 'resuming';
+      this.focusAttach = attached ? this.attaches : this.attaches + 1;
+      this.focusIfOwned();
+      return;
+    }
     if (this.adapter !== null) {
       this.dropSelection();
       if (this.takeRequestedFocus()) this.selectInput(request);
@@ -345,6 +366,10 @@ export class TerminalController {
       for (let next = this.inputs.shift(); next !== undefined; next = this.inputs.shift()) {
         if (next.kind === 'event' && !this.answersOutstandingRequest(next.event)) continue;
         if (next.kind === 'event' && next.event.type === 'ownership') this.checkSelection();
+        if (next.kind === 'event' && next.event.type === 'connection' && next.event.connected) {
+          this.served = next.event.instance;
+          if (this.served !== null) this.imageMemory().serves(this.options.hostId, this.served);
+        }
         for (const effect of this.machine.handle(next)) this.run(effect);
         this.refresh();
         this.keepFocusRequest(next);
@@ -432,6 +457,7 @@ export class TerminalController {
         this.cancelRefocus();
         this.adapter?.dispose();
         this.adapter = null;
+        this.swapImages(null);
         return;
       case 'write': {
         const token = this.instanceToken;
@@ -496,11 +522,41 @@ export class TerminalController {
       if (token !== this.instanceToken || this.stopped || this.host === null) return;
       const hadFocus = this.adapter?.hasFocus() ?? false;
       this.adapter?.dispose();
-      this.adapter = this.options.createAdapter(this.host, size, this.callbacks(token), this.look);
+      this.swapImages(this.openImages());
+      this.adapter = this.options.createAdapter(
+        this.host,
+        size,
+        this.callbacks(token),
+        this.look,
+        this.images?.images,
+      );
       if (hadFocus && !this.focusBlocked() && epoch === focusEpochs.get(document)) this.refocus(token, epoch);
-      this.takeRequestedFocus();
+      if (this.focusRequest?.takesInput === false) this.focusIfOwned();
+      else this.takeRequestedFocus();
       this.dispatch({ kind: 'applied', cursor });
     });
+  }
+
+  private imageMemory(): TerminalImageMemory {
+    return this.options.imageMemory ?? terminalImageMemory;
+  }
+
+  /**
+   * The terminal's remembered images. A terminal ID means nothing without its backend instance, so
+   * with none named there are none, and the xterm instance keeps its own.
+   */
+  private openImages(): ImageLease | null {
+    const instance = this.options.backendInstance ?? this.served;
+    if (instance === null) return null;
+    return this.imageMemory().open(this.options.hostId, instance, this.options.termId);
+  }
+
+  /** The next lease is open before the last one closes, so a replaced instance's images stay. */
+  private swapImages(next: ImageLease | null): void {
+    const last = this.images;
+    this.images = next;
+    const kind = this.view.status?.kind;
+    last?.close(kind === 'exited' || kind === 'gone');
   }
 
   /**
@@ -552,6 +608,17 @@ export class TerminalController {
     return false;
   }
 
+  /**
+   * For a request that takes no input: the instance takes the focus once this viewer owns the
+   * terminal, and the request ends when another viewer does. DOM focus on another viewer's
+   * terminal would take it. With no owner yet it waits, for the focused tile's conditional claim.
+   */
+  private focusIfOwned(): void {
+    if (this.focusRequest === null || this.focusRequest.takesInput) return;
+    if (this.view.ownership === 'other') this.abandonFocusRequest();
+    else if (this.view.ownership === 'self' && this.adapter !== null) this.takeRequestedFocus();
+  }
+
   /** The machine holds the user's choice to take input at its attach's first `ownership` (#311). */
   private selectInput(request: FocusRequest): void {
     this.selectRequest = request;
@@ -586,7 +653,9 @@ export class TerminalController {
     const dropped = input.kind === 'event' && input.event.type === 'connection' && !this.view.connected;
     if (dropped || input.kind === 'streamFailed' || input.kind === 'hide' || this.view.phase === 'ended') {
       this.abandonFocusRequest();
+      return;
     }
+    this.focusIfOwned();
   }
 
   private abandonFocusRequest(): void {

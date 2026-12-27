@@ -1,9 +1,9 @@
 import type { TerminalSummary } from './hosts';
 import type { TermId } from './ids';
-import { type LayoutSnapshot, layoutTiles } from './layout';
+import { type LayoutNode, type LayoutSnapshot, layoutTiles, tabOfTile } from './layout';
 import type { LastAgent } from './lastAgent';
 import { type ActionSession, sameSession } from './terminalActions';
-import { terminalTabId } from './terminalTabs';
+import { TRACKER_TAB, WEB_TAB, terminalTabId } from './terminalTabs';
 
 export const NO_SPAWN = "Terminals can't be started here";
 export const NO_PROMPT_PORT = 'Not available';
@@ -26,8 +26,8 @@ export function herdrOption(hasSpawnPort: boolean): ChooserOption {
 
 /**
  * The Describe option. Its reasons apply in order: no way to send a prompt, no live agent terminal
- * in the space, no remembered agent. The label is the terminal's name, with the host's when
- * more than one host is configured.
+ * in the space, no remembered agent, the daemon's refusal of that agent. The label is the
+ * terminal's name, with the host's when more than one host is configured.
  */
 export function describeOption(
   hasPromptPort: boolean,
@@ -42,6 +42,7 @@ export function describeOption(
   }
   if (lastAgent === null) return { enabled: false, reason: NO_FOCUSED_AGENT };
   const { terminal, session } = lastAgent;
+  if (terminal.promptRefusal !== null) return { enabled: false, reason: terminal.promptRefusal };
   const label = hostCount > 1 ? `${terminal.name} on ${hostName}` : terminal.name;
   return { enabled: true, agent: terminal, session, label };
 }
@@ -51,6 +52,17 @@ type Recipient = Extract<DescribeOption, { enabled: true }>;
 /** The same agent on the same backend session: Send may go to `b` when the dialog shows `a`. */
 export function sameRecipient(a: Recipient, b: Recipient): boolean {
   return a.agent.id === b.agent.id && sameSession(a.session, b.session);
+}
+
+/**
+ * The terminals in `to` by their labels, that of `now`, the terminal the dialog shows, being its
+ * present one. A terminal that shares its label with another of these has its ID after it.
+ */
+export function toldApart(to: ReadonlyMap<TermId, string>, now: Recipient): string {
+  const labels = new Map(to).set(now.agent.id, now.label);
+  const shared = (label: string) => [...labels.values()].filter((other) => other === label).length > 1;
+  const named = (id: TermId, label: string) => (shared(label) ? `${label} · ${id}` : label);
+  return [...to].map(([id, label]) => named(id, labels.get(id) ?? label)).join(' and ');
 }
 
 /** Two Describe options that show the same thing: the same recipient and label, or the same reason. */
@@ -81,7 +93,8 @@ export type PinTarget = { kind: 'pin'; tab: string } | { kind: 'fallback' };
 
 /**
  * Whether a spawned terminal can be pinned in the target tile: the layout is live and writable,
- * holds the tile, the backend instance is known and the terminal has a valid tab that no tile holds.
+ * holds the tile, in any layout tab, the backend instance is known and the terminal has a valid tab
+ * that no tile of that layout tab holds.
  */
 export function pinTarget(
   layout: LayoutSnapshot | null,
@@ -90,16 +103,27 @@ export function pinTarget(
   terminal: TermId,
 ): PinTarget {
   if (layout === null || layout.readOnly || instance === null) return { kind: 'fallback' };
-  const tiles = layoutTiles(layout.root);
-  if (!tiles.has(tile)) return { kind: 'fallback' };
+  const holder = tabOfTile(layout.tabs, tile);
+  if (holder === null) return { kind: 'fallback' };
   const tab = terminalTabId(instance, terminal);
   if (tab === null) return { kind: 'fallback' };
-  for (const held of tiles.values()) if (held.panels.includes(tab)) return { kind: 'fallback' };
+  for (const held of layoutTiles(holder.root).values()) if (held.panels.includes(tab)) return { kind: 'fallback' };
   return { kind: 'pin', tab };
 }
 
 export const ALREADY_OPEN = 'Already open in this layout';
 export const UNPINNABLE = "This terminal can't be pinned: its ID is invalid or too long";
+
+function onceOption(root: LayoutNode | null, tab: string): ChooserOption {
+  const open = root !== null && [...layoutTiles(root).values()].some((tile) => tile.panels.includes(tab));
+  return open ? { enabled: false, reason: ALREADY_OPEN } : { enabled: true };
+}
+
+/** The Tracker option: a layout tab holds the Tracker once. `root` is the shown layout tab's tree. */
+export const trackerOption = (root: LayoutNode | null): ChooserOption => onceOption(root, TRACKER_TAB);
+
+/** The Web option, on the same terms. */
+export const webOption = (root: LayoutNode | null): ChooserOption => onceOption(root, WEB_TAB);
 
 /** A row of the Herdr step's Existing terminals: a terminal of the space, and why it can't be picked. */
 export interface ExistingTerminalRow {
@@ -109,17 +133,17 @@ export interface ExistingTerminalRow {
 }
 
 /**
- * The space's terminals in the rail's order, for the Herdr step. A layout holds a tab in one tile
- * only, so a terminal a tile already pins is marked as open and can't be picked, as in a tab's
+ * The space's terminals in the rail's order, for the Herdr step. `root` is the shown layout tab's
+ * tree, null when the layout isn't live. A layout tab holds a terminal in one tile only, so a terminal a tile already pins is marked as open and can't be picked, as in a tab's
  * dropdown; one with no valid tab (no backend instance known, or an ID too long) can't be pinned.
  */
 export function existingTerminalRows(
   spaceTerminals: readonly TerminalSummary[],
-  layout: LayoutSnapshot | null,
+  root: LayoutNode | null,
   instance: string | null,
 ): ExistingTerminalRow[] {
   const held = new Set<string>();
-  if (layout !== null) for (const tile of layoutTiles(layout.root).values()) for (const panel of tile.panels) held.add(panel);
+  if (root !== null) for (const tile of layoutTiles(root).values()) for (const panel of tile.panels) held.add(panel);
   return spaceTerminals.map((terminal) => {
     const tab = instance === null ? null : terminalTabId(instance, terminal.id);
     const reason = tab === null ? UNPINNABLE : held.has(tab) ? ALREADY_OPEN : null;

@@ -1,0 +1,90 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { beforeEach, expect, it, vi } from 'vitest';
+import * as names from '../../src/ipc/names';
+import { createTauriWebPagePort } from '../../src/ipc/webPage';
+import type { OpenedPage, PageDecision, PagePlace, WebPageEvent } from '../../src/model/webPage';
+
+const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
+
+const contract = JSON.parse(
+  readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
+) as {
+  commands: Record<string, string>;
+  webPageEvent: string;
+  openPageInvoke: { args: OpenedPage & { place: PagePlace; visible: boolean } };
+  webPageEvents: WebPageEvent[];
+  decidePageInvokes: PageDecision[];
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  invoke.mockResolvedValue(null);
+});
+
+it('calls the commands of the shared ipc contract, each with the page and the tile’s number', async () => {
+  const { place, visible, ...page } = contract.openPageInvoke.args;
+  const { hostId, space, panel } = page;
+  const port = createTauriWebPagePort();
+  const wider = { ...page, title: 'Board' };
+  await port.open(wider, place, visible);
+  await port.place(wider, place);
+  await port.show(wider, false);
+  await port.reload(wider);
+  await port.drop(wider);
+  await port.clearData(wider);
+  await port.focus(wider);
+  await port.focusApp();
+  for (const decision of contract.decidePageInvokes) await port.decide(wider, decision);
+  const { commands } = contract;
+  expect(invoke.mock.calls).toEqual([
+    [commands['openPage'], contract.openPageInvoke.args],
+    [commands['placePage'], { ...page, place }],
+    [commands['showPage'], { ...page, visible: false }],
+    [commands['reloadPage'], page],
+    [commands['dropPage'], page],
+    [commands['clearPageData'], { hostId, space, panel }],
+    [commands['focusPage'], page],
+    [commands['focusApp']],
+    ...contract.decidePageInvokes.map((decision) => [commands['decidePage'], { ...page, decision }]),
+  ]);
+});
+
+it('says why a page’s data is still there', async () => {
+  invoke.mockRejectedValue('could not write stores.json');
+  const { hostId, space, panel } = contract.openPageInvoke.args;
+  const cleared = createTauriWebPagePort().clearData({ hostId, space, panel });
+  await expect(cleared).rejects.toBe('could not write stores.json');
+});
+
+it('hands on every event of the contract, and nothing it can’t read', async () => {
+  const unlisten = vi.fn();
+  listen.mockResolvedValue(unlisten);
+  const heard = vi.fn();
+  const invalid = vi.fn();
+  expect(await createTauriWebPagePort().onEvent(heard, invalid)).toBe(unlisten);
+  expect(names.WEB_PAGE_EVENT).toBe(contract.webPageEvent);
+  expect(listen.mock.calls[0]![0]).toBe(contract.webPageEvent);
+  const say = listen.mock.calls[0]![1] as (event: { payload: unknown }) => void;
+  for (const payload of contract.webPageEvents) say({ payload });
+  expect(heard.mock.calls.map(([event]) => event as unknown)).toEqual(contract.webPageEvents);
+  expect(invalid).not.toHaveBeenCalled();
+
+  const [first] = contract.webPageEvents;
+  const bad: unknown[] = [
+    null,
+    { ...first, hostId: 'x' },
+    { ...first, opened: -1 },
+    { ...first, event: { type: 'other' } },
+    { ...first, event: { type: 'loaded' } },
+    { ...first, event: { type: 'hangs', hangs: 'yes' } },
+    { ...first, event: { type: 'decided' } },
+    { ...first, event: { type: 'failed', problem: { type: 'not_supported', why: { type: 'mood' } } } },
+    { ...first, event: { type: 'console', line: { level: 'loud', text: '', source: null, line: null } } },
+  ];
+  for (const payload of bad) say({ payload });
+  expect(heard).toHaveBeenCalledTimes(contract.webPageEvents.length);
+  expect(invalid).toHaveBeenCalledTimes(bad.length);
+});

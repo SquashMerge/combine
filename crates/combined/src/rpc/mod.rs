@@ -18,8 +18,9 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
-    CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine, ProjectDirs,
-    ScratchStore, WallClock,
+    AgentInbox, CallerIdentity, CliSources, DiagramCheck, FileStore, HostDirectories, HostTrust,
+    LoaderEngine, LocalChanges, Loopback, Monotonic, PageFiles, PluginHost, ProjectDirs,
+    ProjectFiles, ScratchStore, ThreadStore, TrackerStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -31,6 +32,7 @@ mod layout_lane;
 mod mcp_channel;
 mod panel_calls;
 mod panel_lane;
+mod plugin_management;
 mod server;
 pub mod socket;
 
@@ -85,8 +87,8 @@ pub struct ServeOptions {
     pub events: EventLimits,
     /// Event delivery's bounds: starting values (SPEC, Space events).
     pub delivery: DeliveryLimits,
-    /// Test builds only: further agent `app` values event delivery accepts besides
-    /// `VERIFIED_APPS`.
+    /// Test builds only: further agent `app` values Describe and typed events accept, besides
+    /// the programs `core::AGENT_PROGRAMS` verifies.
     #[cfg(feature = "test-support")]
     pub extra_verified_apps: Vec<String>,
     /// Test builds only: counts each `events/stream` a channel's tool thread hands to the server
@@ -96,6 +98,9 @@ pub struct ServeOptions {
     /// Test builds only: exercise expiry without waiting a full minute.
     #[cfg(feature = "test-support")]
     pub management_offer_ttl: Duration,
+    /// Test builds only: exercise a plugin offer's expiry without waiting five minutes.
+    #[cfg(feature = "test-support")]
+    pub plugin_offer_ttl: Duration,
 }
 
 impl Default for ServeOptions {
@@ -121,6 +126,8 @@ impl Default for ServeOptions {
             event_stream_handoffs: Arc::default(),
             #[cfg(feature = "test-support")]
             management_offer_ttl: server::MANAGEMENT_OFFER_TTL,
+            #[cfg(feature = "test-support")]
+            plugin_offer_ttl: plugin_management::PLUGIN_OFFER_TTL,
         }
     }
 }
@@ -132,9 +139,16 @@ pub struct ServerParts {
     pub host_id: HostId,
     pub ids: IdReservation,
     pub clock: MonotonicClock,
+    /// Times how long a space has been unused, for the pause of its watch. It arms no timer:
+    /// housekeeping asks again.
+    pub unused_clock: Arc<dyn Monotonic>,
     /// Where spaces' `layout.json` files are read and written.
     pub file_store: Arc<dyn FileStore>,
     pub layout_timing: LayoutTiming,
+    /// Where the request threads of panels are kept.
+    pub threads: Arc<dyn ThreadStore>,
+    /// Where the Tracker's items are kept.
+    pub tracker: Arc<dyn TrackerStore>,
     /// Checks the folders a spawn would start in.
     pub project_dirs: Box<dyn ProjectDirs>,
     pub host_directories: Arc<dyn HostDirectories>,
@@ -144,6 +158,12 @@ pub struct ServerParts {
     pub wall_clock: Arc<dyn WallClock>,
     /// Where scratch panels live.
     pub scratch: Arc<dyn ScratchStore>,
+    /// The project files that panels follow.
+    pub project_files: Arc<dyn ProjectFiles>,
+    /// The files of web pages.
+    pub page_files: Arc<dyn PageFiles>,
+    /// Connects to the programs the spaces' app URLs lead to.
+    pub loopback: Arc<dyn Loopback>,
     pub panel_timing: PanelTiming,
     /// Calls to the panel API from embedders. `spawn` fills it; the MCP channels use the
     /// server's own.
@@ -156,11 +176,19 @@ pub struct ServerParts {
     /// Runs MCP run_loader calls and the scheduler's runs on its worker pool, beside the server
     /// loop.
     pub loader_engine: Arc<dyn LoaderEngine>,
+    /// What local changes panels ask about a space's folder.
+    pub local_changes: Arc<dyn LocalChanges>,
+    /// The sources the daemon itself calls, for a permalink's lines.
+    pub sources: Arc<dyn CliSources>,
     /// The installs and approvals the run scheduler reads.
     pub host_trust: Arc<dyn HostTrust>,
     pub scheduler: SchedulerSettings,
     /// What the server runs streaming loaders with. `None`: no stream starts.
     pub streams: Option<StreamParts>,
+    /// Runs the `combine` beside the daemon for the app's plugin requests.
+    pub plugin_host: Arc<dyn PluginHost>,
+    /// Hands events to agents' own inboxes.
+    pub agent_inbox: Arc<dyn AgentInbox>,
 }
 
 /// Counters the server keeps for whoever started it.
@@ -169,6 +197,7 @@ pub struct ServerStats {
     connections: AtomicUsize,
     mcp: AtomicUsize,
     flushes: AtomicU64,
+    link_reads: AtomicU64,
     min_flush_gap: AtomicU64,
 }
 
@@ -178,6 +207,7 @@ impl ServerStats {
             connections: AtomicUsize::new(0),
             mcp: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
+            link_reads: AtomicU64::new(0),
             min_flush_gap: AtomicU64::new(u64::MAX),
         }
     }
@@ -191,6 +221,11 @@ impl ServerStats {
     /// tool thread hasn't ended.
     pub fn mcp_channels(&self) -> usize {
         self.mcp.load(Ordering::SeqCst)
+    }
+
+    /// How many times a panel's text has been read for its links.
+    pub fn link_reads(&self) -> u64 {
+        self.link_reads.load(Ordering::SeqCst)
     }
 
     /// Flush passes so far.
@@ -221,6 +256,10 @@ impl ServerStats {
 
     fn mcp_ended(&self) {
         self.mcp.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn links_read(&self) {
+        self.link_reads.fetch_add(1, Ordering::SeqCst);
     }
 
     fn flush_pass(&self, gap: Option<Millis>) {

@@ -355,6 +355,14 @@ impl EventGate {
         std::mem::take(&mut self.dropped)
     }
 
+    /// When a run may follow for the events dropped, if any were: the end of the last gap.
+    pub fn follow_up(&self, now: Millis) -> Option<Millis> {
+        (self.dropped > 0).then(|| {
+            let gap = |at: Millis| at.saturating_add(Millis(EVENT_RUN_GAP_MS));
+            self.last_started.map_or(now, gap)
+        })
+    }
+
     /// The events dropped since the last start.
     pub fn dropped(&self) -> u32 {
         self.dropped

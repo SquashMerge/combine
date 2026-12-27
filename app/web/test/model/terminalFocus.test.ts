@@ -50,6 +50,10 @@ describe('spaceFocusTarget (#295)', () => {
     expect(spaceFocusTarget(tile('t1', []), 't1', {}, context())).toBeNull();
   });
 
+  it('the tracker tab is no terminal', () => {
+    expect(spaceFocusTarget(tile('t1', ['.tracker']), 't1', {}, context())).toBeNull();
+  });
+
   it('is null when the follow-active tab has no active terminal', () => {
     expect(spaceFocusTarget(root, 't1', {}, context({ activeTerminal: null }))).toBeNull();
   });

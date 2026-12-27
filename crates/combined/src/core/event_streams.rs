@@ -198,6 +198,11 @@ impl<K: PartialEq + Clone> EventStreams<K> {
         self.entries.iter().any(|e| e.conn == conn && e.key == *key)
     }
 
+    /// Whether `conn` has a stream open.
+    pub fn has_channel(&self, conn: ConnectionId) -> bool {
+        self.entries.iter().any(|e| e.conn == conn)
+    }
+
     /// Whether a stream filters out `terminal`'s own events: only a stream whose `own` is that
     /// terminal. A stream with no terminal never matches.
     pub fn has_terminal(&self, terminal: &TermId) -> bool {

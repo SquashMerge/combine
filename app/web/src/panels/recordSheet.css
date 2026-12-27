@@ -1,0 +1,124 @@
+/*
+ * At the panel's lower edge and without a height of its own, so the panel keeps its size and its
+ * scrolling doesn't move the sheet, which stands on it. `--sheet-room` is the height of the content in sight.
+ */
+.record-sheet-layer {
+  /* In a popup whose body scrolls, the lower edge is that of the part in sight. */
+  position: sticky;
+  bottom: 0;
+  /* Over a table's head, under its popovers. */
+  z-index: 1;
+  flex: none;
+  height: 0;
+}
+
+.record-sheet {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 320px;
+  height: var(--sheet-room);
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.record-sheet-layer:not([data-placed="right"]) > .record-sheet {
+  left: 0;
+  width: auto;
+  height: auto;
+  max-height: calc(var(--sheet-room) / 2);
+}
+
+.record-sheet-layer[data-placed="top"] > .record-sheet {
+  top: calc(-1 * var(--sheet-room));
+  bottom: auto;
+}
+
+.record-sheet-head {
+  flex: none;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--control-border);
+}
+
+.record-sheet-head h3,
+.record-sheet-head > .record-word {
+  display: block;
+  margin: 0;
+  overflow: hidden;
+  font-size: 13px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.record-sheet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 6px;
+}
+
+.record-sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 6px 12px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.record-sheet-body [data-greyed] {
+  opacity: var(--disabled-opacity);
+}
+
+.record-sheet-gone {
+  margin: 0 0 6px;
+}
+
+/* A popup is as high as its content: a short one makes room for the sheet. */
+.detail-modal-body > .data-panel:has(+ .record-sheet-layer),
+.records-modal-body > .data-panel:has(+ .record-sheet-layer) {
+  min-height: min(320px, 40vh);
+}
+
+.record-menu {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 280px;
+  padding: 4px;
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+.record-menu button {
+  justify-content: flex-start;
+  border: 0;
+}
+
+.record-menu button:hover,
+.record-menu button:focus-visible {
+  background: var(--surface);
+}
+
+.record-menu p {
+  margin: 0;
+  padding: 4px 12px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+/* Previous and Next stay side by side when the buttons wrap. */
+.record-sheet-steps {
+  display: inline-flex;
+  gap: 8px;
+}

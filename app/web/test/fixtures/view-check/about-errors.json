@@ -1,0 +1,101 @@
+{
+  "name": "about-errors",
+  "description": "A markdown node's about: only its own members, a part of the three as it is, and pointers, never templates.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "markdown",
+        "value": "/body",
+        "about": {
+          "part": "description"
+        }
+      },
+      {
+        "node": "markdown",
+        "value": "/body",
+        "about": "comment"
+      },
+      {
+        "node": "markdown",
+        "value": "/body",
+        "about": {
+          "id": "/id"
+        }
+      },
+      {
+        "node": "markdown",
+        "value": "/body",
+        "about": {
+          "part": "/part"
+        }
+      },
+      {
+        "node": "markdown",
+        "value": "/body",
+        "about": {
+          "part": "title",
+          "id": "{/id}"
+        }
+      },
+      {
+        "node": "markdown",
+        "value": "/body",
+        "about": {
+          "part": "review",
+          "id": "id",
+          "name": "/author"
+        }
+      },
+      {
+        "node": "text",
+        "value": "/body",
+        "about": {
+          "part": "comment"
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/1/about",
+      "message": "must be an object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/about",
+      "message": "needs part"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/about/part",
+      "message": "must be \"description\", \"comment\" or \"review\""
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/about/id",
+      "message": "isn't a valid pointer: doesn't start with /"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/about/part",
+      "message": "must be \"description\", \"comment\" or \"review\""
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5/about/id",
+      "message": "isn't a valid pointer: doesn't start with /"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5/about/name",
+      "message": "isn't a member of about"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/6/about",
+      "message": "isn't a member of a text node"
+    }
+  ]
+}

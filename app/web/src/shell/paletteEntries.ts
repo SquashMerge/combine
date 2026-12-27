@@ -1,10 +1,16 @@
 import { blockedTerminals } from '../model/agent';
-import type { HostView, HostsSnapshot, SpaceView } from '../model/hosts';
+import type { HostView, HostsSnapshot, SessionView, SpaceView } from '../model/hosts';
 import type { HostId, TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
-import type { ClosedPanel, PanelSummary } from '../model/panels';
-import { type ActionSession, actionSessionOf, sessionKey } from '../model/terminalActions';
-import { ACTIVE_TERMINAL_TAB } from '../model/terminalTabs';
+import { type ClosedPanel, type PanelSummary, panelLabelMarked } from '../model/panels';
+import { viewKind } from '../model/records';
+import {
+  type ActionSession,
+  type SubscriptionTarget,
+  actionSessionOf,
+  sessionKey,
+} from '../model/terminalActions';
+import { ACTIVE_TERMINAL_TAB, TRACKER_TAB, WEB_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
 import { describeConnection } from './connectionText';
@@ -18,14 +24,24 @@ export type PaletteAction =
   | { kind: 'show-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'close-panel'; space: SpaceKey; panel: string }
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
+  | { kind: 'show-fields'; space: SpaceKey; panel: string }
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
+  | { kind: 'show-tracker'; space: SpaceKey; tile: string }
+  | { kind: 'show-web'; space: SpaceKey; tile: string }
+  | { kind: 'move-panel'; space: SpaceKey; tile: string; panel: string }
+  | { kind: 'move-tile'; space: SpaceKey; tile: string }
   | { kind: 'add-panel'; space: SpaceKey; tile: string }
+  | { kind: 'open-file'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
-  | { kind: 'stop-events'; space: SpaceKey; terminalId: TermId; session: ActionSession }
-  | { kind: 'open-settings' };
+  | { kind: 'stop-events'; space: SpaceKey; target: SubscriptionTarget; session: ActionSession }
+  | { kind: 'open-settings' }
+  | { kind: 'go-to-tab'; space: SpaceKey; tab: string }
+  | { kind: 'new-tab'; space: SpaceKey }
+  | { kind: 'rename-tab'; space: SpaceKey; tab: string }
+  | { kind: 'close-tab'; space: SpaceKey; tab: string };
 
 export interface PaletteEntry extends Searchable {
   id: string;
@@ -43,11 +59,21 @@ export interface PaletteHandlers {
   onShowPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onClosePanel?: (space: SpaceKey, panel: string, opener: CloseOpener) => void;
   onPinPanel?: (space: SpaceKey, panel: string) => void;
+  /** Shows all fields of the panel's active record. */
+  onShowFields?: (space: SpaceKey, panel: string) => void;
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
+  onShowTracker?: (space: SpaceKey, tile: string) => void;
+  onShowWeb?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
+  /** Opens the move picker for one tab; `opener` says whether Enter ran the entry. */
+  onMovePanel?: (space: SpaceKey, tile: string, panel: string, opener: CloseOpener) => void;
+  /** Opens the move picker for every tab of the tile. */
+  onMoveTile?: (space: SpaceKey, tile: string, opener: CloseOpener) => void;
   /** Opens the panel picker for the tile; `opener` says whether Enter ran the entry. */
   onAddPanel?: (space: SpaceKey, tile: string, opener: CloseOpener) => void;
+  /** Opens the file picker for the tile. */
+  onOpenFile?: (space: SpaceKey, tile: string) => void;
   /** `origin` is the session of the list the entry was built from, which the action must still match. */
   onEndTerminal?: (
     space: SpaceKey,
@@ -56,8 +82,12 @@ export interface PaletteHandlers {
     origin: ActionSession,
   ) => void;
   onRemoveTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
-  onStopEvents?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
+  onStopEvents?: (space: SpaceKey, target: SubscriptionTarget, origin: ActionSession) => void;
   onOpenSettings?: () => void;
+  onGoToTab?: (space: SpaceKey, tab: string) => void;
+  onNewTab?: (space: SpaceKey) => void;
+  onRenameTab?: (space: SpaceKey, tab: string) => void;
+  onCloseTab?: (space: SpaceKey, tab: string, opener: CloseOpener) => void;
 }
 
 /** The watched space's panels, as the shell knows them; `editable` is false while the layout is offline. */
@@ -73,7 +103,17 @@ export interface PalettePanels {
   focused: { tile: string; panel: string; label?: string } | null;
   /** The focused tile, even when it shows nothing. */
   focusedTile?: string | null;
+  /** Whether the focused tab, and the focused tile, have anywhere to move that changes the layout. */
+  canMove?: { tab: boolean; tile: boolean };
   editable: boolean;
+  /** Whether the app has a Tracker to put in a tile. */
+  tracker?: boolean;
+  /** Whether the app can show web pages, and so has a Web tab. */
+  web?: boolean;
+  /** The layout tabs not shown, in their order; offered offline and read-only too. */
+  otherTabs?: readonly { id: string; label: string }[];
+  /** The shown layout tab and what may be done with it; absent offline and read-only. */
+  tabActions?: { shown: string; add: boolean; close: boolean } | undefined;
 }
 
 const NO_ORDERS: ReadonlyMap<HostId, readonly string[]> = new Map();
@@ -115,6 +155,18 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
         action: { kind: 'pin-panel', space, panel: focused.panel },
       });
     }
+    const result = summary?.plugin?.announcement;
+    // A static panel's list entry doesn't say what it draws. A kind's View draws rows of any type.
+    if (summary?.renderer === 'records' && (summary.plugin == null
+      || (result != null && result.records > 0 && (summary.plugin.kind !== null || !['chart', 'object'].includes(viewKind(result.recordType) ?? ''))))) {
+      entries.push({
+        id: `show-fields:${key}:${focused.panel}`,
+        group: GROUP_PANEL_ACTION,
+        label: 'Show all fields',
+        ...detail,
+        action: { kind: 'show-fields', space, panel: focused.panel },
+      });
+    }
   }
   const focusedTile = panels.focusedTile ?? focused?.tile ?? null;
   if (focusedTile !== null) {
@@ -125,6 +177,13 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
       ...described(['in ', { code: folder }]),
       action: { kind: 'add-panel', space, tile: focusedTile },
     });
+    entries.push({
+      id: `open-file:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Open file…',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'open-file', space, tile: focusedTile },
+    });
   }
   if (focusedTile !== null && focused?.panel !== ACTIVE_TERMINAL_TAB) {
     entries.push({
@@ -134,6 +193,68 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
       ...described(['in ', { code: folder }]),
       action: { kind: 'show-active-terminal', space, tile: focusedTile },
     });
+  }
+  if (panels.tracker === true && focusedTile !== null && focused?.panel !== TRACKER_TAB) {
+    entries.push({
+      id: `show-tracker:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Show the tracker here',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'show-tracker', space, tile: focusedTile },
+    });
+  }
+  if (panels.web === true && focusedTile !== null && focused?.panel !== WEB_TAB) {
+    entries.push({
+      id: `show-web:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Show the web pages here',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'show-web', space, tile: focusedTile },
+    });
+  }
+  if (focused !== null && panels.canMove?.tab === true) {
+    const summary = panels.panels.find((panel) => panel.id === focused.panel);
+    const name = summary?.title ?? focused.label ?? { code: focused.panel };
+    entries.push({
+      id: `move-panel:${key}:${focused.tile}:${focused.panel}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Move panel to…',
+      ...described([name, ' in ', { code: folder }]),
+      action: { kind: 'move-panel', space, tile: focused.tile, panel: focused.panel },
+    });
+  }
+  if (focusedTile !== null && panels.canMove?.tile === true) {
+    entries.push({
+      id: `move-tile:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Move tile to…',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'move-tile', space, tile: focusedTile },
+    });
+  }
+  return entries;
+}
+
+function layoutTabEntries({ space, otherTabs = [], tabActions }: PalettePanels): PaletteEntry[] {
+  const key = spaceKeyId(space);
+  const entry = (id: string, label: string, action: PaletteAction): PaletteEntry => ({
+    id,
+    group: GROUP_PANEL_ACTION,
+    label,
+    ...described(['in ', { code: folderName(space.path) }]),
+    action,
+  });
+  const entries: PaletteEntry[] = [];
+  if (tabActions !== undefined) {
+    const { shown } = tabActions;
+    if (tabActions.add) entries.push(entry(`new-tab:${key}`, 'New tab', { kind: 'new-tab', space }));
+    entries.push(entry(`rename-tab:${key}:${shown}`, 'Rename tab…', { kind: 'rename-tab', space, tab: shown }));
+    if (tabActions.close) {
+      entries.push(entry(`close-tab:${key}:${shown}`, 'Close tab…', { kind: 'close-tab', space, tab: shown }));
+    }
+  }
+  for (const tab of otherTabs) {
+    entries.push(entry(`go-to-tab:${key}:${tab.id}`, `Go to tab: ${tab.label}`, { kind: 'go-to-tab', space, tab: tab.id }));
   }
   return entries;
 }
@@ -150,8 +271,8 @@ function panelEntries(panels: PalettePanels): PaletteEntry[] {
     entries.push({
       id: `panel:${key}:${summary.id}`,
       group: GROUP_PANEL,
-      label: summary.title ?? summary.id,
-      labelMarked: summary.title ?? [{ code: summary.id }],
+      label: plainText(panelLabelMarked(summary)),
+      labelMarked: panelLabelMarked(summary),
       ...described([
         `${panels.hostName} `,
         { code: folderName(space.path) },
@@ -183,11 +304,17 @@ function closedPanelEntries(panels: PalettePanels): PaletteEntry[] {
   }));
 }
 
+/** What the palette and its errors call a session matched to no terminal; never its ID. */
+export function sessionName({ agent, title }: SessionView): string {
+  return title === null ? `${agent} session` : `${title} (${agent})`;
+}
+
 /**
  * The entries for the terminals of the space whose terminal actions are on: End terminal… for a
  * running one, Remove terminal for an exited one, and Stop events for one with an event
- * subscription, whatever its state. Nothing is offered while its host isn't connected, or while
- * its list is the last connection's, kept until this connection's first one arrives.
+ * subscription, whatever its state, and for each session matched to no terminal. Nothing is
+ * offered while its host isn't connected, or while its list is the last connection's, kept
+ * until this connection's first one arrives.
  */
 function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): PaletteEntry[] {
   const key = spaceKeyId(space);
@@ -221,9 +348,18 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
             group: GROUP_TERMINAL,
             label: `Stop events: ${terminal.name}`,
             ...detail,
-            action: { kind: 'stop-events', space, terminalId: terminal.id, session },
+            action: { kind: 'stop-events', space, target: terminal.id, session },
           });
         }
+      }
+      for (const agentSession of listed.sessions) {
+        entries.push({
+          id: `stop-events:${key}:session:${agentSession.id}:${sessionKey(session)}`,
+          group: GROUP_TERMINAL,
+          label: `Stop events: ${sessionName(agentSession)}`,
+          ...described([`${host.name} `, { code: listed.name }]),
+          action: { kind: 'stop-events', space, target: { session: agentSession.id }, session },
+        });
       }
     }
   }
@@ -248,7 +384,7 @@ export function buildPaletteEntries(
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
-  const entries: PaletteEntry[] = panels === null ? [] : panelActionEntries(panels);
+  const entries: PaletteEntry[] = panels === null ? [] : [...layoutTabEntries(panels), ...panelActionEntries(panels)];
   if (addTerminal !== null) {
     entries.push({
       id: `add-terminal:${spaceKeyId(addTerminal)}`,
@@ -340,14 +476,32 @@ export function runPaletteAction(
     case 'pin-panel':
       handlers.onPinPanel?.(action.space, action.panel);
       return;
+    case 'show-fields':
+      handlers.onShowFields?.(action.space, action.panel);
+      return;
     case 'reopen-panel':
       handlers.onReopenPanel?.(action.space, action.panel, action.tile);
       return;
     case 'show-active-terminal':
       handlers.onShowActiveTerminal?.(action.space, action.tile);
       return;
+    case 'show-tracker':
+      handlers.onShowTracker?.(action.space, action.tile);
+      return;
+    case 'show-web':
+      handlers.onShowWeb?.(action.space, action.tile);
+      return;
+    case 'move-panel':
+      handlers.onMovePanel?.(action.space, action.tile, action.panel, opener);
+      return;
+    case 'move-tile':
+      handlers.onMoveTile?.(action.space, action.tile, opener);
+      return;
     case 'add-panel':
       handlers.onAddPanel?.(action.space, action.tile, opener);
+      return;
+    case 'open-file':
+      handlers.onOpenFile?.(action.space, action.tile);
       return;
     case 'add-terminal':
       handlers.onAddTerminal?.(action.space);
@@ -359,10 +513,22 @@ export function runPaletteAction(
       handlers.onRemoveTerminal?.(action.space, action.terminalId, action.session);
       return;
     case 'stop-events':
-      handlers.onStopEvents?.(action.space, action.terminalId, action.session);
+      handlers.onStopEvents?.(action.space, action.target, action.session);
       return;
     case 'open-settings':
       handlers.onOpenSettings?.();
+      return;
+    case 'go-to-tab':
+      handlers.onGoToTab?.(action.space, action.tab);
+      return;
+    case 'new-tab':
+      handlers.onNewTab?.(action.space);
+      return;
+    case 'rename-tab':
+      handlers.onRenameTab?.(action.space, action.tab);
+      return;
+    case 'close-tab':
+      handlers.onCloseTab?.(action.space, action.tab, opener);
       return;
   }
 }

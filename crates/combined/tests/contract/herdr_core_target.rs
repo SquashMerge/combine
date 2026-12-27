@@ -73,6 +73,10 @@ pub fn lane() -> Result<(), String> {
         return Err("the herdr-core lane is off (run `sh tools/verify-herdr-core`)".to_string());
     }
     DEADLINE.call_once(|| {
+        // The keeper takes end-of-file on the lane's descriptor 9 to mean this binary has exited,
+        // so no program it starts may hold it.
+        // SAFETY: sets a flag on a descriptor number; fails harmlessly when it isn't open.
+        unsafe { libc::fcntl(9, libc::F_SETFD, libc::FD_CLOEXEC) };
         let seconds =
             safety::deadline_seconds(std::env::var("COMBINE_HC_DEADLINE_S").ok().as_deref());
         std::thread::spawn(move || {

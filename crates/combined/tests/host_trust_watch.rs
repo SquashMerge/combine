@@ -932,3 +932,53 @@ fn log_lines_hold_no_file_text() {
         line == "plugin jira 1.2.0 (host) is unavailable: its plugin.json can't be used (events)"
     }));
 }
+
+#[test]
+fn record_all_adds_every_approval_in_one_write_or_none() {
+    let dir = ShortTempDir::new();
+    let (trust, _) = open(dir.path());
+    let generation = trust.current().generation;
+    let approvals = |letters: &str| -> Vec<ManifestApproval> {
+        let hashes = letters.chars().map(|letter| letter.to_string().repeat(64));
+        hashes.map(|hash| approval(&hash, Origin::User)).collect()
+    };
+    trust.record_all(approvals("abc")).unwrap();
+    let snapshot = trust.current();
+    assert_eq!(snapshot.generation, generation + 1);
+    assert_eq!(snapshot.file.manifests().len(), 3);
+    let written = fs::read(dir.path().join("trust.json")).unwrap();
+    assert_eq!(parse_trust_file(&written).unwrap(), *snapshot.file);
+
+    fs::write(dir.path().join("trust.json"), "{ not json").unwrap();
+    assert!(trust.record_all(approvals("de")).is_err());
+    assert_eq!(
+        fs::read(dir.path().join("trust.json")).unwrap(),
+        b"{ not json"
+    );
+}
+
+/// The folder an update is installed from isn't in the store, and can hold names an install skips.
+#[test]
+fn read_copy_loads_a_folder_only_with_the_files_named() {
+    let dir = ShortTempDir::new();
+    let (trust, _) = open(dir.path());
+    let folder = dir.path().join("src");
+    let next = files("jira", "1.3.0");
+    for (path, text) in &next {
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(path), text).unwrap();
+    }
+    fs::create_dir(folder.join(".git")).unwrap();
+    fs::write(folder.join(".git/config"), "x").unwrap();
+    let wanted = install("jira", "1.3.0", &hash_of(&next));
+    let copy = trust.read_copy(&folder, &wanted).expect("the same files");
+    assert_eq!(copy.install, wanted);
+    assert!(copy.approved.is_ok());
+    assert!(trust.current().plugins.is_empty(), "nothing is installed");
+
+    let other = install("jira", "1.3.0", &"0".repeat(64));
+    assert!(trust.read_copy(&folder, &other).is_none());
+    fs::write(folder.join("l.js"), "export default 1;").unwrap();
+    assert!(trust.read_copy(&folder, &wanted).is_none());
+    assert!(trust.read_copy(&dir.path().join("gone"), &wanted).is_none());
+}

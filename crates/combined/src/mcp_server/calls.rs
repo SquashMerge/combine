@@ -1,48 +1,57 @@
-//! The fifteen tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! The twenty-two tools: their arguments, the wait for a verdict, the remove read-back, the event
 //! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the kind
 //! list and lookup, the results and the audit lines.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
-use combine_protocol::{CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer};
+use combine_protocol::{
+    CreatedBy, JsonRpcMessage, PageHosts, PanelError, PanelState, RenderStatus, Renderer,
+    SubscriptionDelivery, TermId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use super::api::PanelApi;
+use super::api::{PanelApi, RespondArgs, RespondError};
 use super::era::{Caching, Era};
 use super::jsonrpc::{
     clip, error_reply, fits, present, quoted, result_reply, INTERNAL_ERROR, SERDE_TEXT_MAX,
 };
+use super::note_diagrams::{check_note, ChannelClosed, NoteDiagrams};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    canonical_json, check_mcp_emit, check_patterns, finish_lines_run, finish_run, records_file,
-    topics_dts_typed, unverified_app_message, CallerMatch, ClientRender, ColumnSpec, Descriptor,
-    DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun,
-    ListedAvailability, ListedKind, PanelApiError, PanelCreate, PanelUpdate, PanelView,
-    PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam,
+    canonical_json, check_mcp_emit, check_patterns, events_refusal, finish_lines_run, finish_run,
+    followed_path, records_file, topics_dts_typed, unknown_session_refusal, AgentItem, CallSource,
+    CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec,
+    EmitRefusal, EventLimits, ItemFields, LastGoodStatus, LastRun, ListedAvailability, ListedKind,
+    PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem,
+    RecordTypeRegistry, RefreshRefusal, ResolvedCaller, ResolvedParam, ResponsePhase,
     ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector,
-    SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
-    PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
+    SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote,
+    SubscribeRefusal, ThreadRefusal, TopicInfo, TopicRefusal, TrackerCall, TrackerRefusal,
+    TrustStatus, ValidResult, BUILT_IN_TOPICS, PANELS_DIR, PANEL_ID_MAX_BYTES,
+    SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
-    valid_param_name, ArgWord, EventCursor, KindRef, Lifetime, PanelBody, PluginPanelFile,
-    PluginRef, RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
+    valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink, ItemStatus, KindRef,
+    LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef, RefreshPolicy,
+    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX, TRACKER_TAB, WEB_TAB,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
     PageContext, RunErrorCode, SettingsState, SourceCatalog, LOADER_PARAMS_MAX_BYTES,
-    LOADER_SOURCE_MAX_BYTES,
+    LOADER_SOURCE_MAX_BYTES, PAGE_DIR,
 };
 
 const LATER_MILESTONES_SUFFIX: &str =
-    "create_panel makes Mermaid, Markdown and records panels and plugin panels";
+    "create_panel makes Mermaid, Markdown and records panels, web pages and plugin panels";
 const CREATE_ARGUMENTS: &str =
     "create_panel takes renderer and content, or plugin with optional params";
 const RECORDS_FIELDS_RULE: &str = "records, columns and x_axis go only with renderer records";
+const HOSTS_RULE: &str = "hosts goes only with renderer web";
 const RECORDS_PLACEMENT_RULE: &str = "a records panel opens over the window, not in a tile";
 const RECORDS_LIFETIME_RULE: &str =
     "a records panel is a scratch panel; the user pins it to keep it";
@@ -71,12 +80,33 @@ const RUN_LOADER_ERRORS: usize = 5;
 const LIST_SOURCES_MAX: usize = 786_432;
 /// The most bytes of the `list_kinds` tool result in the request's era, MCP text wrapper included.
 const LIST_KINDS_MAX: usize = 786_432;
+const LIST_TILES_MAX: usize = 786_432;
+/// How long a call waits for the first read of its space's layout. Not [`McpOptions::wait`],
+/// which bounds the wait for a verdict.
+///
+/// [`McpOptions::wait`]: super::McpOptions::wait
+const LAYOUT_WAIT: Duration = Duration::from_secs(5);
+const PLACEMENT_NOTE: &str =
+    "the panel isn't in a tile now; the user can show it from the command palette";
+/// For a file panel that was open already, when the call named no tile.
+const FILE_UNPLACED_NOTE: &str = "The panel is open but in no tile. Pass placement to show it.";
+const FILE_UNREAD_NOTE: &str = "The file is still being read, so this says nothing of what is in it now. Call show_file again.";
+const TILES_NOTE: &str = "Combine doesn't know which tab a user is looking at, and a window can show another panel of a tile than the one listed. Ask the user where to put a panel, then pass that tile's ID as placement.";
 const KINDS_LOADING: &str =
     "this space's plugin lockfile or this host's plugins are still being read; try again";
 const KIND_REFERENCE_RULE: &str = "kind must be <plugin>@<major>/<kind>, the form a panel type's kind takes; Combine's built-in kinds are combine@1/<kind>";
 const SUBSCRIBE_ARGUMENTS: &str =
     "subscribe_events takes {topics}: topics an array of 1 to 16 strings, and no other field";
 const UNSUBSCRIBE_ARGUMENTS: &str = "unsubscribe_events takes no arguments";
+pub(super) const STANDALONE: &str = ResolvedCaller::STANDALONE;
+/// The `agent_program` of a caller that OpenCode's shared service runs.
+const SHARED_SERVICE: &str = "opencode";
+const RESPOND_REQUESTS_MAX: usize = 20;
+const RESPOND_REQUESTS_RULE: &str = "requests must hold 1 to 20 request numbers, each at least 1";
+const RESPOND_PHASE_RULE: &str =
+    r#"phase must be "start", "progress", "reply", "needs-reply", "done" or "error""#;
+const TRACKER_FULL_ADVICE: &str =
+    "finish or remove items of yours that are dealt with; if there are none, tell the user";
 const REMOVE_CONFLICT: &str = "the panel's files changed outside Combine, so it wasn't removed";
 
 #[derive(Clone, Copy)]
@@ -96,6 +126,13 @@ pub(super) enum Tool {
     RefreshPanel,
     ListKinds,
     GetKind,
+    ListTiles,
+    Respond,
+    TrackerAdd,
+    TrackerUpdate,
+    TrackerRemove,
+    TrackerList,
+    ShowFile,
 }
 
 impl Tool {
@@ -116,8 +153,29 @@ impl Tool {
             "refresh_panel" => Some(Tool::RefreshPanel),
             "list_kinds" => Some(Tool::ListKinds),
             "get_kind" => Some(Tool::GetKind),
+            "list_tiles" => Some(Tool::ListTiles),
+            "respond" => Some(Tool::Respond),
+            "tracker_add" => Some(Tool::TrackerAdd),
+            "tracker_update" => Some(Tool::TrackerUpdate),
+            "tracker_remove" => Some(Tool::TrackerRemove),
+            "tracker_list" => Some(Tool::TrackerList),
+            "show_file" => Some(Tool::ShowFile),
             _ => None,
         }
+    }
+
+    /// Whether the tool's calls write audit lines ([`McpAudit`](super::McpAudit)).
+    fn audited(self) -> bool {
+        !matches!(
+            self,
+            Tool::Status
+                | Tool::List
+                | Tool::ListTopics
+                | Tool::ListKinds
+                | Tool::GetKind
+                | Tool::ListTiles
+                | Tool::TrackerList
+        )
     }
 
     fn name(self) -> &'static str {
@@ -137,6 +195,13 @@ impl Tool {
             Tool::RefreshPanel => "refresh_panel",
             Tool::ListKinds => "list_kinds",
             Tool::GetKind => "get_kind",
+            Tool::ListTiles => "list_tiles",
+            Tool::Respond => "respond",
+            Tool::TrackerAdd => "tracker_add",
+            Tool::TrackerUpdate => "tracker_update",
+            Tool::TrackerRemove => "tracker_remove",
+            Tool::TrackerList => "tracker_list",
+            Tool::ShowFile => "show_file",
         }
     }
 }
@@ -146,6 +211,7 @@ impl Tool {
 struct CreateArgs<'a> {
     renderer: Option<String>,
     content: Option<String>,
+    hosts: Option<Vec<String>>,
     title: Option<String>,
     id: Option<String>,
     lifetime: Option<String>,
@@ -175,6 +241,7 @@ struct CreateArgs<'a> {
 struct UpdateArgs {
     panel: Option<String>,
     content: Option<String>,
+    hosts: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     title: Option<Option<String>>,
 }
@@ -186,6 +253,14 @@ struct ShowArgs {
     title: Option<String>,
     id: Option<String>,
     idempotency_key: Option<String>,
+    placement: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShowFileArgs {
+    path: Option<String>,
+    title: Option<String>,
     placement: Option<String>,
 }
 
@@ -371,9 +446,39 @@ struct PanelResult<'a> {
     file_error: Option<&'a str>,
     read_only: bool,
     superseded: bool,
+    /// Set only for a file panel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<FileJson<'a>>,
+    /// Set only for a web panel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<PageJson>,
     /// Set only by `panel_status`; every other tool's result omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_status: Option<Vec<RenderEntry<'a>>>,
+    /// Set only by a create whose panel ended up in no tile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement_note: Option<&'static str>,
+    /// Set only by `show_file`, when the file wasn't read in time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_note: Option<&'static str>,
+    /// Set only by the waiting tools, for a Markdown panel with Mermaid blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagrams: Option<&'a NoteDiagrams>,
+}
+
+/// The folder the files of a web page are in, and the sites it may reach.
+#[derive(Serialize)]
+struct PageJson {
+    folder: String,
+    hosts: Vec<String>,
+}
+
+/// The project file a file panel shows, and why its text may be old.
+#[derive(Serialize)]
+struct FileJson<'a> {
+    path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<&'a str>,
 }
 
 /// A plugin panel as a tool result shows it: `PanelResult`'s fields, then the scheduler's.
@@ -399,6 +504,9 @@ struct PluginPanelResult<'a> {
     /// Set only by `panel_status`; every other tool's result omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_status: Option<Vec<RenderEntry<'a>>>,
+    /// Set only by a create whose panel ended up in no tile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement_note: Option<&'static str>,
 }
 
 /// Which plugin a panel names, and what became of it.
@@ -579,6 +687,15 @@ fn state_name(state: PanelState) -> &'static str {
 struct Shown {
     view: PanelView,
     scheduled: Option<PluginPanelStatus>,
+    /// Its file wasn't read in time.
+    unread: bool,
+}
+
+/// How the wait for a followed file's read ended.
+enum FileRead {
+    Ended,
+    Late,
+    ChannelClosed,
 }
 
 impl Shown {
@@ -586,6 +703,19 @@ impl Shown {
         Shown {
             view,
             scheduled: None,
+            unread: false,
+        }
+    }
+
+    /// A file panel whose file is still being read: what was found in the earlier text, or why
+    /// there was none, may not hold any more.
+    fn unread(mut view: PanelView) -> Shown {
+        view.state = PanelState::Validating;
+        view.error = None;
+        view.followed_problem = None;
+        Shown {
+            unread: true,
+            ..Shown::of(view)
         }
     }
 
@@ -611,7 +741,10 @@ fn shown(api: &dyn PanelApi, view: PanelView) -> Result<Shown, PanelApiError> {
         .plugin_panels()?
         .into_iter()
         .find(|status| status.panel == view.id);
-    Ok(Shown { view, scheduled })
+    Ok(Shown {
+        scheduled,
+        ..Shown::of(view)
+    })
 }
 
 fn outcome_name(outcome: RunOutcome) -> &'static str {
@@ -743,6 +876,8 @@ fn panel_json(
     superseded: bool,
     renders: Option<&[ClientRender]>,
     manifest: bool,
+    placement_note: Option<&'static str>,
+    diagrams: Option<&NoteDiagrams>,
 ) -> String {
     let view = &shown.view;
     let render_status = renders.map(|renders| {
@@ -756,12 +891,12 @@ fn panel_json(
             .collect()
     });
     match &view.file.body {
-        PanelBody::Static(renderer) => to_json(&PanelResult {
+        PanelBody::Static(_) | PanelBody::File(_) | PanelBody::Web(_) => to_json(&PanelResult {
             panel: &view.id,
             revision: view.revision,
             state: view.state,
             error: view.error.as_ref(),
-            renderer: Some(*renderer),
+            renderer: view.file.body.renderer(),
             lifetime: lifetime_name(view.lifetime),
             title: view.file.title.as_deref(),
             placement: view.file.placement.as_deref(),
@@ -769,7 +904,31 @@ fn panel_json(
             file_error: view.file_error.as_deref(),
             read_only: view.read_only,
             superseded,
+            file: match &view.file.body {
+                PanelBody::File(path) => Some(FileJson {
+                    path: path.as_str(),
+                    problem: view
+                        .followed_problem
+                        .as_ref()
+                        .map(|problem| problem.message.as_str()),
+                }),
+                PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_) => None,
+            },
+            page: match &view.file.body {
+                PanelBody::Web(hosts) => Some(PageJson {
+                    folder: format!(
+                        "{}/.workspace/{PANELS_DIR}/{}/{PAGE_DIR}",
+                        view.space.0.trim_end_matches('/'),
+                        view.id
+                    ),
+                    hosts: hosts.to_list(),
+                }),
+                PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::File(_) => None,
+            },
             render_status,
+            placement_note,
+            file_note: shown.unread.then_some(FILE_UNREAD_NOTE),
+            diagrams,
         }),
         PanelBody::Plugin(file) => {
             let scheduled = shown.scheduled.as_ref();
@@ -800,6 +959,7 @@ fn panel_json(
                     .and_then(|status| status.problem.as_ref())
                     .map(problem_json),
                 render_status,
+                placement_note,
             })
         }
     }
@@ -812,9 +972,14 @@ struct Reply {
 }
 
 impl Reply {
-    fn panel(shown: &Shown, superseded: bool) -> Reply {
+    fn panel(
+        shown: &Shown,
+        superseded: bool,
+        placement_note: Option<&'static str>,
+        diagrams: Option<&NoteDiagrams>,
+    ) -> Reply {
         Reply {
-            text: panel_json(shown, superseded, None, false),
+            text: panel_json(shown, superseded, None, false, placement_note, diagrams),
             is_error: false,
         }
     }
@@ -936,11 +1101,239 @@ fn entry_of(shown: &Shown) -> Entry {
 }
 
 fn answered(shown: &Shown, superseded: bool) -> Outcome {
-    (Some(Reply::panel(shown, superseded)), entry_of(shown))
+    (
+        Some(Reply::panel(shown, superseded, None, None)),
+        entry_of(shown),
+    )
 }
 
 fn interrupted(shown: &Shown) -> Outcome {
     (None, entry_of(shown))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RespondInput {
+    panel: String,
+    requests: Vec<u64>,
+    phase: String,
+    text: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RespondedBody<'a> {
+    space: &'a str,
+    panel: &'a str,
+    requests: Vec<RespondedRequest>,
+}
+
+#[derive(Serialize)]
+struct RespondedRequest {
+    id: u64,
+    phase: RequestPhase,
+}
+
+/// The call `respond`'s arguments ask for, with the phase as they name it.
+fn respond_args(
+    arguments: Option<&RawValue>,
+    by: Option<TermId>,
+) -> Result<(RespondArgs, String), ToolError> {
+    let input: RespondInput = parse_args(arguments)?;
+    let phase = match input.phase.as_str() {
+        "start" => ResponsePhase::Start,
+        "progress" => ResponsePhase::Progress,
+        "reply" => ResponsePhase::Reply,
+        "needs-reply" => ResponsePhase::NeedsReply,
+        "done" => ResponsePhase::Done,
+        "error" => ResponsePhase::Error,
+        _ => return Err(ToolError::invalid(RESPOND_PHASE_RULE)),
+    };
+    let count = input.requests.len();
+    if count == 0 || count > RESPOND_REQUESTS_MAX || input.requests.contains(&0) {
+        return Err(ToolError::invalid(RESPOND_REQUESTS_RULE));
+    }
+    let args = RespondArgs {
+        panel: input.panel,
+        requests: input.requests,
+        phase,
+        text: input.text,
+        by,
+    };
+    Ok((args, input.phase))
+}
+
+fn respond_refusal(error: &RespondError) -> ToolError {
+    let (code, refusal) = match *error {
+        RespondError::Panel(ref error) => return ToolError::api(error),
+        RespondError::UnknownRequest(id) => ("unknown_request", ThreadRefusal::UnknownRequest(id)),
+        RespondError::RequestClosed(id) => ("request_closed", ThreadRefusal::RequestClosed(id)),
+        RespondError::NotSent(id) => ("request_not_sent", ThreadRefusal::NotSent(id)),
+        RespondError::ThreadFull => ("thread_full", ThreadRefusal::ThreadFull),
+    };
+    ToolError::new(code, refusal.to_string())
+}
+
+/// A link of an item as agents write and read it: `{"url": …}`, `{"panel": "<id>"}` or
+/// `{"file": "docs/plan.md"}`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentLink<T> {
+    Url(T),
+    Panel(T),
+    File(T),
+}
+
+impl<'a> AgentLink<&'a str> {
+    fn of(link: &'a ItemLink) -> Self {
+        match link {
+            ItemLink::Url(url) => AgentLink::Url(url),
+            ItemLink::Panel { id, .. } => AgentLink::Panel(id),
+            ItemLink::File(path) => AgentLink::File(path),
+        }
+    }
+}
+
+fn kept_links(links: Vec<AgentLink<String>>) -> Vec<ItemLink> {
+    let kept = links.into_iter().map(|link| match link {
+        AgentLink::Url(url) => ItemLink::Url(url),
+        AgentLink::Panel(id) => ItemLink::Panel { id, title: None },
+        AgentLink::File(path) => ItemLink::File(path),
+    });
+    kept.collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemAddArgs {
+    title: String,
+    status: ItemStatus,
+    #[serde(default, deserialize_with = "present")]
+    detail: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    links: Option<Vec<AgentLink<String>>>,
+    #[serde(default, deserialize_with = "present")]
+    key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemUpdateArgs {
+    item: NonZeroU64,
+    #[serde(default, deserialize_with = "present")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    status: Option<ItemStatus>,
+    #[serde(default, deserialize_with = "present")]
+    detail: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    links: Option<Vec<AgentLink<String>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemRemoveArgs {
+    item: NonZeroU64,
+}
+
+/// An item as its agents are told it. The list has the fields after `mine` too.
+#[derive(Serialize)]
+struct ItemBody<'a> {
+    id: u64,
+    title: &'a str,
+    status: ItemStatus,
+    done_by: Option<DoneBy>,
+    key: Option<&'a str>,
+    mine: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<Vec<AgentLink<&'a str>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postponed_until_ms: Option<u64>,
+}
+
+fn item_json(AgentItem { item, mine }: &AgentItem, listed: bool) -> String {
+    to_json(&ItemBody {
+        id: item.id,
+        title: &item.title,
+        status: item.status,
+        done_by: item.done.map(|done| done.by),
+        key: item.key.as_deref(),
+        mine: *mine,
+        detail: listed.then_some(item.detail.as_deref()),
+        links: listed.then(|| item.links.iter().map(AgentLink::of).collect()),
+        written_ms: listed.then_some(item.written_ms),
+        checked_ms: listed.then_some(item.checked_ms),
+        postponed_until_ms: item.postponed_until_ms.filter(|_| listed),
+    })
+}
+
+/// What a tracker tool's arguments ask for.
+fn tracker_call(tool: Tool, arguments: Option<&RawValue>) -> Result<TrackerCall, ToolError> {
+    Ok(match tool {
+        Tool::TrackerAdd => {
+            let args: ItemAddArgs = parse_args(arguments)?;
+            TrackerCall::Add {
+                key: args.key,
+                fields: ItemFields {
+                    title: Some(args.title),
+                    status: Some(args.status),
+                    detail: args.detail.map(Some),
+                    links: args.links.map(kept_links),
+                },
+            }
+        }
+        Tool::TrackerUpdate => {
+            let args: ItemUpdateArgs = parse_args(arguments)?;
+            TrackerCall::Update {
+                id: args.item.get(),
+                fields: ItemFields {
+                    title: args.title,
+                    status: args.status,
+                    detail: args.detail,
+                    links: args.links.map(kept_links),
+                },
+            }
+        }
+        _ => TrackerCall::Remove {
+            id: parse_args::<ItemRemoveArgs>(arguments)?.item.get(),
+        },
+    })
+}
+
+fn tracker_refusal(refusal: &TrackerRefusal) -> ToolError {
+    // The refusal's own words are the user's, who may finish any item.
+    let full = |why: &str| ToolError::new("tracker_full", format!("{why}; {TRACKER_FULL_ADVICE}"));
+    match refusal {
+        TrackerRefusal::Invalid(_) => ToolError::invalid(refusal.to_string()),
+        TrackerRefusal::Panel(error) => ToolError::api(error),
+        TrackerRefusal::UnknownItem(_) => ToolError::new("unknown_item", refusal.to_string()),
+        TrackerRefusal::ItemDone(_) => ToolError::new("item_done", refusal.to_string()),
+        TrackerRefusal::SpaceFull => full("this space has no room for another open item"),
+        TrackerRefusal::HostFull => full("this host has no room for another open item"),
+        TrackerRefusal::TooLarge => full("the tracker has no room for this much text"),
+    }
+}
+
+/// `count` when `fit` takes them all, else the most it takes, which may be none.
+fn most_that_fit(count: usize, fit: impl Fn(usize) -> bool) -> usize {
+    if fit(count) {
+        return count;
+    }
+    let (mut fitting, mut over) = (0, count);
+    while over - fitting > 1 {
+        let middle = fitting + (over - fitting) / 2;
+        if fit(middle) {
+            fitting = middle;
+        } else {
+            over = middle;
+        }
+    }
+    fitting
 }
 
 fn parse_args<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, ToolError> {
@@ -950,6 +1343,121 @@ fn parse_args<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, To
     }
     serde_json::from_str(text)
         .map_err(|error| ToolError::invalid(clip(&error.to_string(), SERDE_TEXT_MAX)))
+}
+
+/// A tile's rectangle, as shares of its tab.
+#[derive(Clone, Copy)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn tile_rects<'a>(node: &'a SplitNode, rect: Rect, rects: &mut Vec<(&'a Tile, Rect)>) {
+    match node {
+        SplitNode::Tile(tile) => rects.push((tile, rect)),
+        SplitNode::Split(split) => {
+            let (mut a, mut b) = (rect, rect);
+            match split.dir {
+                SplitDir::H => {
+                    a.width = rect.width * split.ratio;
+                    b.x = rect.x + a.width;
+                    b.width = rect.width - a.width;
+                }
+                SplitDir::V => {
+                    a.height = rect.height * split.ratio;
+                    b.y = rect.y + a.height;
+                    b.height = rect.height - a.height;
+                }
+            }
+            tile_rects(&split.a, a, rects);
+            tile_rects(&split.b, b, rects);
+        }
+    }
+}
+
+/// Where a rectangle is in its tab, in plain words: `top right`, `left`, `center`, `whole tab`.
+fn place_words(rect: Rect) -> String {
+    const EDGE: f64 = 1e-9;
+    let word = |from: f64, to: f64, first, middle, last| match (from <= EDGE, to >= 1.0 - EDGE) {
+        (true, true) => None,
+        (true, false) => Some(first),
+        (false, true) => Some(last),
+        (false, false) => Some(middle),
+    };
+    let vertical = word(rect.y, rect.y + rect.height, "top", "middle", "bottom");
+    let horizontal = word(rect.x, rect.x + rect.width, "left", "center", "right");
+    match (vertical, horizontal) {
+        (None, None) => "whole tab".to_owned(),
+        (Some("middle"), Some("center")) => "center".to_owned(),
+        (Some(word), None) | (None, Some(word)) => word.to_owned(),
+        (Some(vertical), Some(horizontal)) => format!("{vertical} {horizontal}"),
+    }
+}
+
+/// The `list_tiles` entries of one layout tab, in reading order: by top edge, then left edge.
+fn tile_entries(tab: &LayoutTab, panels: &[PanelView]) -> Vec<String> {
+    let whole = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+    let mut rects = Vec::new();
+    tile_rects(&tab.root, whole, &mut rects);
+    // Rounded, so edges that differ only by float error compare equal.
+    let edge = |at: f64| (at * 1e6).round() as i64;
+    rects.sort_by_key(|(_, rect)| (edge(rect.y), edge(rect.x)));
+    rects
+        .into_iter()
+        .map(|(tile, rect)| {
+            let shown = tile.active.as_ref().map_or_else(
+                || "null".to_owned(),
+                |panel| {
+                    format!(
+                        r#"{{"panel":{},"title":{}}}"#,
+                        quoted(panel.as_str()),
+                        quoted_or_null(shown_title(panel, panels).as_deref())
+                    )
+                },
+            );
+            format!(
+                r#"{{"tile":{},"place":{},"share":{},"shown":{}}}"#,
+                quoted(tile.id.as_str()),
+                quoted(&place_words(rect)),
+                (rect.width * rect.height * 100.0).round(),
+                shown
+            )
+        })
+        .collect()
+}
+
+/// A panel's title, else a plugin panel's reference. A terminal tab is named for what it shows.
+fn shown_title(panel: &PanelId, panels: &[PanelView]) -> Option<String> {
+    if *panel == PanelId::active_terminal() {
+        return Some("the active terminal".to_owned());
+    }
+    if panel.as_str() == TRACKER_TAB {
+        return Some("the user's tracker".to_owned());
+    }
+    if panel.as_str() == WEB_TAB {
+        return Some("the space's web pages".to_owned());
+    }
+    if panel.is_terminal_tab() {
+        return Some("a pinned terminal".to_owned());
+    }
+    let view = panels.iter().find(|view| view.id == panel.as_str())?;
+    view.file.title.clone().or_else(|| match &view.file.body {
+        PanelBody::Plugin(file) => Some(file.reference.to_string()),
+        PanelBody::File(path) => Some(path.as_str().to_owned()),
+        PanelBody::Static(_) | PanelBody::Web(_) => None,
+    })
+}
+
+/// The `hosts` of a web page.
+fn page_hosts(hosts: &[String]) -> Result<PageHosts, ToolError> {
+    PageHosts::parse(hosts).map_err(|why| ToolError::invalid_field("hosts", why.to_string()))
 }
 
 /// The `plugin` and `params` of a plugin panel's create: the reference's grammar, and the shape of
@@ -1130,6 +1638,7 @@ impl McpServer {
             Tool::Create => self.create(arguments, api, closed),
             Tool::Update => self.update(arguments, api, closed),
             Tool::Show => self.show(arguments, api, closed),
+            Tool::ShowFile => self.show_file(arguments, api, closed),
             Tool::Remove => self.remove(arguments, api, closed),
             Tool::Status => return Some(answer(self.status(arguments, api).result(era))),
             Tool::List => return Some(answer(self.list(arguments, api, id, era))),
@@ -1142,9 +1651,29 @@ impl McpServer {
             Tool::ListKinds => return Some(answer(self.list_kinds(arguments, api, id, era))),
             Tool::GetKind => return Some(answer(self.get_kind(arguments, api, era))),
             Tool::RefreshPanel => self.refresh_panel(arguments, api),
+            Tool::ListTiles => return self.list_tiles(arguments, api, closed, id, era).map(answer),
+            Tool::Respond => return Some(answer(self.respond(arguments, api, era))),
+            Tool::TrackerAdd | Tool::TrackerUpdate | Tool::TrackerRemove => {
+                return Some(answer(self.change_item(tool, arguments, api, era)))
+            }
+            Tool::TrackerList => return Some(answer(self.list_items(arguments, api, id, era))),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| answer(reply.result(era)))
+    }
+
+    /// Answers `unknown_space` to a call that ignores its terminal claim and whose folder is in
+    /// no space. A tool that writes audit lines gets one.
+    pub(super) fn refuse_no_folder(&self, tool: Tool, id: &str, era: Era) -> JsonRpcMessage {
+        let error = ToolError::api(&PanelApiError::UnknownSpace);
+        if tool.audited() {
+            self.audit.record(&format!(
+                "mcp {} space=null error={}",
+                tool.name(),
+                error.code
+            ));
+        }
+        result_reply(Some(id), &error.reply().result(era))
     }
 
     fn audit_call(&self, tool: Tool, entry: &Entry) {
@@ -1193,7 +1722,11 @@ impl McpServer {
             (false, true) => return self.create_plugin(args, named, api, closed),
             _ => return refused(ToolError::invalid(CREATE_ARGUMENTS), named),
         }
+        if args.hosts.is_some() && args.renderer.as_deref() != Some("web") {
+            return refused(ToolError::invalid(HOSTS_RULE), named);
+        }
         let renderer = match args.renderer.as_deref() {
+            Some("web") => return self.create_web(args, named, api, closed),
             Some("mermaid") => Renderer::Mermaid,
             Some("markdown") => Renderer::Markdown,
             Some("records") => return self.create_records(args, named, api, closed),
@@ -1207,7 +1740,7 @@ impl McpServer {
             }
             _ => {
                 return refused(
-                    ToolError::invalid(r#"renderer must be "mermaid", "markdown" or "records""#),
+                    ToolError::invalid(r#"renderer must be "mermaid", "markdown", "records" or "web""#),
                     named,
                 )
             }
@@ -1300,6 +1833,50 @@ impl McpServer {
         self.create_and_wait(request, named, api, closed)
     }
 
+    /// The web form of `create_panel`: `content` is the page's first file, and the answer names the
+    /// folder the agent writes the others in.
+    fn create_web(
+        &self,
+        args: CreateArgs<'_>,
+        named: Option<String>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Outcome {
+        let Some(content) = args.content else {
+            return refused(ToolError::required("content"), named);
+        };
+        if args.params.is_some() {
+            return refused(ToolError::invalid("params goes only with plugin"), named);
+        }
+        if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
+            return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
+        }
+        match args.lifetime.as_deref() {
+            None | Some("persistent") => {}
+            Some(_) => {
+                return refused(
+                    ToolError::invalid_field("lifetime", "a web page is persistent"),
+                    named,
+                )
+            }
+        }
+        let hosts = match page_hosts(args.hosts.as_deref().unwrap_or_default()) {
+            Ok(hosts) => hosts,
+            Err(error) => return refused(error, named),
+        };
+        let request = PanelCreate {
+            id: args.id,
+            lifetime: Lifetime::Persistent,
+            body: PanelBody::Web(hosts),
+            title: args.title,
+            idempotency_key: args.idempotency_key,
+            created_by: Some(self.created_by()),
+            placement: args.placement,
+            content,
+        };
+        self.create_and_wait(request, named, api, closed)
+    }
+
     /// The plugin form of `create_panel`: the checks of a plugin panel that the arguments alone
     /// decide. Its plugin and params are checked against the installs when the daemon creates it.
     fn create_plugin(
@@ -1311,6 +1888,9 @@ impl McpServer {
     ) -> Outcome {
         if args.content.is_some() {
             return refused(ToolError::invalid("a plugin panel has no content"), named);
+        }
+        if args.hosts.is_some() {
+            return refused(ToolError::invalid(HOSTS_RULE), named);
         }
         if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
             return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
@@ -1374,6 +1954,183 @@ impl McpServer {
         self.create_and_wait(request, named, api, closed)
     }
 
+    /// The panel of a project file: the one that shows it already, else a new one.
+    fn show_file(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Outcome {
+        let args: ShowFileArgs = match parse_args(arguments) {
+            Ok(args) => args,
+            Err(error) => return refused(error, None),
+        };
+        let Some(path) = args.path else {
+            return refused(ToolError::required("path"), None);
+        };
+        let path = match followed_path(&self.space().0, &path) {
+            Ok(path) => path,
+            Err(why) => return refused(ToolError::invalid_field("path", why.to_string()), None),
+        };
+        let request = PanelCreate {
+            id: None,
+            lifetime: Lifetime::Persistent,
+            body: PanelBody::File(path),
+            title: args.title,
+            idempotency_key: None,
+            created_by: Some(self.created_by()),
+            placement: args.placement,
+            content: String::new(),
+        };
+        self.create_and_wait(request, None, api, closed)
+    }
+
+    /// The caller's terminal when the call is known to come from it. An OpenCode server's claim
+    /// may be another agent's, unless the server runs for one agent alone.
+    fn proven_terminal(&self) -> Option<TermId> {
+        let own = matches!(
+            self.caller.agent_program.as_deref(),
+            None | Some(STANDALONE)
+        );
+        self.caller
+            .terminal
+            .clone()
+            .filter(|_| own && self.caller.by == CallerMatch::Terminal)
+    }
+
+    /// The result JSON of `respond`, with its audit line written: it names the requests and
+    /// the phase, never the text.
+    fn respond(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, era: Era) -> String {
+        let parsed = respond_args(arguments, self.proven_terminal());
+        let named = parsed.as_ref().ok().map(|(args, phase)| {
+            (
+                format!("{:?}", clip(&args.panel, PANEL_ID_MAX_BYTES)),
+                format!("{:?}", args.requests).replace(' ', ""),
+                phase.clone(),
+            )
+        });
+        let responded = parsed.and_then(|(args, _)| {
+            let panel = args.panel.clone();
+            let done = api.respond(args).map_err(|error| respond_refusal(&error))?;
+            Ok(Reply {
+                text: to_json(&RespondedBody {
+                    space: &self.space().0,
+                    panel: &panel,
+                    requests: done
+                        .requests
+                        .iter()
+                        .map(|&(id, phase)| RespondedRequest { id, phase })
+                        .collect(),
+                }),
+                is_error: false,
+            })
+        });
+        let (end, reply) = match responded {
+            Ok(reply) => (String::new(), reply),
+            Err(error) => (format!(" error={}", error.code), error.reply()),
+        };
+        let (panel, requests, phase) =
+            named.unwrap_or_else(|| ("null".into(), "null".into(), "null".into()));
+        let slot = self
+            .caller
+            .slot
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), |slot| format!("{slot:?}"));
+        self.audit.record(&format!(
+            "mcp respond space={:?} slot={slot} panel={panel} requests={requests} phase={phase}{end}",
+            self.space().0
+        ));
+        reply.result(era)
+    }
+
+    /// The result JSON of `tracker_add`, `tracker_update` and `tracker_remove`, with its audit
+    /// line written: it has the item's number and status, never its words.
+    fn change_item(
+        &self,
+        tool: Tool,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        era: Era,
+    ) -> String {
+        let parsed = tracker_call(tool, arguments);
+        let asked = match &parsed {
+            Ok(TrackerCall::Add { fields, .. }) => (None, fields.status),
+            Ok(TrackerCall::Update { id, fields }) => (Some(*id), fields.status),
+            Ok(TrackerCall::Remove { id }) => (Some(*id), None),
+            Err(_) => (None, None),
+        };
+        let changed = parsed.and_then(|call| {
+            api.tracker(self.proven_terminal(), call)
+                .map_err(|error| ToolError::api(&error))?
+                .map_err(|refusal| tracker_refusal(&refusal))
+        });
+        let ((item, status), end, reply) = match changed {
+            Ok(changed) => {
+                let text = format!(
+                    r#"{{"space":{},"item":{}}}"#,
+                    quoted(&self.space().0),
+                    item_json(&changed, false)
+                );
+                let reply = Reply {
+                    text,
+                    is_error: false,
+                };
+                let named = (Some(changed.item.id), Some(changed.item.status));
+                (named, String::new(), reply)
+            }
+            Err(error) => (asked, format!(" error={}", error.code), error.reply()),
+        };
+        let slot = self
+            .caller
+            .slot
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), |slot| format!("{slot:?}"));
+        self.audit.record(&format!(
+            "mcp {} space={:?} slot={slot} item={} status={}{end}",
+            tool.name(),
+            self.space().0,
+            to_json(&item),
+            to_json(&status).trim_matches('"')
+        ));
+        reply.result(era)
+    }
+
+    /// The result JSON of `tracker_list`. Items past what one frame holds are left out from the
+    /// end, and `truncated` says so. It writes no audit line.
+    fn list_items(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        id: &str,
+        era: Era,
+    ) -> String {
+        let listed = parse_args::<ListArgs>(arguments).and_then(|_| {
+            api.tracker_list(self.proven_terminal())
+                .map_err(|error| ToolError::api(&error))
+        });
+        let items: Vec<String> = match listed {
+            Ok(items) => items.iter().map(|item| item_json(item, true)).collect(),
+            Err(error) => return error.reply().result(era),
+        };
+        let count = items.len();
+        let result_of = |kept: usize| {
+            let text = format!(
+                r#"{{"space":{},"items":[{}],"count":{count},"truncated":{}}}"#,
+                quoted(&self.space().0),
+                items[..kept].join(","),
+                kept < count
+            );
+            Reply {
+                text,
+                is_error: false,
+            }
+            .result(era)
+        };
+        result_of(most_that_fit(count, |kept| {
+            fits(Some(id), &result_of(kept))
+        }))
+    }
+
     fn created_by(&self) -> CreatedBy {
         CreatedBy::Agent {
             slot: self.caller.slot.clone(),
@@ -1387,9 +2144,96 @@ impl McpServer {
         api: &dyn PanelApi,
         closed: &AtomicBool,
     ) -> Outcome {
-        match api.create(request) {
-            Ok(view) => self.wait(view, api, closed),
-            Err(error) => refused(ToolError::api(&error), named),
+        let unplaced_note = match (&request.placement, &request.body) {
+            (Some(_), _) => Some(PLACEMENT_NOTE),
+            (None, PanelBody::File(_)) => Some(FILE_UNPLACED_NOTE),
+            (None, PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_)) => None,
+        };
+        let creator = self.proven_terminal();
+        let create = || api.create_by(request.clone(), creator.clone());
+        match self.past_first_read(closed, create) {
+            Some(Ok(view)) => {
+                let deadline = Instant::now() + self.options.wait;
+                if matches!(request.body, PanelBody::Web(_)) {
+                    // Its first write is over by now, and gave way to files it found there.
+                    let kept = api.status(&view.id);
+                    if !kept.is_ok_and(|now| now.state != PanelState::Removed) {
+                        let why = format!(
+                            ".workspace/{PANELS_DIR}/{} already holds files, so no page was made; choose another id",
+                            view.id
+                        );
+                        return refused(ToolError::new("id_taken", why), Some(view.id));
+                    }
+                }
+                if !matches!(request.body, PanelBody::File(_)) {
+                    return self.wait(view, unplaced_note, api, deadline, closed);
+                }
+                // A panel that was open shows what the last reported change left: the file is
+                // read now, so that the answer is about what is on disk.
+                match self.await_read(&view.id, api, deadline, closed) {
+                    FileRead::Ended => match api.status(&view.id) {
+                        Ok(view) => self.wait(view, unplaced_note, api, deadline, closed),
+                        Err(error) => refused(ToolError::api(&error), Some(view.id)),
+                    },
+                    FileRead::Late => answered(&Shown::unread(view), false),
+                    FileRead::ChannelClosed => interrupted(&Shown::of(view)),
+                }
+            }
+            Some(Err(error)) => refused(ToolError::api(&error), named),
+            None => {
+                let entry = Entry {
+                    panel: named,
+                    end: End::Error(tool_error_code(&PanelApiError::LayoutLoading)),
+                };
+                (None, entry)
+            }
+        }
+    }
+
+    /// Waits until `deadline` for the panel's file to be read again.
+    fn await_read(
+        &self,
+        id: &str,
+        api: &dyn PanelApi,
+        deadline: Instant,
+        closed: &AtomicBool,
+    ) -> FileRead {
+        let ended = api.read_file(id);
+        loop {
+            if closed.load(Ordering::SeqCst) {
+                return FileRead::ChannelClosed;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match ended.recv_timeout(self.options.poll.min(left)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return FileRead::Ended,
+                Err(RecvTimeoutError::Timeout) if left.is_zero() => return FileRead::Late,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// Calls again every poll while the space's layout is still being read, for
+    /// [`LAYOUT_WAIT`]. A call refused that way made nothing, so it is safe to repeat. `None`
+    /// when the channel closed.
+    fn past_first_read<T>(
+        &self,
+        closed: &AtomicBool,
+        mut call: impl FnMut() -> Result<T, PanelApiError>,
+    ) -> Option<Result<T, PanelApiError>> {
+        let deadline = Instant::now() + LAYOUT_WAIT;
+        loop {
+            let answer = call();
+            let now = Instant::now();
+            if !matches!(answer, Err(PanelApiError::LayoutLoading)) || now >= deadline {
+                return Some(answer);
+            }
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            std::thread::sleep(self.options.poll.min(deadline - now));
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
         }
     }
 
@@ -1410,19 +2254,70 @@ impl McpServer {
             content: args.content,
             title: args.title,
         };
-        match api.update(&panel, update) {
-            Ok(view) => self.wait(view, api, closed),
+        let hosts = match args.hosts.as_deref().map(page_hosts).transpose() {
+            Ok(hosts) => hosts,
+            Err(error) => return refused(error, Some(panel)),
+        };
+        let updated = match hosts {
+            None => api.update(&panel, update),
+            Some(hosts) => api.update_page(&panel, update, hosts),
+        };
+        match updated {
+            Ok(view) => {
+                let deadline = Instant::now() + self.options.wait;
+                self.wait(view, None, api, deadline, closed)
+            }
             Err(error) => refused(ToolError::api(&error), Some(panel)),
         }
     }
 
     /// Reads the panel again at once, then every poll, until its state isn't `validating` or the
     /// wait is over. The first read is what makes the answer true when the call gave way to an
-    /// outside edit. The closed flag is checked only between panel calls.
-    fn wait(&self, first: PanelView, api: &dyn PanelApi, closed: &AtomicBool) -> Outcome {
+    /// outside edit. The closed flag is checked only between panel calls. The answer carries
+    /// `unplaced_note` when the panel isn't in a tile, and for a Markdown panel what is left of the
+    /// wait goes to its Mermaid blocks.
+    fn wait(
+        &self,
+        first: PanelView,
+        unplaced_note: Option<&'static str>,
+        api: &dyn PanelApi,
+        deadline: Instant,
+        closed: &AtomicBool,
+    ) -> Outcome {
         let (id, revision) = (first.id.clone(), first.revision);
-        let deadline = Instant::now() + self.options.wait;
         let mut last = Shown::of(first);
+        let answered = |mut seen: Shown, mut superseded| {
+            let mut diagrams = None;
+            if seen.view.file.body.renderer() == Some(Renderer::Markdown) {
+                // The text and the revision it belongs to: the panel may have moved on since.
+                if let Ok((view, text)) = api.content(&seen.view.id) {
+                    superseded = view.revision != revision;
+                    // An outside edit may have made it another kind of panel meanwhile.
+                    let note = view.file.body.renderer() == Some(Renderer::Markdown);
+                    seen = match shown(api, view) {
+                        Ok(seen) => seen,
+                        Err(error) => {
+                            return refused(ToolError::api(&error), Some(seen.view.id.clone()))
+                        }
+                    };
+                    if note {
+                        match check_note(&text, api, deadline, self.options.poll, closed) {
+                            Ok(found) => diagrams = found,
+                            Err(ChannelClosed) => return interrupted(&seen),
+                        }
+                    }
+                }
+            }
+            let note = unplaced_note.filter(|_| {
+                let placed = || api.is_placed(&seen.view.id);
+                seen.state() != PanelState::Removed
+                    && matches!(self.past_first_read(closed, placed), Some(Ok(false)))
+            });
+            (
+                Some(Reply::panel(&seen, superseded, note, diagrams.as_ref())),
+                entry_of(&seen),
+            )
+        };
         loop {
             if closed.load(Ordering::SeqCst) {
                 return interrupted(&last);
@@ -1432,11 +2327,11 @@ impl McpServer {
                 Err(error) => return refused(ToolError::api(&error), Some(id)),
             };
             if seen.view.revision != revision {
-                return answered(&seen, true);
+                return answered(seen, true);
             }
             let now = Instant::now();
             if seen.state() != PanelState::Validating || now >= deadline {
-                return answered(&seen, false);
+                return answered(seen, false);
             }
             last = seen;
             if closed.load(Ordering::SeqCst) {
@@ -1513,11 +2408,18 @@ impl McpServer {
             .reply(),
             Ok(status) => {
                 let seen = Shown {
-                    view: status.view,
                     scheduled: status.scheduled,
+                    ..Shown::of(status.view)
                 };
                 Reply {
-                    text: panel_json(&seen, status.superseded, Some(&status.renders), true),
+                    text: panel_json(
+                        &seen,
+                        status.superseded,
+                        Some(&status.renders),
+                        true,
+                        None,
+                        None,
+                    ),
                     is_error: false,
                 }
             }
@@ -1553,13 +2455,13 @@ impl McpServer {
             .iter()
             .map(|view| {
                 let seen = Shown {
-                    view: (*view).clone(),
                     scheduled: scheduled
                         .iter()
                         .find(|status| status.panel == view.id)
                         .cloned(),
+                    ..Shown::of((*view).clone())
                 };
-                panel_json(&seen, false, None, false)
+                panel_json(&seen, false, None, false, None, None)
             })
             .collect();
         let skipped = to_json(&list.skipped);
@@ -1581,20 +2483,9 @@ impl McpServer {
             }
             .result(era)
         };
-        let full = result_of(count);
-        if fits(Some(id), &full) {
-            return full;
-        }
-        let (mut fitting, mut over) = (0, count);
-        while over - fitting > 1 {
-            let middle = fitting + (over - fitting) / 2;
-            if fits(Some(id), &result_of(middle)) {
-                fitting = middle;
-            } else {
-                over = middle;
-            }
-        }
-        result_of(fitting)
+        result_of(most_that_fit(count, |kept| {
+            fits(Some(id), &result_of(kept))
+        }))
     }
 
     /// Writes the one audit line of an `emit_event` call: its topic cut to `TOPIC_MAX_BYTES`
@@ -1642,7 +2533,11 @@ impl McpServer {
         if let Err(refusal) = check_mcp_emit(named, payload, &self.events) {
             return self.emit_refused(topic, emit_refusal(refusal, &self.events), era);
         }
-        match api.emit(named, payload, self.caller.terminal.as_ref()) {
+        let source = CallSource {
+            terminal: self.caller.terminal.clone(),
+            session: self.stamp.clone(),
+        };
+        match api.emit(named, payload, &source) {
             Ok(Ok(cursor)) => {
                 self.audit_emit(topic, Ok(cursor.seq));
                 Reply {
@@ -1679,9 +2574,10 @@ impl McpServer {
         );
         let end = error.map_or_else(String::new, |code| format!(" error={code}"));
         self.audit.record(&format!(
-            "mcp subscribe_events space={:?} terminal={} topics={topics}{end}",
+            "mcp subscribe_events space={:?} terminal={} topics={topics}{}{end}",
             self.space().0,
-            self.audit_terminal()
+            self.audit_terminal(),
+            self.audit_agent()
         ));
     }
 
@@ -1715,28 +2611,24 @@ impl McpServer {
         if let Err(refusal) = check_patterns(&patterns) {
             return self.subscribe_refused(None, pattern_refusal(refusal), era);
         }
-        let terminal = match (&self.caller.terminal, self.caller.by) {
-            (Some(terminal), CallerMatch::Terminal) => terminal,
-            _ => {
-                let error = ToolError::new(
-                    "caller_not_terminal",
-                    "only an agent matched by its own terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET) can subscribe; this caller was matched by its working directory",
-                );
-                return self.subscribe_refused(Some(&patterns), error, era);
-            }
+        let source = match self.subscriber() {
+            Ok(source) => source,
+            Err(error) => return self.subscribe_refused(Some(&patterns), error, era),
         };
-        match api.subscribe(terminal, &patterns) {
+        match api.subscribe(&source, &patterns) {
             Ok(Ok(subscribed)) => {
                 self.audit_subscribe(Some(&patterns), None);
                 let topics: Vec<String> = subscribed.topics.iter().map(|t| quoted(t)).collect();
                 Reply {
                     text: format!(
-                        r#"{{"space":{},"terminal":{},"topics":[{}],"cursor":{{"epoch":{},"seq":{}}}}}"#,
+                        r#"{{"space":{},"terminal":{},"topics":[{}],"cursor":{{"epoch":{},"seq":{}}},"delivery":{},"note":{}}}"#,
                         quoted(&subscribed.space.0),
-                        quoted(&subscribed.terminal.0),
+                        quoted_or_null(subscribed.terminal.as_ref().map(|terminal| terminal.0.as_str())),
                         topics.join(","),
                         subscribed.cursor.epoch,
-                        subscribed.cursor.seq
+                        subscribed.cursor.seq,
+                        quoted(delivery_word(subscribed.delivery)),
+                        quoted(subscribe_note(subscribed.note))
                     ),
                     is_error: false,
                 }
@@ -1746,6 +2638,59 @@ impl McpServer {
                 self.subscribe_refused(Some(&patterns), subscribe_refusal(refusal), era)
             }
             Err(error) => self.subscribe_refused(Some(&patterns), ToolError::api(&error), era),
+        }
+    }
+
+    /// Who a `subscribe_events` call subscribes. A call OpenCode stamped is its session, which
+    /// only the shared service can be posted to. An unstamped one from an OpenCode server is
+    /// nobody's. Any other is its own terminal, with the inbox its environment names.
+    fn subscriber(&self) -> Result<CallSource, ToolError> {
+        if let Some(session) = &self.stamp {
+            return match self.caller.agent_program.as_deref() {
+                Some(SHARED_SERVICE) => Ok(CallSource {
+                    terminal: None,
+                    session: Some(session.clone()),
+                }),
+                Some(STANDALONE) => Err(ToolError::not_supported(
+                    "Combine can't deliver events to opencode --standalone. Run opencode without it.",
+                )),
+                _ => Err(ToolError::new(
+                    "inbox_unavailable",
+                    "Combine couldn't confirm that this agent runs in OpenCode's shared service, so it can't deliver events to it. Restart this MCP server and try again.",
+                )),
+            };
+        }
+        if self.codex {
+            return Err(ToolError::not_supported(events_refusal(Some("codex"))));
+        }
+        // Whatever terminal an OpenCode server claims may be another agent's.
+        let claim = self
+            .caller
+            .terminal
+            .as_ref()
+            .filter(|_| self.caller.agent_program.is_none());
+        match (claim, self.caller.by) {
+            (Some(terminal), CallerMatch::Terminal) => Ok(CallSource {
+                terminal: Some(terminal.clone()),
+                session: self
+                    .caller
+                    .agent_socket
+                    .clone()
+                    .map(|socket| AgentSession::ClaudeCode { socket }),
+            }),
+            _ => Err(ToolError::new(
+                "caller_not_terminal",
+                unknown_session_refusal(),
+            )),
+        }
+    }
+
+    /// The `agent=` field of the audit line of a call an agent's harness stamped.
+    fn audit_agent(&self) -> &'static str {
+        match (&self.stamp, self.codex) {
+            (Some(_), _) => " agent=opencode",
+            (None, true) => " agent=codex",
+            (None, false) => "",
         }
     }
 
@@ -1767,11 +2712,19 @@ impl McpServer {
         } else {
             Err(ToolError::invalid("arguments must be an object"))
         };
-        let ended = parsed.and_then(|UnsubscribeArgs {}| match &self.caller.terminal {
-            Some(terminal) => api
-                .unsubscribe(terminal)
-                .map_err(|error| ToolError::api(&error)),
-            None => Ok(false),
+        let ended = parsed.and_then(|UnsubscribeArgs {}| {
+            // A stamped call ends its own session's, never the terminal's its channel claims,
+            // and an OpenCode server's unstamped call ends nothing.
+            let own_terminal = self.stamp.is_none() && self.caller.agent_program.is_none();
+            let source = CallSource {
+                terminal: self.caller.terminal.clone().filter(|_| own_terminal),
+                session: self.stamp.clone(),
+            };
+            if source == CallSource::default() {
+                return Ok(false);
+            }
+            api.unsubscribe(&source)
+                .map_err(|error| ToolError::api(&error))
         });
         let (end, reply) = match ended {
             Ok(ended) => (
@@ -1785,9 +2738,10 @@ impl McpServer {
             Err(error) => (format!("error={}", error.code), error.reply().result(era)),
         };
         self.audit.record(&format!(
-            "mcp unsubscribe_events space={:?} terminal={} {end}",
+            "mcp unsubscribe_events space={:?} terminal={}{} {end}",
             self.space().0,
-            self.audit_terminal()
+            self.audit_terminal(),
+            self.audit_agent()
         ));
         reply
     }
@@ -2132,6 +3086,81 @@ impl McpServer {
         result_of(fitting)
     }
 
+    /// The result JSON of `list_tiles`: the space's layout tabs and the largest prefix of their
+    /// tiles whose encoded result stays under the cap and fits one frame. `None` when the channel
+    /// closed. It writes no audit line.
+    fn list_tiles(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+        id: &str,
+        era: Era,
+    ) -> Option<String> {
+        if let Err(error) = parse_args::<ListArgs>(arguments) {
+            return Some(error.reply().result(era));
+        }
+        let listed = self
+            .past_first_read(closed, || api.layout())?
+            .and_then(|layout| Ok((layout, api.list()?.panels)));
+        let (layout, panels) = match listed {
+            Ok(listed) => listed,
+            Err(error) => return Some(ToolError::api(&error).reply().result(era)),
+        };
+        let tabs: Vec<Vec<String>> = layout
+            .tabs
+            .iter()
+            .map(|tab| tile_entries(tab, &panels))
+            .collect();
+        let count = tabs.iter().map(Vec::len).sum();
+        let result_of = |kept: usize| {
+            let mut left = kept;
+            let listed: Vec<String> = layout
+                .tabs
+                .iter()
+                .zip(&tabs)
+                .enumerate()
+                .map(|(index, (tab, tiles))| {
+                    let take = left.min(tiles.len());
+                    left -= take;
+                    format!(
+                        r#"{{"tab":{},"position":{},"name":{},"tiles":[{}]}}"#,
+                        quoted(tab.id.as_str()),
+                        index + 1,
+                        quoted_or_null(tab.name.as_deref()),
+                        tiles[..take].join(",")
+                    )
+                })
+                .collect();
+            Reply {
+                text: format!(
+                    r#"{{"space":{},"tabs":[{}],"truncated":{},"note":{}}}"#,
+                    quoted(&self.space().0),
+                    listed.join(","),
+                    kept < count,
+                    quoted(TILES_NOTE)
+                ),
+                is_error: false,
+            }
+            .result(era)
+        };
+        let ok = |result: &str| result.len() < LIST_TILES_MAX && fits(Some(id), result);
+        let full = result_of(count);
+        if ok(&full) {
+            return Some(full);
+        }
+        let (mut fitting, mut over) = (0, count);
+        while over - fitting > 1 {
+            let middle = fitting + (over - fitting) / 2;
+            if ok(&result_of(middle)) {
+                fitting = middle;
+            } else {
+                over = middle;
+            }
+        }
+        Some(result_of(fitting))
+    }
+
     /// The result JSON of `get_kind`: the kind's definition as canonical JSON, with its
     /// selection and hashes. A kind file is at most 64 KiB, so the result always fits one frame.
     /// It writes no audit line.
@@ -2347,7 +3376,7 @@ fn pattern_refusal(refusal: PatternRefusal) -> ToolError {
     })
 }
 
-/// The tool error of a refused subscription. The text is fixed: never a pattern or an app.
+/// The tool error of a refused subscription. The text never quotes a pattern or an app.
 fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
     match refusal {
         SubscribeRefusal::Invalid(refusal) => pattern_refusal(refusal),
@@ -2358,13 +3387,44 @@ fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
             "no_agent_status",
             "this terminal reports no agent status, so Combine can't tell when it is blocked; subscribe again once it reports status",
         ),
-        SubscribeRefusal::UnverifiedApp => {
-            ToolError::not_supported(unverified_app_message(VERIFIED_APPS))
-        }
+        SubscribeRefusal::UnverifiedApp(why) => ToolError::not_supported(why),
         SubscribeRefusal::EventStreamOpen => ToolError::new(
             "delivery_mode_active",
-            "this terminal receives events through an events/stream push; a terminal gets events as typed prompts or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",
+            "this agent receives events through an events/stream push; an agent gets events through subscribe_events or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",
         ),
+        SubscribeRefusal::OtherSession => ToolError::new(
+            "caller_not_terminal",
+            "This Claude Code session isn't the one in its terminal, so Combine can't deliver events to it.",
+        ),
+        SubscribeRefusal::UnknownSession => {
+            ToolError::new("caller_not_terminal", unknown_session_refusal())
+        }
+        SubscribeRefusal::Subagent => ToolError::not_supported(
+            "A subagent's session can't subscribe; the main agent can.",
+        ),
+        SubscribeRefusal::Unconfirmed(name) => ToolError::new(
+            "inbox_unavailable",
+            format!("Combine couldn't confirm this session with {name}, so it can't deliver events to it. Try again."),
+        ),
+    }
+}
+
+/// `delivery` in the reply of `subscribe_events`.
+fn delivery_word(delivery: SubscriptionDelivery) -> &'static str {
+    match delivery {
+        SubscriptionDelivery::Inbox => "inbox",
+        SubscriptionDelivery::Prompt | SubscriptionDelivery::Stream => "prompt",
+    }
+}
+
+/// `note` in the reply of `subscribe_events`: how events reach the agent.
+fn subscribe_note(note: SubscribeNote) -> &'static str {
+    match note {
+        SubscribeNote::Inbox => "Events are written to this session's inbox. Combine can't confirm that a delivery was read.",
+        SubscribeNote::Queued => "Events are queued in this session's inbox.",
+        SubscribeNote::Bypass => "This session bypasses permission prompts, so its inbox would hold the events. They are typed into the terminal instead.",
+        SubscribeNote::Unproven => "This session's inbox couldn't be confirmed, so events are typed into the terminal instead.",
+        SubscribeNote::Typed => "Events are typed into this terminal as prompts.",
     }
 }
 

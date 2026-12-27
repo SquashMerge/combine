@@ -112,9 +112,10 @@ test('node, column and field tables represent the live member inventory', () => 
   assert.match(guide, /`tooltip` \(V7 #246\)/);
 
   const objects = tableRows(guide, '| Object | Required | Optional |');
-  assert.deepEqual(objects.map(([name]) => name), ['Column', 'Field']);
+  assert.deepEqual(objects.map(([name]) => name), ['Column', 'Field', '`about`']);
   checkMembers(objects[0][1], objects[0][2], schema.COLUMN_MEMBERS, { filter: binder.DEFAULT_FILTER });
   checkMembers(objects[1][1], objects[1][2], schema.FIELD_MEMBERS);
+  checkMembers(objects[2][1], objects[2][2], schema.ABOUT_MEMBERS);
 
   for (const [prefix, values, suffix] of [
     ['- A `piece` is one of ', schema.PIECES, '.'],

@@ -13,22 +13,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use combine_protocol::{DroppedNotice, JsonRpcMessage, TermId};
+use combine_protocol::{DroppedNotice, JsonRpcMessage, PageHosts, TermId};
 use tokio::sync::mpsc::Sender;
 
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
-    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind,
-    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics,
-    PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed,
-    TokenBucket, TopicList,
+    sample_lines_json, AgentItem, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
+    EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType,
+    Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller, Responded,
+    SubscribeRefusal, Subscribed, TokenBucket, TopicList, TrackerCall, TrackerRefusal,
 };
-use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId};
+use crate::mcp_server::{
+    CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi, RespondArgs, RespondError,
+};
+use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId, SpaceLayout};
 use crate::ports::{
-    LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
+    BlockCheck, BlockReply, DiagramCheck, LoaderEngine, LoaderEngineError, LoaderRequest,
+    LoaderRun, SourceCatalog, WallClock,
 };
 
 /// The server loop's end of a channel. Dropping it closes the channel.
@@ -40,6 +43,8 @@ pub(super) struct McpLink {
     /// For a channel opened for a verified terminal: the terminal, whose space the server loop
     /// moves the channel's with. `None` for a channel that keeps its space.
     follows: Option<TermId>,
+    /// The caller's folder, where a stamped call may act.
+    folder: Option<SpaceId>,
     /// Debited only by the server loop. A new binding is still the same channel.
     pub(super) emit_bucket: TokenBucket,
     /// `None` until enrollment; an enrolled channel can have an empty catalogue (`Some(None)`).
@@ -239,6 +244,16 @@ impl McpLink {
             .filter(|now| now.0.starts_with('/') && *now != self.space())
     }
 
+    /// The folder a stamped call of the channel has acted in instead of its space.
+    pub(super) fn visited(&self) -> Option<SpaceId> {
+        self.space.visited()
+    }
+
+    /// The caller's folder: a stamped call of the channel may act there at any time.
+    pub(super) fn folder(&self) -> Option<&SpaceId> {
+        self.folder.as_ref()
+    }
+
     pub(super) fn move_to(&self, space: SpaceId) {
         self.space.set(space);
     }
@@ -269,6 +284,7 @@ pub(super) struct ChannelStart {
     pub inbox: Sender<ConnEvent>,
     pub audit: Arc<dyn McpAudit>,
     pub loader: Arc<dyn LoaderEngine>,
+    pub diagram_check: Arc<dyn DiagramCheck>,
     /// Stamps `run_loader`'s sample lines with when they were read.
     pub wall: Arc<dyn WallClock>,
     pub options: McpOptions,
@@ -291,6 +307,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         inbox,
         audit,
         loader,
+        diagram_check,
         wall,
         options,
         events,
@@ -307,6 +324,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         _ => None,
     };
     let link_space = space.clone();
+    let folder = caller.folder.clone();
     let closed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&closed);
     thread::Builder::new()
@@ -321,6 +339,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 conn,
                 handle: panels,
                 loader,
+                diagram_check,
                 wall,
                 events_enrolled: Cell::new(false),
                 #[cfg(feature = "test-support")]
@@ -340,6 +359,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         closed,
         space: link_space,
         follows,
+        folder,
         emit_bucket: TokenBucket::full(events.emit_per_sec, events.emit_burst, now),
         events_baseline: None,
     })
@@ -407,6 +427,7 @@ struct SpacePanels {
     conn: ConnectionId,
     handle: PanelHandle,
     loader: Arc<dyn LoaderEngine>,
+    diagram_check: Arc<dyn DiagramCheck>,
     wall: Arc<dyn WallClock>,
     events_enrolled: Cell<bool>,
     #[cfg(feature = "test-support")]
@@ -434,11 +455,54 @@ impl PanelApi for SpacePanels {
     }
 
     fn create(&self, create: PanelCreate) -> Result<PanelView, PanelApiError> {
-        self.handle.create(&self.space.get(), create)
+        self.create_by(create, None)
+    }
+
+    fn create_by(
+        &self,
+        create: PanelCreate,
+        creator: Option<TermId>,
+    ) -> Result<PanelView, PanelApiError> {
+        self.handle
+            .create_for_agent(&self.space.get(), create, creator)
+    }
+
+    fn respond(&self, args: RespondArgs) -> Result<Responded, RespondError> {
+        self.handle.respond(&self.space.get(), args)
+    }
+
+    fn tracker(
+        &self,
+        by: Option<TermId>,
+        call: TrackerCall,
+    ) -> Result<Result<AgentItem, TrackerRefusal>, PanelApiError> {
+        self.handle.tracker(&self.space.get(), by, call)
+    }
+
+    fn tracker_list(&self, by: Option<TermId>) -> Result<Vec<AgentItem>, PanelApiError> {
+        self.handle.tracker_list(&self.space.get(), by)
+    }
+
+    fn layout(&self) -> Result<SpaceLayout, PanelApiError> {
+        self.handle.layout(&self.space.get())
+    }
+
+    fn is_placed(&self, panel: &str) -> Result<bool, PanelApiError> {
+        self.handle.is_placed(&self.space.get(), panel)
     }
 
     fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError> {
         self.handle.update(&self.space.get(), id, update)
+    }
+
+    fn update_page(
+        &self,
+        id: &str,
+        update: PanelUpdate,
+        hosts: PageHosts,
+    ) -> Result<PanelView, PanelApiError> {
+        self.handle
+            .update_page(&self.space.get(), id, update, Some(hosts))
     }
 
     fn remove(&self, id: &str) -> Result<PanelView, PanelApiError> {
@@ -447,6 +511,10 @@ impl PanelApi for SpacePanels {
 
     fn status(&self, id: &str) -> Result<PanelView, PanelApiError> {
         self.handle.status(&self.space.get(), id)
+    }
+
+    fn read_file(&self, id: &str) -> std::sync::mpsc::Receiver<()> {
+        self.handle.read_file(&self.space.get(), id)
     }
 
     fn list(&self) -> Result<PanelList, PanelApiError> {
@@ -465,15 +533,10 @@ impl PanelApi for SpacePanels {
         &self,
         topic: &str,
         payload: &str,
-        terminal: Option<&TermId>,
+        source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
-        self.handle.emit_from_mcp(
-            self.conn,
-            self.space.get(),
-            topic,
-            payload,
-            terminal.cloned(),
-        )
+        self.handle
+            .emit_from_mcp(self.conn, self.space.get(), topic, payload, source.clone())
     }
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
@@ -525,19 +588,19 @@ impl PanelApi for SpacePanels {
 
     fn subscribe(
         &self,
-        terminal: &TermId,
+        source: &CallSource,
         patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.handle.subscribe(
             &self.space.get(),
             self.conn,
-            terminal.clone(),
+            source.clone(),
             patterns.to_vec(),
         )
     }
 
-    fn unsubscribe(&self, terminal: &TermId) -> Result<bool, PanelApiError> {
-        self.handle.unsubscribe(terminal.clone())
+    fn unsubscribe(&self, source: &CallSource) -> Result<bool, PanelApiError> {
+        self.handle.unsubscribe(source.clone())
     }
 
     fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
@@ -554,6 +617,14 @@ impl PanelApi for SpacePanels {
 
     fn refresh(&self, panel: &str) -> Result<Refreshed, RefreshRefusal> {
         self.handle.refresh(&self.space.get(), panel)
+    }
+
+    fn content(&self, id: &str) -> Result<(PanelView, String), PanelApiError> {
+        self.handle.get(&self.space.get(), id)
+    }
+
+    fn check_block(&self, block: BlockCheck) -> BlockReply {
+        self.diagram_check.check_block(block)
     }
 
     /// Blocks the tool thread, never the server loop.
@@ -648,6 +719,9 @@ mod tests {
                 slot: None,
                 by: CallerMatch::Cwd,
                 terminal: None,
+                folder: None,
+                agent_socket: None,
+                agent_program: None,
             },
             McpOptions {
                 wait: Duration::from_millis(50),
@@ -702,7 +776,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: Option<&TermId>,
+            _: &CallSource,
         ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
             self.note(Ok(Ok(EventCursor { epoch: 7, seq: 1 })))
         }
@@ -729,6 +803,9 @@ mod tests {
                 slot: None,
                 by: CallerMatch::Terminal,
                 terminal: Some(TermId("hc:t1".to_string())),
+                folder: None,
+                agent_socket: None,
+                agent_program: None,
             },
             McpOptions {
                 wait: Duration::from_millis(50),

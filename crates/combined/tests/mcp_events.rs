@@ -14,12 +14,13 @@ mod mcp_support;
 #[cfg(feature = "test-support")]
 mod panel_support;
 
-use combine_protocol::{HostId, TermId};
+use combine_protocol::{HostId, SubscriptionDelivery, TermId};
 use combined::core::{
-    format_rfc3339_ms, topic_list, unverified_app_message, AppendTime, BuiltIn, BuiltInNote,
-    CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, EventType, IdSource, ListenedTopic,
-    Listeners, PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed,
-    TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES, VERIFIED_APPS,
+    events_refusal, format_rfc3339_ms, topic_list, unknown_session_refusal, AppendTime, BuiltIn,
+    BuiltInNote, CallSource, CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, EventType,
+    IdSource, ListenedTopic, Listeners, PanelApiError, PatternRefusal, ResolvedCaller,
+    SubscribeNote, SubscribeRefusal, Subscribed, TopicList, TriggerRejection, BUILT_IN_TOPICS,
+    BUILT_IN_TYPES, CTX_TYPES,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{EventCursor, Millis, SpaceId};
@@ -1101,9 +1102,11 @@ type SubscribeAnswer = Result<Result<Subscribed, SubscribeRefusal>, PanelApiErro
 fn subscribed() -> Subscribed {
     Subscribed {
         space: SpaceId(SPACE.to_owned()),
-        terminal: TermId("fake:t1".to_owned()),
+        terminal: Some(TermId("fake:t1".to_owned())),
         topics: vec!["agent/*".to_owned()],
         cursor: EventCursor { epoch: 9, seq: 4 },
+        delivery: SubscriptionDelivery::Prompt,
+        note: SubscribeNote::Typed,
     }
 }
 
@@ -1193,12 +1196,13 @@ impl PanelApi for EventsApi {
         &self,
         topic: &str,
         payload: &str,
-        terminal: Option<&TermId>,
+        source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
-        self.emits
-            .lock()
-            .unwrap()
-            .push((topic.to_owned(), payload.to_owned(), terminal.cloned()));
+        self.emits.lock().unwrap().push((
+            topic.to_owned(),
+            payload.to_owned(),
+            source.terminal.clone(),
+        ));
         self.emit.lock().unwrap().clone()
     }
 
@@ -1208,18 +1212,21 @@ impl PanelApi for EventsApi {
 
     fn subscribe(
         &self,
-        terminal: &TermId,
+        source: &CallSource,
         patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.subscribes
             .lock()
             .unwrap()
-            .push((terminal.clone(), patterns.to_vec()));
+            .push((source.terminal.clone().unwrap(), patterns.to_vec()));
         self.subscribe.lock().unwrap().clone()
     }
 
-    fn unsubscribe(&self, terminal: &TermId) -> Result<bool, PanelApiError> {
-        self.unsubscribes.lock().unwrap().push(terminal.clone());
+    fn unsubscribe(&self, source: &CallSource) -> Result<bool, PanelApiError> {
+        self.unsubscribes
+            .lock()
+            .unwrap()
+            .push(source.terminal.clone().unwrap());
         self.unsubscribe.lock().unwrap().clone()
     }
 }
@@ -1245,6 +1252,9 @@ fn caller(terminal: Option<&str>) -> ResolvedCaller {
         slot: None,
         by: CallerMatch::Terminal,
         terminal: terminal.map(|term| TermId(format!("fake:{term}"))),
+        folder: None,
+        agent_socket: None,
+        agent_program: None,
     }
 }
 
@@ -2085,7 +2095,7 @@ fn the_delivery_tool_descriptions_state_their_limits_framing_and_untrusted_data(
         "32",
         "10 s per subscription",
         "one send in flight",
-        "no longer a verified one",
+        "can no longer take events",
         "[combine event]",
         "caller_not_terminal",
         "not_supported",
@@ -2165,6 +2175,8 @@ fn subscribe_events_answers_space_terminal_topics_and_cursor(era: Era) {
             "terminal": "fake:t1",
             "topics": ["agent/*", "panel.state"],
             "cursor": {"epoch": 42, "seq": 7},
+            "delivery": "prompt",
+            "note": "Events are typed into this terminal as prompts.",
         })
     );
     assert_eq!(
@@ -2183,10 +2195,7 @@ fn subscribe_events_from_a_cwd_caller_is_caller_not_terminal(era: Era) {
     let api = EventsApi::new();
     let answered = subscribe(era, &server, &api, r#"{"topics":["agent/*"]}"#);
     assert_eq!(code(&answered), "caller_not_terminal");
-    assert_eq!(
-        message(&answered),
-        "only an agent matched by its own terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET) can subscribe; this caller was matched by its working directory"
-    );
+    assert_eq!(message(&answered), unknown_session_refusal());
     assert!(api.subscribes().is_empty());
 
     // Only a match by terminal counts, whatever else the caller carries.
@@ -2218,9 +2227,9 @@ fn subscribe_refusals_map_to_their_codes(era: Era) {
             "this terminal reports no agent status, so Combine can't tell when it is blocked; subscribe again once it reports status".to_owned(),
         ),
         (
-            SubscribeRefusal::UnverifiedApp,
+            SubscribeRefusal::UnverifiedApp(events_refusal(None)),
             "not_supported",
-            unverified_app_message(VERIFIED_APPS),
+            events_refusal(None),
         ),
         (
             SubscribeRefusal::Invalid(PatternRefusal::Grammar),
@@ -2248,7 +2257,7 @@ fn no_subscribe_message_quotes_a_pattern_or_app(era: Era) {
     for refusal in [
         SubscribeRefusal::Unsupported,
         SubscribeRefusal::NoAgentStatus,
-        SubscribeRefusal::UnverifiedApp,
+        SubscribeRefusal::UnverifiedApp(events_refusal(Some("combinetest"))),
     ] {
         let api = EventsApi::subscribing(Ok(Err(refusal)));
         let answered = subscribe(era, &server, &api, &arguments);
@@ -2319,7 +2328,10 @@ fn subscribe_and_unsubscribe_write_one_audit_line_each(era: Era) {
     for (refusal, code) in [
         (SubscribeRefusal::Unsupported, "not_supported"),
         (SubscribeRefusal::NoAgentStatus, "no_agent_status"),
-        (SubscribeRefusal::UnverifiedApp, "not_supported"),
+        (
+            SubscribeRefusal::UnverifiedApp(events_refusal(None)),
+            "not_supported",
+        ),
     ] {
         let api = EventsApi::subscribing(Ok(Err(refusal)));
         assert_eq!(
@@ -2490,13 +2502,13 @@ impl PanelApi for BusApi {
         &self,
         topic: &str,
         payload: &str,
-        terminal: Option<&TermId>,
+        source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         Ok(self.bus.lock().unwrap().emit(
             &SpaceId(SPACE.to_owned()),
             topic,
             payload,
-            terminal.cloned(),
+            source.terminal.clone(),
             self.at(),
             &mut *self.ids.lock().unwrap(),
         ))

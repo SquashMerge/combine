@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "github",
-  "release": "2.2.1",
+  "release": "2.4.0",
   "description": "Open issues, open pull requests, recent Actions runs, and details, checks and diffs for selected GitHub.com items, through gh",
   "capabilities": {
     "cli": [
@@ -22,7 +22,10 @@
       "github-issue-detail",
       "github-pr-detail",
       "github-pr-checks",
-      "github-pr-diff"
+      "github-pr-diff",
+      "github-pr-review",
+      "github-branch-pr",
+      "github-file"
     ]
   },
   "panels": {
@@ -111,6 +114,12 @@
     "diff": {
       "title": "Diff",
       "kind": "combine@1/diff",
+      "loader": "diff.js",
+      "refresh": { "interval_secs": 60 }
+    },
+    "branch-review": {
+      "title": "Branch reviews",
+      "kind": "combine@1/branch-review",
       "loader": "diff.js",
       "refresh": { "interval_secs": 60 }
     },

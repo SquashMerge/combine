@@ -15,16 +15,19 @@
 //! so it keeps its indentation too. Every other text from a daemon is trimmed.
 
 use combine_protocol::{
-    ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
-    EmitEvent, ErrorCode, EventPayload, ExecutionManifest, GetExecutionManifest, GetKind, GetPanel,
-    GetPanelResult, HostId, ManifestParam, PageRefusalCode, PageRequestedOutcome, Panel,
-    PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelRefreshProvenance,
+    ApprovePanel, BasePart, ChooseWorktree, ClientMessage, ClosePanel, ClosedPanel, CountWorktree,
+    CreateAndPlace, CreateParams, CreatedBy, EmitEvent, ErrorCode, EventPayload, ExecutionManifest,
+    FileBaseResult, FollowedFile, GetExecutionManifest, GetFileBase, GetKind, GetPanel,
+    GetPanelResult, GetSnippet, GitOperation, HostId, ListFiles, ListWorktrees, ManifestParam,
+    OpenFile, PageAskReason, PageRefusalCode, PageRequestedOutcome, PageSummary, Panel, PanelError,
+    PanelKind, PanelLifetime, PanelPart, PanelRefresh, PanelRefreshProvenance,
     PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend, PanelState, PanelSummary,
     PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
-    PluginPanel, PluginScope, RecordsJson, RefreshKind, RenderStatus, Renderer, ReopenPanel,
-    ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultDescriptor,
-    ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, SpacePlugins, StringFormat,
+    PluginPanel, PluginScope, PluginTarget, RecordsJson, RefreshKind, RenderStatus, Renderer,
+    ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultChanges,
+    ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing,
+    SettingsState, SkippedPanel, SkippedPlugin, SnippetResult, SpacePlugins, StringFormat, Subject,
+    WorktreeChosenResult, WorktreeCountResult, WorktreesResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -32,6 +35,7 @@ use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use super::spawn::IpcSkippedPanel;
+use super::threads::{thread_done_event, thread_event, IpcPanelThread};
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{
     check_refresh_retry, present_decimal, DetailCall, DetailDelivery, Outbound, RequestKind,
@@ -42,7 +46,7 @@ use crate::hosts::panels::{
 };
 use crate::hosts::record_bytes::{array_bytes, result_bytes, ResultBytes};
 use crate::hosts::service::HostsService;
-use crate::hosts::text::{display_text, is_blank, panel_error_text};
+use crate::hosts::text::{display_text, is_blank, panel_error_text, whole_text};
 
 /// The event the webview listens on for every panel list, fetched panel, refusal and
 /// disconnect.
@@ -131,6 +135,135 @@ pub struct IpcResultAnnouncement {
     /// The IDs of the kept later pages, oldest first; absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub later_pages: Vec<DecimalU64>,
+    /// What the result is of, when it was loaded for a selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Subject>,
+    /// What a local changes panel's result is a diff of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<IpcResultChanges>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcResultChanges {
+    pub base: String,
+    pub commit: Option<String>,
+    pub branch: Option<String>,
+    pub doing: Option<GitOperation>,
+    pub conflicts: u64,
+    pub new_files_left_out: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// As the daemon names it, since a choice sends it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+}
+
+impl From<ResultChanges> for IpcResultChanges {
+    fn from(changes: ResultChanges) -> Self {
+        IpcResultChanges {
+            base: display_text(&changes.base),
+            commit: changes.commit.as_deref().map(display_text),
+            branch: changes.branch.as_deref().map(display_text),
+            doing: changes.doing,
+            conflicts: changes.conflicts,
+            new_files_left_out: changes.new_files_left_out,
+            prefix: changes.prefix,
+            worktree: changes.worktree,
+        }
+    }
+}
+
+/// The worktrees of a space's repository, or why git couldn't list them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcWorktrees {
+    List {
+        worktrees: Vec<IpcWorktree>,
+        left_out: u64,
+    },
+    Problem {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcWorktree {
+    /// As the daemon names it, since a choice sends it back.
+    pub path: String,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub changed_ms: Option<u64>,
+    pub locked: bool,
+    pub own: bool,
+}
+
+impl From<WorktreesResult> for IpcWorktrees {
+    fn from(result: WorktreesResult) -> Self {
+        match result {
+            WorktreesResult::List {
+                worktrees,
+                left_out,
+            } => IpcWorktrees::List {
+                worktrees: worktrees
+                    .into_iter()
+                    .map(|worktree| IpcWorktree {
+                        path: worktree.path,
+                        branch: worktree.branch.as_deref().map(display_text),
+                        commit: worktree.commit.as_deref().map(display_text),
+                        changed_ms: worktree.changed_ms,
+                        locked: worktree.locked,
+                        own: worktree.own,
+                    })
+                    .collect(),
+                left_out,
+            },
+            WorktreesResult::Problem { code, message } => IpcWorktrees::Problem {
+                code: display_text(&code),
+                message: display_text(&message),
+            },
+        }
+    }
+}
+
+/// How many files differ in a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcWorktreeCount {
+    Count {
+        files: Option<u64>,
+        changed_ms: Option<u64>,
+    },
+    Stopped,
+    Problem {
+        code: String,
+        message: String,
+    },
+}
+
+impl From<WorktreeCountResult> for IpcWorktreeCount {
+    fn from(result: WorktreeCountResult) -> Self {
+        match result {
+            WorktreeCountResult::Count { files, changed_ms } => {
+                IpcWorktreeCount::Count { files, changed_ms }
+            }
+            WorktreeCountResult::Stopped => IpcWorktreeCount::Stopped,
+            WorktreeCountResult::Problem { code, message } => IpcWorktreeCount::Problem {
+                code: display_text(&code),
+                message: display_text(&message),
+            },
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -158,6 +291,12 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
                 .into_iter()
                 .map(DecimalU64)
                 .collect(),
+            subject: announcement.subject.map(|subject| Subject {
+                id: display_text(&subject.id),
+                label: display_text(&subject.label),
+                worktree: subject.worktree.clone(),
+            }),
+            changes: announcement.changes.map(|changes| (*changes).into()),
         }
     }
 }
@@ -175,6 +314,15 @@ pub struct IpcPluginPanel {
     /// The failed run a Retry names (#425), while the panel has no result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_generation: Option<DecimalU64>,
+    /// The plugin whose source review clears this failure, passed back to the daemon as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_approval: Option<PluginTarget>,
+    /// The worktree a local changes panel was made to show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// The topics an Events panel shows, separated by spaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topics: Option<String>,
 }
 
 impl From<PluginPanel> for IpcPluginPanel {
@@ -191,6 +339,10 @@ impl From<PluginPanel> for IpcPluginPanel {
             },
             selection_empty: plugin.selection_empty,
             failed_generation: plugin.failed_generation.map(DecimalU64),
+            source_approval: plugin.source_approval.map(|target| *target),
+            worktree: plugin.worktree.map(|name| *name),
+            // Whole: the webview reads its topics, and the protocol checked and bounded them.
+            topics: plugin.topics.map(|topics| *topics),
         }
     }
 }
@@ -207,6 +359,64 @@ pub struct IpcPanelSummary {
     pub created_by: Option<IpcCreatedBy>,
     pub lifetime: PanelLifetime,
     pub plugin: Option<IpcPluginPanel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<IpcFollowedFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<IpcPageSummary>,
+}
+
+/// A web panel's page: what the tile says of it, and what the user is asked. The name of its
+/// stored data stays here: only the pages themselves need it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcPageSummary {
+    pub version: Option<String>,
+    pub hosts: Vec<String>,
+    pub files: DecimalU64,
+    pub bytes: DecimalU64,
+    pub made_here: bool,
+    pub ask: Option<PageAskReason>,
+    pub new_hosts: Vec<String>,
+    pub changed: Vec<String>,
+    pub changed_more: DecimalU64,
+    pub problem: Option<String>,
+}
+
+impl From<PageSummary> for IpcPageSummary {
+    fn from(page: PageSummary) -> Self {
+        let shown = |texts: Vec<String>| texts.iter().map(|text| whole_text(text)).collect();
+        IpcPageSummary {
+            version: page.version,
+            hosts: shown(page.hosts),
+            files: DecimalU64(page.files),
+            bytes: DecimalU64(page.bytes),
+            made_here: page.made_here,
+            ask: page.ask,
+            new_hosts: shown(page.new_hosts),
+            changed: shown(page.changed),
+            changed_more: DecimalU64(page.changed_more),
+            problem: page.problem.map(|problem| panel_error_text(&problem)),
+        }
+    }
+}
+
+/// The project file a panel shows, and why its last text is all there is to show now. The path is
+/// as the daemon wrote it: the webview compares it to tell when a panel names another file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcFollowedFile {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl From<FollowedFile> for IpcFollowedFile {
+    fn from(file: FollowedFile) -> Self {
+        IpcFollowedFile {
+            path: file.path,
+            problem: file.problem.map(|problem| panel_error_text(&problem)),
+        }
+    }
 }
 
 impl From<PanelSummary> for IpcPanelSummary {
@@ -224,6 +434,8 @@ impl From<PanelSummary> for IpcPanelSummary {
             created_by: summary.created_by.map(Into::into),
             lifetime: summary.lifetime,
             plugin: summary.plugin.map(Into::into),
+            file: summary.file.map(|file| (*file).into()),
+            page: summary.page.map(|page| (*page).into()),
         }
     }
 }
@@ -300,6 +512,9 @@ pub struct IpcPanelContent {
     /// The bytes of that retention's result text outside the records; absent with `record_bytes`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub envelope_bytes: Option<u32>,
+    /// Where the next part of a file panel's text starts; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<u32>,
 }
 
 impl From<Panel> for IpcPanelContent {
@@ -321,6 +536,7 @@ impl From<Panel> for IpcPanelContent {
             result: panel.result,
             record_bytes,
             envelope_bytes,
+            next: panel.next,
         }
     }
 }
@@ -446,6 +662,8 @@ pub struct IpcPanelTypeListing {
     pub panel_type: String,
     pub title: String,
     pub produces: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fills: Option<String>,
     pub params: Vec<IpcParamListing>,
 }
 
@@ -456,6 +674,7 @@ impl From<PanelTypeListing> for IpcPanelTypeListing {
             panel_type: listing.panel_type,
             title: listing.title,
             produces: listing.produces,
+            fills: listing.fills.map(|kind| display_text(&kind)),
             params: listing.params.into_iter().map(Into::into).collect(),
         }
     }
@@ -553,6 +772,21 @@ impl From<SpacePlugins> for IpcSpacePlugins {
     rename_all_fields = "camelCase"
 )]
 pub enum IpcPanelsEvent {
+    Thread {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        panel: String,
+        thread: Option<IpcPanelThread>,
+    },
+    ThreadDone {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+        id: Option<DecimalU64>,
+        differs: bool,
+    },
     DetailModal {
         host_id: String,
         native_session: DecimalU64,
@@ -640,6 +874,41 @@ pub enum IpcPanelsEvent {
         space: String,
         panel: String,
     },
+    Files {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        files: Vec<String>,
+        truncated: bool,
+    },
+    FileBase {
+        host_id: String,
+        request: DecimalU64,
+        path: String,
+        base: Option<String>,
+        commit: Option<String>,
+        result: FileBaseResult,
+    },
+    Snippet {
+        host_id: String,
+        request: DecimalU64,
+        result: SnippetResult,
+    },
+    Worktrees {
+        host_id: String,
+        request: DecimalU64,
+        result: IpcWorktrees,
+    },
+    WorktreeCount {
+        host_id: String,
+        request: DecimalU64,
+        result: IpcWorktreeCount,
+    },
+    WorktreeChosen {
+        host_id: String,
+        request: DecimalU64,
+        result: WorktreeChosenResult,
+    },
     SettingSaved {
         host_id: String,
         request: DecimalU64,
@@ -672,6 +941,14 @@ pub enum IpcPanelsEvent {
         space: String,
         key: String,
         reason: combine_protocol::SelectionClearReason,
+    },
+    /// Without a `view` or an `error` the space has no view any more.
+    ChangesReviews {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        view: Option<Box<IpcDetailView>>,
+        error: Option<IpcPanelError>,
     },
     PageRequested {
         host_id: String,
@@ -736,6 +1013,18 @@ pub struct IpcDetailView {
     state: PanelState,
     error: Option<IpcPanelError>,
     plugin: IpcPluginPanel,
+}
+
+impl From<combine_protocol::DetailModalView> for IpcDetailView {
+    fn from(view: combine_protocol::DetailModalView) -> Self {
+        IpcDetailView {
+            panel: view.panel,
+            title: display_text(&view.title),
+            state: view.state,
+            error: view.error.map(Into::into),
+            plugin: view.plugin.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -852,16 +1141,7 @@ pub(super) fn detail_event(delivery: &DetailDelivery) -> IpcPanelsEvent {
             detail_outcome,
         },
         DetailEvent::State(views) => IpcDetailEvent::State {
-            views: views
-                .into_iter()
-                .map(|view| IpcDetailView {
-                    panel: view.panel,
-                    title: display_text(&view.title),
-                    state: view.state,
-                    error: view.error.map(Into::into),
-                    plugin: view.plugin.into(),
-                })
-                .collect(),
+            views: views.into_iter().map(Into::into).collect(),
         },
         DetailEvent::Reply { call_id, reply } => IpcDetailEvent::Reply {
             call_id,
@@ -961,6 +1241,7 @@ pub fn session_event(
     match event {
         SessionPanels::List(list) => list_event(host_id, native_session, list),
         SessionPanels::Reply(reply) => reply_event(host_id, native_session, reply),
+        SessionPanels::Thread(push) => thread_event(host_id, native_session, push),
         SessionPanels::Append(append) => append_event(host_id, native_session, append),
         SessionPanels::SelectionReply { pending, outcome }
         | SessionPanels::DetailSelection {
@@ -974,6 +1255,13 @@ pub fn session_event(
             outcome,
         ),
         SessionPanels::Detail(detail) => detail_event(&detail),
+        SessionPanels::Reviews(reviews) => IpcPanelsEvent::ChangesReviews {
+            host_id: host_id.0.clone(),
+            native_session: DecimalU64(native_session),
+            space: reviews.space,
+            view: reviews.view.map(|view| Box::new(view.into())),
+            error: reviews.error.map(Into::into),
+        },
         SessionPanels::SelectionCleared(clear) => IpcPanelsEvent::SelectionCleared {
             host_id: host_id.0.clone(),
             native_session: DecimalU64(native_session),
@@ -1126,6 +1414,41 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             space: created.space,
             panel: created.panel,
         },
+        PanelReply::Files(listed) => IpcPanelsEvent::Files {
+            host_id,
+            request: listed.request.into(),
+            space: listed.space,
+            files: listed.files,
+            truncated: listed.truncated,
+        },
+        PanelReply::FileBase(found) => IpcPanelsEvent::FileBase {
+            host_id,
+            request: found.request.into(),
+            path: found.path,
+            base: found.base,
+            commit: found.commit,
+            result: found.result,
+        },
+        PanelReply::Snippet(found) => IpcPanelsEvent::Snippet {
+            host_id,
+            request: found.request.into(),
+            result: found.result,
+        },
+        PanelReply::Worktrees(found) => IpcPanelsEvent::Worktrees {
+            host_id,
+            request: found.request.into(),
+            result: found.result.into(),
+        },
+        PanelReply::WorktreeCount(count) => IpcPanelsEvent::WorktreeCount {
+            host_id,
+            request: count.request.into(),
+            result: count.result.into(),
+        },
+        PanelReply::WorktreeChosen(chosen) => IpcPanelsEvent::WorktreeChosen {
+            host_id,
+            request: chosen.request.into(),
+            result: chosen.result,
+        },
         PanelReply::SettingSaved(saved) => IpcPanelsEvent::SettingSaved {
             host_id,
             request: saved.request.into(),
@@ -1133,6 +1456,7 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             key: saved.key,
             approved: saved.approved,
         },
+        PanelReply::ThreadDone(done) => thread_done_event(host_id, done),
         PanelReply::PageRequested(page) => IpcPanelsEvent::PageRequested {
             host_id,
             native_session: DecimalU64(native_session),
@@ -1251,11 +1575,29 @@ impl From<IpcPanelError> for PanelError {
     }
 }
 
+/// Where a later part of a file panel's text starts, and the revision it is a part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpcPanelPart {
+    pub revision: DecimalU64,
+    pub offset: u32,
+}
+
+impl From<IpcPanelPart> for PanelPart {
+    fn from(part: IpcPanelPart) -> Self {
+        PanelPart {
+            revision: part.revision.0,
+            offset: part.offset,
+        }
+    }
+}
+
 fn get(
     outbound: &Outbound,
     host_id: String,
     space: String,
     panel: String,
+    from: Option<IpcPanelPart>,
 ) -> Result<DecimalU64, String> {
     outbound
         .send(&HostId(host_id), RequestKind::Panel, |request| {
@@ -1263,6 +1605,7 @@ fn get(
                 request,
                 space,
                 panel,
+                from: from.map(Into::into),
             })
         })
         .map(Into::into)
@@ -1409,6 +1752,143 @@ fn create_place(
         .map_err(|err| err.to_string())
 }
 
+fn open_at(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    path: String,
+    tile: Option<String>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::OpenFile(OpenFile {
+                request,
+                space,
+                path,
+                tile,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn list_markdown(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::ListFiles(ListFiles { request, space })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+/// Where a later part of a text at the base starts, and the blob it is a part of.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpcBasePart {
+    pub blob: String,
+    pub offset: u32,
+}
+
+fn snippet(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    url: String,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::GetSnippet(GetSnippet {
+                request,
+                space,
+                panel,
+                url,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn worktrees(outbound: &Outbound, host_id: String, space: String) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::ListWorktrees(ListWorktrees { request, space })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn worktree_count(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    path: Option<String>,
+    files: bool,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::CountWorktree(CountWorktree {
+                request,
+                space,
+                panel,
+                path,
+                files,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn worktree_choice(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    path: Option<String>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::ChooseWorktree(ChooseWorktree {
+                request,
+                space,
+                panel,
+                path,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn file_base(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    known: Option<String>,
+    from: Option<IpcBasePart>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::GetFileBase(GetFileBase {
+                request,
+                space,
+                panel,
+                known,
+                from: from.map(|from| BasePart {
+                    blob: from.blob,
+                    offset: from.offset,
+                }),
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
 fn save(
     outbound: &Outbound,
     host_id: String,
@@ -1450,7 +1930,8 @@ fn report(outbound: &Outbound, host_id: String, report: IpcRenderReport) -> Resu
         .map_err(|err| err.to_string())
 }
 
-/// Asks a host for one panel's source. The panel arrives as a `panels-changed` event; the
+/// Asks a host for one panel's source, or with `from` for a later part of a file panel's. The
+/// panel arrives as a `panels-changed` event; the
 /// result is the request ID it carries.
 #[tauri::command]
 pub fn get_panel(
@@ -1458,8 +1939,9 @@ pub fn get_panel(
     host_id: String,
     space: String,
     panel: String,
+    from: Option<IpcPanelPart>,
 ) -> Result<DecimalU64, String> {
-    get(&service.outbound(), host_id, space, panel)
+    get(&service.outbound(), host_id, space, panel, from)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1467,6 +1949,25 @@ pub fn get_panel(
 pub enum IpcDetailSelection {
     Row(IpcDetailRow),
     Related(#[serde(deserialize_with = "detail_object")] IpcRelatedDetail),
+}
+
+/// Where a plain gesture's value was chosen: a record of one result of a panel.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpcChosenIn {
+    panel: String,
+    result_id: DecimalU64,
+    row: u16,
+}
+
+impl From<IpcChosenIn> for combine_protocol::ChosenIn {
+    fn from(chosen: IpcChosenIn) -> Self {
+        Self {
+            panel: chosen.panel,
+            result_id: chosen.result_id.0,
+            row: chosen.row,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1479,6 +1980,33 @@ pub struct IpcDetailRow {
     row_index: u16,
     #[serde(default, deserialize_with = "present_decimal")]
     target_generation: Option<DecimalU64>,
+    /// The layout tab the window shows.
+    #[serde(default)]
+    layout_tab: Option<String>,
+}
+
+impl IpcDetailRow {
+    fn message(
+        self,
+        request: combine_protocol::RequestId,
+        space: String,
+        key: String,
+        value: combine_protocol::SelectionJson,
+    ) -> combine_protocol::SelectDetailRow {
+        let mut message = combine_protocol::SelectDetailRow::new(
+            request,
+            space,
+            key,
+            value,
+            self.source_panel,
+            self.first_result_id.0,
+            self.row_result_id.0,
+            self.row_index,
+            self.target_generation.map(|g| g.0),
+        );
+        message.layout_tab = self.layout_tab;
+        message
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1491,6 +2019,34 @@ pub struct IpcRelatedDetail {
     target_generation: Option<DecimalU64>,
     #[serde(deserialize_with = "detail_object")]
     related: IpcRelatedLocator,
+    #[serde(default)]
+    layout_tab: Option<String>,
+}
+
+impl IpcRelatedDetail {
+    fn message(
+        self,
+        request: combine_protocol::RequestId,
+        space: String,
+    ) -> combine_protocol::SelectRelatedDetail {
+        let mut message = combine_protocol::SelectRelatedDetail::new(
+            request,
+            space,
+            self.source_panel,
+            self.first_result_id.0,
+            self.target_generation.map(|g| g.0),
+            combine_protocol::RelatedDetailLocator {
+                list: self.related.list,
+                index: self.related.index,
+                source_activation: self
+                    .related
+                    .source_activation
+                    .map(|id| combine_protocol::RequestId(id.0)),
+            },
+        );
+        message.layout_tab = self.layout_tab;
+        message
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1537,6 +2093,7 @@ pub fn set_selection(
     value_json: Option<String>,
     reason: combine_protocol::SelectionReason,
     expected_json: Option<String>,
+    chosen_in: Option<IpcChosenIn>,
     detail: Option<IpcDetailSelection>,
 ) -> Result<DecimalU64, String> {
     if let Some(IpcDetailSelection::Related(detail)) = detail {
@@ -1552,24 +2109,8 @@ pub fn set_selection(
                 &HostId(host_id),
                 native_session.0,
                 mutation,
-                detail.token,
-                |request| {
-                    combine_protocol::SelectRelatedDetail::new(
-                        request,
-                        space,
-                        detail.source_panel,
-                        detail.first_result_id.0,
-                        detail.target_generation.map(|g| g.0),
-                        combine_protocol::RelatedDetailLocator {
-                            list: detail.related.list,
-                            index: detail.related.index,
-                            source_activation: detail
-                                .related
-                                .source_activation
-                                .map(|id| combine_protocol::RequestId(id.0)),
-                        },
-                    )
-                },
+                detail.token.clone(),
+                |request| detail.message(request, space),
             )
             .map(Into::into);
     }
@@ -1591,20 +2132,8 @@ pub fn set_selection(
                 &HostId(host_id),
                 native_session.0,
                 mutation,
-                detail.token,
-                |request| {
-                    combine_protocol::SelectDetailRow::new(
-                        request,
-                        space,
-                        key,
-                        value,
-                        detail.source_panel,
-                        detail.first_result_id.0,
-                        detail.row_result_id.0,
-                        detail.row_index,
-                        detail.target_generation.map(|g| g.0),
-                    )
-                },
+                detail.token.clone(),
+                |request| detail.message(request, space, key, value),
             )
             .map(Into::into);
     }
@@ -1618,6 +2147,7 @@ pub fn set_selection(
                 value,
                 reason,
                 expected,
+                chosen_in: chosen_in.map(Into::into),
             }
         })
         .map(Into::into)
@@ -1855,6 +2385,97 @@ pub fn create_and_place(
     )
 }
 
+/// Asks a host to open a project file in its panel and place it in `tile` (or wherever the daemon
+/// picks when the webview names none). The answer arrives as a `panels-changed` event; the result
+/// is the request ID it carries.
+#[tauri::command]
+pub fn open_file(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    path: String,
+    tile: Option<String>,
+) -> Result<DecimalU64, String> {
+    open_at(&service.outbound(), host_id, space, path, tile)
+}
+
+/// Asks a host for a project's Markdown files. The answer arrives as a `panels-changed` event; the
+/// result is the request ID it carries.
+#[tauri::command]
+pub fn list_files(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+) -> Result<DecimalU64, String> {
+    list_markdown(&service.outbound(), host_id, space)
+}
+
+/// Asks a host what a file panel's file is at the commit its space compares with, or with `from`
+/// for a later part of its text. `known` is the blob the webview has. The answer arrives as a
+/// `panels-changed` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn get_file_base(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    known: Option<String>,
+    from: Option<IpcBasePart>,
+) -> Result<DecimalU64, String> {
+    file_base(&service.outbound(), host_id, space, panel, known, from)
+}
+
+/// Asks a host for the lines a permalink in a Markdown panel names. The answer arrives as a
+/// `panels-changed` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn get_snippet(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    url: String,
+) -> Result<DecimalU64, String> {
+    snippet(&service.outbound(), host_id, space, panel, url)
+}
+
+/// Asks a host for the worktrees of a space's git repository. The answer arrives as a
+/// `panels-changed` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn list_worktrees(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+) -> Result<DecimalU64, String> {
+    worktrees(&service.outbound(), host_id, space)
+}
+
+/// Asks a host when a worktree changed and, with `files`, how many files differ in it, for one
+/// local changes panel; no path stops the count that runs for it. The answer arrives as `list_worktrees`'s does.
+#[tauri::command]
+pub fn count_worktree(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    path: Option<String>,
+    files: bool,
+) -> Result<DecimalU64, String> {
+    worktree_count(&service.outbound(), host_id, space, panel, path, files)
+}
+
+/// Makes a local changes panel show a worktree, or the space's folder for no path. The answer
+/// arrives as `list_worktrees`'s does.
+#[tauri::command]
+pub fn choose_worktree(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    path: Option<String>,
+) -> Result<DecimalU64, String> {
+    worktree_choice(&service.outbound(), host_id, space, panel, path)
+}
+
 /// Asks a host to save one of a space's settings, as it was shown: the daemon refuses the save if
 /// the file's value is no longer `expected` (`None` means the key is absent). The answer arrives
 /// as a `panels-changed` event; the result is the request ID it carries.
@@ -1887,7 +2508,7 @@ mod tests {
 
     use combine_protocol::{
         ColumnKind, Kind, KindDefinition, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-        PanelReopened, ParamSource, RequestId, ResultColumn, SettingSaved,
+        PanelReopened, ParamSource, PluginHome, RequestId, ResultColumn, SettingSaved,
     };
     use serde_json::{json, Value};
 
@@ -1920,6 +2541,8 @@ mod tests {
                 }),
                 lifetime: PanelLifetime::Persistent,
                 plugin: None,
+                file: None,
+                page: None,
             },
             PanelSummary {
                 id: "notes".to_string(),
@@ -1931,6 +2554,8 @@ mod tests {
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
                 plugin: None,
+                file: None,
+                page: None,
             },
         ]
     }
@@ -1965,7 +2590,33 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         }
+    }
+
+    #[test]
+    fn an_announcement_carries_what_its_result_is_of() {
+        let mut list = plugin_list();
+        let mut announcement = list
+            .panels
+            .remove(0)
+            .plugin
+            .and_then(|plugin| plugin.announcement)
+            .expect("an announcement");
+        let sent = |announcement: &ResultAnnouncement| {
+            serde_json::to_value(IpcResultAnnouncement::from(announcement.clone()))
+                .expect("it serializes")
+        };
+        assert_eq!(sent(&announcement).get("subject"), None);
+        announcement.subject = Some(Box::new(Subject {
+            id: "0123456789abcdef".into(),
+            label: "acme/widgets#12".into(),
+            worktree: None,
+        }));
+        assert_eq!(
+            sent(&announcement)["subject"],
+            serde_json::json!({ "id": "0123456789abcdef", "label": "acme/widgets#12" })
+        );
     }
 
     fn plugin_list() -> Panels {
@@ -1979,6 +2630,8 @@ mod tests {
             created_by: Some(CreatedBy::User),
             lifetime: PanelLifetime::Persistent,
             plugin: Some(plugin),
+            file: None,
+            page: None,
         };
         let mut listing = Panels {
             request: None,
@@ -2012,9 +2665,14 @@ mod tests {
                             mark: ResultMark::Current,
                             fresh_publication: true,
                             later_pages: Vec::new(),
+                            subject: None,
+                            changes: None,
                         }),
                         selection_empty: false,
                         failed_generation: None,
+                        source_approval: None,
+                        worktree: None,
+                        topics: None,
                     },
                 ),
                 summary(
@@ -2033,6 +2691,14 @@ mod tests {
                         announcement: None,
                         selection_empty: false,
                         failed_generation: None,
+                        source_approval: Some(Box::new(PluginTarget {
+                            name: "gh".to_string(),
+                            scope: PluginHome::Project {
+                                path: "/work".to_string(),
+                            },
+                        })),
+                        worktree: None,
+                        topics: Some(Box::new("agent.status agent/*".to_owned())),
                     },
                 ),
             ],
@@ -2047,6 +2713,16 @@ mod tests {
         announcement.target_generation = Some(u64::MAX);
         announcement.mark = ResultMark::Stale;
         announcement.fresh_publication = false;
+        announcement.changes = Some(Box::new(ResultChanges {
+            base: "origin/main".to_string(),
+            commit: Some("1a2b3c4".repeat(5)),
+            branch: None,
+            doing: Some(GitOperation::CherryPick),
+            conflicts: 2,
+            new_files_left_out: 204,
+            prefix: "app/".to_string(),
+            worktree: Some("/tmp/fix-login".to_string()),
+        }));
 
         let mut empty = retained.clone();
         empty.id = "empty".to_string();
@@ -2165,6 +2841,25 @@ mod tests {
             contract["commands"]["createAndPlace"],
             stringify!(create_and_place)
         );
+        assert_eq!(contract["commands"]["openFile"], stringify!(open_file));
+        assert_eq!(contract["commands"]["listFiles"], stringify!(list_files));
+        assert_eq!(
+            contract["commands"]["getFileBase"],
+            stringify!(get_file_base)
+        );
+        assert_eq!(contract["commands"]["getSnippet"], stringify!(get_snippet));
+        assert_eq!(
+            contract["commands"]["listWorktrees"],
+            stringify!(list_worktrees)
+        );
+        assert_eq!(
+            contract["commands"]["countWorktree"],
+            stringify!(count_worktree)
+        );
+        assert_eq!(
+            contract["commands"]["chooseWorktree"],
+            stringify!(choose_worktree)
+        );
         assert_eq!(
             contract["commands"]["saveSetting"],
             stringify!(save_setting)
@@ -2244,6 +2939,10 @@ mod tests {
         let mut plugin = paged_list().panels.remove(0).plugin.unwrap();
         plugin.kind = plugin_list().panels.remove(1).plugin.unwrap().kind;
         plugin.reference = "gh@2/issue-detail".into();
+        plugin.source_approval = Some(Box::new(PluginTarget {
+            name: "gh".into(),
+            scope: PluginHome::Host {},
+        }));
         let snapshot = DaemonMessage::DetailModalState(DetailModalState {
             space: "/work".into(),
             activation,
@@ -2587,6 +3286,7 @@ mod tests {
                         panel_type: "prs".to_string(),
                         title: "Pull requests".to_string(),
                         produces: "combine/row@1".to_string(),
+                        fills: None,
                         params: vec![
                             ParamListing {
                                 title: Some("State".to_string()),
@@ -2675,6 +3375,16 @@ mod tests {
     }
 
     #[test]
+    fn an_events_panels_topics_reach_the_webview_whole() {
+        // Sixteen of the longest patterns the daemon takes.
+        let topics = vec![format!("agent/{}.*", "a".repeat(120)); 16].join(" ");
+        assert!(topics.len() > crate::hosts::text::DISPLAY_TEXT_MAX_CHARS);
+        let mut plugin = plugin_list().panels[1].plugin.clone().unwrap();
+        plugin.topics = Some(Box::new(topics.clone()));
+        assert_eq!(IpcPluginPanel::from(plugin).topics, Some(topics));
+    }
+
+    #[test]
     fn panels_event_shapes_match_fixture() {
         let fixture = fixture("panels-event.json");
         let host = HostId("host-1".to_string());
@@ -2702,6 +3412,26 @@ mod tests {
             ("selectionCleared", session_event(&host, 1, SessionPanels::SelectionCleared(combine_protocol::SelectionCleared {
                 space: "/work".into(), key: "selected_issue".into(), reason: combine_protocol::SelectionClearReason::NoSetter,
             }))),
+            ("changesReviews", session_event(&host, 1, SessionPanels::Reviews(Box::new(combine_protocol::ChangesReviews {
+                space: "/work".into(),
+                view: Some(combine_protocol::DetailModalView {
+                        panel: "@reviews/branch".into(),
+                        title: "Reviews".into(),
+                        state: combine_protocol::PanelState::Untrusted,
+                        error: None,
+                        plugin: combine_protocol::PluginPanel {
+                            reference: "github@2/branch-review".into(),
+                            kind: None,
+                            refresh: None,
+                            manifest_hash: None,
+                            announcement: None,
+                            selection_empty: false,
+                            failed_generation: None,
+                            source_approval: None, worktree: None, topics: None,
+},
+                    }),
+                error: None,
+            })))),
             ("list", list_event(&host, 1, list(Some(7)))),
             ("push", list_event(&host, 1, list(None))),
             ("plugins", list_event(&host, 1, plugin_list())),
@@ -2821,6 +3551,148 @@ mod tests {
                 ),
             ),
             (
+                "files",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::Files(combine_protocol::Files {
+                        request: RequestId(20),
+                        space: "/work".to_string(),
+                        files: vec!["README.md".to_string(), "docs/plan.md".to_string()],
+                        truncated: true,
+                    }),
+                ),
+            ),
+            (
+                "fileBase",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::FileBase(combine_protocol::FileBase {
+                        request: RequestId(21),
+                        path: "docs/plan.md".to_string(),
+                        base: Some("origin/main".to_string()),
+                        commit: Some("9c".repeat(20)),
+                        result: FileBaseResult::Text {
+                            blob: "1f".repeat(20),
+                            part: "# Plan\n".to_string(),
+                            next: Some(7),
+                        },
+                    }),
+                ),
+            ),
+            (
+                "snippet",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::Snippet(combine_protocol::Snippet {
+                        request: RequestId(23),
+                        result: SnippetResult::Lines {
+                            first: 2,
+                            last: 3,
+                            from: combine_protocol::SnippetFrom::Project,
+                            lines: vec!["two".to_string(), "three".to_string()],
+                        },
+                    }),
+                ),
+            ),
+            (
+                "worktrees",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::Worktrees(combine_protocol::Worktrees {
+                        request: RequestId(25),
+                        result: WorktreesResult::List {
+                            worktrees: vec![
+                                combine_protocol::Worktree {
+                                    path: "/work".to_string(),
+                                    branch: Some("main".to_string()),
+                                    commit: Some("9c".repeat(20)),
+                                    changed_ms: Some(1_764_579_600_000),
+                                    locked: false,
+                                    own: true,
+                                },
+                                combine_protocol::Worktree {
+                                    path: "/tmp/fix-login".to_string(),
+                                    branch: None,
+                                    commit: None,
+                                    changed_ms: None,
+                                    locked: true,
+                                    own: false,
+                                },
+                            ],
+                            left_out: 3,
+                        },
+                    }),
+                ),
+            ),
+            (
+                "worktreeCount",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::WorktreeCount(combine_protocol::WorktreeCount {
+                        request: RequestId(26),
+                        result: WorktreeCountResult::Count {
+                            files: Some(12),
+                            changed_ms: Some(1_764_579_700_000),
+                        },
+                    }),
+                ),
+            ),
+            (
+                "worktreeChosen",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::WorktreeChosen(combine_protocol::WorktreeChosen {
+                        request: RequestId(27),
+                        result: WorktreeChosenResult::Problem {
+                            code: "changes_failed".to_string(),
+                            message: "This worktree is gone. Choose another one.".to_string(),
+                        },
+                    }),
+                ),
+            ),
+            (
+                "snippetReview",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::Snippet(combine_protocol::Snippet {
+                        request: RequestId(24),
+                        result: SnippetResult::Problem {
+                            code: "not_approved".to_string(),
+                            message: "To show these lines, approve GitHub's file source."
+                                .to_string(),
+                            target: Some(PluginTarget {
+                                name: "github".to_string(),
+                                scope: combine_protocol::PluginHome::Host {},
+                            }),
+                        },
+                    }),
+                ),
+            ),
+            (
+                "fileBaseProblem",
+                reply_event(
+                    &host,
+                    1,
+                    PanelReply::FileBase(combine_protocol::FileBase {
+                        request: RequestId(22),
+                        path: "docs/plan.md".to_string(),
+                        base: None,
+                        commit: None,
+                        result: FileBaseResult::Problem {
+                            code: "changes_failed".to_string(),
+                            message: "This folder isn't in a git repository.".to_string(),
+                        },
+                    }),
+                ),
+            ),
+            (
                 "settingSaved",
                 reply_event(
                     &host,
@@ -2868,10 +3740,14 @@ mod tests {
             [
                 "append",
                 "approved",
+                "changesReviews",
                 "closed",
                 "created",
                 "disconnected",
                 "error",
+                "fileBase",
+                "fileBaseProblem",
+                "files",
                 "kind",
                 "kindError",
                 "kindResult",
@@ -2890,7 +3766,12 @@ mod tests {
                 "selectionRefused",
                 "selectionUnavailable",
                 "settingSaved",
-                "spacePlugins"
+                "snippet",
+                "snippetReview",
+                "spacePlugins",
+                "worktreeChosen",
+                "worktreeCount",
+                "worktrees"
             ]
         );
     }
@@ -2983,6 +3864,8 @@ mod tests {
             }),
             lifetime: PanelLifetime::Scratch,
             plugin: None,
+            file: None,
+            page: None,
         };
         let panels: IpcPanelList = Panels {
             request: None,
@@ -3042,6 +3925,122 @@ mod tests {
     /// the panels event whole; a longer message is cut to 400 chars with the mark, as plain
     /// text (#206).
     #[test]
+    fn a_later_part_is_asked_for_as_the_contract_does() {
+        let contract = fixture("ipc-contract.json");
+        let args = &contract["getPanelPartInvoke"]["args"];
+        let from: IpcPanelPart = serde_json::from_value(args["from"].clone()).expect("a part");
+        let text = |field: &str| args[field].as_str().expect("text").to_string();
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        get(
+            &outbound,
+            "h".to_string(),
+            text("space"),
+            text("panel"),
+            Some(from),
+        )
+        .expect("sent");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::GetPanel(GetPanel {
+                request: RequestId(1),
+                space: "/work".to_string(),
+                panel: "plan".to_string(),
+                from: Some(PanelPart {
+                    revision: 9_007_199_254_740_993,
+                    offset: 1_046_000,
+                }),
+            })))
+        );
+        let content = |next| {
+            let panel = Panel { next, ..notes(1) };
+            serde_json::to_value(IpcPanelContent::from(panel)).expect("it serializes")
+        };
+        assert_eq!(content(Some(1_046_000))["next"], 1_046_000);
+        assert_eq!(content(None).get("next"), None);
+    }
+
+    #[test]
+    fn a_web_panel_says_what_its_page_is_as_the_contract_does() {
+        let entry = |page: PageSummary| {
+            let summary = PanelSummary {
+                id: "board".to_string(),
+                title: Some("Board".to_string()),
+                renderer: Renderer::Web,
+                revision: 3,
+                state: PanelState::Validated,
+                error: None,
+                created_by: None,
+                lifetime: PanelLifetime::Persistent,
+                plugin: None,
+                file: None,
+                page: Some(Box::new(page)),
+            };
+            serde_json::to_value(IpcPanelSummary::from(summary)).expect("it serializes")
+        };
+        let made = PageSummary {
+            version: Some("v2".to_string()),
+            hosts: vec!["api.example.com".to_string()],
+            files: 3,
+            bytes: 2048,
+            made_here: true,
+            ask: None,
+            new_hosts: Vec::new(),
+            changed: Vec::new(),
+            changed_more: 0,
+            problem: None,
+            key: Some("secret".to_string()),
+        };
+        let asks = PageSummary {
+            hosts: vec!["*".to_string()],
+            made_here: false,
+            ask: Some(PageAskReason::Sites),
+            new_hosts: vec!["*".to_string()],
+            changed: vec!["app.js".to_string()],
+            changed_more: 4,
+            problem: Some("index.html is missing".to_string()),
+            ..made.clone()
+        };
+        assert_eq!(
+            json!([entry(made), entry(asks)]),
+            fixture("ipc-contract.json")["webPanels"]
+        );
+    }
+
+    #[test]
+    fn a_file_panel_names_its_file_as_the_contract_does() {
+        let entry = |path: &str, problem: Option<&str>| {
+            let summary = PanelSummary {
+                id: "plan".to_string(),
+                title: Some("Plan".to_string()),
+                renderer: Renderer::Markdown,
+                revision: 7,
+                state: PanelState::Validated,
+                error: None,
+                created_by: None,
+                lifetime: PanelLifetime::Persistent,
+                plugin: None,
+                file: Some(Box::new(FollowedFile {
+                    path: path.to_string(),
+                    problem: problem.map(str::to_string),
+                })),
+                page: None,
+            };
+            serde_json::to_value(IpcPanelSummary::from(summary)).expect("it serializes")
+        };
+        assert_eq!(
+            json!([
+                entry("docs/plan.md", None),
+                entry("docs/plan.md", Some("the file doesn't exist"))
+            ]),
+            fixture("ipc-contract.json")["filePanels"]
+        );
+        // The path isn't cut: two long ones must not look the same.
+        let long = format!("{}/plan.md", "d".repeat(1_000));
+        assert_eq!(entry(&long, None)["file"]["path"], long);
+    }
+
+    #[test]
     fn a_plugin_failure_summary_crosses_the_panels_event_whole() {
         let summary = "the loader returned no records and 1 error; the first is source_failed: gh \
             failed: check that it is signed in (gh auth status), that the space's folder is a \
@@ -3092,6 +4091,36 @@ mod tests {
     }
 
     #[test]
+    fn a_detail_gesture_names_the_layout_tab_it_was_made_in() {
+        let detail = |extra: Value| {
+            let mut json = json!({"token":"t","sourcePanel":"issues","firstResultId":"1"});
+            json.as_object_mut()
+                .expect("an object")
+                .extend(extra.as_object().expect("an object").clone());
+            serde_json::from_value::<IpcDetailSelection>(json).expect("a detail")
+        };
+        let value = || combine_protocol::SelectionJson::new("{}".to_string()).expect("JSON");
+        for tab in [Some("lt-1"), None] {
+            let mut row = json!({"rowResultId":"1","rowIndex":0});
+            let mut related = json!({"related":{"list":"detail","index":0}});
+            if let Some(tab) = tab {
+                row["layoutTab"] = json!(tab);
+                related["layoutTab"] = json!(tab);
+            }
+            let IpcDetailSelection::Row(row) = detail(row) else {
+                panic!("a row")
+            };
+            let message = row.message(RequestId(1), "/work".into(), "issue".into(), value());
+            assert_eq!(message.layout_tab.as_deref(), tab);
+            let IpcDetailSelection::Related(related) = detail(related) else {
+                panic!("a related link")
+            };
+            let message = related.message(RequestId(1), "/work".into());
+            assert_eq!(message.layout_tab.as_deref(), tab);
+        }
+    }
+
+    #[test]
     fn commands_without_a_session_are_not_connected() {
         let outbound = Outbound::default();
         assert_eq!(
@@ -3099,7 +4128,8 @@ mod tests {
                 &outbound,
                 "h".to_string(),
                 "/work".to_string(),
-                "notes".to_string()
+                "notes".to_string(),
+                None,
             ),
             Err("not connected".to_string())
         );
@@ -3125,6 +4155,7 @@ mod tests {
             "h".to_string(),
             "/work".to_string(),
             "notes".to_string(),
+            None,
         )
         .expect("sent");
         assert_eq!(id, DecimalU64(1));
@@ -3134,6 +4165,7 @@ mod tests {
                 request: RequestId(1),
                 space: "/work".to_string(),
                 panel: "notes".to_string(),
+                from: None
             })))
         );
         assert_eq!(
@@ -3252,6 +4284,177 @@ mod tests {
             outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
             Some(RequestKind::Panel)
         );
+    }
+
+    #[test]
+    fn a_file_at_the_base_is_asked_for_as_the_contract_does() {
+        let contract = fixture("ipc-contract.json");
+        for (name, known, from) in [
+            ("getFileBaseInvoke", Some("1f".repeat(20)), None),
+            (
+                "getFileBasePartInvoke",
+                None,
+                Some(BasePart {
+                    blob: "1f".repeat(20),
+                    offset: 1_046_000,
+                }),
+            ),
+        ] {
+            let args = &contract[name]["args"];
+            let text = |field: &str| args[field].as_str().expect("text").to_string();
+            let outbound = Arc::new(Outbound::default());
+            let (rx, _registration) = registered(&outbound);
+            file_base(
+                &outbound,
+                "h".to_string(),
+                text("space"),
+                text("panel"),
+                serde_json::from_value(args["known"].clone()).expect("a blob or null"),
+                serde_json::from_value(args["from"].clone()).expect("a part or null"),
+            )
+            .expect("sent");
+            assert_eq!(
+                rx.try_recv().ok(),
+                Some(Outgoing::Message(ClientMessage::GetFileBase(GetFileBase {
+                    request: RequestId(1),
+                    space: "/work".to_string(),
+                    panel: "plan".to_string(),
+                    known,
+                    from,
+                })))
+            );
+            assert_eq!(
+                outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
+                Some(RequestKind::Panel)
+            );
+        }
+    }
+
+    #[test]
+    fn worktrees_are_asked_for_as_the_contract_does() {
+        let contract = fixture("ipc-contract.json");
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        let host = || "h".to_string();
+        let args = |invoke: &str| contract[invoke]["args"].clone();
+        let text = |args: &serde_json::Value, field: &str| args[field].as_str().map(str::to_string);
+        let sent = || match rx.try_recv() {
+            Ok(Outgoing::Message(message)) => message,
+            other => panic!("nothing sent: {other:?}"),
+        };
+
+        let list = args("listWorktreesInvoke");
+        worktrees(&outbound, host(), text(&list, "space").unwrap()).expect("sent");
+        assert_eq!(
+            sent(),
+            ClientMessage::ListWorktrees(ListWorktrees {
+                request: RequestId(1),
+                space: "/work".to_string(),
+            })
+        );
+        let count = args("countWorktreeInvoke");
+        let (space, panel) = (text(&count, "space"), text(&count, "panel"));
+        let path = text(&count, "path");
+        let files = count["files"].as_bool().unwrap();
+        worktree_count(
+            &outbound,
+            host(),
+            space.unwrap(),
+            panel.unwrap(),
+            path,
+            files,
+        )
+        .expect("sent");
+        assert_eq!(
+            sent(),
+            ClientMessage::CountWorktree(CountWorktree {
+                request: RequestId(2),
+                space: "/work".to_string(),
+                panel: "changes".to_string(),
+                path: Some("/tmp/fix-login".to_string()),
+                files: true,
+            })
+        );
+        let choice = args("chooseWorktreeInvoke");
+        let (space, panel) = (text(&choice, "space"), text(&choice, "panel"));
+        let path = text(&choice, "path");
+        worktree_choice(&outbound, host(), space.unwrap(), panel.unwrap(), path).expect("sent");
+        assert_eq!(
+            sent(),
+            ClientMessage::ChooseWorktree(ChooseWorktree {
+                request: RequestId(3),
+                space: "/work".to_string(),
+                panel: "changes".to_string(),
+                path: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_snippet_is_asked_for_as_the_contract_does() {
+        let contract = fixture("ipc-contract.json");
+        let args = &contract["getSnippetInvoke"]["args"];
+        let text = |field: &str| args[field].as_str().expect("text").to_string();
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        snippet(
+            &outbound,
+            "h".to_string(),
+            text("space"),
+            text("panel"),
+            text("url"),
+        )
+        .expect("sent");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::GetSnippet(GetSnippet {
+                request: RequestId(1),
+                space: "/work".to_string(),
+                panel: "plan".to_string(),
+                url: text("url"),
+            })))
+        );
+        assert_eq!(
+            outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
+            Some(RequestKind::Panel)
+        );
+    }
+
+    #[test]
+    fn open_file_and_list_files_send_their_requests() {
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        let (host, space) = ("h".to_string(), "/work".to_string());
+        let path = "docs/plan.md".to_string();
+        let tile = Some("side".to_string());
+        open_at(
+            &outbound,
+            host.clone(),
+            space.clone(),
+            path.clone(),
+            tile.clone(),
+        )
+        .expect("sent");
+        list_markdown(&outbound, host.clone(), space.clone()).expect("sent");
+        let sent = [
+            ClientMessage::OpenFile(OpenFile {
+                request: RequestId(1),
+                space: space.clone(),
+                path,
+                tile,
+            }),
+            ClientMessage::ListFiles(ListFiles {
+                request: RequestId(2),
+                space,
+            }),
+        ];
+        for (request, message) in [RequestId(1), RequestId(2)].into_iter().zip(sent) {
+            assert_eq!(rx.try_recv().ok(), Some(Outgoing::Message(message)));
+            assert_eq!(
+                outbound.kind_of(&HostId(host.clone()), request),
+                Some(RequestKind::Panel)
+            );
+        }
     }
 
     #[test]

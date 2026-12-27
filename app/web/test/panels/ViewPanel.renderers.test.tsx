@@ -51,6 +51,7 @@ function mountPanel(overrides: Partial<ViewPanelProps> & { port: MemoryPanelPort
       session={1}
       connected
       openUrlPort={INERT_OPEN_URL}
+      listenForShortcut={() => () => {}}
       {...overrides}
     />,
   );

@@ -1,10 +1,24 @@
-.view-panel {
+.view-panel-frame {
   display: flex;
   flex-direction: column;
   width: 100%;
   height: 100%;
+}
+
+.view-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
   min-height: 0;
+  /* What lies over the text stays under the bar's menu. */
+  isolation: isolate;
+  /* Room for a changed block's mark, taken from the tile's own padding. */
+  margin-left: -8px;
+  padding-left: 8px;
   overflow: auto;
+  /* markdownReader.ts keeps the reader's place; the browser must not correct for it too. */
+  overflow-anchor: none;
 }
 
 .view-panel-status,
@@ -31,7 +45,203 @@
   font-family: var(--font-mono);
 }
 
-.view-panel-content {
-  flex: 1 1 auto;
-  min-height: 0;
+/* As long as what it holds: comments are laid over all of it. */
+.view-panel-page {
+  position: relative;
+  flex: 1 0 auto;
+}
+
+/* Stays at the top of the view and takes no height, so opening it moves no text. */
+.view-panel-find {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  flex: none;
+  width: 100%;
+  height: 0;
+}
+
+.view-panel-find-bar {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 4px;
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+.view-panel-find-bar input {
+  flex: 0 1 auto;
+  width: 180px;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 28px;
+  padding: 0 8px;
+  background: var(--ink);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+
+.view-panel-find-count {
+  flex: none;
+  min-width: 72px;
+  padding: 0 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.view-panel-find-bar button {
+  flex: none;
+  width: 28px;
+  padding: 0;
+}
+
+.view-panel-find-bar .view-panel-find-comment {
+  width: auto;
+  padding: 0 8px;
+}
+
+/* Its own text colour: muted text is too faint on the selection colour. */
+::highlight(combine-find) {
+  background-color: var(--selection);
+  color: var(--text);
+}
+
+::highlight(combine-find-current) {
+  background-color: var(--purple);
+  color: var(--ink);
+}
+
+/* Wide code scrolls sideways on its own below a figure, whose button and words stay. */
+.combine-figure ~ code {
+  display: block;
+  overflow-x: auto;
+}
+
+/*
+ * A Mermaid block that is drawn. Its source stays in the page, hidden, as it is what the document says.
+ * On the figure alone, WebKit would paint the ends of a selection in the block's own padding.
+ */
+.combine-markdown pre[data-drawn] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.combine-markdown pre[data-drawn] > code {
+  display: none;
+}
+
+.combine-markdown pre[data-drawn][data-find] {
+  outline: 2px solid var(--selection);
+  outline-offset: 2px;
+}
+
+.combine-markdown pre[data-drawn][data-find='current'] {
+  outline-color: var(--purple);
+}
+
+/* The drawing scrolls sideways on its own, so that its button stays. */
+.combine-figure {
+  font-family: var(--font-ui);
+  white-space: normal;
+}
+
+.combine-figure > .combine-mermaid {
+  overflow-x: auto;
+  background: none;
+}
+
+.combine-markdown pre:not([data-drawn]) > .combine-figure > .combine-mermaid {
+  display: none;
+}
+
+.combine-figure-note {
+  margin-bottom: 8px;
+  color: var(--text-muted);
+}
+
+.combine-figure-source {
+  display: block;
+  margin: 0 0 4px auto;
+}
+
+/* The lines a permalink names. No part of the document's text, so never selected with it. */
+.combine-snippet {
+  margin: 6px 0;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  font-family: var(--font-ui);
+  white-space: normal;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.combine-snippet-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px 8px;
+}
+
+.combine-snippet-link {
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.combine-snippet-from,
+.combine-snippet-note {
+  color: var(--text-muted);
+}
+
+.combine-snippet-copy {
+  margin-left: auto;
+}
+
+.combine-snippet-note {
+  padding: 4px 8px;
+}
+
+.combine-snippet-act {
+  margin: 0 0 8px 8px;
+}
+
+.combine-snippet-code {
+  overflow-x: auto;
+  padding: 4px 0;
+  border-top: 1px solid var(--control-border);
+  font-family: var(--font-mono);
+  white-space: pre;
+}
+
+.combine-snippet-line {
+  min-height: 1lh;
+  padding-right: 8px;
+}
+
+.combine-snippet-line::before {
+  content: attr(data-line);
+  display: inline-block;
+  min-width: 5ch;
+  margin-right: 8px;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.combine-snippet-hidden {
+  margin: 0 1px;
+  border: 1px solid var(--control-border);
+  border-radius: 3px;
+  color: var(--text-muted);
+  font-size: 0.8em;
 }

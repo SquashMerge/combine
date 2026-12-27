@@ -1,13 +1,14 @@
-//! Where a host's end, remove, prompt, image paste and end-subscription traffic goes: ended and
-//! removed terminals, sent prompts, pasted images, ended subscriptions, refusals, and the end of the session.
+//! Where a host's end, remove, prompt, image paste, end-subscription and tracker item traffic goes:
+//! ended and removed terminals, sent prompts, pasted images, ended subscriptions, items set,
+//! refusals, and the end of the session.
 
 use combine_protocol::{
-    ErrorCode, ImagePasted, PromptSent, RequestId, SubscriptionEnded, TerminalEnded,
+    ErrorCode, ImagePasted, ItemSet, PromptSent, RequestId, SubscriptionEnded, TerminalEnded,
     TerminalRemoved,
 };
 
-/// One thing a host's daemon said about an end, remove, prompt or end-subscription request, or
-/// the end of the session that could still answer one.
+/// One thing a host's daemon said about an end, remove, prompt, end-subscription or tracker item
+/// request, or the end of the session that could still answer one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalActionReply {
     /// The daemon ended a terminal's program.
@@ -20,6 +21,8 @@ pub enum TerminalActionReply {
     ImagePasted(ImagePasted),
     /// The daemon ended, or found none to end, a terminal's event subscription.
     SubscriptionEnded(SubscriptionEnded),
+    /// The daemon did what the user asked for on a tracker item, or found it done.
+    ItemSet(ItemSet),
     /// The daemon refused the request. `message` is trimmed external text.
     Error {
         request: RequestId,

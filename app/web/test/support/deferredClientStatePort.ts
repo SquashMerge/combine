@@ -1,14 +1,14 @@
 import type { ClientStatePort } from '../../src/ipc/port';
 import type { ClientSpaceState, ClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { ClientStateWrite } from './memoryClientStatePort';
+import { type ClientStateWrite, MemoryPopups } from './memoryClientStatePort';
 
 interface Gate {
   resolve: (state: ClientState) => void;
   reject: (cause: Error) => void;
 }
 
-export class DeferredClientStatePort implements ClientStatePort {
+export class DeferredClientStatePort extends MemoryPopups implements ClientStatePort {
   readonly loads: HostId[] = [];
   readonly writes: ClientStateWrite[] = [];
   failWrites: Error | null = null;

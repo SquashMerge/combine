@@ -7,16 +7,20 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::codec::is_false;
+use crate::pages::PageSummary;
+use crate::plugin_management::PluginTarget;
 use crate::results::ResultAnnouncement;
 
 /// How a panel's source is drawn. `records` is a panel of typed records: a plugin panel's
-/// loader result, or a static panel's records file.
+/// loader result, or a static panel's records file. `web` is a panel whose source is a folder of
+/// files: `panels` says which version of them it is at, and no panel reply carries them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Renderer {
     Mermaid,
     Markdown,
     Records,
+    Web,
 }
 
 /// Where a panel's revision is in the daemon's checks. `validated_parser_only`
@@ -170,10 +174,38 @@ pub struct PluginPanel {
         deserialize_with = "crate::codec::deserialize_present"
     )]
     pub failed_generation: Option<u64>,
+    /// The installed plugin whose sources to review, when the failed panel's plugin declares one
+    /// that isn't approved. Omitted otherwise, and boxed as `PanelSummary::file` is.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::deserialize_present"
+    )]
+    pub source_approval: Option<Box<PluginTarget>>,
+    /// The worktree a local changes panel was made to show, as its `panel.json` names it, also when
+    /// it is gone. Omitted for the space's folder and for every other panel (version 25).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::deserialize_present"
+    )]
+    pub worktree: Option<Box<String>>,
+    /// The topics an Events panel shows, as its `topics` parameter holds them: 1 to 16 names and
+    /// prefixes of at most 128 bytes, separated by single spaces. Omitted while its parameters
+    /// can't be used, and for every other panel (version 25). Boxed, as few panels have it and a
+    /// long list of them is decoded within a bound.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::deserialize_present"
+    )]
+    pub topics: Option<Box<String>>,
 }
 
 pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";
 pub const DETAIL_TITLE_MAX: usize = 128;
+/// The private view of a space's reviews. It has a slash, so no panel folder can have the name.
+pub const REVIEWS_HANDLE: &str = "@reviews/branch";
 
 /// A private View identity: positive daemon serial and a zero-based slot.
 pub fn detail_handle_parts(handle: &str) -> Option<(u64, usize)> {
@@ -205,7 +237,9 @@ pub struct DetailModalView {
 
 /// One panel of a space, as `panels` lists it: its current revision, and that
 /// revision's state. `error` is set while `state` is `failed`. `lifetime` says
-/// where the panel lives. `plugin` is `null` for a static panel.
+/// where the panel lives. `plugin` is `null` for a static panel. `file` is set for a Markdown
+/// panel that follows a project file, and left out for every other; it is boxed because a frame
+/// can hold thousands of entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelSummary {
     pub id: String,
@@ -218,4 +252,19 @@ pub struct PanelSummary {
     pub lifetime: PanelLifetime,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub plugin: Option<PluginPanel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Box<FollowedFile>>,
+    /// What is known of a web panel's page; left out for every other panel. Boxed as `file` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<PageSummary>>,
+}
+
+/// The project file a panel shows. `path` is relative to the project's folder. `problem` says why
+/// the file can't be shown now, while the panel still shows its last text; a panel that has no
+/// text is `failed` and its `error` says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowedFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }

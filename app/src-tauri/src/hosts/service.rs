@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use combine_protocol::{
-    ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels, RequestId,
-    SpaceManagementOp, SpacePlugins,
+    Anchor, ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, PanelThreadAction,
+    Panels, PluginOp, Questions, RequestId, SavePanelDraft, SendPanelRequest, SpaceManagementOp,
+    SpacePlugins, TermId, ThreadAction, TrackerItem,
 };
 
+use super::app_urls::AppUrlTraffic;
 use super::attachments::{Attachments, TerminalSink};
 use super::config::{HostConfig, HostsStore, Transport};
 use super::link::Connector;
@@ -19,7 +21,9 @@ use super::model::{
     BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
     HostsSnapshot, SpaceView,
 };
-use super::outbound::{ManagementReply, ManagementSendError, Outbound, RequestKind, SendError};
+use super::outbound::{
+    ManagementReply, ManagementSendError, Outbound, PluginReply, RequestKind, SendError,
+};
 use super::panels::PanelReply;
 use super::registry::HostRegistry;
 use super::session::{LayoutSink, LivePhase};
@@ -30,6 +34,7 @@ use super::supervisor::{
     SystemClock,
 };
 use super::terminal_actions::TerminalActionReply;
+use super::web_pages::PageTraffic;
 
 pub trait SnapshotSink: Send + Sync {
     fn publish(&self, snapshot: &HostsSnapshot);
@@ -37,6 +42,10 @@ pub trait SnapshotSink: Send + Sync {
 
 pub trait SpaceManagementSink: Send + Sync {
     fn management_reply(&self, reply: ManagementReply);
+}
+
+pub trait PluginManagementSink: Send + Sync {
+    fn plugin_reply(&self, reply: PluginReply);
 }
 
 pub type ConnectorFor = Box<dyn Fn(&HostConfig) -> Arc<dyn Connector> + Send + Sync>;
@@ -159,6 +168,7 @@ struct Inner {
     hosts: Vec<HostConfig>,
     deps: ServiceDeps,
     management_sink: Option<Arc<dyn SpaceManagementSink>>,
+    plugin_sink: Option<Arc<dyn PluginManagementSink>>,
 }
 
 impl Inner {
@@ -186,6 +196,21 @@ impl HostEvents for Inner {
 
     fn spaces(&self, host_id: &HostId, spaces: Vec<SpaceView>, backend: BackendView) {
         self.mutate(|r| r.replace_spaces(host_id, spaces, backend));
+    }
+
+    /// Publishes only a change: most hosts have no items, and say so at each connect.
+    fn tracker(&self, host_id: &HostId, items: Option<Vec<TrackerItem>>) {
+        let mut registry = self.registry();
+        if registry.replace_tracker(host_id, items) {
+            self.sink.publish(&registry.snapshot());
+        }
+    }
+
+    fn questions(&self, host_id: &HostId, questions: Questions) {
+        let mut registry = self.registry();
+        if registry.replace_questions(host_id, questions) {
+            self.sink.publish(&registry.snapshot());
+        }
     }
 
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot) {
@@ -229,6 +254,18 @@ impl HostEvents for Inner {
         self.deps.layout_sink.panel_reply(host_id, reply);
     }
 
+    fn page_traffic(&self, host_id: &HostId, native_session: u64, traffic: PageTraffic) {
+        self.deps
+            .layout_sink
+            .page_traffic(host_id, native_session, traffic);
+    }
+
+    fn app_urls(&self, host_id: &HostId, native_session: u64, traffic: AppUrlTraffic) {
+        self.deps
+            .layout_sink
+            .app_urls(host_id, native_session, traffic);
+    }
+
     fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
         self.deps.layout_sink.terminal_action_reply(host_id, reply);
     }
@@ -240,6 +277,12 @@ impl HostEvents for Inner {
     fn management_reply(&self, reply: ManagementReply) {
         if let Some(sink) = &self.management_sink {
             sink.management_reply(reply);
+        }
+    }
+
+    fn plugin_management_reply(&self, reply: PluginReply) {
+        if let Some(sink) = &self.plugin_sink {
+            sink.plugin_reply(reply);
         }
     }
 }
@@ -268,6 +311,16 @@ impl HostsService {
         sink: Arc<dyn SnapshotSink>,
         management_sink: Option<Arc<dyn SpaceManagementSink>>,
     ) -> HostsService {
+        Self::start_with_management(data_dir, deps, sink, management_sink, None)
+    }
+
+    pub fn start_with_management(
+        data_dir: &Path,
+        deps: ServiceDeps,
+        sink: Arc<dyn SnapshotSink>,
+        management_sink: Option<Arc<dyn SpaceManagementSink>>,
+        plugin_sink: Option<Arc<dyn PluginManagementSink>>,
+    ) -> HostsService {
         let path = data_dir.join("hosts.json");
         let (store, loaded) = HostsStore::load(path.clone());
         let (error, hosts) = match loaded {
@@ -284,6 +337,10 @@ impl HostsService {
                 spaces_live: false,
                 connection_number: DecimalU64(0),
                 backend: None,
+                tracker: Vec::new(),
+                tracker_unsent: false,
+                questions: Vec::new(),
+                questions_total: 0,
             })
             .collect();
         let status = ConfigStatus {
@@ -297,6 +354,7 @@ impl HostsService {
             hosts,
             deps,
             management_sink,
+            plugin_sink,
         });
         let service = HostsService {
             inner,
@@ -340,6 +398,22 @@ impl HostsService {
         }
     }
 
+    /// Tells whether a host is this Mac, reached through its own socket and not over SSH.
+    pub fn is_local(&self) -> impl Fn(&HostId) -> bool + Send + Sync + 'static {
+        let inner = Arc::clone(&self.inner);
+        move |host_id| {
+            let registry = inner
+                .registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            registry.name_of(host_id).is_some_and(|name| {
+                inner.hosts.iter().any(|host| {
+                    host.name == name && matches!(host.transport, Transport::Local { .. })
+                })
+            })
+        }
+    }
+
     /// The channel that sends to each connected host's daemon.
     pub fn outbound(&self) -> Arc<Outbound> {
         Arc::clone(&self.inner.deps.outbound)
@@ -362,6 +436,80 @@ impl HostsService {
             kind,
             build,
         )
+    }
+
+    /// Sends a new request on a panel, or with `reply_to` an answer, through the session
+    /// `expected` names.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_panel_request(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        space: String,
+        panel: String,
+        text: String,
+        terminal: Option<TermId>,
+        reply_to: Option<u64>,
+        key: Option<String>,
+        worktree: Option<String>,
+    ) -> Result<RequestId, SessionSendError> {
+        self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
+            ClientMessage::SendPanelRequest(SendPanelRequest {
+                request,
+                space,
+                panel,
+                text,
+                terminal,
+                reply_to,
+                key,
+                worktree,
+            })
+        })
+    }
+
+    /// Saves a comment's draft on a panel, on the same terms as `send_panel_request`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_panel_draft(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        space: String,
+        panel: String,
+        id: Option<u64>,
+        anchor: Option<Anchor>,
+        text: String,
+        key: Option<String>,
+    ) -> Result<RequestId, SessionSendError> {
+        self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space,
+                panel,
+                id,
+                anchor: anchor.map(Box::new),
+                text,
+                key,
+            })
+        })
+    }
+
+    /// Sends an action on a panel's thread, on the same terms as `send_panel_request`.
+    pub fn act_on_panel_thread(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        space: String,
+        panel: String,
+        action: ThreadAction,
+    ) -> Result<RequestId, SessionSendError> {
+        self.send_in_session(host_id, expected, RequestKind::Panel, |request| {
+            ClientMessage::PanelThreadAction(PanelThreadAction {
+                request,
+                space,
+                panel,
+                action,
+            })
+        })
     }
 
     /// Checks the public host/session under the same guard as enqueue. As in `send_in_session`,
@@ -390,6 +538,23 @@ impl HostsService {
             instance.to_owned(),
             op,
         )
+    }
+
+    /// As [`Self::manage_spaces`], for any live session: a plugin request names no backend.
+    pub fn manage_plugins(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        op: PluginOp,
+    ) -> Result<RequestId, ManagementSendError> {
+        let registry = self.inner.registry();
+        if !registry.is_current_session(host_id, expected) {
+            return Err(ManagementSendError::SessionChanged);
+        }
+        self.inner
+            .deps
+            .outbound
+            .send_plugin_management(host_id, expected.connection_number, op)
     }
 
     /// The router for panel streams.
@@ -655,7 +820,7 @@ mod tests {
     #[test]
     fn layout_events_reach_the_layout_sink() {
         use super::super::testing::LayoutEvent;
-        use combine_protocol::{LayoutNode, LayoutSnapshot};
+        use combine_protocol::{LayoutNode, LayoutSnapshot, LayoutTab};
 
         let dir = ShortTempDir::new();
         let (sink, snapshots) = RecordingSink::new();
@@ -675,11 +840,15 @@ mod tests {
         let snapshot = LayoutSnapshot {
             space: "/work".to_string(),
             layout_revision: 2,
-            root: LayoutNode::Tile {
-                id: "t1".to_string(),
-                panels: Vec::new(),
-                active: None,
-            },
+            tabs: vec![LayoutTab {
+                id: "main".to_string(),
+                name: None,
+                root: LayoutNode::Tile {
+                    id: "t1".to_string(),
+                    panels: Vec::new(),
+                    active: None,
+                },
+            }],
             read_only: false,
             error: None,
             dropped: None,
@@ -753,6 +922,7 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         };
         let plugins = SpacePlugins {
             request: None,
@@ -852,6 +1022,10 @@ mod tests {
             spaces_live: false,
             connection_number: DecimalU64(0),
             backend: None,
+            tracker: Vec::new(),
+            tracker_unsent: false,
+            questions: Vec::new(),
+            questions_total: 0,
         };
         let registry = Mutex::new(HostRegistry::new(
             ConfigStatus {

@@ -368,6 +368,82 @@ type BoundLink = { node: 'link'; label: string } & (
   | { url?: never; optional?: never; related_ref?: never }
 );
 
+/** A line of the code a thread was written on. */
+export interface ThreadLine {
+  text: string;
+  changed: boolean;
+  /** The text is only the line's start. */
+  cut: boolean;
+}
+
+export interface ThreadComment {
+  author: string;
+  created_at: string;
+  url: string;
+  body_markdown: string;
+  /** The text is only its start. */
+  cut: boolean;
+  /** Hidden by the project: there is no text. */
+  hidden: boolean;
+}
+
+/** One review thread on a file. The words in it are other people's, never the app's or the user's. */
+export interface BoundThread {
+  id: string;
+  url: string;
+  side: 'old' | 'new';
+  /** Its first line now. Absent, with `end` there, for a range that starts on the other side. */
+  start?: number;
+  /** Its last line now. Absent for an outdated thread, and for one on the whole file. */
+  end?: number;
+  /** What it was written on: the last lines, on its side. */
+  /** `before` are the lines the hunk had just above them on that side, which tell them from their twins. */
+  was?: { start: number; end: number; lines: ThreadLine[]; before?: ThreadLine[] };
+  resolved: boolean;
+  outdated: boolean;
+  /** The first, then the latest. */
+  comments: ThreadComment[];
+  comments_total: number;
+}
+
+export interface BoundThreads {
+  items: BoundThread[];
+  /** The file's threads among those loaded; more than `items` when some were left out. */
+  total: number;
+  /** Of everything the diff is of, on a page's first file. */
+  all?: { total: number; loaded: number };
+  /**
+   * Set by the app, never bound: the threads are another diff's than this one, and `absent` says why
+   * a file that is there only for them has no patch.
+   */
+  /** `strict`: the local changes' base may already hold what the reviewers saw added. */
+  local?: { absent?: 'unchanged' | 'unseen'; strict?: boolean };
+}
+
+export interface BoundDiff {
+  node: 'diff';
+  patch: string;
+  truncated?: true;
+  path?: string;
+  old_path?: string;
+  status?: string;
+  additions?: number;
+  deletions?: number;
+  binary?: true;
+  threads?: BoundThreads;
+  on?: BoundOn;
+}
+
+export type TextPart = 'description' | 'comment' | 'review';
+
+/** Which text of an issue or a pull request a `markdown` node draws. `null` where the record doesn't say. */
+export interface BoundAbout {
+  part: TextPart;
+  id: string | null;
+  author: string | null;
+  url: string | null;
+}
+
 export type BoundNode = (
   | { node: 'stack' | 'row'; children: BoundNode[]; on?: BoundOn }
   | {
@@ -381,8 +457,8 @@ export type BoundNode = (
   | { node: 'list'; paging: Paging; items: BoundItem[] }
   | { node: 'table'; paging: Paging; columns: BoundColumn[]; rows: BoundRow[] }
   | { node: 'fields'; fields: { label: string; value: BoundNode }[]; on?: BoundOn }
-  | { node: 'markdown'; text: string; on?: BoundOn }
-  | { node: 'diff'; patch: string; truncated?: true; on?: BoundOn }
+  | { node: 'markdown'; text: string; about?: BoundAbout; on?: BoundOn }
+  | BoundDiff
   | { node: 'text' | 'badge'; text: string; tone: Tone; on?: BoundOn }
   | { node: 'chips'; texts: string[]; on?: BoundOn }
   | { node: 'time'; format: TimeFormat; text: string; on?: BoundOn }
@@ -893,16 +969,171 @@ function bindTime(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
   return withTooltip(withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
 }
 
+/** The value at an optional pointer. Absent and null are both `undefined`. */
+function diffValue<T>(
+  run: Run,
+  ctx: Context,
+  node: { [name: string]: unknown },
+  name: string,
+  accepts: (value: unknown) => value is T,
+  message: string,
+): T | undefined {
+  if (member(node, name) === undefined) return undefined;
+  const tokens = pointerCached(run, needString(node, name));
+  const value = walk(ctx.value, tokens);
+  if (value === undefined || value === null) return undefined;
+  if (!accepts(value)) throw stop([...ctx.path, ...tokens], message);
+  return value;
+}
+
+function bindAbout(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundAbout | undefined {
+  const about = member(node, 'about');
+  if (about === undefined) return undefined;
+  const from = needObject(about);
+  const text = (name: string) => diffValue(run, ctx, from, name, isText, 'must be a string or null') ?? null;
+  return { part: needString(from, 'part') as TextPart, id: text('id'), author: text('author'), url: text('url') };
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string';
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+type Check<T> = readonly [accepts: (value: unknown) => value is T, message: string];
+
+const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean';
+const TEXT: Check<string> = [isText, 'must be a string'];
+const FLAG: Check<boolean> = [isBoolean, 'must be true or false'];
+const COUNT: Check<number> = [isCount, 'must be a number, 0 or more'];
+const isPositive = (value: unknown): value is number => isCount(value) && value > 0;
+const LINE: Check<number> = [isPositive, 'must be a line number'];
+const HTTPS: Check<string> = [
+  (value): value is string => isText(value) && /^https:\/\/[^\s\u0000-\u001f\u007f]+$/.test(value),
+  'must be an https URL',
+];
+const SIDE: Check<'old' | 'new'> = [
+  (value): value is 'old' | 'new' => value === 'old' || value === 'new', 'must be old or new',
+];
+
+/** A value inside a record's `threads`, with its place for the error a wrong one gives. */
+interface Held {
+  value: unknown;
+  at: readonly string[];
+}
+
+function inside(held: Held, name: string): Held {
+  if (!isObject(held.value)) throw stop([...held.at], 'must be an object');
+  return { value: member(held.value, name), at: [...held.at, name] };
+}
+
+function need<T>(held: Held, name: string, [accepts, message]: Check<T>): T {
+  const { value, at } = inside(held, name);
+  if (!accepts(value)) throw stop([...at], message);
+  return value;
+}
+
+/** Absent and null are both `undefined`. */
+function maybe<T>(held: Held, read: (held: Held) => T): T | undefined {
+  return held.value === undefined || held.value === null ? undefined : read(held);
+}
+
+function maybeLine(held: Held, name: string): number | undefined {
+  return maybe(inside(held, name), () => need(held, name, LINE));
+}
+
+function listOf<T>(held: Held, name: string, least: number, most: number, read: (held: Held) => T): T[] {
+  const { value, at } = inside(held, name);
+  if (!Array.isArray(value) || value.length < least || value.length > most) {
+    throw stop([...at], `must be a list of ${least} to ${most} entries`);
+  }
+  return value.map((entry: unknown, index) => read({ value: entry, at: [...at, String(index)] }));
+}
+
+function bindThread(held: Held): BoundThread {
+  const thread: BoundThread = {
+    id: need(held, 'id', TEXT),
+    url: need(held, 'url', HTTPS),
+    side: need(held, 'side', SIDE),
+    resolved: need(held, 'resolved', FLAG),
+    outdated: need(held, 'outdated', FLAG),
+    comments: listOf(held, 'comments', 1, 10, (comment) => ({
+      author: need(comment, 'author', TEXT),
+      created_at: need(comment, 'created_at', TEXT),
+      url: need(comment, 'url', HTTPS),
+      body_markdown: need(comment, 'body_markdown', TEXT),
+      cut: need(comment, 'cut', FLAG),
+      hidden: need(comment, 'hidden', FLAG),
+    })),
+    comments_total: need(held, 'comments_total', [isPositive, 'must be a number, 1 or more']),
+  };
+  const start = maybeLine(held, 'start');
+  const end = maybeLine(held, 'end');
+  if (start !== undefined && (end === undefined || start > end)) {
+    throw stop([...held.at, 'start'], 'must be a line up to end');
+  }
+  if (start !== undefined) thread.start = start;
+  if (end !== undefined) thread.end = end;
+  const lineOf = (line: Held): ThreadLine => ({
+    text: need(line, 'text', TEXT),
+    changed: need(line, 'changed', FLAG),
+    cut: need(line, 'cut', FLAG),
+  });
+  const was = maybe(inside(held, 'was'), (quote) => {
+    const before = maybe(inside(quote, 'before'), () => listOf(quote, 'before', 0, 3, lineOf));
+    return {
+      start: need(quote, 'start', LINE),
+      end: need(quote, 'end', LINE),
+      lines: listOf(quote, 'lines', 1, 20, lineOf),
+      ...(before === undefined ? {} : { before }),
+    };
+  });
+  if (was !== undefined && was.start > was.end) throw stop([...held.at, 'was', 'start'], 'must be a line up to end');
+  if (was !== undefined) thread.was = was;
+  return thread;
+}
+
+function bindThreads(held: Held): BoundThreads {
+  const threads: BoundThreads = {
+    items: listOf(held, 'items', 0, 100, bindThread),
+    total: need(held, 'total', COUNT),
+  };
+  const all = maybe(inside(held, 'all'), (counts) => ({
+    total: need(counts, 'total', COUNT), loaded: need(counts, 'loaded', COUNT),
+  }));
+  if (all !== undefined) threads.all = all;
+  return threads;
+}
+
 function bindDiff(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundNode {
   const tokens = pointerCached(run, needString(node, 'patch'));
   const value = walk(ctx.value, tokens);
   if (value !== undefined && value !== null && typeof value !== 'string') {
     throw stop([...ctx.path, ...tokens], 'must be a string or null');
   }
-  const bound: { node: 'diff'; patch: string; truncated?: true } = { node: 'diff', patch: value ?? '' };
+  const bound: BoundDiff = { node: 'diff', patch: value ?? '' };
   if (member(node, 'truncated') !== undefined
     && walk(ctx.value, pointerCached(run, needString(node, 'truncated'))) === true) {
     bound.truncated = true;
+  }
+  for (const name of ['path', 'old_path', 'status'] as const) {
+    const text = diffValue(run, ctx, node, name, isText, 'must be a string or null');
+    if (text !== undefined) bound[name] = text;
+  }
+  for (const name of ['additions', 'deletions'] as const) {
+    const count = diffValue(run, ctx, node, name, isCount, 'must be a number, 0 or more');
+    if (count !== undefined) bound[name] = count;
+  }
+  if (member(node, 'binary') !== undefined
+    && walk(ctx.value, pointerCached(run, needString(node, 'binary'))) === true) {
+    bound.binary = true;
+  }
+  if (member(node, 'threads') !== undefined) {
+    const at = pointerCached(run, needString(node, 'threads'));
+    const threads = maybe({ value: walk(ctx.value, at), at: [...ctx.path, ...at] }, bindThreads);
+    if (threads !== undefined) bound.threads = threads;
   }
   const tooltip = bindTooltip(run, ctx, node);
   return withTooltip(withOn(bound, bindOn(run, ctx, member(node, 'on'))), tooltip);
@@ -1055,7 +1286,8 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
     case 'markdown': {
       const text = bindText(run, ctx, needString(node, 'value'));
       const tooltip = bindTooltip(run, ctx, node);
-      return withTooltip(withOn({ node: 'markdown', text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
+      const about = bindAbout(run, ctx, node);
+      return withTooltip(withOn({ node: 'markdown', text, ...(about === undefined ? {} : { about }) }, bindOn(run, ctx, member(node, 'on'))), tooltip);
     }
     case 'diff':
       return bindDiff(run, ctx, node);

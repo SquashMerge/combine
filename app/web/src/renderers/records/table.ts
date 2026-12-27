@@ -1,7 +1,7 @@
+import { resolvePlace, scrollCause, withKeptTop } from '../../model/panelView';
+import type { RowPlace, SiteAccess } from '../../model/panelView';
 import type { Cell, Column, TableRow } from '../../model/records';
-import type {
-  TableDraw, TableHandle, TableScroll, TableSession, TableSort, TableToolbarSlot, ViewTableMemoryAccess,
-} from '../../model/tableSession';
+import type { TableDraw, TableHandle, TableSession, TableSort, TableToolbarSlot } from '../../model/tableSession';
 import {
   anyFiltered,
   columnLabel,
@@ -43,6 +43,7 @@ import {
   textMeasurer,
 } from './columns';
 import { el, stateNode } from './dom';
+import { registerPlainRecords } from '../plainRecords';
 import { openColumnsPopover, openFilterPopover } from './popover';
 import type { ColumnChoice, ColumnsPopover, FilterData, FilterPopover } from './popover';
 
@@ -83,6 +84,8 @@ export interface TablePresentation {
     key(site: CollectionSite, event: KeyboardEvent, intent: ViewKeyIntent, row?: HTMLElement): boolean;
     textColumn(shown: readonly Column[]): string | undefined;
     matchesSelection(site: CollectionSite): boolean;
+    /** The user's own sort, filter or free text brought the held row into view. */
+    selectionShown?(): void;
     typeAhead: ReturnType<typeof createTypeAhead>;
     /** Runs after placement, including retained rows whose bound actions may have changed. */
     rowPainted?(rowId: string, element: HTMLElement, shownAt: readonly number[]): void;
@@ -106,23 +109,29 @@ interface DrawingOptions {
   keys: readonly string[];
   /** The panel's slot right after the row count, which it fills with its status. */
   status?: TableToolbarSlot;
+  /**
+   * Where this table's sort, free-text box and position live, and a View table's view state, so
+   * they outlast this drawing: it starts from what is there and writes every change back. Without
+   * it the table keeps its own.
+   */
+  memory?: SiteAccess;
 }
 
 export type ViewTableOptions = DrawingOptions & {
   presentation: TablePresentation;
-  /**
-   * Where this table's sort, free-text box and view state live, so they outlast this drawing: it
-   * starts from what is there and writes every change back. Without it the table keeps its own.
-   */
-  memory?: ViewTableMemoryAccess;
+  /** The row's key, which finds it again in a later draw; null for a row that has none. */
+  rowKey?: (rowId: string) => string | null;
   session?: never;
+  source?: never;
 };
 
 type TableOptions = ViewTableOptions | (DrawingOptions & {
   /** Where the view state lives, so it outlasts this drawing; without it the table keeps its own. */
   session?: TableSession<DocumentFragment>;
+  /** What the rows were made from. */
+  source?: TableDraw['source'];
   presentation?: never;
-  memory?: never;
+  rowKey?: never;
 });
 
 interface TableInvalidations {
@@ -135,19 +144,24 @@ interface TableInvalidations {
 export interface LiveTable extends TableHandle {
   readonly root: HTMLElement;
   readonly scroller: HTMLElement;
-  /** Hooked tables can retire state lost between draws before laying out the new result. */
-  update(draw: TableDraw, invalidations?: TableInvalidations): void;
-  /** Repaint using the current layout and controls, including after attachment. */
-  setView(view?: TableViewState): void;
-  /** Update the hooked collection's held selection and retained cell interactions. */
-  syncSelection(reveal?: boolean): void;
+  /**
+   * Hooked tables can retire state lost between draws before laying out the new result. `quiet`
+   * keeps the update from scrolling to the held row.
+   */
+  update(draw: TableDraw, invalidations?: TableInvalidations, quiet?: boolean): void;
+  /**
+   * Repaint using the current layout and controls, including after attachment. `quiet` keeps it
+   * from scrolling to the held row.
+   */
+  setView(view?: TableViewState, quiet?: boolean): void;
+  /**
+   * Update the hooked collection's held selection and retained cell interactions. `quiet` marks the
+   * row without scrolling to it. `fresh` is a new selection not yet shown, not one sent again:
+   * where it is shown is then where the user reads. Returns true when it scrolled to it, or it was already in view.
+   */
+  syncSelection(reveal?: boolean, quiet?: boolean, fresh?: boolean): boolean;
   focusCollectionRow(matches: (rowId: string) => boolean): boolean;
   focusCollectionControl(): boolean;
-  /**
-   * Scrolls to where the table's memory says the last draw was scrolled, clamped to this draw's
-   * content. Call it once, when the drawn table first has its geometry, before `setView`.
-   */
-  restoreScroll(): void;
 }
 
 interface Header {
@@ -167,11 +181,12 @@ function textsOf(draw: TableDraw): string[][] {
 export function drawTable(
   columns: readonly Column[],
   rows: readonly TableRow[],
-  { onOpen, nowMs, keys, session, presentation, memory, status }: TableOptions,
+  { onOpen, nowMs, keys, session, presentation, rowKey, memory: given, status, source }: TableOptions,
 ): LiveTable {
-  let draw: TableDraw = { columns, rows, keys, nowMs };
+  let memory = given;
+  let draw: TableDraw = { columns, rows, keys, nowMs, ...(memory === undefined ? {} : { memory }), ...(source === undefined ? {} : { source }) };
   let texts = textsOf(draw);
-  // A View table starts from what its panel kept of the last draw: `layout` prunes it to these columns.
+  // The table starts from what its panel kept of the last draw: `layout` prunes it to these columns.
   const kept = memory?.read();
   let ownView = kept?.view ?? emptyTableView();
   const view = (): TableViewState => session?.view ?? ownView;
@@ -216,12 +231,29 @@ export function drawTable(
   grid.append(head, body);
   scroller.append(grid);
   root.append(toolbar, scroller, empty);
+  if (source !== undefined) registerPlainRecords(root, () => draw.source === undefined ? null : { ...draw.source, keys: draw.keys });
 
   let sort: TableSort | null = kept?.sort ?? null;
   if (kept !== undefined) filter.value = kept.query;
-  // Only a scroll of this table, once it is drawn, changes what it keeps: never a detached read.
-  let scrolled: TableScroll | null = kept?.scroll ?? null;
-  const remember = (): void => memory?.write({ view: ownView, sort, query: filter.value, scroll: scrolled });
+  let moved = kept?.moved ?? false;
+  /** A native table's columns are its session's, so its own layout is its sort and free text. */
+  const layoutNow = () => JSON.stringify([presentation === undefined ? null : ownView, sort, filter.value]);
+  /** The layout this table last took from its memory or wrote there. */
+  let ownLayout = layoutNow();
+  // A native table keeps its own scroll while it lives: one created anew starts at a place only if
+  // the user moved it there.
+  let spot: RowPlace | null = presentation === undefined && !moved ? null : kept?.place ?? null;
+  /** Where this table last put or accepted its scroll, which tells the user's scrolls from its own. */
+  let seen = { top: 0, left: 0 };
+  /** It has a height, so its scroll can be compared with `seen`. */
+  let sized = false;
+  /** It has been laid out with rows, so its kept position has been applied. */
+  let placed = false;
+  /** The rows or the scroll changed since the position was last recorded. */
+  let dirty = false;
+  /** The shown rows' identities and keys, in order. */
+  let shownIds: string[] = [];
+  let shownKeys: (string | null)[] = [];
   let order: number[] = [];
   let active = 0;
   let activeKey: string | null = null;
@@ -809,6 +841,7 @@ export function drawTable(
     const rowIndex = String(position + 2);
     if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
     if (node.dataset.position !== String(position)) node.dataset.position = String(position);
+    if (draw.source !== undefined) node.dataset.viewAt = `/${index}`;
     // A fresh row's tabIndex already reads -1, but it needs the attribute to take focus.
     const tabIndex = position === active ? '0' : '-1';
     if (node.getAttribute('tabindex') !== tabIndex) node.setAttribute('tabindex', tabIndex);
@@ -903,10 +936,24 @@ export function drawTable(
     if (height === 0) return;
     const top = active * ROW_HEIGHT;
     const room = height - ROW_HEIGHT;
-    if (top < scroller.scrollTop) scroller.scrollTop = top;
-    else if (top + ROW_HEIGHT > scroller.scrollTop + room) {
-      scroller.scrollTop = top + ROW_HEIGHT - room;
+    if (top < scroller.scrollTop) scrollTo(top);
+    else if (top + ROW_HEIGHT > scroller.scrollTop + room) scrollTo(top + ROW_HEIGHT - room);
+  }
+
+  /** A scroll position held to the content; a rubber-band bounce reads past either end of it. */
+  const within = (value: number, max: number): number => Math.max(0, Math.min(value, max));
+
+  /** Every scroll the table makes goes through here, so it isn't taken for the user's. */
+  function scrollTo(top: number, left = scroller.scrollLeft): void {
+    if (scroller.scrollTop !== top) {
+      scroller.scrollTop = top;
+      dirty = true;
     }
+    if (scroller.scrollLeft !== left) {
+      scroller.scrollLeft = left;
+      dirty = true;
+    }
+    seen = { top: scroller.scrollTop, left: scroller.scrollLeft };
   }
 
   /** Reveal just enough of the fixed-height row, without modifying active state or focus. */
@@ -917,7 +964,7 @@ export function drawTable(
     // The sticky header occupies one row of the viewport.
     const bottom = top - Math.max(0, height - 2 * ROW_HEIGHT);
     const scroll = Math.max(bottom, Math.min(scroller.scrollTop, top));
-    if (scroll !== scroller.scrollTop) scroller.scrollTop = scroll;
+    if (scroll !== scroller.scrollTop) scrollTo(scroll);
   }
 
   function setActive(position: number, focus: boolean, source?: 'key' | 'pointer' | 'focus'): void {
@@ -931,6 +978,7 @@ export function drawTable(
     }
     paint(true);
     if (focus) focusActive();
+    if (source !== 'focus') act();
   }
 
   function syncHeld(): boolean {
@@ -949,6 +997,7 @@ export function drawTable(
 
   function revealHeld(position: number): void {
     selectionReveals += 1;
+    dirty = true;
     revealPosition(position);
     keyboardReveal = null;
   }
@@ -957,6 +1006,7 @@ export function drawTable(
     const previousHeight = viewportHeight;
     if (height === previousHeight) return;
     viewportHeight = height;
+    if (memory?.returning() === true) return;
     const top = scroller.scrollTop;
     const keyboard = keyboardReveal;
     if (selected !== undefined && keyboard === null) {
@@ -969,7 +1019,7 @@ export function drawTable(
     }
   }
 
-  function refreshCollection(cause: 'user' | 'update'): void {
+  function refreshCollection(cause: 'user' | 'update', quiet: boolean): void {
     if (collection === undefined) return;
     const keys = order.map((index) => draw.keys[index] ?? `#${index}`);
     const column = collection.textColumn(shown);
@@ -984,18 +1034,166 @@ export function drawTable(
     if (cause === 'user') {
       collection.typeAhead.reset();
       keyboardReveal = null;
-      if (selected === undefined) scroller.scrollTop = 0;
+      if (selected === undefined) scrollTo(0);
     }
     const height = scroller.clientHeight;
-    if (selected !== undefined && (selectionChanged || orderChanged || cause === 'user')) {
+    // A table returning to a position keeps to it, unless the user is the cause.
+    const stay = quiet || (cause !== 'user' && memory?.returning() === true);
+    if (!stay && selected !== undefined && (selectionChanged || orderChanged || cause === 'user')) {
       revealHeld(selected.position);
+      if (cause === 'user') collection.selectionShown?.();
       viewportHeight = height;
-    } else remeasureCollection(height);
+    } else if (quiet) viewportHeight = height;
+    else remeasureCollection(height);
+  }
+
+  /** The row being read, or null with no rows: the held row if it is in view, else the first with a key. */
+  function onScreen(): RowPlace | null {
+    if (order.length === 0) return null;
+    const height = scroller.clientHeight;
+    const top = within(scroller.scrollTop, scroller.scrollHeight - height);
+    // The sticky header covers the first row's height of the scroller.
+    const inView = (position: number) =>
+      (position + 1) * ROW_HEIGHT > top && position * ROW_HEIGHT - top < height - ROW_HEIGHT;
+    const positions = selected !== undefined && inView(selected.position) ? [selected.position] : [];
+    const first = Math.min(order.length - 1, Math.floor(top / ROW_HEIGHT));
+    for (let p = first; p < order.length && inView(p); p += 1) positions.push(p);
+    const index = positions.find((position) => shownKeys[position] !== null) ?? positions[0] ?? first;
+    return {
+      key: shownKeys[index] ?? null,
+      index,
+      offset: index * ROW_HEIGHT - top,
+      left: within(scroller.scrollLeft, scroller.scrollWidth - scroller.clientWidth),
+      order: shownKeys,
+      ...(top < 1 ? { top: true as const } : {}),
+    };
+  }
+
+  /** What the user moved is what the memory holds, moved here or in the records modal. */
+  function takeMoved(now = memory?.read()): void {
+    if (now?.moved !== true) return;
+    spot = now.place;
+    moved = true;
+  }
+
+  /**
+   * Writes what this table changed. What it didn't stays as the memory holds it, which the records
+   * modal may have written since: the layout, and the position unless it was just read (`read`).
+   * A detached table writes nothing.
+   */
+  function remember(read = false): void {
+    if (memory === undefined || inactive() || !root.isConnected) return;
+    const columns = presentation === undefined ? null : draw.columns;
+    const now = memory.read();
+    const text = layoutNow();
+    const layout = now === undefined || text !== ownLayout ? { view: ownView, sort, query: filter.value } : now;
+    ownLayout = text;
+    const position = now === undefined || read ? { place: spot, moved } : now;
+    memory.write(
+      { view: layout.view, sort: layout.sort, query: layout.query, place: position.place, moved: position.moved },
+      columns,
+    );
+  }
+
+  function record(next: RowPlace | null): void {
+    spot = next;
+    dirty = false;
+    remember(true);
+  }
+
+  /**
+   * The user scrolled, pressed, clicked, sorted or filtered: what is on screen is now the position.
+   * A table returning to one is back, unless rows are still arriving around the user's row.
+   */
+  function act(): void {
+    if (memory === undefined || inactive() || !root.isConnected || scroller.clientHeight === 0) return;
+    moved = true;
+    placed = true;
+    if (memory.returning() && !(memory.pending() === 'arriving' && order.length > 0)) memory.back();
+    record(onScreen());
+  }
+
+  /** Compares the scroll with where this table left it: a scroll of the user's is an act. */
+  function readScroll(): void {
+    if (memory === undefined || inactive() || !root.isConnected) return;
+    const height = scroller.clientHeight;
+    if (height === 0) return;
+    const now = { top: scroller.scrollTop, left: scroller.scrollLeft };
+    // A browser may drop the scroll of a hidden table: what it has when it shows is no one's act.
+    const cause = !sized ? 'clamp' : scrollCause(seen, {
+      ...now,
+      maxTop: Math.max(0, scroller.scrollHeight - height),
+      maxLeft: Math.max(0, scroller.scrollWidth - scroller.clientWidth),
+    });
+    sized = true;
+    if (cause === 'same') return;
+    seen = now;
+    if (cause === 'user') act();
+  }
+
+  /**
+   * Puts the kept position's row back. While returning to it, a row that isn't here yet is waited
+   * for, and the table is back only once no more rows are arriving.
+   */
+  function restore(target: RowPlace, returning: boolean): void {
+    if (memory === undefined) return;
+    const pending = returning ? memory.pending() : null;
+    const found = resolvePlace(target, shownKeys, pending, returning);
+    if (found === null) {
+      if (pending === 'more') scrollTo(0);
+      paint(false);
+      return;
+    }
+    scrollTo(
+      found.by === 'top' ? 0
+        : within(found.index * ROW_HEIGHT - target.offset, scroller.scrollHeight - scroller.clientHeight),
+      within(target.left, scroller.scrollWidth - scroller.clientWidth),
+    );
+    // This height is now laid out, so the next draw doesn't take it as new and reveal the held row.
+    // A newer draw that only has an index to go by reveals it as any draw does.
+    if (returning || found.by !== 'index') viewportHeight = scroller.clientHeight;
+    keyboardReveal = null;
+    paint(false);
+    if (pending === 'arriving') return;
+    if (returning) memory.back();
+    // A row returned to keeps its own offset and `left`, which this size may not have let it reach,
+    // and so does the very top its `left`. A newer draw records what it shows.
+    record(withKeptTop(!returning ? onScreen()
+      : found.by === 'top' ? { ...onScreen()!, left: target.left }
+        : { ...target, key: shownKeys[found.index] ?? null, index: found.index, order: shownKeys }, memory.read()));
+  }
+
+  /** Lays the position out: returns to it, applies it to a new drawing, or records what is shown. */
+  function position(): void {
+    if (memory === undefined || inactive() || !root.isConnected || scroller.clientHeight === 0) return;
+    if (order.length === 0) {
+      // The rows that come back get the position again.
+      placed = false;
+      return;
+    }
+    const returning = memory.returning();
+    if (returning) takeMoved();
+    const first = !placed;
+    placed = true;
+    if (spot !== null && (returning || first)) restore(spot, returning);
+    else if (dirty) record(withKeptTop(onScreen(), memory.read()));
+  }
+
+  function settle(): void {
+    if (memory === undefined || inactive() || !root.isConnected) return;
+    if (scroller.clientHeight === 0) {
+      if (sized) memory.leave();
+      sized = false;
+      return;
+    }
+    readScroll();
+    position();
   }
 
   /** `user` is a filter, sort or free-text change, which starts the list at the top; `update` is not. */
-  function refresh(cause: 'user' | 'update'): void {
+  function refresh(cause: 'user' | 'update', quiet = false): void {
     if (inactive()) return;
+    readScroll();
     const v = view();
     const { columns: cols, rows: all } = draw;
     const sorted = sort === null ? undefined : shown.find((column) => column.id === sort?.id);
@@ -1032,6 +1230,14 @@ export function drawTable(
         : -1;
     active = found >= 0 ? found : Math.min(active, Math.max(0, order.length - 1));
     activeKey = draw.keys[order[active] as number] ?? null;
+    if (memory !== undefined) {
+      const ids = order.map((index) => draw.keys[index] ?? `#${index}`);
+      const rowKeys = ids.map((id) => (rowKey === undefined ? id : rowKey(id)));
+      dirty ||= ids.length !== shownIds.length
+        || ids.some((id, i) => id !== shownIds[i] || rowKeys[i] !== shownKeys[i]);
+      shownIds = ids;
+      shownKeys = rowKeys;
+    }
     body.style.height = `${order.length * ROW_HEIGHT}px`;
     grid.setAttribute('aria-rowcount', String(order.length + 1));
     const counted = (n: number) => n.toLocaleString('en-US');
@@ -1040,12 +1246,14 @@ export function drawTable(
     empty.textContent = order.length > 0 ? '' : all.length === 0 ? 'No records' : 'No matching rows';
     empty.hidden = order.length > 0;
     clear.hidden = !anyFiltered(v, cols) && filter.value.trim() === '';
-    if (cause === 'user' && collection === undefined) scroller.scrollTop = 0;
-    // Every change reaches here: a view change, a sort, the free-text box, and an update's pruning.
-    remember();
-    refreshCollection(cause);
+    if (cause === 'user' && collection === undefined) scrollTo(0);
+    refreshCollection(cause, quiet);
     refreshPopover();
     paint(true);
+    // Every change reaches here: a view change, a sort, the free-text box, and an update's pruning.
+    remember();
+    if (cause === 'user') act();
+    else position();
   }
 
   function open(position: number): void {
@@ -1067,10 +1275,7 @@ export function drawTable(
   });
   scroller.addEventListener('scroll', () => {
     // A browser sends at most one scroll event a frame, so this writes at most once a frame.
-    if (memory !== undefined && !inactive() && scroller.isConnected) {
-      scrolled = { top: scroller.scrollTop, left: scroller.scrollLeft };
-      remember();
-    }
+    readScroll();
     if (collection?.enabled() === false) return;
     if (keyboardReveal?.top !== scroller.scrollTop) keyboardReveal = null;
     paint(false);
@@ -1112,6 +1317,8 @@ export function drawTable(
     collection.typeAhead.reset();
     // A detail gesture already took its focus; an ordinary row follows the existing reveal path.
     setActive(current.position, !focusFirst, selectionReveals === before ? 'pointer' : 'focus');
+    // A click is the user's even where `setActive` took it for a focus change.
+    act();
   }
 
   function movement(key: string, position: number): number | undefined {
@@ -1161,6 +1368,7 @@ export function drawTable(
       if (event.key === 'Enter' || event.key === 'Escape') {
         if (onRow && !event.repeat) {
           collection.typeAhead.reset();
+          act();
           collection.key(site, event, event.key === 'Enter' ? 'activate' : 'clear', node);
         }
         return;
@@ -1215,13 +1423,24 @@ export function drawTable(
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const next = movement(event.key, active);
     if (next !== undefined) setActive(next, true);
-    else if (event.key === 'Enter') open(active);
+    else if (event.key === 'Enter') {
+      act();
+      open(active);
+    }
     else return;
     event.preventDefault();
   });
 
-  function update(next: TableDraw, invalidations?: TableInvalidations): void {
+  function update(next: TableDraw, invalidations?: TableInvalidations, quiet = false): void {
     if (disposed) return;
+    // The scroll is read against the rows it was made on.
+    readScroll();
+    if (next.memory !== undefined && next.memory !== memory) {
+      // Drawn with another kind: what is on screen stays, so there is nothing to return to.
+      memory = next.memory;
+      memory.back();
+      dirty = true;
+    }
     draw = next;
     texts = textsOf(draw);
     const retired = presentation === undefined ? undefined : invalidations;
@@ -1234,14 +1453,16 @@ export function drawTable(
       }
     }
     layout(retired);
-    refresh('update');
+    refresh('update', quiet);
   }
 
-  const scrollportObserver = collection !== undefined && typeof ResizeObserver !== 'undefined'
+  const scrollportObserver = (collection !== undefined || memory !== undefined) && typeof ResizeObserver !== 'undefined'
     ? new ResizeObserver(() => {
-      if (controlsInactive()) return;
-      remeasureCollection(scroller.clientHeight);
-      paint(false);
+      readScroll();
+      const remeasure = collection !== undefined && !controlsInactive();
+      if (remeasure) remeasureCollection(scroller.clientHeight);
+      settle();
+      if (remeasure) paint(false);
     })
     : null;
   scrollportObserver?.observe(scroller);
@@ -1253,27 +1474,38 @@ export function drawTable(
       return root.isConnected;
     },
     update,
-    setView: () => {
+    setView: (_view, quiet = false) => {
       if (inactive()) return;
+      layout();
+      refresh('update', quiet);
+    },
+    settle,
+    reseed() {
+      const now = memory?.read();
+      if (inactive() || now === undefined) return;
+      // What the user changed or moved is what the memory holds, so nothing of it is lost here.
+      sort = now.sort;
+      filter.value = now.query;
+      if (presentation !== undefined) ownView = now.view;
+      ownLayout = layoutNow();
+      takeMoved(now);
+      // After the state is taken, so a scroll not yet told keeps the late layout under it.
+      readScroll();
       layout();
       refresh('update');
     },
-    restoreScroll() {
-      if (inactive() || scrolled === null) return;
-      const top = Math.max(0, Math.min(scrolled.top, scroller.scrollHeight - scroller.clientHeight));
-      const left = Math.max(0, Math.min(scrolled.left, scroller.scrollWidth - scroller.clientWidth));
-      if (scroller.scrollTop !== top) scroller.scrollTop = top;
-      if (scroller.scrollLeft !== left) scroller.scrollLeft = left;
-      // What the user now sees, so a longer draw after a shorter one doesn't jump back.
-      scrolled = { top, left };
-      remember();
-      paint(false);
-    },
-    syncSelection(reveal = true) {
-      if (inactive() || collection === undefined) return;
+    syncSelection(reveal = true, quiet = false, fresh = false) {
+      if (inactive() || collection === undefined) return false;
+      readScroll();
       const changed = syncHeld();
-      if (selected !== undefined && (reveal || changed)) revealHeld(selected.position);
+      const revealed = !quiet && selected !== undefined && (reveal || changed) && scroller.clientHeight > 0;
+      if (revealed) revealHeld((selected as CollectionSite).position);
       paint(true);
+      // A new selection shown to a table still returning is where the user now reads.
+      if (revealed && memory?.returning() === true) act();
+      else if (revealed && fresh) record(onScreen());
+      else position();
+      return revealed;
     },
     focusCollectionRow(matches) {
       if (inactive() || collection?.enabled() !== true) return false;

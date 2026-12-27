@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef } from 'react';
 import { truncateText } from './binder';
-import { viewElementIsLive } from './viewEvents';
+import { focusGivenBack, viewElementIsLive } from './viewEvents';
+import type { FocusTooltip } from './viewEvents';
 
 export const VIEW_TOOLTIP_DELAY_MS = 500;
 export const VIEW_TOOLTIP_MAX_LENGTH = 1000;
@@ -44,6 +45,10 @@ interface Size { width: number; height: number }
 
 let active: Active | null = null;
 let suppressed: Element | null = null;
+/** Where the pointer was last seen. */
+let pointer = { x: 0, y: 0 };
+/** The node of a dismissed tooltip was drawn anew under a pointer that rests: it is on no new node. */
+let resting = false;
 let keyboard = true;
 let holders = 0;
 let release: (() => void) | null = null;
@@ -179,7 +184,20 @@ function schedule(key: Element): void {
   }, VIEW_TOOLTIP_DELAY_MS);
 }
 
+function onMouseMove(event: Event): void {
+  const { clientX: x, clientY: y } = event as MouseEvent;
+  if (x !== pointer.x || y !== pointer.y) resting = false;
+  pointer = { x, y };
+}
+
 function onMouseOver(event: Event): void {
+  // A browser also says so when a new element comes under a pointer that didn't move.
+  onMouseMove(event);
+  if (resting) {
+    // The dismissal is the new node's now.
+    suppressed = hovered(event.target) ?? suppressed;
+    return;
+  }
   if (active?.trigger === 'focus' && active.element !== undefined) return;
   const next = hovered(event.target);
   if (suppressed !== null && (next === null || !within(suppressed, next))) suppressed = null;
@@ -204,6 +222,7 @@ function onMouseOut(event: Event): void {
   if ((event as MouseEvent).relatedTarget !== null) return;
   // The pointer left the window: it is on no node now, so a dismissal ends too.
   suppressed = null;
+  resting = false;
   if (active?.trigger === 'hover') clear();
 }
 
@@ -222,9 +241,24 @@ function onKeyDown(event: Event): void {
   clear();
 }
 
+/** What to keep of the focused element's tooltip when a newer draw gives the focus back. */
+export function focusTooltip(element: Element): FocusTooltip {
+  if (active?.trigger === 'focus' && active.element !== undefined) return 'shown';
+  return suppressed !== null && suppressed === resolve(element) ? 'dismissed' : undefined;
+}
+
 function onFocusIn(event: Event): void {
+  const back = focusGivenBack();
+  if (back !== null && back.tooltip !== 'shown') {
+    if (back.tooltip === 'dismissed') {
+      suppressed = resolve(event.target);
+      resting = true;
+    }
+    return;
+  }
   if (!keyboard) return;
   suppressed = null;
+  resting = false;
   const target = event.target;
   const next = resolve(target);
   if (next === null || !(target instanceof Element)) {
@@ -257,7 +291,7 @@ function onScroll(): void {
 }
 
 const listeners: readonly (readonly [string, (event: Event) => void])[] = [
-  ['mouseover', onMouseOver], ['mouseout', onMouseOut], ['mousedown', onMouseDown],
+  ['mousemove', onMouseMove], ['mouseover', onMouseOver], ['mouseout', onMouseOut], ['mousedown', onMouseDown],
   ['keydown', onKeyDown], ['focusin', onFocusIn], ['focusout', onFocusOut], ['scroll', onScroll],
 ];
 
@@ -276,6 +310,7 @@ function acquire(): () => void {
       clear();
       for (const [type, handler] of wrapped) document.removeEventListener(type, handler, true);
       suppressed = null;
+      resting = false;
       keyboard = true;
     };
   }
@@ -302,7 +337,10 @@ export function registerViewTooltip(
   return () => {
     if (sites.get(site) === entry) sites.delete(site);
     if (active?.site === site || active?.key === site) clear();
-    if (suppressed === site) suppressed = null;
+    if (suppressed === site) {
+      suppressed = null;
+      resting = true;
+    }
   };
 }
 

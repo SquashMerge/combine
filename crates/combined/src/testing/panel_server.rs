@@ -6,8 +6,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use futures::channel::oneshot;
+use futures::future::{BoxFuture, FutureExt};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, HostId, McpCaller, McpOpen, RequestId, TermId, WatchTerminals,
@@ -19,17 +22,21 @@ use super::{
     MemoryScratchStore, ScriptedLinesEngine, ShortTempDir, WireClient,
 };
 use crate::adapters::fs::data_dir::DataDir;
+use crate::adapters::fs::thread_store::FsThreadStore;
+use crate::adapters::fs::tracker_store::FsTrackerStore;
 use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use crate::core::{
     DeliveryView, EventRead, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
 };
 use crate::mcp_server::McpAudit;
-use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
+use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec, Thread};
 use crate::ports::{
-    CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoHostTrust, NoSettings,
-    ScratchStore, SettingsWatch, StreamRunner, TerminalBackend,
+    AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, LocalChanges,
+    Monotonic, NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PluginHost, ScratchStore,
+    SettingsWatch, StreamRunner, TerminalBackend, ThreadStore,
 };
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
+use crate::testing::FakeLocalChanges;
 use crate::wiring::ids::IdReservation;
 use crate::wiring::panels::PanelParts;
 use crate::wiring::server_parts_with_panels;
@@ -68,13 +75,15 @@ pub struct PanelServerConfig {
     pub diagram: TestDiagramCheck,
     /// The caps of the loader engine `run_loader` runs in.
     pub loader: LoaderLimits,
-    /// The CLI sources `ctx.cli.run` calls; `None` is an empty allowlist.
+    /// The CLI sources `ctx.cli.run` and the daemon call; `None` is an empty allowlist.
     pub sources: Option<Arc<dyn CliSources>>,
     /// The installs and approvals the run scheduler reads; `None` installs nothing and approves
     /// nothing. A restart keeps the same one.
     pub host_trust: Option<Arc<dyn HostTrust>>,
     /// The engine that runs loaders, in place of the real one built from `loader` and `sources`.
     pub loader_engine: Option<Arc<dyn LoaderEngine>>,
+    /// The git of local changes panels; `None` is a fresh [`FakeLocalChanges`].
+    pub local_changes: Option<Arc<dyn LocalChanges>>,
     /// The scheduler's limits and timing; `None` is production's.
     pub scheduler: Option<SchedulerSettings>,
     /// The settings the streams read to check an entry's approval; `None` approves nothing. A
@@ -87,6 +96,72 @@ pub struct PanelServerConfig {
     pub stream_lane: Option<Arc<dyn LoaderEngine>>,
     /// The streams' limits; `None` is production's.
     pub stream_limits: Option<StreamLimits>,
+    /// The plugin helper; `None` manages nothing.
+    pub plugin_host: Option<Arc<dyn PluginHost>>,
+    /// The agents' inboxes; `None` has none.
+    pub agent_inbox: Option<Arc<dyn AgentInbox>>,
+    /// Times how long a space has been unused; `None` is the server's own clock.
+    pub unused_clock: Option<Arc<dyn Monotonic>>,
+    /// Holds back the thread store's word that messages are on disk.
+    pub receipts: Option<HeldReceipts>,
+}
+
+/// The receipts of the thread store, which a test can hold back: a send types only once its
+/// own has come.
+#[derive(Clone, Default)]
+pub struct HeldReceipts(Arc<Mutex<Option<Vec<oneshot::Sender<()>>>>>);
+
+impl HeldReceipts {
+    /// Holds back every receipt asked for from now on.
+    pub fn hold(&self) {
+        self.asked().get_or_insert_with(Vec::new);
+    }
+
+    /// Lets the held ones come, and stops holding.
+    pub fn release(&self) {
+        for held in self.asked().take().into_iter().flatten() {
+            let _ = held.send(());
+        }
+    }
+
+    fn asked(&self) -> MutexGuard<'_, Option<Vec<oneshot::Sender<()>>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct HeldThreads {
+    inner: FsThreadStore,
+    receipts: HeldReceipts,
+}
+
+impl ThreadStore for HeldThreads {
+    fn load(&self) -> Vec<Thread> {
+        self.inner.load()
+    }
+
+    fn put(&self, thread: &Thread) {
+        self.inner.put(thread);
+    }
+
+    fn remove(&self, space: &SpaceId, panel: &str) {
+        self.inner.remove(space, panel);
+    }
+
+    fn stored(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, bool> {
+        let stored = self.inner.stored(space, panel);
+        let Some(held) = self.receipts.asked().as_mut().map(|held| {
+            let (release, released) = oneshot::channel();
+            held.push(release);
+            released
+        }) else {
+            return stored;
+        };
+        held.then(|_| stored).boxed()
+    }
+
+    fn recovered(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, ()> {
+        self.inner.recovered(space, panel)
+    }
 }
 
 impl Default for PanelServerConfig {
@@ -101,11 +176,16 @@ impl Default for PanelServerConfig {
             sources: None,
             host_trust: None,
             loader_engine: None,
+            local_changes: None,
             scheduler: None,
             settings: None,
             stream_runner: None,
             stream_lane: None,
             stream_limits: None,
+            plugin_host: None,
+            agent_inbox: None,
+            unused_clock: None,
+            receipts: None,
         }
     }
 }
@@ -341,6 +421,8 @@ impl PanelServer {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(cwd.to_str().unwrap().to_string()),
+            agent_socket: None,
+            agent_program: None,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -445,19 +527,30 @@ fn launch_server(
     let diagram = config.diagram;
     let loader_limits = config.loader;
     let sources = config.sources.clone();
+    let daemon_sources = config.sources.clone();
     let host_trust = config.host_trust.clone();
     let loader_engine = config.loader_engine.clone();
+    let local_changes = config
+        .local_changes
+        .clone()
+        .unwrap_or_else(|| Arc::new(FakeLocalChanges::default()));
     let scheduler = config.scheduler;
     let settings = config.settings.clone();
     let stream_runner = config.stream_runner.clone();
     let stream_lane = config.stream_lane.clone();
     let stream_limits = config.stream_limits.clone();
+    let plugin_host = config.plugin_host.clone();
+    let agent_inbox = config.agent_inbox.clone();
+    let unused_clock = config.unused_clock.clone();
+    let receipts = config.receipts.clone();
     let wall = fixtures.wall.clone();
     let scratch = fixtures.scratch.clone();
     let timing = config.timing;
     let layout_timing = config.layout_timing;
     let callers = fixtures.callers.clone();
     let audit = fixtures.audit.clone();
+    let threads = data_dir.threads();
+    let tracker = data_dir.tracker_json();
     let server = rpc::spawn(
         socket,
         move || {
@@ -494,9 +587,27 @@ fn launch_server(
             )
             .unwrap();
             parts.caller_identity = Some(callers);
+            parts.local_changes = local_changes;
+            let threads = FsThreadStore::new(threads);
+            parts.threads = match receipts {
+                Some(receipts) => Arc::new(HeldThreads {
+                    inner: threads,
+                    receipts,
+                }),
+                None => Arc::new(threads),
+            };
+            parts.tracker = Arc::new(FsTrackerStore::new(tracker));
             parts.mcp_audit = audit;
+            if let Some(clock) = unused_clock {
+                parts.unused_clock = clock;
+            }
+            if let Some(sources) = daemon_sources {
+                parts.sources = sources;
+            }
             parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
             parts.scheduler = scheduler.unwrap_or_else(SchedulerSettings::production);
+            parts.plugin_host = plugin_host.unwrap_or_else(|| Arc::new(NoPluginHost));
+            parts.agent_inbox = agent_inbox.unwrap_or_else(|| Arc::new(NoAgentInbox));
             parts.streams = Some(StreamParts {
                 runner: stream_runner.unwrap_or_else(|| Arc::new(FakeStreamRunner::new())),
                 lane: stream_lane.unwrap_or_else(|| Arc::new(ScriptedLinesEngine::new())),

@@ -14,7 +14,7 @@ use combine_protocol::{
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
-use crate::model::{SpawnSpec, TermEvent, TermInfo};
+use crate::model::{Foreground, SpawnSpec, TermEvent, TermInfo};
 
 pub type BackendResult<T> = Result<T, BackendError>;
 
@@ -171,6 +171,19 @@ pub struct PutResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blocked;
 
+/// The row of a terminal's screen the cursor is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CursorRow {
+    /// The cursor's column, from 0.
+    pub column: u16,
+    /// The row's text, without the blanks at its end.
+    pub text: String,
+    /// What of that text is drawn dim.
+    pub dim: String,
+    /// The text of the nearest row above that isn't blank, without the blanks around it.
+    pub above: String,
+}
+
 /// What became of a prompt handed to `send_prompt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptOutcome {
@@ -178,8 +191,8 @@ pub enum PromptOutcome {
     Sent { turn: u64 },
     /// Nothing was typed.
     Held(Blocked),
-    /// Only with `submit_guard`: pasted, and the submit key withheld because the program turned
-    /// blocked.
+    /// Pasted, and the program didn't start on it: it reported no work soon after the submit key,
+    /// or, with `submit_guard`, it turned blocked and the key was withheld.
     Unsubmitted,
 }
 
@@ -278,6 +291,17 @@ pub trait TerminalBackend: Send + Sync {
     /// Pastes text into the program and submits it, as a person sending a message would. Never
     /// forces past a blocked program. `Err(InvalidRequest)` without `prompt_delivery`.
     async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome>;
+    /// The row of `id`'s screen the cursor is on now, or `None` when the program hides the cursor.
+    /// It types and resizes nothing.
+    async fn cursor_row(&self, _id: &TermId) -> BackendResult<Option<CursorRow>> {
+        Err(BackendError::InvalidRequest(
+            "this terminal backend can't show where the cursor is".into(),
+        ))
+    }
+    /// The program in the foreground of `id` now, or `None` when the backend can't name it.
+    async fn foreground(&self, _id: &TermId) -> BackendResult<Option<Foreground>> {
+        Ok(None)
+    }
     /// Writes a new file called `name` beside the live terminal `id`, on the terminal's machine,
     /// in a folder the backend owns and removes with the terminal. It types nothing. The backend
     /// may change `name` when it is taken; the answer holds the path. `Err(InvalidRequest)`

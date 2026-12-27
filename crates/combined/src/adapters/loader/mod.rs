@@ -14,8 +14,8 @@ mod loader_isolate;
 mod pele;
 
 pub use diagram_check::{
-    DiagramLimits, EngineStats, PeleDiagramCheck, Warmup, MAX_SOURCE_BYTES, MEMORY_LIMIT,
-    TIME_LIMIT,
+    DiagramLimits, EngineStats, PeleDiagramCheck, Warmup, BLOCK_TIME_LIMIT, MAX_SOURCE_BYTES,
+    MEMORY_LIMIT, TIME_LIMIT,
 };
 pub use loader_engine::{
     EngineShape, LoaderLimits, QuickJsLoaderEngine, LOADER_MEMORY_LIMIT, LOADER_QUEUE,

@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('markdown-it', () => ({
   default: class {
-    render(): string {
+    linkify = { set: () => undefined, add: () => undefined };
+    use(): void {}
+    parse(): never {
       throw new Error('render exploded');
     }
   },

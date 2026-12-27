@@ -1,4 +1,5 @@
 import type { ExecutionManifest, ManifestParam } from './panels';
+import { REVIEWS_PANEL } from './builtInPanels';
 
 /**
  * The approval sheet of a plugin panel: the lines `combine trust approve` shows (the CLI's
@@ -191,7 +192,7 @@ function byteOrder(a: string, b: string): number {
  * The text of a JSON value as serde_json prints it: compact, object keys in byte order. An exact
  * number prints as its token, so a value read from the hashed text shows as it is written there.
  */
-function jsonText(value: unknown): string {
+export function jsonText(value: unknown): string {
   if (value instanceof ExactNumber) return value.text;
   if (Array.isArray(value)) return `[${value.map(jsonText).join(',')}]`;
   if (isMap(value)) {
@@ -253,6 +254,9 @@ export function quoteWord(word: string): string {
 /** An execution manifest's hashed text, read for the display. */
 export interface ParsedManifest {
   space: string;
+  /** The members as the text holds them, for the summary. */
+  plugin: { name: string; release: string; hash: string; scope: 'host' | 'project' };
+  panelType: string;
   /** `<plugin>@<major>/<panel type>`, each word quoted. */
   reference: string;
   pluginLine: string;
@@ -375,17 +379,8 @@ export function parseManifest(text: string): ParsedManifest | null {
   if (!(version instanceof ExactNumber) || version.text !== '2') return null;
   const plugin = exactly(top.get('plugin'), ['hash', 'name', 'release', 'scope']);
   if (plugin === null) return null;
-  let scope: string;
-  switch (plugin.get('scope')) {
-    case 'host':
-      scope = 'for this host';
-      break;
-    case 'project':
-      scope = 'for this project';
-      break;
-    default:
-      return null;
-  }
+  const scope = plugin.get('scope');
+  if (scope !== 'host' && scope !== 'project') return null;
   const capabilities = exactly(top.get('capabilities'), ['cli', 'mcp']);
   const labels = capabilities?.get('cli');
   const tools = capabilities?.get('mcp');
@@ -423,8 +418,10 @@ export function parseManifest(text: string): ParsedManifest | null {
   const major = release.split('.')[0] ?? release;
   return {
     space,
+    plugin: { name, release, hash, scope },
+    panelType,
     reference: `${quoteWord(name)}@${major}/${quoteWord(panelType)}`,
-    pluginLine: `${quoteWord(name)} ${quoteWord(release)} ${scope}, plugin hash ${quoteWord(hash)}`,
+    pluginLine: `${quoteWord(name)} ${quoteWord(release)} for this ${scope}, plugin hash ${quoteWord(hash)}`,
     capabilities: labels as string[],
     mcp: tools as string[],
     paging,
@@ -436,13 +433,17 @@ export function parseManifest(text: string): ParsedManifest | null {
 }
 
 /**
- * Where the status says a parameter's value came from, when it gives that value. The status
- * arrives as plain JSON, its numbers already doubles, so the manifest's value is compared as a
- * double too; only this level, never the value shown, comes from the status.
+ * What the status says of a parameter, when it gives that value. The status arrives as plain JSON,
+ * its numbers already doubles, so the manifest's value is compared as a double too; only where the
+ * value came from, never the value shown, is taken from the status.
  */
-function levelOf(params: readonly ManifestParam[], name: string, value: ExactValue): string {
+export function statusOf(params: readonly ManifestParam[], name: string, value: ExactValue): ManifestParam | null {
   const text = jsonText(JSON.parse(jsonText(value)));
-  const found = params.find((param) => param.name === name && jsonText(param.value) === text);
+  return params.find((param) => param.name === name && jsonText(param.value) === text) ?? null;
+}
+
+function levelOf(params: readonly ManifestParam[], name: string, value: ExactValue): string {
+  const found = statusOf(params, name, value);
   switch (found?.from) {
     case 'default':
       return '(default)';
@@ -529,7 +530,10 @@ export function sheetLines(execution: ExecutionManifest): string[] | null {
       lines.push(`    ${key} = ${quoteValue(value)} (${state})`);
     }
   }
-  if (execution.also.length > 0) lines.push(`  also: ${execution.also.join(', ')}`);
+  if (execution.also.length > 0) {
+    const also = execution.also.map((panel) => (panel === REVIEWS_PANEL ? 'Reviews in Local changes' : panel));
+    lines.push(`  also: ${also.join(', ')}`);
+  }
   lines.push(`  manifest hash: ${execution.manifestHash}`);
   return lines;
 }

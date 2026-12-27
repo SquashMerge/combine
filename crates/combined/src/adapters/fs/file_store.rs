@@ -8,6 +8,8 @@
 //! `symlink_metadata`, the verified directory is canonicalized and must still lie under the
 //! canonical `.workspace`, and the read or the atomic write then uses that canonical path.
 //!
+//! The write that creates `.workspace` also has git ignore it ([`exclude_workspace`]).
+//!
 //! When the project can't be written (`PermissionDenied` or `ReadOnlyFilesystem`, whether from
 //! the folder check, from creating the folders or from the write itself) and the store has a fallback root, the bytes
 //! go to `<root>/<sha256(space) in hex>/<path>` and the write reports `read_only`. A refusal
@@ -39,8 +41,9 @@ use futures::stream::{self, BoxStream, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+use super::git_exclude::exclude_workspace;
 use super::safe_write::write_atomic;
-use super::watcher::{ServedPanels, SpaceWatcher};
+use super::watcher::{FolderUse, FoldersUsed, ServedPanels, SpaceWatcher};
 use crate::model::{ContentHash, SpaceId};
 use crate::ports::{
     valid_store_path, DirListing, EntryKind, FileChange, FileStore, ListedEntry, StoreError,
@@ -63,6 +66,8 @@ pub struct FsFileStore {
     /// The panels the daemon serves, by space, shared with the watcher once it starts, so
     /// [`FileStore::served_panels`] never waits on a watch setup.
     served: ServedPanels,
+    /// Which `.workspace/` each call found, shared with the watcher in the same way.
+    used: FoldersUsed,
     /// The watcher's notify events are dropped, so only its check of the disk reports a change.
     #[cfg(feature = "test-support")]
     without_events: bool,
@@ -80,6 +85,7 @@ impl Default for FsFileStore {
             fallback: None,
             watcher: Mutex::new(None),
             served: ServedPanels::default(),
+            used: FoldersUsed::default(),
             #[cfg(feature = "test-support")]
             without_events: false,
             changes_tx,
@@ -123,6 +129,13 @@ impl FsFileStore {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
+    /// Sets a hook called with the space as each read, listing, write and removal starts, once its
+    /// space and path are accepted, and with `true` as it ends, before the daemon has the outcome.
+    #[cfg(feature = "test-support")]
+    pub fn on_call(&self, hook: impl Fn(&SpaceId, bool) + Send + Sync + 'static) {
+        self.used.set_hook(Arc::new(hook));
+    }
+
     /// The space's counter now. The lock is held only to copy it.
     fn revision_of(&self, space: &SpaceId) -> StoreRevision {
         let revisions = self
@@ -152,7 +165,7 @@ impl FsFileStore {
     }
 }
 
-fn content_hash(bytes: &[u8]) -> ContentHash {
+pub(super) fn content_hash(bytes: &[u8]) -> ContentHash {
     ContentHash(Sha256::digest(bytes).into())
 }
 
@@ -219,13 +232,15 @@ fn created(error: io::Error) -> Checked {
 /// Verifies `<space>/.workspace` and every directory in `folders` below it, and returns the
 /// canonical path of the last one. `None` means a component is missing, which only a call
 /// without `create` reaches. A symlink or non-directory at any component is refused, and the
-/// canonical folder must still lie under the canonical `.workspace`.
+/// canonical folder must still lie under the canonical `.workspace`. `used` notes which `.workspace`
+/// it found.
 ///
 /// The checks and the later open are separate steps: see the module note on the race.
 fn checked_folder(
     space: &SpaceId,
     folders: &[&str],
     create: bool,
+    used: &mut FolderUse,
 ) -> Result<Option<PathBuf>, Checked> {
     let folder = Path::new(&space.0);
     if !folder.is_absolute() {
@@ -239,7 +254,14 @@ fn checked_folder(
     let mut dir = workspace.clone();
     for step in std::iter::once(None).chain(folders.iter().map(Some)) {
         match step {
-            None if create => std::fs::create_dir_all(&dir).map_err(created)?,
+            None if create => {
+                let new = std::fs::symlink_metadata(&dir)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+                std::fs::create_dir_all(&dir).map_err(created)?;
+                if new {
+                    eprintln!("combined: {}", exclude_workspace(folder));
+                }
+            }
             None => {}
             Some(segment) => {
                 dir.push(segment);
@@ -253,7 +275,11 @@ fn checked_folder(
                 }
             }
         }
-        match std::fs::symlink_metadata(&dir) {
+        let found = std::fs::symlink_metadata(&dir);
+        if step.is_none() {
+            used.checked(&found);
+        }
+        match found {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(refused(&dir, "is a symlink; the file store does not follow it").into())
             }
@@ -274,11 +300,16 @@ fn checked_folder(
 /// Verifies the folders down to the file's parent with [`checked_folder`] and returns the
 /// file's path inside the canonical parent. `None` means a folder is missing. A symlink at the
 /// file itself is refused too.
-fn checked_file(space: &SpaceId, path: &str, create: bool) -> Result<Option<PathBuf>, Checked> {
+fn checked_file(
+    space: &SpaceId,
+    path: &str,
+    create: bool,
+    used: &mut FolderUse,
+) -> Result<Option<PathBuf>, Checked> {
     file_path(space, path)?;
     let segments: Vec<&str> = path.split('/').collect();
     let (name, folders) = segments.split_last().ok_or(StoreError::InvalidPath)?;
-    let Some(parent) = checked_folder(space, folders, create)? else {
+    let Some(parent) = checked_folder(space, folders, create, used)? else {
         return Ok(None);
     };
     let file = parent.join(name);
@@ -345,6 +376,11 @@ pub(super) fn read_bounded(path: &Path, max_bytes: usize) -> io::Result<Bounded>
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)?;
+    read_opened(file, max_bytes)
+}
+
+/// [`read_bounded`] of a file that is open already.
+pub(super) fn read_opened(file: std::fs::File, max_bytes: usize) -> io::Result<Bounded> {
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Ok(Bounded::NotRegular);
@@ -383,6 +419,7 @@ impl FileStore for FsFileStore {
             }
         }
         file_path(space, path)?;
+        let mut used = self.used.start(space);
         if let Some(copy) = self.fallback_file(space, path) {
             match read_bounded(&copy, max_bytes) {
                 Ok(found) => {
@@ -393,7 +430,9 @@ impl FileStore for FsFileStore {
                 Err(error) => return Err(unavailable(error)),
             }
         }
-        let Some(file) = checked_file(space, path, false).map_err(Checked::into_store)? else {
+        let Some(file) =
+            checked_file(space, path, false, &mut used).map_err(Checked::into_store)?
+        else {
             return Ok(None);
         };
         match read_bounded(&file, max_bytes) {
@@ -412,13 +451,14 @@ impl FileStore for FsFileStore {
         bytes: Vec<u8>,
     ) -> Result<WriteOutcome, StoreError> {
         file_path(space, path)?;
+        let mut used = self.used.start(space);
         let copy = self.fallback_file(space, path);
         let mut aside = copy
             .as_ref()
             .filter(|copy| copy.is_file())
             .map(|_| "the fallback copy is authoritative".to_string());
         if aside.is_none() {
-            aside = match checked_file(space, path, true) {
+            aside = match checked_file(space, path, true, &mut used) {
                 Ok(Some(file)) => match write_atomic(&file, &bytes, 0o644) {
                     Ok(()) => None,
                     Err(error) if is_denied(&error) => Some(error.to_string()),
@@ -456,7 +496,8 @@ impl FileStore for FsFileStore {
         bytes: Vec<u8>,
     ) -> Result<WriteOutcome, StoreError> {
         file_path(space, path)?;
-        match checked_file(space, path, true) {
+        let mut used = self.used.start(space);
+        match checked_file(space, path, true, &mut used) {
             Ok(Some(file)) => match write_atomic(&file, &bytes, 0o644) {
                 Ok(()) => {}
                 Err(error) if is_denied(&error) => {
@@ -481,7 +522,8 @@ impl FileStore for FsFileStore {
 
     async fn remove_file(&self, space: &SpaceId, path: &str) -> Result<(), StoreError> {
         file_path(space, path)?;
-        let file = match checked_file(space, path, false) {
+        let mut used = self.used.start(space);
+        let file = match checked_file(space, path, false, &mut used) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(()),
             Err(Checked::Denied(error)) => return Err(StoreError::ReadOnly(error.to_string())),
@@ -497,8 +539,9 @@ impl FileStore for FsFileStore {
 
     async fn remove_dir(&self, space: &SpaceId, path: &str) -> Result<(), StoreError> {
         file_path(space, path)?;
+        let mut used = self.used.start(space);
         let folders: Vec<&str> = path.split('/').collect();
-        let dir = match checked_folder(space, &folders, false) {
+        let dir = match checked_folder(space, &folders, false, &mut used) {
             Ok(Some(dir)) => dir,
             Ok(None) => return Ok(()),
             Err(Checked::Denied(error)) => return Err(StoreError::ReadOnly(error.to_string())),
@@ -526,8 +569,11 @@ impl FileStore for FsFileStore {
         max_entries: usize,
     ) -> Result<Option<DirListing>, StoreError> {
         file_path(space, path)?;
+        let mut used = self.used.start(space);
         let folders: Vec<&str> = path.split('/').collect();
-        let Some(dir) = checked_folder(space, &folders, false).map_err(Checked::into_store)? else {
+        let Some(dir) =
+            checked_folder(space, &folders, false, &mut used).map_err(Checked::into_store)?
+        else {
             return Ok(None);
         };
         read_listing(&dir, max_entries).map(Some)
@@ -544,8 +590,12 @@ impl FileStore for FsFileStore {
             let events = !self.without_events;
             #[cfg(not(feature = "test-support"))]
             let events = true;
-            let started =
-                SpaceWatcher::serving(self.changes_tx.clone(), self.served.clone(), events);
+            let started = SpaceWatcher::serving(
+                self.changes_tx.clone(),
+                self.served.clone(),
+                self.used.clone(),
+                events,
+            );
             let watcher = started.map_err(|error| StoreError::Unavailable(error.to_string()))?;
             *slot = Some(watcher);
         }
@@ -554,6 +604,13 @@ impl FileStore for FsFileStore {
                 .watch(space)
                 .map_err(|error| StoreError::Unavailable(error.to_string())),
             None => Ok(()),
+        }
+    }
+
+    async fn unwatch(&self, space: &SpaceId) {
+        let slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(watcher) = slot.as_ref() {
+            watcher.unwatch(space);
         }
     }
 

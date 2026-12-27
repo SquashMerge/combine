@@ -382,27 +382,28 @@ fn decoding_stays_within_its_allocation_bounds() {
         assert!(usage.peak <= STREAM_BUFFER + SLACK, "many keys: {usage:?}");
     }
 
-    // A terminals entry is 288 bytes decoded (`agent` is inline), against 149 bytes of JSON for
-    // the smallest one with its comma (protocol 15's `subscribed` and 16's `name` included), so a
-    // frame holds about 7,030. The vector doubles to 8,192 entries, so the largest allocation is
-    // about 2.25 times the frame cap: the tier is 8 times, as for the panel list. Even 16,384
-    // entries of up to 320 bytes would stay under 8 times the frame cap with the 1.25 margin.
+    // A terminals entry is 312 bytes decoded (`agent` is inline), against 171 bytes of JSON for
+    // the smallest one with its comma (protocol 15's `subscribed`, 16's `name` and 24's
+    // `prompt_refusal` included), so a frame holds about 6,130. The vector doubles to 8,192
+    // entries, so the largest allocation is about 2.45 times the frame cap: the tier is 8 times,
+    // as for the panel list. Even 16,384 entries of up to 320 bytes would stay under 8 times the
+    // frame cap with the 1.25 margin.
     assert!(
         std::mem::size_of::<TerminalInfo>() <= 320,
         "TerminalInfo is {} bytes; the 8 * frame_cap tier assumes at most 320",
         std::mem::size_of::<TerminalInfo>()
     );
-    let terminal = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":null,"subscribed":null,"name":""}"#;
+    let terminal = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":null,"subscribed":null,"prompt_refusal":null,"name":""}"#;
     let full_terminals = full_control_frame(
         r#"{"type":"terminals","request":null,"spaces":[],"backend":{"id":"b","instance":null},"terminals":["#,
         |_| format!("{terminal},"),
         &format!("{terminal}]"),
     );
     match DaemonMessage::decode(&full_terminals) {
-        Ok((DaemonMessage::Terminals(list), _)) => assert!(list.terminals.len() > 7_000),
+        Ok((DaemonMessage::Terminals(list), _)) => assert!(list.terminals.len() > 6_000),
         other => panic!("expected terminals, got {other:?}"),
     }
-    // measured: largest 2359296, live 3543051
+    // measured: largest 2555904, live 3837963
     bounded::<DaemonMessage>(
         "full terminals",
         &full_terminals,
@@ -410,17 +411,17 @@ fn decoding_stays_within_its_allocation_bounds() {
         32 * frame_cap,
     );
 
-    let agent_terminal = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":{"state":"unknown","word":"w","kind":null,"progress":null,"msg":"m","title":"t","app":"a","turn":0,"changed_ms":null},"subscribed":null,"name":""}"#;
+    let agent_terminal = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":{"state":"unknown","word":"w","kind":null,"progress":null,"msg":"m","title":"t","app":"a","turn":0,"changed_ms":null},"subscribed":null,"prompt_refusal":null,"name":""}"#;
     let full_agent_terminals = full_control_frame(
         r#"{"type":"terminals","request":null,"spaces":[],"backend":{"id":"b","instance":null},"terminals":["#,
         |_| format!("{agent_terminal},"),
         &format!("{agent_terminal}]"),
     );
     match DaemonMessage::decode(&full_agent_terminals) {
-        Ok((DaemonMessage::Terminals(list), _)) => assert!(list.terminals.len() > 4_000),
+        Ok((DaemonMessage::Terminals(list), _)) => assert!(list.terminals.len() > 3_600),
         other => panic!("expected terminals, got {other:?}"),
     }
-    // measured: largest 2162688, live 3264527
+    // measured: largest 1277952, live 1927183
     bounded::<DaemonMessage>(
         "full terminals with agents",
         &full_agent_terminals,
@@ -429,13 +430,13 @@ fn decoding_stays_within_its_allocation_bounds() {
     );
 
     let full_layout = full_control_frame(
-        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"root":{"type":"tile","id":"a","active":null,"panels":["#,
+        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"tabs":[{"id":"t","name":null,"root":{"type":"tile","id":"a","active":null,"panels":["#,
         |_| r#""p","#.to_owned(),
-        r#""p"]}}"#,
+        r#""p"]}}]}"#,
     );
     for (result, usage) in decode_both::<DaemonMessage>("full layout", &full_layout) {
         match result {
-            Ok(DaemonMessage::Layout(layout)) => match layout.layout.root {
+            Ok(DaemonMessage::Layout(layout)) => match &layout.layout.tabs[0].root {
                 LayoutNode::Tile { panels, .. } => assert!(panels.len() > 100_000),
                 other => panic!("expected a tile, got {other:?}"),
             },
@@ -448,9 +449,9 @@ fn decoding_stays_within_its_allocation_bounds() {
     // Live bytes, not the largest allocation: an unknown key is skipped, never stored, and a
     // list of tiny IDs costs a `String` each.
     let nested_unknown = full_control_frame(
-        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"root":{"type":"split","dir":"h","ratio":0.5,"a":{"type":"tile","id":"a","panels":[],"active":null,"#,
+        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"tabs":[{"id":"t","name":null,"root":{"type":"split","dir":"h","ratio":0.5,"a":{"type":"tile","id":"a","panels":[],"active":null,"#,
         |i| format!(r#""u{i}":0,"#),
-        r#""last":0},"b":{"type":"tile","id":"b","panels":[],"active":null}}}"#,
+        r#""last":0},"b":{"type":"tile","id":"b","panels":[],"active":null}}}]}"#,
     );
     let op_unknown = full_control_frame(
         r#"{"type":"mutate_layout","request":1,"space":"s","base_layout_revision":0,"ops":[{"op":"close_tile","tile":"a","#,
@@ -511,7 +512,7 @@ fn decoding_stays_within_its_allocation_bounds() {
     let panel_ops = full_control_frame(
         r#"{"type":"mutate_layout","request":1,"space":"s","base_layout_revision":0,"ops":["#,
         |_| r#"{"op":"add_panel","panel":"p","tile":"t"},"#.to_owned(),
-        r#"{"op":"remove_panel","panel":"p"}]"#,
+        r#"{"op":"remove_panel","panel":"p","tile":"t"}]"#,
     );
     match ClientMessage::decode(&panel_ops) {
         Ok((ClientMessage::MutateLayout(mutate), _)) => assert!(mutate.ops.len() > 10_000),
@@ -570,6 +571,44 @@ fn decoding_stays_within_its_allocation_bounds() {
         2 * frame_cap,
         2 * frame_cap,
     );
+
+    // Version 24. The daemon's own listing holds at most 5,000 paths; a frame of empty ones is the
+    // most a client can be made to hold.
+    let files = full_control_frame(
+        r#"{"type":"files","request":1,"space":"s","truncated":false,"files":["#,
+        |_| r#""","#.to_owned(),
+        r#"""]"#,
+    );
+    match DaemonMessage::decode(&files) {
+        Ok((DaemonMessage::Files(list), _)) => assert!(list.files.len() > 300_000),
+        other => panic!("expected files, got {other:?}"),
+    }
+    // measured: largest 12582912, live 18874374
+    bounded::<DaemonMessage>("files", &files, 16 * frame_cap, 32 * frame_cap);
+
+    let base_long = one_long_value(
+        r#"{"type":"file_base","request":1,"path":"a.md","base":"b","commit":null,"result":{"type":"text","blob":"1","part":""#,
+        b"x",
+        r#""}"#,
+    );
+    bounded::<DaemonMessage>("file_base part", &base_long, 2 * frame_cap, 2 * frame_cap);
+
+    let snippet = full_control_frame(
+        r#"{"type":"snippet","request":1,"result":{"type":"lines","first":1,"last":1,"from":"github","lines":["#,
+        |_| r#""","#.to_owned(),
+        r#"""]}"#,
+    );
+    bounded::<DaemonMessage>("snippet", &snippet, 16 * frame_cap, 32 * frame_cap);
+
+    // Version 25. The daemon lists at most 200.
+    let tree =
+        r#"{"path":"","branch":null,"commit":null,"changed_ms":null,"locked":false,"own":false}"#;
+    let trees = full_control_frame(
+        r#"{"type":"worktrees","request":1,"result":{"type":"list","left_out":0,"worktrees":["#,
+        |_| format!("{tree},"),
+        &format!("{tree}]}}"),
+    );
+    bounded::<DaemonMessage>("worktrees", &trees, 4 * frame_cap, 8 * frame_cap);
 
     let param = r#"{"name":"p","type":"string","title":null,"description":null,"required":false,"default":null,"enum":null,"const":null,"minimum":null,"maximum":null,"min_length":null,"max_length":null,"pattern":null,"format":null,"setting":null}"#;
     let panel_type = format!(
@@ -657,9 +696,9 @@ fn escaped_unknown_keys_stay_within_the_live_bound() {
     // An escaped key in a nested known struct of a daemon message.
     // measured: largest 1048390, live 1048410
     let nested = one_long_value(
-        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"root":{"type":"tile","id":"a","panels":[],"active":null,"\n"#,
+        r#"{"type":"layout","request":null,"layout":{"space":"s","layout_revision":1,"read_only":false,"error":null,"dropped":null,"tabs":[{"id":"t","name":null,"root":{"type":"tile","id":"a","panels":[],"active":null,"\n"#,
         b"k",
-        r#"":0}}"#,
+        r#"":0}}]}"#,
     );
     let usage = bounded::<DaemonMessage>("nested key", &nested, frame_cap, 2 * frame_cap);
     assert!(usage.retained <= SLACK as isize, "nested key: {usage:?}");
@@ -764,6 +803,13 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         let wire = full_control_frame(prefix, |_| "x".to_owned(), r#"""#);
         bounded::<ClientMessage>(case, &wire, 2 * frame_cap, 2 * frame_cap);
     }
+    let thread = one_long_value(
+        r#"{"type":"panel_thread","space":"s","panel":"p","thread":{"agent":null,"hold":null,"requests":[],"drafts":[],"other_app":""#,
+        b"x",
+        r#""}"#,
+    );
+    bounded::<DaemonMessage>("panel_thread other_app", &thread, frame_cap, 2 * frame_cap);
+
     for (case, prefix) in [
         (
             "panel_closed",
@@ -827,6 +873,50 @@ fn serde_error_text_is_capped_before_it_is_kept() {
         r#"""#,
     );
     bad_json::<DaemonMessage>("unknown variant, daemon", &code, 4 * frame_cap);
+}
+
+/// A thread message is read without a tree of its values, so a frame full of the smallest ones
+/// stays within the bound wherever they are, an unknown field included.
+#[test]
+fn a_frame_of_small_values_in_a_thread_message_is_bounded() {
+    let action = r#"{"type":"panel_thread_action","request":1,"space":"/w","panel":"p","action":"#;
+    let draft = r#"{"type":"save_panel_draft","request":1,"space":"/w","panel":"p","id":null,"key":null,"text":"t","anchor":"#;
+    for unit in ["[0],", r#"{"":0},"#] {
+        for (case, prefix, tail) in [
+            (
+                "send",
+                format!(r#"{action}{{"type":"send","terminal":"t","requests":["#),
+                "0]}",
+            ),
+            (
+                "an unknown field of an action",
+                format!(r#"{action}{{"type":"close","id":1,"x":["#),
+                "0]}",
+            ),
+            (
+                "an unknown field of an item's action",
+                r#"{"type":"act_on_item","request":1,"item":1,"action":{"type":"done","x":["#
+                    .to_owned(),
+                "0]}",
+            ),
+            (
+                "a place",
+                format!(
+                    r#"{action}{{"type":"send_drafts","terminal":null,"drafts":[{{"id":1,"place":{{"type":"lost","x":["#
+                ),
+                "0]}}]}",
+            ),
+            (
+                "anchor lines",
+                format!(r#"{draft}{{"type":"diff","lines":["#),
+                "0]}",
+            ),
+        ] {
+            let wire = full_control_frame(&prefix, |_| unit.to_owned(), tail);
+            // Each decode checks the bound, whether or not it takes the frame.
+            let _ = decode_both::<ClientMessage>(case, &wire);
+        }
+    }
 }
 
 /// A Retry names no result (#425, protocol 23). Its shape is checked after the bounded parse, so

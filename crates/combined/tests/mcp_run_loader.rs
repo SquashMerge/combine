@@ -411,6 +411,37 @@ export async function onLines(ctx, lines) {
   return lines.map(line => ({ at: line.at, text: ctx.params.prefix + line.text, level: "info" }));
 }"#;
 
+fn run_loader_checks_objects(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let mut run = |value: &str| {
+        let source = format!(
+            r#"import {{ ok }} from "@combine/loader";
+               export default () => ok("combine/object@1", [
+                 {{ title: "One", fields: [{{ label: "a", value: null }}] }},
+                 {{ fields: [{{ label: "b", value: {value} }}] }},
+               ], {{}});"#
+        );
+        wire.tool(
+            "run_loader",
+            json!({"source": source, "type": "combine/object@1"}),
+        )
+    };
+    let fine = run(r#"{ list: [1, "two", { three: true }] }"#);
+    assert_eq!(fine.body["outcome"], "ok", "{fine:?}");
+    assert_eq!(
+        fine.body["records"][1]["fields"][0]["value"],
+        json!({"list": [1, "two", {"three": true}]})
+    );
+    // The isolate's schema check can't see the depth: the check after the run does.
+    let deep = run("[[[[[[[[[1]]]]]]]]]");
+    assert_eq!(deep.body["outcome"], "failed", "{deep:?}");
+    assert_eq!(deep.body["error"]["code"], "invalid_output");
+    assert_eq!(deep.body["error"]["index"], 1);
+    assert_eq!(deep.body["error"]["pointer"], "/fields/0/value");
+}
+
+both_eras!(run_loader_checks_objects);
+
 fn lines_arguments(source: &str, lines: Value) -> Value {
     json!({"source": source, "type": "combine/log@1", "params": {"prefix": "> "}, "lines": lines})
 }

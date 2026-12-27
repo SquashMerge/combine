@@ -60,6 +60,7 @@ fn get_panel(client: &mut WireClient, rig: &PanelRig, id: &str, request: u64) ->
         request: RequestId(request),
         space: rig.space.0.clone(),
         panel: id.to_string(),
+        from: None,
     }));
     loop {
         match client.recv() {

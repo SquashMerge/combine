@@ -141,6 +141,110 @@ fn every_input_changes_the_hash() {
     }
 }
 
+/// An update of the plugin changes its release, its hash, what it declares and its kinds.
+#[test]
+fn a_manifest_only_an_update_changed_names_what_it_adds() {
+    let mut base = kind_manifest(&filled_definition(), &followed_definition());
+    base.plugin_name = "acme".into();
+    let adds = |edit: &dyn Fn(&mut ExecutionManifest)| {
+        let mut now = base.clone();
+        now.plugin_release.minor += 1;
+        now.plugin_hash = "b".repeat(64);
+        edit(&mut now);
+        now.updated_from(&base)
+    };
+    let none = adds(&|_| {}).expect("the release and the hash");
+    assert_eq!((none.commands.len(), none.tools.len()), (0, 0));
+    assert_eq!(none.kind, None);
+    let more = adds(&|m| {
+        m.capabilities.push("jira-save".into());
+        m.mcp_capabilities = vec!["jira/edit".into()];
+        let kind = m.kind.as_mut().unwrap();
+        kind.contract = "c".repeat(64);
+        kind.record = json!("combine/row@1");
+        kind.paging = Some(("append".into(), "/x".into()));
+    })
+    .expect("what the plugin declares");
+    assert_eq!(more.commands, ["jira-save"]);
+    assert_eq!(more.tools, ["jira/edit"]);
+    assert_eq!(more.kind.as_deref(), Some("acme/list"));
+    let fewer = adds(&|m| m.capabilities.clear()).expect("less than before");
+    assert!(fewer.commands.is_empty());
+
+    let others: Vec<(&str, Edit)> = vec![
+        ("space", Box::new(|m| m.space = "/work/q".into())),
+        ("plugin", Box::new(|m| m.plugin_name = "jira2".into())),
+        (
+            "the plugin's major",
+            Box::new(|m| m.plugin_release.major = 2),
+        ),
+        (
+            "scope",
+            Box::new(|m| m.scope = Scope::Project("/work/p".into())),
+        ),
+        ("panel type", Box::new(|m| m.panel_type = "other".into())),
+        ("paging", Box::new(|m| m.paging = None)),
+        (
+            "nothing of the plugin",
+            Box::new(|m| {
+                m.plugin_hash = "a".repeat(64);
+                m.kind.as_mut().unwrap().contract = "c".repeat(64);
+            }),
+        ),
+        (
+            "a parameter",
+            Box::new(|m| {
+                m.params.insert("limit".into(), json!(101));
+            }),
+        ),
+        (
+            "a setting",
+            Box::new(|m| {
+                m.settings.insert("jira.project".into(), json!("OTHER"));
+            }),
+        ),
+        ("what it follows", Box::new(|m| m.reads.clear())),
+        ("no kind", Box::new(|m| m.kind = None)),
+        (
+            "another kind",
+            Box::new(|m| m.kind.as_mut().unwrap().id = "acme/other".into()),
+        ),
+        (
+            "the kind's major",
+            Box::new(|m| m.kind.as_mut().unwrap().major = 2),
+        ),
+        (
+            "the kind's selection",
+            Box::new(|m| m.kind.as_mut().unwrap().selection = Some(json!({}))),
+        ),
+    ];
+    for (what, edit) in others {
+        assert_eq!(adds(&*edit), None, "{what}");
+    }
+
+    // The kind of another plugin, or of another major of this one, is no part of this one's
+    // update, unless it stayed the same.
+    let mut other_plugin = base.clone();
+    other_plugin.plugin_name = "acme-extra".into();
+    let mut other_major = base.clone();
+    other_major.kind.as_mut().unwrap().major = 2;
+    let kinds: [fn(&mut ManifestKind); 3] = [
+        |kind| kind.contract = "c".repeat(64),
+        |kind| kind.record = json!("combine/row@1"),
+        |kind| kind.paging = Some(("append".into(), "/x".into())),
+    ];
+    for fills_other in [other_plugin, other_major] {
+        let mut now = fills_other.clone();
+        now.plugin_hash = "b".repeat(64);
+        assert!(now.updated_from(&fills_other).is_some());
+        for change in kinds {
+            let mut now = now.clone();
+            change(now.kind.as_mut().unwrap());
+            assert_eq!(now.updated_from(&fills_other), None);
+        }
+    }
+}
+
 fn kind(id: &str, major: u32, definition: &Value) -> Kind {
     parse_kind(
         KindId::parse(id).unwrap(),

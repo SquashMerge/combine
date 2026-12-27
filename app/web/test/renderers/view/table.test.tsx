@@ -10,6 +10,10 @@ import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
 import type { RecordsTableFactory } from '../../../src/renderers/lazy';
 import type { Column, TableNode } from '../../../src/renderers/view/schema';
 import { View } from '../../../src/renderers/view/View';
+import { panelSites } from '../../support/siteAccess';
+import { TableSession } from '../../../src/model/tableSession';
+import { drawTable } from '../../../src/renderers/records/table';
+import { geometry } from '../../support/viewGeometry';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
 vi.mock(import('../../../src/renderers/lazy'), { spy: true });
@@ -1910,4 +1914,249 @@ it('ignores a retired table-load rejection, including while a new table load is 
   expect(screen.getByRole('status').textContent).toBe('Loading table…');
   await act(() => finishSecond(factory));
   expect(rowLabels()).toEqual(['Current']);
+});
+
+/** A table that each new draw replaces, keeping what a panel keeps: its layout and position. */
+function replaceable(first: readonly number[], held: number) {
+  geometry({ height: 112 });
+  const kept = panelSites();
+  const interaction = gestures({ pointer: '/n', held, canClear: () => true });
+  let draws = 0;
+  const drawn = (numbers: readonly number[]) => {
+    const records = numbers.map((n) => ({ n, name: `Item ${n}` }));
+    return (
+      <>
+        <button type="button">Elsewhere</button>
+        <View key={draws} view={table([text('Name', '/name', { sort: '/n' })])} records={records} nowMs={0} zone={0}
+          interaction={interaction} sites={kept.view((at) => records[Number(at.slice(1))]?.name ?? null)} />
+      </>
+    );
+  };
+  const view = render(drawn(first));
+  return {
+    async replace(numbers: readonly number[]) {
+      draws += 1;
+      view.rerender(drawn(numbers));
+      await screen.findByRole('grid');
+    },
+  };
+}
+
+const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+/** How far below the header the named row starts. */
+const offsetOf = (name: string) => {
+  const row = rows().find((candidate) => candidate.textContent === name);
+  return row === undefined ? undefined : parseFloat(row.style.top) - scroller().scrollTop;
+};
+/** Scrolls so that the named row starts 10 px above the header's lower edge. */
+function readFrom(position: number, name: string) {
+  scroll(position * 28 + 10);
+  expect(offsetOf(name)).toBe(-10);
+}
+
+it.each([
+  { order: 'unsorted', clicks: 0, position: 40 },
+  { order: 'sorted', clicks: 2, position: 59 },
+])('keeps the reading position across a replacement ($order)', async ({ clicks, position }) => {
+  const site = replaceable(range(0, 100), 2);
+  await screen.findByRole('grid');
+  for (let i = 0; i < clicks; i += 1) fireEvent.click(headers()[0]!);
+  readFrom(position, 'Item 40');
+  const elsewhere = screen.getByRole('button', { name: 'Elsewhere' });
+  elsewhere.focus();
+
+  await site.replace([...range(0, 100), ...range(200, 230)].reverse());
+
+  expect(offsetOf('Item 40')).toBe(-10);
+  expect(offsetOf('Item 2')).toBeUndefined();
+  expect(document.activeElement).toBe(elsewhere);
+});
+
+it.each([
+  { order: 'unsorted', clicks: 0, position: 40, below: 'Item 41' },
+  { order: 'sorted', clicks: 2, position: 59, below: 'Item 39' },
+])('keeps the reading position across two replacements with no user action ($order)', async (
+  { clicks, position, below },
+) => {
+  const site = replaceable(range(0, 100), 2);
+  await screen.findByRole('grid');
+  for (let i = 0; i < clicks; i += 1) fireEvent.click(headers()[0]!);
+  readFrom(position, 'Item 40');
+
+  await site.replace(range(0, 100).filter((n) => n !== 40));
+  expect(offsetOf(below)).toBe(-10);
+
+  // The row that left comes back far from where it was.
+  await site.replace([...range(200, 210), ...range(0, 100).filter((n) => n !== 40), 40]);
+  expect(offsetOf(below)).toBe(-10);
+});
+
+it('keeps a selected row that was in view at its offset', async () => {
+  const site = replaceable(range(0, 100), 41);
+  await screen.findByRole('grid');
+  scroll(40 * 28);
+  expect(offsetOf('Item 41')).toBe(28);
+
+  await site.replace([...range(0, 41), ...range(200, 205), ...range(41, 100)]);
+
+  expect(offsetOf('Item 41')).toBe(28);
+});
+
+/** A stored entry as it arrives from the client state, after the table it is for was drawn. */
+const lateState = (path: string, table?: object) => ({
+  version: 1,
+  kind: null,
+  sites: {
+    [path]: {
+      ...(table === undefined ? {} : { table }),
+      sort: { id: path === '' ? 'view-column-0' : 'name', descending: true },
+      query: 'Item 0',
+      place: { key: 'Item 020', index: 0, offset: -10, left: 0 },
+    },
+  },
+});
+
+const numbered = range(1, 41).map((n) => ({ name: `Item ${String(n).padStart(3, '0')}` }));
+
+/** A drawn table of 40 rows over an empty memory, and how late state reaches it. */
+async function drawnBeforeState(kind: 'View' | 'native') {
+  geometry({ height: 112 });
+  const kept = panelSites();
+  if (kind === 'View') {
+    const keys = (at: string) => numbered[Number(at.slice(1))]?.name ?? null;
+    // With an interaction, as the app's tables have, a commit also syncs the selection.
+    const interaction = gestures({ pointer: '/name', canClear: () => true });
+    const drawn = (sites: ReturnType<typeof kept.view>) => (
+      <View view={table([text('Name', '/name', { sort: '/name' }), text('Other', '/name')])} records={numbered}
+        nowMs={0} zone={0} interaction={interaction} sites={sites} />
+    );
+    const view = render(drawn(kept.view(keys)));
+    await screen.findByRole('grid');
+    return (stored: unknown) => {
+      kept.panel.seed(stored);
+      view.rerender(drawn(kept.view(keys)));
+    };
+  }
+  const session = new TableSession<DocumentFragment>(() => undefined);
+  const live = drawTable(
+    [{ id: 'name', label: 'Name', kind: 'text' }],
+    numbered.map(({ name }) => ({ url: null, cells: [{ kind: 'text', text: name, time: null, state: null, detail: '' }] })),
+    {
+      keys: numbered.map(({ name }) => name), nowMs: 0, onOpen: () => undefined, session,
+      memory: kept.panel.site(null, 'records'),
+    },
+  );
+  const fragment = document.createDocumentFragment();
+  session.bind(fragment);
+  // The wrapper a View table has, for the helpers that find the scroller.
+  const host = document.body.appendChild(document.createElement('div'));
+  host.dataset.testid = 'view-table';
+  const wrapped = host.appendChild(document.createElement('div'));
+  wrapped.className = 'combine-records';
+  wrapped.append(live.root);
+  session.present(fragment);
+  session.settle();
+  return (stored: unknown) => {
+    kept.panel.seed(stored);
+    session.reseed();
+  };
+}
+
+it.each(['View', 'native'] as const)('a_drawn_table_takes_late_state_unless_changed (%s table)', async (kind) => {
+  const path = kind === 'View' ? '' : 'records';
+  const hidden = kind === 'View' ? { version: 1, hidden: ['view-column-1'] } : undefined;
+  const sorted = () => headers()[0]!.getAttribute('aria-sort');
+
+  const arrive = await drawnBeforeState(kind);
+  act(() => arrive(lateState(path, hidden)));
+  expect(sorted()).toBe('descending');
+  expect(search().value).toBe('Item 0');
+  expect(offsetOf('Item 020')).toBe(-10);
+  if (kind === 'View') expect(headerLabels()).toEqual(['Name']);
+  document.body.replaceChildren();
+});
+
+it.each(['View', 'native'] as const)('a_drawn_table_keeps_what_the_user_changed_under_late_state (%s table)', async (kind) => {
+  const path = kind === 'View' ? '' : 'records';
+  const arrive = await drawnBeforeState(kind);
+  type(search(), 'Item');
+  scroll(5 * 28);
+  act(() => arrive(lateState(path)));
+  expect(search().value).toBe('Item');
+  expect(headers()[0]!.getAttribute('aria-sort')).toBe('none');
+  expect(scroller().scrollTop).toBe(5 * 28);
+  document.body.replaceChildren();
+});
+
+it('a_native_table_taking_another_kinds_site_is_not_returning_to_its_place', () => {
+  geometry({ height: 112 });
+  const late = lateState('records');
+  const kept = panelSites({ ...late, kind: 'other' });
+  // While rows arrive, finding a row doesn't end a return: only the adoption does here.
+  kept.panel.pending = 'arriving';
+  const columns = [{ id: 'name', label: 'Name', kind: 'text' as const }];
+  const data = numbered.map(({ name }) => (
+    { url: null, cells: [{ kind: 'text' as const, text: name, time: null, state: null, detail: '' }] }
+  ));
+  const keys = numbered.map(({ name }) => name);
+  const live = drawTable(columns, data, { keys, nowMs: 0, onOpen: () => undefined, memory: kept.panel.site(null, 'records') });
+  document.body.append(live.root);
+  live.settle();
+  const other = kept.panel.site('other', 'records');
+  expect(other.returning()).toBe(true);
+
+  live.update({ columns, rows: data, keys, nowMs: 0, memory: other });
+
+  expect(other.returning()).toBe(false);
+  expect(live.scroller.scrollTop).toBe(0);
+  live.dispose();
+  live.root.remove();
+});
+
+it('late_state_that_resorts_a_waiting_table_does_not_scroll_to_the_held_row', async () => {
+  geometry({ height: 112 });
+  const kept = panelSites();
+  kept.panel.pending = 'arriving';
+  const interaction = gestures({ pointer: '/name', held: 'Item 015', canClear: () => true });
+  const drawn = () => (
+    <View view={table([text('Name', '/name', { sort: '/name' })])} records={numbered} nowMs={0} zone={0}
+      interaction={interaction} sites={kept.view((at) => numbered[Number(at.slice(1))]?.name ?? null)} />
+  );
+  const view = render(drawn());
+  await screen.findByRole('grid');
+  // The untouched table shows the held row, unsorted.
+  const revealed = scroller().scrollTop;
+  expect(revealed).toBeGreaterThan(0);
+  const late = lateState('');
+  late.sites['']!.place.key = 'Item 999';
+  late.sites['']!.query = '';
+  act(() => {
+    kept.panel.seed(late);
+    view.rerender(drawn());
+  });
+  expect(headers()[0]!.getAttribute('aria-sort')).toBe('descending');
+  expect(scroller().scrollTop).toBe(revealed);
+});
+
+it('keeps how a table in a list row was left by the key of the row, or its place without one', async () => {
+  viewport();
+  const view = { node: 'list', item: { ...table([text('Name', '/name', { sort: '/name' })]), items: '/entries' } };
+  const kept = panelSites();
+  const shownAs = (draw: number, ids: readonly string[], keyed: boolean) => (
+    <View key={draw} view={view} nowMs={0} zone={0}
+      records={ids.map((id) => ({ id, entries: [{ name: `${id} one` }, { name: `${id} two` }] }))}
+      sites={kept.view((at) => (keyed ? ids[Number(at.slice(1))]! : null))} />
+  );
+  const queries = () => screen.getAllByRole<HTMLInputElement>('searchbox', { name: 'Filter rows' }).map((box) => box.value);
+  const { rerender } = render(shownAs(1, ['a', 'b'], true));
+  await waitFor(() => expect(queries()).toEqual(['', '']));
+  fireEvent.input(screen.getAllByRole('searchbox', { name: 'Filter rows' })[0]!, { target: { value: 'one' } });
+  rerender(shownAs(2, ['new', 'a', 'b'], true));
+  await waitFor(() => expect(queries()).toEqual(['', 'one', '']));
+  // Rows without a key can only be told by their place.
+  rerender(shownAs(3, ['a', 'b'], false));
+  await waitFor(() => expect(queries()).toEqual(['', '']));
+  fireEvent.input(screen.getAllByRole('searchbox', { name: 'Filter rows' })[1]!, { target: { value: 'two' } });
+  rerender(shownAs(4, ['new', 'a', 'b'], false));
+  await waitFor(() => expect(queries()).toEqual(['', 'two', '']));
 });

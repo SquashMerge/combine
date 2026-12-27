@@ -46,10 +46,17 @@ fn plugin_entry() -> PanelSummary {
                 mark: ResultMark::Current,
                 fresh_publication: false,
                 later_pages: Vec::new(),
+                subject: None,
+                changes: None,
             }),
             selection_empty: false,
             failed_generation: None,
+            source_approval: None,
+            worktree: None,
+            topics: None,
         }),
+        file: None,
+        page: None,
     }
 }
 
@@ -85,6 +92,32 @@ fn a_panels_entry_with_an_announcement_round_trips() {
     let json = panels_with(PLUGIN_ENTRY);
     let panels = decoded_panels(&json);
     assert_eq!(panels.panels, vec![plugin_entry()]);
+    let again = DaemonMessage::Panels(panels).encode().unwrap();
+    assert_eq!(again, control_frame(&json));
+}
+
+#[test]
+fn a_local_changes_announcement_round_trips() {
+    let changes = r#"{"base":"origin/main","commit":null,"branch":"topic","doing":"cherry_pick","conflicts":2,"new_files_left_out":1,"prefix":"app/"}"#;
+    let entry = PLUGIN_ENTRY.replace(
+        r#""mark":"current""#,
+        &format!(r#""mark":"current","changes":{changes}"#),
+    );
+    let json = panels_with(&entry);
+    let panels = decoded_panels(&json);
+    let mut expected = plugin_entry();
+    let announced = expected.plugin.as_mut().unwrap();
+    announced.announcement.as_mut().unwrap().changes = Some(Box::new(ResultChanges {
+        base: s("origin/main"),
+        commit: None,
+        branch: Some(s("topic")),
+        doing: Some(GitOperation::CherryPick),
+        conflicts: 2,
+        new_files_left_out: 1,
+        prefix: "app/".to_string(),
+        worktree: None,
+    }));
+    assert_eq!(panels.panels, vec![expected]);
     let again = DaemonMessage::Panels(panels).encode().unwrap();
     assert_eq!(again, control_frame(&json));
 }
@@ -207,6 +240,14 @@ fn unknown_enum_values_are_malformed() {
         &base,
         "/panels/0/plugin/announcement/mark",
         Some(json!("unknown")),
+    ));
+    daemon_detail(&patched(
+        &base,
+        "/panels/0/plugin/announcement/changes",
+        Some(json!({
+            "base": "HEAD", "commit": null, "branch": null, "doing": "bisect",
+            "conflicts": 0, "new_files_left_out": 0
+        })),
     ));
 }
 

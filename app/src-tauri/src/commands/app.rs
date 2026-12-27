@@ -7,11 +7,15 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
 use super::{
-    clipboard, hosts, layout, look, open_url, panels, space_management, spawn, state,
-    terminal_actions,
+    app_urls, clipboard, hosts, layout, look, open_url, pages, panels, plugin_management, quit,
+    space_management, spawn, state, terminal_actions, threads,
 };
+use crate::forward::service::ForwardQueue;
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
+use crate::pages::apps::AppsService;
+use crate::pages::service::{PagesQueue, PagesService};
+use crate::state::popups::PopupBoxes;
 use crate::state::service::ClientStates;
 
 /// Calls `$then!` with every command the webview may invoke, as `module::function` paths, then
@@ -27,11 +31,14 @@ macro_rules! with_commands {
             spawn::list_templates,
             spawn::spawn_terminal,
             space_management::manage_herdr_spaces,
+            plugin_management::manage_plugins,
             state::client_state,
             state::set_client_space_state,
             state::set_last_space,
             state::set_space_order,
             state::set_host_collapsed,
+            state::popup_boxes,
+            state::set_popup_box,
             look::app_settings,
             look::set_app_settings,
             look::herdr_look,
@@ -60,6 +67,13 @@ macro_rules! with_commands {
             panels::pin_panel,
             panels::reopen_panel,
             panels::create_and_place,
+            panels::open_file,
+            panels::list_files,
+            panels::get_file_base,
+            panels::get_snippet,
+            panels::list_worktrees,
+            panels::count_worktree,
+            panels::choose_worktree,
             panels::save_setting,
             panels::set_selection,
             panels::detail_modal_call,
@@ -67,10 +81,30 @@ macro_rules! with_commands {
             panels::request_panel_refresh,
             panels::emit_panel_event,
             panels::report_render,
+            threads::send_panel_request,
+            threads::save_panel_draft,
+            threads::act_on_panel_thread,
+            pages::open_page,
+            pages::place_page,
+            pages::show_page,
+            pages::reload_page,
+            pages::drop_page,
+            pages::clear_page_data,
+            pages::focus_page,
+            pages::focus_app,
+            pages::decide_page,
+            app_urls::save_app_urls,
+            app_urls::approve_app_url,
+            app_urls::open_app_url,
+            app_urls::step_app_url,
+            app_urls::forget_app_url,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
             terminal_actions::send_prompt,
-            terminal_actions::end_subscription
+            terminal_actions::end_subscription,
+            terminal_actions::act_on_item,
+            quit::set_unsent_comments,
+            quit::answer_quit
             $($extra)*
         )
     };
@@ -96,7 +130,16 @@ fn close_streams(app: &AppHandle) {
 pub fn run() {
     // Built apart from the builder, so the runtime is named here rather than inferred.
     type Handler = fn(tauri::ipc::Invoke) -> bool;
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .manage(quit::QuitGuard::default())
+        .plugin(quit::plugin());
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(quit::menu::build)
+        .on_menu_event(quit::menu::on_event)
+        .on_web_content_process_terminate(|webview| {
+            quit::page_crashed(&webview.state::<quit::QuitGuard>(), || webview.reload());
+        });
     #[cfg(feature = "csp-probe")]
     let builder = builder.plugin(super::csp_probe::plugin());
     #[cfg(not(feature = "csp-probe"))]
@@ -112,17 +155,45 @@ pub fn run() {
                 .map_err(|e| format!("Combine could not find its data directory: {e}"))?;
             #[cfg(feature = "csp-probe")]
             let data_dir = super::csp_probe::data_dir()?;
+            #[cfg(not(feature = "csp-probe"))]
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .map_err(|e| format!("Combine could not find its cache directory: {e}"))?;
+            #[cfg(feature = "csp-probe")]
+            let cache_dir = data_dir.join("cache");
             let terminal_sink = Arc::new(TauriTerminalSink::default());
-            let service = HostsService::start_with_space_management(
+            let page_queue = PagesQueue::default();
+            let forward_queue = ForwardQueue::default();
+            let service = HostsService::start_with_management(
                 &data_dir,
                 ServiceDeps::system(
-                    layout::layout_sink(app.handle().clone()),
+                    layout::layout_sink(
+                        app.handle().clone(),
+                        page_queue.hosts(),
+                        forward_queue.hosts(),
+                    ),
                     spawn::spawn_sink(app.handle().clone()),
                     terminal_sink.clone(),
                 ),
                 hosts::sink(app.handle().clone()),
                 Some(space_management::sink(app.handle().clone())),
+                Some(plugin_management::sink(app.handle().clone())),
             );
+            app.manage(pages::start(
+                app.handle(),
+                page_queue,
+                service.outbound(),
+                &data_dir,
+                &cache_dir,
+            ));
+            app.manage(app_urls::start(
+                app.handle(),
+                forward_queue,
+                &service,
+                &data_dir,
+                &cache_dir,
+            ));
             app.manage(service);
             app.manage(terminal_sink);
             #[cfg(not(feature = "csp-probe"))]
@@ -134,24 +205,43 @@ pub fn run() {
                 herdr_home,
                 look::sink(app.handle().clone()),
             ));
+            app.manage(PopupBoxes::new(data_dir.clone()));
             app.manage(ClientStates::new(data_dir));
             Ok(())
         })
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Started {
+                webview.state::<quit::QuitGuard>().page_gone();
                 close_streams(webview.app_handle());
+                if let Some(pages) = webview.app_handle().try_state::<PagesService>() {
+                    pages.app_loaded();
+                }
+                if let Some(apps) = webview.app_handle().try_state::<AppsService>() {
+                    apps.app_loaded();
+                }
             }
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
-                close_streams(window.app_handle());
+        .on_window_event(|window, event| match event {
+            _ if window.label() != "main" => {}
+            WindowEvent::CloseRequested { api, .. } => {
+                if quit::holds(window.app_handle(), quit::Leave::Quit) {
+                    api.prevent_close();
+                }
             }
+            WindowEvent::Destroyed => close_streams(window.app_handle()),
+            _ => {}
         })
         .invoke_handler(handler)
         .build(tauri::generate_context!())
         .expect("Combine failed to start")
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                if let Some(pages) = app.try_state::<PagesService>() {
+                    pages.stop();
+                }
+                if let Some(apps) = app.try_state::<AppsService>() {
+                    apps.stop();
+                }
                 if let Some(service) = app.try_state::<HostsService>() {
                     service.stop();
                 }
@@ -165,23 +255,30 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::mpsc;
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{mpsc, Mutex};
     use std::time::Duration;
 
     use combine_protocol::{
-        ClientMessage, ErrorCode, GetKind, HostId, LayoutSnapshot, RequestId, RequestPage,
+        daemon_handshake, read_message, write_message, BackendInfo, ClientMessage, DaemonMessage,
+        ErrorCode, ErrorMessage, GetKind, HostId, LayoutSnapshot, PluginManagementResult,
+        PluginOutcome, RequestId, RequestPage, Terminals,
     };
     use combined::testing::ShortTempDir;
     use serde_json::{json, Value};
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
     use tauri::webview::InvokeRequest;
-    use tauri::WebviewWindowBuilder;
+    use tauri::{Listener, WebviewWindowBuilder};
 
     use super::*;
+    use crate::hosts::link::{
+        ticking_reader, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link,
+    };
     use crate::hosts::model::HostsSnapshot;
     use crate::hosts::outbound::{Outgoing, RequestKind};
-    use crate::hosts::service::SnapshotSink;
+    use crate::hosts::service::{PluginManagementSink, SnapshotSink, SpaceManagementSink};
     use crate::hosts::session::LayoutSink;
     use crate::hosts::spawn::{SpawnReply, SpawnSink};
 
@@ -272,23 +369,14 @@ mod tests {
         fn publish(&self, _: &HostsSnapshot) {}
     }
 
-    #[test]
-    fn space_management_invoke_and_event_match_ipc_contract() {
-        use std::net::Shutdown;
-        use std::os::unix::net::UnixStream;
-        use std::sync::Mutex;
-
-        use combine_protocol::{
-            daemon_handshake, read_message, write_message, BackendInfo, CloseRemainingTerminal,
-            CloseTerminalOutcome, DaemonMessage, ErrorMessage, ManagedSpace, SpaceManagement,
-            SpaceManagementOp, SpaceManagementOutcome, SpaceManagementResult, TermId, Terminals,
-        };
-        use tauri::Listener;
-
-        use crate::hosts::link::{
-            ticking_reader, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link,
-        };
-
+    /// A service with one host, connected to a scripted peer that has reported its backend.
+    fn connect_peer(
+        host: &HostId,
+        backend: &str,
+        instance: Option<&str>,
+        space: Option<Arc<dyn SpaceManagementSink>>,
+        plugins: Option<Arc<dyn PluginManagementSink>>,
+    ) -> (HostsService, UnixStream, ShortTempDir) {
         struct PeerLink(Mutex<Option<Link>>);
         impl Connector for PeerLink {
             fn connect(&self) -> Result<Link, ConnectError> {
@@ -316,6 +404,214 @@ mod tests {
                 }
             }
         }
+
+        const WAIT: Duration = Duration::from_secs(5);
+        let data = ShortTempDir::new();
+        std::fs::write(
+            data.path().join("hosts.json"),
+            r#"{"version":1,"hosts":[{"name":"mac","socket":"/unused/combined.sock"}]}"#,
+        )
+        .unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        peer.set_write_timeout(Some(WAIT)).unwrap();
+        let reader = ticking_reader(client.try_clone().unwrap()).unwrap();
+        let close = client.try_clone().unwrap();
+        let end = client.try_clone().unwrap();
+        let link = Link::new(
+            reader,
+            Box::new(client),
+            Arc::new(move || {
+                let _ = close.shutdown(Shutdown::Both);
+            }),
+            Box::new(NoExit),
+        )
+        .with_end_writes(Arc::new(move || {
+            let _ = end.shutdown(Shutdown::Write);
+        }));
+        let connector = Arc::new(PeerLink(Mutex::new(Some(link))));
+        let mut deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        deps.connector_for = Box::new(move |_| connector.clone());
+        let (ready, live) = mpsc::channel();
+        let service = HostsService::start_with_management(
+            data.path(),
+            deps,
+            Arc::new(Ready(ready)),
+            space,
+            plugins,
+        );
+        daemon_handshake(&mut peer.try_clone().unwrap(), &mut peer, host).unwrap();
+        let watch = read_message::<ClientMessage, _>(&mut peer)
+            .unwrap()
+            .unwrap();
+        let ClientMessage::WatchTerminals(watch) = watch else {
+            panic!("expected a terminal watch");
+        };
+        write_message(
+            &mut peer,
+            &DaemonMessage::Terminals(Terminals {
+                request: Some(watch.request),
+                spaces: vec![],
+                terminals: vec![],
+                backend: BackendInfo {
+                    id: backend.into(),
+                    instance: instance.map(str::to_owned),
+                },
+            }),
+        )
+        .unwrap();
+        live.recv_timeout(WAIT).unwrap();
+        (service, peer, data)
+    }
+
+    /// An IPC value as the wire has it: the offer is a number there.
+    fn wire(mut value: Value) -> Value {
+        if let Some(offer) = value.get_mut("offer").filter(|offer| !offer.is_null()) {
+            let number: u64 = offer.as_str().expect("a decimal offer").parse().unwrap();
+            *offer = json!(number);
+        }
+        value
+    }
+
+    #[test]
+    fn plugin_management_invoke_and_event_match_ipc_contract() {
+        let contract = ipc_contract();
+        assert_eq!(contract["commands"]["managePlugins"], "manage_plugins");
+        assert_eq!(contract["pluginManagementEvent"], "plugin-management");
+        let target = &contract["pluginManagementTarget"];
+        let host = HostId(target["hostId"].as_str().unwrap().into());
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let (events, received) = mpsc::channel();
+        app.listen("plugin-management", move |event| {
+            events
+                .send(serde_json::from_str::<Value>(event.payload()).unwrap())
+                .unwrap();
+        });
+        let (service, mut peer, _data) = connect_peer(
+            &host,
+            "fake",
+            None,
+            None,
+            Some(plugin_management::sink(app.handle().clone())),
+        );
+        app.manage(service);
+        let invoke = |op: &Value| {
+            let mut args = target.clone();
+            args["op"] = op.clone();
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: "manage_plugins".into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+            .map(|response| response.deserialize::<Value>().unwrap())
+        };
+        let mut next = || {
+            let message = read_message::<ClientMessage, _>(&mut peer)
+                .unwrap()
+                .unwrap();
+            let ClientMessage::PluginManagement(sent) = message else {
+                panic!("expected a plugin request, got {message:?}");
+            };
+            assert_eq!(sent.host_id, host);
+            (sent, peer.try_clone().unwrap())
+        };
+
+        for bad in [
+            json!({"type":"confirm","offer":u64::MAX}),
+            json!({"type":"confirm","offer":"01"}),
+            json!({"type":"list","offer":"1"}),
+            json!({"type":"preview","of":{"type":"folder","folder":"/x","extra":1}}),
+        ] {
+            assert!(invoke(&bad).is_err(), "{bad}");
+        }
+        let folder = |path: String| json!({"type":"preview","of":{"type":"folder","folder":path}});
+        for long in [
+            format!("/{}", "a".repeat(4_096)),
+            format!("/{}", "é".repeat(2_048)),
+        ] {
+            let refused = invoke(&folder(long)).expect_err("a folder over the limit");
+            assert_eq!(refused["code"], "invalid_request");
+            assert_eq!(refused["effect"], "not_sent");
+        }
+        // The first message the peer reads is this one, so nothing above was sent.
+        let longest = folder(format!("/{}", "a".repeat(4_095)));
+        invoke(&longest).expect("a folder at the limit");
+        let (sent, _) = next();
+        assert_eq!(serde_json::to_value(&sent.op).unwrap(), longest);
+
+        let mut last = None;
+        for case in contract["pluginManagementCases"].as_array().unwrap() {
+            let ack = invoke(&case["op"]).unwrap();
+            let (sent, mut writer) = next();
+            assert_eq!(ack, json!(sent.request.0.to_string()));
+            assert_eq!(
+                serde_json::to_value(&sent.op).unwrap(),
+                wire(case["op"].clone())
+            );
+            let result: PluginOutcome = serde_json::from_value(wire(case["result"].clone()))
+                .unwrap_or_else(|error| panic!("{}: {error}", case["result"]));
+            write_message(
+                &mut writer,
+                &DaemonMessage::PluginManagementResult(PluginManagementResult {
+                    request: sent.request,
+                    result,
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(5)).unwrap(),
+                json!({
+                    "hostId":target["hostId"],"connectionNumber":"1","request":ack,
+                    "result":case["result"],
+                })
+            );
+            last = Some(case["op"].clone());
+        }
+
+        let ack = invoke(&last.expect("a case")).unwrap();
+        let (sent, mut writer) = next();
+        write_message(
+            &mut writer,
+            &DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::Internal,
+                message: "The daemon could not reply".into(),
+                request: Some(sent.request),
+                attachment: None,
+            }),
+        )
+        .unwrap();
+        let mut failure = contract["pluginManagementFailure"].clone();
+        failure["request"] = ack;
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            failure
+        );
+        app.state::<HostsService>().stop();
+    }
+
+    #[test]
+    fn space_management_invoke_and_event_match_ipc_contract() {
+        use combine_protocol::{
+            CloseRemainingTerminal, CloseTerminalOutcome, ManagedSpace, SpaceManagement,
+            SpaceManagementOp, SpaceManagementOutcome, SpaceManagementResult, TermId,
+        };
 
         const HOST_A: &str = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
         const WAIT: Duration = Duration::from_secs(5);
@@ -385,61 +681,17 @@ mod tests {
             .map(|response| response.deserialize::<Value>().unwrap())
         };
         let host = HostId(HOST_A.into());
-        let data = ShortTempDir::new();
-        std::fs::write(
-            data.path().join("hosts.json"),
-            r#"{"version":1,"hosts":[{"name":"mac","socket":"/unused/combined.sock"}]}"#,
-        )
-        .unwrap();
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(WAIT)).unwrap();
-        peer.set_write_timeout(Some(WAIT)).unwrap();
-        let reader = ticking_reader(client.try_clone().unwrap()).unwrap();
-        let close = client.try_clone().unwrap();
-        let end = client.try_clone().unwrap();
-        let link = Link::new(
-            reader,
-            Box::new(client),
-            Arc::new(move || {
-                let _ = close.shutdown(Shutdown::Both);
-            }),
-            Box::new(NoExit),
-        )
-        .with_end_writes(Arc::new(move || {
-            let _ = end.shutdown(Shutdown::Write);
-        }));
-        let connector = Arc::new(PeerLink(Mutex::new(Some(link))));
-        let mut deps = ServiceDeps::system(
-            Arc::new(Ignore),
-            Arc::new(Ignore),
-            Arc::new(TauriTerminalSink::default()),
-        );
-        deps.connector_for = Box::new(move |_| connector.clone());
-        let (ready, live) = mpsc::channel();
-        let service = HostsService::start_with_space_management(
-            data.path(),
-            deps,
-            Arc::new(Ready(ready)),
+        let (service, mut peer, _data) = connect_peer(
+            &host,
+            "herdr-core",
+            Some("core-a"),
             Some(space_management::sink(app.handle().clone())),
+            None,
         );
         app.manage(service);
-        daemon_handshake(&mut peer.try_clone().unwrap(), &mut peer, &host).unwrap();
         let next = |peer: &mut UnixStream| read_message::<ClientMessage, _>(peer).unwrap().unwrap();
-        let ClientMessage::WatchTerminals(watch) = next(&mut peer) else {
-            panic!("expected a terminal watch");
-        };
         let mut writer = peer.try_clone().unwrap();
         let mut send = |message| write_message(&mut writer, &message).unwrap();
-        send(DaemonMessage::Terminals(Terminals {
-            request: Some(watch.request),
-            spaces: vec![],
-            terminals: vec![],
-            backend: BackendInfo {
-                id: "herdr-core".into(),
-                instance: Some("core-a".into()),
-            },
-        }));
-        live.recv_timeout(WAIT).unwrap();
 
         let mut stale = args.clone();
         stale["expected"]["connectionNumber"] = json!("2");
@@ -549,8 +801,8 @@ mod tests {
     fn detail_invokes_use_the_registered_commands_and_exact_acknowledgements() {
         use crate::hosts::panels::{SelectionOutcome, SessionPanels};
         use combine_protocol::{
-            DetailModalState, DetailModalView, DetailOutcome, PanelKind, PanelState, PluginPanel,
-            SelectionSetOutcome, WireMessage,
+            DetailModalState, DetailModalView, DetailOutcome, PanelKind, PanelState, PluginHome,
+            PluginPanel, PluginTarget, SelectionSetOutcome, WireMessage,
         };
 
         let contract = ipc_contract();
@@ -602,9 +854,11 @@ mod tests {
         let result = "9007199254740993";
         let generation = "18446744073709551614";
         let mut selection = contract["setSelectionInvoke"]["args"].clone();
+        // The row itself says where it was chosen.
+        selection.as_object_mut().unwrap().remove("chosenIn");
         selection["detail"] = json!({
             "token": token, "sourcePanel":"issues", "firstResultId":"18446744073709551615",
-            "rowResultId":result, "rowIndex":999, "targetGeneration":generation
+            "rowResultId":result, "rowIndex":999, "targetGeneration":generation, "layoutTab":"main"
         });
         assert!(
             invoke("set_selection", selection.clone()).is_err(),
@@ -642,6 +896,7 @@ mod tests {
         assert_eq!(row.row_result_id, 9_007_199_254_740_993);
         assert_eq!(row.row_index, 999);
         assert_eq!(row.target_generation, Some(u64::MAX - 1));
+        assert_eq!(row.layout_tab.as_deref(), Some("main"));
         assert_eq!(row.value.as_str(), r#"{"id":18446744073709551615}"#);
 
         let call_args = |call| {
@@ -650,7 +905,11 @@ mod tests {
             })
         };
         let call = |body| invoke("detail_modal_call", call_args(body));
-        let sink = layout::TauriLayoutSink(app.handle().clone());
+        let sink = layout::TauriLayoutSink {
+            app: app.handle().clone(),
+            pages: None,
+            ways: None,
+        };
         let state = registration
             .detail_state(DetailModalState {
                 space: watch.space,
@@ -671,6 +930,12 @@ mod tests {
                         announcement: None,
                         selection_empty: false,
                         failed_generation: None,
+                        source_approval: Some(Box::new(PluginTarget {
+                            name: "gh".into(),
+                            scope: PluginHome::Host {},
+                        })),
+                        worktree: None,
+                        topics: None,
                     },
                 }],
             })
@@ -818,7 +1083,7 @@ mod tests {
             "hostId":host.0,"nativeSession":"1","space":"/work","mutation":"related","reason":"gesture",
             "detail":{
                 "token":token,"sourcePanel":handle,"firstResultId":result,"targetGeneration":generation,
-                "related":{"list":"record","index":31,"sourceActivation":"2"}
+                "layoutTab":"lt-1","related":{"list":"record","index":31,"sourceActivation":"2"}
             }
         });
         for (field, invalid) in [
@@ -866,7 +1131,7 @@ mod tests {
             json!({
                 "type":"select_detail_row","request":10,"space":"/work","source_panel":handle,
                 "first_result_id":9_007_199_254_740_993_u64,"target_generation":u64::MAX-1,
-                "related":{"list":"record","index":31,"source_activation":2}
+                "layout_tab":"lt-1","related":{"list":"record","index":31,"source_activation":2}
             })
         );
         app.state::<HostsService>().stop();
@@ -961,6 +1226,12 @@ mod tests {
                 assert_eq!(selection.value.as_str(), r#"{"id":18446744073709551615}"#);
                 assert_eq!(selection.reason, combine_protocol::SelectionReason::Gesture);
                 assert_eq!(selection.expected, None);
+                let chosen = combine_protocol::ChosenIn {
+                    panel: "issues".to_string(),
+                    result_id: u64::MAX,
+                    row: 999,
+                };
+                assert_eq!(selection.chosen_in, Some(chosen));
             }
             other => panic!("expected selection, got {other:?}"),
         }
@@ -986,6 +1257,145 @@ mod tests {
             "a retired native registration cannot enqueue"
         );
         assert!(rx.try_recv().is_err());
+        app.state::<HostsService>().stop();
+    }
+
+    #[test]
+    fn panel_thread_invokes_queue_what_the_webview_named() {
+        use combine_protocol::{
+            PanelThreadAction, SavePanelDraft, SendPanelRequest, TermId, ThreadAction,
+        };
+
+        let contract = ipc_contract();
+        // A host ID the handshake accepts, in place of the fixtures' short one.
+        let host = HostId("6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c".to_string());
+        let (service, mut peer, _data) =
+            connect_peer(&host, "herdr-core", Some("instance-1"), None, None);
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .expect("a mock app");
+        app.manage(service);
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("a mock window");
+        let mut queued = |command: &str, fixture: &str| {
+            let mut args = contract[fixture]["args"].clone();
+            args["hostId"] = json!(host.0);
+            let ack = get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: contract["commands"][command]
+                        .as_str()
+                        .expect("command name")
+                        .to_string(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().expect("a URL"),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .expect("the command is queued")
+            .deserialize::<Value>()
+            .expect("JSON ack");
+            let message = read_message::<ClientMessage, _>(&mut peer)
+                .expect("a readable message")
+                .expect("a queued message");
+            let request = match &message {
+                ClientMessage::SendPanelRequest(sent) => sent.request,
+                ClientMessage::PanelThreadAction(sent) => sent.request,
+                ClientMessage::SavePanelDraft(sent) => sent.request,
+                other => panic!("expected a thread message, got {other:?}"),
+            };
+            assert_eq!(ack, json!(request.0.to_string()), "{fixture}");
+            (request, message)
+        };
+        let (space, panel) = ("/work".to_string(), "issues".to_string());
+
+        let (request, message) = queued("sendPanelRequest", "sendPanelRequestInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SendPanelRequest(SendPanelRequest {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                text: "Rerun\nthe tests".to_string(),
+                terminal: Some(TermId("hc:t8".to_string())),
+                reply_to: None,
+                key: Some("0123456789abcdef0123456789abcdef".to_string()),
+                worktree: Some("/tmp/fix-login".to_string()),
+            })
+        );
+        let (request, message) = queued("sendPanelRequest", "answerPanelRequestInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SendPanelRequest(SendPanelRequest {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                text: "All of them".to_string(),
+                terminal: None,
+                reply_to: Some(9_007_199_254_740_993),
+                key: None,
+                worktree: None,
+            })
+        );
+        let (request, message) = queued("actOnPanelThread", "sendPanelThreadInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::PanelThreadAction(PanelThreadAction {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                action: ThreadAction::Send {
+                    requests: vec![9_007_199_254_740_993],
+                    terminal: TermId("hc:t8".to_string()),
+                },
+            })
+        );
+        let anchor = |fixture: &str| {
+            serde_json::from_value(contract[fixture]["args"]["anchor"].clone()).expect("an anchor")
+        };
+        let (request, message) = queued("savePanelDraft", "savePanelDraftInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                id: None,
+                anchor: anchor("savePanelDraftInvoke"),
+                text: "Return early\nonly when max is set.".to_string(),
+                key: Some("0123456789abcdef0123456789abcdef".to_string()),
+            })
+        );
+        let (request, message) = queued("savePanelDraft", "editPanelDraftInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::SavePanelDraft(SavePanelDraft {
+                request,
+                space: space.clone(),
+                panel: panel.clone(),
+                id: Some(9_007_199_254_740_995),
+                anchor: None,
+                text: "Return early.".to_string(),
+                key: None,
+            })
+        );
+        let (request, message) = queued("actOnPanelThread", "closePanelRequestInvoke");
+        assert_eq!(
+            message,
+            ClientMessage::PanelThreadAction(PanelThreadAction {
+                request,
+                space,
+                panel,
+                action: ThreadAction::Close {
+                    id: 9_007_199_254_740_993
+                },
+            })
+        );
         app.state::<HostsService>().stop();
     }
 

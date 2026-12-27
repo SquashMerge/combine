@@ -1872,6 +1872,8 @@ fn normal_rpc_roundtrip_and_disconnect() {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(rig.folder().into()),
+            agent_socket: None,
+            agent_program: None,
         },
     }));
     assert!(

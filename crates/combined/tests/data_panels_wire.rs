@@ -18,11 +18,11 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
-    ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
-    GetPanelResult, PageRequestedOutcome, PanelLifetime, PanelState, ParamSource,
-    PluginAvailability, RefreshKind, Renderer, ReopenPanel, RequestId, RequestPage, ResultMark,
-    SaveSetting, TermId, UnwatchLayout, WatchLayout, WireMessage,
+    read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, AttachmentId,
+    ClientMessage, ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage,
+    GetExecutionManifest, GetKind, GetPanelResult, Input, PageRequestedOutcome, PanelLifetime,
+    PanelState, ParamSource, PluginAvailability, RefreshKind, Renderer, ReopenPanel, RequestId,
+    RequestPage, ResultMark, SaveSetting, TermId, UnwatchLayout, WatchLayout, WireMessage,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
@@ -42,7 +42,7 @@ use combined::ports::{
 };
 use combined::testing::{attach, wait_until, HeldLoaderEngine, ShortTempDir, WireClient};
 use combined::wiring::loader::build_view_check;
-use panel_support::{markdown, named, ANSWER_WAIT};
+use panel_support::{markdown, named, StallingStore, StoreOp, ANSWER_WAIT};
 use plugin_support::{
     as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
     QUIET, SETTINGS,
@@ -502,7 +502,15 @@ fn kind_batches_release_their_slots_and_keep_materialized_replies_behind_a_block
             })
         };
         let mut paused = PausedClient::watching(&world);
-        while !matches!(paused.recv(), DaemonMessage::SpacePlugins(_)) {}
+        // Everything the watch brings, so that the next bytes are the pull's.
+        let (mut plugins, mut app_urls) = (false, false);
+        while !(plugins && app_urls) {
+            match paused.recv() {
+                DaemonMessage::SpacePlugins(_) => plugins = true,
+                DaemonMessage::AppUrls(_) => app_urls = true,
+                _ => {}
+            }
+        }
         let stats = world.rig.server.stats();
         let connections = stats.connections();
         paused.send(&[paused.pull(10, id)]);
@@ -619,7 +627,8 @@ fn kind_controls_follow_terminal_commands_and_precede_data_and_the_exact_pull() 
         ClientMessage::EndSubscription(combine_protocol::EndSubscription {
             request: RequestId(22),
             space: world.space.0.clone(),
-            terminal: world.term.clone(),
+            terminal: Some(world.term.clone()),
+            session: None,
         }),
         ClientMessage::GetPanelResult(GetPanelResult {
             request: RequestId(23),
@@ -1781,7 +1790,7 @@ fn v2_events_and_single_source_panels_keep_their_own_checks() {
     assert_eq!(result.descriptor.record_type, "combine/log@1");
     assert_eq!(
         result.result.as_str(),
-        r#"{"type":"combine/log@1","records":[{"at":"2023-11-14T22:13:20.000Z","level":"info","source":"agent/v2-proof","text":"agent/v2-proof"}]}"#
+        r#"{"type":"combine/log@1","records":[{"at":"2023-11-14T22:13:20.000Z","level":"info","source":"agent/v2-proof","text":"an agent with no terminal sent agent/v2-proof","ext":{"combine":{}}}]}"#
     );
     assert_eq!(engine.runs(), 0);
 }
@@ -2065,6 +2074,7 @@ fn v2_terminal_matrix_cannot_publish_over_a_checked_selected_draw() {
             expected: Some(
                 combine_protocol::SelectionJson::new(selection_ref("7").to_string()).unwrap(),
             ),
+            chosen_in: None,
         },
     ));
     assert_eq!(page_reply(&world, 281), PageRequestedOutcome::Superseded);
@@ -3475,6 +3485,7 @@ fn select_dot_and_wait_for_panels(
         value: SelectionJson::new("42".into()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
 
     // A changed panels push can precede the reply in the same flush. Wait for both
@@ -3518,6 +3529,7 @@ fn set_selection(
             reason,
             expected: expected
                 .map(|value| combine_protocol::SelectionJson::new(value.to_string()).unwrap()),
+            chosen_in: None,
         },
     ));
     let DaemonMessage::SelectionSet(reply) = message_until(
@@ -4074,6 +4086,59 @@ fn distinct_clients_get_only_their_own_checked_detail_and_offers() {
     assert_eq!(reused.mark, ResultMark::Stale);
 }
 
+#[test]
+fn a_kept_result_keeps_its_subject() {
+    use combine_protocol::SelectionReason as Reason;
+    let mut world = World::selection();
+    let mut request = 900;
+    let mut pick = |world: &mut World, id: &str| {
+        request += 1;
+        set_selection(
+            &world.space,
+            &mut world.client,
+            request,
+            "selected_issue",
+            selection_ref(id),
+            Reason::Gesture,
+            None,
+        );
+    };
+    let label = |announced: &combine_protocol::ResultAnnouncement| {
+        announced.subject.clone().map(|subject| subject.label)
+    };
+    pick(&mut world, "7");
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let first = selection_offer(&world.space, &mut world.client, 920);
+    assert_eq!(label(&first).as_deref(), Some("demo/project#7"));
+
+    pick(&mut world, "8");
+    assert!(world.engine.wait_for_runs(4));
+    let kept = selection_offer(&world.space, &mut world.client, 921);
+    assert_eq!(kept.result_id, first.result_id);
+    assert_eq!(kept.subject, first.subject);
+
+    world.finish(3, &log_result(2));
+    let DaemonMessage::Panels(panels) = message_until(&world.client, |message| {
+        matches!(message, DaemonMessage::Panels(panels)
+            if entry(panels, "detail")
+                .plugin
+                .as_ref()
+                .and_then(|plugin| plugin.announcement.as_ref())
+                .is_some_and(|announced| announced.result_id != first.result_id))
+    }) else {
+        unreachable!()
+    };
+    let next = entry(&panels, "detail")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .clone()
+        .unwrap();
+    assert_eq!(label(&next).as_deref(), Some("demo/project#8"));
+}
+
 /// The `panels` pushes (no `request`) `client` gets until a message `until` picks arrives.
 fn pushes_until(client: &WireClient, until: impl Fn(&DaemonMessage) -> bool) -> usize {
     let deadline = Instant::now() + ANSWER_WAIT;
@@ -4173,6 +4238,71 @@ fn a_settled_dependent_panel_pushes_panels_only_when_what_it_shows_changes() {
     assert_eq!(announced.records, 2);
 }
 
+#[test]
+fn a_change_to_a_panel_trimmed_from_the_frame_pushes_nothing() {
+    // #345: a dependent panel left out of an oversized `panels` still took part in the
+    // comparison, so a change nobody could see pushed the same list again.
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    world
+        .rig
+        .check
+        .answer_all(Ok(DiagramVerdict::Failed(DiagramFailure {
+            code: FailureCode::Syntax,
+            message: "\u{1}".repeat(1_024),
+            line: Some(u32::MAX),
+            column: Some(u32::MAX),
+            snippet: Some("\u{1}".repeat(1_024)),
+        })));
+    // Unwatched while the diagrams are checked, so no frame of them is built for each verdict.
+    world
+        .client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    let title = "\\\"".repeat(1_024);
+    for index in 0..90 {
+        let id = format!("{index:a>255}");
+        world.write(
+            &format!("panels/{id}/panel.json"),
+            &format!(r#"{{"version":1,"renderer":"mermaid","title":"{title}"}}"#),
+        );
+        world.write(&format!("panels/{id}/content.md"), "x");
+    }
+    // Every verdict is a push of its own, so a quiet spell can end with some still to come.
+    assert!(
+        wait_until(ANSWER_WAIT, || {
+            world.rig.panels.list(&world.space).is_ok_and(|list| {
+                let failed = list.panels.iter().filter(|p| p.state == PanelState::Failed);
+                failed.count() == 90
+            })
+        }),
+        "the 90 diagrams never all failed"
+    );
+    let (_, panels) = world.rewatch();
+    assert!(panels
+        .skipped
+        .iter()
+        .any(|p| p.panel == "detail" && p.reason == TRIMMED_REASON));
+
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            820,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    assert!(
+        world.quiet_panels().is_none(),
+        "a change nobody could see was pushed"
+    );
+}
+
 /// Asks `client` to watch a space the host doesn't list, and waits for the refusal.
 fn refused_watch(client: &mut WireClient, request: u64) {
     let request = RequestId(request);
@@ -4250,9 +4380,10 @@ fn a_refused_watch_does_not_release_panels_ahead_of_the_first_layout() {
     }));
     assert!(daemon_support::wait_until(ANSWER_WAIT, || store.entered()));
     refused_watch(&mut world.client, 854);
+    // A records panel takes no tile, so creating it doesn't wait for the stalled layout.
     let created = world.mcp.tool(
         "create_panel",
-        json!({"id":"gated","renderer":"markdown","content":"hello"}),
+        json!({"id":"gated","renderer":"records","records":{"type":"combine/log@1","records":[]}}),
     );
     assert!(!created.is_error, "{created:?}");
     let premature = world.next(&world.client, QUIET, |message| match message {
@@ -4388,6 +4519,7 @@ fn successful_layout_watches_activate_observed_transports_in_either_order() {
         value: SelectionJson::new(selection_ref("7").to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     world
         .next(&earlier, ANSWER_WAIT, |message| match message {
@@ -4520,6 +4652,7 @@ fn last_pr_setter_clears_each_holder_including_an_unwatched_client() {
             value: combine_protocol::SelectionJson::new("null".to_owned()).unwrap(),
             reason: Reason::Gesture,
             expected: None,
+            chosen_in: None,
         },
     ));
     let unwatched = world
@@ -4660,6 +4793,7 @@ fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
             value: SelectionJson::new(selection_ref("8").to_string()).unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
     let error = world
         .next(&world.client, ANSWER_WAIT, |message| match message {
@@ -4915,6 +5049,7 @@ fn layout_loading_is_not_selection_authority_and_the_first_ready_list_accepts_re
         value: SelectionJson::new(selection_ref("7").to_string()).unwrap(),
         reason: SelectionReason::Restore,
         expected: None,
+        chosen_in: None,
     }));
     let error = world
         .next(&client, ANSWER_WAIT, |message| match message {
@@ -5077,6 +5212,7 @@ fn a_queued_pull_cannot_gain_a_new_offer_when_clear_and_reselection_reuse_its_id
                 value: SelectionJson::new(value.to_string()).unwrap(),
                 reason: SelectionReason::Gesture,
                 expected: None,
+                chosen_in: None,
             }));
     }
     let mut order = Vec::new();
@@ -5964,7 +6100,7 @@ impl PausedClient {
     }
 
     /// Attached to `term`, with everything up to `started` and the screen that follows it read.
-    fn attach(&mut self, term: &TermId) {
+    fn attach(&mut self, term: &TermId) -> AttachmentId {
         self.send(&[ClientMessage::Attach(Attach {
             request: RequestId(2),
             terminal: term.clone(),
@@ -5983,8 +6119,36 @@ impl PausedClient {
             },
             instance: None,
         })]);
+        let attachment = loop {
+            if let DaemonMessage::Attached(attached) = self.recv() {
+                break attached.attachment;
+            }
+        };
         while !matches!(self.recv(), DaemonMessage::Started(_)) {}
         while !matches!(self.recv(), DaemonMessage::Data(_)) {}
+        attachment
+    }
+
+    /// Sends `messages` and waits, still not reading, until the daemon has taken every one of
+    /// them: the key typed after them has reached `world`'s terminal.
+    fn send_and_see_taken(
+        &mut self,
+        world: &World,
+        attachment: AttachmentId,
+        messages: &[ClientMessage],
+    ) {
+        let typed = world.rig.control.typed_input(&world.term).len();
+        self.send(messages);
+        self.send(&[ClientMessage::Input(Input {
+            attachment,
+            bytes: b"k".to_vec(),
+        })]);
+        assert!(wait_until(ANSWER_WAIT, || world
+            .rig
+            .control
+            .typed_input(&world.term)
+            .len()
+            > typed));
     }
 
     fn pull(&self, request: u64, result_id: u64) -> ClientMessage {
@@ -6047,11 +6211,13 @@ fn a_result_still_being_written_counts_toward_the_limit() {
     world.run_to_result("p", 0, &big_log_result());
     let id = announced(&world, "p").result_id;
     let mut paused = PausedClient::watching(&world);
+    let attachment = paused.attach(&world.term);
 
     paused.send(&[paused.pull(10, id)]);
     paused.wait_for_bytes();
+    // All read while the first is still being written: none may find a place it has freed.
     let more: Vec<ClientMessage> = (11..16).map(|request| paused.pull(request, id)).collect();
-    paused.send(&more);
+    paused.send_and_see_taken(&world, attachment, &more);
 
     let mut results = Vec::new();
     let mut refused = Vec::new();
@@ -6089,16 +6255,25 @@ fn output_waits_behind_one_result_while_the_writer_is_busy() {
     let id = announced(&world, "p").result_id;
     let term = world.term.clone();
     let mut paused = PausedClient::watching(&world);
-    paused.attach(&term);
+    let attachment = paused.attach(&term);
+    let stats = world.rig.server.stats();
 
     paused.send(&[paused.pull(10, id)]);
     paused.wait_for_bytes();
-    // A second pull while the first frame is going out, then a few flushes for it.
-    paused.send(&[paused.pull(11, id)]);
-    std::thread::sleep(Duration::from_millis(100));
+    // A second pull while the first frame is going out, then a flush for it.
+    let flushed = stats.flushes();
+    let second = paused.pull(11, id);
+    paused.send_and_see_taken(&world, attachment, &[second]);
+    assert!(wait_until(ANSWER_WAIT, || stats.flushes() > flushed));
     world.rig.control.emit(&term, b"output behind one frame");
-    std::thread::sleep(Duration::from_millis(100));
-    paused.send(&[paused.pull(12, id)]);
+    assert!(wait_until(ANSWER_WAIT, || world
+        .rig
+        .control
+        .pending_output(&term)
+        == 0));
+    // The key after it shows the daemon is done with that output, before the client reads on.
+    let third = paused.pull(12, id);
+    paused.send_and_see_taken(&world, attachment, &[third]);
 
     let mut seen = Vec::new();
     let mut output = Vec::new();
@@ -6112,7 +6287,10 @@ fn output_waits_behind_one_result_while_the_writer_is_busy() {
             }),
             DaemonMessage::Data(data) => {
                 output.extend_from_slice(&data.bytes);
-                if seen.last() != Some(&"data") {
+                // The fake echoes the keys typed, which aren't the output looked for.
+                let emitted = b"output behind one frame";
+                if !seen.contains(&"data") && output.windows(emitted.len()).any(|at| at == emitted)
+                {
                     seen.push("data");
                 }
             }
@@ -6125,7 +6303,6 @@ fn output_waits_behind_one_result_while_the_writer_is_busy() {
         "{:?}",
         String::from_utf8_lossy(&output)
     );
-    assert!(output.ends_with(b"output behind one frame"));
 }
 
 #[test]
@@ -6237,13 +6414,16 @@ fn the_largest_result_reply_fits_one_frame() {
         generation: u64::MAX,
         manifest_hash: "0".repeat(64),
         effective_input: None,
+        subject: None,
         finished_unix_ms: u64::MAX,
         finished_at: Millis(0),
+        changes: None,
         as_of_unix_ms: u64::MAX,
         records: Some(0),
         errors: Some(0),
         bytes: text.len(),
         row_refs: None,
+        row_titles: None,
         text: Arc::from(text.as_str()),
         descriptor_hash: descriptor_hash(&descriptor),
         descriptor: Arc::new(RunDescriptor::Registry(descriptor)),
@@ -6646,28 +6826,394 @@ fn approve_also_approves_the_settings_values_read() {
     assert!(after.unapproved_settings.is_empty());
 }
 
-/// A change to the settings is known while its read is held: the manifest last evaluated may be
-/// stale, so it is neither shown nor approved, and nothing is written to trust.json.
+fn send_manifest(world: &mut World, panel: &str) -> RequestId {
+    let request = world.request();
+    world
+        .client
+        .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+            request,
+            space: world.space.0.clone(),
+            panel: panel.to_owned(),
+        }));
+    request
+}
+
+fn manifest_answered(message: &DaemonMessage, request: RequestId) -> bool {
+    match message {
+        DaemonMessage::ExecutionManifest(reply) => reply.request == request,
+        DaemonMessage::Error(error) => error.request == Some(request),
+        _ => false,
+    }
+}
+
+/// This control reply shares the manifest's output lane, but needs no file read.
+fn send_manifest_barrier(world: &mut World) -> RequestId {
+    let request = world.request();
+    world.client.send(&ClientMessage::GetKind(GetKind {
+        request,
+        hash: "not a hash".to_owned(),
+    }));
+    request
+}
+
+fn manifest_barrier(world: &mut World, pending: &[RequestId]) {
+    let request = send_manifest_barrier(world);
+    world
+        .next(&world.client, ANSWER_WAIT, |message| {
+            assert!(
+                !pending.iter().any(|id| manifest_answered(message, *id)),
+                "unexpected manifest answer before the barrier: {message:?}"
+            );
+            matches!(message, DaemonMessage::Error(error) if error.request == Some(request))
+                .then_some(())
+        })
+        .expect("the control reply passes the manifest wait");
+}
+
+fn store_reads(store: &StallingStore, path: &str) -> usize {
+    store
+        .log()
+        .iter()
+        .filter(|op| matches!(op, StoreOp::Read(read) if read == path))
+        .count()
+}
+
+fn wait_for_store_read(store: &StallingStore, path: &str, before: usize) {
+    assert!(
+        daemon_support::wait_until(ANSWER_WAIT, || store_reads(store, path) > before),
+        "the read of {path} didn't start"
+    );
+}
+
+fn manifest_hash(summary: &combine_protocol::PanelSummary) -> Option<&str> {
+    summary.plugin.as_ref()?.manifest_hash.as_deref()
+}
+
+const PLUGIN_LOCK: &str = "plugins.lock.json";
+const MANIFEST_REREAD: &str =
+    "a change to the space's settings or plugin lockfile is still being read";
+
+fn inject_workspace_notifications(world: &World, store: &StallingStore) {
+    // FSEvents rescan and first arm both report these as independent path notifications.
+    for path in ["layout.json", "panels", SETTINGS, PLUGIN_LOCK] {
+        let before = store.changes_taken(path);
+        world.rig.store.notify_outside(&world.space, path);
+        assert!(
+            daemon_support::wait_until(ANSWER_WAIT, || store.changes_taken(path) > before),
+            "the watcher notification for {path} wasn't taken"
+        );
+    }
+}
+
+fn open_timeout_detail(world: &mut World) -> combine_protocol::DetailModalView {
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"reread","release":"1.0.0",
+            "detail_panels":[{"source":"list","targets":["detail"]}],"panels":{
+                "list":{"title":"Issues","kind":"combine@1/issue-list","loader":"l.js"},
+                "detail":{"title":"Detail","kind":"combine@1/issue-detail","loader":"l.js"}}}"#,
+            ),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    world.write(
+        "layout.json",
+        r#"{"version":1,"root":{"type":"tile","id":"main","panels":["issues"],"active":"issues"}}"#,
+    );
+    world.panel("issues", "reread@1/list");
+    let ready = world.watch_entry("issues", |panel| manifest_hash(panel).is_some());
+    world.trust.approve(
+        manifest_hash(&ready).unwrap(),
+        &world.space.0,
+        "issues",
+        BTreeMap::new(),
+    );
+    assert!(world.engine.wait_for_runs(1));
+    let value = selection_ref("7");
+    let result = json!({"type":"combine/issue@1","records":[{
+        "ref":value, "title":"Issue", "state":"Open", "native_state":"open",
+        "url":"https://github.com/demo/project/issues/7", "assignees":[], "labels":[]
+    }],"page":{"next_cursor":null,"truncated":false}});
+    world.finish(0, &result.to_string());
+    let offer = announced(world, "issues");
+    let activation = world.request();
+    world.client.send(&ClientMessage::SelectDetailRow(
+        combine_protocol::SelectDetailRow::new(
+            activation,
+            world.space.0.clone(),
+            "selected_issue".to_owned(),
+            combine_protocol::SelectionJson::new(value.to_string()).unwrap(),
+            "issues".to_owned(),
+            offer.result_id,
+            offer.result_id,
+            0,
+            None,
+        ),
+    ));
+    world
+        .next(&world.client, ANSWER_WAIT, |message| match message {
+            DaemonMessage::DetailModalState(state) if state.activation == activation => {
+                Some(state.views[0].clone())
+            }
+            DaemonMessage::DetailRowSelected(reply) if reply.request == activation => {
+                assert!(
+                    matches!(
+                        reply.outcome,
+                        combine_protocol::DetailRowSelectedOutcome::Applied {
+                            detail_outcome: combine_protocol::DetailOutcome::Opened,
+                            ..
+                        }
+                    ),
+                    "{reply:?}"
+                );
+                None
+            }
+            _ => None,
+        })
+        .expect("the detail activation publishes a committed handle")
+}
+
+#[test]
+fn manifest_reread_stalled_inputs_expire_without_io() {
+    // Only the requests' own deadline can wake this server before the watchdog ends.
+    let (mut world, store) = World::stalling_quiet();
+    let view = open_timeout_detail(&mut world);
+    let source_hash = world.manifest("issues").unwrap().manifest_hash;
+    let view_hash = view.plugin.manifest_hash.unwrap();
+    let approval_count = world.trust.recorded().len();
+
+    let stalled = store.stall(&world.space, SETTINGS);
+    let before = store_reads(&store, SETTINGS);
+    world.rig.store.notify_outside(&world.space, SETTINGS);
+    wait_for_store_read(&store, SETTINGS, before);
+    let started = Instant::now();
+    let mut requests = vec![
+        (send_manifest(&mut world, "issues"), "issues"),
+        (send_manifest(&mut world, &view.panel), view.panel.as_str()),
+    ];
+    let ids: Vec<_> = requests.iter().map(|(id, _)| *id).collect();
+    manifest_barrier(&mut world, &ids);
+
+    // Nothing else goes to the daemon until both timeouts have arrived. The blocked read
+    // stays blocked, so the deadline, not an I/O completion, must make progress.
+    let watchdog = started + Duration::from_secs(15);
+    while !requests.is_empty() {
+        let (at, message) = world
+            .client
+            .recv_timed(watchdog.saturating_duration_since(Instant::now()))
+            .expect("the deadline must answer a stalled manifest request");
+        if let Some(index) = requests
+            .iter()
+            .position(|(id, _)| manifest_answered(&message, *id))
+        {
+            let (_, panel) = requests.remove(index);
+            // The daemon clock measures whole milliseconds.
+            assert!(at.duration_since(started) >= Duration::from_millis(4_999));
+            let DaemonMessage::Error(error) = message else {
+                panic!("answered with a stale manifest")
+            };
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+            assert_eq!(
+                error.message,
+                format!("the panel {panel} has no execution manifest yet: {MANIFEST_REREAD}")
+            );
+        } else {
+            assert!(
+                !ids.iter().any(|id| manifest_answered(&message, *id)),
+                "duplicate: {message:?}"
+            );
+        }
+    }
+    assert_eq!(store_reads(&store, SETTINGS), before + 1);
+
+    let barrier = world.request();
+    world.client.send(&ClientMessage::ListTemplates(
+        combine_protocol::ListTemplates {
+            request: barrier,
+            space: world.space.0.clone(),
+        },
+    ));
+    stalled.release();
+    world
+        .next(&world.client, ANSWER_WAIT, |message| {
+            assert!(
+                !ids.iter().any(|id| manifest_answered(message, *id)),
+                "late reply: {message:?}"
+            );
+            matches!(message, DaemonMessage::Templates(reply) if reply.request == barrier)
+                .then_some(())
+        })
+        .expect("the layout lane has passed the stalled read");
+    manifest_barrier(&mut world, &ids);
+    assert_eq!(world.manifest("issues").unwrap().manifest_hash, source_hash);
+    assert_eq!(
+        world.manifest(&view.panel).unwrap().manifest_hash,
+        view_hash
+    );
+    assert_eq!(world.trust.recorded().len(), approval_count);
+}
+
+#[test]
+fn manifest_reread_watcher_sequences_one_request() {
+    let (mut world, store) = World::stalling();
+    world.write(SETTINGS, &settings_text("PROJ"));
+    world.panel("a", "jira@1/proj");
+    let ready = world.watch_entry("a", |panel| manifest_hash(panel).is_some());
+    let hash = manifest_hash(&ready).unwrap();
+
+    let assert_unchanged = |world: &mut World, request| {
+        let answer = world.answer(request);
+        let DaemonMessage::ExecutionManifest(reply) = answer else {
+            panic!("the original request must answer unchanged: {answer:?}");
+        };
+        assert_eq!(reply.manifest_hash, hash);
+        manifest_barrier(world, &[request]);
+        assert_eq!(world.manifest("a").unwrap().manifest_hash, hash);
+    };
+
+    for path in [SETTINGS, PLUGIN_LOCK] {
+        assert_eq!(world.manifest("a").unwrap().manifest_hash, hash);
+        let stall = store.stall(&world.space, path);
+        let before = store_reads(&store, path);
+        world.rig.store.notify_outside(&world.space, path);
+        wait_for_store_read(&store, path, before);
+        let request = send_manifest(&mut world, "a");
+        manifest_barrier(&mut world, &[request]);
+        stall.release();
+        assert_unchanged(&mut world, request);
+    }
+
+    for (lock_first, first_arm) in [(false, false), (true, false), (false, true)] {
+        if first_arm {
+            // The panel has already been evaluated before the newly watched files appear.
+            world.rig.store.write_quiet(
+                &world.space,
+                PLUGIN_LOCK,
+                br#"{"version":1,"plugins":{}}"#.to_vec(),
+            );
+        }
+        let earlier_settings = lock_first.then(|| {
+            let stall = store.stall(&world.space, SETTINGS);
+            let before = store_reads(&store, SETTINGS);
+            world.rig.store.notify_outside(&world.space, SETTINGS);
+            wait_for_store_read(&store, SETTINGS, before);
+            stall
+        });
+        let settings = store.stall(&world.space, SETTINGS);
+        let lock = store.stall(&world.space, PLUGIN_LOCK);
+        let settings_before = store_reads(&store, SETTINGS);
+        let lock_before = store_reads(&store, PLUGIN_LOCK);
+        world.rig.store.write_quiet(
+            &world.space,
+            SETTINGS,
+            br#"{ "version": 1, "settings": { "jira.project": "PROJ", "unused.value": true } }"#
+                .to_vec(),
+        );
+        inject_workspace_notifications(&world, &store);
+        if first_arm {
+            // The panel lane can publish membership while inputs are fenced, but this
+            // revision has no settled manifest to bind.
+            world.panel("late", "jira@1/proj");
+            world.entry_until("late", |_| true);
+            let request = send_manifest(&mut world, "late");
+            let barrier = send_manifest_barrier(&mut world);
+            world
+                .next(&world.client, ANSWER_WAIT, |message| match message {
+                    DaemonMessage::Error(error) if error.request == Some(barrier) => {
+                        panic!("the request without a baseline was parked")
+                    }
+                    DaemonMessage::Error(error) if error.request == Some(request) => {
+                        assert_eq!(error.code, ErrorCode::InvalidRequest);
+                        assert!(error.message.ends_with(MANIFEST_REREAD), "{error:?}");
+                        Some(())
+                    }
+                    message if manifest_answered(message, request) => {
+                        panic!("stale reply: {message:?}")
+                    }
+                    _ => None,
+                })
+                .expect("the request without a baseline is refused immediately");
+        }
+        let request = send_manifest(&mut world, "a");
+        manifest_barrier(&mut world, &[request]);
+        if let Some(earlier) = earlier_settings {
+            // The rescan supersedes the read already in flight. Its replacement queues
+            // behind the lock read, so lock is the first accepted outcome in this case.
+            earlier.release();
+            wait_for_store_read(&store, PLUGIN_LOCK, lock_before);
+            lock.release();
+            wait_for_store_read(&store, SETTINGS, settings_before);
+            manifest_barrier(&mut world, &[request]);
+            settings.release();
+        } else {
+            wait_for_store_read(&store, SETTINGS, settings_before);
+            settings.release();
+            wait_for_store_read(&store, PLUGIN_LOCK, lock_before);
+            manifest_barrier(&mut world, &[request]);
+            lock.release();
+        }
+        assert_unchanged(&mut world, request);
+    }
+
+    for (path, contents) in [
+        (SETTINGS, settings_text("OTHER")),
+        (PLUGIN_LOCK, "[".to_owned()),
+    ] {
+        let stall = store.stall(&world.space, path);
+        let before = store_reads(&store, path);
+        world
+            .rig
+            .store
+            .write_quiet(&world.space, path, contents.into_bytes());
+        world.rig.store.notify_outside(&world.space, path);
+        wait_for_store_read(&store, path, before);
+        let request = send_manifest(&mut world, "a");
+        manifest_barrier(&mut world, &[request]);
+        stall.release();
+        let answer = world.answer(request);
+        let DaemonMessage::Error(error) = answer else {
+            panic!("a changed publication must refuse the original request: {answer:?}");
+        };
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            error.message,
+            "the execution manifest of panel a changed before it could be read; request it again"
+        );
+        manifest_barrier(&mut world, &[request]);
+        if path == SETTINGS {
+            let changed = world.manifest("a").unwrap();
+            assert_ne!(changed.manifest_hash, hash);
+            assert_eq!(changed.params[0].value, json!("OTHER"));
+        } else {
+            let message = expect_error(world.manifest("a"), ErrorCode::InvalidRequest);
+            assert!(
+                message.contains(PLUGIN_LOCK) && !message.ends_with(MANIFEST_REREAD),
+                "{message}"
+            );
+        }
+    }
+    assert!(world.trust.recorded().is_empty());
+}
+
+/// A held settings read can't expose or approve the previous manifest. Only the manifest
+/// request can wait, and only an unchanged reread answers it.
 #[test]
 fn a_held_settings_read_shows_and_approves_no_manifest() {
     let (mut world, store) = World::stalling();
     world.write(SETTINGS, &settings_text("PROJ"));
     world.panel("a", "jira@1/proj");
-    world.watch();
-    let shown = world.wait_manifest("a").manifest_hash;
+    let ready = world.watch_entry("a", |panel| manifest_hash(panel).is_some());
+    let shown = manifest_hash(&ready).unwrap().to_owned();
 
     let stall = store.stall(&world.space, SETTINGS);
-    world.write(SETTINGS, &settings_text("OTHER"));
-    let deadline = Instant::now() + ANSWER_WAIT;
-    while !store.entered() {
-        assert!(Instant::now() < deadline, "the settings read never started");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(
-        expect_error(world.manifest("a"), ErrorCode::InvalidRequest),
-        "the panel a has no execution manifest yet: a change to the space's settings or plugin \
-         lockfile is still being read"
-    );
+    let before = store_reads(&store, SETTINGS);
+    world.rig.store.notify_outside(&world.space, SETTINGS);
+    wait_for_store_read(&store, SETTINGS, before);
+    let request = send_manifest(&mut world, "a");
+    manifest_barrier(&mut world, &[request]);
     assert_eq!(
         expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged),
         "the execution manifest of panel a changed since it was shown; review it again"
@@ -6675,16 +7221,18 @@ fn a_held_settings_read_shows_and_approves_no_manifest() {
     assert!(world.trust.recorded().is_empty());
 
     stall.release();
-    let deadline = Instant::now() + ANSWER_WAIT;
-    let fresh = loop {
-        if let Ok(manifest) = world.manifest("a") {
-            if manifest.manifest_hash != shown {
-                break manifest;
-            }
-        }
-        assert!(Instant::now() < deadline, "the manifest never changed");
-        std::thread::sleep(Duration::from_millis(10));
+    let DaemonMessage::ExecutionManifest(unchanged) = world.answer(request) else {
+        panic!("the unchanged reread must answer the original request");
     };
+    assert_eq!(unchanged.manifest_hash, shown);
+    manifest_barrier(&mut world, &[request]);
+
+    world.write(SETTINGS, &settings_text("OTHER"));
+    let changed = world.entry_until("a", |panel| {
+        manifest_hash(panel).is_some_and(|hash| hash != shown)
+    });
+    let fresh = world.manifest("a").unwrap();
+    assert_eq!(manifest_hash(&changed), Some(fresh.manifest_hash.as_str()));
     expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged);
     assert!(world.trust.recorded().is_empty());
     assert_eq!(world.engine.runs(), 0);

@@ -49,6 +49,22 @@ const IN_USE: readonly Pair[] = [
   { kind: 'ui', fg: '--lavender', bg: '--chrome' },
   { kind: 'ui', fg: '--amber', bg: '--chrome' },
   { kind: 'ui', fg: '--success', bg: '--chrome' },
+  { kind: 'text', fg: '--text', bg: '--diff-added' },
+  { kind: 'text', fg: '--text', bg: '--diff-removed' },
+  { kind: 'text', fg: '--text', bg: '--diff-changed' },
+  { kind: 'text', fg: '--text', bg: '--diff-mark' },
+  { kind: 'text', fg: '--diff-muted', bg: '--diff-added' },
+  { kind: 'text', fg: '--diff-muted', bg: '--diff-removed' },
+  { kind: 'text', fg: '--diff-muted', bg: '--diff-changed' },
+  { kind: 'text', fg: '--lavender', bg: '--diff-added' },
+  { kind: 'text', fg: '--lavender', bg: '--diff-removed' },
+  { kind: 'text', fg: '--lavender', bg: '--diff-changed' },
+  { kind: 'text', fg: '--success', bg: '--raised' },
+  { kind: 'text', fg: '--amber', bg: '--surface' },
+  { kind: 'ui', fg: '--success', bg: '--diff-added' },
+  { kind: 'ui', fg: '--text-muted', bg: '--diff-removed' },
+  { kind: 'ui', fg: '--lavender', bg: '--diff-changed' },
+  { kind: 'ui', fg: '--lavender', bg: '--diff-mark' },
 ];
 
 const EXTRA: readonly Pair[] = [
@@ -130,6 +146,14 @@ describe.each(PRESET_NAMES)('%s', (name) => {
       expect(ratio('--chrome-danger', '--chrome')).toBe('4.78');
     } else {
       expect(variables['--chrome-danger']).toBe(variables['--danger']);
+    }
+  });
+
+  it('draws a find match at 4.5:1, over the document and over its code', () => {
+    // The mark's colours are checked in styles.test.ts.
+    for (const surface of ['--surface', '--ink']) {
+      const mark = opaqueOver(rgb(variables['--selection']), rgb(variables[surface]));
+      expect(contrastRatio(rgb(variables['--text']), mark), surface).toBeGreaterThanOrEqual(4.5);
     }
   });
 

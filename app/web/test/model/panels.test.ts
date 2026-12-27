@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import contract from '../fixtures/ipc-contract.json';
 import refreshFixture from '../fixtures/refresh-event.json';
 import type { DecimalU64 } from '../../src/model/ids';
 import {
@@ -12,6 +13,7 @@ import {
   parsePanelsChanged,
   tabLabel,
 } from '../../src/model/panels';
+import { changesAnnouncement, changesSummary } from '../support/localChanges';
 import { loadPanelsEventFixture } from '../support/memoryPanelPort';
 
 const fixture = loadPanelsEventFixture();
@@ -55,6 +57,21 @@ function list(panels: PanelSummary[], skipped: PanelList['skipped'] = []): Panel
 }
 
 describe('parsePanelsChanged', () => {
+  it('reads the project file a panel shows, and why its text may be old', () => {
+    const { list, ...event } = fixture.plugins as { list: object };
+    const parse = (panels: unknown[]) => {
+      const parsed = parsePanelsChanged({ ...event, list: { ...list, panels } });
+      return parsed.kind === 'list' ? parsed.list.panels : [];
+    };
+    expect(parse(contract.filePanels)).toEqual(contract.filePanels);
+    const { file, ...plain } = contract.filePanels[0]!;
+    expect(file).toEqual({ path: 'docs/plan.md' });
+    expect(parse([plain])[0]).not.toHaveProperty('file');
+    for (const bad of [null, 'docs/plan.md', {}, { path: 7 }, { path: 'a.md', problem: null }]) {
+      expect(() => parse([{ ...plain, file: bad }])).toThrow('file');
+    }
+  });
+
   it('parses_a_plugin_panel_and_its_announcement', () => {
     const pushed = parsePanelsChanged(fixture.plugins);
     if (pushed.kind !== 'list') throw new Error('a list');
@@ -89,6 +106,8 @@ describe('parsePanelsChanged', () => {
       manifestHash: null,
       announcement: null,
       selectionEmpty: false,
+      sourceApproval: { name: 'gh', scope: { type: 'project', path: '/work' } },
+      topics: 'agent.status agent/*',
     });
     expect(retained?.plugin).toMatchObject({
       selectionEmpty: false,
@@ -145,6 +164,40 @@ describe('parsePanelsChanged', () => {
     }
   });
 
+  it('reads what an announcement is of, absent when it follows nothing', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const parse = (patch: Record<string, unknown>) => {
+      const list = parsePanelsChanged(withPlugin({ ...plugin, announcement: { ...plugin.announcement, ...patch } }));
+      if (list.kind !== 'list') throw new Error('a list');
+      return list.list.panels[0]?.plugin?.announcement;
+    };
+    const subject = { id: '0123456789abcdef', label: 'acme/widgets#12' };
+    expect(parse({})).not.toHaveProperty('subject');
+    expect(parse({ subject })?.subject).toEqual(subject);
+    for (const bad of [null, 'x', { id: 'a' }, { id: 1, label: '' }]) expect(() => parse({ subject: bad })).toThrow('subject');
+  });
+
+  it('reads what a local changes result compares, absent on any other', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const changes = {
+      base: 'origin/main', commit: '1a2b3c4d', branch: 'topic', doing: 'merge', conflicts: 2, newFilesLeftOut: 204, prefix: 'app/',
+    };
+    const parse = (value: unknown) => {
+      const announcement = { ...plugin.announcement, ...(value === undefined ? {} : { changes: value }) };
+      const list = parsePanelsChanged(withPlugin({ ...plugin, announcement }));
+      if (list.kind !== 'list') throw new Error('a list');
+      return list.list.panels[0]?.plugin?.announcement;
+    };
+    expect(parse(undefined)).not.toHaveProperty('changes');
+    expect(parse(changes)?.changes).toEqual(changes);
+    const first = { ...changes, commit: null, branch: null, doing: null };
+    expect(parse(first)?.changes).toEqual(first);
+    for (const doing of ['rebase', 'cherry_pick', 'revert']) expect(parse({ ...changes, doing })?.changes?.doing).toBe(doing);
+    for (const bad of [null, 'x', { ...changes, doing: 'bisect' }, { ...changes, conflicts: -1 }, { ...changes, base: null }]) {
+      expect(() => parse(bad)).toThrow();
+    }
+  });
+
   it('rejects malformed selection and publication metadata', () => {
     const { plugin, withPlugin } = pluginEvent();
     const withAnnouncement = (patch: Record<string, unknown>) =>
@@ -156,6 +209,25 @@ describe('parsePanelsChanged', () => {
     expect(() => parsePanelsChanged(withAnnouncement({ mark: 'unknown' }))).toThrow('mark');
     expect(() => parsePanelsChanged(withPlugin({ ...plugin, selectionEmpty: 'true' }))).toThrow('selectionEmpty');
     expect(() => parsePanelsChanged(withPlugin({ ...plugin, selectionEmpty: true }))).toThrow('announcement must be null');
+  });
+
+  it('keeps the plugin whose source review a failed panel links to', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const parsed = (sourceApproval: unknown) => {
+      const event = parsePanelsChanged(withPlugin({ ...plugin, sourceApproval }));
+      if (event.kind !== 'list') throw new Error('a list');
+      return event.list.panels[0]!.plugin;
+    };
+    const listed = parsePanelsChanged(fixture.plugins);
+    if (listed.kind !== 'list') throw new Error('a list');
+    expect(listed.list.panels[0]!.plugin).not.toHaveProperty('sourceApproval');
+    expect(parsed({ name: 'gh', scope: { type: 'host' } })?.sourceApproval).toEqual({
+      name: 'gh', scope: { type: 'host' },
+    });
+    for (const bad of [null, 'gh', {}, { name: 'gh' }, { name: 1, scope: { type: 'host' } },
+      { name: 'gh', scope: { type: 'user' } }, { name: 'gh', scope: { type: 'project' } }]) {
+      expect(() => parsed(bad)).toThrow();
+    }
   });
 
   it('parses_a_pulled_result_a_manifest_and_an_approval', () => {
@@ -286,6 +358,25 @@ describe('parsePanelsChanged', () => {
     );
   });
 
+  it('parses_a_file_at_the_base', () => {
+    const at = { kind: 'file_base', hostId: 'host-1', request: '21', path: 'docs/plan.md', base: 'origin/main', commit: '9c'.repeat(20) };
+    const blob = '1f'.repeat(20);
+    expect(parsePanelsChanged(fixture.fileBase)).toEqual({ ...at, result: { type: 'text', blob, part: '# Plan\n', next: 7 } });
+    const parse = (result: object) => parsePanelsChanged({ ...fixture.fileBase, result });
+    expect(parse({ type: 'text', blob, part: '' })).toEqual({ ...at, result: { type: 'text', blob, part: '', next: null } });
+    expect(parse({ type: 'same' })).toEqual({ ...at, result: { type: 'same' } });
+    expect(parse({ type: 'absent' })).toEqual({ ...at, result: { type: 'absent' } });
+    expect(parsePanelsChanged(fixture.fileBaseProblem)).toMatchObject({
+      base: null,
+      commit: null,
+      result: { type: 'problem', code: 'changes_failed', message: "This folder isn't in a git repository." },
+    });
+    expect(() => parse({ type: 'gone' })).toThrow('panels event.result.type');
+    expect(() => parse({ type: 'text', blob, part: 'a', next: 0 })).toThrow('panels event.result.next');
+    expect(() => parse({ type: 'problem', code: 'x' })).toThrow('panels event.result.message');
+    expect(() => parsePanelsChanged({ ...fixture.fileBase, commit: 3 })).toThrow('panels event.commit');
+  });
+
   it('parses_every_kind_of_the_shared_fixture', () => {
     expect(Object.keys(fixture)).toEqual([
       'selectionApplied',
@@ -293,6 +384,7 @@ describe('parsePanelsChanged', () => {
       'selectionRefused',
       'selectionUnavailable',
       'selectionCleared',
+      'changesReviews',
       'list',
       'push',
       'plugins',
@@ -309,11 +401,31 @@ describe('parsePanelsChanged', () => {
       'pinned',
       'reopened',
       'created',
+      'files',
+      'fileBase',
+      'fileBaseProblem',
+      'snippet',
+      'worktrees',
+      'worktreeCount',
+      'worktreeChosen',
+      'snippetReview',
       'settingSaved',
       'spacePlugins',
       'disconnected',
       'append',
     ]);
+    expect(parsePanelsChanged(fixture.snippet)).toEqual({
+      kind: 'snippet', hostId: 'host-1', request: '23', result: { type: 'lines', first: 2, last: 3, from: 'project', lines: ['two', 'three'] },
+    });
+    const snippet = (result: object) => parsePanelsChanged({ ...fixture.snippet, result });
+    expect(snippet({ type: 'problem', code: 'c', message: 'm' })).toMatchObject({ result: { message: 'm' } });
+    expect(parsePanelsChanged(fixture.snippetReview)).toMatchObject({
+      result: { code: 'not_approved', target: { name: 'github', scope: { type: 'host' } } },
+    });
+    expect(() => snippet({ type: 'problem', code: 'c', message: 'm', target: {} })).toThrow();
+    expect(() => snippet({ type: 'lines', first: 1, last: 1, lines: [] })).toThrow('panels event.result.from');
+    expect(() => snippet({ type: 'lines', first: 0, last: 1, from: 'github', lines: [] })).toThrow('panels event.result.first');
+    expect(() => snippet({ type: 'gone' })).toThrow('panels event.result.type');
     const listed = parsePanelsChanged(fixture.list);
     expect(listed).toMatchObject({ kind: 'list', hostId: 'host-1', request: '7' });
     if (listed.kind !== 'list') throw new Error('a list');
@@ -441,6 +553,20 @@ describe('panelEntry and tabLabel', () => {
     const l = list([summary({ id: 'a', title: 'Alpha' })]);
     expect(panelEntry(l, 'a')).toMatchObject({ kind: 'listed' });
     expect(tabLabel(l, 'a')).toBe('Alpha');
+  });
+
+  it('names the worktree a local changes panel shows', () => {
+    const labelled = (worktree: string | undefined, branch: string | null, at: string | undefined, title: string | null = 'Local changes') => {
+      const made = changesSummary(changesAnnouncement('10', { branch, ...(at === undefined ? {} : { worktree: at }) }), { title });
+      const plugin = { ...made.plugin!, ...(worktree === undefined ? {} : { worktree }) };
+      return tabLabel(list([{ ...made, plugin }]), made.id);
+    };
+    expect(labelled(undefined, 'topic', undefined)).toBe('Local changes');
+    expect(labelled('/w/one', 'feat/one', '/w/one')).toBe('Local changes · feat/one');
+    expect(labelled('/w/one', null, '/w/one')).toBe('Local changes · one');
+    // The branch of the folder shown before is no name for this one.
+    expect(labelled('/w/one', 'topic', undefined)).toBe('Local changes · one');
+    expect(labelled('/w/one', 'feat/one', '/w/one', null)).toBe('local-changes · feat/one');
   });
 
   it('a removed panel and an unknown id are missing', () => {

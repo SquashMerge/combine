@@ -1,10 +1,10 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { useLayoutEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64, type DecimalU64, type HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import { PANELS_LOADING, type PanelList, type PanelState, type PanelSummary, type ResultAnnouncement, type SpacePanelsView } from '../../src/model/panels';
+import { PANELS_LOADING, type PanelList, type PanelState, type PanelSummary, type ResultAnnouncement, type SettingsListing, type SpacePanelsView } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { createPageAttempts, type PageAttempts } from '../../src/panels/laterPages';
 import * as lazy from '../../src/renderers/lazy';
@@ -12,7 +12,7 @@ import { TileTree } from '../../src/shell/TileTree';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
 import { installIntersectionObserver } from '../support/fakeIntersectionObserver';
 import { fakeXtermFactory } from '../support/fakeXterm';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, firstTab, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_ID, MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { host, snapshot, space } from '../support/snapshots';
@@ -30,13 +30,13 @@ function layout(panels: string[], active: string | null = panels[0] ?? null): La
   return {
     space: '/work',
     layoutRevision: '1' as DecimalU64,
-    root: {
+    tabs: oneTab({
       type: 'split',
       dir: 'h',
       ratio: 0.5,
       a: { type: 'tile', id: 't1', panels, active },
       b: { type: 'tile', id: 't2', panels: [], active: null },
-    },
+    }),
     readOnly: false,
     error: null,
     dropped: null,
@@ -71,6 +71,8 @@ function mount(
     <TileTree
       {...inputs}
       layout={layout(panelIds, options.active)}
+      tab={firstTab(layout(panelIds, options.active))}
+      strip={null}
       panels={next}
       pageAttempts={options.pageAttempts}
     />
@@ -141,7 +143,7 @@ async function watchIssues(
     const watched = useSpaceLayout(layoutPort, hosts, SPACE, undefined, port);
     useLayoutEffect(() => { onSlots?.(watched.pageAttempts); }, [watched.pageAttempts]);
     if (watched.snapshot === null) return null;
-    return <TileTree {...inputs} layout={watched.snapshot} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
+    return <TileTree {...inputs} layout={watched.snapshot} tab={firstTab(watched.snapshot)} strip={null} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
   }
   render(<WatchedTile />);
   await act(async () => {});
@@ -578,6 +580,14 @@ describe('TileTree authored refresh', () => {
 });
 
 describe('TileTree panel tabs', () => {
+  it('says that a web page can not be shown yet, and asks for none', () => {
+    const { port } = mount(['map'], view([{ ...summary('map', 'Map', 'validated'), renderer: 'web' }]));
+    expect(tab('map').textContent).toContain('Map');
+    expect(body().textContent).toBe("This window can't show web pages.");
+    expect(section()).toBeNull();
+    expect(port.sends).toEqual([]);
+  });
+
   it('tabs_show_titles', () => {
     mount(['a', 'b'], view([summary('a', 'Alpha doc'), summary('b', 'Beta')]));
     expect(tab('a').textContent).toBe('Alpha doc');
@@ -664,6 +674,8 @@ describe('TileTree panel tabs', () => {
     render(
       <TileTree
         layout={layout(['rec', 'doc'])}
+        tab={firstTab(layout(['rec', 'doc']))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t2"
@@ -692,4 +704,53 @@ describe('TileTree panel tabs', () => {
     expect(section().getAttribute('data-view-state')).toBe('validating');
     expect(body().querySelector('section.data-panel')).toBeNull();
   });
+});
+
+it('opens one find bar, in the focused tile, and none while a tile without a document has the focus', async () => {
+  const port = new MemoryPanelPort();
+  port.autoAnswer((panel) => ({
+    space: SPACE.path, id: panel, revision: '1' as DecimalU64, renderer: 'markdown', source: `# ${panel}`, state: 'validated', error: null,
+  }));
+  const inputs = tileInputs(port);
+  const both = layout(['one']);
+  const { root } = firstTab(both);
+  if (root.type !== 'split' || root.b.type !== 'tile') throw new Error('not two tiles');
+  root.b.panels = ['two', '.active-terminal'];
+  const element = (focusedTile: string, activeTabs = {}) => (
+    <TileTree
+      {...inputs} focusedTile={focusedTile} activeTabs={activeTabs} layout={both} tab={firstTab(both)} strip={null}
+      panels={view([summary('one', null, 'validated'), summary('two', null, 'validated')])}
+    />
+  );
+  const rendered = render(element('t1'));
+  // Set in the commit that follows the drawing, as the bar's shortcut is.
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-shown-revision="1"]')).toHaveLength(2));
+  const press = () => fireEvent.keyDown(document.body, { key: 'f', metaKey: true });
+  const bars = () => [...document.querySelectorAll('.view-panel-find')].map((bar) => bar.closest('.tile')?.getAttribute('data-tile-id'));
+  press();
+  expect(bars()).toEqual(['t1']);
+  rendered.rerender(element('t2'));
+  expect(bars()).toEqual([]);
+  press();
+  expect(bars()).toEqual(['t2']);
+  rendered.rerender(element('t2', { t2: '.active-terminal' }));
+  expect(press()).toBe(true);
+  expect(bars()).toEqual([]);
+});
+
+it('380: Changes in the bar of a file’s tile, with the space’s settings in its line', async () => {
+  const port = new MemoryPanelPort();
+  const show = (settings: SettingsListing | null) => (
+    <TileTree {...tileInputs(port)} layout={layout(['plan'])} tab={firstTab(layout(['plan']))} strip={null} settings={settings}
+      panels={view([{ ...summary('plan'), file: { path: 'plan.md' } }])} />
+  );
+  const { rerender } = render(show(null));
+  const button = screen.getByRole('button', { name: 'Changes' });
+  fireEvent.click(button);
+  const base = () => within(body()).getByRole('button', { name: /^Compared with/ });
+  expect([button.getAttribute('aria-pressed'), base().getAttribute('aria-disabled')]).toEqual(['true', 'true']);
+  rerender(show({ state: 'loaded', values: new Map([['git.base', 'v1']]), reason: null }));
+  expect([base().textContent, base().getAttribute('aria-disabled')]).toEqual(['Compared with v1', null]);
+  fireEvent.click(button);
+  expect([button.getAttribute('aria-pressed'), within(body()).queryByRole('button')]).toEqual(['false', null]);
 });

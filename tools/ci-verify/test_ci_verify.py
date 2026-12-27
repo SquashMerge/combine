@@ -32,6 +32,9 @@ case ${STANDIN_MODE:-} in
     echo "heavy_run: cannot use configured lease: no slot"
     exit 1
     ;;
+  not-run)
+    echo "verify: NOT RUN: 7 tests of something"
+    ;;
   lock)
     git worktree lock --reason test "$PWD"
     ;;
@@ -165,6 +168,16 @@ class CiVerify(unittest.TestCase):
         self.assertIn("stand-in verify ran", result.stderr, "the log's last lines are printed")
         self.assert_log_names_the_sha()
         self.assert_cleaned_up(result)
+
+    def test_a_pass_without_every_test_is_no_answer(self):
+        for run in (1, 2):
+            result = self.verify(STANDIN_MODE="not-run")
+            self.assertEqual(result.returncode, 75, result.stderr)
+            self.assertIn("verify: NOT RUN: 7 tests of something", result.stderr)
+            self.assertIn("can't run here now", result.stderr)
+            self.assertFalse(self.pass_record.exists())
+            self.assertEqual(len(self.runs()), run)
+            self.assert_cleaned_up(result)
 
     def test_verify_runs_in_a_fresh_checkout_with_its_own_build_directory(self):
         result = self.verify()

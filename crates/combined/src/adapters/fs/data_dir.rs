@@ -98,4 +98,12 @@ impl DataDir {
     pub fn scratch(&self) -> PathBuf {
         self.path.join("scratch")
     }
+
+    pub fn threads(&self) -> PathBuf {
+        self.path.join("threads")
+    }
+
+    pub fn tracker_json(&self) -> PathBuf {
+        self.path.join("tracker.json")
+    }
 }

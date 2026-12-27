@@ -5,6 +5,13 @@ const SOURCE = "github-issue-detail";
 const SITE = "github.com";
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$/;
 const ISSUE_URL = /^https:\/\/([A-Za-z.]+)\/([^/]+\/[^/]+)\/issues\/([1-9][0-9]*)$/;
+// What a comment is known by. One without them is still shown, but can't be commented on in Combine.
+const COMMENT_ID = /^[A-Za-z0-9_=-]{1,512}$/;
+// A comment's link, at most as long as Combine types one. Any other that the record's check might
+// refuse is left out: it must not cost the user the whole detail.
+const LINK_MAX = 300;
+const LINK_REST = /^(?:[A-Za-z0-9._~\/?#=&+:@!$'()*,;-]|%[A-Fa-f0-9]{2})+$/;
+const LINK_START = "https://github.com/";
 const ISSUE_BYTES = 8192;
 const DETAIL_BYTES = 262144;
 
@@ -64,7 +71,7 @@ function detailOf(data, scope, id) {
     }
   }
 
-  const detail = { issue, body_markdown, comments: [] };
+  const detail = { issue, body_markdown, comments: [], comments_coverage: "All comments shown" };
   const allBytes = candidates.reduce((bytes, candidate, index) =>
     bytes + candidate.bytes + (index === 0 ? 0 : 1), compactBytes(detail));
   if (candidates.length === source.length && allBytes <= DETAIL_BYTES) {
@@ -72,11 +79,13 @@ function detailOf(data, scope, id) {
     return detail;
   }
   // The total itself takes space. Budget it before choosing a prefix of intact comments.
+  delete detail.comments_coverage;
   detail.comments_total = source.length;
   let bytes = compactBytes(detail);
   for (const { comment, bytes: size } of candidates) {
     bytes += size + (detail.comments.length === 0 ? 0 : 1);
-    if (bytes > DETAIL_BYTES) break;
+    // A total must exceed the comments beside it, though it is shorter than the coverage it replaced.
+    if (bytes > DETAIL_BYTES || detail.comments.length + 1 === source.length) break;
     detail.comments.push(comment);
   }
   return detail;
@@ -134,7 +143,21 @@ function commentOf(raw) {
   const body_markdown = data.body;
   const authorFits = fits(author, 4096);
   const bodyFits = fits(body_markdown, 16384);
-  return authorFits && bodyFits ? { author, created_at, body_markdown } : null;
+  return authorFits && bodyFits ? { author, created_at, body_markdown, ...namesOf(data) } : null;
+}
+
+function namesOf({ id, url }) {
+  return {
+    ...(typeof id === "string" && COMMENT_ID.test(id) ? { id } : {}),
+    ...linkOf(url),
+  };
+}
+
+function linkOf(value) {
+  if (typeof value !== "string" || value.length > LINK_MAX) return {};
+  const rest = value.slice(LINK_START.length);
+  return value.slice(0, LINK_START.length).toLowerCase() === LINK_START && LINK_REST.test(rest)
+    ? { url: LINK_START + rest } : {};
 }
 
 function object(value) {

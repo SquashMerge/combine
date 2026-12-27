@@ -7,6 +7,7 @@ use serde_json::value::RawValue;
 
 use crate::codec::{bad_json, deserialize_present, is_false};
 use crate::error::DecodeError;
+use crate::threads::Subject;
 
 const NOT_ARRAY: &str = "records must be a JSON array";
 const NOT_OBJECT_OR_ARRAY: &str = "a result must be a JSON object or array";
@@ -52,13 +53,49 @@ pub struct ResultDescriptor {
     pub x_axis: Option<XAxis>,
 }
 
-/// Whether a retained result is current, behind a failed run, or stale.
+/// Whether a retained result is current, behind a failed run, or stale. A background refresh
+/// that fails on a later page (`later_page_failed`) doesn't make the result `Failed`, and it
+/// replaces an earlier run's failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultMark {
     Current,
     Failed,
     Stale,
+}
+
+/// An operation git has under way in a panel's repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+/// What the result of a local changes panel (`combine@1/changes`) is a diff of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultChanges {
+    /// The name compared with: `origin/main`, `HEAD`, or what was chosen.
+    pub base: String,
+    /// The base commit; `null` before the first commit.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub commit: Option<String>,
+    /// `null` for a detached `HEAD`.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub branch: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub doing: Option<GitOperation>,
+    pub conflicts: u64,
+    pub new_files_left_out: u64,
+    /// The space's folder inside the repository, ending in `/`, which the files' paths start
+    /// below; omitted at the top.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// The worktree the files are in, as git lists it; omitted for the space's own (version 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// What a plugin panel's `panels` entry says about its current result: enough to ask for it with
@@ -94,6 +131,20 @@ pub struct ResultAnnouncement {
         deserialize_with = "deserialize_later_pages"
     )]
     pub later_pages: Vec<u64>,
+    /// What the result is of, when it was loaded for a selection.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subject: Option<Box<Subject>>,
+    /// Set for a local changes panel only.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub changes: Option<Box<ResultChanges>>,
 }
 
 /// The most later pages one announcement lists.

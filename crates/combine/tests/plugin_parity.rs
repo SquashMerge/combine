@@ -451,7 +451,7 @@ fn rows() -> Vec<Row> {
     let issue = "panels.issue-list";
     let prop = "panels.issue-list.params.properties.limit";
     let p = "panels.issue-list.params";
-    let produces_list = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1";
+    let produces_list = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1, combine/object@1";
     let subset = "has a keyword outside the parameter subset";
     let mut rows = vec![
         ok("the base manifest", with(|_| {})),
@@ -480,6 +480,7 @@ fn rows() -> Vec<Row> {
         ok("an issue detail", descriptor("combine/issue_detail@1", json!({}))),
         ok("a pull request detail", descriptor("combine/pull_request_detail@1", json!({}))),
         ok("a diff", descriptor("combine/diff@1", json!({}))),
+        ok("an object", descriptor("combine/object@1", json!({}))),
         ok("a log", descriptor("combine/log@1", json!({}))),
         // Rows 1 and 2.
         no("too large", long(65_537).into_bytes(), "too_large", "plugin.json is 65537 bytes; the limit is 65536"),
@@ -636,6 +637,9 @@ fn rows() -> Vec<Row> {
         no("paging on an issue detail", descriptor("combine/issue_detail@1", json!({ "paging": { "mode": "append", "key": "/ref" } })), "panel", format!("{issue}: combine/issue_detail@1 takes no paging")),
         no("paging on a pull request detail", descriptor("combine/pull_request_detail@1", json!({ "paging": { "mode": "append", "key": "/ref" } })), "panel", format!("{issue}: combine/pull_request_detail@1 takes no paging")),
         no("paging on a diff before mode and key", descriptor("combine/diff@1", json!({ "paging": { "mode": "page", "key": "/path" } })), "panel", format!("{issue}: combine/diff@1 takes no paging")),
+        no("paging on an object", descriptor("combine/object@1", json!({ "paging": { "mode": "append", "key": "/title" } })), "panel", format!("{issue}: combine/object@1 takes no paging")),
+        no("columns on an object", descriptor("combine/object@1", json!({ "columns": columns(1) })), "panel", format!("{issue}: columns are only for combine/row@1")),
+        no("x_axis on an object", descriptor("combine/object@1", json!({ "x_axis": "time" })), "panel", format!("{issue}: x_axis is only for combine/series@1")),
         no("x_axis before diff paging", descriptor("combine/diff@1", json!({ "x_axis": "time", "paging": { "mode": "append", "key": "/ref" } })), "panel", format!("{issue}: x_axis is only for combine/series@1")),
         no("/ref on a row", descriptor("combine/row@1", json!({ "columns": columns(1), "paging": { "mode": "snapshot", "key": "/ref" } })), "panel", format!("{issue}: paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1")),
         no("/key on an issue", with(|v| panel(v)["paging"] = json!({ "mode": "snapshot", "key": "/key" })), "panel", format!("{issue}: paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1")),
@@ -1741,6 +1745,51 @@ fn both_encode_trust_json_alike() {
     assert_eq!(cli_after.manifests().len(), 4_096);
     assert!(cli_after.approval(&h(100)).is_none());
     assert!(cli_after.approval(&h(1)).is_some());
+}
+
+/// Both crates read and write the page records alike, and refuse the same ones in the same words.
+#[test]
+fn both_read_page_records_alike() {
+    let record = |change: &dyn Fn(&mut Value)| {
+        let mut record = json!({
+            "space": "/s", "panel": "p", "folder": "12-34", "origin": "agent",
+            "grant": "changes", "hosts": ["b.example", "a.example"], "version": h(1),
+            "key": h(2), "at_ms": 3
+        });
+        change(&mut record);
+        record
+    };
+    let file = |pages: Vec<Value>| json!({ "version": 1, "pages": pages }).to_string();
+    let same = record(&|_| {});
+    let read = daemon_trust(file(vec![same.clone()]).as_bytes());
+    assert!(read.is_ok(), "{read:?}");
+    for (name, pages) in [
+        ("one record", vec![same.clone()]),
+        ("a repeated page", vec![same.clone(), same]),
+        ("any site", vec![record(&|r| r["hosts"] = json!(["*"]))]),
+        (
+            "a revoked page",
+            vec![record(&|r| r["grant"] = json!("revoked"))],
+        ),
+        (
+            "a bad site",
+            vec![record(&|r| r["hosts"] = json!(["localhost"]))],
+        ),
+        ("a bad grant", vec![record(&|r| r["grant"] = json!("all"))]),
+        (
+            "a bad folder",
+            vec![record(&|r| r["folder"] = json!("a/b"))],
+        ),
+        ("a bad key", vec![record(&|r| r["key"] = json!("k"))]),
+        ("another field", vec![record(&|r| r["x"] = json!(1))]),
+    ] {
+        let text = file(pages);
+        assert_eq!(
+            cli_trust_parse(text.as_bytes()),
+            daemon_trust(text.as_bytes()),
+            "{name}"
+        );
+    }
 }
 
 // --- The plugin store: `combine_cli::plugin_store` and `FsHostTrust` accept the same folders.

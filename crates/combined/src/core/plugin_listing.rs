@@ -28,6 +28,8 @@ pub struct ListedType {
     pub panel_type: String,
     pub title: String,
     pub produces: String,
+    /// The kind the type fills, if it fills one.
+    pub fills: Option<String>,
     pub params: ParamSchema,
 }
 
@@ -98,6 +100,7 @@ fn types_of(
                 .map_or_else(|_| reference.to_string(), |kind| kind.record_type_name()),
                 (None, None) => String::new(),
             },
+            fills: panel.kind.as_ref().map(ToString::to_string),
             params: panel.params.clone(),
         })
         .collect()

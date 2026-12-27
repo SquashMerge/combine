@@ -32,7 +32,7 @@ On the host that will run the panels, run `combine plugin setup linear` from you
 
    Installing plugin bytes, approving a panel's execution manifest and its space-setting values, and approving the MCP definition and tool are separate decisions. A new or changed setting value read by the panel may require approval even if it loses page-size precedence. Reinstalling changed plugin files also changes the execution manifest.
 
-After upgrading Combine, rerun `combine plugin setup linear`. Version 1.0.1 reviews the change from the old 2250 ms definition to 8000 ms if you used the old value; the two detail calls still share one loader run budget. Update an applicable project pin to the release and actual hash shown by setup, and review changed execution manifests separately.
+After upgrading Combine, rerun `combine plugin setup linear`. Version 1.1.0 reviews the change from the old 2250 ms definition to 8000 ms if you used the old value; the two detail calls still share one loader run budget. Update an applicable project pin to the release and actual hash shown by setup, and review changed execution manifests separately.
 
 ## Workspace, team and page size
 
@@ -52,7 +52,7 @@ The panel loads initially and on input changes or a manual refresh. **Load more*
 
 Select an issue in **Linear issues** to open its detail. The panel follows the held selection, including on restore. An unset, cleared or incompatible selection does not call Linear. For a matching selection, `get_issue` must return the selected issue before `list_comments` runs. A malformed reply or failed comments fetch fails the whole detail read.
 
-The panel shows up to 20 comments from one source page of up to 100, in source order. It never follows a comment cursor. A terminal page proves its count, so the panel shows **All comments shown** when all comments fit, or the exact count when some were left out. A continuing page must provide a valid cursor and a total greater than the number fetched. If a valid continuing page omits the total, the loader reports how many comments it fetched as a lower bound (for example, **Linear has more than 100 comments and did not report a total**) and keeps the previous detail if there is one. Until [#368](https://github.com/SquashMerge/combine/issues/368) adds explicit coverage, publishing the incomplete page would make the shared View say **All comments shown**.
+The panel shows up to 20 comments from one source page of up to 100, in source order. It never follows a comment cursor. A terminal page proves its count, so the panel shows **All comments shown** when all comments fit, or the exact count when some were left out. A continuing page must provide a valid cursor; its total, when it gives one, must be greater than the number fetched and is shown. Without a total, **Comment coverage** says **More comments not counted**.
 
 ## Verification and evidence
 

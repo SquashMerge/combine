@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  storedBytes,
   type ClientSpaceState,
+  type ClientState,
   type LayoutTiles,
   defaultClientState,
   isCollapsed,
@@ -13,6 +15,7 @@ import {
   restoreSpaceState,
   spaceOrderOf,
   storedSpaceState,
+  withBoundedPanelView,
   withCollapsed,
   withPanelView,
   withSpaceOrder,
@@ -53,6 +56,43 @@ describe('acknowledged selection patches', () => {
     expect(cleared).toEqual(base);
     expect(Object.hasOwn(cleared, 'selectionState')).toBe(false);
     expect(withSelection(cleared, 'selected_issue', null)).toBe(cleared);
+  });
+});
+
+describe('layout tabs (#289)', () => {
+  const file = (space: Record<string, unknown>) => ({
+    version: 1,
+    lastSpace: null,
+    spaces: { '/work/a': { spaceId: '/work/a', focusedTile: 't1', activeTerminal: null, activeTabs: {}, ...space } },
+    error: null,
+  });
+
+  it('reads the shown tab and the other tabs\' focus', () => {
+    const state = parseClientState(file({ shownTab: 'lt-1', tabFocus: { main: 't2' } })).spaces['/work/a']!;
+    expect(state.shownTab).toBe('lt-1');
+    expect(state.tabFocus).toEqual({ main: 't2' });
+    expect(Object.getPrototypeOf(state.tabFocus)).toBeNull();
+  });
+
+  it('a file from before layout tabs, or with an empty focus map, has neither', () => {
+    for (const space of [{}, { tabFocus: {} }]) {
+      const state = parseClientState(file(space)).spaces['/work/a']!;
+      expect(state).not.toHaveProperty('shownTab');
+      expect(state).not.toHaveProperty('tabFocus');
+    }
+  });
+
+  it('refuses values that are not strings', () => {
+    for (const space of [{ shownTab: null }, { shownTab: 1 }, { tabFocus: { main: 2 } }, { tabFocus: [] }]) {
+      expect(() => parseClientState(file(space)), JSON.stringify(space)).toThrow(ModelError);
+    }
+  });
+
+  it('counts both in the size of the stored file', () => {
+    const bare = parseClientState(file({}));
+    const tabbed = parseClientState(file({ shownTab: 'lt-1', tabFocus: { main: 't2' } }));
+    const grown = JSON.stringify({ shown_tab: 'lt-1', tab_focus: { main: 't2' } }).length;
+    expect(storedBytes(tabbed) - storedBytes(bare)).toBeGreaterThan(grown);
   });
 });
 
@@ -294,6 +334,87 @@ describe('view state', () => {
     expect(prunePanelViews(pruned, new Set()).viewState).toBeUndefined();
     const bare = stored();
     expect(prunePanelViews(bare, new Set())).toBe(bare);
+  });
+});
+
+/** The host's file as the native store writes it, built here apart from `storedBytes`. */
+function fileText(host: ClientState): string {
+  const spaces = Object.fromEntries(Object.entries(host.spaces).map(([path, space]) => [path, {
+    space_id: space.spaceId,
+    focused_tile: space.focusedTile,
+    active_terminal: space.activeTerminal,
+    active_tabs: space.activeTabs,
+    selection_state: space.selectionState && Object.fromEntries(
+      Object.entries(space.selectionState).map(([key, text]) => [key, JSON.parse(text) as unknown]),
+    ),
+    view_state: space.viewState,
+  }]));
+  return `${JSON.stringify({ version: host.version, last_space: null, spaces }, null, 2)}\n`;
+}
+
+describe('the host file limit', () => {
+  const small = { version: 1, kind: 'k', sites: { records: { query: 'é'.repeat(40) } } };
+  const filtered = {
+    version: 1,
+    kind: 'k',
+    sites: { '': { table: { version: 1, filters: { c: { values: Array.from({ length: 2000 }, (_, i) => `v${i}`) } } } } },
+  };
+
+  it.each([
+    { name: 'many small entries', entry: small, filled: 2500, tries: 1500 },
+    { name: 'long filter lists', entry: filtered, filled: 0, tries: 60 },
+  ])('view_entries_never_pass_the_file_limit: $name', ({ entry, filled, tries }) => {
+    let space = stored({ selectionState: { picked: JSON.stringify({ text: 'ü'.repeat(1000) }) } });
+    for (let i = 0; i < filled; i += 1) space = withPanelView(space, `filled-${i}`, 'view', entry);
+    const host = (): ClientState => ({ ...defaultClientState(), spaces: { '/work/a': space } });
+    expect(Buffer.byteLength(fileText(host()))).toBeLessThan(786_432);
+
+    let refused = false;
+    for (let i = 0; i < tries && !refused; i += 1) {
+      const next = withBoundedPanelView(host(), '/work/a', space, `p${i}`, entry);
+      refused = next === space;
+      space = next;
+    }
+
+    expect(refused).toBe(true);
+    const bytes = Buffer.byteLength(fileText(host()));
+    expect(bytes).toBeLessThanOrEqual(1_048_576);
+    expect(bytes).toBeLessThanOrEqual(786_432);
+    // The limit refused the entry, not something far below it.
+    expect(bytes).toBeGreaterThan(786_432 - Buffer.byteLength(JSON.stringify(entry, null, 2)) * 2);
+  });
+
+  it('28: stores an entry without its folds before dropping it at the limit', () => {
+    const folds = Array.from({ length: 150 }, (_, i) => [`src/path/${i}`, 0]);
+    const entry = { version: 1, kind: 'k', sites: { '': { query: 'q', diff: { wrap: true, folds } } } };
+    const filler = { version: 1, text: 'x'.repeat(1_000) };
+    let space = stored();
+    const host = (): ClientState => ({ ...defaultClientState(), spaces: { '/work/a': space } });
+    // Fills the file until less than the folds' size is left.
+    for (let i = 0; storedBytes(host()) < 786_432 - 3_000; i += 1) space = withPanelView(space, `filled-${i}`, 'view', filler);
+    const next = withBoundedPanelView(host(), '/work/a', space, 'p1', entry);
+    expect(panelViewOf(next, 'p1', 'view')).toEqual({
+      version: 1, kind: 'k', sites: { '': { query: 'q', diff: { wrap: true } } },
+    });
+  });
+
+  it('17: stores an entry without its viewed marks, and with its place, at the limit', () => {
+    const place = { key: 'c', index: 2, offset: 0, left: 0 };
+    const viewed = Array.from({ length: 400 }, (_, i) => i.toString(16).padStart(8, '0'));
+    const entry = { version: 1, kind: 'k', sites: { '': { place, diff: { viewed } } } };
+    const filler = { version: 1, text: 'x'.repeat(1_000) };
+    let space = stored();
+    const host = (): ClientState => ({ ...defaultClientState(), spaces: { '/work/a': space } });
+    for (let i = 0; storedBytes(host()) < 786_432 - 3_000; i += 1) space = withPanelView(space, `filled-${i}`, 'view', filler);
+    const next = withBoundedPanelView(host(), '/work/a', space, 'p1', entry);
+    expect(panelViewOf(next, 'p1', 'view')).toEqual({ version: 1, kind: 'k', sites: { '': { place } } });
+  });
+
+  it('removes a stored entry rather than replace it past the limit', () => {
+    const space = withPanelView(stored(), 'p1', 'view', small);
+    const host = { ...defaultClientState(), spaces: { '/work/a': space } };
+    const huge = { version: 1, text: 'x'.repeat(786_432) };
+    expect(panelViewOf(withBoundedPanelView(host, '/work/a', space, 'p1', huge), 'p1', 'view')).toBeUndefined();
   });
 });
 

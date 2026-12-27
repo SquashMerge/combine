@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -6,17 +6,19 @@ import d2Fixture from '../../../../crates/combined/tests/fixtures/d2-pr-jira.jso
 import d2PrSchema from '../../../../crates/combined/src/core/records/schemas/pull_request.json';
 import d2IssueDetailSchema from '../../../../crates/combined/src/core/records/schemas/issue_detail.json';
 import { defaultClientState, emptySpaceState, type ClientState } from '../../src/model/clientState';
+import type { RelatedRefChange } from '../../src/panels/DataPanel';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
 import { PANELS_LOADING, PanelRequestError, parseDetailEvent, type DetailView, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
 import { App } from '../../src/shell/App';
-import { forgetViewTables } from '../../src/panels/viewTableMemory';
+import { useSpaceSelection } from '../../src/shell/useSpaceSelection';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { holdDetailActivations, MemoryPanelPort, type HeldDetail } from '../support/memoryPanelPort';
 import { MemoryTerminalPort, attachedEvent, cursor, gapEvent, startedEvent } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
@@ -196,7 +198,7 @@ describe('App selection authority', () => {
     const panels = new MemoryPanelPort();
     const mounting = mount({ state, panels });
     await waitFor(() => expect(state.loads).toContain(HOST_A));
-    await waitFor(() => expect(panels.listenerCount()).toBe(1));
+    await waitFor(() => expect(panels.listenerCount()).toBe(2));
     act(() => panels.emit({
       kind: 'selection_cleared', hostId: HOST_A, nativeSession: NATIVE, space: PATH,
       key: 'selected_issue', reason: 'no_setter',
@@ -296,9 +298,9 @@ function result(panel: string, id: string, records: JsonObject[], extra: Record<
 const ROW = { title: 'Selected issue', ref: { id: '7', backend: 'linear' } };
 const tileLayout: LayoutSnapshot = {
   space: PATH, layoutRevision: '1' as DecimalU64, readOnly: false, error: null, dropped: null,
-  root: { type: 'split', dir: 'h', ratio: 0.5,
+  tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
     a: { type: 'tile', id: 'left', panels: ['a'], active: 'a' },
-    b: { type: 'tile', id: 'right', panels: ['b'], active: 'b' } },
+    b: { type: 'tile', id: 'right', panels: ['b'], active: 'b' } }),
 };
 
 function applied(panels: MemoryPanelPort, mutation: SelectionMutation, valueJson: string | null = mutation.valueJson) {
@@ -363,7 +365,7 @@ const anotherRecord = { ...firstRecord, title: 'Alpha issue', ref: { ...firstRec
 describe('App placed GitHub followers', () => {
   afterEach(() => {
     for (const panel of ['pr-list', 'issue-list', 'pr-detail', 'checks', 'diff', 'issue-detail']) {
-      forgetViewTables(HOST_A, PATH, panel);
+      forgetPanelView(HOST_A, PATH, panel);
     }
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -437,7 +439,7 @@ describe('App placed GitHub followers', () => {
     const app = await mount({ panels, initial: saved({}) });
     const placements = [source.kind, ...followers.map(({ kind }) => kind)];
     const root = placements.map(tile).reduceRight((b, a) => ({ type: 'split', dir: 'h', ratio: 0.5, a, b }));
-    act(() => app.layout.push(HOST_A, { ...tileLayout, root }));
+    act(() => app.layout.push(HOST_A, { ...tileLayout, tabs: oneTab(root) }));
 
     const envelopeShape = shippedShape('envelope');
     const placed = placements.map((kind, index) => {
@@ -523,7 +525,7 @@ describe('App placed GitHub followers', () => {
       expect(owner.scope).toEqual({ hostId: HOST_A, nativeSession: NATIVE, space: PATH });
       expect(owner.source).toEqual({
         sourcePanel: source.kind, firstResultId: '10', rowResultId: '10',
-        rowIndex: index, targetGeneration: '7',
+        rowIndex: index, targetGeneration: '7', layoutTab: 'main',
       });
       expect(owner.mutation).toBe(mutation);
       expect(mutation).toEqual({
@@ -621,7 +623,7 @@ async function detailSource({
 
 describe('App private detail from the committed row', () => {
   afterEach(() => {
-    forgetViewTables(HOST_A, PATH, 'a');
+    forgetPanelView(HOST_A, PATH, 'a');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -637,7 +639,7 @@ describe('App private detail from the committed row', () => {
     expect(document.activeElement).toBe(row);
     const [owner] = app.activations;
     expect(owner?.source).toEqual({
-      sourcePanel: 'a', firstResultId: '10', rowResultId: '10', rowIndex: 1, targetGeneration: '1',
+      sourcePanel: 'a', firstResultId: '10', rowResultId: '10', rowIndex: 1, targetGeneration: '1', layoutTab: 'main',
     });
     expect(app.panels.selections).toHaveLength(1);
     expect(app.panels.selections[0]?.valueJson).toBe(JSON.stringify(anotherRecord.ref));
@@ -674,9 +676,9 @@ describe('App private detail from the committed row', () => {
     const kindCount = panels.kindSends.length;
     act(() => app.layout.push(HOST_A, {
       ...tileLayout, layoutRevision: '2' as DecimalU64,
-      root: { type: 'split', dir: 'h', ratio: 0.5,
+      tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
         a: { type: 'tile', id: 'left', panels: [], active: null },
-        b: { type: 'tile', id: 'right', panels: ['b', 'a'], active: 'a' } },
+        b: { type: 'tile', id: 'right', panels: ['b', 'a'], active: 'a' } }),
     }));
     await waitFor(() => expect(panels.resultSends[resultCount]).toMatchObject({ panel: 'a', resultId: '10' }));
     await act(async () => panels.resultSends[resultCount]!.resolve(result('a', '10', [ROW])));
@@ -739,9 +741,9 @@ describe('App private detail from the committed row', () => {
 
   it('uses the supplied PR detail set from a real PR list and does not switch an inactive local tab', async () => {
     measureRows();
-    const layout: LayoutSnapshot = { ...tileLayout, root: {
+    const layout: LayoutSnapshot = { ...tileLayout, tabs: oneTab({
       type: 'tile', id: 'left', panels: ['a', 'pinned'], active: 'a',
-    } };
+    }) };
     const pr = { ...firstRecord, title: 'Fix issue badges', author: 'contributor',
       checks: { state: 'success' }, review: { state: 'approved' } };
     const app = await detailSource({ kind: shippedKind('pr-list'), records: [pr], layout });
@@ -763,8 +765,18 @@ describe('App private detail from the committed row', () => {
     }));
     await finishDetail(app.activations[1]!, app.panels, prViews);
     expect(within(screen.getByTestId('detail-modal')).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Detail', 'Checks', 'Diff']);
+    // Where the user leaves the popup is kept for the next one, and in the app's own file.
+    const grip = screen.getByRole('button', { name: 'Move or resize' });
+    fireEvent.keyDown(grip, { key: 'ArrowDown', altKey: true });
+    const placed = screen.getByTestId('detail-modal').style.cssText;
+    expect(placed).toContain('left: 12px');
     fireEvent.click(screen.getByTestId('detail-close'));
     expect(document.activeElement).toBe(row);
+    const kept = app.state as MemoryClientStatePort;
+    await waitFor(() => expect(kept.popupWrites.map(({ popup }) => popup)).toEqual(['detail']));
+    fireEvent.click(row);
+    await finishDetail(app.activations[2]!, app.panels, prViews);
+    expect(screen.getByTestId('detail-modal').style.cssText).toBe(placed);
   });
 
   it.each(['pointer', 'key', 'wheel', 'blur', 'focus', 'palette', 'settings', 'draw', 'clear', 'disconnect'] as const)(
@@ -940,7 +952,8 @@ describe('App private detail from the committed row', () => {
     app.authority(null, false, [summary('a', '10'), summary('b', '20')]);
     expect(panels.selections).toHaveLength(2);
     const retried = panels.selections[1]!;
-    expect(retried).toEqual({ ...first, mutation: expect.any(String) });
+    // Without the detail's own source, it says itself where the row was.
+    expect(retried).toEqual({ ...first, mutation: expect.any(String), chosenIn: { panel: 'a', resultId: '10', row: 0 } });
     expect(retried.mutation).not.toBe(first.mutation);
     unavailable(panels, first); // The original receipt cannot settle the ordinary retry.
     applied(panels, retried);
@@ -1156,9 +1169,9 @@ describe('App private detail from the committed row', () => {
       const initial = saved({});
       initial.spaces[PATH] = { ...initial.spaces[PATH]!, focusedTile: 'left', activeTerminal: 'term-1' as TermId };
       const app = await mount({ panels, terminals: true, terminalPort, fake, initial });
-      act(() => app.layout.push(HOST_A, { ...tileLayout, root: { type: 'split', dir: 'h', ratio: 0.5,
+      act(() => app.layout.push(HOST_A, { ...tileLayout, tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
         a: { type: 'tile', id: 'left', panels: [ACTIVE_TERMINAL_TAB], active: ACTIVE_TERMINAL_TAB },
-        b: { type: 'tile', id: 'right', panels: ['a'], active: 'a' } } }));
+        b: { type: 'tile', id: 'right', panels: ['a'], active: 'a' } }) }));
       app.authority(null, true, [summary('a', '10')]);
       let stream = await waitFor(() => {
         expect(terminalPort.streams[0]?.commands('attach')).toHaveLength(1);
@@ -1541,7 +1554,7 @@ describe('complete space replacement coordination', () => {
       },
     });
     act(() => app.layout.push(HOST_A, {
-      ...tileLayout, root: { type: 'tile', id: 'left', panels: ['rec'], active: 'rec' },
+      ...tileLayout, tabs: oneTab({ type: 'tile', id: 'left', panels: ['rec'], active: 'rec' }),
     }));
     app.authority(null, true, [entry]);
     await waitFor(() => expect(screen.getByRole('separator', { name: 'Resize Name' })).toBeTruthy());
@@ -1681,7 +1694,7 @@ function d2Offer(
 
 describe('D2 placed Jira detail follows GitHub PR rows', () => {
   afterEach(() => {
-    forgetViewTables(HOST_A, PATH, 'd2-github-prs');
+    forgetPanelView(HOST_A, PATH, 'd2-github-prs');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1715,10 +1728,10 @@ describe('D2 placed Jira detail follows GitHub PR rows', () => {
       }
     }
 
-    act(() => app.layout.push(HOST_A, { ...tileLayout, root: { type: 'split', dir: 'h', ratio: 0.5,
+    act(() => app.layout.push(HOST_A, { ...tileLayout, tabs: oneTab({ type: 'split', dir: 'h', ratio: 0.5,
       a: { type: 'tile', id: 'left', panels: [prPanel], active: prPanel },
       b: { type: 'tile', id: 'right', panels: [jiraPanel], active: jiraPanel },
-    } }));
+    }) }));
     app.authority(null, true, [pr.entry, { ...populated.entry, state: 'fetching',
       plugin: { ...populated.entry.plugin, announcement: null },
     }]);
@@ -1741,7 +1754,7 @@ describe('D2 placed Jira detail follows GitHub PR rows', () => {
       expect(owner.scope).toEqual({ hostId: HOST_A, nativeSession: NATIVE, space: PATH });
       expect(owner.activation).toBe(String(index + 2));
       expect(owner.source).toEqual({
-        sourcePanel: prPanel, firstResultId: '10', rowResultId: '10', rowIndex: index, targetGeneration: '4',
+        sourcePanel: prPanel, firstResultId: '10', rowResultId: '10', rowIndex: index, targetGeneration: '4', layoutTab: 'main',
       });
       expect(owner.mutation).toEqual({
         hostId: HOST_A, nativeSession: NATIVE, space: PATH, key: 'selected_pr', reason: 'gesture',
@@ -1829,5 +1842,56 @@ describe('D2 placed Jira detail follows GitHub PR rows', () => {
     Reflect.deleteProperty(detailWithoutUpdatedAt.issue, 'updated_at');
     expect(() => d2CheckFields(d2IssueDetailSchema, detailWithoutUpdatedAt, 'jira_detail.records[0]'))
       .toThrow('jira_detail.records[0].issue.updated_at is required');
+  });
+});
+
+describe('which held values the app sent again', () => {
+  const space = { hostId: HOST_A, path: PATH };
+
+  /** The selections of one watched space, its saved value restored and accepted. */
+  function restored() {
+    const panels = new MemoryPanelPort();
+    const states = new Map([[HOST_A, saved()]]);
+    const statesRef = { current: states };
+    const { result } = renderHook(() => useSpaceSelection(panels, states, statesRef, () => {}));
+    act(() => {
+      result.current.onWatch(space);
+      result.current.onAuthority(space, NATIVE, list());
+    });
+    const mutation = panels.selections[0]!;
+    act(() => result.current.onEvent({ ...mutation, kind: 'selection_reply', outcome: 'applied', valueJson: VALUE }));
+    const resent = () => result.current.view(space, 1).resent!.has('selected_issue');
+    expect(resent()).toBe(true);
+    return { selections: result, resent };
+  }
+
+  it('not_one_cleared', () => {
+    const { selections, resent } = restored();
+    act(() => selections.current.onEvent({
+      kind: 'selection_cleared', hostId: HOST_A, nativeSession: NATIVE, space: PATH, key: 'selected_issue', reason: 'no_setter',
+    }));
+    expect(resent()).toBe(false);
+  });
+
+  it('not_one_a_related_record_committed', () => {
+    const { selections, resent } = restored();
+    let mutation = '';
+    const request = { hostId: HOST_A, space: PATH, detail: { current: () => true } } as unknown as RelatedRefChange;
+    act(() => void selections.current.related(space, request, () => ({
+      owner: {
+        enqueue: (sent: { mutation: string }) => {
+          mutation = sent.mutation;
+          return Promise.resolve('1' as DecimalU64);
+        },
+        receipt: () => {},
+      } as unknown as HeldDetail,
+      current: () => true, cancel: () => {}, watch: () => true, admit: () => true, refuse: () => {},
+    })));
+    expect(resent()).toBe(true);
+    act(() => selections.current.onEvent({
+      kind: 'selection_reply', outcome: 'applied', hostId: HOST_A, nativeSession: NATIVE, space: PATH, mutation,
+      key: 'selected_issue', valueJson: VALUE,
+    }));
+    expect(resent()).toBe(false);
   });
 });

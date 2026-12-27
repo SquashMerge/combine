@@ -30,7 +30,7 @@ The Issue detail panel fills the shared issue-detail kind (`combine@1/issue-deta
 - **Calls.** One run makes at most three calls in turn, within the run's 10 s: the pull request read, the sign-in check and the lookup. A call the run's budget cuts short is a `source_timeout` error, never empty.
 - **Record.** The issue (title, state from the status category as in the list, status name, URL, assignees, labels, priority), the description as Markdown, and the comments with their authors and times. The record has no `ext`. The Updated time is `fields.updated`, with a colon put in an offset such as `+0530`.
 - **Markdown.** The description and each comment are converted from Atlassian Document Format by a bounded converter: text is escaped, only `http` and `https` links are written, nothing is HTML, and unsupported marks and nodes keep their text. It reads at most 10,000 nodes to a depth of 32, and cuts the description at 64 KiB and each comment at 16 KiB (counted as JSON text), ending with `… (truncated)`. A cut inside a code fence or an emphasis leaves it open.
-- **Comments.** acli embeds one page of a work item's comments. The panel shows up to 100 of them, in the order acli gave, and fewer when the record's size cap needs it. **Comment coverage** says `All comments shown` when the panel shows every comment Jira holds, and otherwise the total Jira reports. Comments beyond acli's page can't be shown.
+- **Comments.** acli embeds one page of a work item's comments. The panel shows up to 100 of them, in the order acli gave, and fewer when the record's size cap needs it. **Comment coverage** says `All comments shown` when the panel shows every comment Jira holds, and otherwise the total Jira reports. Where Jira reports no total, it is blank if the whole page is shown and `More comments not counted` if not. Comments beyond acli's page can't be shown.
 
 ## Space settings
 
@@ -207,7 +207,7 @@ Any other result means the entries don't fit this host's `acli` or `gh`. Resolve
 
 ## Upgrading the starter
 
-After upgrading Combine, rerun `combine plugin setup jira`. With Jira 2.1.1, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
+After upgrading Combine, rerun `combine plugin setup jira`. With Jira 2.2.0, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
 
 ## Upgrading from 2.0.0 to 2.1.0
 

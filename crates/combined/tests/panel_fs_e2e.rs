@@ -23,7 +23,9 @@ use combined::ports::{FileStore, ScratchStore};
 use combined::rpc::{PanelHandle, ServerHandle};
 use combined::testing::{FakeBackend, FakeConfig, FakeDiagramCheck, FakeWallClock};
 use daemon_support::{wait_until, work_dir, DaemonPaths, ShortTempDir};
-use panel_support::{launch, markdown, named, scratch, START_WALL_MS, TEST_TIMING};
+use panel_support::{
+    launch, markdown, named, scratch, StallingStore, StoreOp, START_WALL_MS, TEST_TIMING,
+};
 
 /// How soon the daemon must show a change made outside it: the watcher's 1 s check with slack
 /// for a loaded host.
@@ -45,12 +47,16 @@ struct FsRig {
 
 impl FsRig {
     fn new() -> FsRig {
+        FsRig::over(Arc::new(FsFileStore::without_events()))
+    }
+
+    /// A rig whose server uses the file store `served`.
+    fn over(served: Arc<dyn FileStore>) -> FsRig {
         let dir = ShortTempDir::new();
         let work = work_dir(&dir);
         fs::create_dir_all(work.join(".git")).unwrap();
         let data = DaemonPaths::in_scratch(&dir, "p").data_dir;
         let (backend, _control) = FakeBackend::new(FakeConfig::default());
-        let served: Arc<dyn FileStore> = Arc::new(FsFileStore::without_events());
         let scratch: Arc<dyn ScratchStore> = Arc::new(FsScratchStore::new(data.join("scratch")));
         let wall = Arc::new(FakeWallClock::new(START_WALL_MS));
         let server = start(&dir, 1, &backend, &served, &scratch, &wall);
@@ -313,6 +319,50 @@ fn a_served_panel_past_a_cut_listing_shows_an_outside_edit() {
     rig.wait_for("z", "showed the outside edit", |view, source| {
         source == "outside" && view.state == PanelState::Validated
     });
+}
+
+/// A `.workspace/` that comes just as the daemon lists the panels after an earlier one went, and
+/// goes before the next check: neither check sees it, and its panel must not stay (#483).
+#[test]
+fn a_workspace_listed_between_two_checks_and_gone_again_leaves_no_panel() {
+    let store = Arc::new(StallingStore::new(Arc::new(FsFileStore::without_events())));
+    let rig = FsRig::over(store.clone());
+    rig.panels
+        .create(&rig.space, named("p", markdown("one")))
+        .unwrap();
+    rig.validated("p");
+    // Past the checks and listings the create caused.
+    let listings = || {
+        let log = store.log();
+        log.iter()
+            .filter(|op| matches!(op, StoreOp::List(_)))
+            .count()
+    };
+    let mut last = (listings(), Instant::now());
+    assert!(wait_until(BOUND * 2, || {
+        if listings() != last.0 {
+            last = (listings(), Instant::now());
+        }
+        last.1.elapsed() > Duration::from_millis(2_500)
+    }));
+
+    let held = store.stall_list(&rig.space, "panels");
+    let workspace = rig.work.join(".workspace");
+    fs::remove_dir_all(&workspace).unwrap();
+    assert!(wait_until(BOUND, || store.entered()), "never listed again");
+    // A second folder, which the held listing then finds.
+    fs::create_dir_all(rig.panel_dir("q")).unwrap();
+    fs::write(rig.panel_dir("q").join("content.md"), "two").unwrap();
+    fs::write(
+        rig.panel_dir("q").join("panel.json"),
+        r#"{"version":1,"renderer":"markdown"}"#,
+    )
+    .unwrap();
+    held.release();
+    rig.wait_for("q", "was read", |_, source| source == "two");
+    fs::remove_dir_all(&workspace).unwrap();
+
+    rig.wait_for("q", "went", |view, _| view.state == PanelState::Removed);
 }
 
 /// Waits until the daemon's panel list says `panels/` holds more entries than it read.

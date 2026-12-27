@@ -312,6 +312,11 @@ fn check_plugin_refuses_a_bad_descriptor() {
         }),
         Ok(())
     );
+    let object = |p: &mut Value| {
+        p["produces"] = json!("combine/object@1");
+        p.as_object_mut().unwrap().remove("paging");
+    };
+    assert_eq!(check(object), Ok(()));
     let panel = ManifestErrorKind::Panel;
     let cases: Vec<(Edit, String)> = vec![
         (Box::new(|p| { p["produces"] = json!("combine/row@1"); p["paging"] = Value::Null; p.as_object_mut().unwrap().remove("paging"); }),
@@ -320,6 +325,8 @@ fn check_plugin_refuses_a_bad_descriptor() {
             "panels.issue-list: combine/series@1 needs x_axis: time or category".into()),
         (Box::new(|p| { p["produces"] = json!("combine/series@1"); p["x_axis"] = json!("time"); }),
             "panels.issue-list: combine/log@1 and combine/series@1 take no paging".into()),
+        (Box::new(|p| p["produces"] = json!("combine/object@1")),
+            "panels.issue-list: combine/object@1 takes no paging".into()),
         (Box::new(|p| p["paging"]["key"] = json!("/key")),
             "panels.issue-list: paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1".into()),
         (Box::new(|p| p["columns"] = json!([{ "id": "a", "label": "A", "type": "text" }])),
@@ -330,7 +337,7 @@ fn check_plugin_refuses_a_bad_descriptor() {
         (Box::new(|p| { p["produces"] = json!("combine/row@1"); p["columns"] = json!([1]); }),
             "panels.issue-list: columns must be a list of objects with a string id, label and type".into()),
         (Box::new(|p| p["produces"] = json!("combine/nope@1")),
-            "panels.issue-list.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1".into()),
+            "panels.issue-list.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1, combine/object@1".into()),
         (Box::new(|p| p["min_minor"] = json!(1)),
             "panels.issue-list.min_minor is 1; this daemon ships minor 0 of combine/issue@1".into()),
     ];

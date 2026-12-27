@@ -4,27 +4,47 @@
 use std::collections::BTreeMap;
 
 use combine_protocol::{
-    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, ManifestParam, Panel,
-    PanelError, PanelLifetime, PanelPinned, PanelRefresh, PanelResult, PanelState, PanelSummary,
-    PanelTypeListing, Panels, ParamListing, ParamSource, ParamType, PluginAvailability,
-    PluginEntry, PluginPanel, PluginScope, RefreshKind, Renderer, RequestId, ResultAnnouncement,
-    ResultJson, ResultMark, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, SpacePlugins, StringFormat, WireMessage,
+    BasePart, ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, FileBase,
+    FileBaseResult, FollowedFile, GitOperation, ManifestParam, PageAskReason, PageHosts,
+    PageSummary, Panel, PanelError, PanelLifetime, PanelPart, PanelPinned, PanelRefresh,
+    PanelResult, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamSource,
+    ParamType, PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget,
+    RefreshKind, Renderer, RequestId, ResultAnnouncement, ResultChanges, ResultJson, ResultMark,
+    ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, Snippet, SnippetFrom,
+    SnippetResult, SpacePlugins, StringFormat, WireMessage, MAX_FRAME_LEN,
 };
 
+use super::snippet_source::{snippet_answer, SnippetAnswer};
+use crate::core::event_projection::parse_topics_param;
+use crate::core::page_trust::PageAsk;
+use crate::core::panel_file::{frame_len, panel_reply_len};
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
 use crate::core::params::ParamLevel;
 use crate::core::plugin_listing::{
     ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
 };
-use crate::core::plugins::{events_param_schema, EVENTS_REFERENCE};
+use crate::core::plugins::{
+    chosen_worktree, events_param_schema, is_events_reference, CHANGES_REFERENCE, EVENTS_REFERENCE,
+};
 use crate::core::records_panel::{records_parts, run_result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
 use crate::core::streams::StreamResult;
+use crate::core::web_pages::{WebPageStatus, WebPages};
+use crate::model::ParamSchema;
 use crate::model::{
-    Lifetime, PanelBody, ParamFormat, ParamKind, ParamProperty, RefreshPolicy, Scope, SpaceId,
+    cut_json, FollowedPath, HostSettings, Lifetime, Operation, PanelBody, ParamFormat, ParamKind,
+    ParamProperty, Permalink, RefreshPolicy, Scope, SpaceId,
+};
+use crate::ports::{
+    BaseVersion, CliError, CliErrorCode, CliValue, CommitFile, FileBase as FoundBase,
 };
 
+/// The most lines a snippet shows, and the most characters of each.
+const SNIPPET_LINES_MAX: usize = 50;
+const SNIPPET_LINE_CHARS_MAX: usize = 500;
+
+/// Why the `from` of a `get_panel` or a `get_file_base` is refused.
+pub const PART_REFUSED: &str = "the part doesn't start at a character";
 /// The `error` of a `panels` message for a space whose panels aren't read yet.
 pub const PANELS_LOADING: &str = "the space's panels are loading";
 /// The `reason` of a panel left out of a `panels` message so it fits one frame.
@@ -47,8 +67,33 @@ pub const SKIPPED_TRIMMED: &str =
 /// state, error and `plugin` from `announcement`, the scheduler's view of it: while the scheduler
 /// doesn't know the panel yet it is `validating`, with only its reference.
 pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>) -> PanelSummary {
+    summary(view, announcement, None, None)
+}
+
+fn summary(
+    view: &PanelView,
+    announcement: Option<&PanelAnnouncement>,
+    settings: Option<&HostSettings>,
+    page: Option<&WebPageStatus>,
+) -> PanelSummary {
+    let mut summary = summary_of(view, announcement, settings, page);
+    if let Some(plugin) = &mut summary.plugin {
+        plugin.worktree = shown_worktree(&view.file.body, announcement).map(Box::new);
+        plugin.topics = shown_topics(&view.file.body).map(Box::new);
+    }
+    summary
+}
+
+fn summary_of(
+    view: &PanelView,
+    announcement: Option<&PanelAnnouncement>,
+    settings: Option<&HostSettings>,
+    page: Option<&WebPageStatus>,
+) -> PanelSummary {
     let (state, error, plugin) = match &view.file.body {
-        PanelBody::Static(_) => (view.state, failed_error(view), None),
+        PanelBody::Static(_) | PanelBody::File(_) | PanelBody::Web(_) => {
+            (view.state, failed_error(view), None)
+        }
         PanelBody::Plugin(file) => match announcement {
             Some(announced) => (
                 announced.state,
@@ -59,7 +104,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                     column: None,
                     snippet: None,
                 }),
-                Some(plugin_panel(announced)),
+                Some(plugin_panel(announced, settings)),
             ),
             None => (
                 PanelState::Validating,
@@ -72,6 +117,9 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                     announcement: None,
                     selection_empty: false,
                     failed_generation: None,
+                    source_approval: None,
+                    worktree: None,
+                    topics: None,
                 }),
             ),
         },
@@ -89,10 +137,67 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
             Lifetime::Scratch => PanelLifetime::Scratch,
         },
         plugin,
+        file: match &view.file.body {
+            PanelBody::File(path) => Some(Box::new(FollowedFile {
+                path: path.as_str().to_owned(),
+                problem: view
+                    .followed_problem
+                    .as_ref()
+                    .map(|problem| problem.message.clone()),
+            })),
+            PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_) => None,
+        },
+        page: match &view.file.body {
+            PanelBody::Web(hosts) => Some(Box::new(page_summary(hosts, page))),
+            PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::File(_) => None,
+        },
     }
 }
 
-fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
+/// What a client is told of a page with these sites; `None` before the daemon looked at it.
+fn page_summary(hosts: &PageHosts, status: Option<&WebPageStatus>) -> PageSummary {
+    let Some(status) = status else {
+        return PageSummary {
+            version: None,
+            hosts: hosts.to_list(),
+            files: 0,
+            bytes: 0,
+            made_here: false,
+            ask: None,
+            new_hosts: Vec::new(),
+            changed: Vec::new(),
+            changed_more: 0,
+            problem: None,
+            key: None,
+        };
+    };
+    let (ask, new_hosts) = match &status.ask {
+        None => (None, Vec::new()),
+        Some(PageAsk::Found) => (Some(PageAskReason::Found), Vec::new()),
+        Some(PageAsk::Elsewhere) => (Some(PageAskReason::Elsewhere), Vec::new()),
+        Some(PageAsk::Changed) => (Some(PageAskReason::Changed), Vec::new()),
+        Some(PageAsk::Sites(sites)) => (Some(PageAskReason::Sites), sites.clone()),
+        Some(PageAsk::Revoked) => (Some(PageAskReason::Revoked), Vec::new()),
+        Some(PageAsk::NoIdentity) => (Some(PageAskReason::NoIdentity), Vec::new()),
+    };
+    PageSummary {
+        version: status.version.clone(),
+        hosts: status.hosts.to_list(),
+        files: status.files as u64,
+        bytes: status.size,
+        made_here: status.made_here,
+        ask,
+        new_hosts,
+        changed: status.changed.clone(),
+        changed_more: status.changed_more as u64,
+        problem: status.problem.clone(),
+        key: status.key.clone(),
+    }
+}
+
+/// `source_approval` names the plugin of a `failed` panel while `settings` leave one of its
+/// declared sources unapproved.
+fn plugin_panel(announced: &PanelAnnouncement, settings: Option<&HostSettings>) -> PluginPanel {
     PluginPanel {
         reference: announced.reference.clone(),
         kind: announced.kind.clone(),
@@ -111,11 +216,45 @@ fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
         announcement: announced.result.as_ref().map(result_announcement),
         selection_empty: announced.selection_empty,
         failed_generation: announced.failed_generation,
+        source_approval: settings
+            .filter(|_| announced.state == PanelState::Failed)
+            .and_then(|settings| announced.sources.as_ref()?.to_review(settings))
+            .map(Box::new),
+        worktree: None,
+        topics: None,
+    }
+}
+
+/// What an Events panel's `topics` are, when they can be used.
+fn shown_topics(body: &PanelBody) -> Option<String> {
+    let PanelBody::Plugin(file) = body else {
+        return None;
+    };
+    let topics = file.params.get("topics")?.as_str()?;
+    (is_events_reference(&file.reference) && parse_topics_param(topics).is_ok())
+        .then(|| topics.to_owned())
+}
+
+/// The worktree a local changes panel was made to show: the path git lists once it was read, and
+/// before that the name `panel.json` gives. `None` for the one the space's folder is in.
+fn shown_worktree(body: &PanelBody, announced: Option<&PanelAnnouncement>) -> Option<String> {
+    let PanelBody::Plugin(file) = body else {
+        return None;
+    };
+    let name = chosen_worktree(file)?;
+    let known = announced.and_then(|announced| announced.worktree.as_ref());
+    match known.filter(|(known, _)| *known == name) {
+        Some((_, listed)) => listed.clone(),
+        None => Some(name),
     }
 }
 
 impl PanelAnnouncement {
-    pub(crate) fn detail_view(&self, title: &str) -> combine_protocol::DetailModalView {
+    pub(crate) fn detail_view(
+        &self,
+        title: &str,
+        settings: Option<&HostSettings>,
+    ) -> combine_protocol::DetailModalView {
         use crate::core::panel_file::clip_text;
         combine_protocol::DetailModalView {
             panel: self.panel.clone(),
@@ -128,7 +267,7 @@ impl PanelAnnouncement {
                 column: None,
                 snippet: None,
             }),
-            plugin: plugin_panel(self),
+            plugin: plugin_panel(self, settings),
         }
     }
 }
@@ -154,7 +293,31 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
             ResultMark::Current
         },
         fresh_publication: result.fresh_publication,
+        changes: result.changes.as_deref().map(|changes| {
+            Box::new(ResultChanges {
+                base: changes.head.base_name.clone(),
+                commit: changes.head.base_commit.clone(),
+                branch: changes.head.branch.clone(),
+                doing: changes.head.doing.map(|doing| match doing {
+                    Operation::Merge => GitOperation::Merge,
+                    Operation::Rebase => GitOperation::Rebase,
+                    Operation::CherryPick => GitOperation::CherryPick,
+                    Operation::Revert => GitOperation::Revert,
+                }),
+                conflicts: changes.head.conflicts,
+                new_files_left_out: changes.new_files_left_out,
+                prefix: changes.head.prefix.clone(),
+                worktree: changes.head.worktree.clone(),
+            })
+        }),
         later_pages: result.later_pages.clone(),
+        subject: result.subject.as_ref().map(|subject| {
+            Box::new(combine_protocol::Subject {
+                id: subject.id.clone(),
+                label: subject.label.clone(),
+                worktree: subject.worktree.clone(),
+            })
+        }),
     }
 }
 
@@ -180,6 +343,20 @@ pub fn panels_message(
     list: PanelList,
     announcements: &BTreeMap<String, PanelAnnouncement>,
 ) -> Panels {
+    let pages = WebPages::default();
+    panels_message_with_settings(request, space, list, announcements, None, &pages)
+}
+
+/// [`panels_message`] with `source_approval` filled from `settings`, the host's as the loaders
+/// run with them, and what `pages` knows of the web panels.
+pub fn panels_message_with_settings(
+    request: Option<RequestId>,
+    space: &SpaceId,
+    list: PanelList,
+    announcements: &BTreeMap<String, PanelAnnouncement>,
+    settings: Option<&HostSettings>,
+    pages: &WebPages,
+) -> Panels {
     let mut views: Vec<&PanelView> = list
         .panels
         .iter()
@@ -188,7 +365,10 @@ pub fn panels_message(
     views.sort_by(|a, b| a.id.cmp(&b.id));
     let panels: Vec<PanelSummary> = views
         .into_iter()
-        .map(|view| panel_summary(view, announcements.get(&view.id)))
+        .map(|view| {
+            let page = pages.status(space, &view.id);
+            summary(view, announcements.get(&view.id), settings, page)
+        })
         .collect();
     let mut closed_views: Vec<&PanelView> = list.closed.iter().collect();
     closed_views.sort_by(|a, b| a.id.cmp(&b.id));
@@ -289,7 +469,7 @@ pub fn panels_loading(request: Option<RequestId>, space: &SpaceId) -> Panels {
 /// The `panel` reply for `view` with its `source`; `error` is set only while the panel is `failed`.
 /// A validated records panel's reply carries the descriptor and raw result of its records file
 /// instead, and its `source` is empty. A plugin panel has no reply: a request for one is answered
-/// as for an ID the space doesn't have.
+/// as for an ID the space doesn't have. A file panel's is [`panel_part`].
 pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option<Panel> {
     let renderer = view.file.body.renderer()?;
     let (source, descriptor, result) = match renderer {
@@ -301,6 +481,8 @@ pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option
                 None => ("", None, None),
             }
         }
+        // A page's files go only through `read_page_file`, once it may load.
+        Renderer::Web => ("", None, None),
         Renderer::Mermaid | Renderer::Markdown => (source, None, None),
     };
     Some(Panel {
@@ -314,7 +496,210 @@ pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option
         error: failed_error(view),
         descriptor,
         result,
+        next: None,
     })
+}
+
+/// The `panel` reply for a file panel: the part of its text, `source`, that `from` asks for, cut
+/// at a character so the reply fits one frame. `next` is where the part after it starts. When
+/// `from` is of another revision, the first part of the current one. Nothing is kept between
+/// parts. The refusal says why `from` is no place in the text.
+pub fn panel_part(
+    request: RequestId,
+    view: &PanelView,
+    source: &str,
+    from: Option<PanelPart>,
+) -> Result<Panel, &'static str> {
+    let start = from
+        .filter(|from| from.revision == view.revision)
+        .map_or(0, |from| from.offset as usize);
+    let rest = source.get(start..).ok_or(PART_REFUSED)?;
+    // Room for the worst error a reply can have. A reply with text has none, which is more than
+    // `next` takes.
+    let envelope = panel_reply_len(&view.space, &view.id, Renderer::Markdown, "");
+    let part = cut_json(rest, (MAX_FRAME_LEN as usize).saturating_sub(envelope));
+    let end = start + part.len();
+    Ok(Panel {
+        request,
+        space: view.space.0.clone(),
+        id: view.id.clone(),
+        revision: view.revision,
+        renderer: Renderer::Markdown,
+        source: part,
+        state: view.state,
+        error: failed_error(view),
+        descriptor: None,
+        result: None,
+        next: u32::try_from(end).ok().filter(|_| end < source.len()),
+    })
+}
+
+/// The `file_base` reply for what git found: of a text the part that `from` asks for, cut at a
+/// character so the reply fits one frame. When `from` is of another blob, the first part of this
+/// one. Nothing is kept between parts. The refusal says why `from` is no place in the text.
+pub fn file_base_reply(
+    request: RequestId,
+    path: &FollowedPath,
+    found: FoundBase,
+    from: Option<&BasePart>,
+) -> Result<FileBase, &'static str> {
+    let mut reply = FileBase {
+        request,
+        path: path.as_str().to_owned(),
+        base: None,
+        commit: found.base_commit,
+        result: FileBaseResult::Same,
+    };
+    reply.result = match found.version {
+        BaseVersion::Same => FileBaseResult::Same,
+        BaseVersion::Absent => FileBaseResult::Absent,
+        BaseVersion::Refused(problem) => FileBaseResult::Problem {
+            code: problem.code().to_owned(),
+            message: problem.message(&found.base_name),
+        },
+        BaseVersion::Text { blob, text } => {
+            let start = from
+                .filter(|from| from.blob == blob)
+                .map_or(0, |from| from.offset as usize);
+            let rest = text.get(start..).ok_or(PART_REFUSED)?;
+            let empty = DaemonMessage::FileBase(FileBase {
+                base: Some(found.base_name.clone()),
+                result: FileBaseResult::Text {
+                    blob: blob.clone(),
+                    part: String::new(),
+                    next: Some(u32::MAX),
+                },
+                ..reply.clone()
+            });
+            let envelope = frame_len(&empty);
+            let part = cut_json(rest, (MAX_FRAME_LEN as usize).saturating_sub(envelope));
+            let end = start + part.len();
+            FileBaseResult::Text {
+                blob,
+                part,
+                next: u32::try_from(end).ok().filter(|_| end < text.len()),
+            }
+        }
+    };
+    reply.base = Some(found.base_name);
+    Ok(reply)
+}
+
+/// The `snippet` reply for what the repository has at the link's commit and path.
+pub fn snippet_reply(request: RequestId, link: &Permalink, found: CommitFile) -> Snippet {
+    let result = match found {
+        CommitFile::Text(text) => snippet_lines(link, SnippetFrom::Project, &text),
+        CommitFile::NoCommit => snippet_problem("not_in_project", NOT_IN_PROJECT),
+        CommitFile::NoFile => {
+            snippet_problem("no_file", "The project has this commit, but no file there.")
+        }
+        CommitFile::Outside => {
+            snippet_problem("outside", "That file is outside this project's folder.")
+        }
+        CommitFile::NotText => snippet_problem("not_text", NOT_TEXT),
+        CommitFile::TooLarge => snippet_problem("too_large", "This file is too large to show."),
+    };
+    Snippet { request, result }
+}
+
+/// The reply about a commit the project doesn't have while nothing can ask GitHub for it: the
+/// app leaves such a link as it is.
+pub fn snippet_unsourced(request: RequestId) -> Snippet {
+    let result = snippet_problem("no_source", NOT_IN_PROJECT);
+    Snippet { request, result }
+}
+
+/// The reply while the user has yet to approve the file source of the plugin `target`.
+pub fn snippet_unapproved(request: RequestId, target: PluginTarget) -> Snippet {
+    let result = SnippetResult::Problem {
+        code: "not_approved".to_owned(),
+        message: "To show these lines, approve GitHub's file source.".to_owned(),
+        target: Some(target),
+    };
+    Snippet { request, result }
+}
+
+/// The reply for what GitHub's file source answered.
+pub fn github_snippet(request: RequestId, link: &Permalink, value: &CliValue) -> Snippet {
+    let result = match snippet_answer(value) {
+        None => snippet_problem("github_failed", GITHUB_FAILED),
+        Some(SnippetAnswer::Missing) => {
+            snippet_problem("no_object", "GitHub has no such commit or file there.")
+        }
+        Some(SnippetAnswer::NotText) => snippet_problem("not_text", NOT_TEXT),
+        Some(SnippetAnswer::Text {
+            text,
+            truncated: false,
+        }) => snippet_lines(link, SnippetFrom::Github, &text),
+        Some(SnippetAnswer::Text { text, .. }) => {
+            // The last line of a cut text may be cut too.
+            let whole = &text[..text.rfind('\n').map_or(0, |at| at + 1)];
+            if whole.lines().count() < link.last as usize {
+                snippet_problem("truncated", "GitHub gives only the start of this file.")
+            } else {
+                snippet_lines(link, SnippetFrom::Github, whole)
+            }
+        }
+    };
+    Snippet { request, result }
+}
+
+/// The reply for a call of GitHub's file source that gave nothing.
+pub fn github_failure(request: RequestId, error: &CliError) -> Snippet {
+    // `gh` exits with 4 when it has no login to use.
+    let result = match (error.code, error.status) {
+        (_, Some(4)) => snippet_problem("signed_out", "gh isn't signed in on this host."),
+        (CliErrorCode::SourceTimeout, _) => {
+            snippet_problem("github_timeout", "GitHub took too long.")
+        }
+        (CliErrorCode::RateLimited, _) => snippet_problem("rate_limited", "Asking again later."),
+        _ => snippet_problem("github_failed", GITHUB_FAILED),
+    };
+    Snippet { request, result }
+}
+
+const NOT_IN_PROJECT: &str = "This commit isn't in this project.";
+const NOT_TEXT: &str = "This isn't a text file.";
+const GITHUB_FAILED: &str = "GitHub didn't give this file. It may not exist, this login may not see it, or GitHub is out of reach.";
+
+fn snippet_problem(code: &str, message: &str) -> SnippetResult {
+    SnippetResult::Problem {
+        code: code.to_owned(),
+        message: message.to_owned(),
+        target: None,
+    }
+}
+
+/// The lines of `text` that `link` names, within the limits.
+fn snippet_lines(link: &Permalink, from: SnippetFrom, text: &str) -> SnippetResult {
+    let asked = (link.last - link.first) as usize + 1;
+    let lines: Vec<String> = text
+        .lines()
+        .skip(link.first as usize - 1)
+        .take(asked.min(SNIPPET_LINES_MAX))
+        .map(clipped)
+        .collect();
+    let total = text.lines().count();
+    if lines.is_empty() {
+        let plural = if total == 1 { "" } else { "s" };
+        return snippet_problem(
+            "past_end",
+            &format!("The file has only {total} line{plural}."),
+        );
+    }
+    SnippetResult::Lines {
+        first: link.first,
+        last: link.last.min(u32::try_from(total).unwrap_or(u32::MAX)),
+        from,
+        lines,
+    }
+}
+
+fn clipped(line: &str) -> String {
+    match line.char_indices().nth(SNIPPET_LINE_CHARS_MAX) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_owned(),
+    }
 }
 
 /// The `panel_result` for the panel's last good result: its text exactly as the loader returned it,
@@ -389,6 +774,8 @@ pub fn panel_error_code(error: &PanelApiError) -> ErrorCode {
         PanelApiError::NotReopened { .. } => ErrorCode::InvalidRequest,
         PanelApiError::SpaceLoading
         | PanelApiError::SelectionLoading
+        | PanelApiError::LayoutLoading
+        | PanelApiError::LayoutUnusable { .. }
         | PanelApiError::Removed { .. }
         | PanelApiError::ReadOnly
         | PanelApiError::InvalidId { .. }
@@ -551,6 +938,7 @@ fn type_listing(listed: &ListedType) -> PanelTypeListing {
         panel_type: listed.panel_type.clone(),
         title: listed.title.clone(),
         produces: listed.produces.clone(),
+        fills: listed.fills.clone(),
         params: listed
             .params
             .properties
@@ -568,7 +956,21 @@ pub fn events_type_listing() -> PanelTypeListing {
         panel_type: "events".to_owned(),
         title: "Events".to_owned(),
         produces: "combine/log@1".to_owned(),
+        fills: None,
         params: events_param_schema(),
+    })
+}
+
+/// The local changes panel as the app's picker lists it;
+/// `app/web/test/fixtures/changes-panel-type.json` pins the app's copy to this one.
+pub fn changes_type_listing() -> PanelTypeListing {
+    type_listing(&ListedType {
+        reference: CHANGES_REFERENCE.to_owned(),
+        panel_type: "changes".to_owned(),
+        title: "Local changes".to_owned(),
+        produces: "combine/diff@1".to_owned(),
+        fills: None,
+        params: ParamSchema::default(),
     })
 }
 

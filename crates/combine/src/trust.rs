@@ -1,5 +1,6 @@
-//! `combine trust list|approve`: shows the plugin panels waiting for approval and records the
-//! user's approval of an execution manifest in trust.json. The user approves in their own
+//! `combine trust list|approve|revoke`: shows the plugin panels waiting for approval and records
+//! the user's approval of an execution manifest in trust.json, and shows the saved approvals
+//! of web pages and takes one back. A page is approved in the app only. The user approves in their own
 //! terminal, after seeing the manifest the daemon hashed. The daemon is asked over its MCP
 //! channel, one space at a time; only this module writes the approval.
 
@@ -19,7 +20,8 @@ use crate::daemon_tools::{self, Channel, ToolReply, ToolsError};
 use crate::execution_manifest::{self, Manifest};
 use crate::host_files;
 use crate::trust_file::{
-    parse_trust_file, ManifestApproval, Origin, TrustFile, TRUST_MAX_BYTES, TRUST_PATH_MAX_BYTES,
+    parse_trust_file, ManifestApproval, Origin, PageGrant, PageRecord, TrustFile, TRUST_MAX_BYTES,
+    TRUST_PATH_MAX_BYTES,
 };
 
 const TRUST_FILE: &str = "trust.json";
@@ -33,6 +35,8 @@ const LOADING_TRIES: u32 = 50;
 pub enum TrustAction {
     List,
     Approve(String),
+    /// Takes back the approval of the web page in this panel.
+    Revoke(String),
 }
 
 /// Whether `text` is a manifest hash: 64 lowercase hex digits.
@@ -445,8 +449,116 @@ fn trust_problem(path: &Path, kind: &str, detail: &str) -> Stop {
     ))
 }
 
+/// The approvals of web pages trust.json holds, in `project` when one is named.
+fn approved_pages(trust_dir: &Path, project: Option<&str>) -> Step<Vec<PageRecord>> {
+    let path = trust_dir.join(TRUST_FILE);
+    let bytes = host_files::read_bytes(&path, TRUST_MAX_BYTES)
+        .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?;
+    let Some(bytes) = bytes else {
+        return Ok(Vec::new());
+    };
+    let file =
+        parse_trust_file(&bytes).map_err(|e| trust_problem(&path, e.kind.as_str(), &e.detail))?;
+    let mut pages: Vec<PageRecord> = file
+        .pages()
+        .iter()
+        .filter(|page| page.grant != PageGrant::Revoked)
+        .filter(|page| project.is_none_or(|project| project == page.space))
+        .cloned()
+        .collect();
+    pages.sort_by(|a, b| (&a.space, &a.panel).cmp(&(&b.space, &b.panel)));
+    Ok(pages)
+}
+
+fn page_block(page: &PageRecord) -> Vec<String> {
+    let grant = match (page.grant, page.origin) {
+        (PageGrant::Version, _) => "for one version, given by you",
+        (_, Origin::Agent) => "for a page made here by an agent, with its later changes",
+        (_, Origin::User) => "given by you, with its later changes",
+    };
+    let sites = match page.hosts.to_list() {
+        sites if sites.is_empty() => "none".to_owned(),
+        sites if sites == ["*"] => "every site".to_owned(),
+        sites => sites.join(", "),
+    };
+    vec![
+        format!(
+            "{}: saved approval of a web page, {grant}",
+            quote_word(&page.panel)
+        ),
+        format!("  space: {}", quote_word(&page.space)),
+        format!("  sites: {sites}"),
+    ]
+}
+
+/// The saved approvals of web pages, after what `list` showed of the plugin panels. They come from
+/// trust.json, so they show with no daemon running too, and say nothing of the pages as they are
+/// now.
+fn list_pages(session: &mut Session) -> Step<()> {
+    for page in approved_pages(session.trust_dir, session.project.as_deref())? {
+        session.say("");
+        for line in page_block(&page) {
+            session.say(&line);
+        }
+    }
+    Ok(())
+}
+
+/// Takes the approval of a web page back. A running daemon sees the file change and tells the
+/// apps.
+fn revoke(session: &mut Session, panel: &str) -> Step<()> {
+    let pages: Vec<PageRecord> = approved_pages(session.trust_dir, session.project.as_deref())?
+        .into_iter()
+        .filter(|page| page.panel == panel)
+        .collect();
+    let page = match pages.as_slice() {
+        [page] => page,
+        [] => {
+            return refused(format!(
+                "no approved web page has the panel ID {}",
+                quote_word(panel)
+            ))
+        }
+        many => {
+            let spaces: Vec<String> = many.iter().map(|page| quote_word(&page.space)).collect();
+            return refused(format!(
+                "{} has a web page in {}: name one with --project",
+                quote_word(panel),
+                spaces.join(", ")
+            ));
+        }
+    };
+    let shown = format!("{} in {}", quote_word(panel), quote_word(&page.space));
+    let revoked = change_trust(session.trust_dir, "revoke", |file| {
+        match file.page(&page.space, panel) {
+            Some(now) => file.with_page(PageRecord {
+                grant: PageGrant::Revoked,
+                ..now.clone()
+            }),
+            None => file.clone(),
+        }
+    })?;
+    session.say(&if revoked {
+        format!(
+            "revoked the web page {shown} in trust.json; a running daemon closes it once it sees the change"
+        )
+    } else {
+        format!("the web page {shown} isn't approved any more")
+    });
+    Ok(())
+}
+
 /// Records the approval under the trust lock. `Ok(false)` means the hash was already approved.
 fn record(trust_dir: &Path, approval: ManifestApproval) -> Step<bool> {
+    change_trust(trust_dir, "approve", |file| file.with_approval(approval))
+}
+
+/// Changes trust.json under its lock. `Ok(false)` means there was nothing to change.
+fn change_trust(
+    trust_dir: &Path,
+    action: &str,
+    change: impl FnOnce(&TrustFile) -> TrustFile,
+) -> Step<bool> {
     let path = trust_dir.join(TRUST_FILE);
     let write_error = |e: io::Error| Stop::Failed(format!("cannot write {}: {e}", path.display()));
     fs::DirBuilder::new()
@@ -463,7 +575,7 @@ fn record(trust_dir: &Path, approval: ManifestApproval) -> Step<bool> {
             parse_trust_file(bytes).map_err(|e| trust_problem(&path, e.kind.as_str(), &e.detail))?
         }
     };
-    let next = current.with_approval(approval);
+    let next = change(&current);
     let encoded = next.encode();
     if encoded == current.encode() && first.is_some() {
         return Ok(false);
@@ -478,7 +590,7 @@ fn record(trust_dir: &Path, approval: ManifestApproval) -> Step<bool> {
     let staged = host_files::stage_0600(&path, encoded.as_bytes()).map_err(write_error)?;
     let now = host_files::read_bytes(&path, TRUST_MAX_BYTES).map_err(read_error)?;
     if now != first {
-        return refused("trust.json changed; run approve again");
+        return refused(format!("trust.json changed; run {action} again"));
     }
     staged.commit().map_err(write_error)?;
     drop(lock);
@@ -553,7 +665,14 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let result = project_space_opt(project).and_then(|project| {
+    // A project whose folder is gone can still have a page to revoke.
+    let named = match (project, action) {
+        (Some(path), TrustAction::Revoke(_)) if !path.exists() => {
+            Ok(Some(path.to_string_lossy().into_owned()))
+        }
+        _ => project_space_opt(project),
+    };
+    let result = named.and_then(|project| {
         let mut session = Session {
             socket,
             trust_dir,
@@ -561,7 +680,11 @@ pub fn run(
             out,
         };
         match action {
-            TrustAction::List => list(&mut session),
+            TrustAction::List => {
+                let panels = list(&mut session);
+                list_pages(&mut session).and(panels)
+            }
+            TrustAction::Revoke(panel) => revoke(&mut session, panel),
             TrustAction::Approve(hash) => approve(&mut session, confirm, hash),
         }
     });

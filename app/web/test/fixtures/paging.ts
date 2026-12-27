@@ -55,20 +55,24 @@ export function pagedAnnouncement(resultId: string, laterPages: string[] = []): 
   };
 }
 
-export function pagedSummary(resultId: string, laterPages: string[] = []): PanelSummary {
+export function pagedSummary(
+  resultId: string, laterPages: string[] = [], changes: Partial<ResultAnnouncement> = {},
+): PanelSummary {
   return {
     id: PANEL, title: null, renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null,
     createdBy: null, lifetime: 'persistent',
     plugin: {
       reference: 'gh@1/issues', kind: { id: 'gh/issues', hash: KIND_HASH },
       refresh: { policy: 'manual', intervalSecs: null }, manifestHash: 'm',
-      announcement: pagedAnnouncement(resultId, laterPages),
+      announcement: { ...pagedAnnouncement(resultId, laterPages), ...changes },
     },
   };
 }
 
-export function pagedEntry(resultId: string, laterPages: string[] = []): PanelEntry {
-  return { kind: 'listed', summary: pagedSummary(resultId, laterPages) };
+export function pagedEntry(
+  resultId: string, laterPages: string[] = [], changes: Partial<ResultAnnouncement> = {},
+): PanelEntry {
+  return { kind: 'listed', summary: pagedSummary(resultId, laterPages, changes) };
 }
 
 export interface Driven {

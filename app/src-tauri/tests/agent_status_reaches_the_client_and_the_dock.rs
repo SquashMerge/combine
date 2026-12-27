@@ -99,6 +99,7 @@ fn blocked() -> AgentStatus {
     status.kind = Some(DaemonKind::Permission);
     status.progress = Some(40);
     status.msg = Some("Allow Bash?".to_string());
+    status.app = Some("claude-code".to_string());
     status
 }
 
@@ -151,6 +152,7 @@ fn a_scripted_agent_reaches_the_client_snapshot_and_the_dock_count() {
             kind: Some(AgentKind::Permission),
             progress: Some(40),
             msg: Some("Allow Bash?".to_string()),
+            app: Some("claude-code".to_string()),
             turn: DecimalU64(0),
         }
     );

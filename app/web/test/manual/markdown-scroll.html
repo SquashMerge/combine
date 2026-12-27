@@ -1,0 +1,14 @@
+<!doctype html>
+<!--
+  Checks in a real browser what jsdom can't: where a Markdown panel's reader is left. Run
+  `npx vite --port <port>` in app/web and open /test/manual/markdown-scroll.html; the results are
+  JSON in #result. No build includes this page.
+-->
+<html lang="en">
+  <head><meta charset="UTF-8" /><title>Markdown reading position</title></head>
+  <body>
+    <div class="tile-body" id="tile" style="height: 300px; width: 460px; background: var(--surface)"></div>
+    <pre id="result" style="font-size: 11px; line-height: 14px">running</pre>
+    <script type="module" src="./markdown-scroll.tsx"></script>
+  </body>
+</html>

@@ -16,7 +16,14 @@ use combined::testing::ShortTempDir;
 use serde_json::{json, Value};
 
 const DETAIL_SOURCE: &str = "github-issue-detail";
-const PR_SOURCES: [&str; 3] = ["github-pr-checks", "github-pr-detail", "github-pr-diff"];
+const PR_SOURCES: [&str; 6] = [
+    "github-branch-pr",
+    "github-file",
+    "github-pr-checks",
+    "github-pr-detail",
+    "github-pr-diff",
+    "github-pr-review",
+];
 const OLD_README: &str = include_str!("../../combined/tests/fixtures/github-g1/README.md");
 const README: &str = include_str!("../../../plugins/github/README.md");
 
@@ -57,7 +64,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("2.2.1").unwrap(),
+        release: Release::parse("2.4.0").unwrap(),
         hash: plugin_hash(&refs),
         at_ms: 1,
     };
@@ -65,10 +72,12 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         .unwrap_or_else(|refusal| panic!("{}", refusal.reason(&install)));
     assert_eq!(stored.files, files);
     assert_eq!(stored.manifest.name, "github");
-    assert_eq!(stored.manifest.release, Release::parse("2.2.1").unwrap());
+    assert_eq!(stored.manifest.release, Release::parse("2.4.0").unwrap());
     assert_eq!(
         stored.manifest.capabilities,
         [
+            PR_SOURCES[0],
+            PR_SOURCES[1],
             DETAIL_SOURCE,
             "github-issues",
             "github-issues-assigned",
@@ -76,9 +85,10 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
             "github-issues-repo",
             "github-issues-unassigned",
             "github-issues-unassigned-repo",
-            PR_SOURCES[0],
-            PR_SOURCES[1],
             PR_SOURCES[2],
+            PR_SOURCES[3],
+            PR_SOURCES[4],
+            PR_SOURCES[5],
             "github-prs",
             "github-prs-assigned",
             "github-prs-assigned-repo",
@@ -94,6 +104,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         types,
         [
             "action-runs",
+            "branch-review",
             "checks",
             "diff",
             "issue-detail",
@@ -164,7 +175,7 @@ fn owner_confirmation_approves_only_the_new_github_cli_definition() {
     merged["approvals"] = json!(before);
     let bytes = serde_json::to_vec_pretty(&merged).unwrap();
     let current = settings::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
-    assert_eq!(current.entries().len(), 18);
+    assert_eq!(current.entries().len(), 21);
     for entry in old.entries() {
         assert_eq!(current.entry(&entry.label), Some(entry));
         assert_eq!(current.state(entry), EntryState::Approved);

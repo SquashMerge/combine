@@ -10,8 +10,8 @@ use combined::core::{
     Layouts, MutateError, LAYOUT_MAX_BYTES,
 };
 use combined::model::{
-    ContentHash, LayoutRevision, Millis, PanelId, SpaceId, SpaceLayout, Split, SplitDir, SplitNode,
-    Tile, TileId,
+    ContentHash, LayoutRevision, LayoutTab, LayoutTabId, Millis, PanelId, SpaceId, SpaceLayout,
+    Split, SplitDir, SplitNode, Tile, TileId,
 };
 use serde_json::Map;
 use sha2::{Digest, Sha256};
@@ -51,12 +51,29 @@ pub fn split(ratio: f64, a: SplitNode, b: SplitNode) -> SplitNode {
     })
 }
 
+/// A layout of one unnamed tab `main`.
 pub fn layout(root: SplitNode) -> SpaceLayout {
+    tabbed(vec![tab("main", root)])
+}
+
+pub fn tabbed(tabs: Vec<LayoutTab>) -> SpaceLayout {
     SpaceLayout {
-        version: 1,
+        tabs,
+        extra: Map::new(),
+    }
+}
+
+pub fn tab(id: &str, root: SplitNode) -> LayoutTab {
+    LayoutTab {
+        id: tab_id(id),
+        name: None,
         root,
         extra: Map::new(),
     }
+}
+
+pub fn tab_id(id: &str) -> LayoutTabId {
+    LayoutTabId::new(id).unwrap()
 }
 
 pub fn bytes_of(layout: &SpaceLayout) -> Vec<u8> {

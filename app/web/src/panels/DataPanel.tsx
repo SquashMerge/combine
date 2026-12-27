@@ -1,24 +1,50 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent,
+  useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore,
+} from 'react';
 import type { DetailPanelPort, OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
   type DetailSource, type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type PanelSummary,
-  type RelatedDetailSource, type ResultAnnouncement, PanelRequestError,
+  type RelatedDetailSource, type ResultAnnouncement, type SettingsListing, type SpacePlugins, type ChangesReviews,
+  PanelRequestError,
+  worktreeName,
+  type ChosenIn,
 } from '../model/panels';
+import {
+  BRANCH_REVIEW_KIND, CHANGES_BASE_SETTING, CHANGES_REFERENCE, EVENTS_REFERENCE, REVIEWS_PANEL, REVIEWS_SETTING,
+} from '../model/builtInPanels';
 import { LogPause } from '../model/logPause';
+import { NATIVE_SITE, WORKTREE_SITES } from '../model/panelView';
+import type { SiteAccess } from '../model/panelView';
+import { coverageOf } from '../model/itemTexts';
+import type { PanelThreads } from '../model/panelThreads';
+import type { PluginTarget } from '../model/pluginManagement';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession, type TableToolbarSlot } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
+import { eventTerminalAt, linkEventNames, moveEventName, type TerminalsHere } from '../renderers/eventNames';
 import { renderRecords } from '../renderers/lazy';
+import { waitingFor } from '../model/eventTopics';
+import { adoptInPlace, disposeInPlace } from '../renderers/inPlace';
+import { fillsPanel } from '../renderers/view/diffList';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
+import type { DiffComments } from '../renderers/view/diffComments';
 import { STATE_KEY } from '../renderers/view/schema';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
-import type { ViewTables } from '../renderers/view/ViewTable';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
+import type { ViewSites } from '../renderers/view/viewSites';
+import { ChangesBar } from './ChangesBar';
+import { useBranchReviews } from './useBranchReviews';
 import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
+import { ViewTexts } from '../renderers/view/viewTexts';
+import { PanelComments } from './PanelComments';
+import { TextsDrawing } from './textsDrawing';
+import { type DiffThreads, useDiffComments } from './useDiffComments';
+import { isItemText, type TextComments, type TextThreads, usePlacedComments, useTextComments } from './usePassageComments';
 import {
   type DataState,
   type DrawnResult,
@@ -35,10 +61,13 @@ import {
 import { PENDING_COPY, RETRYING_COPY, dataView, drawnIsOffered, shownError } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { TableStatusHost, type ToolbarStatus } from './tableStatus';
+import { attachRenderedLinks } from './renderedLinks';
 import { useNow } from './useNow';
+import type { Resident } from './WorktreePicker';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
-import { forgetViewTables, viewTableMemory } from './viewTableMemory';
+import { forgetPanelView, keepTypedBase, PanelSites, type PopupSites } from './panelViewMemory';
 import { INERT_OPEN_URL } from './ViewPanel';
+import { RecordSheet } from './RecordSheet';
 import './dataPanel.css';
 
 export type DrawRecords = (
@@ -49,7 +78,9 @@ export type DrawRecords = (
     nowMs: number;
     logPause?: LogPause<DocumentFragment>;
     table?: TableSession<DocumentFragment>;
+    memory?: SiteAccess;
     status?: TableToolbarSlot;
+    events?: boolean;
   },
 ) => Promise<RenderOutcome>;
 
@@ -64,7 +95,7 @@ export interface ViewDrawIdentity {
 }
 
 export type ViewSelectionChange = ViewDrawIdentity & (
-  | { key: string; value: SelectionValue | null; reason: 'gesture'; applicable?: () => boolean; detail?: DetailGesture }
+  | { key: string; value: SelectionValue | null; reason: 'gesture'; applicable?: () => boolean; chosenIn?: ChosenIn; detail?: DetailGesture }
   | {
       reason: 'refresh';
       content: PanelResultContent;
@@ -90,7 +121,8 @@ export type RelatedRefChange = ViewDrawIdentity & {
 
 /** A private modal View's port has no ordinary panel events, reports or plugin event emits. */
 type DataPanelPort = DetailPanelPort
-  & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender' | 'emitPanelEvent'>>;
+  & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender' | 'emitPanelEvent' | 'saveSetting'
+    | 'listWorktrees' | 'countWorktree' | 'chooseWorktree'>>;
 
 export interface DataPanelProps {
   hostId: HostId;
@@ -106,9 +138,24 @@ export interface DataPanelProps {
   port: DataPanelPort;
   /** A modal View has no layout, persisted table state, report or ordinary event subscription. */
   privateView?: boolean;
+  /** Where a private View keeps how its tables and lists were left. Without it, it keeps nothing. */
+  popupSites?: PopupSites | undefined;
   openUrlPort?: OpenUrlPort;
+  /** The space's settings as last listed, for the bar of a Local changes panel; null until they are. */
+  settings?: SettingsListing | null;
+  /** What a Local changes panel's Reviews is made of. */
+  reviews?: ReviewsSource;
+  /** The host's terminals, which the menu of worktrees names. */
+  residents?: readonly Resident[];
+  /**
+   * The space's own terminals and the way to one, for the names in an Events panel's lines.
+   * Without it they lead nowhere.
+   */
+  terminals?: { listed: readonly { id: string }[]; instance: string | null; open: (terminal: string) => void };
   /** Asked for by the Review and approve button of an untrusted panel. */
   onReviewApprove?: (panel: string) => void;
+  /** Asked for by the Review sources button of a failed panel with a source not approved. */
+  onReviewSources?: (target: PluginTarget, invoker: HTMLButtonElement) => void;
   /** Private Views return focus to the invoking button after review. */
   onReviewPrivateApprove?: (invoker: HTMLButtonElement) => void;
   /**
@@ -123,9 +170,24 @@ export interface DataPanelProps {
   storedTable?: unknown;
   /** Told the table view state to store, or null to remove it. Called 500 ms after the last change. */
   onTableView?: (value: JsonObject | null) => void;
+  /**
+   * The stored entry of how this panel was left: undefined while the client state is unknown, null
+   * when nothing is stored.
+   */
+  storedView?: unknown;
+  /** Told that entry to store, or null to remove it. Called 500 ms after the last change. */
+  onPanelView?: (value: JsonObject | null) => void;
+  /** Where comments on the panel's diff go; without it there is no commenting. */
+  threads?: PanelThreads<DiffThreads & TextThreads>;
+  /** The same for a private View, whose comments aren't a panel's. */
+  comments?: DiffComments | undefined;
+  /** And for passages of its record's texts. */
+  textComments?: TextComments | undefined;
   viewSelection?: {
     scope: Pick<ViewDrawIdentity, 'hostId' | 'space' | 'session'>;
     held?: ReadonlyMap<string, SelectionValue>;
+    /** The keys whose held value the app itself sent again, not a gesture. */
+    resent?: ReadonlySet<string>;
     detailRows?: boolean;
     requestSelection(request: ViewSelectionChange): SelectionIntakeResult | Promise<SelectionIntakeResult>;
   };
@@ -137,6 +199,10 @@ export interface DataPanelProps {
   now?: () => number;
   draw?: DrawRecords;
 }
+
+const NO_TERMINALS: TerminalsHere = { instance: null, ids: new Set() };
+
+const isEvents = (entry: PanelEntry): boolean => entry.kind === 'listed' && entry.summary.plugin?.reference === EVENTS_REFERENCE;
 
 const NO_RECORDS = "The host sent no records for this panel.";
 
@@ -194,6 +260,19 @@ interface DrawProblem {
   isLive(): boolean;
 }
 
+export interface ReviewsSource {
+  /** What the host last said of the space's view; null while it has said nothing. */
+  announced: ChangesReviews | null;
+  plugins: SpacePlugins | null;
+}
+
+const NOBODY: readonly Resident[] = [];
+
+/** The installed panel types that can fill Reviews; null until the plugins are listed. */
+const reviewTypes = (listed: SpacePlugins | null) => (listed === null ? null : listed.plugins
+  .filter(({ availability }) => availability === 'available')
+  .flatMap(({ types }) => types.filter(({ fills }) => fills === BRANCH_REVIEW_KIND)));
+
 /**
  * Draws a records panel, plugin or static: a header saying in a glyph and a word what state it is
  * in, then its kind View or default records renderer. Each panel identity owns its requests and
@@ -215,12 +294,23 @@ function DataPanelInstance({
   connected,
   port,
   privateView = false,
+  popupSites,
   openUrlPort,
+  settings = null,
+  reviews,
+  residents = NOBODY,
+  terminals,
   onReviewApprove,
   onReviewPrivateApprove,
+  onReviewSources,
   onShownRevision,
   storedTable,
   onTableView,
+  storedView,
+  onPanelView,
+  threads,
+  comments: privateComments,
+  textComments: privateTexts,
   viewSelection,
   relatedDetail,
   onViewStateChange,
@@ -239,31 +329,45 @@ function DataPanelInstance({
   const coherentKinds = useRef(new Map<number, (kind: JsonObject | null) => void>());
   const appendedResults = useRef(new Set<string>());
   const content = useRef<HTMLDivElement>(null);
+  const listedNow = useRef(NO_TERMINALS);
+  useLayoutEffect(() => {
+    listedNow.current = terminals === undefined ? NO_TERMINALS
+      : { instance: terminals.instance, ids: new Set(terminals.listed.map(({ id }) => id)) };
+    if (content.current !== null) linkEventNames(content.current, listedNow.current);
+  }, [terminals?.listed, terminals?.instance]);
   // A log's pause outlives each drawing of it: a result that arrives while paused is held here.
   // Its `onResync` reaches `dispatch` through `resync`, which is set once `dispatch` exists.
   const resync = useRef<() => void>(() => undefined);
   const logPause = useRef<LogPause<DocumentFragment> | null>(null);
   if (logPause.current === null) logPause.current = new LogPause<DocumentFragment>(() => resync.current());
-  // A table's view state and live table outlive each drawing of it. Its changes are saved 500 ms after
-  // the last one, and a pending save is flushed when the panel unmounts.
+  // A table's view state and live table outlive each drawing of it. Its changes, and how each table
+  // and list was left, are saved 500 ms after the last one, and a pending save is flushed when the
+  // panel unmounts.
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSave = useRef<{ value: JsonObject | null } | null>(null);
   const flushSave = useRef<() => void>(() => undefined);
   const onTableViewRef = useRef(onTableView);
   onTableViewRef.current = onTableView;
+  const onPanelViewRef = useRef(onPanelView);
+  onPanelViewRef.current = onPanelView;
+  const restartSave = useCallback(() => {
+    if (saveTimer.current !== null) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => flushSave.current(), TABLE_VIEW_SAVE_MS);
+  }, []);
   flushSave.current = () => {
     if (saveTimer.current !== null) clearTimeout(saveTimer.current);
     saveTimer.current = null;
     const pending = pendingSave.current;
     pendingSave.current = null;
     if (pending !== null) onTableViewRef.current?.(pending.value);
+    const left = sites.current?.serialize();
+    if (left !== undefined) onPanelViewRef.current?.(left);
   };
   const tables = useRef<TableSession<DocumentFragment> | null>(null);
   if (tables.current === null) {
     tables.current = new TableSession<DocumentFragment>((value) => {
       pendingSave.current = { value };
-      if (saveTimer.current !== null) clearTimeout(saveTimer.current);
-      saveTimer.current = setTimeout(() => flushSave.current(), TABLE_VIEW_SAVE_MS);
+      restartSave();
     });
   }
   // A table panel's status sits on its table's toolbar line, right after the row count, whenever a
@@ -277,10 +381,22 @@ function DataPanelInstance({
     });
     statusHost.current = host;
   }
-  const viewTables = useRef(new Map<string, ViewTables>());
+  // How each table and list of this panel was left. A private View's is kept by its popup.
+  const sites = useRef<PanelSites | null>(null);
+  if (sites.current === null) {
+    // With the stored entry at once: a child's layout effects run before this panel's.
+    if (!privateView) sites.current = new PanelSites(hostId, space, panelId, restartSave, storedView);
+    else if (popupSites !== undefined) sites.current = popupSites.panel(hostId, space, panelId);
+  }
+  const viewSites = useRef(new Map<string, ViewSites>());
+  const pendingRows = useRef<ReturnType<ViewSites['pending']>>(null);
+  /** The host session of the last draw on screen. */
+  const drawnSession = useRef<number | undefined>(undefined);
+  const rowKeys = useRef<readonly (string | null)[]>([]);
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
+  const section = useRef<HTMLElement>(null);
   const sessionProps = useRef({ session, connected, viewSelection, relatedDetail, onViewStateChange });
   const viewState = useRef(new Map<string, string>());
   const scopedPull = useRef<{ token: number; scope: DrawScope } | null>(null);
@@ -325,6 +441,19 @@ function DataPanelInstance({
       }
     }
     current.current = decision.state;
+    // Here, before anything is drawn from the new state: a disconnect drops the later pages, and
+    // the next render shortens the list before any effect runs.
+    const after = decision.state;
+    const kindOf = (state: DataState) => state.plugin.drawn?.kind?.hash ?? null;
+    const isDrawn = (state: DataState) => state.plugin.drawn !== null || state.view.drawn !== null;
+    if ((before.connected && !after.connected) || before.session !== after.session
+      || kindOf(before) !== kindOf(after) || isDrawn(before) !== isDrawn(after)) sites.current?.reset();
+    // Only once a newer session's draw replaces the old one, which may still write until then.
+    const session = after.plugin.drawn?.session;
+    if (session !== undefined) {
+      if (drawnSession.current !== undefined && drawnSession.current !== session) sites.current?.dropUnmoved();
+      drawnSession.current = session;
+    }
     retireDrawRequests();
     for (const [token, resolve] of coherentKinds.current) {
       const fetching = decision.state.plugin.fetching;
@@ -346,7 +475,7 @@ function DataPanelInstance({
      */
     function replaceContent(fragment: DocumentFragment): void {
       const root = content.current;
-      if (root === null) return;
+      if (root === null || adoptInPlace(root, fragment)) return;
       const active = document.activeElement;
       const focusId = active !== null && root.contains(active) ? active.getAttribute('data-focus-id') : null;
       const scrolls = new Map<string, { top: number; left: number }>();
@@ -354,7 +483,9 @@ function DataPanelInstance({
         const id = node.getAttribute('data-scroll-id');
         if (id !== null) scrolls.set(id, { top: node.scrollTop, left: node.scrollLeft });
       }
+      disposeInPlace(root);
       root.replaceChildren(fragment);
+      linkEventNames(root, listedNow.current);
       for (const node of root.querySelectorAll<HTMLElement>('[data-scroll-id]')) {
         const kept = scrolls.get(node.getAttribute('data-scroll-id') ?? '');
         if (kept === undefined) continue;
@@ -497,6 +628,10 @@ function DataPanelInstance({
         }
         case 'render': {
           const { descriptor, result, stream } = effect;
+          // A native table keeps how it was left under the kind it is drawn with; a static one has none.
+          const { rendering } = decision.state.plugin;
+          const kind = rendering?.token === effect.token ? rendering.drawn.kind?.hash ?? null : null;
+          const memory = sites.current?.site(kind, NATIVE_SITE);
           const drawn =
             descriptor === null || result === null
               ? Promise.resolve(failure(NO_RECORDS))
@@ -505,13 +640,18 @@ function DataPanelInstance({
                   nowMs: now(),
                   ...(logPause.current === null ? {} : { logPause: logPause.current }),
                   ...(tables.current === null ? {} : { table: tables.current }),
+                  ...(memory === undefined ? {} : { memory }),
                   ...(statusHost.current === null ? {} : { status: statusHost.current }),
+                  ...(isEvents(entryRef.current) ? { events: true } : {}),
                 });
           void drawn.then((outcome) => {
             if (current.current.plugin.rendering?.token !== effect.token &&
                 current.current.view.rendering?.token !== effect.token) {
-              // Superseded: never shown, so its table and toolbar slot go now.
-              if (outcome.ok) tables.current?.discard(outcome.fragment);
+              // Superseded: never shown, so its table, toolbar slot and drawing go now.
+              if (outcome.ok) {
+                tables.current?.discard(outcome.fragment);
+                disposeInPlace(outcome.fragment);
+              }
               return;
             }
             const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
@@ -552,12 +692,14 @@ function DataPanelInstance({
         case 'clear':
           logPause.current?.clear();
           tables.current?.clear();
+          disposeInPlace(content.current);
           content.current?.replaceChildren();
           return;
         case 'show': {
           if (effect.fragment === null) {
             logPause.current?.clear();
             tables.current?.clear();
+            disposeInPlace(content.current);
             content.current?.replaceChildren();
             return;
           }
@@ -623,9 +765,22 @@ function DataPanelInstance({
     if (emitProblem !== null && !emitProblem.isLive()) setEmitProblem(null);
   }, [emitProblem, state, port, nativeSession, pageAttempts]);
 
+  // The addresses in labelled values. A table opens its own.
+  useEffect(() => content.current === null ? undefined : attachRenderedLinks(content.current, openUrlPort ?? INERT_OPEN_URL), [openUrlPort]);
+
   useEffect(() => {
     if (storedTable !== undefined) tables.current?.seed(storedTable);
   }, [storedTable]);
+
+  // Client state that loads late reaches what is drawn: the native table here, before the effect
+  // below lays it out, and a View's tables and lists through a new sites object on the next render.
+  const [, reseeded] = useReducer((count: number) => count + 1, 0);
+  useLayoutEffect(() => {
+    if (sites.current?.seed(storedView) !== true) return;
+    viewSites.current.clear();
+    tables.current?.reseed();
+    reseeded();
+  }, [storedView]);
 
   // A Retry (#425) ends when the panel changes from how it read when Retry was pressed: a newer
   // result, another failure, a new session or a lost connection. Its refusal goes with it.
@@ -736,6 +891,7 @@ function DataPanelInstance({
       privateDraw.current?.abort();
       // Clearing closes an open Columns popover, which keeps a column name being typed; the flush saves it.
       tables.current?.clear();
+      disposeInPlace(content.current);
       flushSave.current();
     },
     [dispatch],
@@ -749,6 +905,29 @@ function DataPanelInstance({
   }, [onShownRevision, shownRevision]);
 
   const drawn = state.plugin.drawn;
+  const panelComments = useDiffComments(
+    privateView ? undefined : threads, hostId, space, panelId, drawn?.announcement.subject ?? null, connected,
+  );
+  const comments = privateView ? privateComments : panelComments;
+  const panelTexts = useTextComments(privateView ? undefined : threads, hostId, space, panelId, connected, isItemText);
+  const textComments = privateView ? privateTexts : threads === undefined ? undefined : panelTexts;
+  const page = useRef<HTMLDivElement>(null);
+  const pageScroller = useRef<HTMLElement | null>(null);
+  // Another record's texts are other ones, though they may say the same under the same IDs.
+  const subjectId = drawn?.announcement.subject?.id;
+  const viewTexts = useMemo(() => new ViewTexts(), [subjectId]);
+  const texts = useSyncExternalStore(viewTexts.subscribe, viewTexts.current);
+  const textsDrawing = useMemo(() => {
+    const subject = drawn?.announcement.subject;
+    if (texts.length === 0 || subject === undefined || drawn?.view == null || page.current === null) return null;
+    const { descriptor, result } = drawn.view.content;
+    return new TextsDrawing(page.current, viewTexts, texts, subject, coverageOf(descriptor.recordType, result.records[0]));
+  }, [drawn, texts, viewTexts]);
+  const placedTexts = usePlacedComments(textComments, textsDrawing);
+  useLayoutEffect(() => {
+    // A popup's tab scrolls around the panel, which scrolls itself in a tile.
+    pageScroller.current = section.current?.closest<HTMLElement>('.detail-modal-body') ?? section.current;
+  }, []);
   const listed = state.plugin.listed?.summary.plugin?.announcement ?? null;
   const statePages = state.plugin.pages;
   const pages = useMemo(
@@ -782,35 +961,106 @@ function DataPanelInstance({
   // A refusal stays beside the failure it was for, until the panel changes or Retry is pressed again.
   const view = retryProblem === null || !described.retryable ? described
     : { ...described, lines: [...described.lines, { text: `Couldn't retry: ${retryProblem.message}`, alert: true }] };
+  const { sourceApproval } = view;
+  const reviewSources = sourceApproval === null || onReviewSources === undefined ? null
+    : (invoker: HTMLButtonElement) => onReviewSources(sourceApproval, invoker);
   const shown = drawn?.view;
+  // Retry goes when a read works again. Had it the focus, the Local changes bar takes it.
+  const lostRetry = useRef<Element | null>(null);
+  const retryButton = useCallback((node: HTMLButtonElement | null) => {
+    if (node === null) return;
+    const panel = node.closest('.data-panel');
+    return () => {
+      if (document.activeElement === node) lostRetry.current = panel;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const panel = lostRetry.current;
+    if (panel === null) return;
+    lostRetry.current = null;
+    const bar = panel.querySelector<HTMLElement>('.changes-refresh') ?? panel.querySelector<HTMLElement>('.changes-base');
+    bar?.focus();
+  });
+  rowKeys.current = pages?.keys ?? [];
+  // Whether a table or list returning to a row may still have it arrive.
+  const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
+    || pages?.waiting === true;
+  pendingRows.current = arriving ? 'arriving' : pages?.more === true || pages?.missing === true ? 'more' : null;
+  if (sites.current !== null) sites.current.pending = pendingRows.current;
   const host = statusHost.current;
   shownSlot.current = host.shown;
   const onTable = view.content && shownSlot.current;
+  // A Local changes panel says what it compares in a line of its own. A daemon that doesn't know
+  // the panel has no base to change.
+  const saveSetting = port.saveSetting?.bind(port);
+  const changesBar = !privateView && entry.kind === 'listed' && entry.summary.plugin?.reference === CHANGES_REFERENCE
+    && view.state !== 'missing-plugin' && saveSetting !== undefined;
+  // Unknown while the host is away or the settings are being read, and what is drawn then stays.
+  const plugin = entry.kind === 'listed' ? entry.summary.plugin : null;
+  const worktree = changesBar ? plugin?.worktree ?? null : null;
+  const { listWorktrees, countWorktree, chooseWorktree } = port;
+  // A request is about the worktree in view. Before anything of the chosen one is, the host tells
+  // whether it knows that one.
+  const about = drawn !== null ? drawn.announcement.changes?.worktree ?? null : plugin?.worktree ?? null;
+  const threadStore = privateView ? undefined : threads?.store;
+  useEffect(() => {
+    threadStore?.looksAt({ hostId, path: space }, panelId, about);
+  }, [threadStore, hostId, space, panelId, about]);
+  // The host runs the space's one view of reviews for its own folder's branch.
+  const chosenReviews = !changesBar || worktree !== null ? ''
+    : settings === null || settings.state === 'loading' ? null : String(settings.values.get(REVIEWS_SETTING) ?? '');
+  const compared = view.content ? drawn?.announcement.changes : undefined;
+  // Only the automatic base surely holds nothing of the pull request. The setting is remembered
+  // while it is unknown, and a result drawn when it turned automatic may still be a named base's.
+  const baseSetting = settings === null || settings.state === 'loading' ? null
+    : String(settings.values.get(CHANGES_BASE_SETTING) ?? '');
+  const [lastBase, setLastBase] = useState<{ value: string | null; outdated: DecimalU64 | undefined }>(
+    { value: null, outdated: undefined });
+  if (baseSetting !== null && lastBase.value !== baseSetting) {
+    const fromNamed = baseSetting === '' && lastBase.value !== null;
+    setLastBase({ value: baseSetting, outdated: fromNamed ? drawn?.resultId : undefined });
+  }
+  const automatic = lastBase.value === '' && (lastBase.outdated === undefined || lastBase.outdated !== drawn?.resultId);
+  const branch = useBranchReviews(port, hostId, space, reviews?.announced ?? null, connected, chosenReviews, {
+    branch: compared?.branch, listedBranch: listed?.changes?.branch, prefix: compared?.prefix ?? '',
+    // The automatic base is `HEAD` where there is nothing else to compare with.
+    strict: !automatic || compared?.base === 'HEAD',
+  });
+  // Whether a file that isn't among those drawn is known not to have changed.
+  const everyFile = pages?.more !== true && pages?.missing !== true && pages?.truncated !== true
+    && drawn?.view?.content.result.page?.truncated !== true;
+  const join = useMemo(() => branch.join?.(everyFile), [branch.join, everyFile]);
+  // The daemon left files out for their number or size: the bar says so, in files.
+  const firstFiles = changesBar && view.content && pages?.truncated === true && !pages.more ? pages.loaded : null;
   const toolbarStatus: ToolbarStatus | null = view.word === null ? null : {
-    glyph: view.glyph, word: view.word, detail: view.detail, pending: view.pending, loaded: view.showing?.count ?? null,
+    glyph: view.glyph, word: view.word, detail: view.detail, pending: view.pending,
+    loaded: firstFiles === null ? view.showing?.count ?? null : null,
     retrying,
   };
-  // The routine paging notes fold into the table's count; every other notice stays a line.
-  const showing = onTable ? view.showing : null;
+  // The routine paging notes fold into the table's count or the bar; every other notice stays a line.
+  const showing = onTable || firstFiles !== null ? view.showing : null;
   const notices = showing === null ? view.notices : view.notices.filter((notice) => !showing.notes.includes(notice));
   useLayoutEffect(() => {
     host.show(toolbarStatus);
     // A table drawn in this commit: move the status before the frame is painted.
     if (host.shown !== shownSlot.current) slotsChanged();
+    // The native table is laid out here, in the commit that shows it. A View lays out its own.
+    tables.current?.settle();
   });
-  // A View table keeps its layout for the panel and the kind it was drawn with (SPEC.md, Refresh in
-  // place). A committed draw of another kind, through its View or the default renderer, or of no
+  // What the panel's tables keep is for the panel and the kind it was drawn with (SPEC.md, Refresh
+  // in place). A committed draw of another kind, through its View or the default renderer, or of no
   // kind drops it: a kindless plugin result, or a static revision when the panel's body turned
   // static. A fetch or draw that isn't committed yet keeps it.
   const committedKind = drawn !== null ? (drawn.kind?.hash ?? null) : state.view.drawn !== null ? null : undefined;
   useEffect(() => {
-    if (privateView) return;
-    if (committedKind === null) forgetViewTables(hostId, space, panelId);
-    else if (committedKind !== undefined) forgetViewTables(hostId, space, panelId, committedKind);
+    if (privateView || committedKind === undefined) return;
+    forgetPanelView(hostId, space, panelId, committedKind);
   }, [hostId, space, panelId, committedKind, privateView]);
   const removed = entry.kind === 'missing';
   useEffect(() => {
-    if (removed && !privateView) forgetViewTables(hostId, space, panelId);
+    if (!removed || privateView) return;
+    forgetPanelView(hostId, space, panelId);
+    keepTypedBase(hostId, space, panelId, null);
   }, [hostId, space, panelId, removed, privateView]);
   let viewActions: KindViewActions | undefined;
   if (drawn !== null && shown != null && view.content) {
@@ -875,7 +1125,7 @@ function DataPanelInstance({
           if (result === 'refused') refuse('This link is no longer available.');
         }
       : undefined;
-    function refresh(trigger: ViewTrigger): Promise<void> | undefined {
+    function refresh(trigger: ViewTrigger): Promise<void | 'admitted' | 'ignored'> | undefined {
       if (scope === undefined || drawn === null) return;
       const base = drawn;
       const { nativeSession, watch, port } = scope;
@@ -921,7 +1171,15 @@ function DataPanelInstance({
         controller.abort();
         return false;
       })
-        .finally(() => { drawRequests.current.delete(pending); }).then(() => undefined);
+        .then(
+          ({ outcome }) => outcome,
+          (cause: unknown) => {
+            // A newer draw or a lost host called it off, which is no refusal to report.
+            if (controller.signal.aborted || !pending.isLive()) return;
+            throw cause;
+          },
+        )
+        .finally(() => { drawRequests.current.delete(pending); });
     }
     const reoffer = state.plugin.emitReoffer?.draw === shown ? state.plugin.emitReoffer : undefined;
     const emitScope = reoffer === undefined ? scope : reofferScopes.current.get(reoffer);
@@ -986,12 +1244,12 @@ function DataPanelInstance({
             const watch = pageAttemptsRef.current;
             const pageState = current.current.plugin.pages;
             const offer = watch?.currentFirstPage();
+            const index = row === undefined ? -1 : Number(row.at.slice(1));
+            const origin = pages?.origins[index] ?? (pages === null && index >= 0 && index < shown.content.result.records.length
+              ? { firstResultId: drawn.resultId, rowResultId: drawn.resultId, rowIndex: index } : undefined);
             if (row !== undefined && watch !== undefined && offer != null && offer.resultId === drawn.resultId
               && offer.generation === drawn.announcement.generation && offer.descriptorHash === drawn.announcement.descriptorHash
               && offer.mark === 'current') {
-              const index = Number(row.at.slice(1));
-              const origin = pages?.origins[index] ?? (pages === null && index < shown.content.result.records.length
-                ? { firstResultId: drawn.resultId, rowResultId: drawn.resultId, rowIndex: index } : undefined);
               if (origin !== undefined && index >= 0 && index < (pages?.records.length ?? shown.content.result.records.length)) {
                 detail = {
                   source: { ...origin, sourcePanel: panelId,
@@ -1011,7 +1269,9 @@ function DataPanelInstance({
               }
             }
             return intake.requestSelection({ ...identity, key: setter.key, value, reason: 'gesture',
-              applicable: sessionIsLive, ...(detail === undefined ? {} : { detail }) });
+              applicable: sessionIsLive,
+              ...(origin === undefined ? {} : { chosenIn: { panel: panelId, resultId: origin.rowResultId, row: origin.rowIndex } }),
+              ...(detail === undefined ? {} : { detail }) });
           },
         } : undefined,
         setState: privateView ? undefined : (key, value, trigger) => {
@@ -1032,10 +1292,30 @@ function DataPanelInstance({
           && session === drawn.session && state.session === drawn.session ? {
         pointer: setter.pointer,
         held: viewSelection?.held?.get(setter.key),
+        resent: viewSelection?.resent?.has(setter.key) === true,
         canClear: () => readSession()?.selection !== undefined,
       } : undefined,
     };
   }
+  const shownActions = viewActions;
+  // An empty log says nothing by itself, and an Events panel starts as one.
+  const noEvents = view.content && drawn?.announcement.records === 0 && isEvents(entry);
+  const toTerminal = (event: ReactMouseEvent | ReactKeyboardEvent): void => {
+    const terminal = eventTerminalAt(event.target, listedNow.current);
+    if (terminal === null || terminals === undefined) return;
+    event.preventDefault();
+    // Else the tile takes the press as one for itself, after the terminal's tile got the focus.
+    event.stopPropagation();
+    if (event.detail > 1) return;
+    terminals.open(terminal);
+  };
+  const onNameKey = (event: ReactKeyboardEvent): void => {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (event.key === 'Enter') {
+      if (!event.repeat) toTerminal(event);
+    } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && content.current !== null
+      && moveEventName(content.current, event.key === 'ArrowUp' ? -1 : 1)) event.preventDefault();
+  };
   const rendering = state.plugin.rendering;
   // Child readiness runs before our layout sync. Do not commit a candidate for the previous
   // announcement or session, even if its last asset settled in this very render.
@@ -1044,21 +1324,80 @@ function DataPanelInstance({
     ? rendering.preparing
     : undefined;
   const views = [shown, preparing].flatMap((draw) => draw == null ? [] : [draw]);
-  const tablesOf = (hash: string): ViewTables => {
-    let tables = viewTables.current.get(hash);
-    if (tables === undefined) {
-      tables = { memory: privateView ? () => undefined : viewTableMemory(hostId, space, panelId, hash), status: host };
-      viewTables.current.set(hash, tables);
-    }
-    return tables;
+  // Folds, viewed marks and the place read belong to the worktree the files were read in.
+  const scopeOf = (draw: KindDraw): string => {
+    const { changes, subject } = (draw === shown ? drawn : rendering?.drawn)?.announcement ?? {};
+    return changes?.worktree === undefined ? '' : `${WORKTREE_SITES}${subject?.id ?? changes.worktree}/`;
   };
-  for (const hash of viewTables.current.keys()) {
-    if (!views.some((draw) => draw.kind.hash === hash)) viewTables.current.delete(hash);
+  if (sites.current !== null && shown != null) sites.current.scope = scopeOf(shown);
+  const sitesOf = (draw: KindDraw): ViewSites => {
+    const { hash, definition } = draw.kind;
+    const scope = scopeOf(draw);
+    const id = scope + hash;
+    let kept = viewSites.current.get(id);
+    if (kept === undefined) {
+      const own = popupSites !== undefined && fillsPanel(definition.view) ? sites.current?.site(hash, scope) : undefined;
+      const diff = own === undefined ? undefined : popupSites?.diff(own);
+      kept = {
+        site: (path) => (path === '' && diff !== undefined ? diff : sites.current?.site(hash, scope + path)),
+        opened: popupSites?.opened,
+        pending: () => pendingRows.current,
+        keyAt: (at) => rowKeys.current[Number(at.slice(1))] ?? null,
+        focused: new Map(),
+        status: host,
+      };
+      viewSites.current.set(id, kept);
+    }
+    return kept;
+  };
+  for (const id of viewSites.current.keys()) {
+    if (!views.some((draw) => scopeOf(draw) + draw.kind.hash === id)) viewSites.current.delete(id);
   }
   const lines = view.content && emitProblem?.isLive() === true
     ? [...view.lines, { text: `Couldn't emit the event: ${emitProblem.message}`, alert: true }] : view.lines;
+  const sheetRecords = pages?.records ?? shown?.content.result.records;
+  const sheetKeys = pages?.keys;
+  const sheetType = shown?.content.descriptor.recordType;
+  const inSheet = useMemo(
+    () => sheetRecords === undefined || sheetType === undefined || !view.content ? null
+      : { recordType: sheetType, records: sheetRecords, keys: sheetKeys },
+    [sheetRecords, sheetKeys, sheetType, view.content],
+  );
   return (
-    <section className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}>
+    <>
+    <section ref={section} className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}
+      data-fill={view.content && shown != null && fillsPanel(shown.kind.definition.view) ? 'true' : undefined}>
+      {changesBar && (
+        <ChangesBar
+          hostId={hostId}
+          space={space}
+          panelId={panelId}
+          resultId={drawn?.resultId ?? null}
+          loadFailed={state.plugin.failed !== null}
+          connected={connected}
+          settings={settings}
+          changes={view.content ? drawn?.announcement.changes ?? null : null}
+          firstFiles={firstFiles}
+          save={(value, expected) => saveSetting(hostId, space, CHANGES_BASE_SETTING, value, expected)}
+          refresh={shownActions === undefined || view.retryable ? null
+            : async () => await shownActions.readSession()?.refresh?.({ kind: 'click' }) === 'admitted'}
+          reviews={reviews === undefined ? undefined : {
+            chosen: chosenReviews ?? branch.reference ?? '',
+            types: reviewTypes(reviews.plugins),
+            state: branch.state,
+            save: (value, expected) => saveSetting(hostId, space, REVIEWS_SETTING, value, expected),
+            approve: onReviewApprove === undefined ? undefined : () => onReviewApprove(REVIEWS_PANEL),
+            open: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
+            elsewhere: worktree !== null,
+          }}
+          worktrees={listWorktrees === undefined || countWorktree === undefined || chooseWorktree === undefined ? undefined : {
+            shown: worktree, name: worktreeName(plugin), residents, now,
+            list: () => listWorktrees.call(port, hostId, space),
+            count: (path, files) => countWorktree.call(port, hostId, space, panelId, path, files),
+            choose: (path) => chooseWorktree.call(port, hostId, space, panelId, path),
+          }}
+        />
+      )}
       {view.word !== null && !onTable && (
         <p className="data-panel-header">
           <StateGlyph shape={view.glyph} />
@@ -1103,19 +1442,27 @@ function DataPanelInstance({
           <MarkedTextView text={line.text} />
         </p>
       ))}
-      {view.retryable && (
+      {(view.retryable || reviewSources !== null) && (
         <p className="data-panel-actions">
           {/* Stays in place and focusable while a Retry is in flight, so a keyboard press never
               loses the focus; it only refuses to send another. Nothing ever focuses it. */}
-          <button
-            type="button"
-            className="data-panel-retry"
-            aria-disabled={retrying || !connected || nativeSession === undefined || pageAttempts === undefined
-              ? 'true' : undefined}
-            onClick={startRetry}
-          >
-            Retry
-          </button>
+          {view.retryable && (
+            <button
+              ref={retryButton}
+              type="button"
+              className="data-panel-retry"
+              aria-disabled={retrying || !connected || nativeSession === undefined || pageAttempts === undefined
+                ? 'true' : undefined}
+              onClick={startRetry}
+            >
+              Retry
+            </button>
+          )}
+          {reviewSources !== null && (
+            <button type="button" data-testid="review-sources" onClick={(event) => reviewSources(event.currentTarget)}>
+              Review sources
+            </button>
+          )}
         </p>
       )}
       {notices.map((notice) => (
@@ -1123,13 +1470,20 @@ function DataPanelInstance({
           {notice}
         </p>
       ))}
+      {noEvents && (
+        <p className="data-panel-status">{waitingFor(entry.kind === 'listed' ? entry.summary.plugin?.topics : undefined)}</p>
+      )}
       {view.content && !view.greyed && relatedProblem?.isLive() === true && (
         <p className="data-panel-status" role="status" data-testid="related-ref-refusal">
           {relatedProblem.message}
         </p>
       )}
+      <div className="data-panel-page" ref={page} data-comments={placedTexts !== undefined && textsDrawing !== null ? '' : undefined}>
       {views.map((draw) => (
         <KindResultView
+          comments={draw === shown && view.content ? comments : undefined}
+          texts={draw === shown && view.content && textComments !== undefined ? viewTexts : undefined}
+          join={join}
           key={draw.token}
           draw={draw}
           preparing={draw === preparing}
@@ -1141,16 +1495,25 @@ function DataPanelInstance({
           records={draw === shown ? pages?.records : undefined}
           paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
             ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
-          tables={tablesOf(draw.kind.hash)}
-          privateView={privateView}
+          sites={sitesOf(draw)}
         />
       ))}
+      {placedTexts !== undefined && textsDrawing !== null
+        && <PanelComments drawing={textsDrawing} scroller={pageScroller} comments={placedTexts} />}
+      </div>
       <div
         className={shown == null ? 'data-panel-content' : undefined}
         ref={content}
+        onClick={toTerminal}
+        onKeyDown={onNameKey}
+        onFocus={(event) => {
+          if (eventTerminalAt(event.target, listedNow.current) !== null) linkEventNames(event.currentTarget, listedNow.current);
+        }}
         hidden={shown != null || !view.content}
         data-greyed={shown == null && view.greyed ? 'true' : undefined}
       />
     </section>
+    <RecordSheet panel={section} view={inSheet} plain={shown == null && view.content ? content : null} nowMs={nowMs} openUrlPort={openUrlPort ?? INERT_OPEN_URL} />
+    </>
   );
 }

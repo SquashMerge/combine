@@ -449,6 +449,10 @@ pub fn settings_key_reserved(text: &str) -> bool {
         .is_some_and(|(namespace, _)| namespace == "combine")
 }
 
+/// The key under which `trust.json` keeps an approved app URL: a value approval whose value is the
+/// URL with its ports. It is in Combine's own namespace, so no space setting can stand for one.
+pub const APP_URL_KEY: &str = "combine.app_url";
+
 /// A space settings key a plugin may bind and a user may set.
 pub fn valid_settings_key(text: &str) -> bool {
     settings_key_shape(text) && !settings_key_reserved(text)
@@ -1535,7 +1539,7 @@ pub fn json_len(text: &str) -> usize {
         .sum()
 }
 
-const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1";
+const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1, combine/object@1";
 
 fn refuse(detail: String) -> ManifestError {
     fail(ManifestErrorKind::Panel, detail)

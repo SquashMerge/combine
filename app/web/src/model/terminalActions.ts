@@ -7,7 +7,7 @@ import {
   SPAWN_WAIT_TIMEOUT_MS,
 } from './spawn';
 
-/** What the host did with a prompt: typed and submitted, held back, or typed and not submitted. */
+/** What became of a prompt: the agent has it, it was held back, or it was typed and the agent didn't start. */
 export type PromptOutcome = 'sent' | 'held' | 'unsubmitted';
 
 /** How long a prompt's reply may take: the daemon's own send deadline is shorter. */
@@ -58,6 +58,18 @@ export function actionSessionOf(host: HostView): ActionSession | null {
   return { connectionNumber: host.connectionNumber, instance: host.backend.instance };
 }
 
+/** The subscription to stop: a terminal's, or that of a session with no terminal. */
+export type SubscriptionTarget = TermId | { session: string };
+
+/** What the user does to a tracker item. Start names the terminal the row showed as its agent's. */
+export type ItemAction =
+  | { type: 'start'; terminal: TermId; postponed_until_ms?: number }
+  | { type: 'drop_start' }
+  | { type: 'done' }
+  | { type: 'reopen' }
+  | { type: 'postpone'; until_ms: number }
+  | { type: 'bring_back' };
+
 export type TerminalActionEvent =
   | { kind: 'ended'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
   | { kind: 'removed'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
@@ -68,9 +80,12 @@ export type TerminalActionEvent =
       hostId: string;
       request: DecimalU64;
       space: string;
-      terminal: TermId;
+      /** The terminal or the session the request named; the other is `null`. */
+      terminal: TermId | null;
+      session: string | null;
       ended: boolean;
     }
+  | { kind: 'item_set'; hostId: string; request: DecimalU64; item: DecimalU64 }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | { kind: 'disconnected'; hostId: string };
 
@@ -109,15 +124,20 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
     case 'subscription_ended': {
       const ended = r['ended'];
       if (typeof ended !== 'boolean') throw new ModelError('terminal action event.ended must be a boolean');
+      const terminal = r['terminal'];
+      const session = r['session'];
       return {
         kind: 'subscription_ended',
         hostId,
         request: parseDecimalU64(r['request']),
         space: str(r['space'], 'terminal action event.space'),
-        terminal: parseTermId(r['terminal'], 'terminal action event.terminal'),
+        terminal: terminal === null ? null : parseTermId(terminal, 'terminal action event.terminal'),
+        session: session === null ? null : str(session, 'terminal action event.session'),
         ended,
       };
     }
+    case 'item_set':
+      return { kind: 'item_set', hostId, request: parseDecimalU64(r['request']), item: parseDecimalU64(r['item']) };
     case 'error':
       return {
         kind: 'error',
@@ -130,7 +150,7 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
       return { kind: 'disconnected', hostId };
     default:
       throw new ModelError(
-        'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "error" or "disconnected"',
+        'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "error" or "disconnected"',
       );
   }
 }
@@ -254,4 +274,11 @@ export class TerminalActionReplies {
       this.early.delete(oldest.value);
     }
   }
+}
+
+const REFUSED = new Set(['unknown_terminal', 'invalid_request', 'not_supported', 'no_agent_status', 'terminal_busy', 'remote_terminal']);
+
+/** Whether a prompt's failure says that the host typed nothing. After any other the agent may have it. */
+export function typedNothing(cause: unknown): boolean {
+  return cause instanceof TerminalActionError && REFUSED.has(cause.code ?? '');
 }

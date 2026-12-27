@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::core::params::detail_overrides;
 use crate::core::selection::{NonNullSelectionValue, RefKey, SelectionStore};
-use crate::model::{PluginInstall, PluginRef};
+use crate::model::{HostSettings, PluginInstall, PluginRef};
 
 #[derive(Default)]
 pub(super) struct DetailModalTargets {
@@ -762,7 +762,8 @@ impl Scheduler {
                 &self.overlay,
                 &self.kinds,
             ));
-            views.push(target.view(&id, None, None));
+            // A target that has not run yet has not failed, so it names no source.
+            views.push(target.view(&id, None, None, None));
             targets.push(((space.clone(), id), target));
         }
         Ok(PreparedDetail { targets, views })
@@ -770,11 +771,12 @@ impl Scheduler {
 
     pub(crate) fn commit_detail(&mut self, detail: PreparedDetail) {
         for (key, target) in detail.targets {
-            let audience = Audience::Client(target.owner);
+            let owner = target.owner;
             self.details.entries.insert(key.clone(), target);
+            self.publish_detail_manifest(&key, owner);
             self.activate_detail_target(&TargetKey {
                 panel: key,
-                audience,
+                audience: Audience::Client(owner),
             });
         }
     }
@@ -851,12 +853,68 @@ impl Scheduler {
             };
             entry.turn = Some(turn);
             entry.panel.eval = Some(eval);
+            self.publish_detail_manifest(&key, owner);
             self.activate_detail_target(&TargetKey {
                 panel: key,
                 audience: Audience::Client(owner),
             });
         }
         true
+    }
+
+    fn publish_detail_manifest(&mut self, key: &Key, owner: ConnectionId) {
+        if !self.detail_ready(key, owner) {
+            return;
+        }
+        if let Some(entry) = self.details.entries.get_mut(key) {
+            entry.panel.publish_manifest(true);
+        }
+    }
+
+    /// A private View isn't reconciled while either file is being read, so an accepted input
+    /// that changes its manifest retires the identity here, as for an ordinary panel.
+    pub(super) fn retire_detail_manifests(&mut self, space: &SpaceId) {
+        let Some(sp) = self.spaces.get(space) else {
+            return;
+        };
+        for ((_, handle), entry) in self
+            .details
+            .entries
+            .iter_mut()
+            .filter(|(key, _)| key.0 == *space)
+        {
+            let eval = evaluate(
+                space,
+                handle,
+                sp,
+                &entry.panel,
+                &self.trust,
+                &self.overlay,
+                &self.kinds,
+            );
+            entry.panel.retire_changed_manifest(&eval);
+        }
+    }
+
+    pub(crate) fn detail_manifest_identity(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+    ) -> Option<Arc<()>> {
+        let entry = self.details.entries.get(&(space.clone(), id.to_owned()))?;
+        (entry.owner == owner)
+            .then(|| entry.panel.manifest_identity())
+            .flatten()
+    }
+
+    pub(crate) fn detail_manifest_ready(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+    ) -> bool {
+        self.detail_ready(&(space.clone(), id.to_owned()), owner)
     }
 
     fn activate_detail_target(&mut self, key: &TargetKey) {
@@ -968,6 +1026,7 @@ impl Scheduler {
         space: &SpaceId,
         owner: ConnectionId,
         handles: &[String],
+        settings: Option<&HostSettings>,
     ) -> Option<Vec<DetailModalView>> {
         handles
             .iter()
@@ -983,7 +1042,7 @@ impl Scheduler {
                     .and_then(|id_num| self.selection.cache.get_by_id(space, id, id_num))
                     .map(|hit| &hit.value);
                 let pages = target.later_page_ids();
-                Some(entry.view(id, draw, Some(pages)))
+                Some(entry.view(id, draw, Some(pages), settings))
             })
             .collect()
     }
@@ -1203,7 +1262,7 @@ impl Scheduler {
         let key = (space.clone(), id.to_owned());
         if !self.detail_ready(&key, owner) {
             return Err(ManifestRefusal::NoManifest(
-                MANIFEST_INPUTS_READING.to_owned(),
+                Self::MANIFEST_INPUTS_READING.to_owned(),
             ));
         }
         let panel = self.panel(&key).ok_or(ManifestRefusal::NotPluginPanel)?;
@@ -1281,9 +1340,11 @@ impl DetailTarget {
                 revision: 1,
                 file: spec.file,
                 eval: None,
+                published_manifest: None,
                 shared: TargetState::default(),
                 dependent: true,
                 approved_manifest: None,
+                in_use: None,
                 selection_priority: Priority::Initial,
                 explicit_incarnation: None,
                 clients: [(
@@ -1301,12 +1362,19 @@ impl DetailTarget {
                 prev_runnable_input: None,
                 gate: EventGate::default(),
                 emit_bucket: None,
+                worktrees: Vec::new(),
                 projection: ProjectionState::default(),
             },
         }
     }
 
-    fn view(&self, id: &str, draw: Option<&LastGood>, pages: Option<Vec<u64>>) -> DetailModalView {
+    fn view(
+        &self,
+        id: &str,
+        draw: Option<&LastGood>,
+        pages: Option<Vec<u64>>,
+        settings: Option<&HostSettings>,
+    ) -> DetailModalView {
         let fill = self
             .panel
             .eval
@@ -1344,7 +1412,7 @@ impl DetailTarget {
             result.later_pages = pages.unwrap_or_default();
             result
         });
-        announcement.detail_view(&self.title)
+        announcement.detail_view(&self.title, settings)
     }
 }
 

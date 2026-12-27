@@ -91,11 +91,15 @@ describe('parseTerminalActionEvent', () => {
       request: '9007199254740999',
       space: '/work',
       terminal: 'hc:t12',
+      session: null,
       ended: true,
     });
     expect(
       parseTerminalActionEvent({ ...fixture['subscription_ended'], ended: false }),
     ).toMatchObject({ kind: 'subscription_ended', ended: false });
+    expect(
+      parseTerminalActionEvent({ ...fixture['subscription_ended'], terminal: null, session: 's12' }),
+    ).toMatchObject({ kind: 'subscription_ended', terminal: null, session: 's12' });
   });
 
   it('rejects a non-boolean ended', () => {
@@ -122,6 +126,7 @@ describe('parseTerminalActionEvent', () => {
       { ...fixture['ended'], terminal: undefined },
       { ...fixture['ended'], space: secret.length },
       { ...fixture['subscription_ended'], terminal: undefined },
+      { ...fixture['subscription_ended'], session: undefined },
       { ...fixture['error'], message: undefined },
       { kind: 'ended', hostId: 7 },
     ];
@@ -137,7 +142,7 @@ describe('parseTerminalActionEvent', () => {
       expect(message).not.toContain(secret);
     }
     expect(() => parseTerminalActionEvent({ kind: 'x', hostId: 'h' })).toThrow(
-      'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "error" or "disconnected"',
+      'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "error" or "disconnected"',
     );
   });
 });

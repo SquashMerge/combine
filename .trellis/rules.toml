@@ -87,6 +87,34 @@ order = 2
 paths = ["crates/combined/src/adapters/fs.rs", "crates/combined/src/adapters/fs/**"]
 external = [{ language = "rust", package = "notify", stdlib = false }]
 
+# Hands messages to agents' own inboxes. The only code that reads an agent's session or
+# service file or dials one.
+[layers.adapter-inbox]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/inbox.rs", "crates/combined/src/adapters/inbox/**"]
+
+# Runs the `combine` installed beside the daemon for one plugin request. The only adapter that
+# starts Combine's own CLI; it interprets no trust or settings file.
+[layers.adapter-plugin-host]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/plugin_host.rs", "crates/combined/src/adapters/plugin_host/**"]
+
+# Runs the host's `git` for the Local changes panel, in commands that write nothing in a
+# repository. The only adapter that starts git.
+[layers.adapter-git]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/git.rs", "crates/combined/src/adapters/git/**"]
+
+# Connects to the ports of an app URL on the daemon's own host (#520), on loopback. It listens on
+# nothing.
+[layers.adapter-loopback]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/loopback.rs"]
+
 # Spaces, panels, layout, trust, scheduling, cache, generations. Talks to the world only
 # through ports.
 [layers.daemon-core]
@@ -137,6 +165,20 @@ paths = ["app/src-tauri/src/state.rs", "app/src-tauri/src/state/**"]
 app = "combine-app"
 order = 2
 paths = ["app/src-tauri/src/look.rs", "app/src-tauri/src/look/**"]
+
+# Web pages: their files, their rules and the native views they are drawn in. A peer of the others:
+# commands hand it what the host connections said. WebKit and wry stay in here (tools/arch-guard).
+[layers.app-pages]
+app = "combine-app"
+order = 2
+paths = ["app/src-tauri/src/pages.rs", "app/src-tauri/src/pages/**"]
+
+# App URLs of other hosts (#520): the one place of Combine that listens, on this Mac's loopback, and
+# the connections it carries to a daemon. A peer of the others; commands join them.
+[layers.app-forward]
+app = "combine-app"
+order = 2
+paths = ["app/src-tauri/src/forward.rs", "app/src-tauri/src/forward/**"]
 
 # --- Shared by every Rust app: the wire protocol between clients, the daemon and the shim.
 [layers.protocol]

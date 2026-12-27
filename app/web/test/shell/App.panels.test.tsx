@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
@@ -14,7 +14,8 @@ import {
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
+import type { PopupBoxes } from '../../src/model/popupBox';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { MemoryPanelPort, loadPanelsEventFixture } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
@@ -55,28 +56,30 @@ function tiles(count: number): LayoutNode {
 }
 
 function layoutOf(root: LayoutNode): LayoutSnapshot {
-  return { space: PATH, layoutRevision: '1' as DecimalU64, root, readOnly: false, error: null, dropped: null };
+  return { space: PATH, layoutRevision: '1' as DecimalU64, tabs: oneTab(root), readOnly: false, error: null, dropped: null };
 }
 
 function hostsPortOf(): MemoryHostsPort {
   return new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH), space(HOST_A, '/src/beta')])]));
 }
 
-async function mount(panelPort: MemoryPanelPort, hostsPort: MemoryHostsPort = hostsPortOf()) {
+async function mount(panelPort: MemoryPanelPort, hostsPort: MemoryHostsPort = hostsPortOf(), popups: PopupBoxes = {}) {
   const layoutPort = new MemoryLayoutPort();
+  const clientStatePort = new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, saved()]]));
+  clientStatePort.popups = popups;
   layoutPort.onWatch = (_host, _space, request) => { panelPort.watchRequest = request; };
   render(
     <App
       terminalPort={new MemoryTerminalPort()}
       port={hostsPort}
-      clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, saved()]]))}
+      clientStatePort={clientStatePort}
       layoutPort={layoutPort}
       panelPort={panelPort}
       newTileId={() => 't-new'}
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   return layoutPort;
 }
 
@@ -565,13 +568,13 @@ describe('App panel placement and close', () => {
     expect(selectedTab('t1')).toBe('p2');
   });
 
-  it('choosing a panel in no tile sends add_panel with no tile and focuses where it lands', async () => {
+  it('choosing a panel in no tile adds it to the focused tile and focuses where it lands', async () => {
     const { layoutPort } = await setup();
     fireEvent.click(document.querySelector('[data-tile-id="t1"] [role="tab"]') as HTMLElement);
     openPalette();
     choose(/^p3/, 'not in a tile');
     await waitFor(() => expect(mutates(layoutPort)).toHaveLength(1));
-    expect(mutates(layoutPort)[0]).toMatchObject({ ops: [{ op: 'add_panel', panel: 'p3', tile: null }] });
+    expect(mutates(layoutPort)[0]).toMatchObject({ ops: [{ op: 'add_panel', panel: 'p3', tile: 't1' }] });
     expect(focused()).toBe('t1');
     act(() =>
       layoutPort.push(
@@ -823,11 +826,11 @@ describe('App records modal and approval', () => {
     b: { type: 'tile', id: 't2', panels: [], active: null },
   };
 
-  async function setup() {
+  async function setup(popups?: PopupBoxes) {
     const panelPort = new MemoryPanelPort();
     panelPort.autoAnswer((panel) => (panel === 'p0' ? content('p0') : recordsContent(panel, '3')));
     const hostsPort = hostsPortOf();
-    const layoutPort = await mount(panelPort, hostsPort);
+    const layoutPort = await mount(panelPort, hostsPort, popups);
     act(() => layoutPort.push(HOST_A, layoutOf(modalRoot)));
     return { panelPort, layoutPort, hostsPort };
   }
@@ -843,6 +846,13 @@ describe('App records modal and approval', () => {
     expect(screen.getByText('1 more waiting')).toBeTruthy();
     await waitFor(() => expect(dialog().querySelector('[data-view-state="current"]')).not.toBeNull());
     expect(dialog().textContent).toContain('hello');
+  });
+
+  it('opens where the user left the popup, and not where the detail popup was', async () => {
+    const detail = { left: 500, top: 300, width: 400, height: 300 };
+    const { panelPort } = await setup({ detail, records: { left: 40, top: 60, width: 640, height: 420 } });
+    emitList(panelPort, [base(), records('a')]);
+    await waitFor(() => expect(dialog().style.cssText).toContain('left: 40px; top: 60px; width: 640px; height: 420px'));
   });
 
   it('modal_close_sends_the_revision_shown', async () => {
@@ -870,6 +880,54 @@ describe('App records modal and approval', () => {
         layoutPort.calls.filter((call) => call.kind === 'mutate').flatMap((call) => (call.kind === 'mutate' ? call.ops : [])),
       ).toEqual([{ op: 'add_panel', panel: 'a', tile: 't1' }]),
     );
+  });
+
+  it('modal_pin_places_the_panel_and_changes_nothing_in_sight_after_a_newer_press', async () => {
+    for (const moved of [false, true]) {
+      const { panelPort, layoutPort } = await setup();
+      const current = () => document.querySelector('[data-tile-id][aria-current="true"]')?.getAttribute('data-tile-id');
+      const front = () => [...document.querySelectorAll('.tile [role="tab"][aria-selected="true"]')].map((tab) => tab.textContent);
+      const pressIn = (id: string) => {
+        const body = document.querySelector(`[data-tile-id="${id}"] .tile-body`) as HTMLElement;
+        fireEvent.mouseDown(body, { detail: 1 });
+        fireEvent.click(body, { detail: 1 });
+      };
+      pressIn('t2');
+      const before = front();
+      emitList(panelPort, [base(), records('a', '3')]);
+      await waitFor(() => expect(dialog()).toBeTruthy());
+      fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+      if (moved) pressIn('t1');
+      await act(async () => panelPort.actions[0]?.resolve());
+      const op = layoutPort.calls.flatMap((call) => (call.kind === 'mutate' ? call.ops : []))[0];
+      const at = moved ? 't1' : 't2';
+      expect(op).toEqual({ op: 'add_panel', panel: 'a', tile: at });
+      const held = modalRoot as Extract<LayoutNode, { type: 'split' }>;
+      const add = (node: LayoutNode): LayoutNode =>
+        (node.type === 'tile' && node.id === at ? { ...node, panels: [...node.panels, 'a'], active: 'a' } : node);
+      act(() => layoutPort.push(HOST_A, { ...layoutOf({ ...held, a: add(held.a), b: add(held.b) }), layoutRevision: '2' as DecimalU64 }));
+      await act(async () => {});
+      expect(current()).toBe(at);
+      if (moved) expect(front()).toEqual(before);
+      else expect(front()).not.toEqual(before);
+      cleanup();
+    }
+  });
+
+  it('modal_pin_that_is_refused_leaves_nothing_for_another_window_to_set_off', async () => {
+    const { panelPort, layoutPort } = await setup();
+    const current = () => document.querySelector('[data-tile-id][aria-current="true"]')?.getAttribute('data-tile-id');
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('invalid_request', 'no')));
+    expect(current()).toBe('t1');
+    const held = modalRoot as Extract<LayoutNode, { type: 'split' }>;
+    act(() => layoutPort.push(HOST_A, {
+      ...layoutOf({ ...held, b: { type: 'tile', id: 't2', panels: ['a'], active: 'a' } }), layoutRevision: '2' as DecimalU64,
+    }));
+    await act(async () => {});
+    expect(current()).toBe('t1');
   });
 
   it('the modal opening leaves the focus where it was, and typed Enter or Space does nothing to it', async () => {
@@ -1036,8 +1094,9 @@ describe('App records modal and approval', () => {
     emitList(panelPort, [untrusted]);
     expect(screen.queryByRole('dialog')).toBeNull();
     fireEvent.click(await screen.findByRole('button', { name: 'Review and approve' }));
-    expect(screen.getByText('Reading the execution manifest…')).toBeTruthy();
+    expect(screen.getByText('Reading what this panel would run…')).toBeTruthy();
     expect(panelPort.manifestSends.map((m) => [m.hostId, m.space, m.panel])).toEqual([[HOST_A, PATH, 'plug']]);
+    expect(screen.getByRole('heading', { name: 'Approve “Findings plug”?' })).toBeTruthy();
     const hash = 'ef'.repeat(32);
     act(() =>
       panelPort.manifestSends[0]?.resolve({
@@ -1065,6 +1124,6 @@ describe('App records modal and approval', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
     expect(panelPort.actions.map((a) => [a.kind, a.panel, a.manifestHash])).toEqual([['approve', 'plug', hash]]);
     await act(async () => panelPort.actions[0]?.resolve());
-    await waitFor(() => expect(screen.queryByText('Approve panel')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /^Approve / })).toBeNull());
   });
 });

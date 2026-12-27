@@ -4,6 +4,9 @@ import { ACTIONS, MAX_ACTIONS, STATE_KEY, isPluginTopic } from '../renderers/vie
 import { isViewGesture, isViewTrigger } from '../renderers/view/viewInteraction';
 import type { SelectionValue, ViewRowGesture, ViewTrigger } from '../renderers/view/viewInteraction';
 
+/** The host's answer to a refresh that was sent: `ignored` when it had moved on from the draw. */
+type RefreshResult = void | 'admitted' | 'ignored';
+
 export type SelectionIntakeResult = 'accepted' | 'refused';
 
 export interface ViewActionContext {
@@ -17,17 +20,17 @@ export interface ViewActionContext {
     intake(value: SelectionValue | null, row?: ViewRowGesture): SelectionIntakeResult | Promise<SelectionIntakeResult>;
   };
   setState?(key: string, value: string, trigger: ViewTrigger): void | Promise<void>;
-  refresh?(trigger: ViewTrigger): void | Promise<void>;
+  refresh?(trigger: ViewTrigger): void | Promise<RefreshResult>;
   /** Only a committed authored plugin View supplies this draw-scoped sink. */
   pluginEmit?(topic: string, payloadJson: string): void | Promise<void>;
 }
 
-type EffectResult = void | SelectionIntakeResult | Promise<void | SelectionIntakeResult>;
+type EffectResult = void | false | SelectionIntakeResult | Promise<void | false | SelectionIntakeResult | RefreshResult>;
 
 function silently(run: () => EffectResult): void {
   try {
     const result = run();
-    if (result !== undefined && typeof result !== 'string') {
+    if (typeof result === 'object') {
       void result.catch(() => undefined);
     }
   } catch {

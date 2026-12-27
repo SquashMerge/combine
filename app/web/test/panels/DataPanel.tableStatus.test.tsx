@@ -11,6 +11,7 @@ import {
 } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DataPanel, type DataPanelProps, type DrawRecords } from '../../src/panels/DataPanel';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { TableStatusHost } from '../../src/panels/tableStatus';
 import { renderRecords } from '../../src/renderers/lazy';
 import type { RenderOutcome } from '../../src/model/render';
@@ -171,6 +172,8 @@ const lines = (section: HTMLElement) =>
   [...section.querySelectorAll(':scope > p')].map((line) => `${line.className}: ${line.textContent}`);
 
 afterEach(() => {
+  // What a table keeps lasts for the run, and every test here draws under one panel ID.
+  forgetPanelView(HOST, '/work', 'p');
   vi.restoreAllMocks();
   document.body.replaceChildren();
 });
@@ -211,14 +214,14 @@ describe('a table panel status on its toolbar line', () => {
   it('keeps_every_problem_a_visible_line_above_the_table', async () => {
     const errors = [{ source: 'jira', code: 'timeout', message: 'slow' }];
     const mounted = await shownPlugin(resultContent('5', TABLE, many(3), errors), { errors: 1 });
-    expect(lines(mounted.section())).toEqual(['data-panel-status: Some sources failed: jira (timeout).']);
+    expect(lines(mounted.section())).toEqual(['data-panel-status: Some sources failed: jira (timeout). slow']);
 
     mounted.rerender(pluginEntry('6', { errors: 1 }));
     await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
     act(() => mounted.port.resultSends[1]?.reject(new PanelRequestError(null, 'timed out')));
     await waitFor(() => expect(lines(mounted.section())).toEqual([
       "data-panel-error: Couldn't load the newer result: timed out",
-      'data-panel-status: Some sources failed: jira (timeout).',
+      'data-panel-status: Some sources failed: jira (timeout). slow',
     ]));
     // The status stays on the toolbar line.
     expect(mounted.section().querySelector('.data-panel-header')).toBeNull();

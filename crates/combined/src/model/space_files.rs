@@ -1,9 +1,10 @@
 //! The two files a space keeps under `.workspace/`: settings.json (the values plugin parameters
-//! may read) and plugins.lock.json (the plugin releases the project pins). Strict parses; pure:
+//! may read, and the project's app URLs) and plugins.lock.json (the plugin releases the project pins). Strict parses; pure:
 //! no I/O.
 
 use std::collections::BTreeMap;
 
+use combine_protocol::{parse_app_urls, AppUrl};
 use serde_json::{Number, Value};
 
 use super::agent::json_len;
@@ -51,10 +52,12 @@ impl SpaceFile {
 pub struct SpaceSettings {
     /// Every well-formed key, including those no parameter binds.
     pub values: BTreeMap<String, Value>,
+    /// The project's app URLs, in the order they are shown.
+    pub app_urls: Vec<AppUrl>,
 }
 
-/// The one encoding the daemon writes settings.json in: `{"version":1,"settings":{…}}` as pretty
-/// JSON with the keys in byte order, and a newline. Every key is kept, those no parameter binds
+/// The one encoding the daemon writes settings.json in: `{"version":1,"settings":{…}}`, with
+/// `"app_urls":[…]` after it when there are any, as pretty JSON with the keys in byte order, and a newline. Every key is kept, those no parameter binds
 /// included; the source's formatting and number spelling aren't. It parses back, with
 /// [`parse_space_settings`], to an equal [`SpaceSettings`].
 pub fn encode_space_settings(settings: &SpaceSettings) -> String {
@@ -62,10 +65,13 @@ pub fn encode_space_settings(settings: &SpaceSettings) -> String {
     struct File<'a> {
         version: u64,
         settings: &'a BTreeMap<String, Value>,
+        #[serde(skip_serializing_if = "<[AppUrl]>::is_empty")]
+        app_urls: &'a [AppUrl],
     }
     let file = File {
         version: 1,
         settings: &settings.values,
+        app_urls: &settings.app_urls,
     };
     let mut text = serde_json::to_string_pretty(&file).unwrap_or_default();
     text.push('\n');
@@ -87,7 +93,7 @@ fn strict(bytes: &[u8], file: &str) -> Result<StrictValue, String> {
 fn top_level<'a>(
     root: &'a StrictValue,
     file: &str,
-    other: &str,
+    others: &[&str],
     members: &str,
 ) -> Result<&'a [(String, StrictValue)], String> {
     let version_ok = root
@@ -100,10 +106,10 @@ fn top_level<'a>(
     };
     if entries
         .iter()
-        .any(|(key, _)| key != "version" && key != other)
+        .any(|(key, _)| key != "version" && !others.contains(&key.as_str()))
     {
         return Err(format!(
-            "{file} has a top-level field other than version and {members}"
+            "{file} has a top-level field other than version{members}"
         ));
     }
     Ok(entries)
@@ -118,13 +124,25 @@ pub fn parse_space_settings(bytes: &[u8]) -> Result<SpaceSettings, String> {
         ));
     }
     let root = strict(bytes, "settings.json")?;
-    let top = top_level(&root, "settings.json", "settings", "settings")?;
+    let top = top_level(
+        &root,
+        "settings.json",
+        &["settings", "app_urls"],
+        ", settings and app_urls",
+    )?;
+    let app_urls = match top.iter().find(|(key, _)| key == "app_urls") {
+        Some((_, list)) => read_app_urls(list)?,
+        None => Vec::new(),
+    };
     let Some(settings) = top
         .iter()
         .find(|(key, _)| key == "settings")
         .map(|(_, v)| v)
     else {
-        return Ok(SpaceSettings::default());
+        return Ok(SpaceSettings {
+            values: BTreeMap::new(),
+            app_urls,
+        });
     };
     let entries = settings
         .as_object()
@@ -164,7 +182,46 @@ pub fn parse_space_settings(bytes: &[u8]) -> Result<SpaceSettings, String> {
         }
         values.insert(key.clone(), value.to_value());
     }
-    Ok(SpaceSettings { values })
+    Ok(SpaceSettings { values, app_urls })
+}
+
+/// Reads `app_urls`: `{ "name", "url", "ports"? }` each, by the rules the wire has too.
+fn read_app_urls(list: &StrictValue) -> Result<Vec<AppUrl>, String> {
+    let StrictValue::Array(items) = list else {
+        return Err("app_urls must be a list".to_owned());
+    };
+    let mut urls = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        let entry = item.as_object().and_then(|fields| {
+            fields
+                .iter()
+                .all(|(key, _)| matches!(key.as_str(), "name" | "url" | "ports"))
+                .then(|| read_app_url(item))?
+        });
+        urls.push(entry.ok_or_else(|| {
+            format!(
+                "app URL {} must be {{ name, url }}, with a list of port numbers as ports if it has more",
+                at + 1
+            )
+        })?);
+    }
+    parse_app_urls(&urls)
+}
+
+fn read_app_url(item: &StrictValue) -> Option<AppUrl> {
+    let ports = match item.get("ports") {
+        None => Vec::new(),
+        Some(StrictValue::Array(ports)) => ports
+            .iter()
+            .map(|port| port.as_number()?.as_u64()?.try_into().ok())
+            .collect::<Option<Vec<u16>>>()?,
+        Some(_) => return None,
+    };
+    Some(AppUrl {
+        name: item.get("name")?.as_str()?.to_owned(),
+        url: item.get("url")?.as_str()?.to_owned(),
+        ports,
+    })
 }
 
 /// What plugins.lock.json pins for one plugin.
@@ -191,7 +248,7 @@ pub fn parse_plugin_lock(bytes: &[u8]) -> Result<PluginLock, String> {
         ));
     }
     let root = strict(bytes, FILE)?;
-    let top = top_level(&root, FILE, "plugins", "plugins")?;
+    let top = top_level(&root, FILE, &["plugins"], " and plugins")?;
     let Some(plugins) = top.iter().find(|(key, _)| key == "plugins").map(|(_, v)| v) else {
         return Ok(PluginLock::default());
     };

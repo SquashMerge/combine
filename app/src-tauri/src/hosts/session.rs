@@ -9,10 +9,11 @@ use std::thread;
 use combine_protocol::{
     read_message, write_message, ClientMessage, DaemonMessage, DecodeError,
     DetailRowSelectedOutcome, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels,
-    ReadError, RequestId, SelectionSetOutcome, SpacePlugins, WatchTerminals,
+    Questions, ReadError, RequestId, SelectionSetOutcome, SpacePlugins, WatchTerminals,
 };
 use serde::Deserialize;
 
+use super::app_urls::AppUrlTraffic;
 use super::attachments::Attachments;
 use super::outbound::{
     is_private_request, ManagementFailure, Outbound, Outgoing, Registration, RequestKind, SendError,
@@ -25,6 +26,7 @@ use super::supervisor::{SessionEnd, SessionIo, SessionPhase};
 use super::terminal_actions::TerminalActionReply;
 use super::terminals::{backend_view, space_views};
 use super::text::display_text;
+use super::web_pages::PageTraffic;
 
 /// Where a host's layout traffic goes, with the panel list that rides the layout watch and the
 /// replies to the watched space's end and remove. The methods mirror the layout and panel methods of [`HostEvents`](super::supervisor::HostEvents).
@@ -36,8 +38,10 @@ pub trait LayoutSink: Send + Sync {
             SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
             SessionPanels::SelectionReply { .. }
             | SessionPanels::SelectionCleared(_)
+            | SessionPanels::Reviews(_)
             | SessionPanels::DetailSelection { .. }
-            | SessionPanels::Detail(_) => {}
+            | SessionPanels::Detail(_)
+            | SessionPanels::Thread(_) => {}
         }
     }
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot);
@@ -47,6 +51,9 @@ pub trait LayoutSink: Send + Sync {
     fn space_plugins(&self, _host_id: &HostId, _plugins: SpacePlugins) {}
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
+    /// What the host says of its web pages, in order. The registration's lock isn't held.
+    fn page_traffic(&self, _host_id: &HostId, _native_session: u64, _traffic: PageTraffic) {}
+    fn app_urls(&self, _host_id: &HostId, _native_session: u64, _traffic: AppUrlTraffic) {}
     fn panel_result_append(&self, _host_id: &HostId, _append: &PanelResultAppend) {}
 }
 
@@ -92,6 +99,13 @@ impl LivePhase {
     }
 }
 
+/// Which requests a management reply can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagementKind {
+    Space,
+    Plugin,
+}
+
 /// Keep the JSON payload of a control frame until the wire decoder has accepted it. A rejected
 /// management body can still have an unambiguous request header. The normal codec owns frame
 /// lengths, allocation bounds and decoding for both control and terminal traffic.
@@ -112,9 +126,9 @@ impl<'a> ControlCapture<'a> {
         }
     }
 
-    /// `None` means this is not recognizably a management receipt. `Some(None)` is a
-    /// management receipt with no usable correlation (including a duplicate request field).
-    fn malformed_management(&self) -> Option<Option<RequestId>> {
+    /// `None` means this is not recognizably a management receipt. A receipt's request is
+    /// `None` when it has no usable correlation (including a duplicate request field).
+    fn malformed_management(&self) -> Option<(ManagementKind, Option<RequestId>)> {
         #[derive(Deserialize)]
         struct Tag {
             #[serde(rename = "type")]
@@ -133,11 +147,13 @@ impl<'a> ControlCapture<'a> {
             return None;
         }
         let tag: Tag = serde_json::from_slice(&self.payload).ok()?;
-        (tag.kind == "space_management_result").then(|| {
-            serde_json::from_slice::<Header>(&self.payload)
-                .ok()
-                .map(|h| h.request)
-        })
+        let kind = match tag.kind.as_str() {
+            "space_management_result" => ManagementKind::Space,
+            "plugin_management_result" => ManagementKind::Plugin,
+            _ => return None,
+        };
+        let header = serde_json::from_slice::<Header>(&self.payload).ok();
+        Some((kind, header.map(|header| header.request)))
     }
 }
 
@@ -215,8 +231,25 @@ impl SessionPhase for LivePhase {
         // backend instance: a pinned panel must not attach or resume before it knows the
         // session's instance, whatever the registry still shows from the last session.
         let mut session: Option<u64> = None;
+        // The daemon sends its Tracker before the first `terminals`, or has no items.
+        let mut tracked = false;
+        // And so for the questions that wait.
+        let mut asked = false;
+        // Whether the pages were told that the host answers.
+        let mut answers = false;
         let native_session = registration.generation();
+        // Only while this session is the host's: a replaced one still reads what was on its way.
+        let page_traffic = |traffic| {
+            registration.notify(|| events.page_traffic(host_id, native_session, traffic));
+        };
+        let app_urls = |traffic| {
+            registration.notify(|| events.app_urls(host_id, native_session, traffic));
+        };
+        // Not under the registry's lock, which the answers to them take. The ways tell by the number
+        // that they are of a session before.
+        let streams = |traffic| events.app_urls(host_id, native_session, traffic);
         let management_reply = |reply| events.management_reply(reply);
+        let plugin_reply = |reply| events.plugin_management_reply(reply);
         let panel_reply = |reply| {
             registration.notify(|| {
                 events.session_panels(host_id, native_session, SessionPanels::Reply(reply));
@@ -257,15 +290,23 @@ impl SessionPhase for LivePhase {
                         Ok(Some(message)) => message,
                         Err(ReadError::Io(e)) => break SessionEnd::Io(e.to_string()),
                         Err(ReadError::Decode(e @ DecodeError::BadJson { .. })) => {
-                            let Some(request) = frame.malformed_management() else {
+                            let Some((kind, request)) = frame.malformed_management() else {
                                 break SessionEnd::Protocol(e.to_string());
                             };
-                            if let Some(request) = request {
-                                registration.management_reply(
-                                    request,
-                                    || Err(ManagementFailure::MalformedReply),
-                                    management_reply,
-                                );
+                            match (kind, request) {
+                                (ManagementKind::Space, Some(request)) => {
+                                    let failed = || Err(ManagementFailure::MalformedReply);
+                                    registration.management_reply(
+                                        request,
+                                        failed,
+                                        management_reply,
+                                    );
+                                }
+                                (ManagementKind::Plugin, Some(request)) => {
+                                    let failed = || Err(ManagementFailure::MalformedReply);
+                                    registration.plugin_reply(request, failed, plugin_reply);
+                                }
+                                (_, None) => {}
                             }
                             continue;
                         }
@@ -280,17 +321,20 @@ impl SessionPhase for LivePhase {
                     };
                     if let DaemonMessage::Error(error) = &message {
                         if error.request.is_some_and(|request| {
+                            let failed = || ManagementFailure::Daemon {
+                                code: error.code,
+                                message: display_text(error.trimmed_message()),
+                            };
                             error.attachment.is_none()
-                                && registration.management_reply(
+                                && (registration.management_reply(
                                     request,
-                                    || {
-                                        Err(ManagementFailure::Daemon {
-                                            code: error.code,
-                                            message: display_text(error.trimmed_message()),
-                                        })
-                                    },
+                                    || Err(failed()),
                                     management_reply,
-                                )
+                                ) || registration.plugin_reply(
+                                    request,
+                                    || Err(failed()),
+                                    plugin_reply,
+                                ))
                         }) {
                             continue;
                         }
@@ -310,6 +354,14 @@ impl SessionPhase for LivePhase {
                     match message {
                         DaemonMessage::Terminals(list) => {
                             notify_detail(registration.watch_spaces(&list.spaces));
+                            if !tracked {
+                                tracked = true;
+                                events.tracker(host_id, Some(Vec::new()));
+                            }
+                            if !asked {
+                                asked = true;
+                                events.questions(host_id, Questions::default());
+                            }
                             let instance = list.backend.instance.clone();
                             match (session, instance) {
                                 (None, instance) => {
@@ -329,6 +381,11 @@ impl SessionPhase for LivePhase {
                                 space_views(host_id, &list),
                                 backend_view(&list),
                             );
+                            if !answers {
+                                answers = true;
+                                page_traffic(PageTraffic::Connected);
+                                app_urls(AppUrlTraffic::Connected);
+                            }
                         }
                         DaemonMessage::Layout(reply) => {
                             if let Some(request) = reply.request {
@@ -357,6 +414,13 @@ impl SessionPhase for LivePhase {
                                 management_reply,
                             );
                         }
+                        DaemonMessage::PluginManagementResult(receipt) => {
+                            registration.plugin_reply(
+                                receipt.request,
+                                || Ok(receipt.result),
+                                plugin_reply,
+                            );
+                        }
                         DaemonMessage::Panel(panel) => {
                             panel_reply(PanelReply::Panel(panel));
                         }
@@ -368,6 +432,18 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::PageRequested(reply) => {
                             panel_reply(PanelReply::PageRequested(reply));
+                        }
+                        DaemonMessage::PanelThreadDone(done) => {
+                            panel_reply(PanelReply::ThreadDone(done));
+                        }
+                        DaemonMessage::PanelThread(push) => {
+                            registration.notify(|| {
+                                events.session_panels(
+                                    host_id,
+                                    native_session,
+                                    SessionPanels::Thread(push),
+                                )
+                            });
                         }
                         DaemonMessage::PanelRefreshRequested(reply) => {
                             registration.refresh_reply(
@@ -447,6 +523,15 @@ impl SessionPhase for LivePhase {
                                 )
                             });
                         }
+                        DaemonMessage::ChangesReviews(reviews) => {
+                            registration.notify(|| {
+                                events.session_panels(
+                                    host_id,
+                                    native_session,
+                                    SessionPanels::Reviews(reviews),
+                                )
+                            });
+                        }
                         DaemonMessage::ExecutionManifest(manifest) => {
                             panel_reply(PanelReply::Manifest(manifest));
                         }
@@ -465,8 +550,69 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PanelCreated(created) => {
                             panel_reply(PanelReply::Created(created));
                         }
+                        DaemonMessage::Files(files) => {
+                            panel_reply(PanelReply::Files(files));
+                        }
+                        DaemonMessage::FileBase(found) => {
+                            panel_reply(PanelReply::FileBase(found));
+                        }
+                        DaemonMessage::Snippet(found) => {
+                            panel_reply(PanelReply::Snippet(found));
+                        }
+                        DaemonMessage::Worktrees(found) => {
+                            panel_reply(PanelReply::Worktrees(found));
+                        }
+                        DaemonMessage::WorktreeCount(count) => {
+                            panel_reply(PanelReply::WorktreeCount(count));
+                        }
+                        DaemonMessage::WorktreeChosen(chosen) => {
+                            panel_reply(PanelReply::WorktreeChosen(chosen));
+                        }
                         DaemonMessage::SettingSaved(saved) => {
                             panel_reply(PanelReply::SettingSaved(saved));
+                        }
+                        DaemonMessage::AppUrls(list) => app_urls(AppUrlTraffic::List(list)),
+                        DaemonMessage::AppUrlsSaved(saved) => app_urls(AppUrlTraffic::Saved {
+                            request: saved.request,
+                            approved: saved.approved,
+                        }),
+                        DaemonMessage::AppUrlApproved(approved) => {
+                            app_urls(AppUrlTraffic::Approved(approved.request));
+                        }
+                        DaemonMessage::ForwardStarted(started) => {
+                            app_urls(AppUrlTraffic::ForwardStarted(started.request));
+                        }
+                        DaemonMessage::ForwardEnded(ended) => {
+                            app_urls(AppUrlTraffic::ForwardEnded(ended));
+                        }
+                        DaemonMessage::StreamData(data) => streams(AppUrlTraffic::Data(data)),
+                        DaemonMessage::StreamRoom(room) => streams(AppUrlTraffic::Room(room)),
+                        DaemonMessage::StreamsArrived(arrived) => {
+                            streams(AppUrlTraffic::Arrived(arrived.bytes));
+                        }
+                        DaemonMessage::StreamEnd(end) => {
+                            streams(AppUrlTraffic::ProgramEnded(end.stream));
+                        }
+                        DaemonMessage::StreamClosed(closed) => {
+                            streams(AppUrlTraffic::Closed(closed));
+                        }
+                        DaemonMessage::PageChanged(change) => {
+                            page_traffic(PageTraffic::Changed(change));
+                        }
+                        DaemonMessage::PageFiles(files) => {
+                            page_traffic(PageTraffic::Files(files));
+                        }
+                        DaemonMessage::PageProblem(problem) => {
+                            page_traffic(PageTraffic::Problem(problem));
+                        }
+                        DaemonMessage::PageData(data) => {
+                            page_traffic(PageTraffic::Data(data));
+                        }
+                        DaemonMessage::PageApproved(approved) => {
+                            page_traffic(PageTraffic::Decided(approved.request));
+                        }
+                        DaemonMessage::PageRevoked(revoked) => {
+                            page_traffic(PageTraffic::Decided(revoked.request));
                         }
                         DaemonMessage::TerminalEnded(ended) => {
                             events
@@ -495,6 +641,18 @@ impl SessionPhase for LivePhase {
                                 host_id,
                                 TerminalActionReply::SubscriptionEnded(ended),
                             );
+                        }
+                        DaemonMessage::Tracker(tracker) => {
+                            tracked = true;
+                            events.tracker(host_id, tracker.items);
+                        }
+                        DaemonMessage::Questions(questions) => {
+                            asked = true;
+                            events.questions(host_id, questions);
+                        }
+                        DaemonMessage::ItemSet(set) => {
+                            events
+                                .terminal_action_reply(host_id, TerminalActionReply::ItemSet(set));
                         }
                         DaemonMessage::Templates(templates) => {
                             events.spawn_reply(host_id, SpawnReply::Templates(templates));
@@ -573,6 +731,16 @@ impl SessionPhase for LivePhase {
                                                 message: display_text(error.trimmed_message()),
                                             },
                                         ),
+                                    Some(RequestKind::AppUrl) => app_urls(AppUrlTraffic::Error {
+                                        request,
+                                        code: error.code,
+                                        message: display_text(error.trimmed_message()),
+                                    }),
+                                    Some(RequestKind::Page) => page_traffic(PageTraffic::Error {
+                                        request,
+                                        code: error.code,
+                                        message: display_text(error.trimmed_message()),
+                                    }),
                                     Some(RequestKind::Spawn) => events.spawn_reply(
                                         host_id,
                                         SpawnReply::Error {
@@ -606,7 +774,7 @@ impl SessionPhase for LivePhase {
             if let Some(session) = session {
                 self.attachments.session_ended_by(host_id, session);
             }
-            registration.retire(
+            registration.retire_session(
                 || {
                     events.layout_disconnected(host_id);
                     events.session_panels(
@@ -616,7 +784,14 @@ impl SessionPhase for LivePhase {
                     );
                 },
                 management_reply,
+                plugin_reply,
             );
+            if answers {
+                // Also of a session that was replaced: the pages tell by its number, and must hear
+                // it when the one in its place never answers.
+                events.page_traffic(host_id, native_session, PageTraffic::Disconnected);
+                events.app_urls(host_id, native_session, AppUrlTraffic::Disconnected);
+            }
             events.spawn_reply(host_id, SpawnReply::Disconnected);
             events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);
             // The reads are over, so nothing the writer still holds will be answered. End the
@@ -642,9 +817,9 @@ mod tests {
     use combine_protocol::{
         Ack, AttachRequestOptions, Attached, AttachmentId, BackendGeneration, BackendInfo,
         CloseReason, Closed, Cursor, Data, Display, Epoch, ErrorCode, ErrorMessage, Fidelity, Gap,
-        HostId, Layout, LayoutNode, LayoutSnapshot, ListTemplates, MutateLayout, RequestId, Seq,
-        SpaceInfo, SpaceKind, Spawned, Started, TemplateInfo, Templates, TermId, Terminals,
-        WatchLayout,
+        HostId, Layout, LayoutNode, LayoutSnapshot, LayoutTab, ListTemplates, MutateLayout,
+        RequestId, Seq, SpaceInfo, SpaceKind, Spawned, Started, TemplateInfo, Templates, TermId,
+        Terminals, WatchLayout,
     };
     use combine_protocol::{
         CreatedBy, ExecutionManifest, GetKind, GetPanel, Kind, KindDefinition, Panel,
@@ -652,7 +827,9 @@ mod tests {
         PanelResultAppend, PanelState, PanelSummary, RecordsJson, Renderer, ResultDescriptor,
         ResultJson,
     };
-    use combine_protocol::{PanelCreated, SettingSaved, SettingsListing, SettingsState};
+    use combine_protocol::{
+        FileBase, FileBaseResult, Files, PanelCreated, SettingSaved, SettingsListing, SettingsState,
+    };
 
     use super::super::attachments::StreamId;
     use super::super::link::{ticking_reader, Connector, Link};
@@ -771,6 +948,7 @@ mod tests {
                 kind: SpaceKind::Folder,
                 terminals: Vec::<TermId>::new(),
                 name: "work".to_string(),
+                sessions: Vec::new(),
             }],
             backend: BackendInfo {
                 id: "herdr-core".to_string(),
@@ -819,6 +997,7 @@ mod tests {
                 .unwrap(),
             reason: combine_protocol::SelectionReason::Restore,
             expected: None,
+            chosen_in: None,
         }
     }
 
@@ -974,6 +1153,11 @@ mod tests {
                 key: "selected_issue".into(),
                 reason: combine_protocol::SelectionClearReason::NoSetter,
             }),
+            DaemonMessage::ChangesReviews(Box::new(combine_protocol::ChangesReviews {
+                space: "/background".into(),
+                view: None,
+                error: None,
+            })),
         ];
         for message in &messages {
             write_message(&mut old.daemon, message).unwrap();
@@ -989,7 +1173,7 @@ mod tests {
         }
         assert_eq!(end_session(current), SessionEnd::Closed);
         let events: Vec<_> = rx.try_iter().collect();
-        assert_eq!(events.len(), 6);
+        assert_eq!(events.len(), 7);
         assert!(events
             .iter()
             .all(|(host, session, _)| host == &host_id(HOST_A) && *session == 2));
@@ -1004,8 +1188,11 @@ mod tests {
         ));
         assert!(matches!(&events[3].2, SessionPanels::Append(_)));
         assert!(matches!(&events[4].2, SessionPanels::SelectionCleared(_)));
+        assert!(
+            matches!(&events[5].2, SessionPanels::Reviews(reviews) if reviews.space == "/background")
+        );
         assert!(matches!(
-            &events[5].2,
+            &events[6].2,
             SessionPanels::Reply(PanelReply::Disconnected)
         ));
     }
@@ -1570,6 +1757,9 @@ mod tests {
                     announcement: None,
                     selection_empty: false,
                     failed_generation: None,
+                    source_approval: None,
+                    worktree: None,
+                    topics: None,
                 },
             }],
         })
@@ -1791,6 +1981,8 @@ mod tests {
             mark: ResultMark::Current,
             fresh_publication: false,
             later_pages: vec![],
+            subject: None,
+            changes: None,
         });
         write_daemon(&mut rig, opened_detail(activation, "selected_issue"));
         let (
@@ -2334,6 +2526,10 @@ mod tests {
                 spaces_live: false,
                 connection_number: DecimalU64(1),
                 backend: None,
+                tracker: Vec::new(),
+                tracker_unsent: false,
+                questions: Vec::new(),
+                questions_total: 0,
             }],
         );
         let events = Arc::new(RegistryEvents(Mutex::new(registry)));
@@ -2361,6 +2557,7 @@ mod tests {
                 changed_ms: None,
             }),
             subscribed: None,
+            prompt_refusal: None,
             name: "claude".to_string(),
         };
         let terminals = Terminals {
@@ -2370,6 +2567,7 @@ mod tests {
                 kind: SpaceKind::Folder,
                 terminals: vec![TermId("t1".to_string())],
                 name: "work".to_string(),
+                sessions: Vec::new(),
             }],
             ..list()
         };
@@ -2391,6 +2589,85 @@ mod tests {
         assert_eq!(agent.kind, Some(AgentKind::Permission));
         assert!(events.0.lock().expect("registry").snapshot().hosts[0].spaces_live);
         assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    /// The Trackers, by their number of items, and the terminal lists handed over, as they came.
+    #[derive(Default)]
+    struct TrackerEvents(Mutex<Vec<String>>);
+
+    impl HostEvents for TrackerEvents {
+        fn connection(&self, _name: &str, _state: ConnectionState) {}
+        fn host_id(&self, _name: &str, _host_id: &HostId) {}
+        fn spaces(&self, _: &HostId, _: Vec<SpaceView>, _: BackendView) {
+            self.0.lock().expect("events").push("spaces".to_string());
+        }
+        fn questions(&self, _: &HostId, list: combine_protocol::Questions) {
+            let event = format!("{} questions", list.total);
+            self.0.lock().expect("events").push(event);
+        }
+        fn tracker(&self, _: &HostId, items: Option<Vec<combine_protocol::TrackerItem>>) {
+            let event = format!("tracker of {:?}", items.map(|items| items.len()));
+            self.0.lock().expect("events").push(event);
+        }
+    }
+
+    /// The events of a session the daemon sends `messages` in.
+    fn tracker_events(messages: &[DaemonMessage]) -> Vec<String> {
+        let events = Arc::new(TrackerEvents::default());
+        let mut rig = start(events.clone());
+        read_client(&mut rig.daemon);
+        for message in messages {
+            write_message(&mut rig.daemon, message).expect("write");
+        }
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        let events = events.0.lock().expect("events");
+        events.clone()
+    }
+
+    /// Only the first terminal list of a connection says that the host has no items, and only
+    /// when no Tracker came before it.
+    #[test]
+    fn only_a_first_terminal_list_empties_the_tracker() {
+        let terminals = || DaemonMessage::Terminals(list());
+        let refused = || {
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::Internal,
+                message: "no list now".to_string(),
+                request: Some(RequestId(1)),
+                attachment: None,
+            })
+        };
+        let tracker = |items| DaemonMessage::Tracker(combine_protocol::Tracker { items });
+        assert_eq!(tracker_events(&[]), [""; 0]);
+        assert_eq!(tracker_events(&[refused()]), [""; 0]);
+        assert_eq!(
+            tracker_events(&[refused(), terminals(), terminals()]),
+            ["tracker of Some(0)", "0 questions", "spaces", "spaces"]
+        );
+        // There are items, though they were too many to send.
+        assert_eq!(
+            tracker_events(&[tracker(None), terminals(), terminals()]),
+            ["tracker of None", "0 questions", "spaces", "spaces"]
+        );
+        // The one tracker event is the message itself.
+        assert_eq!(
+            tracker_events(&[
+                tracker(Some(Vec::new())),
+                terminals(),
+                refused(),
+                terminals()
+            ]),
+            ["tracker of Some(0)", "0 questions", "spaces", "spaces"]
+        );
+        // Questions that came first stay, however many terminal lists follow.
+        let questions = DaemonMessage::Questions(combine_protocol::Questions {
+            total: 2,
+            questions: Vec::new(),
+        });
+        assert_eq!(
+            tracker_events(&[questions, terminals(), terminals()]),
+            ["2 questions", "tracker of Some(0)", "spaces", "spaces"]
+        );
     }
 
     #[test]
@@ -2792,11 +3069,15 @@ mod tests {
         LayoutSnapshot {
             space: "/work".to_string(),
             layout_revision: revision,
-            root: LayoutNode::Tile {
-                id: "t1".to_string(),
-                panels: vec!["p1".to_string()],
-                active: Some("p1".to_string()),
-            },
+            tabs: vec![LayoutTab {
+                id: "main".to_string(),
+                name: None,
+                root: LayoutNode::Tile {
+                    id: "t1".to_string(),
+                    panels: vec!["p1".to_string()],
+                    active: Some("p1".to_string()),
+                },
+            }],
             read_only: false,
             error: None,
             dropped: None,
@@ -3095,6 +3376,116 @@ mod tests {
         assert_eq!(recv(&received), (host_id(HOST_A), SpawnReply::Disconnected));
     }
 
+    struct PageEvents(mpsc::Sender<(u64, PageTraffic)>);
+
+    impl HostEvents for PageEvents {
+        fn connection(&self, _: &str, _: ConnectionState) {}
+        fn host_id(&self, _: &str, _: &HostId) {}
+        fn spaces(&self, _: &HostId, _: Vec<SpaceView>, _: BackendView) {}
+        fn page_traffic(&self, _: &HostId, native_session: u64, traffic: PageTraffic) {
+            self.0.send((native_session, traffic)).unwrap();
+        }
+    }
+
+    #[test]
+    fn page_traffic_goes_on_from_the_first_list_to_the_end_of_the_session() {
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(PageEvents(tx)));
+        read_client(&mut rig.daemon);
+        let changed = combine_protocol::PageChanged {
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            version: Some("v".to_string()),
+            allowed: true,
+            key: Some("k".to_string()),
+        };
+        write_daemon(&mut rig, DaemonMessage::Terminals(list()));
+        write_daemon(&mut rig, DaemonMessage::Terminals(list()));
+        write_daemon(&mut rig, DaemonMessage::PageChanged(changed.clone()));
+        let (session, first) = recv(&rx);
+        assert_eq!(first, PageTraffic::Connected);
+        assert_eq!(recv(&rx), (session, PageTraffic::Changed(changed)));
+
+        let request = rig
+            .outbound
+            .send(&host_id(HOST_A), RequestKind::Page, |request| {
+                ClientMessage::PageVersion(combine_protocol::PageVersion {
+                    request,
+                    space: "/work".to_string(),
+                    panel: "page".to_string(),
+                    version: "v".to_string(),
+                })
+            })
+            .expect("registered");
+        read_client(&mut rig.daemon);
+        let files = combine_protocol::PageFiles {
+            request,
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            version: "v".to_string(),
+            key: "k".to_string(),
+            hosts: Vec::new(),
+            files: Vec::new(),
+        };
+        let data = combine_protocol::PageData {
+            request,
+            offset: 0,
+            size: 1,
+            bytes: vec![1],
+        };
+        write_daemon(&mut rig, DaemonMessage::PageFiles(files.clone()));
+        write_daemon(&mut rig, DaemonMessage::PageData(data.clone()));
+        let problem = combine_protocol::PageProblem {
+            request,
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            version: "v".to_string(),
+            key: "k".to_string(),
+        };
+        write_daemon(&mut rig, DaemonMessage::PageProblem(problem.clone()));
+        write_daemon(
+            &mut rig,
+            error_for(request, ErrorCode::VersionChanged, "it\nchanged"),
+        );
+        assert_eq!(recv(&rx), (session, PageTraffic::Files(files)));
+        assert_eq!(recv(&rx), (session, PageTraffic::Data(data)));
+        assert_eq!(recv(&rx), (session, PageTraffic::Problem(problem)));
+        let error = PageTraffic::Error {
+            request,
+            code: ErrorCode::VersionChanged,
+            message: "it changed".to_string(),
+        };
+        assert_eq!(recv(&rx), (session, error));
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        assert_eq!(recv(&rx), (session, PageTraffic::Disconnected));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn page_traffic_of_a_replaced_session_ends_with_the_replacement() {
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(PageEvents(tx)));
+        read_client(&mut rig.daemon);
+        write_daemon(&mut rig, DaemonMessage::Terminals(list()));
+        let (session, first) = recv(&rx);
+        assert_eq!(first, PageTraffic::Connected);
+        // The next session took the host over and hasn't said anything yet.
+        let (next, _queue) = mpsc::channel();
+        let replacement = rig.outbound.register(&host_id(HOST_A), next);
+        let revoked = combine_protocol::PageChanged {
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            version: Some("v".to_string()),
+            allowed: false,
+            key: None,
+        };
+        write_daemon(&mut rig, DaemonMessage::PageChanged(revoked));
+        end_session(rig);
+        assert_eq!(recv(&rx), (session, PageTraffic::Disconnected));
+        assert!(rx.try_recv().is_err());
+        drop(replacement);
+    }
+
     fn panel_content(request: RequestId) -> Panel {
         Panel {
             request,
@@ -3107,6 +3498,7 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         }
     }
 
@@ -3133,6 +3525,8 @@ mod tests {
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
                 plugin: None,
+                file: None,
+                page: None,
             }],
             closed: Vec::new(),
             skipped: Vec::new(),
@@ -3156,6 +3550,7 @@ mod tests {
                     request,
                     space: "/work".to_string(),
                     panel: "gone".to_string(),
+                    from: None,
                 })
             })
             .expect("registered");
@@ -3292,7 +3687,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_created_and_setting_saved_reach_the_panel_sink() {
+    fn panel_created_files_and_setting_saved_reach_the_panel_sink() {
         let (mut rig, received) = layout_rig();
         let host = host_id(HOST_A);
         let created = PanelCreated {
@@ -3308,6 +3703,29 @@ mod tests {
         assert_eq!(
             recv(&received),
             LayoutEvent::PanelReply(host.clone(), PanelReply::Created(created))
+        );
+        let files = Files {
+            request: RequestId(23),
+            space: "/work".to_string(),
+            files: vec!["README.md".to_string()],
+            truncated: true,
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::Files(files.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host.clone(), PanelReply::Files(files))
+        );
+        let found = FileBase {
+            request: RequestId(24),
+            path: "docs/plan.md".to_string(),
+            base: Some("origin/main".to_string()),
+            commit: Some("ab".repeat(20)),
+            result: FileBaseResult::Same,
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::FileBase(found.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host.clone(), PanelReply::FileBase(found))
         );
         let saved = SettingSaved {
             request: RequestId(22),

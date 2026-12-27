@@ -35,11 +35,19 @@ pub struct Rig {
 
 impl Rig {
     pub fn new(store: Arc<dyn FileStore>) -> Rig {
+        Rig::seeded(store, |_| {})
+    }
+
+    /// [`Rig::new`], running `seed` with the space before the server starts, so what it writes
+    /// is there at the daemon's first reads and raises no event.
+    pub fn seeded(store: Arc<dyn FileStore>, seed: impl FnOnce(&SpaceId)) -> Rig {
         let scratch = ShortTempDir::new();
         let (backend, control) = FakeBackend::new(FakeConfig::default());
         let work = work_dir(&scratch);
         fs::create_dir_all(work.join(".git")).unwrap();
         seed_project_terminal(&backend, &scratch);
+        let space = SpaceId(work.to_str().unwrap().to_string());
+        seed(&space);
         let server = server_on(&scratch, "d", Arc::clone(&backend), Arc::clone(&store));
         let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
         refuse_default_herdr_core(&socket, &scratch);
@@ -48,7 +56,7 @@ impl Rig {
             backend,
             control,
             store,
-            space: SpaceId(work.to_str().unwrap().to_string()),
+            space,
             socket,
             scratch,
         }

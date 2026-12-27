@@ -315,7 +315,7 @@ return { present: "cli" in ctx, keys: Object.keys(ctx), frozen: Object.isFrozen(
         value(run.output),
         json!({
             "present": true,
-            "keys": ["params", "cli", "mcp", "event", "events"],
+            "keys": ["params", "cli", "mcp", "event", "events", "check"],
             "frozen": true,
             "kind": "function",
             "assigned": "TypeError",

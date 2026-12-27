@@ -7,6 +7,7 @@ import {
   withSpaceOrder,
 } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { PopupBox, PopupBoxes, PopupKind } from '../../src/model/popupBox';
 
 export type ClientStateWrite =
   | { kind: 'space'; hostId: HostId; path: string; state: ClientSpaceState }
@@ -14,11 +15,29 @@ export type ClientStateWrite =
   | { kind: 'order'; hostId: HostId; spaceOrder: readonly string[] }
   | { kind: 'collapsed'; hostId: HostId; collapsed: boolean };
 
-export class MemoryClientStatePort implements ClientStatePort {
+/** The popups' places, as the app's own file holds them. */
+export class MemoryPopups {
+  popups: PopupBoxes = {};
+  readonly popupWrites: { popup: PopupKind; place: PopupBox | null }[] = [];
+
+  loadPopups(): Promise<PopupBoxes> {
+    return Promise.resolve(this.popups);
+  }
+
+  setPopup(popup: PopupKind, place: PopupBox | null): Promise<void> {
+    this.popupWrites.push({ popup, place });
+    const { [popup]: _old, ...rest } = this.popups;
+    this.popups = place === null ? rest : { ...rest, [popup]: place };
+    return Promise.resolve();
+  }
+}
+
+export class MemoryClientStatePort extends MemoryPopups implements ClientStatePort {
   readonly writes: ClientStateWrite[] = [];
   private readonly states = new Map<HostId, ClientState>();
 
   constructor(initial: ReadonlyMap<HostId, ClientState> = new Map()) {
+    super();
     for (const [hostId, state] of initial) this.states.set(hostId, state);
   }
 

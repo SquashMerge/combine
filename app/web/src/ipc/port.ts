@@ -18,6 +18,11 @@ import type {
   PanelRefreshRequest,
   PanelResultContent,
   PanelsEvent,
+  FileBase,
+  SnippetResult,
+  WorktreeCount,
+  WorktreeList,
+  ProjectFiles,
   RenderReport,
   ScalarValue,
   SelectionMutation,
@@ -25,10 +30,15 @@ import type {
   RelatedSelectionMutation,
   SelectionReply,
 } from '../model/panels';
+import type { NewPanelDraft, NewPanelRequest, StoredThreadEntry, ThreadAction } from '../model/panelThreads';
 import type { JsonObject } from '../model/records';
+import type { PopupBox, PopupBoxes, PopupKind } from '../model/popupBox';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
+import type { AppUrl, AppUrlsEvent } from '../model/appUrls';
+import type { OpenedPage, PageDecision, PagePlace, PageRef, WebPageEvent } from '../model/webPage';
+import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
-import type { ActionSession, PromptOutcome } from '../model/terminalActions';
+import type { ActionSession, ItemAction, SubscriptionTarget, PromptOutcome } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
 
@@ -50,6 +60,10 @@ export interface ClientStatePort {
   setSpaceOrder(hostId: HostId, spaceOrder: readonly string[]): Promise<void>;
   /** Stores whether the host's rail section is collapsed. */
   setCollapsed(hostId: HostId, collapsed: boolean): Promise<void>;
+  /** Where the user left the app's popups, on this machine and for no host. */
+  loadPopups(): Promise<PopupBoxes>;
+  /** Stores where the user left a popup, or forgets it with null. */
+  setPopup(popup: PopupKind, place: PopupBox | null): Promise<void>;
 }
 
 export interface LayoutPort {
@@ -64,6 +78,52 @@ export interface LayoutPort {
   onLayoutEvent(listener: (event: LayoutEvent) => void): Promise<Unsubscribe>;
 }
 
+/**
+ * Web pages, each drawn by the app in a view of its own over Combine's page. `opened` in an
+ * OpenedPage is a number the tile picks, new each time it opens a page: a call with an older one
+ * does nothing, and events carry it.
+ */
+export interface WebPagePort {
+  open(page: OpenedPage, place: PagePlace, visible: boolean): Promise<void>;
+  place(page: OpenedPage, place: PagePlace): Promise<void>;
+  show(page: OpenedPage, visible: boolean): Promise<void>;
+  /** Starts the page again, at its newest version. */
+  reload(page: OpenedPage): Promise<void>;
+  /** Ends the page. What it stored stays. */
+  drop(page: OpenedPage): Promise<void>;
+  /** Deletes what the page stored in this app, whether it is open or not. Rejects with the reason, as a
+   * string, when it is all still there, or when it was begun and isn't known to be done after 10 s. */
+  clearData(page: PageRef): Promise<void>;
+  /** Gives the page the keyboard, as the user asked with a key. */
+  focus(page: OpenedPage): Promise<void>;
+  /** Gives Combine's own page the keyboard back, for something the user asked for there. */
+  focusApp(): Promise<void>;
+  /** Sends the host what the user decided. A `decided` event answers it. */
+  decide(page: OpenedPage, decision: PageDecision): Promise<void>;
+  /** `onInvalid` gets the parse error of a payload the model refused. */
+  onEvent(
+    listener: (event: WebPageEvent) => void,
+    onInvalid: (cause: unknown) => void,
+  ): Promise<Unsubscribe>;
+}
+
+/**
+ * The spaces' app URLs (#520). A page of one is a web page like any other, by the panel
+ * `appPanel(url)`; only opening it is its own.
+ */
+export interface AppUrlPort {
+  open(page: OpenedPage, app: AppUrl, place: PagePlace, visible: boolean): Promise<void>;
+  /** Goes back or forward in the page. */
+  step(page: OpenedPage, url: string, step: 'back' | 'forward'): Promise<void>;
+  /** Deletes what the page of a removed URL stored in this app. */
+  forget(hostId: HostId, space: string, url: string): Promise<void>;
+  /** Replaces the list, provided the host still has `expected`. An event answers the number. */
+  save(hostId: HostId, space: string, expected: readonly AppUrl[], urls: readonly AppUrl[]): Promise<DecimalU64>;
+  /** Lets one open that came with the project. An event answers the number. */
+  approve(hostId: HostId, space: string, app: AppUrl): Promise<DecimalU64>;
+  onEvent(listener: (event: AppUrlsEvent) => void, onInvalid: (cause: unknown) => void): Promise<Unsubscribe>;
+}
+
 export interface SpawnPort {
   listTemplates(hostId: HostId, space: string): Promise<TemplateList>;
   spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<SpawnedTerminal>;
@@ -76,6 +136,21 @@ export interface SpaceManagementPort {
     op: ManagementOp,
     options?: { signal?: AbortSignal; isCurrent?: () => boolean },
   ): Promise<ManagementResult>;
+  hostsChanged(snapshot: HostsSnapshot): void;
+}
+
+export interface PluginManagementPort {
+  /**
+   * Sends one request at a time to each host connection. A list or preview asked for meanwhile
+   * waits, and a newer one replaces it (`superseded`). The signal gives up a list or preview at
+   * any time, and a confirm only until it is sent. Failures are ManagementFailure; one with the
+   * effect `unknown` on a confirm may have changed the host, and is never sent again here.
+   */
+  request(
+    target: PluginHostTarget,
+    op: PluginOp,
+    options?: { signal?: AbortSignal; isCurrent?: () => boolean },
+  ): Promise<PluginOutcome>;
   hostsChanged(snapshot: HostsSnapshot): void;
 }
 
@@ -94,16 +169,22 @@ export interface TerminalActionPort {
     expected: ActionSession,
   ): Promise<void>;
   /**
-   * Ends the event subscription that types into a terminal; resolves `ended`, false when it had
-   * none, and rejects with TerminalActionError. `expected` binds the call to a session as it does
-   * for `endTerminal`.
+   * Ends the event subscription of a terminal, or of a session with no terminal; resolves
+   * `ended`, false when there was none, and rejects with TerminalActionError. `expected` binds
+   * the call to a session as it does for `endTerminal`.
    */
   endSubscription(
     hostId: HostId,
     space: string,
-    terminal: TermId,
+    target: SubscriptionTarget,
     expected: ActionSession,
   ): Promise<boolean>;
+  /**
+   * Does one thing to an item of the host's Tracker; resolves when the host has done it, or had
+   * already, and rejects with TerminalActionError. The change itself comes with the next hosts
+   * snapshot. `expected` binds the call to a session as it does for `endTerminal`.
+   */
+  actOnItem(hostId: HostId, item: DecimalU64, action: ItemAction, expected: ActionSession): Promise<void>;
 }
 
 export interface PromptPort {
@@ -142,9 +223,21 @@ export interface LookPort {
   ): Promise<Unsubscribe>;
 }
 
+/** What would take the page, and the comments in it, away. */
+export type Leaving = 'quit' | 'reload';
+
+export interface QuitPort {
+  /** The app holds a quit or a reload only while this isn't 0. A new page starts at 0. */
+  setUnsentComments(count: number): Promise<void>;
+  /** The app was asked to go and waits for the user. Each request wants its own `shown`. */
+  onQuitRequested(listener: (leave: Leaving) => void): Promise<Unsubscribe>;
+  /** `shown` once the question is in the page, `leave` when the user goes anyway. */
+  answerQuit(answer: 'shown' | 'leave'): Promise<void>;
+}
+
 export interface OpenUrlPort {
-  /** Asks the shell to open the URL in the system browser. Never rejects; a refusal is a no-op. */
-  openUrl(url: string): Promise<void>;
+  /** Asks the shell to open the URL in the system browser. Never rejects; resolves `false` when it wasn't opened. */
+  openUrl(url: string): Promise<false | void>;
 }
 
 export interface PanelPort {
@@ -153,11 +246,39 @@ export interface PanelPort {
     scope: DetailScope, source: DetailSource | RelatedDetailSource,
     onState: (views: readonly DetailView[]) => void, onOutcome?: (outcome: DetailOutcome) => void,
   ): DetailActivation;
+  /**
+   * Stores a request on a panel, or an answer to its question; resolves with the request's ID once
+   * the host has stored it, which says nothing about delivery, and rejects with PanelRequestError.
+   * `expected` binds the call to a session as it does for `TerminalActionPort.endTerminal`.
+   */
+  sendPanelRequest(hostId: HostId, request: NewPanelRequest, expected: ActionSession): Promise<StoredThreadEntry>;
+  /**
+   * Keeps a comment as a draft, or new text for one; resolves with the draft's ID once the host has
+   * stored it, on the same terms as `sendPanelRequest`.
+   */
+  savePanelDraft(hostId: HostId, draft: NewPanelDraft, expected: ActionSession): Promise<StoredThreadEntry>;
+  /** Picks the agent, sends again or closes a request, sends drafts or removes, on the same terms as `sendPanelRequest`. */
+  actOnPanelThread(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    action: ThreadAction,
+    expected: ActionSession,
+  ): Promise<void>;
   /** Resolves once queued, not applied. Outcomes arrive on onPanelsEvent. */
   setSelection(mutation: SelectionMutation): Promise<DecimalU64>;
   onPanelsEvent(listener: (event: PanelsEvent) => void): Promise<Unsubscribe>;
-  /** Through the host's PanelFetchQueue; rejects with PanelRequestError. */
-  fetchPanel(hostId: HostId, space: string, panel: string, urgent: boolean): Promise<PanelContent>;
+  /**
+   * Through the host's PanelFetchQueue; rejects with PanelRequestError. Abort `signal` once nobody
+   * wants the answer: no further request is then sent for it.
+   */
+  fetchPanel(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    urgent: boolean,
+    signal?: AbortSignal,
+  ): Promise<PanelContent>;
   /** A plugin panel's result as announced under `resultId`, through its own limited queue; rejects with PanelRequestError (code `result_gone` once another result replaced it). */
   fetchResult(
     hostId: HostId,
@@ -202,6 +323,26 @@ export interface PanelPort {
     title: string | null,
     tile: string | null,
   ): Promise<string>;
+  /** Opens the project's Markdown file `path` in its one panel, placed in `tile`, or where the daemon decides when null; a panel already in a tile stays there. Resolves with the panel's ID, new or not; rejects with PanelRequestError. */
+  openFile(hostId: HostId, space: string, path: string, tile: string | null): Promise<string>;
+  /** The project's Markdown files, for the user to choose from; rejects with PanelRequestError. */
+  listFiles(hostId: HostId, space: string): Promise<ProjectFiles>;
+  /** The lines the permalink `url` in a Markdown panel names. */
+  fetchSnippet(hostId: HostId, space: string, panel: string, url: string): Promise<SnippetResult>;
+  /** The worktrees of the repository the space is in; rejects with PanelRequestError, whose message is a sentence for the user. */
+  listWorktrees(hostId: HostId, space: string): Promise<WorktreeList>;
+  /** When the worktree at `path` last changed and, with `files`, how many files differ there. A host counts one at a time for a panel, so another call, or one with null, answers this one with `stopped`. */
+  countWorktree(hostId: HostId, space: string, panel: string, path: string | null, files: boolean): Promise<WorktreeCount>;
+  /** Makes a Local changes panel show the worktree at `path`, or the space's folder for null; rejects with PanelRequestError. */
+  chooseWorktree(hostId: HostId, space: string, panel: string, path: string | null): Promise<void>;
+  /** What the file panel's file is at the commit its space compares with, its text whole; `same` when that is still the blob `known`. A host is asked for one at a time. Abort stops waiting and asks for no more parts; rejects with PanelRequestError. */
+  fetchFileBase(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    known: string | null,
+    signal: AbortSignal,
+  ): Promise<FileBase>;
   /** Saves a space setting, as it was shown: `expected` is the value the form saw (null for a key not set). Resolves when the daemon says it is saved, with `approved` false when its approval was not recorded; rejects with PanelRequestError (code `setting_conflict` when the file moved on, `read_only` when Combine cannot write the project's files). */
   saveSetting(
     hostId: HostId,

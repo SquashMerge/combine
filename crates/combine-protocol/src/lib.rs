@@ -17,6 +17,7 @@
 //! The top-level message must still be an object.
 #![forbid(unsafe_code)]
 
+mod app_urls;
 mod client;
 mod codec;
 mod daemon;
@@ -27,23 +28,37 @@ mod handshake;
 mod ids;
 mod layout;
 mod mcp;
+mod object;
+mod page_hosts;
+mod pages;
 mod panels;
+mod plugin_management;
 mod plugins;
 mod results;
 mod space_management;
 mod spawn;
 mod stream;
 mod terminals;
+mod threads;
+mod tracker;
 
+pub use app_urls::{
+    parse_app_urls, AppAddress, AppUrl, AppUrlApproved, AppUrlEntry, AppUrlError, AppUrls,
+    AppUrlsSaved, ApproveAppUrl, ForwardEndReason, ForwardEnded, ForwardStarted, OpenStream,
+    SaveAppUrls, StartForward, StopForward, StreamClosed, StreamData, StreamEnd, StreamOpened,
+    StreamRoom, StreamsArrived, APP_URLS_MAX, APP_URL_MAX_BYTES, APP_URL_NAME_MAX,
+    APP_URL_PORTS_MAX, STREAMS_MAX, STREAMS_UP_MAX, STREAM_CHUNK, STREAM_WINDOW,
+};
 pub use client::{
-    Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
-    CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, EventPayload, Focus,
-    GetExecutionManifest, GetKind, GetPanel, GetPanelResult, Hello, ImageData, ImageFormat, Input,
-    ListTemplates, McpOpen, MutateLayout, PanelRefreshProvenance, PasteImage, PinPanel,
-    RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh,
-    Resize, Resume, SaveSetting, SelectionJson, SelectionReason, SendPrompt, SetDisplay,
-    SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
-    MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
+    Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, BasePart, ChooseWorktree,
+    ChosenIn, ClientMessage, ClosePanel, CountWorktree, CreateAndPlace, Detach, EmitEvent,
+    EndSubscription, EndTerminal, EventPayload, Focus, GetExecutionManifest, GetFileBase, GetKind,
+    GetPanel, GetPanelResult, GetSnippet, Hello, ImageData, ImageFormat, Input, ListFiles,
+    ListTemplates, ListWorktrees, McpOpen, MutateLayout, OpenFile, PanelPart,
+    PanelRefreshProvenance, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
+    RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting, SelectionJson,
+    SelectionReason, SendPrompt, SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout,
+    WatchLayout, WatchTerminals, MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
 };
 pub use client::{
     RelatedDetailList, RelatedDetailLocator, RetireDetailModal, SelectDetailRow,
@@ -52,20 +67,25 @@ pub use client::{
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, EventCursor,
-    EventEmitted, ExecutionManifest, Facts, Fidelity, Gap, ImagePasted, Kind, KindDefinition,
-    Layout, Lost, McpOpened, Ownership, PageRefusalCode, PageRequested, PageRequestedOutcome,
-    Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested,
-    PanelRefreshRequestedOutcome, PanelReopened, PanelResult, PanelResultAppend, Panels,
-    PromptOutcome, PromptSent, Resized, Resumed, Resynced, SelectionClearReason, SelectionCleared,
-    SelectionRefusalCode, SelectionSet, SelectionSetOutcome, SettingSaved, Spawned, Started,
-    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    EventEmitted, ExecutionManifest, Facts, Fidelity, FileBase, FileBaseResult, Files, Gap,
+    ImagePasted, Kind, KindDefinition, Layout, Lost, McpOpened, Ownership, PageRefusalCode,
+    PageRequested, PageRequestedOutcome, Panel, PanelApproved, PanelClosed, PanelCreated,
+    PanelPinned, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult,
+    PanelResultAppend, Panels, PromptOutcome, PromptSent, Resized, Resumed, Resynced,
+    SelectionClearReason, SelectionCleared, SelectionRefusalCode, SelectionSet,
+    SelectionSetOutcome, SettingSaved, Snippet, SnippetFrom, SnippetResult, Spawned, Started,
+    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome, Worktree,
+    WorktreeChosen, WorktreeChosenResult, WorktreeCount, WorktreeCountResult, Worktrees,
+    WorktreesResult,
 };
-pub use daemon::{DetailModalState, DetailOutcome, DetailRowSelected, DetailRowSelectedOutcome};
+pub use daemon::{
+    ChangesReviews, DetailModalState, DetailOutcome, DetailRowSelected, DetailRowSelectedOutcome,
+};
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
 pub use frame::{
     MAX_AUTOMATIC_REPLY, MAX_DATA_CHUNK, MAX_ERROR_DETAIL, MAX_FRAME_LEN, MAX_IMAGE_CHUNK,
-    MAX_INPUT_CHUNK,
+    MAX_INPUT_CHUNK, MAX_PAGE_CHUNK,
 };
 pub use handshake::{
     answer_hello, check_welcome, client_handshake, daemon_handshake, HandshakeError,
@@ -75,12 +95,31 @@ pub use ids::{
     AttachmentId, BackendGeneration, Cursor, Epoch, HostId, OwnershipGeneration, RequestId, Seq,
     TermId,
 };
-pub use layout::{DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, Ratio, SplitDirection};
+pub use layout::{
+    DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab, Ratio, SplitDirection,
+};
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
-pub use panels::{detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX};
+pub use page_hosts::{PageHosts, PageHostsError, PAGE_HOSTS_MAX, PAGE_HOST_MAX_BYTES};
+pub use pages::{
+    AllowPageChanges, ApprovePage, PageApproved, PageAskReason, PageChanged, PageData,
+    PageFileInfo, PageFiles, PageProblem, PageRevoked, PageSummary, PageVersion, ReadPageFile,
+    RevokePage,
+};
 pub use panels::{
-    ClosedPanel, CreatedBy, PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelState,
-    PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
+    detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX, REVIEWS_HANDLE,
+};
+pub use panels::{
+    ClosedPanel, CreatedBy, FollowedFile, PanelError, PanelKind, PanelLifetime, PanelRefresh,
+    PanelState, PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
+};
+pub use plugin_management::{
+    CopyFix, CopyState, FileChange, InstallAction, InstalledPlugin, KeptSources, MissingProgram,
+    NotApprovedReason, PanelManifest, PanelNotApproved, PluginHelperAction, PluginHelperReply,
+    PluginHelperRequest, PluginHome, PluginManagement, PluginManagementResult, PluginOp,
+    PluginOutcome, PluginPreview, PluginRefusalCode, PluginReview, PluginTarget, ProjectState,
+    RemovedSource, ReviewFile, ReviewNote, ReviewPanel, SourceKind, SourceReview, SourceState,
+    StarterRow, ToolReview, UpdatedPanel, UpdatedPanels, NEEDS_APPROVAL_NAMES_MAX,
+    PLUGIN_HELPER_REPLY_MAX_BYTES, PLUGIN_HELPER_REQUEST_MAX_BYTES, UPDATED_PANELS_MAX,
 };
 pub use plugins::{
     CreateParams, PanelTypeListing, ParamListing, ParamType, PluginAvailability, PluginEntry,
@@ -88,8 +127,8 @@ pub use plugins::{
     StringFormat, CREATE_PARAMS_MAX,
 };
 pub use results::{
-    ColumnKind, ManifestParam, ParamSource, RecordsJson, ResultAnnouncement, ResultColumn,
-    ResultDescriptor, ResultJson, ResultMark, XAxis, LATER_PAGES_MAX,
+    ColumnKind, GitOperation, ManifestParam, ParamSource, RecordsJson, ResultAnnouncement,
+    ResultChanges, ResultColumn, ResultDescriptor, ResultJson, ResultMark, XAxis, LATER_PAGES_MAX,
 };
 pub use space_management::{
     ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, DependentTerminal,
@@ -99,6 +138,17 @@ pub use space_management::{
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};
 pub use terminals::{
-    AgentInfo, AgentKind, AgentState, BackendInfo, SpaceInfo, SpaceKind, SubscriptionDelivery,
-    TerminalInfo, TerminalState,
+    AgentInfo, AgentKind, AgentState, BackendInfo, SessionInfo, SpaceInfo, SpaceKind,
+    SubscriptionDelivery, TerminalInfo, TerminalState,
+};
+pub use threads::{
+    AboutThread, Anchor, DiffAnchor, DiffSide, DraftPlace, DraftSend, ItemText, NoteBlock, Only,
+    PanelThread, PanelThreadAction, PanelThreadDone, PanelThreadPush, PartAnchor, PartKind,
+    PassageAnchor, QuotedLine, Said, SavePanelDraft, SendPanelRequest, Subject, TextPart,
+    ThreadAction, ThreadAgent, ThreadDelivery, ThreadDraft, ThreadHold, ThreadMessage,
+    ThreadOrigin, ThreadPhase, ThreadReplyKind, ThreadRequest,
+};
+pub use tracker::{
+    ActOnItem, ItemAction, ItemDoneBy, ItemLink, ItemOwner, ItemSet, ItemStatus, OwnerPresence,
+    Question, Questions, Tracker, TrackerItem, MAX_TIME_MS,
 };

@@ -1,14 +1,17 @@
 //! `panel.json`, `scratch.json` and the encoded size of a `panel` reply.
 
 use combine_protocol::{
-    CreatedBy, DaemonMessage, Panel, PanelError, PanelState, Renderer, RequestId, ResultDescriptor,
-    ResultJson, WireMessage, MAX_FRAME_LEN,
+    CreatedBy, DaemonMessage, PageHosts, Panel, PanelError, PanelState, Renderer, RequestId,
+    ResultDescriptor, ResultJson, WireMessage, MAX_FRAME_LEN,
 };
 use combined::core::{
-    content_file, encode_scratch_meta, encode_view_panel, panel_file_bound, panel_reply_len,
-    parse_scratch_meta, parse_view_panel, PanelSkip, PANEL_MAX_BYTES, RECORDS_FILE,
+    content_file, encode_scratch_meta, encode_view_panel, followed_path, panel_file_bound,
+    panel_reply_len, parse_scratch_meta, parse_view_panel, PanelSkip, PANEL_MAX_BYTES,
+    RECORDS_FILE,
 };
-use combined::model::{PanelBody, PluginPanelFile, PluginRef, SpaceId, ViewPanelFile};
+use combined::model::{
+    FollowedPath, PanelBody, PluginPanelFile, PluginRef, SpaceId, ViewPanelFile,
+};
 
 fn space() -> SpaceId {
     SpaceId("/work/app".to_owned())
@@ -34,6 +37,7 @@ fn panel_reply_len_matches_the_encoded_frame() {
         }),
         descriptor: None,
         result: None,
+        next: None,
     });
     let frame = reply.encode().unwrap();
     assert_eq!(
@@ -72,6 +76,7 @@ fn a_records_panels_reply_is_measured_with_its_descriptor_and_raw_result() {
             x_axis: None,
         })),
         result: Some(Box::new(ResultJson::new(result).unwrap())),
+        next: None,
     });
     let frame = reply.encode().unwrap();
     assert_eq!(
@@ -84,7 +89,7 @@ fn a_records_panels_reply_is_measured_with_its_descriptor_and_raw_result() {
 
 #[test]
 fn the_records_file_is_records_json_and_the_renderer_parses() {
-    assert_eq!(content_file(Renderer::Records), RECORDS_FILE);
+    assert_eq!(content_file(Renderer::Records), Some(RECORDS_FILE));
     assert_eq!(RECORDS_FILE, "records.json");
     assert_eq!(panel_file_bound(RECORDS_FILE), 1_048_576);
     assert_eq!(
@@ -117,6 +122,114 @@ fn the_largest_view_panel_file_encodes_within_8192() {
     assert_eq!(bytes.len(), 3_747);
     assert!(bytes.len() <= PANEL_MAX_BYTES as usize);
     assert_eq!(parse_view_panel("p", &bytes), Ok(file));
+}
+
+#[test]
+fn the_largest_file_panel_encodes_within_8192() {
+    let file = ViewPanelFile {
+        body: PanelBody::File(FollowedPath::parse(&format!("{}.md", "\"".repeat(1_021))).unwrap()),
+        title: Some("\"".repeat(1024)),
+        idempotency_key: Some("\"".repeat(256)),
+        created_by: Some(CreatedBy::Agent {
+            slot: Some("\"".repeat(256)),
+        }),
+        placement: Some("\"".repeat(256)),
+    };
+    let bytes = encode_view_panel(&file);
+    assert_eq!(bytes.len(), 5_806);
+    assert!(bytes.len() <= PANEL_MAX_BYTES as usize);
+    assert_eq!(parse_view_panel("p", &bytes), Ok(file));
+}
+
+#[test]
+fn a_file_goes_only_with_the_markdown_renderer() {
+    let refused = |json: &str| parse(json).unwrap_err().reason();
+    let body = parse(r#"{"version":1,"renderer":"markdown","file":"docs/plan.md"}"#)
+        .unwrap()
+        .body;
+    assert_eq!(
+        body,
+        PanelBody::File(FollowedPath::parse("docs/plan.md").unwrap())
+    );
+    for renderer in ["mermaid", "records"] {
+        assert_eq!(
+            refused(&format!(
+                r#"{{"version":1,"renderer":"{renderer}","file":"a.md"}}"#
+            )),
+            "only a markdown panel can name a file"
+        );
+    }
+    assert_eq!(
+        refused(r#"{"version":1,"plugin":"gh@1/issues","file":"a.md"}"#),
+        "panel.json has both file and plugin; a panel is one or the other"
+    );
+    assert_eq!(
+        refused(r#"{"version":1,"renderer":"markdown","file":"../a.md"}"#),
+        "file: the path leads outside the project"
+    );
+    assert!(refused(r#"{"version":1,"renderer":"markdown","file":7}"#).contains("must be a string"));
+}
+
+#[test]
+fn a_web_panel_names_its_sites() {
+    let hosts = |json: &str| parse(json).map(|file| file.body);
+    let none = Ok(PanelBody::Web(PageHosts::default()));
+    assert_eq!(hosts(r#"{"version":1,"renderer":"web"}"#), none);
+    assert_eq!(hosts(r#"{"version":1,"renderer":"web","hosts":[]}"#), none);
+    assert_eq!(
+        hosts(r#"{"version":1,"renderer":"web","hosts":["*"]}"#),
+        Ok(PanelBody::Web(PageHosts::Any))
+    );
+    let names = r#"{"version":1,"renderer":"web","hosts":["b.example","a.example"]}"#;
+    let two = PageHosts::parse(&["a.example", "b.example"]).unwrap();
+    assert_eq!(hosts(names), Ok(PanelBody::Web(two)));
+    let file = parse(names).unwrap();
+    assert_eq!(parse_view_panel("p", &encode_view_panel(&file)), Ok(file));
+
+    let refused = |json: &str| parse(json).unwrap_err().reason();
+    for bad in [
+        r#""a.example""#,
+        "[7]",
+        r#"["localhost"]"#,
+        r#"["*","a.example"]"#,
+        r#"["127.0.0.1"]"#,
+    ] {
+        let why = refused(&format!(
+            r#"{{"version":1,"renderer":"web","hosts":{bad}}}"#
+        ));
+        assert!(why.starts_with("hosts"), "{bad}: {why}");
+    }
+    let elsewhere = refused(r#"{"version":1,"renderer":"markdown","hosts":[]}"#);
+    assert!(
+        elsewhere.contains("goes only with a web panel"),
+        "{elsewhere}"
+    );
+    assert_eq!(
+        refused(r#"{"version":1,"renderer":"web","file":"a.md"}"#),
+        "only a markdown panel can name a file"
+    );
+}
+
+#[test]
+fn a_typed_path_becomes_one_in_the_project() {
+    let root = "/work/app";
+    for (input, stored) in [
+        ("docs/plan.md", "docs/plan.md"),
+        ("./docs/plan.md", "docs/plan.md"),
+        ("/work/app/docs/plan.md", "docs/plan.md"),
+    ] {
+        assert_eq!(followed_path(root, input).unwrap().as_str(), stored);
+    }
+    assert_eq!(followed_path("/", "/a.md").unwrap().as_str(), "a.md");
+    for (input, why) in [
+        ("/work/apple/plan.md", "the path leads outside the project"),
+        ("/work/app", "the path leads outside the project"),
+        ("../plan.md", "the path leads outside the project"),
+        ("/work/app/.git/x.md", "the path leads into .git"),
+        ("main.rs", "only .md and .markdown files can be shown"),
+    ] {
+        assert_eq!(followed_path(root, input).unwrap_err().to_string(), why);
+    }
 }
 
 #[test]
@@ -189,7 +302,7 @@ fn view_panel_parse_checks_run_in_order_with_their_texts() {
         parse(r#"{"version":1,"renderer":"nope"}"#)
             .unwrap_err()
             .to_string(),
-        "renderer must be \"mermaid\", \"markdown\" or \"records\""
+        "renderer must be \"mermaid\", \"markdown\", \"records\" or \"web\""
     );
     assert_eq!(
         parse(r#"{"version":1,"renderer":"markdown","title":""}"#)
@@ -271,8 +384,8 @@ fn scratch_meta_round_trips_and_refuses_with_its_reasons() {
 
 #[test]
 fn files_and_bounds() {
-    assert_eq!(content_file(Renderer::Mermaid), "diagram.mmd");
-    assert_eq!(content_file(Renderer::Markdown), "content.md");
+    assert_eq!(content_file(Renderer::Mermaid), Some("diagram.mmd"));
+    assert_eq!(content_file(Renderer::Markdown), Some("content.md"));
     assert_eq!(panel_file_bound("panel.json"), 8_192);
     assert_eq!(panel_file_bound("scratch.json"), 8_192);
     assert_eq!(panel_file_bound("content.md"), 1_048_576);

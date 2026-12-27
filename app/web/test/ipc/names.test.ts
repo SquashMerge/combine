@@ -6,9 +6,19 @@ import {
   CLIENT_STATE_COMMAND,
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
+  LIST_FILES_COMMAND,
+  GET_FILE_BASE_COMMAND,
+  GET_SNIPPET_COMMAND,
+  LIST_WORKTREES_COMMAND,
+  COUNT_WORKTREE_COMMAND,
+  CHOOSE_WORKTREE_COMMAND,
+  OPEN_FILE_COMMAND,
   DETAIL_MODAL_CALL_COMMAND,
   CSP_PROBE_REPORT_COMMAND,
+  ACT_ON_PANEL_THREAD_COMMAND,
+  SAVE_PANEL_DRAFT_COMMAND,
   EMIT_PANEL_EVENT_COMMAND,
+  ACT_ON_ITEM_COMMAND,
   END_SUBSCRIPTION_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
@@ -28,10 +38,13 @@ import {
   REPORT_RENDER_COMMAND,
   RETRY_HOST_COMMAND,
   SAVE_SETTING_COMMAND,
+  SEND_PANEL_REQUEST_COMMAND,
   SET_SELECTION_COMMAND,
   SEND_PROMPT_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
+  POPUP_BOXES_COMMAND,
   SET_HOST_COLLAPSED_COMMAND,
+  SET_POPUP_BOX_COMMAND,
   SET_LAST_SPACE_COMMAND,
   SET_SPACE_ORDER_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
@@ -66,6 +79,8 @@ const contract = JSON.parse(
     setLastSpace: string;
     setSpaceOrder: string;
     setHostCollapsed: string;
+    popupBoxes: string;
+    setPopupBox: string;
     watchLayout: string;
     unwatchLayout: string;
     mutateLayout: string;
@@ -95,14 +110,25 @@ const contract = JSON.parse(
     pinPanel: string;
     reopenPanel: string;
     createAndPlace: string;
+    openFile: string;
+    listFiles: string;
+    getFileBase: string;
+    getSnippet: string;
+    listWorktrees: string;
+    countWorktree: string;
+    chooseWorktree: string;
     saveSetting: string;
     setSelection: string;
     detailModalCall: string;
     requestPage: string;
     requestPanelRefresh: string;
     emitPanelEvent: string;
+    sendPanelRequest: string;
+    actOnPanelThread: string;
+    savePanelDraft: string;
     sendPrompt: string;
     endSubscription: string;
+    actOnItem: string;
     cspProbeReport: string;
   };
 };
@@ -116,6 +142,8 @@ it('matches the shared ipc contract fixture', () => {
   expect(SET_LAST_SPACE_COMMAND).toBe(contract.commands.setLastSpace);
   expect(SET_SPACE_ORDER_COMMAND).toBe(contract.commands.setSpaceOrder);
   expect(SET_HOST_COLLAPSED_COMMAND).toBe(contract.commands.setHostCollapsed);
+  expect(POPUP_BOXES_COMMAND).toBe(contract.commands.popupBoxes);
+  expect(SET_POPUP_BOX_COMMAND).toBe(contract.commands.setPopupBox);
   expect(LAYOUT_EVENT).toBe(contract.layoutEvent);
   expect(WATCH_LAYOUT_COMMAND).toBe(contract.commands.watchLayout);
   expect(UNWATCH_LAYOUT_COMMAND).toBe(contract.commands.unwatchLayout);
@@ -137,6 +165,9 @@ it('matches the shared ipc contract fixture', () => {
   expect(READ_CLIPBOARD_IMAGE_COMMAND).toBe(contract.commands.readClipboardImage);
   expect(OPEN_URL_COMMAND).toBe(contract.commands.openUrl);
   expect(PANELS_EVENT).toBe(contract.panelsEvent);
+  expect(SEND_PANEL_REQUEST_COMMAND).toBe(contract.commands.sendPanelRequest);
+  expect(ACT_ON_PANEL_THREAD_COMMAND).toBe(contract.commands.actOnPanelThread);
+  expect(SAVE_PANEL_DRAFT_COMMAND).toBe(contract.commands.savePanelDraft);
   expect(GET_PANEL_COMMAND).toBe(contract.commands.getPanel);
   expect(GET_PANEL_RESULT_COMMAND).toBe(contract.commands.getPanelResult);
   expect(GET_KIND_COMMAND).toBe(contract.commands.getKind);
@@ -147,6 +178,13 @@ it('matches the shared ipc contract fixture', () => {
   expect(PIN_PANEL_COMMAND).toBe(contract.commands.pinPanel);
   expect(REOPEN_PANEL_COMMAND).toBe(contract.commands.reopenPanel);
   expect(CREATE_AND_PLACE_COMMAND).toBe(contract.commands.createAndPlace);
+  expect(OPEN_FILE_COMMAND).toBe(contract.commands.openFile);
+  expect(LIST_FILES_COMMAND).toBe(contract.commands.listFiles);
+  expect(GET_FILE_BASE_COMMAND).toBe(contract.commands.getFileBase);
+  expect(GET_SNIPPET_COMMAND).toBe(contract.commands.getSnippet);
+  expect(LIST_WORKTREES_COMMAND).toBe(contract.commands.listWorktrees);
+  expect(COUNT_WORKTREE_COMMAND).toBe(contract.commands.countWorktree);
+  expect(CHOOSE_WORKTREE_COMMAND).toBe(contract.commands.chooseWorktree);
   expect(SAVE_SETTING_COMMAND).toBe(contract.commands.saveSetting);
   expect(SET_SELECTION_COMMAND).toBe(contract.commands.setSelection);
   expect(DETAIL_MODAL_CALL_COMMAND).toBe(contract.commands.detailModalCall);
@@ -155,5 +193,6 @@ it('matches the shared ipc contract fixture', () => {
   expect(EMIT_PANEL_EVENT_COMMAND).toBe(contract.commands.emitPanelEvent);
   expect(SEND_PROMPT_COMMAND).toBe(contract.commands.sendPrompt);
   expect(END_SUBSCRIPTION_COMMAND).toBe(contract.commands.endSubscription);
+  expect(ACT_ON_ITEM_COMMAND).toBe(contract.commands.actOnItem);
   expect(CSP_PROBE_REPORT_COMMAND).toBe(contract.commands.cspProbeReport);
 });

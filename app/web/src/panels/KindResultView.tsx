@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
+import { type DiffComments, DiffCommentsContext } from '../renderers/view/diffComments';
+import { fillsPanel } from '../renderers/view/diffList';
 import type { ViewPaging } from '../renderers/view/LoadMore';
-import { View, type ViewReadiness } from '../renderers/view/View';
-import type { ViewTables } from '../renderers/view/ViewTable';
+import { View, type ViewProps, type ViewReadiness } from '../renderers/view/View';
 import type { ViewInteraction, ViewVisibilityActions } from '../renderers/view/viewInteraction';
+import type { ViewSites } from '../renderers/view/viewSites';
+import { type ViewTexts, ViewTextsContext } from '../renderers/view/viewTexts';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
 import { attachRenderedLinks } from './renderedLinks';
 import { createViewActionDispatcher } from './viewActionDispatcher';
@@ -21,7 +24,7 @@ export interface KindViewActions {
 }
 
 export function KindResultView({
-  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, tables, privateView,
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, comments, texts, join,
 }: {
   draw: KindDraw;
   preparing: boolean;
@@ -33,9 +36,13 @@ export function KindResultView({
   /** The records to draw and click on, when they aren't the draw's own first page. */
   records?: readonly unknown[];
   paging?: ViewPaging;
-  /** What the panel keeps for the View's tables across its draws. */
-  tables?: ViewTables;
-  privateView?: boolean;
+  /** What the panel keeps for the View's tables and lists across its draws. */
+  sites?: ViewSites;
+  /** Given to the draw on screen alone, so that only its diff is reported and commented on. */
+  comments?: DiffComments | undefined;
+  /** Given as `comments` is: what holds the texts of its record that can be commented on. */
+  texts?: ViewTexts | undefined;
+  join?: ViewProps['join'];
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -50,16 +57,6 @@ export function KindResultView({
     if (preparing || !visible || element === null) return;
     return attachRenderedLinks(element, openUrlPort);
   }, [openUrlPort, preparing, visible]);
-
-  useLayoutEffect(() => {
-    if (privateView && visible) {
-      for (const patch of content.current?.querySelectorAll<HTMLElement>('.combine-view__diff-body') ?? []) {
-        patch.tabIndex = 0;
-        patch.setAttribute('role', 'region');
-        patch.setAttribute('aria-label', 'Patch');
-      }
-    }
-  }, [privateView, visible, records, draw]);
 
   const committed = useRef({ draw, preparing, visible, openUrlPort, actions, records });
   useLayoutEffect(() => {
@@ -124,21 +121,27 @@ export function KindResultView({
       data-view-phase={preparing ? 'preparing' : 'drawn'}
       data-kind-hash={draw.kind.hash}
       data-greyed={greyed ? 'true' : undefined}
+      data-fill={!preparing && fillsPanel(draw.kind.definition.view) ? 'true' : undefined}
       hidden={!visible}
       inert={preparing}
     >
-      <View
-        view={draw.kind.definition.view}
-        records={records ?? draw.content.result.records}
-        nowMs={nowMs}
-        zone={localZone}
-        preparing={preparing}
-        onReadiness={preparing ? ready : undefined}
-        onRelativeBoundary={preparing ? undefined : setBoundary}
-        interaction={interaction}
-        paging={paging}
-        tables={tables}
-      />
+      <DiffCommentsContext.Provider value={comments}>
+      <ViewTextsContext.Provider value={texts}>
+        <View
+          view={draw.kind.definition.view}
+          join={join}
+          records={records ?? draw.content.result.records}
+          nowMs={nowMs}
+          zone={localZone}
+          preparing={preparing}
+          onReadiness={preparing ? ready : undefined}
+          onRelativeBoundary={preparing ? undefined : setBoundary}
+          interaction={interaction}
+          paging={paging}
+          sites={sites}
+        />
+      </ViewTextsContext.Provider>
+      </DiffCommentsContext.Provider>
     </div>
   );
 }

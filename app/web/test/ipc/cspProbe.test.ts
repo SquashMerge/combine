@@ -7,7 +7,7 @@ import {
 } from '../../src/ipc/cspProbe';
 import type { PanelPort } from '../../src/ipc/port';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { PanelRefreshRequest, RenderReport, SelectionMutation } from '../../src/model/panels';
+import type { FileBase, PanelRefreshRequest, RenderReport, SelectionMutation } from '../../src/model/panels';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -165,6 +165,31 @@ describe('withCspProbe', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it('forwards_open_and_list_to_the_wrapped_port', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const opened = port.openFile(host, '/work', 'docs/plan.md', 't1');
+    const listed = port.listFiles(host, '/work');
+    expect(inner.opens).toMatchObject([{ hostId: host, space: '/work', path: 'docs/plan.md', tile: 't1' }]);
+    expect(inner.lists).toMatchObject([{ hostId: host, space: '/work' }]);
+    inner.opens[0]!.resolve('panel-3');
+    inner.lists[0]!.resolve({ files: [], truncated: false });
+    await expect(opened).resolves.toBe('panel-3');
+    await expect(listed).resolves.toEqual({ files: [], truncated: false });
+  });
+
+  it('forwards_a_look_at_the_base_to_the_wrapped_port', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const { signal } = new AbortController();
+    const asked = port.fetchFileBase(host, '/work', 'plan', '1f', signal);
+    expect(inner.bases).toMatchObject([{ hostId: host, space: '/work', panel: 'plan', known: '1f' }]);
+    expect(inner.bases[0]!.signal).toBe(signal);
+    const found: FileBase = { path: 'docs/plan.md', base: 'main', commit: null, version: { type: 'absent' } };
+    inner.bases[0]!.resolve(found);
+    await expect(asked).resolves.toEqual(found);
+  });
+
   it('forwards_create_and_save_to_the_wrapped_port', async () => {
     const inner = new MemoryPanelPort();
     const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
@@ -180,6 +205,27 @@ describe('withCspProbe', () => {
     inner.saves.forEach((send) => send.resolve({ approved: true }));
     await expect(created).resolves.toBe('panel-3');
     await expect(saved).resolves.toEqual({ approved: true });
+  });
+
+  it('forwards_the_panel_thread_methods', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const expected = { connectionNumber: '1' as DecimalU64, instance: 'instance-1' };
+    const request = { space: '/work', panel: 'p', text: 'Why?' };
+    const action = { type: 'close' as const, id: '3' as DecimalU64 };
+    const stored = port.sendPanelRequest(host, request, expected);
+    const acted = port.actOnPanelThread(host, '/work', 'p', action, expected);
+    expect(inner.threadRequests).toMatchObject([{ hostId: host, request, expected }]);
+    expect(inner.threadActions).toMatchObject([{ hostId: host, space: '/work', panel: 'p', action, expected }]);
+    const draft = { space: '/work', panel: 'p', id: '4' as DecimalU64, text: 'Why?' };
+    const saved = port.savePanelDraft(host, draft, expected);
+    expect(inner.threadDrafts).toMatchObject([{ hostId: host, draft, expected }]);
+    inner.threadDrafts.forEach((send) => send.resolve('4' as DecimalU64));
+    await expect(saved).resolves.toEqual({ id: '4', differs: false });
+    inner.threadRequests.forEach((send) => send.resolve('3' as DecimalU64));
+    inner.threadActions.forEach((send) => send.resolve());
+    await expect(stored).resolves.toEqual({ id: '3', differs: false });
+    await expect(acted).resolves.toBeUndefined();
   });
 
   it('reports_timed_out_at_the_deadline', async () => {

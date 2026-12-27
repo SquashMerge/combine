@@ -13,7 +13,7 @@ const LAZY_DIRS = [
 ];
 const RENDERER_LIBRARIES = ['pele', 'markdown-it', 'highlight.js', 'dompurify'];
 const LAZY_ENTRY = 'renderers/lazy.ts';
-const ALLOWED_DYNAMIC = ['./mermaid/render', './markdown/render', './records/render'];
+const ALLOWED_DYNAMIC = ['./mermaid/render', './markdown/render', './markdown/diffColour', './records/render'];
 const ENTRY = 'main.ts';
 
 type FileMap = ReadonlyMap<string, string>;
@@ -251,7 +251,7 @@ const CLEAN_MAP: [string, string][] = [
   ],
   [
     'renderers/lazy.ts',
-    "export async function f() {\n  await import('./mermaid/render');\n  await import('./markdown/render');\n  await import('./records/render');\n}\n",
+    "export async function f() {\n  await import('./mermaid/render');\n  await import('./markdown/render');\n  await import('./markdown/diffColour');\n  await import('./records/render');\n}\n",
   ],
   [
     'renderers/mermaid/render.ts',
@@ -387,7 +387,7 @@ describe('lazy renderer chunking', () => {
           ...CLEAN_MAP.filter(([path]) => path !== LAZY_ENTRY),
           [
             LAZY_ENTRY,
-            "const a = import('./mermaid/render');\nconst b = import('./markdown/render');\nconst r = import('./records/render');\nconst c = import('./sanitize/sanitize');\nconst d = import(name);\n",
+            "const a = import('./mermaid/render');\nconst b = import('./markdown/render');\nconst e = import('./markdown/diffColour');\nconst r = import('./records/render');\nconst c = import('./sanitize/sanitize');\nconst d = import(name);\n",
           ],
         ]),
       );

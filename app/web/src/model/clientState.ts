@@ -1,4 +1,4 @@
-import { type Dict, dictGet, dictWithout, emptyDict } from './dict';
+import { type Dict, dictGet, dictWith, dictWithout, emptyDict } from './dict';
 import {
   type DecimalU64,
   ModelError,
@@ -7,7 +7,14 @@ import {
   compareDecimalU64,
   parseDecimalU64,
 } from './ids';
+import { PANEL_VIEW_KEY, withoutFolds } from './panelView';
 import type { JsonObject } from './records';
+
+/**
+ * A `view` entry is stored only while the host's client state file stays within this: three
+ * quarters of the 1 MiB the native store accepts.
+ */
+export const VIEW_FILE_MAX_BYTES = 786_432;
 
 export interface LastSpace {
   spaceId: string;
@@ -22,6 +29,10 @@ export interface ClientSpaceState {
   /** Canonical daemon JSON text; native state files hold the corresponding JSON values. */
   selectionState?: Dict<string>;
   viewState?: Dict<Dict<unknown>>;
+  /** The layout tab shown; absent while the layout has one tab. */
+  shownTab?: string;
+  /** The focused tile of each layout tab but the shown one, whose focus is `focusedTile`; absent while empty. */
+  tabFocus?: Dict<string>;
 }
 
 export interface ClientState {
@@ -101,6 +112,14 @@ function parseSpaceState(value: unknown, what: string): ClientSpaceState {
   }
   const viewState = parseViewState(r['viewState'], `${what}.viewState`);
   if (viewState !== undefined) state.viewState = viewState;
+  if (r['shownTab'] !== undefined) state.shownTab = str(r['shownTab'], `${what}.shownTab`);
+  if (r['tabFocus'] !== undefined) {
+    const focus = emptyDict<string>();
+    for (const [tab, tile] of Object.entries(asRecord(r['tabFocus'], `${what}.tabFocus`))) {
+      focus[tab] = str(tile, `${what}.tabFocus.${tab}`);
+    }
+    if (Object.keys(focus).length > 0) state.tabFocus = focus;
+  }
   return state;
 }
 
@@ -255,6 +274,64 @@ export function withPanelView(
   if (Object.keys(keys).length === 0) delete next[panelId];
   else next[panelId] = keys;
   return withViewState(state, next);
+}
+
+/** A space as the native file holds it. */
+function storedSpace(state: ClientSpaceState): JsonObject {
+  const selection = emptyDict<unknown>();
+  for (const [key, text] of Object.entries(state.selectionState ?? {})) selection[key] = JSON.parse(text);
+  return {
+    space_id: state.spaceId,
+    focused_tile: state.focusedTile,
+    active_terminal: state.activeTerminal,
+    active_tabs: state.activeTabs,
+    ...(Object.keys(selection).length === 0 ? {} : { selection_state: selection }),
+    ...(state.viewState === undefined ? {} : { view_state: state.viewState }),
+    ...(state.shownTab === undefined ? {} : { shown_tab: state.shownTab }),
+    ...(state.tabFocus === undefined ? {} : { tab_focus: state.tabFocus }),
+  };
+}
+
+/**
+ * The size of the host's client state file, printed as the native store prints it. A float in a
+ * selection can print a few bytes shorter here; the margin below the store's limit covers that.
+ */
+export function storedBytes(state: ClientState): number {
+  const spaces = emptyDict<JsonObject>();
+  for (const [path, space] of Object.entries(state.spaces)) spaces[path] = storedSpace(space);
+  const last = state.lastSpace;
+  const file = {
+    version: state.version,
+    last_space: last === null ? null : { space_id: last.spaceId, selected_at_ms: Number(last.selectedAtMs) },
+    spaces,
+    ...(state.spaceOrder === undefined ? {} : { space_order: state.spaceOrder }),
+    ...(state.collapsed === true ? { collapsed: true } : {}),
+  };
+  // The store ends the file with a newline.
+  return new TextEncoder().encode(JSON.stringify(file, null, 2)).length + 1;
+}
+
+/**
+ * `withPanelView` for the panel's `view` entry, which is removed instead of stored when the host's
+ * file, with `state` as its space at `path`, would pass `VIEW_FILE_MAX_BYTES`.
+ */
+export function withBoundedPanelView(
+  host: ClientState,
+  path: string,
+  state: ClientSpaceState,
+  panelId: string,
+  value: JsonObject | null,
+): ClientSpaceState {
+  const next = withPanelView(state, panelId, PANEL_VIEW_KEY, value);
+  const fits = (space: ClientSpaceState) =>
+    storedBytes({ ...host, spaces: dictWith(host.spaces, path, space) }) <= VIEW_FILE_MAX_BYTES;
+  if (value === null || fits(next)) return next;
+  const shorter = withoutFolds(value);
+  if (shorter !== null && shorter !== value) {
+    const without = withPanelView(state, panelId, PANEL_VIEW_KEY, shorter);
+    if (fits(without)) return without;
+  }
+  return withPanelView(state, panelId, PANEL_VIEW_KEY, null);
 }
 
 /** The space state keeping the view state of the listed panels only; the same object when none is dropped. */

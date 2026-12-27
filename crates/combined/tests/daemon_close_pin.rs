@@ -97,7 +97,7 @@ fn names(layout: &Layout) -> Vec<String> {
     }
     let mut found = Vec::new();
     walk(
-        &serde_json::to_value(&layout.layout.root).unwrap(),
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
         &mut found,
     );
     found
@@ -114,7 +114,7 @@ fn active_of(layout: &Layout) -> Vec<String> {
     }
     let mut found = Vec::new();
     walk(
-        &serde_json::to_value(&layout.layout.root).unwrap(),
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
         &mut found,
     );
     found
@@ -816,6 +816,7 @@ fn a_closed_persistent_panel_is_listed_in_closed_and_reopens_from_its_folder() {
         request: RequestId(5),
         space: rig.space.0.clone(),
         panel: "notes".to_string(),
+        from: None,
     }));
     match other.recv() {
         DaemonMessage::Panel(panel) => assert_eq!(panel.source, "two"),
@@ -862,6 +863,7 @@ fn split_main(client: &mut WireClient, rig: &PanelRig, request: u64, base: u64) 
             new_tile: "side".to_string(),
             ratio: Ratio::new(0.5).unwrap(),
             panel: None,
+            new_first: false,
         }],
     }));
 }
@@ -882,7 +884,11 @@ fn tile_names(layout: &Layout, tile: &str) -> Vec<String> {
         }
         walk(&node["a"], tile).or_else(|| walk(&node["b"], tile))
     }
-    walk(&serde_json::to_value(&layout.layout.root).unwrap(), tile).unwrap_or_default()
+    walk(
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
+        tile,
+    )
+    .unwrap_or_default()
 }
 
 /// The last `layout` among `seen`.

@@ -1,0 +1,127 @@
+/* Over the document and exactly as big, so that nothing in it can make the document longer. */
+.panel-comments {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  pointer-events: none;
+  user-select: none;
+}
+
+.panel-comments > * {
+  position: absolute;
+  pointer-events: auto;
+}
+
+/*
+ * The marks have a margin of their own. It is there without marks too, so that one moves no text. Its
+ * outer 16 px are the overlay scrollbar's, which lies there while the user scrolls and takes the click.
+ * Below, there is room for the Comment button under the last line.
+ */
+.view-panel-page[data-comments] {
+  padding-right: 48px;
+  padding-bottom: 24px;
+}
+
+.panel-comments-mark {
+  right: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  box-sizing: border-box;
+  min-width: 24px;
+  height: 20px;
+  min-height: 0;
+  padding: 0 4px;
+  background: var(--raised);
+  color: var(--lavender);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.panel-comments-mark[data-state="asks"] {
+  color: var(--amber);
+  border-color: var(--amber);
+}
+
+.panel-comments-mark[data-state="done"] {
+  color: var(--text-muted);
+}
+
+.panel-comments-mark[aria-expanded="true"] {
+  border-color: var(--lavender);
+}
+
+.panel-comments-card {
+  right: 48px;
+  z-index: 1;
+  box-sizing: border-box;
+  width: min(460px, 100% - 48px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-left: 3px solid var(--lavender);
+  border-radius: 8px;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.panel-comments-comment {
+  padding: 6px 10px 8px;
+}
+
+.panel-comments-comment + .panel-comments-comment {
+  border-top: 1px solid var(--control-border);
+}
+
+.panel-comments-comment p {
+  margin: 0;
+}
+
+/* Around a part of a diagram. It lies outside the part, whose own line has any colour. */
+.panel-comments > .panel-comments-outline {
+  box-sizing: content-box;
+  margin: -4px;
+  padding: 2px;
+  border: 2px solid var(--diff-mark);
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+.panel-comments > .panel-comments-outline[data-look="picked"] {
+  border-color: var(--lavender);
+}
+
+.panel-comments > .panel-comments-outline[data-look="over"] {
+  border-color: var(--control-border);
+}
+
+.panel-comments-add {
+  z-index: 2;
+  background: var(--raised);
+  border-color: var(--lavender);
+}
+
+.panel-comments-add[data-away]:not(:focus) {
+  /* The Tab key still finds it. */
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+/* A comment's passage, under what find marks. Muted text and code would be too faint in their own colours. */
+::highlight(combine-comment) {
+  background-color: var(--diff-changed);
+  color: var(--text);
+}
+
+/* The one the box or the open card is on. */
+::highlight(combine-comment-picked) {
+  background-color: var(--diff-mark);
+  color: var(--text);
+}

@@ -4,6 +4,7 @@ import type {
   XtermAdapterFactory,
   XtermCallbacks,
 } from '../../src/renderers/terminal/adapter';
+import type { TerminalImages } from '../../src/renderers/terminal/terminalImages';
 import type { TerminalLook } from '../../src/model/look';
 import type { TerminalSize } from '../../src/model/terminal';
 
@@ -32,6 +33,8 @@ export class FakeXterm implements XtermAdapter {
     private readonly log: string[],
     readonly index: number,
     readonly look: TerminalLook,
+    /** The terminal's kept images, which outlive the instance (#441). */
+    readonly images?: TerminalImages,
   ) {
     this.size = size;
     this.log.push(`create ${index}`);
@@ -138,8 +141,8 @@ export interface FakeXtermFactory {
 export function fakeXtermFactory(): FakeXtermFactory {
   const instances: FakeXterm[] = [];
   const log: string[] = [];
-  const factory: XtermAdapterFactory = (host, size, callbacks, look) => {
-    const instance = new FakeXterm(host, size, callbacks, log, instances.length, look);
+  const factory: XtermAdapterFactory = (host, size, callbacks, look, images) => {
+    const instance = new FakeXterm(host, size, callbacks, log, instances.length, look, images);
     instances.push(instance);
     return instance;
   };

@@ -328,6 +328,8 @@ struct Draw {
     first: ResultAnnouncement,
     value: Value,
     key: &'static str,
+    /// The layout tab the window shows, as its rows name it.
+    tab: Option<&'static str>,
 }
 
 impl Draw {
@@ -364,6 +366,30 @@ impl Draw {
         pr: bool,
         placed_source: Option<&str>,
     ) -> Self {
+        Self::with_tabs(
+            trust,
+            source,
+            panel_params,
+            settings,
+            values,
+            pr,
+            placed_source,
+            None,
+        )
+    }
+
+    /// `later` is a panel and its plugin, placed alone in a second layout tab.
+    #[allow(clippy::too_many_arguments)]
+    fn with_tabs(
+        trust: Arc<FixedHostTrust>,
+        source: &str,
+        panel_params: Value,
+        settings: Value,
+        values: &[Value],
+        pr: bool,
+        placed_source: Option<&str>,
+        later: Option<(&str, &str)>,
+    ) -> Self {
         let engine = HeldLoaderEngine::new();
         let server = PanelServer::start(PanelServerConfig {
             host_trust: Some(trust.clone()),
@@ -389,12 +415,26 @@ impl Draw {
         } else {
             (&["list"], "list")
         };
+        let root = json!({"type":"tile","id":"main","panels":panels,"active":active});
+        let layout_file = if let Some((panel, plugin)) = later {
+            server.store.write_outside(
+                &server.space,
+                &format!("panels/{panel}/panel.json"),
+                json!({"version":1,"plugin":plugin})
+                    .to_string()
+                    .into_bytes(),
+            );
+            json!({"version":2,"tabs":[
+                {"id":"main","root":root},
+                {"id":"lt-1","root":{"type":"tile","id":"t-1","panels":[panel],"active":panel}},
+            ]})
+        } else {
+            json!({"version":1,"root":root})
+        };
         server.store.write_outside(
             &server.space,
             "layout.json",
-            json!({"version":1,"root":{"type":"tile","id":"main","panels":panels,"active":active}})
-                .to_string()
-                .into_bytes(),
+            layout_file.to_string().into_bytes(),
         );
         if settings != json!({}) {
             server.store.write_outside(
@@ -462,6 +502,7 @@ impl Draw {
             first,
             value: values[0].clone(),
             key,
+            tab: None,
         }
     }
 
@@ -471,7 +512,7 @@ impl Draw {
     }
 
     fn row_message(&self, id: u64, index: u16, value: &Value) -> ClientMessage {
-        ClientMessage::SelectDetailRow(SelectDetailRow::new(
+        let mut row = SelectDetailRow::new(
             RequestId(id),
             self.server.space.0.clone(),
             self.key.to_owned(),
@@ -481,13 +522,15 @@ impl Draw {
             self.first.result_id,
             index,
             self.first.target_generation,
-        ))
+        );
+        row.layout_tab = self.tab.map(str::to_owned);
+        ClientMessage::SelectDetailRow(row)
     }
 }
 
 fn assert_inactive_tab(layout: &LayoutSnapshot, follower: &str) {
     assert!(
-        matches!(&layout.root, LayoutNode::Tile { panels, active, .. }
+        matches!(&layout.tabs[0].root, LayoutNode::Tile { panels, active, .. }
         if active.as_deref() == Some("list") && panels.iter().any(|panel| panel == follower))
     );
 }
@@ -689,6 +732,7 @@ fn ordinary_gesture(draw: &mut Draw, request: u64, value: &Value) {
         value: SelectionJson::new(value.to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     receive(&draw.owner, ANSWER_WAIT, |message| match message {
         DaemonMessage::SelectionSet(reply) if reply.request == RequestId(request) => {
@@ -938,6 +982,7 @@ fn related_ref_current_entry() {
         value: SelectionJson::new(held.to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     let old_id = source.offer.result_id;
     source.offer = receive(&draw.owner, ANSWER_WAIT, |message| match message {
@@ -1016,7 +1061,7 @@ fn related_ref_ordinary_route() {
                 10,
             );
             assert!(
-                matches!(&draw.layout.root, LayoutNode::Tile { active: actual, .. } if actual.as_deref() == Some(active))
+                matches!(&draw.layout.tabs[0].root, LayoutNode::Tile { active: actual, .. } if actual.as_deref() == Some(active))
             );
         } else if installed {
             place_detail(
@@ -1109,7 +1154,7 @@ fn related_ref_ordinary_route() {
                 }
                 DaemonMessage::Layout(layout) => {
                     assert!(
-                        matches!(&layout.layout.root, LayoutNode::Tile { active: actual, .. } if actual.as_deref() == Some(active))
+                        matches!(&layout.layout.tabs[0].root, LayoutNode::Tile { active: actual, .. } if actual.as_deref() == Some(active))
                     );
                     None
                 }
@@ -1185,6 +1230,7 @@ fn assert_related_value_held(draw: &mut Draw, request: u64, expected: &Value) {
         value: SelectionJson::new(draw.value.to_string()).unwrap(),
         reason: SelectionReason::Restore,
         expected: None,
+        chosen_in: None,
     }));
     receive(&draw.owner, ANSWER_WAIT, |message| match message {
         DaemonMessage::SelectionSet(reply) if reply.request == RequestId(request) => {
@@ -3421,6 +3467,7 @@ fn unresolved_detail_role_only_gates_when_reads_could_match() {
         if let Some(panel) = remove {
             ops.push(LayoutOp::RemovePanel {
                 panel: panel.to_owned(),
+                tile: "main".to_owned(),
             });
         }
         if let Some(panel) = add {
@@ -3444,9 +3491,11 @@ fn unresolved_detail_role_only_gates_when_reads_could_match() {
             }
             _ => None,
         });
-        assert!(matches!(&draw.layout.root, LayoutNode::Tile { panels, .. }
+        assert!(
+            matches!(&draw.layout.tabs[0].root, LayoutNode::Tile { panels, .. }
             if add.is_none_or(|id| panels.iter().any(|panel| panel == id))
-                && remove.is_none_or(|id| panels.iter().all(|panel| panel != id))));
+                && remove.is_none_or(|id| panels.iter().all(|panel| panel != id)))
+        );
     };
     place(&mut draw, 3, Some("other"), None);
     let shown = manifest(&mut draw.owner, &space, "other", 4);
@@ -3624,6 +3673,8 @@ fn snapshot_row_proof_and_watch_scope_are_per_connection() {
                 terminal_id: None,
                 terminal_socket: None,
                 cwd: Some(cwd),
+                agent_socket: None,
+                agent_program: None,
             },
         })
     };
@@ -3669,6 +3720,7 @@ fn ordinary_restore_refusal_and_clear_do_not_open_a_detail() {
             reason,
             value: SelectionJson::new(value.to_string()).unwrap(),
             expected: expected.map(|value| SelectionJson::new(value.to_string()).unwrap()),
+            chosen_in: None,
         })
     };
     draw.owner
@@ -4446,8 +4498,9 @@ impl D2Space {
             ..Default::default()
         });
         let space = &server.space;
+        // Seed the persisted fixture before the watch; its first evaluation reads these inputs.
         for panel in panels {
-            server.store.write_outside(
+            server.store.write_quiet(
                 space,
                 &format!("panels/{}/panel.json", panel.id),
                 json!({"version":1,"plugin":panel.reference})
@@ -4455,7 +4508,7 @@ impl D2Space {
                     .into_bytes(),
             );
         }
-        server.store.write_outside(
+        server.store.write_quiet(
             space,
             "settings.json",
             json!({"version":1,"settings":{
@@ -4479,7 +4532,7 @@ impl D2Space {
                 b: Box::new(b),
             })
             .unwrap();
-        server.store.write_outside(
+        server.store.write_quiet(
             space,
             "layout.json",
             json!({"version":1,"root":layout}).to_string().into_bytes(),
@@ -4502,8 +4555,9 @@ impl D2Space {
             serial: 0,
             served: Cell::new(false),
         };
-        let first = test.d2_watch(Instant::now() + ANSWER_WAIT);
-        test.d2_until_panels(first, Instant::now() + ANSWER_WAIT, |snapshot| {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        let first = test.d2_watch(deadline);
+        let ready = test.d2_until_panels(first, deadline, |snapshot| {
             panels.iter().all(|panel| {
                 snapshot.panels.iter().any(|summary| {
                     summary.id == panel.id
@@ -4519,7 +4573,13 @@ impl D2Space {
             })
         });
         for panel in panels {
-            test.d2_approve(panel.id);
+            let hash = ready
+                .panels
+                .iter()
+                .find(|entry| entry.id == panel.id)
+                .and_then(|entry| entry.plugin.as_ref()?.manifest_hash.as_deref())
+                .expect("the watched panel published its manifest");
+            test.d2_approve(panel.id, hash);
         }
         let deadline = Instant::now() + ANSWER_WAIT;
         let first = test.d2_watch(deadline);
@@ -4578,7 +4638,7 @@ impl D2Space {
             DaemonMessage::Layout(reply) if reply.request == Some(request) => {
                 assert_eq!(reply.layout.space, space);
                 assert_eq!(reply.layout.error, None);
-                assert_eq!(reply.layout.root, self.layout);
+                assert_eq!(reply.layout.tabs[0].root, self.layout);
                 Some(())
             }
             DaemonMessage::Error(error) if error.request == Some(request) => {
@@ -4629,37 +4689,26 @@ impl D2Space {
         })
     }
 
-    fn d2_approve(&mut self, panel: &str) {
+    fn d2_approve(&mut self, panel: &str, hash: &str) {
         let deadline = Instant::now() + ANSWER_WAIT;
         let space = self.server.space.0.clone();
-        let manifest = loop {
-            let request = self.d2_request();
-            self.client
-                .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
-                    request,
-                    space: space.clone(),
-                    panel: panel.to_owned(),
-                }));
-            let reply = self.d2_answer(deadline, |message| match message {
-                DaemonMessage::ExecutionManifest(reply) if reply.request == request => {
-                    Some(Ok(reply))
-                }
-                DaemonMessage::Error(error) if error.request == Some(request) => Some(Err(error)),
-                _ => None,
-            });
-            match reply {
-                    Ok(manifest) => break manifest,
-                    // #408: a watcher reread can briefly withhold even an already resolved manifest.
-                    Err(error)
-                        if error.code == ErrorCode::InvalidRequest
-                            && error.message.ends_with(
-                                "a change to the space's settings or plugin lockfile is still being read",
-                            ) => {}
-                    Err(error) => panic!("{panel}: {error:?}"),
-                }
-        };
+        let request = self.d2_request();
+        self.client
+            .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                request,
+                space: space.clone(),
+                panel: panel.to_owned(),
+            }));
+        let manifest = self.d2_answer(deadline, |message| match message {
+            DaemonMessage::ExecutionManifest(reply) if reply.request == request => Some(reply),
+            DaemonMessage::Error(error) if error.request == Some(request) => {
+                panic!("{panel}: {error:?}")
+            }
+            _ => None,
+        });
         assert_eq!(manifest.space, space);
         assert_eq!(manifest.panel, panel);
+        assert_eq!(manifest.manifest_hash, hash);
         assert!(
             !manifest.approved,
             "{panel} must need separate execution approval"
@@ -5135,4 +5184,228 @@ fn a_private_retry_is_single_use_while_its_run_is_held() {
         PanelRefreshRequestedOutcome::Ignored
     );
     assert_eq!(draw.engine.runs(), slot + 3);
+}
+
+/// Adds a detail panel to the tile `t-1`, in the later layout tab `lt-1`.
+fn place_in_later_tab(draw: &mut Draw, panel: &str, plugin: &str, request: u64) {
+    let space = draw.server.space.0.clone();
+    draw.server.store.write_outside(
+        &draw.server.space,
+        &format!("panels/{panel}/panel.json"),
+        json!({"version":1,"plugin":plugin})
+            .to_string()
+            .into_bytes(),
+    );
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Panels(panels)
+            if panels.panels.iter().any(|item| {
+                item.id == panel
+                    && item
+                        .plugin
+                        .as_ref()
+                        .is_some_and(|plugin| plugin.manifest_hash.is_some())
+            }) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    draw.owner.send(&ClientMessage::MutateLayout(MutateLayout {
+        request: RequestId(request),
+        space,
+        base_layout_revision: draw.layout.layout_revision,
+        ops: vec![LayoutOp::AddPanel {
+            panel: panel.to_owned(),
+            tile: Some("t-1".to_owned()),
+        }],
+    }));
+    draw.layout = receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Layout(reply) if reply.request == Some(RequestId(request)) => {
+            Some(reply.layout)
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+            panic!("{error:?}")
+        }
+        _ => None,
+    });
+}
+
+/// A pull request list with a checks panel in the later tab. Both tabs are on
+/// disk before the daemon starts, so no write of its own is being read back at
+/// a gesture.
+fn draw_beside_a_later_follower() -> Draw {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "github");
+    Draw::with_tabs(
+        trust,
+        "github@2/pull-requests",
+        json!({}),
+        json!({}),
+        &[github_ref(7)],
+        true,
+        None,
+        Some(("checks", "github@2/checks")),
+    )
+}
+
+fn diff_page(path: &str, cursor: Option<&str>) -> Value {
+    json!({
+        "type":"combine/diff@1", "records":[{
+            "path":path, "status":"Added", "binary":false, "additions":1, "deletions":0,
+            "patch":"@@ -0,0 +1 @@\n+text\n", "truncated":false
+        }], "page":{"next_cursor":cursor,"truncated":false}
+    })
+}
+
+/// Approves the popup's Diff view and draws its first page. Returns that run's slot.
+fn approve_the_diff(draw: &mut Draw, activation: u64, handle: &str) -> usize {
+    let space = draw.server.space.0.clone();
+    let shown = manifest(&mut draw.owner, &space, handle, 30);
+    let slot = draw.engine.runs();
+    approve(&mut draw.owner, &space, handle, shown.manifest_hash, 31);
+    assert!(draw.engine.wait_for_runs(slot + 1));
+    held_result(&draw.engine, slot, diff_page("a.txt", Some("second")));
+    snapshot(&draw.owner, activation, |state| {
+        state
+            .views
+            .get(2)
+            .is_some_and(|view| view.plugin.announcement.is_some())
+    });
+    slot
+}
+
+/// Asks for the Diff view's second page, after the first ran in `slot`.
+fn page_the_diff(draw: &mut Draw, handle: &str, slot: usize) {
+    let space = draw.server.space.0.clone();
+    draw.owner.send(&ClientMessage::RequestPage(RequestPage {
+        request: RequestId(32),
+        space,
+        panel: handle.to_owned(),
+        cursor: "second".to_owned(),
+    }));
+    assert!(draw.engine.wait_for_runs(slot + 2));
+    held_result(&draw.engine, slot + 1, diff_page("second.txt", None));
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PageRequested(reply) if reply.request == RequestId(32) => {
+            assert!(
+                matches!(reply.outcome, PageRequestedOutcome::Published { .. }),
+                "{reply:?}"
+            );
+            Some(())
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(32)) => panic!("{error:?}"),
+        _ => None,
+    });
+}
+
+#[test]
+fn a_hidden_tabs_detail_panel_lets_a_row_open_and_page_the_popup() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    let handle = &opened.views[2].panel;
+    let slot = approve_the_diff(&mut draw, 3, handle);
+    page_the_diff(&mut draw, handle, slot);
+}
+
+#[test]
+fn a_hidden_tabs_detail_panel_lets_a_related_link_open_and_page_the_popup() {
+    // A pull request link: the checks panel in the later tab is its follower, and
+    // the list is what makes the space agree on `selected_pr`.
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    let body = linked_record(
+        &draw.value,
+        true,
+        json!([link("pull_request", github_ref(9))]),
+        json!([]),
+    );
+    let source = publish_private_source(&mut draw, body);
+    let space = draw.server.space.0.clone();
+    let mut request = source.locator(&space, 20, RelatedDetailList::Detail, 0);
+    request.layout_tab = Some("main".to_owned());
+    draw.owner
+        .send(&ClientMessage::SelectRelatedDetail(request));
+    assert_eq!(
+        related_receipt(&draw.owner, 20, "selected_pr", &github_ref(9)),
+        DetailOutcome::Opened
+    );
+    let opened = snapshot(&draw.owner, 20, |state| !state.views.is_empty());
+    let handle = &opened.views[2].panel;
+    let slot = approve_the_diff(&mut draw, 20, handle);
+    page_the_diff(&mut draw, handle, slot);
+}
+
+#[test]
+fn a_detail_panel_in_the_shown_later_tab_takes_the_row() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("lt-1");
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Pinned);
+}
+
+#[test]
+fn a_detail_panel_placed_in_the_named_tab_closes_the_popup() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    place_detail(
+        &mut draw,
+        "detail",
+        "github@2/pr-detail",
+        json!({}),
+        "list",
+        41,
+    );
+    snapshot(&draw.owner, 3, |state| state.views.is_empty());
+}
+
+#[test]
+fn a_detail_panel_in_the_shown_later_tab_takes_a_related_link() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    let body = linked_record(
+        &draw.value,
+        true,
+        json!([link("pull_request", github_ref(9))]),
+        json!([]),
+    );
+    let source = publish_private_source(&mut draw, body);
+    let mut request = source.locator(&draw.server.space.0, 20, RelatedDetailList::Detail, 0);
+    request.layout_tab = Some("lt-1".to_owned());
+    draw.owner
+        .send(&ClientMessage::SelectRelatedDetail(request));
+    assert_eq!(
+        related_receipt(&draw.owner, 20, "selected_pr", &github_ref(9)),
+        DetailOutcome::Pinned
+    );
+}
+
+#[test]
+fn a_popup_stays_when_another_layout_tab_changes() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.tab = Some("main");
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    let handle = &opened.views[2].panel;
+    // Approved first: the change's write is read back, and an approval is
+    // refused until it has been. A page request is held until then.
+    let slot = approve_the_diff(&mut draw, 3, handle);
+    place_in_later_tab(&mut draw, "detail", "github@2/pr-detail", 41);
+    page_the_diff(&mut draw, handle, slot);
+}
+
+#[test]
+fn a_row_that_names_no_tab_counts_every_tab_and_an_unknown_tab_holds_none() {
+    let mut draw = draw_beside_a_later_follower();
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Pinned);
+    draw.tab = Some("lt-gone");
+    draw.row(4, 0);
+    assert_eq!(outcome(&draw.owner, 4), DetailOutcome::Opened);
 }

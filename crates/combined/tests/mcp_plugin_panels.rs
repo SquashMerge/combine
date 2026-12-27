@@ -231,6 +231,7 @@ fn default_selection_status_never_borrows_a_client_run(era: Era) {
             .unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
     world
         .next(&world.client, ANSWER_WAIT, |message| match message {
@@ -521,6 +522,7 @@ fn select_issue(world: &mut plugin_support::World, id: Option<&str>, request: u6
             value: SelectionJson::new(value.to_string()).unwrap(),
             reason: SelectionReason::Gesture,
             expected: None,
+            chosen_in: None,
         }));
     world
         .next(&world.client, ANSWER_WAIT, |message| match message {
@@ -2775,6 +2777,8 @@ fn a_known_lockfile_change_that_matches_runs_the_withdrawn_runs_once_after_the_r
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(other.to_str().unwrap().to_string()),
+            agent_socket: None,
+            agent_program: None,
         },
         Era::Legacy,
     );
@@ -2785,6 +2789,8 @@ fn a_known_lockfile_change_that_matches_runs_the_withdrawn_runs_once_after_the_r
             .unwrap()
             .to_owned(),
     );
+    // Its layout is read now: a create's placement can't be checked while that read is held.
+    assert!(!in_other.tool("list_tiles", json!({})).is_error);
     let hash = world.plugin_hash.clone();
     let (holders, stall) =
         queue_behind_a_held_lockfile_read(&mut world, &engine, &gate, &store, &gated_lock(&hash));

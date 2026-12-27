@@ -142,7 +142,7 @@ fn stored(work: &Path) -> combined::model::SpaceLayout {
 }
 
 fn stored_ratio(work: &Path) -> f64 {
-    match stored(work).root {
+    match stored(work).tabs[0].root.clone() {
         SplitNode::Split(split) => split.ratio,
         SplitNode::Tile(_) => panic!("the root is a tile"),
     }
@@ -164,8 +164,8 @@ fn wait_for_stored_ratio(work: &Path, ratio: f64) {
     }
 }
 
-/// Serves a project over real files, splits it and flushes, then leaves one pending
-/// `set_ratio(0.3)` at revision 2. Returns what the tests need.
+/// A server over a project's real files with a client watching it, as the helpers below leave
+/// them.
 struct Pending {
     server: daemon_support::LayoutServer,
     client: WireClient,
@@ -173,7 +173,8 @@ struct Pending {
     _scratch: ShortTempDir,
 }
 
-fn pending_ratio_change() -> Pending {
+/// Serves a project over real files and splits it into `main` | `side` at revision 1, flushed.
+fn flushed_split() -> Pending {
     let scratch = ShortTempDir::new();
     let fallback = scratch.path().join("spaces");
     let store = Arc::new(FsFileStore::with_fallback(&fallback));
@@ -190,6 +191,7 @@ fn pending_ratio_change() -> Pending {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }];
     assert_eq!(mutate(&mut client, &space, 2, 0, split).layout_revision, 1);
     // An unwatch flushes. Its write runs on the layout lane, and the reply to the next watch
@@ -197,22 +199,61 @@ fn pending_ratio_change() -> Pending {
     client.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
     assert_eq!(watch(&mut client, &space, 3).layout_revision, 1);
     wait_for_stored_ratio(&server.work, 0.5);
-
-    let set = vec![LayoutOp::SetRatio {
-        leaves: vec!["main".to_string(), "side".to_string()],
-        ratio: Ratio::new(0.3).unwrap(),
-    }];
-    let reply = mutate(&mut client, &space, 4, 1, set);
-    assert_eq!(reply.layout_revision, 2);
-    assert_eq!(
-        stored_ratio(&server.work),
-        0.5,
-        "the change is still pending"
-    );
     Pending {
         _scratch: scratch,
         server,
         client,
+    }
+}
+
+/// [`flushed_split`] with one pending `set_ratio(0.3)` at revision 2.
+fn pending_ratio_change() -> Pending {
+    let mut p = flushed_split();
+    let space = p.server.work.to_str().unwrap().to_string();
+    let set = vec![LayoutOp::SetRatio {
+        leaves: vec!["main".to_string(), "side".to_string()],
+        ratio: Ratio::new(0.3).unwrap(),
+    }];
+    let reply = mutate(&mut p.client, &space, 4, 1, set);
+    assert_eq!(reply.layout_revision, 2);
+    assert_eq!(
+        stored_ratio(&p.server.work),
+        0.5,
+        "the change is still pending"
+    );
+    p
+}
+
+/// [`flushed_split`] with one pending split of `main` that puts the new tile `top` above it.
+fn pending_new_first_split() -> Pending {
+    let mut p = flushed_split();
+    let space = p.server.work.to_str().unwrap().to_string();
+    let split = vec![LayoutOp::SplitTile {
+        tile: "main".to_string(),
+        dir: SplitDirection::V,
+        new_tile: "top".to_string(),
+        ratio: Ratio::new(0.5).unwrap(),
+        panel: None,
+        new_first: true,
+    }];
+    assert_eq!(
+        mutate(&mut p.client, &space, 4, 1, split).layout_revision,
+        2
+    );
+    p
+}
+
+fn tile_ids(root: &LayoutNode) -> Vec<String> {
+    match root {
+        LayoutNode::Split { a, b, .. } => [tile_ids(a), tile_ids(b)].concat(),
+        LayoutNode::Tile { id, .. } => vec![id.clone()],
+    }
+}
+
+fn stored_tile_ids(node: &SplitNode) -> Vec<String> {
+    match node {
+        SplitNode::Split(split) => [stored_tile_ids(&split.a), stored_tile_ids(&split.b)].concat(),
+        SplitNode::Tile(tile) => vec![tile.id.as_str().to_string()],
     }
 }
 
@@ -237,6 +278,7 @@ fn dropping_a_fixture_with_an_unwritten_layout_leaves_no_folder_behind() {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }];
     assert_eq!(mutate(&mut client, &space, 2, 0, split).layout_revision, 1);
     assert!(
@@ -264,16 +306,20 @@ fn outside_edit_to_other_fields_keeps_pending_change_and_writes_both() {
     let push = layout_reply(&p.client, None);
     assert_eq!(push.layout_revision, 3);
     assert_eq!(push.dropped, None, "a disjoint edit drops nothing");
-    assert_eq!(main_panels(&push.root), ["p1"], "the outside edit wins");
     assert_eq!(
-        ratio_of(&push.root),
+        main_panels(&push.tabs[0].root),
+        ["p1"],
+        "the outside edit wins"
+    );
+    assert_eq!(
+        ratio_of(&push.tabs[0].root),
         0.3,
         "the pending change is re-applied"
     );
 
     assert!(p.server.server.shutdown().is_none());
     let file = stored(&p.server.work);
-    match file.root {
+    match file.tabs[0].root.clone() {
         SplitNode::Split(split) => {
             assert_eq!(split.ratio, 0.3);
             match *split.a {
@@ -292,7 +338,7 @@ fn outside_edit_to_same_field_wins_and_reports_dropped_change() {
 
     let push = layout_reply(&p.client, None);
     assert_eq!(push.layout_revision, 3);
-    assert_eq!(ratio_of(&push.root), 0.7, "the outside edit wins");
+    assert_eq!(ratio_of(&push.tabs[0].root), 0.7, "the outside edit wins");
     let dropped = push
         .dropped
         .expect("the pending change is reported dropped");
@@ -300,6 +346,45 @@ fn outside_edit_to_same_field_wins_and_reports_dropped_change() {
 
     assert!(p.server.server.shutdown().is_none());
     assert_eq!(stored_ratio(&p.server.work), 0.7, "nothing was re-applied");
+}
+
+#[test]
+fn new_first_split_rebases_over_a_disjoint_outside_edit() {
+    let mut p = pending_new_first_split();
+    outside_write(&p.server.work, &outside_json(0.7, &["p1"]));
+
+    let push = layout_reply(&p.client, None);
+    assert_eq!(push.layout_revision, 3);
+    assert_eq!(push.dropped, None, "a disjoint edit drops nothing");
+    assert_eq!(ratio_of(&push.tabs[0].root), 0.7, "the outside edit wins");
+    assert_eq!(tile_ids(&push.tabs[0].root), ["top", "main", "side"]);
+
+    assert!(p.server.server.shutdown().is_none());
+    assert_eq!(
+        stored_tile_ids(&stored(&p.server.work).tabs[0].root),
+        ["top", "main", "side"]
+    );
+}
+
+#[test]
+fn new_first_split_is_dropped_by_an_overlapping_outside_edit() {
+    let mut p = pending_new_first_split();
+    let restructured = r#"{"version":1,"root":{"type":"split","dir":"v","ratio":0.6,
+        "a":{"type":"tile","id":"main","panels":[],"active":null},
+        "b":{"type":"tile","id":"other","panels":[],"active":null}},"groups":[]}"#;
+    outside_write(&p.server.work, restructured);
+
+    let push = layout_reply(&p.client, None);
+    assert_eq!(push.layout_revision, 3);
+    assert_eq!(tile_ids(&push.tabs[0].root), ["main", "other"]);
+    let dropped = push.dropped.expect("the pending split is reported dropped");
+    assert_eq!(dropped.op_count, 1);
+
+    assert!(p.server.server.shutdown().is_none());
+    assert_eq!(
+        stored_tile_ids(&stored(&p.server.work).tabs[0].root),
+        ["main", "other"]
+    );
 }
 
 /// AC2 "a quit flushes immediately", on the path a normal client quit takes: the socket closes,
@@ -323,6 +408,7 @@ fn normal_connection_close_flushes_pending_layout() {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }];
     assert_eq!(mutate(&mut client, &space, 2, 0, split).layout_revision, 1);
     assert!(!layout_path.exists(), "nothing is written before the close");
@@ -438,6 +524,7 @@ fn split_main() -> Vec<LayoutOp> {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }]
 }
 
@@ -559,7 +646,7 @@ fn held_change_is_written_once_the_file_can_be_read() {
     };
     assert_eq!(push.error, None);
     assert_eq!(push.dropped, None);
-    assert_eq!(ratio_of(&push.root), 0.5);
+    assert_eq!(ratio_of(&push.tabs[0].root), 0.5);
 
     assert!(server.server.shutdown().is_none());
     assert_eq!(stored_ratio(&server.work), 0.5);
@@ -601,7 +688,11 @@ fn oversized_layout_file_is_invalid_and_never_replaced() {
         snapshot.layout_revision,
         split_main(),
     );
-    assert_eq!(ratio_of(&reply.root), 0.5, "the change is held in memory");
+    assert_eq!(
+        ratio_of(&reply.tabs[0].root),
+        0.5,
+        "the change is held in memory"
+    );
     assert_eq!(reply.error.as_deref(), Some(too_large));
     std::thread::sleep(std::time::Duration::from_millis(300));
     client.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
@@ -610,7 +701,11 @@ fn oversized_layout_file_is_invalid_and_never_replaced() {
         space: space.clone(),
     }));
     let held = answer(&client, 3);
-    assert_eq!(ratio_of(&held.root), 0.5, "the held change was dropped");
+    assert_eq!(
+        ratio_of(&held.tabs[0].root),
+        0.5,
+        "the held change was dropped"
+    );
     assert_eq!(held.error.as_deref(), Some(too_large));
     assert!(server.server.shutdown().is_none());
 
@@ -697,14 +792,17 @@ fn a_placement_and_an_overlapping_outside_edit() {
     outside_write(&server.work, &outside_json(0.5, &["p1"]));
 
     let mut client = WireClient::open(&server.socket).0;
-    assert_eq!(main_panels(&watch(&mut client, &space, 1).root), ["p1"]);
+    assert_eq!(
+        main_panels(&watch(&mut client, &space, 1).tabs[0].root),
+        ["p1"]
+    );
     server
         .server
         .panels()
         .create(&SpaceId(space.clone()), placed("p9"))
         .unwrap();
     let push = layout_reply(&client, None);
-    assert_eq!(main_panels(&push.root), ["p1", "p9"]);
+    assert_eq!(main_panels(&push.tabs[0].root), ["p1", "p9"]);
     assert_eq!(push.dropped, None);
 
     outside_write(&server.work, &outside_json(0.5, &["p1", "p2"]));
@@ -715,8 +813,8 @@ fn a_placement_and_an_overlapping_outside_edit() {
         }
     };
     assert_eq!(push.dropped.unwrap().op_count, 1);
-    assert_eq!(main_panels(&push.root), ["p1", "p2", "p9"]);
-    match &push.root {
+    assert_eq!(main_panels(&push.tabs[0].root), ["p1", "p2", "p9"]);
+    match &push.tabs[0].root {
         LayoutNode::Split { a, .. } => match &**a {
             LayoutNode::Tile { active, .. } => assert_eq!(active.as_deref(), Some("p1")),
             LayoutNode::Split { .. } => panic!("not a tile"),
@@ -726,7 +824,7 @@ fn a_placement_and_an_overlapping_outside_edit() {
 
     assert!(server.server.shutdown().is_none());
     let file = stored(&server.work);
-    let SplitNode::Split(split) = file.root else {
+    let SplitNode::Split(split) = file.tabs[0].root.clone() else {
         panic!("the root is a tile");
     };
     let SplitNode::Tile(main) = *split.a else {
@@ -734,4 +832,55 @@ fn a_placement_and_an_overlapping_outside_edit() {
     };
     let held: Vec<&str> = main.panels.iter().map(|panel| panel.as_str()).collect();
     assert_eq!(held, ["p1", "p2", "p9"]);
+}
+
+/// Two tabs: `main` as [`outside_json`] has it, and `two` of the tile `c`.
+fn tabbed_json(main_panel: &str, second_panels: &str) -> String {
+    format!(
+        r#"{{"version":2,"tabs":[
+        {{"id":"main","root":{{"type":"tile","id":"main","panels":["{main_panel}"],"active":"{main_panel}"}}}},
+        {{"id":"two","root":{{"type":"tile","id":"c","panels":{second_panels},"active":"q1"}}}}]}}"#
+    )
+}
+
+#[test]
+fn two_tabs_edited_by_file_and_client_both_survive() {
+    let scratch = ShortTempDir::new();
+    let fallback = scratch.path().join("spaces");
+    let store = Arc::new(FsFileStore::with_fallback(&fallback));
+    let mut server = layout_server(&scratch, "o", store, HOUR, |_, backend| {
+        seed_project_terminal(backend, &scratch)
+    });
+    refuse_default_herdr_core(&server.socket, &scratch);
+    let space = server.work.to_str().unwrap().to_string();
+    fs::create_dir_all(server.work.join(".workspace")).unwrap();
+    outside_write(&server.work, &tabbed_json("p1", r#"["q1","q2"]"#));
+
+    let mut client = WireClient::open(&server.socket).0;
+    let opened = watch(&mut client, &space, 1);
+    assert_eq!(main_panels(&opened.tabs[0].root), ["p1"]);
+    let add = vec![LayoutOp::AddPanel {
+        panel: "p9".to_string(),
+        tile: Some("main".to_string()),
+    }];
+    let held = mutate(&mut client, &space, 2, opened.layout_revision, add);
+    assert_eq!(main_panels(&held.tabs[0].root), ["p1", "p9"]);
+
+    outside_write(&server.work, &tabbed_json("p1", r#"["q1"]"#));
+
+    let push = layout_reply(&client, None);
+    assert_eq!(push.dropped, None, "the edit is in the other tab");
+    assert_eq!(main_panels(&push.tabs[0].root), ["p1", "p9"]);
+    assert!(server.server.shutdown().is_none());
+    let file = stored(&server.work);
+    let panels = |tab: usize| match &file.tabs[tab].root {
+        SplitNode::Tile(tile) => tile
+            .panels
+            .iter()
+            .map(|panel| panel.as_str())
+            .collect::<Vec<_>>(),
+        SplitNode::Split(_) => panic!("not a tile"),
+    };
+    assert_eq!(panels(0), ["p1", "p9"]);
+    assert_eq!(panels(1), ["q1"]);
 }

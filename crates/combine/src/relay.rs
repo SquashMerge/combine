@@ -18,6 +18,8 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::ancestry;
+
 /// The longest line the shim sends: one frame's worth of JSON.
 const MAX_LINE: usize = 1_048_576;
 /// The longest request `id` the shim echoes in a reply it writes itself.
@@ -29,7 +31,9 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const STDIN_BUFFER: usize = 64 * 1024;
 const OPEN_REQUEST: RequestId = RequestId(1);
 
-/// The caller's environment, read once: empty values count as unset.
+/// The caller's environment, read once: empty values count as unset. Under a shared service the
+/// terminal it names is another agent's, so it is left out. Of Claude Code's messaging variables
+/// only the socket's path is sent, never the token or the session ID.
 pub fn caller_from_env() -> McpCaller {
     let var = |name: &str| {
         std::env::var_os(name)
@@ -37,12 +41,16 @@ pub fn caller_from_env() -> McpCaller {
             .and_then(|value| value.into_string().ok())
     };
     let pwd = std::env::var_os("PWD").filter(|value| !value.is_empty());
+    let found = ancestry::ancestry();
+    let claim = |name: &str| var(name).filter(|_| !found.drops_claim);
     McpCaller {
-        terminal_id: var("HC_TERMINAL_ID"),
-        terminal_socket: var("HC_TERMINAL_SOCKET"),
+        terminal_id: claim("HC_TERMINAL_ID"),
+        terminal_socket: claim("HC_TERMINAL_SOCKET"),
         cwd: std::env::current_dir()
             .ok()
             .and_then(|current| caller_cwd(pwd.as_deref(), &current)),
+        agent_socket: var("CLAUDE_CODE_MESSAGING_SOCKET"),
+        agent_program: found.agent_program.map(str::to_owned),
     }
 }
 
@@ -459,7 +467,8 @@ fn relay_daemon(reader: &mut BufReader<UnixStream>) -> ! {
 #[cfg(test)]
 mod tests {
     use combine_protocol::{
-        EventCursor, EventEmitted, JsonRpcMessage, SpaceManagementOutcome, SpaceManagementResult,
+        EventCursor, EventEmitted, JsonRpcMessage, PluginManagementResult, PluginOutcome,
+        SpaceManagementOutcome, SpaceManagementResult,
     };
 
     use super::*;
@@ -483,6 +492,14 @@ mod tests {
         let (message, _) = DaemonMessage::decode(&frame).unwrap();
         assert!(mcp_line(&message).is_none());
 
+        let receipt = DaemonMessage::PluginManagementResult(PluginManagementResult {
+            request: RequestId(4),
+            result: PluginOutcome::Unknown {},
+        });
+        let frame = receipt.encode().unwrap();
+        let (message, _) = DaemonMessage::decode(&frame).unwrap();
+        assert!(mcp_line(&message).is_none());
+
         let json_rpc = DaemonMessage::Mcp(Mcp {
             message: JsonRpcMessage::new("{\r\n\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}".into())
                 .unwrap(),
@@ -495,6 +512,7 @@ mod tests {
         for text in [
             br#"{"type":"emit_event","request":4,"space":"/work","panel":"issues","result_id":1,"topic":"plugin/issues/chosen","payload":{}}"#.as_slice(),
             br#"{"type":"space_management","request":4,"host_id":"h","instance":"i","op":{"type":"inventory"}}"#,
+            br#"{"type":"plugin_management","request":4,"host_id":"h","op":{"type":"list"}}"#,
         ] {
             let Line::Frame(frame) = classify_line(text) else {
                 panic!("expected an opaque MCP frame");

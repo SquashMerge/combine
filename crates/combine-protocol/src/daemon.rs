@@ -6,6 +6,10 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use crate::app_urls::{
+    AppUrlApproved, AppUrls, AppUrlsSaved, ForwardEnded, ForwardStarted, StreamClosed, StreamData,
+    StreamEnd, StreamOpened, StreamRoom, StreamsArrived,
+};
 use crate::client::{validate_selection_key, SelectionJson};
 use crate::codec::{bad_json, deserialize_present, floor_char_boundary, parse};
 use crate::display::Display;
@@ -16,12 +20,16 @@ use crate::ids::{
 };
 use crate::layout::LayoutSnapshot;
 use crate::mcp::Mcp;
+use crate::pages::{PageApproved, PageChanged, PageData, PageFiles, PageProblem, PageRevoked};
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
+use crate::plugin_management::{PluginManagementResult, PluginTarget};
 use crate::plugins::SpacePlugins;
 use crate::results::{ManifestParam, RecordsJson, ResultDescriptor, ResultJson};
 use crate::space_management::SpaceManagementResult;
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
+use crate::threads::{PanelThreadDone, PanelThreadPush};
+use crate::tracker::{ItemSet, Questions, Tracker};
 
 /// The daemon's answer to `hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +140,15 @@ pub enum ErrorCode {
     /// An `approve_panel` named a manifest hash that isn't the panel's current one; nothing was
     /// approved.
     ManifestChanged,
+    /// A page is at another version than the request named, or its files changed while they were
+    /// read; nothing was approved, and what was sent of a file is to be dropped.
+    VersionChanged,
+    /// The version of a page waits for the user, so its files aren't sent.
+    NotApproved,
+    /// The page's files, as they are on disk now, aren't a page that can be shown: the entry's
+    /// `problem` says why. The version it is at, if any, stays, and its files aren't sent until
+    /// the page has no `problem` again.
+    PageProblem,
     /// A `save_setting` whose `expected` value isn't the one the file holds; nothing was written.
     SettingConflict,
     /// Combine can't write the project's files, so a `save_setting` wrote nothing anywhere.
@@ -142,7 +159,8 @@ pub enum ErrorCode {
     NotSupported,
     /// A `send_prompt` naming a terminal that reports no agent status.
     NoAgentStatus,
-    /// A `send_prompt` naming a terminal that already has a send in flight; nothing was typed.
+    /// A `send_prompt` naming a terminal that already has a send in flight, or whose agent's
+    /// message box can't take a prompt now (a menu, a draft); nothing was typed.
     TerminalBusy,
     /// A `paste_image` from an attachment that isn't the terminal's input owner;
     /// nothing was written.
@@ -240,7 +258,8 @@ pub struct Panels {
 /// `source` is the revision's full text; `error` is set while `state` is
 /// `failed`. `descriptor` and `result` are set only for a validated records
 /// panel, whose `source` is then `""`; they are boxed so a `panel` stays no larger than the other
-/// messages. It is control traffic.
+/// messages. A file panel's text may take several: `source` is then one part, and `next` the byte
+/// offset of the part after it, left out on the last. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Panel {
     pub request: RequestId,
@@ -255,6 +274,8 @@ pub struct Panel {
     pub descriptor: Option<Box<ResultDescriptor>>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub result: Option<Box<ResultJson>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u32>,
 }
 
 /// A plugin panel's current result, answering a `get_panel_result` with that `request`.
@@ -375,13 +396,371 @@ pub struct PanelApproved {
     pub manifest_hash: String,
 }
 
-/// The panel is created and placed, answering a `create_and_place` with that `request`. `panel`
-/// is the daemon-made panel ID. It is control traffic.
+/// The panel is created and placed, answering a `create_and_place` or an `open_file` with that
+/// `request`. `panel` is the panel's ID; after an `open_file` it may be a panel that was there
+/// before. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelCreated {
     pub request: RequestId,
     pub space: String,
     pub panel: String,
+}
+
+/// The project's Markdown files, answering a `list_files` with that `request`. Each path is relative
+/// to the project's folder, those in shallower folders first. `truncated` is true when a bound left
+/// files out, or may have. It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Files {
+    pub request: RequestId,
+    pub space: String,
+    pub files: Vec<String>,
+    pub truncated: bool,
+}
+
+/// What a file panel's file is at the base commit, answering a `get_file_base` with that
+/// `request`. `path` is the file, as the panel's `file` names it. `base` is the name compared with, null when the automatic one couldn't be told, and
+/// `commit` the commit, null before the first commit and beside a problem git had. It is control
+/// traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBase {
+    pub request: RequestId,
+    pub path: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub base: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub commit: Option<String>,
+    pub result: FileBaseResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatBaseResult")]
+pub enum FileBaseResult {
+    /// The blob the client named as `known`.
+    Same,
+    /// A part of the text. `next` is where the part after it starts, for `from`; the last part
+    /// has none.
+    Text {
+        blob: String,
+        part: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<u32>,
+    },
+    /// The base has no such file.
+    Absent,
+    /// The text can't be shown. `code` matches `[a-z][a-z0-9_]{0,63}`, and `message` is for the
+    /// user.
+    Problem { code: String, message: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BaseResultTag {
+    Same,
+    Text,
+    Absent,
+    Problem,
+}
+
+// Flat, as the thread actions are: serde's decoder for a tagged enum keeps the whole object in a
+// tree.
+#[derive(Deserialize)]
+struct FlatBaseResult {
+    #[serde(rename = "type")]
+    tag: BaseResultTag,
+    blob: Option<String>,
+    part: Option<String>,
+    next: Option<u32>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl TryFrom<FlatBaseResult> for FileBaseResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatBaseResult) -> Result<FileBaseResult, Self::Error> {
+        Ok(match flat.tag {
+            BaseResultTag::Same => FileBaseResult::Same,
+            BaseResultTag::Text => FileBaseResult::Text {
+                blob: flat.blob.ok_or("missing field `blob`")?,
+                part: flat.part.ok_or("missing field `part`")?,
+                next: flat.next,
+            },
+            BaseResultTag::Absent => FileBaseResult::Absent,
+            BaseResultTag::Problem => FileBaseResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
+/// The worktrees of a space's repository, answering a `list_worktrees` with that `request`. It is
+/// control traffic, as the two answers after it are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktrees {
+    pub request: RequestId,
+    pub result: WorktreesResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    try_from = "FlatWorktreesResult"
+)]
+pub enum WorktreesResult {
+    /// The space's own first, then the newest first, at most 200. `left_out` counts the others:
+    /// older ones, and ones whose folder has a name that can't be sent.
+    List {
+        worktrees: Vec<Worktree>,
+        left_out: u64,
+    },
+    /// Git couldn't list them. `code` matches `[a-z][a-z0-9_]{0,63}`, and `message` is for the
+    /// user.
+    Problem { code: String, message: String },
+}
+
+/// One worktree of a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    /// Its top folder, as git lists it.
+    pub path: String,
+    /// `null` when no branch is checked out.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub branch: Option<String>,
+    /// `null` before the first commit.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub commit: Option<String>,
+    /// When it last changed as far as the daemon knows, in Unix milliseconds: when git last wrote
+    /// its index or its `HEAD`, or a later time a `count_worktree` found.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub changed_ms: Option<u64>,
+    /// The user locked it against removal.
+    pub locked: bool,
+    /// The space's folder is in it.
+    pub own: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorktreesResultTag {
+    List,
+    Problem,
+}
+
+#[derive(Deserialize)]
+struct FlatWorktreesResult {
+    #[serde(rename = "type")]
+    tag: WorktreesResultTag,
+    worktrees: Option<Vec<Worktree>>,
+    left_out: Option<u64>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl TryFrom<FlatWorktreesResult> for WorktreesResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatWorktreesResult) -> Result<WorktreesResult, Self::Error> {
+        Ok(match flat.tag {
+            WorktreesResultTag::List => WorktreesResult::List {
+                worktrees: flat.worktrees.ok_or("missing field `worktrees`")?,
+                left_out: flat.left_out.ok_or("missing field `left_out`")?,
+            },
+            WorktreesResultTag::Problem => WorktreesResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
+/// When a worktree last changed and how many files differ in it, answering a `count_worktree` with that `request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCount {
+    pub request: RequestId,
+    pub result: WorktreeCountResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatCountResult")]
+pub enum WorktreeCountResult {
+    /// `files` is how many a local changes panel would list there, against the base of the space;
+    /// `null` when the request didn't ask. `changed_ms` is when a file with uncommitted changes,
+    /// the index or `HEAD` was last written, in Unix milliseconds.
+    Count {
+        files: Option<u64>,
+        changed_ms: Option<u64>,
+    },
+    /// Another request, or the client, stopped it.
+    Stopped,
+    /// As in `worktrees`.
+    Problem { code: String, message: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CountResultTag {
+    Count,
+    Stopped,
+    Problem,
+}
+
+#[derive(Deserialize)]
+struct FlatCountResult {
+    #[serde(rename = "type")]
+    tag: CountResultTag,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    files: Option<Option<u64>>,
+    changed_ms: Option<u64>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl TryFrom<FlatCountResult> for WorktreeCountResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatCountResult) -> Result<WorktreeCountResult, Self::Error> {
+        Ok(match flat.tag {
+            CountResultTag::Count => WorktreeCountResult::Count {
+                files: flat.files.ok_or("missing field `files`")?,
+                changed_ms: flat.changed_ms,
+            },
+            CountResultTag::Stopped => WorktreeCountResult::Stopped,
+            CountResultTag::Problem => WorktreeCountResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
+/// What became of a `choose_worktree` with that `request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeChosen {
+    pub request: RequestId,
+    pub result: WorktreeChosenResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatChosenResult")]
+pub enum WorktreeChosenResult {
+    /// The panel shows it, or is about to.
+    Chosen,
+    /// The panel shows what it did before. As in `worktrees`.
+    Problem { code: String, message: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChosenResultTag {
+    Chosen,
+    Problem,
+}
+
+#[derive(Deserialize)]
+struct FlatChosenResult {
+    #[serde(rename = "type")]
+    tag: ChosenResultTag,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl TryFrom<FlatChosenResult> for WorktreeChosenResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatChosenResult) -> Result<WorktreeChosenResult, Self::Error> {
+        Ok(match flat.tag {
+            ChosenResultTag::Chosen => WorktreeChosenResult::Chosen,
+            ChosenResultTag::Problem => WorktreeChosenResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
+/// The lines a permalink names, answering a `get_snippet` with that `request`. It is control
+/// traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snippet {
+    pub request: RequestId,
+    pub result: SnippetResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    try_from = "FlatSnippetResult"
+)]
+pub enum SnippetResult {
+    /// The file's lines from `first`, up to the link's `last` one or the file's. `lines` may stop
+    /// before `last`.
+    Lines {
+        first: u32,
+        last: u32,
+        from: SnippetFrom,
+        lines: Vec<String>,
+    },
+    /// The lines can't be shown. `code` matches `[a-z][a-z0-9_]{0,63}`, and `message` is for the
+    /// user. `target` is the plugin whose sources the user has yet to approve.
+    Problem {
+        code: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<PluginTarget>,
+    },
+}
+
+/// Where a snippet's lines were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnippetFrom {
+    /// The project's own commits.
+    Project,
+    /// GitHub, through the host's `gh`.
+    Github,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SnippetResultTag {
+    Lines,
+    Problem,
+}
+
+#[derive(Deserialize)]
+struct FlatSnippetResult {
+    #[serde(rename = "type")]
+    tag: SnippetResultTag,
+    first: Option<u32>,
+    last: Option<u32>,
+    from: Option<SnippetFrom>,
+    lines: Option<Vec<String>>,
+    code: Option<String>,
+    message: Option<String>,
+    target: Option<PluginTarget>,
+}
+
+impl TryFrom<FlatSnippetResult> for SnippetResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatSnippetResult) -> Result<SnippetResult, Self::Error> {
+        Ok(match flat.tag {
+            SnippetResultTag::Lines => SnippetResult::Lines {
+                first: flat.first.ok_or("missing field `first`")?,
+                last: flat.last.ok_or("missing field `last`")?,
+                from: flat.from.ok_or("missing field `from`")?,
+                lines: flat.lines.ok_or("missing field `lines`")?,
+            },
+            SnippetResultTag::Problem => SnippetResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+                target: flat.target,
+            },
+        })
+    }
 }
 
 /// The setting is saved, answering a `save_setting` with that `request`. `approved` is false
@@ -578,6 +957,18 @@ impl DetailRowSelected {
             outcome,
         })
     }
+}
+
+/// What fills Reviews beside the Local changes panels of the watched space, sent after each watch
+/// that has one and on each change. Without a `view` or an `error` there is none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangesReviews {
+    pub space: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub view: Option<crate::panels::DetailModalView>,
+    /// `git.reviews` names nothing that could be run.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub error: Option<crate::panels::PanelError>,
 }
 
 /// A complete owner-only snapshot. Empty `views` retires the activation.
@@ -963,7 +1354,7 @@ pub enum PromptOutcome {
     Sent,
     /// The agent is waiting on something; nothing was typed.
     Held,
-    /// The prompt was typed but not submitted.
+    /// The prompt was typed, and the agent didn't start on it: it may not have been submitted.
     Unsubmitted,
 }
 
@@ -984,13 +1375,17 @@ pub struct ImagePasted {
     pub path: String,
 }
 
-/// The terminal's subscription is ended, answering an `end_subscription` with
-/// that `request`. `ended` is false when it had none. It is control traffic.
+/// The subscription is ended, answering an `end_subscription` with that
+/// `request` and naming the terminal or session as it did (version 24).
+/// `ended` is false when it had none. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionEnded {
     pub request: RequestId,
     pub space: String,
-    pub terminal: TermId,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub terminal: Option<TermId>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub session: Option<String>,
     pub ended: bool,
 }
 
@@ -1104,7 +1499,7 @@ pub struct Lost {
     pub cursor: Cursor,
 }
 
-/// Every message a daemon sends. `Data` is a binary frame; the rest are JSON
+/// Every message a daemon sends. `Data` and `PageData` are binary frames; the rest are JSON
 /// control frames tagged by `type`.
 ///
 /// There is no `Deserialize`: [`WireMessage::decode`](crate::WireMessage::decode)
@@ -1123,6 +1518,7 @@ pub enum DaemonMessage {
     Templates(Templates),
     Spawned(Spawned),
     SpaceManagementResult(SpaceManagementResult),
+    PluginManagementResult(PluginManagementResult),
     Panels(Panels),
     Panel(Panel),
     PanelResult(PanelResult),
@@ -1131,10 +1527,17 @@ pub enum DaemonMessage {
     ExecutionManifest(ExecutionManifest),
     PanelApproved(PanelApproved),
     PanelCreated(PanelCreated),
+    Files(Files),
+    FileBase(FileBase),
+    Snippet(Snippet),
+    Worktrees(Worktrees),
+    WorktreeCount(WorktreeCount),
+    WorktreeChosen(WorktreeChosen),
     SettingSaved(SettingSaved),
     SelectionSet(SelectionSet),
     DetailRowSelected(DetailRowSelected),
     DetailModalState(DetailModalState),
+    ChangesReviews(Box<ChangesReviews>),
     SelectionCleared(SelectionCleared),
     PageRequested(PageRequested),
     PanelRefreshRequested(PanelRefreshRequested),
@@ -1146,12 +1549,36 @@ pub enum DaemonMessage {
     TerminalEnded(TerminalEnded),
     TerminalRemoved(TerminalRemoved),
     PromptSent(PromptSent),
+    PanelThreadDone(PanelThreadDone),
+    PanelThread(PanelThreadPush),
+    Tracker(Tracker),
+    Questions(Questions),
+    ItemSet(ItemSet),
+    PageFiles(PageFiles),
+    PageProblem(PageProblem),
+    PageApproved(PageApproved),
+    PageRevoked(PageRevoked),
+    PageChanged(PageChanged),
+    AppUrls(AppUrls),
+    AppUrlsSaved(AppUrlsSaved),
+    AppUrlApproved(AppUrlApproved),
+    ForwardStarted(ForwardStarted),
+    ForwardEnded(ForwardEnded),
+    StreamOpened(StreamOpened),
+    StreamRoom(StreamRoom),
+    StreamsArrived(StreamsArrived),
+    StreamEnd(StreamEnd),
+    StreamClosed(StreamClosed),
     ImagePasted(ImagePasted),
     SubscriptionEnded(SubscriptionEnded),
     McpOpened(McpOpened),
     /// One JSON-RPC message from the daemon's MCP server.
     Mcp(Mcp),
     Started(Started),
+    #[serde(skip)]
+    PageData(PageData),
+    #[serde(skip)]
+    StreamData(StreamData),
     #[serde(skip)]
     Data(Data),
     Resized(Resized),
@@ -1162,7 +1589,7 @@ pub enum DaemonMessage {
 }
 
 impl DaemonMessage {
-    /// The JSON `type` tag, or `"data"` for the binary message.
+    /// The JSON `type` tag, or `"data"` / `"page_data"` for the binary messages.
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Welcome(_) => "welcome",
@@ -1176,6 +1603,7 @@ impl DaemonMessage {
             Self::Templates(_) => "templates",
             Self::Spawned(_) => "spawned",
             Self::SpaceManagementResult(_) => "space_management_result",
+            Self::PluginManagementResult(_) => "plugin_management_result",
             Self::Panels(_) => "panels",
             Self::Panel(_) => "panel",
             Self::PanelResult(_) => "panel_result",
@@ -1184,10 +1612,17 @@ impl DaemonMessage {
             Self::ExecutionManifest(_) => "execution_manifest",
             Self::PanelApproved(_) => "panel_approved",
             Self::PanelCreated(_) => "panel_created",
+            Self::Files(_) => "files",
+            Self::FileBase(_) => "file_base",
+            Self::Snippet(_) => "snippet",
+            Self::Worktrees(_) => "worktrees",
+            Self::WorktreeCount(_) => "worktree_count",
+            Self::WorktreeChosen(_) => "worktree_chosen",
             Self::SettingSaved(_) => "setting_saved",
             Self::SelectionSet(_) => "selection_set",
             Self::DetailRowSelected(_) => "detail_row_selected",
             Self::DetailModalState(_) => "detail_modal_state",
+            Self::ChangesReviews(_) => "changes_reviews",
             Self::SelectionCleared(_) => "selection_cleared",
             Self::PageRequested(_) => "page_requested",
             Self::PanelRefreshRequested(_) => "panel_refresh_requested",
@@ -1199,6 +1634,28 @@ impl DaemonMessage {
             Self::TerminalEnded(_) => "terminal_ended",
             Self::TerminalRemoved(_) => "terminal_removed",
             Self::PromptSent(_) => "prompt_sent",
+            Self::PanelThreadDone(_) => "panel_thread_done",
+            Self::PanelThread(_) => "panel_thread",
+            Self::Tracker(_) => "tracker",
+            Self::Questions(_) => "questions",
+            Self::ItemSet(_) => "item_set",
+            Self::PageFiles(_) => "page_files",
+            Self::PageProblem(_) => "page_problem",
+            Self::PageApproved(_) => "page_approved",
+            Self::PageRevoked(_) => "page_revoked",
+            Self::PageChanged(_) => "page_changed",
+            Self::AppUrls(_) => "app_urls",
+            Self::AppUrlsSaved(_) => "app_urls_saved",
+            Self::AppUrlApproved(_) => "app_url_approved",
+            Self::ForwardStarted(_) => "forward_started",
+            Self::ForwardEnded(_) => "forward_ended",
+            Self::StreamOpened(_) => "stream_opened",
+            Self::StreamRoom(_) => "stream_room",
+            Self::StreamsArrived(_) => "streams_arrived",
+            Self::StreamEnd(_) => "stream_end",
+            Self::StreamClosed(_) => "stream_closed",
+            Self::StreamData(_) => "stream_data",
+            Self::PageData(_) => "page_data",
             Self::ImagePasted(_) => "image_pasted",
             Self::SubscriptionEnded(_) => "subscription_ended",
             Self::McpOpened(_) => "mcp_opened",
@@ -1239,11 +1696,12 @@ impl DaemonMessage {
     /// The stream is an attachment's seven events, in cursor order, plus the
     /// in-order `gap { request: None }` after the last of them. Control
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
-    /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`, `space_management_result`,
+    /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`, `space_management_result`, `plugin_management_result`,
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
-    /// `panel_created`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
+    /// `panel_created`, `files`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
     /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
-    /// `prompt_sent`, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
+    /// `prompt_sent`, `page_files`, `page_problem`, `page_data`, `page_approved`, `page_revoked`, `page_changed`, `app_urls`, the answers
+    /// about them, every message of a forwarded stream, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
     /// of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {

@@ -98,6 +98,11 @@ export const LOOK_VARIABLE_NAMES = [
   '--chrome-danger',
   '--selection',
   '--scrim',
+  '--diff-added',
+  '--diff-removed',
+  '--diff-changed',
+  '--diff-mark',
+  '--diff-muted',
   '--series-0',
   '--series-1',
   '--series-2',
@@ -112,6 +117,9 @@ const SERIES_COLOURS = ['ansi4', 'ansi3', 'ansi2', 'ansi1', 'ansi5', 'ansi6'] as
 const SCRIM_ALPHA = 0x99;
 const TEXT_MINIMUM = 4.5;
 const CHROME_DANGER_STEPS = 20;
+const DIFF_TINT = { dark: 0.2, light: 0.12 } as const;
+const DIFF_MARK_TINT = { dark: 0.4, light: 0.3 } as const;
+const DIFF_MUTED_STEPS = 20;
 const BLACK: Rgba = { r: 0, g: 0, b: 0, a: 255 };
 const WHITE: Rgba = { r: 255, g: 255, b: 255, a: 255 };
 const LETTER_SPACING_PER_CELL = 0.6;
@@ -327,6 +335,35 @@ function chromeDanger(colors: ThemeColors, page: Rgba): string {
   return formatColour(contrastRatio(BLACK, rail) >= contrastRatio(WHITE, rail) ? BLACK : WHITE);
 }
 
+/**
+ * The diff's colours, all opaque because its fixed columns cover scrolled code. Each tint is the painted
+ * `--surface` mixed toward a theme colour. `--diff-muted` is the painted `--text-muted`, mixed toward
+ * `--text` in 0.05 steps until it reaches 4.5:1 on the three line tints, and `--text` if none does.
+ */
+function diffColours(colors: ThemeColors, page: Rgba, light: boolean): Record<string, string> {
+  const surface = opaqueOver(parseColourOrThrow(colors.surface), page);
+  const painted = (colour: string): Rgba => opaqueOver(parseColourOrThrow(colour), surface);
+  const mode = light ? 'light' : 'dark';
+  const tint = (colour: string, amount: number): Rgba => mix(surface, painted(colour), amount);
+  const added = tint(colors.ansi2, DIFF_TINT[mode]);
+  const removed = tint(colors.muted, DIFF_TINT[mode]);
+  const changed = tint(colors.accent, DIFF_TINT[mode]);
+  const muted = painted(colors.muted);
+  const text = painted(colors.foreground);
+  let quiet = muted;
+  for (let step = 1; step <= DIFF_MUTED_STEPS; step += 1) {
+    if ([added, removed, changed].every((ground) => contrastRatio(quiet, ground) >= TEXT_MINIMUM)) break;
+    quiet = mix(muted, text, step / DIFF_MUTED_STEPS);
+  }
+  return {
+    '--diff-added': formatColour(added),
+    '--diff-removed': formatColour(removed),
+    '--diff-changed': formatColour(changed),
+    '--diff-mark': formatColour(tint(colors.accent, DIFF_MARK_TINT[mode])),
+    '--diff-muted': formatColour(quiet),
+  };
+}
+
 /** The look as root CSS variable values, in LOOK_VARIABLE_NAMES order. */
 export function lookVariables(look: Look): Record<string, string> {
   const { colors, light } = look.theme;
@@ -349,6 +386,7 @@ export function lookVariables(look: Look): Record<string, string> {
     '--chrome-danger': chromeDanger(colors, page),
     '--selection': colors.selection,
     '--scrim': formatColour(withAlpha(page, SCRIM_ALPHA)),
+    ...diffColours(colors, page, light),
   };
   SERIES_COLOURS.forEach((name, index) => {
     variables[`--series-${index}`] = colors[name];

@@ -1111,15 +1111,15 @@ fn kind_listing_and_space_kind_wait_for_the_lockfiles_first_read() {
         .iter()
         .map(|entry| entry.reference.to_string())
         .collect();
-    assert_eq!(names.len(), 9);
-    assert!(names[..6].iter().all(|name| name.starts_with("combine@1/")));
-    assert_eq!(&names[6..], ["acme@1/list", "jira@2/detail", "jira@2/seed"]);
-    assert!(listed[..6].iter().all(|entry| entry.availability.is_none()));
-    assert!(listed[6..]
+    assert_eq!(names.len(), 10);
+    assert!(names[..7].iter().all(|name| name.starts_with("combine@1/")));
+    assert_eq!(&names[7..], ["acme@1/list", "jira@2/detail", "jira@2/seed"]);
+    assert!(listed[..7].iter().all(|entry| entry.availability.is_none()));
+    assert!(listed[7..]
         .iter()
         .all(|entry| entry.availability == Some(ListedAvailability::Available)));
     let kind = rig.sched.space_kind(&rig.space, &list).unwrap().unwrap();
-    assert_eq!(kind.kind_hash(), listed[6].kind.kind_hash());
+    assert_eq!(kind.kind_hash(), listed[7].kind.kind_hash());
 }
 
 #[test]
@@ -1155,6 +1155,6 @@ fn kind_listing_waits_for_the_first_trust_snapshot() {
     assert!(sched.space_kind(&space, &list).is_none());
 
     sched.trust_changed(trust.current(), Millis(NOW), WALL);
-    assert_eq!(sched.kind_listing(&space).unwrap().len(), 7);
+    assert_eq!(sched.kind_listing(&space).unwrap().len(), 8);
     assert!(sched.space_kind(&space, &list).unwrap().is_ok());
 }

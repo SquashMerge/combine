@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, GetPanelResult, PageRequestedOutcome, RequestId, RequestPage,
+    REVIEWS_HANDLE,
 };
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
@@ -33,8 +34,9 @@ use combined::ports::{
 };
 use combined::rpc::ServeOptions;
 use combined::testing::{
-    approve_all, wait_until, FakeConfig, FakeMonotonic, FakeSourceRunner, FakeStreamRunner,
-    FakeWallClock, FixedHostTrust, FixedSettings, NoMcpRunner, WireClient, ANSWER_WAIT,
+    approve_all, changed_file, wait_until, FakeConfig, FakeLocalChanges, FakeMonotonic,
+    FakeSourceRunner, FakeStreamRunner, FakeWallClock, FixedHostTrust, FixedSettings, NoMcpRunner,
+    WireClient, ANSWER_WAIT,
 };
 use combined::wiring::loader::build_lane;
 use mcp_era::Era;
@@ -618,6 +620,82 @@ fn the_panel_bucket_persists_across_runs_refills_and_retires_on_removal() {
 }
 
 #[test]
+fn the_view_beside_local_changes_publishes_nothing() {
+    let trust = Arc::new(FixedHostTrust::new());
+    let view = manifest(
+        "build",
+        "mine",
+        json!({"title":"Mine","kind":"combine@1/branch-review","loader":"load.js"}),
+        json!({"ready":topic(json!({"type":"object"}), &["loader"])}),
+    );
+    let record = serde_json::to_string(&changed_file("placed", "")).unwrap();
+    install(
+        &trust,
+        &view,
+        &format!(
+            r#"export default async ctx => {{
+    const record = {record};
+    record.path = "ok";
+    try {{ await ctx.events.emit("plugin/build/ready", {{}}); }}
+    catch (e) {{ record.path = e.code; }}
+    return {{type:"combine/diff@1",records:[record]}};
+}}"#
+        ),
+    );
+    let git = Arc::new(FakeLocalChanges::default());
+    let rig = PanelRig::with_config(PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        local_changes: Some(git),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    rig.wait_listed(Path::new(&rig.space.0));
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    let mut agent = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+    agent.wait_loaded();
+    let made = agent.tool(
+        "create_panel",
+        json!({"plugin":"combine@1/changes","id":"local","placement":"main"}),
+    );
+    assert!(!made.is_error, "{made:?}");
+    rig.store.write_outside(
+        &rig.space,
+        "settings.json",
+        json!({"version":1,"settings":{"git.reviews":"build@1/mine"}})
+            .to_string()
+            .into_bytes(),
+    );
+    let told = |client: &WireClient| {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let DaemonMessage::ChangesReviews(told) =
+                client.recv_within(left).expect("no changes_reviews")
+            {
+                if let Some(view) = told.view {
+                    return view.plugin;
+                }
+            }
+        }
+    };
+    let asked = loop {
+        if let Some(hash) = told(&client).manifest_hash {
+            break hash;
+        }
+    };
+    trust.approve(&asked, &rig.space.0, REVIEWS_HANDLE, Default::default());
+    let result_id = loop {
+        if let Some(announced) = told(&client).announcement {
+            break announced.result_id;
+        }
+    };
+    let shown = result(&rig, &mut client, 2, REVIEWS_HANDLE, result_id);
+    assert_eq!(shown["records"][0]["path"], "forbidden_topic");
+    assert_eq!(plugin_events(&rig), []);
+}
+
+#[test]
 fn a_loader_cannot_append_when_the_common_space_bucket_is_exhausted() {
     let trust = Arc::new(FixedHostTrust::new());
     bridge_plugin(&trust, EMIT_OUTCOME);
@@ -733,6 +811,87 @@ fn shared_first_and_later_pages_emit_receipts_without_refreshing_their_own_panel
         assert_eq!(receipt, json!({"epoch":epoch,"seq":event.seq}));
     }
     assert_eq!(status(&rig, "pages", |_| true).run.unwrap().dropped, 0);
+}
+
+#[test]
+fn a_catch_up_pages_emit_keeps_the_event_chain() {
+    let trust = Arc::new(FixedHostTrust::new());
+    let mut pages = panel(None);
+    pages["refresh"] = json!({"on_event":[{"topic":"agent/update","schema":{"type":"object"}}]});
+    pages["produces"] = json!("combine/row@1");
+    pages["paging"] = json!({"mode":"append","key":"/key"});
+    pages["columns"] = json!([{"id":"at","label":"At","type":"text"}]);
+    install(
+        &trust,
+        &manifest(
+            "build",
+            "pages",
+            pages,
+            json!({"ready":topic(json!({"type":"object","required":["key"]}), &["loader"])}),
+        ),
+        r#"export default async ctx => {
+            const key = ctx.page.cursor ?? "first";
+            await ctx.events.emit("plugin/build/ready", {key});
+            return {type:"combine/row@1", records:[{key,cells:{at:key}}],
+                    page:{next_cursor:key === "first" ? "second" : null,truncated:false}};
+        }"#,
+    );
+    let rig = rig(&trust);
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    create(&rig, &trust, "pages", "build@1/pages");
+    let first = last_id(&rig, "pages");
+    let DaemonMessage::PageRequested(reply) = ask(
+        &rig,
+        &mut client,
+        2,
+        ClientMessage::RequestPage(RequestPage {
+            request: RequestId(2),
+            space: rig.space.0.clone(),
+            panel: "pages".into(),
+            cursor: "second".into(),
+        }),
+    ) else {
+        unreachable!()
+    };
+    assert!(
+        matches!(reply.outcome, PageRequestedOutcome::Published { .. }),
+        "{reply:?}"
+    );
+
+    let trigger = rig
+        .panels
+        .emit(&rig.space, "agent/update", "{}", None)
+        .unwrap()
+        .unwrap();
+    status(&rig, "pages", |p| {
+        p.run
+            .as_ref()
+            .and_then(|run| run.last_good.as_ref())
+            .is_some_and(|good| good.result_id != first)
+    });
+
+    let events = plugin_events(&rig);
+    let keys: Vec<&str> = events.iter().map(|event| event.payload.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            r#"{"key":"first"}"#,
+            r#"{"key":"second"}"#,
+            r#"{"key":"first"}"#,
+            r#"{"key":"second"}"#
+        ]
+    );
+    let chain = |event: &BusEvent| -> Vec<u64> {
+        event.cause.as_ref().map_or_else(Vec::new, |cause| {
+            cause.chain().iter().map(|ancestor| ancestor.seq).collect()
+        })
+    };
+    let chains: Vec<Vec<u64>> = events.iter().map(chain).collect();
+    assert_eq!(
+        chains,
+        [vec![], vec![], vec![trigger.seq], vec![trigger.seq]]
+    );
 }
 
 #[test]
@@ -1132,7 +1291,10 @@ fn paused_catalogue_change(change: Option<Value>, restore_before_scan: bool) {
     assert_ne!(history.result_id, feed);
     let draw = result(&rig, &mut client, 3, "feed", history.result_id);
     assert_eq!(draw["records"][0]["source"], TOPIC);
-    assert_eq!(draw["records"][0]["text"], TOPIC);
+    assert_eq!(
+        draw["records"][0]["text"],
+        format!("panel producer sent {TOPIC} \u{2014} text from another program: n: 7")
+    );
 
     install(&trust, &original, EMITTER);
     status(&rig, "producer", |p| {
@@ -1946,7 +2108,7 @@ fn prompt_delivery_keeps_historical_loader_source_and_does_not_self_filter_its_p
     event.source = EventSource::Loader {
         panel: format!("line\n\"\u{1b}{}", "€".repeat(1000)),
     };
-    let line = event_line(&event, 512);
+    let line = event_line(&event, 512, combined::core::Dollar::Plain);
     assert!(line.contains(r#"loader "line\n\"\u001b"#), "{line}");
     assert!(!line.contains('\n') && !line.contains('\u{1b}'));
     assert!(line.len() <= 512);

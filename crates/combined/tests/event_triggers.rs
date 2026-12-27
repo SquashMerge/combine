@@ -560,6 +560,7 @@ fn refresh_input() -> RefreshedEvent<'static> {
         count: 0,
         as_of: "2024-06-01T00:00:00Z",
         refs: &[],
+        titles: &[],
     }
 }
 

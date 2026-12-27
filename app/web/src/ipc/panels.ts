@@ -11,11 +11,16 @@ import {
   isRelatedSelectionKey,
   type DetailView,
   type ExecutionManifest,
+  FILE_BASE_TIMEOUT_MS,
+  type FileBase,
+  noReply,
   PAGE_REQUEST_TIMEOUT_MS,
   PANEL_FETCH_TIMEOUT_MS,
+  PANEL_FETCHES_IN_FLIGHT,
   PanelRequestError,
   PanelFetchQueue,
   PanelReplies,
+  type PanelContent,
   type PanelEmitOutcome,
   type PanelEmitReply,
   type PanelRefreshOutcome,
@@ -24,17 +29,26 @@ import {
   type PanelResultContent,
   type PanelsEvent,
   type ScalarValue,
+  superseded,
   parseDetailEvent,
   parsePanelEmitReply,
   parsePanelRefreshReply,
   parsePanelsChanged,
 } from '../model/panels';
 import {
+  ACT_ON_PANEL_THREAD_COMMAND, SAVE_PANEL_DRAFT_COMMAND,
   APPROVE_PANEL_COMMAND,
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
+  LIST_FILES_COMMAND,
+  OPEN_FILE_COMMAND,
   DETAIL_MODAL_CALL_COMMAND,
   EMIT_PANEL_EVENT_COMMAND,
+  GET_FILE_BASE_COMMAND,
+  GET_SNIPPET_COMMAND,
+  LIST_WORKTREES_COMMAND,
+  COUNT_WORKTREE_COMMAND,
+  CHOOSE_WORKTREE_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
   GET_PANEL_COMMAND,
@@ -43,11 +57,13 @@ import {
   PIN_PANEL_COMMAND,
   REQUEST_PAGE_COMMAND,
   REQUEST_PANEL_REFRESH_COMMAND,
+  SEND_PANEL_REQUEST_COMMAND,
   REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
   SAVE_SETTING_COMMAND,
   SET_SELECTION_COMMAND,
 } from './names';
+import type { ProjectFiles } from '../model/panels';
 import type { DetailActivation, DetailPanelPort, PanelPort } from './port';
 
 function failureText(error: unknown): string {
@@ -81,8 +97,24 @@ function receiveDrawReply<Reply extends DrawReply>(waits: Map<string, DrawWait<R
     && wait.request.space === reply.space && wait.request.panel === reply.panel) wait.receive(reply);
 }
 
+/** What `work` comes to, or a rejection as soon as `signal` aborts. The work itself goes on. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(superseded());
+    signal.addEventListener('abort', abort, { once: true });
+    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    if (signal.aborted) abort();
+  });
+}
+
 export function createTauriPanelPort(): PanelPort {
   const replies = new PanelReplies();
+  /** The last `list_files` of each host that hasn't ended. */
+  const listings = new Map<HostId, { space: string; files: Promise<ProjectFiles> }>();
+  /** The last `fetchFileBase` of each host that hasn't ended. */
+  const bases = new Map<HostId, Promise<unknown>>();
+  /** The last `fetchSnippet` of each host that hasn't ended. */
+  const snippets = new Map<HostId, Promise<unknown>>();
   const listeners = new Set<(event: PanelsEvent) => void>();
   let listening: Promise<unknown> | null = null;
   // An invoke that began before a disconnect must not register a wait or take a reply in the
@@ -94,18 +126,41 @@ export function createTauriPanelPort(): PanelPort {
   const retiredDrawSessions = new Map<string, DecimalU64>();
   const detailOwners = new Map<string, DetailReceiver>();
 
-  const queue = new PanelFetchQueue(async (hostId, space, panel) => {
-    await ensureListening();
-    const started = generation(hostId);
-    let id;
-    try {
-      id = parseDecimalU64(await invoke(GET_PANEL_COMMAND, { hostId, space, panel }));
-    } catch (error) {
-      throw new PanelRequestError(null, failureText(error));
-    }
-    if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
-    return replies.wait(hostId, id);
-  });
+  // A file panel's text comes in parts, one after another within the fetch's one place in the
+  // queue and its one time limit. A part of another revision is that revision's first: start over.
+  const queue = new PanelFetchQueue<PanelContent>(
+    async (hostId, space, panel, _, stopped) => {
+      await ensureListening();
+      const started = generation(hostId);
+      const deadline = performance.now() + PANEL_FETCH_TIMEOUT_MS;
+      let source = '';
+      let from: { revision: DecimalU64; offset: number } | null = null;
+      for (;;) {
+        if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+        if (from !== null && stopped()) throw superseded();
+        if (performance.now() >= deadline) throw noReply(PANEL_FETCH_TIMEOUT_MS);
+        let id;
+        try {
+          id = parseDecimalU64(
+            await invoke(GET_PANEL_COMMAND, { hostId, space, panel, ...(from === null ? {} : { from }) }),
+          );
+        } catch (error) {
+          throw new PanelRequestError(null, failureText(error));
+        }
+        if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+        const left = Math.max(0, deadline - performance.now());
+        const { next, ...part }: PanelContent = await replies.wait(hostId, id, left, PANEL_FETCH_TIMEOUT_MS);
+        const continues: boolean = from !== null && part.revision === from.revision;
+        const offset: number = continues && from !== null ? from.offset : 0;
+        source = continues ? source + part.source : part.source;
+        if (next === undefined) return { ...part, source };
+        if (next <= offset) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+        from = { revision: part.revision, offset: next };
+      }
+    },
+    PANEL_FETCHES_IN_FLIGHT,
+    true,
+  );
 
   const resultQueue = new PanelFetchQueue<PanelResultContent, DecimalU64>(
     async (hostId, space, panel, resultId) => {
@@ -162,6 +217,29 @@ export function createTauriPanelPort(): PanelPort {
     }
     if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
     return id;
+  }
+
+  /** The parts of a text come one after another. One of another blob is that blob's first: start over. */
+  async function readFileBase(
+    hostId: HostId, space: string, panel: string, known: string | null, signal: AbortSignal,
+  ): Promise<FileBase> {
+    const deadline = performance.now() + FILE_BASE_TIMEOUT_MS;
+    let text = '';
+    let from: { blob: string; offset: number } | null = null;
+    for (;;) {
+      if (signal.aborted) throw superseded();
+      const left = deadline - performance.now();
+      if (left <= 0) throw noReply(FILE_BASE_TIMEOUT_MS);
+      const args = { hostId, space, panel, known: from === null ? known : null, from };
+      const id: DecimalU64 = await send(GET_FILE_BASE_COMMAND, hostId, args);
+      const { path, base, commit, result } = await replies.waitFileBase(hostId, id, left);
+      if (result.type !== 'text') return { path, base, commit, version: result };
+      const at: number = result.blob === from?.blob ? from.offset : 0;
+      text = at === 0 ? result.part : text + result.part;
+      if (result.next === null) return { path, base, commit, version: { type: 'text', blob: result.blob, text } };
+      if (result.next <= at) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+      from = { blob: result.blob, offset: result.next };
+    }
   }
 
   async function requestDrawEffect<Reply extends DrawReply, Outcome>(
@@ -288,10 +366,12 @@ export function createTauriPanelPort(): PanelPort {
         if (
           parsed.kind === 'list' ||
           parsed.kind === 'space_plugins' ||
+          parsed.kind === 'changes_reviews' ||
           parsed.kind === 'disconnected' ||
           parsed.kind === 'append' ||
           parsed.kind === 'selection_reply' ||
-          parsed.kind === 'selection_cleared'
+          parsed.kind === 'selection_cleared' ||
+          parsed.kind === 'thread'
         ) {
           for (const listener of [...listeners]) listener(parsed);
         }
@@ -320,7 +400,8 @@ export function createTauriPanelPort(): PanelPort {
         listeners.delete(listener);
       };
     },
-    fetchPanel: (hostId, space, panel, urgent) => queue.fetch(hostId, space, panel, urgent),
+    fetchPanel: (hostId, space, panel, urgent, signal) =>
+      queue.fetch(hostId, space, panel, urgent, undefined, signal),
     fetchResult: (hostId, space, panel, resultId, urgent) =>
       resultQueue.fetch(hostId, space, panel, urgent, resultId),
     async fetchKind(hostId, hash) {
@@ -369,9 +450,93 @@ export function createTauriPanelPort(): PanelPort {
       const id = await send(CREATE_AND_PLACE_COMMAND, hostId, { hostId, space, plugin, params, title, tile });
       return replies.waitCreated(hostId, id);
     },
+    async openFile(hostId, space, path, tile) {
+      const id = await send(OPEN_FILE_COMMAND, hostId, { hostId, space, path, tile });
+      return replies.waitCreated(hostId, id);
+    },
+    async listFiles(hostId, space) {
+      // The daemon runs one listing per connection and refuses another meanwhile. A dialog closed
+      // and opened again shares the one that runs; another space's waits for it to end.
+      const running = listings.get(hostId);
+      if (running?.space === space) return running.files;
+      const files = (async () => {
+        if (running !== undefined) await running.files.catch(() => undefined);
+        return replies.waitFiles(hostId, await send(LIST_FILES_COMMAND, hostId, { hostId, space }));
+      })();
+      const listing = { space, files };
+      listings.set(hostId, listing);
+      try {
+        return await files;
+      } finally {
+        if (listings.get(hostId) === listing) listings.delete(hostId);
+      }
+    },
+    async fetchFileBase(hostId, space, panel, known, signal) {
+      // The host looks at one file at a time, and refuses a connection that asks for many.
+      const before = bases.get(hostId);
+      const asked = (async () => {
+        if (before !== undefined) await before.catch(() => undefined);
+        return readFileBase(hostId, space, panel, known, signal);
+      })();
+      bases.set(hostId, asked);
+      const ended = () => {
+        if (bases.get(hostId) === asked) bases.delete(hostId);
+      };
+      asked.then(ended, ended);
+      // The one behind waits for the host's answer also when this caller has stopped waiting.
+      return untilAborted(asked, signal);
+    },
+    async fetchSnippet(hostId, space, panel, url) {
+      // As `fetchFileBase`: one question at a time to a host, whatever the number of panels.
+      const before = snippets.get(hostId);
+      const asked = (async () => {
+        if (before !== undefined) await before.catch(() => undefined);
+        const id = await send(GET_SNIPPET_COMMAND, hostId, { hostId, space, panel, url });
+        return replies.waitSnippet(hostId, id);
+      })();
+      snippets.set(hostId, asked);
+      const ended = () => {
+        if (snippets.get(hostId) === asked) snippets.delete(hostId);
+      };
+      asked.then(ended, ended);
+      return asked;
+    },
+    async listWorktrees(hostId, space) {
+      return replies.waitWorktrees(hostId, await send(LIST_WORKTREES_COMMAND, hostId, { hostId, space }));
+    },
+    async countWorktree(hostId, space, panel, path, files) {
+      return replies.waitWorktreeCount(hostId, await send(COUNT_WORKTREE_COMMAND, hostId, { hostId, space, panel, path, files }));
+    },
+    async chooseWorktree(hostId, space, panel, path) {
+      return replies.waitWorktreeChosen(hostId, await send(CHOOSE_WORKTREE_COMMAND, hostId, { hostId, space, panel, path }));
+    },
     async saveSetting(hostId, space, key, value, expected) {
       const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });
       return replies.waitSettingSaved(hostId, id);
+    },
+    async sendPanelRequest(hostId, { space, panel, text, terminal, replyTo, key, worktree }, expected) {
+      const id = await send(SEND_PANEL_REQUEST_COMMAND, hostId, {
+        hostId, space, panel, text, terminal: terminal ?? null, replyTo: replyTo ?? null, key: key ?? null,
+        worktree: worktree ?? null, expected,
+      });
+      // An answer makes no new request: it stays the one it answers.
+      const done = await replies.waitThreadDone(hostId, id);
+      const stored = done.id ?? replyTo;
+      if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+      return { id: stored, differs: done.differs };
+    },
+    async savePanelDraft(hostId, { space, panel, id, anchor, text, key }, expected) {
+      const request = await send(SAVE_PANEL_DRAFT_COMMAND, hostId, {
+        hostId, space, panel, id: id ?? null, anchor: anchor ?? null, text, key: key ?? null, expected,
+      });
+      const done = await replies.waitThreadDone(hostId, request);
+      const stored = done.id ?? id;
+      if (stored === undefined) throw new PanelRequestError(null, 'The host sent an unexpected reply.');
+      return { id: stored, differs: done.differs };
+    },
+    async actOnPanelThread(hostId, space, panel, action, expected) {
+      const id = await send(ACT_ON_PANEL_THREAD_COMMAND, hostId, { hostId, space, panel, action, expected });
+      await replies.waitThreadDone(hostId, id);
     },
     async reportRender(hostId, report) {
       try {

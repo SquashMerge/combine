@@ -67,9 +67,9 @@ With no explicit `reads`, a kind panel follows its kind's default `selection.rea
 
 ## Capabilities
 
-`capabilities.cli` narrows the CLI source labels the plugin's loaders may call. Each label still needs the user's approval under `combine approvals`. A label the manifest doesn't declare answers `not_approved`.
+`capabilities.cli` narrows the CLI source labels the plugin's loaders may call. Each label still needs the user's approval. A label the manifest doesn't declare answers `not_approved`.
 
-`capabilities.mcp` lists the exact `server/tool` pairs a scheduled `load` may call with `ctx.mcp.call`. Server labels match `[a-z0-9][a-z0-9-]{0,63}` and tool names match `[A-Za-z0-9_.-]{1,128}`. Names are case-sensitive; duplicates are refused. An omitted list is empty. These declarations are part of the execution manifest, not grants. The user must separately run `combine approvals mcp approve <label>` for the stored server and `combine approvals mcp approve-tool <label> <tool>` for the exact tool. `list_sources` reports stored grants, not a live catalog. Live `tools/list` and `readOnlyHint` suggestions are deferred to #340.
+`capabilities.mcp` lists the exact `server/tool` pairs a scheduled `load` may call with `ctx.mcp.call`. Server labels match `[a-z0-9][a-z0-9-]{0,63}` and tool names match `[A-Za-z0-9_.-]{1,128}`. Names are case-sensitive; duplicates are refused. An omitted list is empty. These declarations are part of the execution manifest, not grants. The user must separately approve the stored server and the exact tool, in the app or with `combine approvals mcp approve <label>` and `combine approvals mcp approve-tool <label> <tool>`. `list_sources` reports stored grants, not a live catalog. Live `tools/list` and `readOnlyHint` suggestions are deferred to #340.
 
 For HTTPS, `bearer_env` in the approved server definition is the daemon's exact environment variable name. Use a dedicated name in the launchd plist's `EnvironmentVariables` and restart the daemon after changing its environment. Don't put the bearer value in the plugin.
 
@@ -107,7 +107,7 @@ Declare emitted topics in the optional top-level `events` object in `plugin.json
 
 Payload schemas use only `type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `default`, `title`, `description`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format`, `items`, `minItems` and `maxItems`. Any other keyword, `$ref` included, is refused at install. A payload that fails its schema is refused with `invalid_payload`.
 
-A matching event is dropped, not queued, while the panel has a run queued or running or is reloading. A run for a later page doesn't count: the event starts a first-page run that replaces it, and the panel's later pages are discarded once that first page's result arrives. An `agent` or `automatic` event (`panel.rendered` and `panel.render_failed` are automatic) is also dropped within 2 seconds of the start of the panel's last event run. The next event run's `ctx.event.coalesced` counts the drops; a run that an ordinary refresh starts has no `ctx.event`.
+A matching event is dropped, not queued, while the panel has a run queued or running or is reloading. A background refresh that is loading its later pages again counts as running. A run for a later page the user asked for doesn't count: the event starts a first-page run that replaces it, and that refresh loads again the pages already loaded (see Paging in `skill://combine/loaders/SKILL.md`). An `agent` or `automatic` event (`panel.rendered` and `panel.render_failed` are automatic) is also dropped within 2 seconds of the start of the panel's last event run. The next event run's `ctx.event.coalesced` counts the drops; a run that an ordinary refresh starts has no `ctx.event`.
 
 `refresh_panel` with `panel` asks for a run at high priority; it can still wait in the queue behind running loaders. It answers at once with `panel`, `revision` and `generation`. Follow the run with `panel_status`. It is refused with `not_a_plugin_panel`, `space_loading`, `untrusted`, `plugin_unavailable` or `invalid_params`.
 
@@ -115,31 +115,31 @@ A View's automatic `refresh` requires a current authorized first-page draw. It c
 
 ## Install
 
-`combine plugin install <dir>` shows the plugin and asks the user to confirm on their terminal. It installs only on the user's yes, and no flag skips the question. It installs at host scope or, with `--project <path>`, at project scope. `--config <path>` names the daemon's config.
+The user installs a plugin in the app, or with `combine plugin install <dir>`, which shows it and asks on their terminal. No flag skips the question. The command installs at host scope or, with `--project <path>`, at project scope. `--config <path>` names the daemon's config.
 
 - The installed copy is kept in the daemon's config, under `plugins/<plugin hash>/`.
-- Installation shows nonempty MCP declarations, and reinstall shows the additions and removals. Neither approves the servers or tools.
+- Installing shows the sources the plugin declares. `combine plugin install` approves none of them.
 - `.workspace/plugins.lock.json` pins the `release` and `hash` a project uses. A lockfile that disagrees is `lockfile_mismatch`, and one that can't be used is `lockfile_unusable`.
 - Installing and the lockfile approve nothing. An install approves no panel's execution manifest: each plugin panel still needs its own approval (see Approval).
 
 ## Make a panel
 
-`create_panel` with `plugin` as `<plugin>@<major>/<panel type>`, and optionally `params`, `title`, `id`, `idempotency_key` and `placement`. The panel has no content and is persistent: `lifetime` "scratch" is refused with `invalid_field`. `placement` works as for any panel: the panel becomes the active tab of the tile it names, or of the first tile when it names none or a tile that is gone.
+`create_panel` with `plugin` as `<plugin>@<major>/<panel type>`, and optionally `params`, `title`, `id`, `idempotency_key` and `placement`. The panel has no content and is persistent: `lifetime` "scratch" is refused with `invalid_field`. `placement` is required, as for any panel: ask the user where to put it if you weren't told.
 
 Problems are reported with these codes: `plugin_missing`, `plugin_wrong_major`, `plugin_unavailable`, `lockfile_mismatch`, `lockfile_unusable`, `unknown_panel_type`, `untrusted`, `invalid_params`, `settings_unusable` and `kind_missing`.
 
-Follow a plugin panel with `panel_status` and `list_panels`. `update_panel` changes only its title, and `remove_panel` deletes its folder.
+Follow a plugin panel with `panel_status` and `list_panels`. `update_panel` changes only its title, and `remove_panel` deletes its folder. A `later_page_failed` error from `panel_status` means a background refresh couldn't load a later page again, and the old list still stands.
 
 ## In the app
 
-The app draws plugin panels in tiles. Direct `produces` panels use the registry records renderer when available: a table for rows, issues, pull requests and checks, a log for logs and a chart for series. Kind panels draw their authored View; exact `{}` falls back only if the record type has a default renderer. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
+The app draws plugin panels in tiles. Direct `produces` panels use the registry records renderer when available: a table for rows, issues, pull requests and checks, a log for logs, a chart for series and labelled fields for objects. Kind panels draw their authored View; exact `{}` falls back only if the record type has a default renderer. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
 
 ## Approval
 
 These are facts about who approves what.
 
 - A plugin panel runs only once its execution manifest is approved.
-- The user approves in one of two places. In their own terminal, `combine trust list` shows the pending manifests and `combine trust approve <manifest hash>` approves one. In the app, an untrusted panel's header has a Review and approve button: it shows the execution manifest, and the user's Approve sends `approve_panel`, a request of the app and not an MCP tool, with that manifest's hash. The daemon refuses it when the manifest changed since it was shown.
+- The user approves in one of two places. In their own terminal, `combine trust list` shows the pending manifests and `combine trust approve <manifest hash>` approves one. In the app, an untrusted panel's header has a Review and approve button: it shows the execution manifest, and the user's Approve sends `approve_panel`, a request of the app and not an MCP tool, with that manifest's hash. The daemon refuses it when the manifest changed since it was shown. After a plugin update, the user can also approve the panels they already use together, on the app's Plugins screen.
 - Either way, the user's approval also approves every space-settings value the manifest reads.
 - A setting value the user saves in the app (`save_setting`, a client request and not an MCP tool) is a value approval for that key and value. If the daemon can't record the approval, the save still lands and the app is told the value is not approved.
 - A panel stays approved when its manifest, in the same space, differs from an approved one only in setting values the user approved, for the same setting keys.

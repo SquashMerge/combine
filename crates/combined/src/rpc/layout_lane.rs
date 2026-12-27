@@ -1,8 +1,9 @@
 //! The layout lane: the layouts' reads and writes, the template reads and the space file reads of
 //! the run scheduler run on a blocking thread, one at a time, beside the panel lane, so a slow
 //! layout, template or space file never holds the server loop. The loop applies each outcome
-//! before the next item starts. A space's watch setups run on their own blocking thread, one at a
-//! time, so a slow setup holds neither the loop nor the lane.
+//! before the next item starts. The starts and stops of the spaces' watches run on their own
+//! blocking thread, one at a time and in the order asked, so a slow one holds neither the loop
+//! nor the lane, and the last one asked for a space decides.
 //!
 //! A space setting's save runs here too: one read of `settings.json` decides it, the write goes
 //! through `write_project` (never the fallback copy), and the value's approval is recorded on the
@@ -10,14 +11,16 @@
 
 use std::sync::Arc;
 
-use combine_protocol::RequestId;
+use combine_protocol::{AppUrl, RequestId};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use tokio::task::JoinError;
 
+use super::server::app_url_approvals as approvals;
 use crate::core::{
-    edit_setting, ConnectionId, LayoutRead, LayoutWritten, PanelRead, SaveRefusal, SpawnTicket,
-    LAYOUT_FILE, LAYOUT_MAX_BYTES, PANELS_DIR, PANEL_FILE, PANEL_LIST_MAX, PANEL_MAX_BYTES,
+    edit_app_urls, edit_setting, ConnectionId, LayoutRead, LayoutWritten, PanelRead, SaveRefusal,
+    SpawnTicket, LAYOUT_FILE, LAYOUT_MAX_BYTES, PANELS_DIR, PANEL_FILE, PANEL_LIST_MAX,
+    PANEL_MAX_BYTES,
 };
 use crate::model::{ContentHash, SpaceFile, SpaceId, SpaceSettings, ValueApproval};
 use crate::ports::{
@@ -34,6 +37,27 @@ pub(super) struct SaveJob {
     pub expected: Option<Value>,
     /// The wall time the value's approval is stamped with.
     pub at_ms: u64,
+}
+
+/// A save of a space's app URLs, or an approval of one.
+pub(super) struct AppUrlJob {
+    pub conn: ConnectionId,
+    pub request: RequestId,
+    pub space: SpaceId,
+    pub kind: AppUrlJobKind,
+    /// The URLs it lets open.
+    pub approve: Vec<AppUrl>,
+    /// Those it takes out, which wait for the user again if they come back.
+    pub withdraw: Vec<AppUrl>,
+    pub at_ms: u64,
+}
+
+pub(super) enum AppUrlJobKind {
+    Save {
+        expected: Vec<AppUrl>,
+        urls: Vec<AppUrl>,
+    },
+    Approve,
 }
 
 /// A save that wrote (or found) the value in the file.
@@ -67,6 +91,7 @@ pub(super) enum LayoutQueued {
     },
     /// A client's `save_setting`.
     SaveSetting(SaveJob),
+    AppUrls(AppUrlJob),
 }
 
 /// One item of work for the lane's thread.
@@ -94,6 +119,7 @@ pub(super) enum LayoutWork {
         file: SpaceFile,
     },
     SaveSetting(SaveJob),
+    AppUrls(AppUrlJob),
 }
 
 /// What one item found, for the layouts' or the spawns' `apply_*` call.
@@ -128,6 +154,27 @@ pub(super) enum LayoutOutcome {
         job: SaveJob,
         outcome: Result<SavedSetting, SaveRefusal>,
     },
+    AppUrls {
+        job: AppUrlJob,
+        /// The settings as written; none for an approval.
+        outcome: Result<Option<SavedSetting>, SaveRefusal>,
+        approved: Result<(), TrustWriteError>,
+    },
+}
+
+/// One item of work for the watch-setup thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SetupWork {
+    Watch(SpaceId),
+    Unwatch(SpaceId),
+}
+
+impl SetupWork {
+    pub(super) fn space(&self) -> &SpaceId {
+        match self {
+            SetupWork::Watch(space) | SetupWork::Unwatch(space) => space,
+        }
+    }
 }
 
 /// What a watch setup found, for the server's `watched` call.
@@ -161,17 +208,26 @@ impl LayoutIo {
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
     }
 
-    /// Sets up the watch of `space` on a blocking thread of its own, beside the lane's.
+    /// Starts or stops the watch of a space on a blocking thread of its own, beside the lane's.
+    /// A stop finds nothing to report.
     ///
     /// It must be called inside the server's runtime.
-    pub(super) fn watch(
+    pub(super) fn setup(
         &self,
-        space: SpaceId,
-    ) -> BoxFuture<'static, Result<WatchSetup, JoinError>> {
+        work: SetupWork,
+    ) -> BoxFuture<'static, Result<Option<WatchSetup>, JoinError>> {
         let store = Arc::clone(&self.store);
         let work = async move {
-            let result = store.watch(&space).await;
-            WatchSetup { space, result }
+            match work {
+                SetupWork::Watch(space) => {
+                    let result = store.watch(&space).await;
+                    Some(WatchSetup { space, result })
+                }
+                SetupWork::Unwatch(space) => {
+                    store.unwatch(&space).await;
+                    None
+                }
+            }
         };
         let handle = tokio::runtime::Handle::current();
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
@@ -231,6 +287,32 @@ async fn run(store: &dyn FileStore, trust: &dyn HostTrust, work: LayoutWork) -> 
             let outcome = save_setting(store, trust, &job).await;
             LayoutOutcome::SettingSaved { job, outcome }
         }
+        LayoutWork::AppUrls(job) => {
+            let outcome = match &job.kind {
+                AppUrlJobKind::Save { expected, urls } => {
+                    save_app_urls(store, &job.space, expected, urls)
+                        .await
+                        .map(Some)
+                }
+                AppUrlJobKind::Approve => Ok(None),
+            };
+            // What wasn't saved isn't approved either, nor taken back.
+            let records = |apps| approvals(&job.space, apps, job.at_ms).into_iter();
+            let approved = if outcome.is_ok() {
+                records(&job.withdraw)
+                    .try_for_each(|approval| trust.forget_value(&approval))
+                    .and(
+                        records(&job.approve).try_for_each(|approval| trust.record_value(approval)),
+                    )
+            } else {
+                Ok(())
+            };
+            LayoutOutcome::AppUrls {
+                job,
+                outcome,
+                approved,
+            }
+        }
     }
 }
 
@@ -248,17 +330,7 @@ async fn save_setting(
         .read(&job.space, file.path(), file.max_bytes() + 1)
         .await;
     let edit = edit_setting(&read, &job.key, &job.value, job.expected.as_ref())?;
-    let hash = match edit.bytes {
-        Some(bytes) => match store.write_project(&job.space, file.path(), bytes).await {
-            Ok(written) => written.hash,
-            Err(StoreError::ReadOnly(detail)) => return Err(SaveRefusal::ReadOnly(detail)),
-            Err(error) => return Err(SaveRefusal::Failed(error.to_string())),
-        },
-        None => match read {
-            Ok(Some(found)) => found.hash,
-            _ => return Err(SaveRefusal::Failed("settings.json is gone".to_owned())),
-        },
-    };
+    let hash = write_settings(store, &job.space, edit.bytes, read).await?;
     let value = edit
         .settings
         .values
@@ -275,6 +347,49 @@ async fn save_setting(
         settings: edit.settings,
         hash,
         approved,
+    })
+}
+
+/// Writes the edited settings, or gives the hash of what was `read` when they needn't be.
+async fn write_settings(
+    store: &dyn FileStore,
+    space: &SpaceId,
+    bytes: Option<Vec<u8>>,
+    read: Result<Option<StoredFile>, StoreError>,
+) -> Result<ContentHash, SaveRefusal> {
+    let file = SpaceFile::Settings;
+    match bytes {
+        Some(bytes) => match store.write_project(space, file.path(), bytes).await {
+            Ok(written) => Ok(written.hash),
+            Err(StoreError::ReadOnly(detail)) => Err(SaveRefusal::ReadOnly(detail)),
+            Err(error) => Err(SaveRefusal::Failed(error.to_string())),
+        },
+        None => match read {
+            Ok(Some(found)) => Ok(found.hash),
+            _ => Err(SaveRefusal::Failed("settings.json is gone".to_owned())),
+        },
+    }
+}
+
+/// Saves a space's app URLs as [`save_setting`] saves a value, without the approval.
+async fn save_app_urls(
+    store: &dyn FileStore,
+    space: &SpaceId,
+    expected: &[AppUrl],
+    urls: &[AppUrl],
+) -> Result<SavedSetting, SaveRefusal> {
+    let file = SpaceFile::Settings;
+    let read = store.read(space, file.path(), file.max_bytes() + 1).await;
+    let edit = edit_app_urls(&read, expected, urls)?;
+    let hash = match edit.bytes {
+        // Nothing to write, and maybe no file: the empty list was saved as the empty list.
+        None if read.as_ref().is_ok_and(Option::is_none) => ContentHash([0; 32]),
+        bytes => write_settings(store, space, bytes, read).await?,
+    };
+    Ok(SavedSetting {
+        settings: edit.settings,
+        hash,
+        approved: Ok(()),
     })
 }
 

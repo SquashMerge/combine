@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { EVENTS_PANEL_TYPE, EVENTS_REFERENCE } from '../../src/model/builtInPanels';
+import { CHANGES_PANEL_TYPE, CHANGES_REFERENCE, EVENTS_PANEL_TYPE, EVENTS_REFERENCE } from '../../src/model/builtInPanels';
 import type { ParamListing, PanelTypeListing } from '../../src/model/panels';
 
 interface WireParam {
@@ -31,10 +31,11 @@ interface WireType {
 }
 
 describe('built-in panels', () => {
-  it('the_app_built_in_events_type_is_the_fixture', () => {
-    const fixture = JSON.parse(
-      readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'events-panel-type.json'), 'utf8'),
-    ) as WireType;
+  it.each([
+    ['events-panel-type.json', EVENTS_PANEL_TYPE, EVENTS_REFERENCE],
+    ['changes-panel-type.json', CHANGES_PANEL_TYPE, CHANGES_REFERENCE],
+  ])('the_app_built_in_type_is_the_fixture: %s', (file, type, reference) => {
+    const fixture = JSON.parse(readFileSync(resolve(import.meta.dirname, '..', 'fixtures', file), 'utf8')) as WireType;
     const mapped: PanelTypeListing = {
       reference: fixture.reference,
       panelType: fixture.panel_type,
@@ -58,7 +59,7 @@ describe('built-in panels', () => {
         setting: p.setting,
       })),
     };
-    expect(EVENTS_PANEL_TYPE).toEqual(mapped);
-    expect(EVENTS_REFERENCE).toBe(fixture.reference);
+    expect(type).toEqual(mapped);
+    expect(reference).toBe(fixture.reference);
   });
 });

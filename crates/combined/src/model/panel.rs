@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use combine_protocol::{CreatedBy, Renderer};
+use combine_protocol::{CreatedBy, PageHosts, Renderer};
 use serde_json::Value;
 
-use crate::model::PluginRef;
+use crate::model::{FollowedPath, PluginRef};
 
 /// Where a panel lives: in the project, or in the daemon's own data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,18 +23,24 @@ pub struct PluginPanelFile {
     pub params: BTreeMap<String, Value>,
 }
 
-/// What draws a view panel: a built-in renderer, or a plugin's panel type.
+/// What draws a view panel: a built-in renderer, or a plugin's panel type. A `File` panel is a
+/// Markdown panel whose text is a project file's; it has no content file of its own. A
+/// `Web` panel is a page the panel's folder holds, with the sites it may reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelBody {
     Static(Renderer),
     Plugin(PluginPanelFile),
+    File(FollowedPath),
+    Web(PageHosts),
 }
 
 impl PanelBody {
-    /// The renderer of a static panel; a plugin panel has none.
+    /// The renderer of a static, file or web panel; a plugin panel has none.
     pub fn renderer(&self) -> Option<Renderer> {
         match self {
             PanelBody::Static(renderer) => Some(*renderer),
+            PanelBody::File(_) => Some(Renderer::Markdown),
+            PanelBody::Web(_) => Some(Renderer::Web),
             PanelBody::Plugin(_) => None,
         }
     }
@@ -44,6 +50,8 @@ impl PanelBody {
     pub fn wire_renderer(&self) -> Renderer {
         match self {
             PanelBody::Static(renderer) => *renderer,
+            PanelBody::File(_) => Renderer::Markdown,
+            PanelBody::Web(_) => Renderer::Web,
             PanelBody::Plugin(_) => Renderer::Records,
         }
     }

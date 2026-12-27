@@ -1,5 +1,6 @@
 import type { TerminalLook } from '../../model/look';
 import type { TerminalSize } from '../../model/terminal';
+import type { TerminalImages } from './terminalImages';
 
 /** CSS pixels; may be fractional. */
 export interface CellSize {
@@ -59,4 +60,6 @@ export type XtermAdapterFactory = (
   size: TerminalSize,
   callbacks: XtermCallbacks,
   look: TerminalLook,
+  /** The terminal's images, kept past this instance; without them the instance has its own. */
+  images?: TerminalImages,
 ) => XtermAdapter;

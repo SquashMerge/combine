@@ -19,6 +19,7 @@ import {
 } from '../support/memoryTerminalPort';
 import { terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
+import { firstTab, oneTab } from '../support/memoryLayoutPort';
 
 const INSTANCE = 'core-a';
 const BACKEND: BackendView = { id: 'herdr-core', instance: INSTANCE };
@@ -50,7 +51,7 @@ function layout(a: LayoutNode, b: LayoutNode | null = null): LayoutSnapshot {
   return {
     space: '/work',
     layoutRevision: '1' as LayoutSnapshot['layoutRevision'],
-    root: b === null ? a : { type: 'split', dir: 'h', ratio: 0.5, a, b },
+    tabs: oneTab(b === null ? a : { type: 'split', dir: 'h', ratio: 0.5, a, b }),
     readOnly: false,
     error: null,
     dropped: null,
@@ -82,6 +83,8 @@ function tree(
   return (
     <TileTree
       layout={snapshot}
+      tab={firstTab(snapshot)}
+      strip={null}
       notice={null}
       error={null}
       focusedTile={focused}
@@ -197,6 +200,29 @@ describe('TileTree terminal tabs', () => {
       ['.terminal/zzz', 'missing'],
       ['.bogus', 'missing'],
     ]);
+  });
+
+  const removeTitles = (panels: string[], ctx: TerminalTabsContext = context()): string[] => {
+    render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', panels)), { onCloseTab: vi.fn() }, { ctx }));
+    return screen.getAllByRole('button', { name: /^Close panel / }).map((button) => button.title);
+  };
+
+  it('a terminal tab × says that the terminal keeps running when it is running', () => {
+    expect(removeTitles([PIN_1, PIN_2, ACTIVE_TERMINAL_TAB])).toEqual(
+      Array(3).fill('Remove tab (the terminal keeps running)'),
+    );
+  });
+
+  it('a terminal tab × claims nothing about a terminal that exited, is gone or is not resolved', () => {
+    const unsure = terminal('term-4', 'lost', 'true', 'unknown');
+    const ctx = context({ terminals: new Map([DONE, unsure].map((t) => [t.id, t])), activeTerminal: null });
+    const gone = `.terminal/${INSTANCE}/term-9`;
+    const tabs = [PIN_3, `.terminal/${INSTANCE}/term-4`, gone, ACTIVE_TERMINAL_TAB, '.nonsense'];
+    expect(removeTitles(tabs, ctx)).toEqual(Array(5).fill('Remove tab'));
+  });
+
+  it('the follow-active × claims nothing once its terminal has exited', () => {
+    expect(removeTitles([ACTIVE_TERMINAL_TAB], context({ activeTerminal: DONE.id }))).toEqual(['Remove tab']);
   });
 
   it('the follow-active tab with no active terminal says to pick one and attaches nothing', async () => {

@@ -12,8 +12,21 @@ interface ConfirmClosePanelProps {
    * hold to end. A question opened by the pointer starts with no hold.
    */
   keyHeld?: boolean;
+  /** How many requests on a scratch panel its close would drop unfinished. */
+  unfinished?: number;
+  /** How many comments on a scratch panel its close would drop unsent. */
+  drafts?: number;
   onConfirm: () => void;
   onCancel: () => void;
+}
+
+/** What a close drops besides the content, or `null` for nothing. */
+export function droppedBy(unfinished: number, drafts: number): string | null {
+  const lost = [
+    ...(unfinished > 0 ? [`${unfinished} unfinished ${unfinished === 1 ? 'request' : 'requests'}`] : []),
+    ...(drafts > 0 ? [`${drafts} ${drafts === 1 ? 'comment' : 'comments'} you haven't sent`] : []),
+  ];
+  return lost.length === 0 ? null : lost.join(' and ');
 }
 
 const WORDING = {
@@ -38,14 +51,18 @@ export function ConfirmClosePanel({
   label,
   lifetime,
   keyHeld = false,
+  unfinished = 0,
+  drafts = 0,
   onConfirm,
   onCancel,
 }: ConfirmClosePanelProps) {
   const wording = WORDING[lifetime];
+  const lost = lifetime === 'scratch' ? droppedBy(unfinished, drafts) : null;
+  const drops = lost === null ? '' : ` It also drops ${lost}.`;
   return (
     <ConfirmDialog
       title={wording.title}
-      text={wording.text(label)}
+      text={`${wording.text(label)}${drops}`}
       confirmLabel={wording.confirm}
       danger={wording.danger}
       keyHeld={keyHeld}

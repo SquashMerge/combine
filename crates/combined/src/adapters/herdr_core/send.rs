@@ -29,6 +29,10 @@ pub(super) fn outcome(
     id: &TermId,
 ) -> BackendResult<PromptOutcome> {
     match reply {
+        // `false`: the program reports its status and reported no work within a few seconds.
+        Ok(result) if result.get("started") == Some(&Value::Bool(false)) => {
+            Ok(PromptOutcome::Unsubmitted)
+        }
         Ok(result) => Ok(PromptOutcome::Sent {
             turn: result.get("turn").and_then(Value::as_u64).unwrap_or(0),
         }),
@@ -80,6 +84,17 @@ mod tests {
         assert_eq!(
             outcome(Ok(json!({"started": true})), &id),
             Ok(PromptOutcome::Sent { turn: 0 })
+        );
+        assert_eq!(
+            outcome(Ok(json!({"started": null, "turn": 2})), &id),
+            Ok(PromptOutcome::Sent { turn: 2 })
+        );
+        assert_eq!(
+            outcome(
+                Ok(json!({"started": false, "status": "idle", "turn": 2})),
+                &id
+            ),
+            Ok(PromptOutcome::Unsubmitted)
         );
         assert_eq!(
             outcome(rejected(Some("blocked")), &id),

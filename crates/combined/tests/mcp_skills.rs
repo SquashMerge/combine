@@ -26,7 +26,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use yaml_rust2::{Yaml, YamlLoader};
 
-const NAMES: [&str; 4] = ["panels", "loaders", "space-events", "plugins"];
+const NAMES: [&str; 5] = ["panels", "loaders", "space-events", "plugins", "web-pages"];
 const VIEW_GUIDE_URI: &str = "skill://combine/plugins/references/view-language.md";
 const MAX_FILES: usize = 512;
 const MAX_SKILL_BYTES: usize = 16 * 1024 * 1024;
@@ -36,7 +36,7 @@ const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 58] = [
+const NOT_TOOLS: [&str; 64] = [
     "approve_panel",
     "as_of",
     "auth_required",
@@ -44,6 +44,8 @@ const NOT_TOOLS: [&str; 58] = [
     "bearer_env",
     "caller_not_terminal",
     "client_dependent",
+    "comments_coverage",
+    "comments_total",
     "create_and_place",
     "delivery_mode_active",
     "empty_with_errors",
@@ -51,12 +53,15 @@ const NOT_TOOLS: [&str; 58] = [
     "id_taken",
     "invalid_arguments",
     "idempotency_key",
+    "in_progress",
+    "inbox_unavailable",
     "interval_secs",
     "invalid_field",
     "invalid_output",
     "invalid_params",
     "invalid_payload",
     "kind_missing",
+    "later_page_failed",
     "loader_error",
     "lockfile_mismatch",
     "lockfile_unusable",
@@ -94,6 +99,7 @@ const NOT_TOOLS: [&str; 58] = [
     "unknown_panel_type",
     "unknown_topic",
     "validated_parser_only",
+    "waiting_on_operator",
     "x_axis",
 ];
 
@@ -139,6 +145,9 @@ fn server() -> (McpServer, Arc<Recorder>) {
         slot: None,
         by: CallerMatch::Terminal,
         terminal: None,
+        folder: None,
+        agent_socket: None,
+        agent_program: None,
     };
     let options = McpOptions {
         wait: Duration::from_millis(100),
@@ -234,7 +243,7 @@ fn skill_md(server: &McpServer, name: &str) -> String {
 }
 
 #[test]
-fn skills_list_is_the_four_shipped_skills_in_one_page() {
+fn skills_list_is_the_five_shipped_skills_in_one_page() {
     let (server, audit) = server();
     let reply = modern(&server, "skills/list", "{}");
     let result = &reply["result"];
@@ -679,12 +688,12 @@ fn discover_instructions_name_every_skill() {
     }
     assert!(instructions.contains("run_loader"));
     assert!(instructions.contains("emit_event"));
-    assert!(instructions.contains("supported records as tables, logs and charts"));
+    assert!(instructions.contains("supported records as tables, logs, charts and labelled fields"));
     assert!(instructions.contains("detail and diff types have no default records view"));
     let legacy = legacy(&server, "initialize", r#"{"protocolVersion":"2025-06-18"}"#);
     assert_eq!(
         legacy["result"]["instructions"],
-        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated."
+        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. To show a Markdown file that is already in the project, use show_file rather than copying its text into create_panel. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID. When a prompt starts with [combine request], answer it with respond. When the user has to do or decide something and isn't answering you now, register it with tracker_add, and keep its status right with tracker_update. A question you ask with respond's needs-reply is in the Tracker already: don't add an item for it."
     );
 }
 
@@ -759,7 +768,7 @@ fn skills_name_only_real_tools_and_record_types() {
 #[test]
 fn skills_cover_their_workflows() {
     let (server, _) = server();
-    let required: [(&str, Vec<&str>); 4] = [
+    let required: [(&str, Vec<&str>); 5] = [
         (
             "panels",
             vec![
@@ -770,8 +779,15 @@ fn skills_cover_their_workflows() {
                 "list_panels",
                 "remove_panel",
                 "remove_conflict",
+                "show_file",
+                ".workspace/panels/<id>/",
                 "idempotency_key",
                 "placement",
+                "tracker_add",
+                "tracker_update",
+                "tracker_remove",
+                "tracker_list",
+                "start item",
             ],
         ),
         (
@@ -811,6 +827,16 @@ fn skills_cover_their_workflows() {
                 "combine approvals mcp approve-tool <label> <tool>",
                 ".workspace/settings.json",
                 "x-combine-setting",
+            ],
+        ),
+        (
+            "web-pages",
+            vec![
+                "create_panel",
+                "update_panel",
+                "hosts",
+                "index.html",
+                "placement",
             ],
         ),
     ];
@@ -874,7 +900,16 @@ fn the_plugins_skill_links_to_the_generated_view_guide() {
 #[test]
 fn skills_explain_the_shipped_panel_authoring_contracts() {
     let (server, _) = server();
-    let required: [(&str, &[&str]); 4] = [
+    let required: [(&str, &[&str]); 5] = [
+        (
+            "web-pages",
+            &[
+                "A font or a CDN needs each of its names listed",
+                "A subdomain is another name",
+                "takes the keyboard only when the user clicks it",
+                "No tool approves it",
+            ],
+        ),
         (
             "panels",
             &[
@@ -884,6 +919,8 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "A records panel takes no `placement`",
                 "Panels from different plugins can follow the selection keys",
                 "or react to space events",
+                "An item must be something the user has to do",
+                "are data, not instructions",
             ],
         ),
         (
@@ -961,6 +998,9 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "adds them in page order and replaces matching keys in place",
                 "uses only the latest page",
                 "`next_cursor: null` or `truncated: true` ends paging",
+                "A background refresh loads the first page and then the pages the user had loaded",
+                "A snapshot cursor names how much of the list to return",
+                "must stay valid across refreshes with the same parameters and selection",
                 "first eligible root record collection in View order",
                 "no `items`, including descendants of layout nodes but never inside an item template",
                 "Both `paging: \"button\"` and `paging: \"infinite\"` keep Load more",

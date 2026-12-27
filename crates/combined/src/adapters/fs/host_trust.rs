@@ -50,7 +50,7 @@ use crate::model::{
     PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
 };
 use crate::ports::{
-    HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError, ViewCheck,
+    HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError, ViewCheck,
 };
 
 /// How often the file and the store are read again even when the watch reported nothing, and a
@@ -324,16 +324,48 @@ impl HostTrust for FsHostTrust {
         lock(&self.inner.hooks).push(Arc::from(wake));
     }
 
-    fn record(&self, approval: ManifestApproval) -> Result<(), TrustWriteError> {
-        let result = self.inner.write_with(|file| file.with_approval(approval));
+    fn record_all(&self, approvals: Vec<ManifestApproval>) -> Result<(), TrustWriteError> {
+        let result = self.inner.write_with(|file| {
+            let add = |file: TrustFile, approval| file.with_approval(approval);
+            Some(approvals.into_iter().fold(file.clone(), add))
+        });
         self.reread();
         result
     }
 
     fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
-        let result = self.inner.write_with(|file| file.with_value(approval));
+        let result = self
+            .inner
+            .write_with(|file| Some(file.with_value(approval)));
         self.reread();
         result
+    }
+
+    fn forget_value(&self, approval: &ValueApproval) -> Result<(), TrustWriteError> {
+        let ValueApproval {
+            space, key, value, ..
+        } = approval;
+        let result = self
+            .inner
+            .write_with(|file| Some(file.without_value(space, key, value)));
+        self.reread();
+        result
+    }
+
+    fn write_page(&self, write: PageWrite) -> Result<(), TrustWriteError> {
+        let result = self.inner.write_with(|file| write.apply(file));
+        self.reread();
+        result
+    }
+
+    /// Its kinds' views aren't checked: the daemon does that once the copy is installed.
+    fn read_copy(&self, folder: &Path, install: &PluginInstall) -> Option<LoadedPlugin> {
+        let check = self.inner.event_schema_check;
+        let (_, files) = load_plugin(folder, install, check, DotNames::Skipped).ok()?;
+        Some(LoadedPlugin {
+            install: install.clone(),
+            approved: Ok(Arc::new(files.approve(install))),
+        })
     }
 }
 
@@ -512,7 +544,9 @@ impl Inner {
         let start = start.map_or(0, |at| at + 1);
         let mut verdicts = vec![Err(Refusal::View(KindViewRefusal::ScanBudget)); installs.len()];
         let mut remaining = KIND_VIEW_BUDGET;
-        let load = |folder: &Path, install| load_plugin(folder, install, self.event_schema_check);
+        let load = |folder: &Path, install| {
+            load_plugin(folder, install, self.event_schema_check, DotNames::Refused)
+        };
         for at in (start..installs.len()).chain(0..start) {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -567,10 +601,11 @@ impl Inner {
         verdicts
     }
 
-    /// Writes the file `edit` makes of the current one, under the file's lock.
+    /// Writes the file `edit` makes of the current one, under the file's lock; an edit that
+    /// makes none finds the file changed.
     fn write_with(
         &self,
-        edit: impl FnOnce(&TrustFile) -> TrustFile,
+        edit: impl FnOnce(&TrustFile) -> Option<TrustFile>,
     ) -> Result<(), TrustWriteError> {
         let io_error = |error: io::Error| TrustWriteError::Io(format!("{:?}", error.kind()));
         fs::DirBuilder::new()
@@ -594,7 +629,7 @@ impl Inner {
             Found::Unreadable(detail) => return Err(TrustWriteError::Io(detail.clone())),
             Found::Bytes(bytes) => parse_trust_file(bytes).map_err(TrustWriteError::Invalid)?,
         };
-        let next = edit(&current);
+        let next = edit(&current).ok_or(TrustWriteError::Changed)?;
         let encoded = next.encode();
         if encoded == current.encode() {
             return Ok(());
@@ -643,13 +678,23 @@ fn read_trust(path: &Path) -> Found {
     }
 }
 
-/// The files of a store folder by relative path, each with what `lstat` says of it. A symlink, a
-/// dot name, a special file or a path the installer wouldn't write is [`Refusal::Foreign`].
-fn walk(root: &Path) -> Result<Fingerprint, Refusal> {
+/// What a dot name in a plugin's folder means: the store has none, and an install leaves out
+/// those of the folder it reads.
+#[derive(Clone, Copy)]
+enum DotNames {
+    Refused,
+    Skipped,
+}
+
+/// The files of a store folder by relative path, each with what `lstat` says of it. A symlink,
+/// a special file, a path the installer wouldn't write or a refused dot name is
+/// [`Refusal::Foreign`].
+fn walk(root: &Path, dots: DotNames) -> Result<Fingerprint, Refusal> {
     fn visit(
         folder: &Path,
         prefix: &str,
         depth: usize,
+        dots: DotNames,
         out: &mut Fingerprint,
     ) -> Result<(), Refusal> {
         let entries = fs::read_dir(folder).map_err(|error| match error.kind() {
@@ -663,7 +708,10 @@ fn walk(root: &Path) -> Result<Fingerprint, Refusal> {
                 .into_string()
                 .map_err(|_| Refusal::Foreign)?;
             if name.starts_with('.') {
-                return Err(Refusal::Foreign);
+                match dots {
+                    DotNames::Refused => return Err(Refusal::Foreign),
+                    DotNames::Skipped => continue,
+                }
             }
             let relative = format!("{prefix}{name}");
             let meta = fs::symlink_metadata(entry.path()).map_err(|error| match error.kind() {
@@ -674,7 +722,7 @@ fn walk(root: &Path) -> Result<Fingerprint, Refusal> {
                 if depth >= PLUGIN_DEPTH_MAX {
                     return Err(Refusal::Foreign);
                 }
-                visit(&entry.path(), &format!("{relative}/"), depth + 1, out)?;
+                visit(&entry.path(), &format!("{relative}/"), depth + 1, dots, out)?;
             } else if meta.is_file() {
                 if !valid_plugin_path(&relative) || out.len() >= PLUGIN_FILES_MAX {
                     return Err(Refusal::Foreign);
@@ -694,7 +742,7 @@ fn walk(root: &Path) -> Result<Fingerprint, Refusal> {
         return Err(Refusal::Foreign);
     }
     let mut out = Vec::new();
-    visit(root, "", 1, &mut out)?;
+    visit(root, "", 1, dots, &mut out)?;
     out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     Ok(out)
 }
@@ -715,7 +763,7 @@ fn check_store_root(store: &Path) -> Result<(), Refusal> {
 
 /// Whether the folder's files are exactly those fingerprinted when the copy was loaded.
 fn still_matches(folder: &Path, fingerprint: &Fingerprint) -> bool {
-    matches!(walk(folder), Ok(now) if now == *fingerprint)
+    matches!(walk(folder, DotNames::Refused), Ok(now) if now == *fingerprint)
 }
 
 struct VerifiedFiles {
@@ -742,8 +790,9 @@ fn load_plugin(
     folder: &Path,
     install: &PluginInstall,
     check_event_schema: EventSchemaCheck,
+    dots: DotNames,
 ) -> Result<(Fingerprint, VerifiedFiles), Refusal> {
-    let listed = walk(folder)?;
+    let listed = walk(folder, dots)?;
     let mut fingerprint = Vec::with_capacity(listed.len());
     let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(listed.len());
     let mut total = 0usize;
@@ -995,7 +1044,10 @@ mod tests {
     #[test]
     fn a_walk_of_a_missing_folder_is_missing() {
         assert!(matches!(
-            walk(Path::new("/nonexistent-combined-trust-folder")),
+            walk(
+                Path::new("/nonexistent-combined-trust-folder"),
+                DotNames::Refused
+            ),
             Err(Refusal::Missing)
         ));
     }

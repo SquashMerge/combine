@@ -1,0 +1,31 @@
+{
+  "name": "error-about-id",
+  "description": "An about's id that isn't a string stops the binding.",
+  "view": {
+    "node": "markdown",
+    "value": "/body",
+    "about": {
+      "part": "comment",
+      "id": "/id"
+    }
+  },
+  "records": [
+    {
+      "id": 7,
+      "body": "Body"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "errors": [
+      {
+        "at": "result",
+        "pointer": "/0/id",
+        "message": "must be a string or null"
+      }
+    ]
+  }
+}

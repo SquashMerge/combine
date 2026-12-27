@@ -398,6 +398,47 @@ fn create_and_place_round_trips() {
 }
 
 #[test]
+fn open_file_round_trips() {
+    round_trip!(client_goldens(), "open_file", "open_file", ClientMessage);
+}
+
+#[test]
+fn list_files_round_trips() {
+    round_trip!(client_goldens(), "list_files", "list_files", ClientMessage);
+}
+
+#[test]
+fn get_file_base_round_trips() {
+    for key in ["get_file_base", "get_file_base_part"] {
+        round_trip!(client_goldens(), key, "get_file_base", ClientMessage);
+    }
+}
+
+#[test]
+fn file_base_round_trips() {
+    for key in ["file_base", "file_base_problem"] {
+        round_trip!(daemon_goldens(), key, "file_base", DaemonMessage);
+    }
+}
+
+#[test]
+fn get_snippet_round_trips() {
+    round_trip!(
+        client_goldens(),
+        "get_snippet",
+        "get_snippet",
+        ClientMessage
+    );
+}
+
+#[test]
+fn snippet_round_trips() {
+    for key in ["snippet", "snippet_problem", "snippet_review"] {
+        round_trip!(daemon_goldens(), key, "snippet", DaemonMessage);
+    }
+}
+
+#[test]
 fn save_setting_round_trips() {
     round_trip!(
         client_goldens(),
@@ -515,6 +556,11 @@ fn panel_created_round_trips() {
         "panel_created",
         DaemonMessage
     );
+}
+
+#[test]
+fn files_round_trips() {
+    round_trip!(daemon_goldens(), "files", "files", DaemonMessage);
 }
 
 #[test]
@@ -757,6 +803,9 @@ fn cursor_helper_names_each_event_cursor() {
         ("execution_manifest", None),
         ("panel_approved", None),
         ("panel_created", None),
+        ("files", None),
+        ("file_base", None),
+        ("file_base_problem", None),
         ("setting_saved", None),
         ("space_plugins", None),
         ("setting_conflict_error", None),

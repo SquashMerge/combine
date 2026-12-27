@@ -98,13 +98,14 @@ Key fields:
 
 ## Panels
 
-Each entry under `panels.<type>` defines a panel type that users place from the panel picker or agents create with `create_panel`:
+Each entry under `panels.<type>` defines a panel type that users place from the panel picker or agents create with `create_panel`, in a tile the user names:
 
 - **Kind-backed panel type (`"kind"`):** set `"kind": "<plugin>@<major>/<kind>"` (for example `combine@1/issue-list` or your own `tracker@1/work-item`). You get that kind's record contract, paging, selection and View. Do not set `produces`, `min_minor`, `paging`, `columns` or `x_axis`.
   - **`reads`**: optional array of 1–4 distinct setter kind references (not raw key names), such as `["combine@1/issue-list", "combine@1/pr-list"]`. Replaces the kind's default `selection.reads`. Cannot be combined with `refresh.on_event`.
-- **Direct record panel type (`"produces"`):** set `"produces"` to a shipped record type. The app draws six of them with its built-in records renderer: `combine/row@1`, `combine/issue@1`, `combine/pull_request@1`, `combine/check@1`, `combine/log@1` and `combine/series@1`. `combine/issue_detail@1`, `combine/pull_request_detail@1` and `combine/diff@1` are accepted too but have no default renderer; to display them, fill a kind with a View instead.
+- **Direct record panel type (`"produces"`):** set `"produces"` to a shipped record type. The app draws seven of them with its built-in records renderer: `combine/row@1`, `combine/issue@1`, `combine/pull_request@1`, `combine/check@1`, `combine/log@1`, `combine/series@1` and `combine/object@1`. `combine/issue_detail@1`, `combine/pull_request_detail@1` and `combine/diff@1` are accepted too but have no default renderer; to display them, fill a kind with a View instead.
   - `combine/row@1` requires `columns` (1–32 `{ id, label, type }` objects, where `type` is `text`, `number`, `time`, `url`, `state`, `user` or `tags`).
   - `combine/series@1` requires `x_axis` (`"time"` or `"category"`).
+  - `combine/object@1` shows one thing that isn't a row, such as a deployment's facts: `{ title?, fields: [{ label, value }] }`. The fields keep their order, a label may repeat, and a `value` is any JSON: at most 8 levels deep, each text and name in it up to 4 KiB. Several records are drawn one under the other. The app rounds whole numbers above 9,007,199,254,740,991, so send a longer ID as text.
   - Table types may declare `paging`: `{ "mode": "append" | "snapshot", "key": ... }`, with `key` `/key` for `combine/row@1` and `/ref` for issue, pull request and check tables (note: only kind panels with a View currently draw Load more in the app).
 
 ### Refresh policies
@@ -172,7 +173,7 @@ Rules for `kinds/<name>.json`:
   - Combine's schema subset accepts 18 keywords: `type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `default`, `title`, `description`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format` (`date-time` or `uri`), `items`, `minItems`, `maxItems`. No `$ref`.
   - For a kind-defined record schema, loaders return envelope `type` as `"<plugin>/<kind>@<major>"`.
 - **`selection`**: optional. Set `{ "sets": "<key>", "value": "<pointer>", "schema": {...} }` for a setter, or `{ "reads": "<key>" }` for a default reader. The example's `selected_work_item` from `/id` works for panels that follow `tracker@1/work-item`, but it can't be a detail popup source, which must set its key from `/ref` with the shared Ref schema.
-- **`paging`**: optional `{ "mode": "append" | "snapshot", "key": "<pointer>" }`.
+- **`paging`**: optional `{ "mode": "append" | "snapshot", "key": "<pointer>" }`. A `snapshot` cursor must stay valid across refreshes (see [`ctx.page`](#what-ctx-provides)).
 - **`view`**: a declarative View tree (see [Views](#views)), or `{}` to fall back to the record type's default renderer if one exists.
 
 ## Loaders
@@ -206,14 +207,15 @@ export default async function load(ctx) {
 - **`ctx.cli.run(label, args?)`**: runs an approved `run`-mode CLI allowlist entry declared in `capabilities.cli`, in the space's folder. Returns `{ text }` for `text` sources or the parsed value for `json` sources (2 MB stdout cap; up to 8 s `timeout_ms`). Throws `SourceError` with `code`: `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`.
 - **`ctx.cli.stream(label, args?)`**: for `combine/log@1` panels only; requests a `stream`-mode CLI entry once per `load`. Export `onLines(ctx, lines)`, `async` or not (100 ms cap, up to 100 `{ at, text }` lines per batch) to map incoming lines to `combine/log@1` records, or omit `onLines` to keep raw `{ at, text }` records.
 - **`ctx.mcp.call(server, tool, args)`**: scheduled `load` only. Calls an approved MCP server and tool declared in `capabilities.mcp`. `args` must be an explicit JSON object (even `{}`). Returns `{ content, structuredContent }`. Throws `SourceError` (`not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout`, `rate_limited`).
+- **`ctx.check(result)`**: what the daemon would refuse in the text or the records of `result`, as one line, or `null`. Nothing is returned or kept. Use it when a second source only adds to the records: one bad value fails the whole result, so if the check finds something, return the records without the addition. `null` also when `run_loader` is called without a record type.
 - **`ctx.state` and `ctx.selection.last`**: present on panels that follow selection keys. `ctx.state` maps each followed key to its held value; `ctx.selection.last` names the most recently selected followed key (or `null` after a restore).
-- **`ctx.page`**: present on paged panels (`{ cursor }`, where `cursor` is `null` on page 1 and the previous `next_cursor` on later pages). Paged panels must return an `ok(...)` envelope with `page: { next_cursor, truncated }`, and every record must have a unique paging key.
+- **`ctx.page`**: present on paged panels (`{ cursor }`, where `cursor` is `null` on page 1 and the previous `next_cursor` on later pages). Paged panels must return an `ok(...)` envelope with `page: { next_cursor, truncated }`, and every record must have a unique paging key. A background refresh loads the first page again and then the pages the user had loaded (at most 16); any other refresh drops them. A snapshot cursor names how much of the list to return, so it must stay valid in later refreshes with the same parameters and selection. A loader that can't use a cursor must fail the run, not return a shorter list. A loader that emits an event on every page must catch `rate_limited`: one refresh can run its pages faster than a panel may emit (1 a second, burst of 5), and an uncaught refusal fails the run.
 - **`ctx.event` and `ctx.events`**: `ctx.event` holds the triggering event plus `coalesced`, or `null` on a run with no triggering event, including an `on_event` panel's initial load. On `on_event` panels, `ctx.events.on(topic, handler)` calls `handler` with the current event when it matches `topic`, and `ctx.events.recent(topics, limit?)` reads the retained history of declared trigger topics. Shared scheduled `load` runs can also call `await ctx.events.emit(topic, payload)` for a plugin topic declared with `"loader"` in `emitters`.
 
 ### Output caps and error handling
 
 - **Result envelope**: at most **960 KiB** (983,040 bytes) of JSON and 32 levels deep. Ask CLIs and APIs for one page and only the fields you show — oversized results are refused with `invalid_output`, never silently truncated.
-- **Records**: at most **8 KiB** per record (**256 KiB** for `issue_detail`, `pull_request_detail` and `diff`); at most **1,000** records per table or diff result, **1,000** points per series result, and **1** record per detail result (0 without errors is a valid empty detail).
+- **Records**: at most **8 KiB** per record (**256 KiB** for `issue_detail`, `pull_request_detail` and `diff`); at most **1,000** records per table or diff result, **1,000** points per series result, **100** records of up to 256 fields per object result, and **1** record per detail result (0 without errors is a valid empty detail).
 - **Errors**: return `ok(type, [], { errors: [{ source, code, message }] })` (with `page: { next_cursor: null, truncated: false }` if paged) when a source fails; the daemon treats zero records with errors as `empty_with_errors` and keeps the last good draw on screen. Let `not_approved` propagate uncaught so the panel clearly reports the unapproved source.
 
 ### Testing loaders
@@ -230,12 +232,14 @@ A kind's `view` is a declarative JSON tree rendered by the app. It runs no scrip
 ### Nodes
 
 - **Layout:** `stack` (`children`), `row` (`children`), `section` (`title`, `children`, optional `collapsible`), `empty` (`text`, allowed only inside another node's `empty` member).
-- **Data:** `table` (`columns`, optional `items`, `paging`, `on`, `empty`), `list` (`item`, optional `items`, `paging`, `on`, `empty`), `fields` (`fields`), `markdown` (`value`), `diff` (`patch`, optional `truncated`).
+- **Data:** `table` (`columns`, optional `items`, `paging`, `on`, `empty`), `list` (`item`, optional `items`, `paging`, `on`, `empty`), `fields` (`fields`), `markdown` (`value`), `diff` (`patch`, optional `truncated`, `path`, `old_path`, `status`, `additions`, `deletions`, `binary`, `threads`).
 - **Pieces** (used in table cells, field values or layout children): `text` (`value`, optional `tone`), `badge` (`value`, optional `tones`, `tone`), `chips` (`value` pointer), `time` (`value` pointer, optional `format`: `relative` | `datetime` | `date`), `link` (`label`, plus either `url` pointer with optional `optional: true`, or `related_ref: true` for detail link lists).
 
 Every node except `empty` and `link` also accepts `on` and `empty`; every node accepts `tooltip`, a pointer or template binding whose result is shown as plain text. Tones are `neutral`, `info`, `success`, `warning`, `danger` and `muted`.
 
 Nodes `tabs`, `chart`, `log`, `avatar`, `image` and node members `animate`, `timer`, `countdown` are recognized by the validator and refused as not yet supported in 0.1.
+
+A `combine/diff@1` record may carry `threads`, the review threads on its file: `{ items, total, all? }`. Any plugin that fills `combine@1/diff` can set it, and a View of your own passes it on with `"threads": "/threads"` on its `diff` node. Each thread has an `id`, an https `url`, its `side` (`old` or `new`), the lines it is on now (`start`, `end`; leave both out when it is outdated or about the whole file), what it `was` written on (`start`, `end` and up to 20 `lines` of `{ text, changed, cut }`), `resolved`, `outdated`, 1 to 10 `comments` and `comments_total`. `total` counts the file's threads and `all` those of the whole diff, on a page's first record. A record with an empty `patch` and `threads` is a file that is no longer in the diff. Combine draws a thread under its line when that line's text is still the last of `was`, so always give `was` for one that has a line; any other goes to the top of its file. If they come from a second source, return the diff without them when that source fails, and name it in `errors`: the panel's note shows the first error's message.
 
 ### Bindings and formatters
 
@@ -284,11 +288,17 @@ The starter format is strict v1 JSON (up to 64 KiB and 32 nesting levels). Both 
 - A CLI entry requires `label`, logical `program` (`gh` or `acli`) and ordered string `args`. It may also declare typed `slots`, empty `env`, `mode: "run"`, `output` (`text` or `json`), `timeout_ms`, `ttl_ms`, and `not_found`. A `not_found` check must refer to a distinct slot-free run entry in the same sidecar, with no `not_found` of its own.
 - An MCP entry has a `server` with exactly the six fields shown and a nonempty list of exact `tools`. Only `transport: "http"` with an HTTPS URL is supported here. `bearer_env` names a variable in the daemon's environment; never put a key, authorization header or other credential in the sidecar.
 
-`combine plugin install` hashes and stores the sidecar as an ordinary file; it doesn't interpret it or grant access. `combine plugin setup` reads source declarations only for the three shipped starters, not for an arbitrary plugin. For third-party plugins, document how operators add definitions to the host's `settings.json` (using absolute executable paths for CLI entries), configure any service credentials, and [approve sources and panels manually](#3-approve-sources-and-panels). The manual host configuration can use supported sources outside the starter format.
+`combine plugin install` hashes and stores the sidecar as an ordinary file; it doesn't interpret it or grant access. `combine plugin setup` reads source declarations only for the three shipped starters, not for an arbitrary plugin, and the same is true of the app's Plugins screen. For third-party plugins, document how operators add definitions to the host's `settings.json` (using absolute executable paths for CLI entries), configure any service credentials, and [approve sources and panels manually](#3-approve-sources-and-panels). The manual host configuration can use supported sources outside the starter format.
 
 ## Installing, the lockfile and approvals
 
 ### 1. Install the plugin
+
+The app's **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, use `combine plugin install` on the host.
+
+In the app, click **Plugins…**, choose the host, enter the folder's full path under **Install from a folder**, click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** afterwards.
+
+Or use the command line on the host, which you need for a new install for one project:
 
 ```sh
 # Host-wide install:
@@ -298,7 +308,9 @@ combine plugin install ./my-plugin
 combine plugin install ./my-plugin --project ~/projects/your-repo
 ```
 
-`combine plugin install` checks the manifest, files and kind schemas. A first install prints every file's SHA-256, panel types, kinds, event declarations, declared capabilities and the overall **plugin hash**; a reinstall with changes prints what changed in files and declarations from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
+`combine plugin install` checks the manifest, files and kind schemas, then prints a summary: the panels, the sources and whether each is approved, the number of files and the overall **plugin hash**. Add `--show-files` to also see, on a first install, every file's SHA-256, panel types, kinds, event declarations and declared capabilities, or on a reinstall with changes, what changed in files and declarations from the installed copy. It asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
+
+To remove a plugin, click **Uninstall** on the Plugins screen, or run `combine plugin uninstall <name> [--project <dir>]`. Both show what stays first: sources, approvals and placed panels are kept.
 
 ### 2. Pin the plugin in `.workspace/plugins.lock.json` (optional)
 
@@ -322,8 +334,8 @@ If an installed plugin does not match the pin, its own panels stop with `lockfil
 
 Remember that approvals are separate:
 
-1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
-2. **Panel execution manifest and space-setting values:** after placing a panel, if it shows `untrusted`, approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`. A manifest approval covers the space-setting values it reads. Saving a setting in the picker approves that value; the picker auto-approves a new manifest only if the values it reads are already approved.
+1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them with **Review sources** in the app, or in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
+2. **Panel execution manifest and space-setting values:** after placing a panel, if it says **Needs your approval** (`untrusted` in the MCP tools), approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`. A manifest approval covers the space-setting values it reads. Saving a setting in the picker approves that value; the picker auto-approves a new manifest only if the values it reads are already approved.
 
 What requires re-approval:
 

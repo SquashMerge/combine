@@ -4,6 +4,8 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { PanelContent, PanelSummary } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { RecordsModal } from '../../src/shell/RecordsModal';
+import type { PanelRequest } from '../../src/model/panelThreads';
+import { ThreadStore, type ShellThreads } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const HOST = 'host-1' as HostId;
@@ -354,5 +356,130 @@ describe('RecordsModal', () => {
     expect(close.getAttribute('aria-disabled')).toBeNull();
     fireEvent.click(close);
     expect(onClose).toHaveBeenCalledWith('3');
+  });
+});
+
+describe('RecordsModal requests', () => {
+  const asked = (id: string, phase: PanelRequest['phase']): PanelRequest => ({
+    id: id as DecimalU64, origin: 'user', reached: true, phase, progress: null,
+    messages: [{ from: 'user', text: `request ${id}`, atMs: 1, queuedMs: 1, delivery: 'sent' }],
+    createdMs: Number(id), updatedMs: Number(id), anchor: null,
+  });
+
+  function mountWithThreads() {
+    const port = new MemoryPanelPort();
+    const store = new ThreadStore(port);
+    const threads: ShellThreads = {
+      store,
+      space: () => ({
+        terminals: [], agents: [], lastAgent: null, instance: 'core-a',
+        session: { connectionNumber: '1' as DecimalU64, instance: 'core-a' },
+      }),
+    };
+    const outside = document.createElement('input');
+    document.body.append(outside);
+    outside.focus();
+    const onClose = vi.fn();
+    const view = render(
+      <RecordsModal
+        hostId={HOST} space="/work" panel={summary('3', 'Findings')} waiting={0} session={1} connected port={port}
+        threads={threads} busy={false} pinBlocked={null} onClose={onClose} onPin={vi.fn()}
+      />,
+    );
+    const push = (requests: PanelRequest[]) =>
+      act(() => store.receive({
+        kind: 'thread', hostId: HOST, nativeSession: '1' as DecimalU64, space: '/work', panel: 'rec',
+        thread: { agent: null, hold: null, otherApp: null, requests, drafts: [] },
+      }));
+    return { outside, onClose, push, unmount: () => { view.unmount(); outside.remove(); } };
+  }
+
+  const button = (name: string) => screen.queryByRole('button', { name }) as HTMLButtonElement | null;
+
+  it('draws the line and the box between the panel and the footer, and takes no focus', () => {
+    const app = mountWithThreads();
+    expect(button('Ask')).not.toBeNull();
+    expect(document.activeElement).toBe(app.outside);
+    app.push([asked('1', 'open')]);
+    expect(document.activeElement).toBe(app.outside);
+    expect(screen.queryByTestId('thread-text')).toBeNull();
+    fireEvent.click(button('Ask')!);
+    const field = screen.getByTestId('thread-text');
+    expect(document.activeElement).toBe(field);
+    const dialog = screen.getByRole('dialog');
+    const order = [...dialog.children].map((child) => child.className);
+    expect(order.indexOf('request-thread')).toBe(order.indexOf('records-modal-body') + 1);
+    expect(order.indexOf('records-modal-footer')).toBe(order.indexOf('request-thread') + 1);
+    // Tab stops follow the document: the line, the box, then Pin and Close.
+    const stops = [...dialog.querySelectorAll<HTMLElement>('button, select, textarea')];
+    const at = (element: Element) => stops.indexOf(element as HTMLElement);
+    expect(at(button('Ask')!)).toBeLessThan(at(field));
+    expect(at(field)).toBeLessThan(at(screen.getByTestId('thread-send')));
+    expect(at(screen.getByTestId('thread-send'))).toBeLessThan(at(button('Pin')!));
+    fireEvent.keyDown(field, { key: 'Escape' });
+    expect(screen.queryByTestId('thread-text')).toBeNull();
+    expect(document.activeElement).toBe(button('Ask'));
+    expect(app.onClose).not.toHaveBeenCalled();
+    app.unmount();
+  });
+
+  it('closes at once with nothing unfinished', () => {
+    const app = mountWithThreads();
+    app.push([asked('1', 'done')]);
+    fireEvent.click(button('Close')!);
+    expect(app.onClose).toHaveBeenCalledExactlyOnceWith('3');
+    app.unmount();
+  });
+
+  it('asks first in the footer, naming the requests a close would drop', () => {
+    const app = mountWithThreads();
+    app.push([asked('1', 'open'), asked('2', 'working'), asked('3', 'done')]);
+    const close = button('Close')!;
+    close.focus();
+    fireEvent.click(close);
+    expect(app.onClose).not.toHaveBeenCalled();
+    expect(screen.getByText('Closing also drops 2 unfinished requests')).toBeTruthy();
+    expect(button('Close')).toBeNull();
+    expect(button('Pin')).toBeNull();
+    expect(document.activeElement).toBe(button('Keep open'));
+    fireEvent.click(button('Keep open')!);
+    expect(document.activeElement).toBe(button('Close'));
+    expect(app.onClose).not.toHaveBeenCalled();
+
+    // Clicked without the focus, neither step takes it.
+    act(() => app.outside.focus());
+    fireEvent.click(button('Close')!);
+    expect(document.activeElement).toBe(app.outside);
+    fireEvent.click(button('Close anyway')!);
+    expect(app.onClose).toHaveBeenCalledExactlyOnceWith('3');
+
+    app.push([asked('1', 'done'), asked('2', 'done')]);
+    expect(button('Close anyway')).toBeNull();
+    expect(button('Close')).not.toBeNull();
+    app.push([asked('1', 'open')]);
+    expect(button('Close anyway')).toBeNull();
+    app.unmount();
+  });
+
+  it('188: Cmd+I in it shows all of a record, Escape closes only that, and it takes no key from outside', async () => {
+    vi.stubGlobal('navigator', Object.create(navigator, { platform: { value: 'MacIntel' } }));
+    const outside = document.body.appendChild(document.createElement('textarea'));
+    const { port, onClose } = mount();
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    const records = ['one', 'two'].map((name) => ({ key: name, cells: { name } }));
+    act(() => port.sends[0]?.resolve({ ...tableContent('3'), result: parseResult({ type: 'combine/row@1', records }) }));
+    const row = await screen.findByText('two');
+    const sheet = () => screen.queryByTestId('record-sheet');
+    fireEvent.keyDown(outside, { key: 'i', metaKey: true });
+    expect(sheet()).toBeNull();
+    act(() => row.closest<HTMLElement>('[role="row"]')!.focus());
+    fireEvent.keyDown(document.activeElement!, { key: 'i', metaKey: true });
+    expect(sheet()?.textContent).toContain('two');
+    fireEvent.keyDown(outside, { key: 'Escape' });
+    expect(sheet()).not.toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect([sheet(), screen.queryByRole('dialog') === null, onClose.mock.calls.length]).toEqual([null, false, 0]);
+    outside.remove();
+    vi.unstubAllGlobals();
   });
 });

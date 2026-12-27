@@ -2,19 +2,34 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
-import type { LayoutEvent, LayoutSnapshot, SplitDirection } from '../model/layout';
-import { type IntentOutcome, LayoutQueue } from '../model/layoutQueue';
+import { type LayoutEvent, type LayoutSnapshot, type SplitDirection } from '../model/layout';
+import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE, type TabOutcome } from '../model/layoutQueue';
 import {
   type PanelList,
   type PanelsEvent,
   type SpacePanelsView,
+  type ChangesReviews,
   type SpacePlugins,
   isLoadingList,
 } from '../model/panels';
 import { type SpaceKey, spaceKeyId } from '../model/space';
+import {
+  type DragSource,
+  type DropTarget,
+  MOVE_TOO_LARGE_NOTICE,
+  type MoveOutcome,
+  type MovePlan,
+  planMove,
+} from '../model/tileDrop';
 import { createPageAttempts, type PageAttempts } from '../panels/laterPages';
 
 const NOT_CONNECTED = 'not connected';
+
+export interface MoveResult {
+  /** Runs once the daemon has applied the move, with the tab its destination tile now shows. */
+  onApplied?: (shows: MovePlan['shows']) => void;
+  onRefused?: (why: string | null) => void;
+}
 
 export interface SelectionLifecycle {
   onEvent(event: PanelsEvent): void;
@@ -47,17 +62,25 @@ export interface SpaceLayoutView {
    */
   split: (tile: string, dir: SplitDirection, onRefused?: () => void) => string | null;
   close: (tile: string) => void;
-  /** Puts the panel in a tile of the daemon's choosing. */
-  addPanel: (panel: string) => void;
-  /** Takes the panel out of every tile. */
-  removePanel: (panel: string) => void;
+  /**
+   * Appends a layout tab and returns its ID, or null when there is no watch to send it on. This and
+   * the next three report their refusal through `outcome`, with no notice.
+   */
+  addTab: (outcome: TabOutcome) => string | null;
+  renameTab: (tab: string, name: string | null, outcome: TabOutcome) => void;
+  /** Closes the layout tab while it holds exactly the panels in `holds`. */
+  closeTab: (tab: string, holds: readonly string[], outcome: TabOutcome) => void;
+  /** Moves the layout tab to the index while the tabs are in `order`. */
+  moveTab: (tab: string, index: number, order: readonly string[], outcome: TabOutcome) => void;
+  /** Takes the panel out of the named tile only. */
+  removePanel: (panel: string, tile: string) => void;
   /**
    * Puts the panel in the named tile. `outcome.onApplied` runs once the daemon has applied it, and
    * `outcome.onRefused` if it is given up on, discarded on a disconnect, or can't be sent.
    */
   addPanelTo: (panel: string, tile: string, outcome?: IntentOutcome) => void;
   /** Splits the tile to the right and puts the panel in the new tile, as one batch. */
-  openBeside: (tile: string, panel: string) => void;
+  openBeside: (tile: string, panel: string, outcome?: IntentOutcome) => void;
   /**
    * Adds `next` to the tile, then removes `previous`. `outcome.onApplied` runs once the daemon has
    * applied it, and `outcome.onRefused` if it is given up on, discarded on a disconnect, or can't be sent.
@@ -65,8 +88,14 @@ export interface SpaceLayoutView {
   replacePanel: (previous: string, next: string, tile: string, outcome?: IntentOutcome) => void;
   /** Sets the ratio of the split over the tiles; `onRefused` runs if the change is given up on. */
   setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
-  /** Moves the panel to the tile at the index. */
-  movePanelTo: (panel: string, toTile: string, index: number) => void;
+  /** Brings the tab to the tile, from the tile of its layout tab that holds it, else as a new one. */
+  showPanelIn: (panel: string, tile: string, outcome?: IntentOutcome) => void;
+  /**
+   * Drops a tab or a tile on a target, as one batch planned against the newest layout received, and
+   * returns what the plan came to. A stale or too large plan sends nothing and says why. With no
+   * watch or no layout to plan against, `outcome.onRefused` runs.
+   */
+  move: (source: DragSource, target: DropTarget, outcome?: MoveResult) => MoveOutcome['kind'];
   /**
    * The newest panel list received for the space, even one that arrived since the last render, or
    * null while the space isn't the watched one, the host isn't connected or no list has come.
@@ -74,6 +103,8 @@ export interface SpaceLayoutView {
   currentPanels: (space: SpaceKey) => PanelList | null;
   /** The selected space's plugin listing; null without a panel port, while the host is not connected or before one has come. */
   plugins: SpacePlugins | null;
+  /** The view behind Reviews in the selected space's Local changes; null while the host has named none. */
+  reviews: ChangesReviews | null;
   /** The newest plugin listing received for the space, under the same conditions as `currentPanels`. */
   currentPlugins: (space: SpaceKey) => SpacePlugins | null;
   /** The newest layout received for the space, under the same conditions as `currentPanels`. */
@@ -164,6 +195,8 @@ export function useSpaceLayout(
   const [panelsListening, setPanelsListening] = useState<PanelPort | null>(null);
   const [panelsHeld, setPanelsHeld] = useState<PanelsHeld | null>(null);
   const [pluginsHeld, setPluginsHeld] = useState<PluginsHeld | null>(null);
+  // The host says nothing to a watch of a space without a view, so each new watch starts with none.
+  const [reviewsHeld, setReviewsHeld] = useState<{ hostId: HostId; reviews: ChangesReviews } | null>(null);
   const updateHeld = useCallback((change: (current: Held | null) => Held | null) => {
     heldRef.current = change(heldRef.current);
     setHeld(heldRef.current);
@@ -241,6 +274,7 @@ export function useSpaceLayout(
       watchedReconnect.current = reconnect;
       selectionRef.current?.onWatch(next);
       panelWatch.current = newPanelWatch();
+      setReviewsHeld(null);
       queue.current?.onDisconnected();
       updatePanelsHeld((current) =>
         current !== null && current.hostId === next.hostId && current.space === next.path
@@ -288,6 +322,7 @@ export function useSpaceLayout(
     if (next === null) {
       selectionRef.current?.onWatch(null);
       panelWatch.current = newPanelWatch();
+      setReviewsHeld(null);
       watchGeneration.current += 1;
       if (prev !== null) endLayoutSession();
       queue.current?.onDisconnected();
@@ -393,6 +428,7 @@ export function useSpaceLayout(
       if (target === null || event.hostId !== target.hostId) return;
       if (event.kind === 'disconnected') {
         panelWatch.current = newPanelWatch();
+        setReviewsHeld(null);
         selectionRef.current?.onAuthority(target, event.nativeSession, null);
         setReconnect((value) => value + 1);
         panelsSessionRef.current += 1;
@@ -417,6 +453,12 @@ export function useSpaceLayout(
           listing: event.plugins,
           connected: true,
         }));
+        return;
+      }
+      if (event.kind === 'changes_reviews') {
+        const { reviews } = event;
+        if (reviews.space !== target.path) return;
+        setReviewsHeld({ hostId: target.hostId, reviews });
         return;
       }
       if (event.kind !== 'list') return;
@@ -541,28 +583,89 @@ export function useSpaceLayout(
     [],
   );
   const close = useCallback((tile: string) => queue.current?.close(tile), []);
-  const addPanel = useCallback((panel: string) => queue.current?.addPanel(panel), []);
-  const removePanel = useCallback((panel: string) => queue.current?.removePanel(panel), []);
+  const addTab = useCallback((outcome: TabOutcome): string | null => {
+    const current = queue.current;
+    if (current !== null) return current.addTab(outcome);
+    outcome.onRefused?.(null);
+    return null;
+  }, []);
+  const renameTab = useCallback((tab: string, name: string | null, outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.renameTab(tab, name, outcome);
+  }, []);
+  const closeTab = useCallback((tab: string, holds: readonly string[], outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.closeTab(tab, holds, outcome);
+  }, []);
+  const moveTab = useCallback((tab: string, index: number, order: readonly string[], outcome: TabOutcome) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.moveTab(tab, index, order, outcome);
+  }, []);
+  const removePanel = useCallback((panel: string, tile: string) => queue.current?.removePanel(panel, tile), []);
   const addPanelTo = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
     const current = queue.current;
-    if (current === null) outcome.onRefused?.();
+    if (current === null) outcome.onRefused?.(null);
     else current.addPanelTo(panel, tile, outcome);
   }, []);
   const openBeside = useCallback(
-    (tile: string, panel: string) => queue.current?.openBeside(tile, panel),
+    (tile: string, panel: string, outcome: IntentOutcome = {}) => {
+      const current = queue.current;
+      if (current === null) outcome.onRefused?.(null);
+      else current.openBeside(tile, panel, outcome);
+    },
     [],
   );
   const replacePanel = useCallback((previous: string, next: string, tile: string, outcome: IntentOutcome = {}) => {
     const current = queue.current;
-    if (current === null) outcome.onRefused?.();
+    if (current === null) outcome.onRefused?.(null);
     else current.replacePanel(previous, next, tile, outcome);
   }, []);
   const setRatio = useCallback(
     (leaves: string[], ratio: number, onRefused?: () => void) => queue.current?.setRatio(leaves, ratio, onRefused),
     [],
   );
-  const movePanelTo = useCallback(
-    (panel: string, toTile: string, index: number) => queue.current?.movePanelTo(panel, toTile, index),
+  const showPanelIn = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.(null);
+    else current.showPanelIn(panel, tile, outcome);
+  }, []);
+
+  const move = useCallback(
+    (source: DragSource, target: DropTarget, outcome: MoveResult = {}): MoveOutcome['kind'] => {
+      const current = queue.current;
+      const snapshot = heldRef.current?.snapshot;
+      if (current === null || snapshot === undefined) {
+        outcome.onRefused?.(null);
+        return 'none';
+      }
+      const newTile = current.nextTileId();
+      // Planned over every layout tab: the user may have switched since the drag or the pick began.
+      const planIn = (held: LayoutSnapshot): MoveOutcome => planMove(held.tabs, source, target, newTile);
+      const plan = planIn(snapshot);
+      if (plan.kind === 'move') {
+        let { shows } = plan;
+        // Changes queued ahead of this one can empty the source or lengthen the destination, so
+        // the ops are planned again against the layout they are sent with. The daemon takes a
+        // change to a read-only layout, so a move checks that here.
+        const replan: Replan = (sentAgainst) => {
+          if (sentAgainst.readOnly) return 'stale';
+          const again = planIn(sentAgainst);
+          if (again.kind !== 'move') return again.kind === 'none' ? 'none' : 'stale';
+          // What the destination shows depends on what it already holds.
+          shows = again.shows;
+          return again.ops;
+        };
+        current.enqueue(plan.ops, plan.requires, outcome.onRefused, () => outcome.onApplied?.(shows), replan);
+      } else if (plan.kind === 'stale') {
+        setNotice(STALE_NOTICE);
+      } else if (plan.kind === 'too-large') {
+        setNotice(MOVE_TOO_LARGE_NOTICE);
+      }
+      return plan.kind;
+    },
     [],
   );
 
@@ -633,6 +736,9 @@ export function useSpaceLayout(
       : null;
   }, [panelPort, selected, pluginsHeld]);
 
+  const reviews = selected !== null && reviewsHeld?.hostId === selected.hostId && reviewsHeld.reviews.space === selected.path
+    ? reviewsHeld.reviews : null;
+
   return useMemo(
     () => ({
       snapshot,
@@ -641,19 +747,24 @@ export function useSpaceLayout(
       panels,
       pageAttempts,
       plugins,
+      reviews,
       readOnlySpaces: readOnly,
       layoutSession,
       currentLayoutSession,
       capturePanelWatch,
       split,
       close,
-      addPanel,
+      addTab,
+      renameTab,
+      closeTab,
+      moveTab,
       removePanel,
       addPanelTo,
       openBeside,
       replacePanel,
       setRatio,
-      movePanelTo,
+      showPanelIn,
+      move,
       currentPanels,
       currentPlugins,
       currentSnapshot,
@@ -665,19 +776,24 @@ export function useSpaceLayout(
       panels,
       pageAttempts,
       plugins,
+      reviews,
       readOnly,
       layoutSession,
       currentLayoutSession,
       capturePanelWatch,
       split,
       close,
-      addPanel,
+      addTab,
+      renameTab,
+      closeTab,
+      moveTab,
       removePanel,
       addPanelTo,
       openBeside,
       replacePanel,
       setRatio,
-      movePanelTo,
+      showPanelIn,
+      move,
       currentPanels,
       currentPlugins,
       currentSnapshot,

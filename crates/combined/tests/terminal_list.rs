@@ -72,12 +72,14 @@ fn list_then_snapshot_reports_terminals_and_spaces_in_list_order() {
                 kind: SpaceKind::Folder,
                 terminals: vec![id("fake:c")],
                 name: "scratch".to_string(),
+                sessions: Vec::new(),
             },
             SpaceInfo {
                 id: "/work/repo".to_string(),
                 kind: SpaceKind::Repository,
                 terminals: vec![id("fake:b"), id("fake:a")],
                 name: "repo".to_string(),
+                sessions: Vec::new(),
             },
         ]
     );
@@ -736,6 +738,100 @@ fn snapshot_names_terminals_from_labels_where_and_argv() {
                 "fake:4".to_string()
             ]
         )]
+    );
+}
+
+#[test]
+fn an_events_name_has_the_id_only_when_the_space_has_the_name_twice() {
+    let mut list = list();
+    let named = |id: &str, folder: &str| {
+        let mut info = info(id, folder);
+        info.argv = vec!["/usr/local/bin/claude".to_owned()];
+        info
+    };
+    list.apply_list(&[
+        named("fake:1", "/work/repo"),
+        named("fake:2", "/work/repo"),
+        info("fake:3", "/work/repo"),
+        named("fake:4", "/elsewhere"),
+    ]);
+    let names: Vec<String> = list
+        .event_names()
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(names[0], "claude \u{b7} fake:1");
+    assert_eq!(names[1], "claude \u{b7} fake:2");
+    assert_eq!(names[2], list.snapshot(None).terminals[2].name);
+    assert_eq!(names[3], "claude");
+    list.apply_event(&TermEvent::Lost {
+        id: TermId("fake:2".to_owned()),
+    });
+    assert_eq!(list.event_names()[0].1, "claude");
+}
+
+#[test]
+fn an_events_names_are_compared_as_they_are_seen() {
+    let mut list = list();
+    let called = |id: &str, name: &str| {
+        let mut info = info(id, "/work/repo");
+        info.group = Some(TermGroup {
+            key: id.to_owned(),
+            space_name: None,
+            tab_name: Some(name.to_owned()),
+        });
+        info
+    };
+    let mut names = |names: &[&str]| -> Vec<String> {
+        let infos = (1..)
+            .zip(names)
+            .map(|(at, name)| called(&format!("t{at}"), name));
+        list.apply_list(&infos.collect::<Vec<_>>());
+        let names = list.event_names().into_iter();
+        names.map(|(_, name)| name).collect()
+    };
+    // Zero-width, a soft hyphen, a variation selector and a tag character draw nothing.
+    for hidden in [
+        "\u{200b}",
+        "\u{ad}",
+        "\u{fe0f}",
+        "\u{e0061}",
+        "\u{2060}",
+        "\u{3164}",
+    ] {
+        let twin = format!("build{hidden}er");
+        assert_eq!(
+            names(&["builder", &twin]),
+            ["builder \u{b7} t1".to_owned(), format!("{twin} \u{b7} t2")],
+            "{hidden:?}"
+        );
+    }
+    // One that draws nothing at all is told by its ID.
+    assert_eq!(names(&["\u{2060}\u{200b}", "builder"]), ["t1", "builder"]);
+    // Nor can a name be what another one's is with its ID.
+    assert_eq!(
+        names(&["claude", "claude", "claude \u{b7} t1"]),
+        [
+            "claude \u{b7} t1",
+            "claude \u{b7} t2",
+            "claude \u{b7} t1 \u{b7} t3"
+        ]
+    );
+    // Nor what another one has in its name's place, or got only because of a third.
+    assert_eq!(names(&["\u{200b}", "t1"]), ["t1", "t1 \u{b7} t2"]);
+    assert_eq!(
+        names(&[
+            "build",
+            "build",
+            "build \u{b7} t1",
+            "build \u{b7} t1 \u{b7} t3"
+        ]),
+        [
+            "build \u{b7} t1",
+            "build \u{b7} t2",
+            "build \u{b7} t1 \u{b7} t3",
+            "build \u{b7} t1 \u{b7} t3 \u{b7} t4"
+        ]
     );
 }
 

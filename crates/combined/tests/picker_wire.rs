@@ -24,7 +24,8 @@ use combined::rpc::ServeOptions;
 use combined::testing::MemoryFileStore;
 use daemon_support::wait_until;
 use panel_support::{
-    watch_panels, PanelServerConfig, Race, RacingStore, StallingStore, StoreOp, ANSWER_WAIT,
+    watch_panels, PanelRig, PanelServerConfig, Race, RacingStore, StallingStore, StoreOp,
+    ANSWER_WAIT,
 };
 use picker_support::{Outside, Picker, LOADER, QUIET, SETTINGS, TWO_TILES};
 use serde_json::json;
@@ -591,6 +592,19 @@ fn next_listing(client: &combined::testing::WireClient, within: Duration) -> Opt
     }
 }
 
+/// The file of the panel the daemon creates next. Its number isn't known: a panel's ID comes from
+/// a counter the space's event log takes one from at its first event, and the terminal is that
+/// event, `terminal.created`, only when it started after the daemon's first listing.
+const ANY_PANEL_FILE: &str = "panels/*/panel.json";
+
+/// Whether the project holds the `panel.json` of a panel the daemon named.
+fn holds_a_panel_file(rig: &PanelRig) -> bool {
+    (1..100).any(|id| {
+        rig.bytes(&format!("panels/panel-{id}/panel.json"))
+            .is_some()
+    })
+}
+
 #[test]
 fn a_create_whose_write_fails_is_refused_and_approves_nothing() {
     let mut picker = ready();
@@ -606,7 +620,7 @@ fn a_create_whose_write_fails_is_refused_and_approves_nothing() {
         assert!(Instant::now() < deadline, "the refused panel stayed");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(picker.rig.bytes("panels/panel-1/panel.json").is_none());
+    assert!(!holds_a_panel_file(&picker.rig));
     assert!(picker.trust.recorded().is_empty());
 }
 
@@ -622,8 +636,7 @@ fn a_create_whose_write_fails_after_its_client_left_is_still_withdrawn() {
     picker.rig.store = Arc::clone(&memory);
     picker.watch();
     picker.settled_listing();
-    let panel = "panels/panel-1/panel.json";
-    let hold = stalling.stall(&picker.space, panel);
+    let hold = stalling.stall(&picker.space, ANY_PANEL_FILE);
     picker.send_create("jira@1/log", json!({}), None, None);
     let deadline = Instant::now() + ANSWER_WAIT;
     while !stalling.entered() {
@@ -648,7 +661,7 @@ fn a_create_whose_write_fails_after_its_client_left_is_still_withdrawn() {
     }
     std::thread::sleep(Duration::from_millis(300));
     assert!(rig.list_ids().is_empty());
-    assert!(rig.bytes(panel).is_none());
+    assert!(!holds_a_panel_file(&rig));
     assert!(trust.recorded().is_empty());
 }
 
@@ -664,10 +677,9 @@ fn a_create_that_gives_way_to_an_outside_panel_is_refused_and_approves_nothing()
     picker.rig.store = memory;
     picker.watch();
     picker.settled_listing();
-    let panel = format!("panels/{}/panel.json", "panel-1");
     racing.arm(
         &picker.space,
-        &panel,
+        ANY_PANEL_FILE,
         Race::BeforeCompare,
         br#"{"version":1,"renderer":"markdown"}"#.to_vec(),
     );

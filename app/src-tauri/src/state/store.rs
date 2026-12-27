@@ -1,19 +1,14 @@
 //! One client state file: load, and safe writes that never replace an invalid or changed file.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use super::file::{read_bounded, StateFile};
 use super::model::{ClientSpaceState, ClientStateFile, LastSpace, VERSION};
 
 const MAX_FILE_BYTES: u64 = 1 << 20;
-const MAX_TEMP_ATTEMPTS: u64 = 16;
-
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateError {
@@ -72,7 +67,7 @@ struct Inner {
 }
 
 pub struct ClientStateStore {
-    path: PathBuf,
+    disk: StateFile,
     inner: Mutex<Inner>,
 }
 
@@ -100,22 +95,9 @@ fn encode(file: &ClientStateFile) -> Result<Vec<u8>, StateError> {
     Ok(bytes)
 }
 
-/// Reads at most one byte past the limit, so an oversized file is seen without reading it whole.
-/// `None` means there is no file.
-fn read_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
-}
-
 fn read_current(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let Some(bytes) =
-        read_bounded(path).map_err(|e| format!("the client state file could not be read: {e}"))?
+    let Some(bytes) = read_bounded(path, MAX_FILE_BYTES)
+        .map_err(|e| format!("the client state file could not be read: {e}"))?
     else {
         return Ok(None);
     };
@@ -150,14 +132,14 @@ impl ClientStateStore {
             Err(message) => (invalid_inner(), LoadOutcome::Invalid(message)),
         };
         let store = ClientStateStore {
-            path,
+            disk: StateFile::new(path),
             inner: Mutex::new(inner),
         };
         (store, outcome)
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.disk.path()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -205,104 +187,14 @@ impl ClientStateStore {
     /// Takes the lock, refuses if the file is not `loaded` (`None`: still missing), then replaces
     /// it with `bytes`. The lock is held until the rename and directory sync are done.
     fn write_checked(&self, loaded: Option<&[u8]>, bytes: &[u8]) -> Result<(), StateError> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(|e| StateError::Io(e.to_string()))?;
-        }
-        let _lock = self.lock_file()?;
+        let io = |e: io::Error| StateError::Io(e.to_string());
+        let _lock = self.disk.lock().map_err(io)?;
         // A file over the limit reads as one byte too long, so it never equals `loaded`.
-        let current = read_bounded(&self.path).map_err(|e| StateError::Io(e.to_string()))?;
+        let current = read_bounded(self.disk.path(), MAX_FILE_BYTES).map_err(io)?;
         if current.as_deref() != loaded {
             return Err(StateError::ChangedOnDisk);
         }
-        let first = NEXT_TEMP.fetch_add(MAX_TEMP_ATTEMPTS, Ordering::Relaxed);
-        self.write_safely_from(bytes, first)
-    }
-
-    fn file_name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    }
-
-    /// `<state file>.lock`, next to the state file.
-    fn lock_path(&self) -> PathBuf {
-        self.path
-            .with_file_name(format!("{}.lock", self.file_name()))
-    }
-
-    /// Takes an exclusive advisory lock on the lock file, so concurrent stores and processes
-    /// serialize their whole read-compare-write, including the first write to a missing state file.
-    /// The lock file is created (mode 0600) on first use and is never renamed or removed, so every
-    /// writer locks the same inode. A symlink or anything but a regular file at its path is refused.
-    fn lock_file(&self) -> Result<fs::File, StateError> {
-        let path = self.lock_path();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| StateError::Io(e.to_string()))?;
-        let held = file.metadata().map_err(|e| StateError::Io(e.to_string()))?;
-        let at_path = fs::symlink_metadata(&path).map_err(|e| StateError::Io(e.to_string()))?;
-        if !at_path.file_type().is_file()
-            || (at_path.dev(), at_path.ino()) != (held.dev(), held.ino())
-        {
-            return Err(StateError::Io(
-                "the client state lock file is not a regular file".to_string(),
-            ));
-        }
-        file.lock().map_err(|e| StateError::Io(e.to_string()))?;
-        Ok(file)
-    }
-
-    fn temp_path(&self, n: u64) -> PathBuf {
-        let name = self.file_name();
-        self.path
-            .with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
-    }
-
-    /// Writes `bytes` to a new, uniquely named temp file next to the state file (`O_EXCL`, mode
-    /// 0600, so an existing entry at a candidate name is skipped and never followed), syncs it,
-    /// renames it over the state file, then syncs the directory.
-    fn write_safely_from(&self, bytes: &[u8], first: u64) -> Result<(), StateError> {
-        for n in first..first + MAX_TEMP_ATTEMPTS {
-            let temp = self.temp_path(n);
-            let mut file = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(StateError::Io(e.to_string())),
-            };
-            let result = file
-                .write_all(bytes)
-                .and_then(|()| file.sync_all())
-                .and_then(|()| {
-                    drop(file);
-                    fs::rename(&temp, &self.path)
-                })
-                .and_then(|()| self.sync_dir());
-            return result.map_err(|e| {
-                let _ = fs::remove_file(&temp);
-                StateError::Io(e.to_string())
-            });
-        }
-        Err(StateError::Io(
-            "no free temporary file name next to the client state file".to_string(),
-        ))
-    }
-
-    fn sync_dir(&self) -> io::Result<()> {
-        match self.path.parent() {
-            Some(dir) => fs::File::open(dir)?.sync_all(),
-            None => Ok(()),
-        }
+        self.disk.write(bytes).map_err(io)
     }
 }
 
@@ -316,10 +208,12 @@ fn invalid_inner() -> Inner {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     use serde_json::Value;
 
+    use super::super::file::NEXT_TEMP;
     use super::super::path::client_state_path;
     use super::super::testing::{last_space, space_state, TestDir, ID_A, ID_B};
     use super::*;
@@ -362,14 +256,14 @@ mod tests {
         store.set_last_space(last_space("s1", 1)).expect("write");
         let meta = fs::metadata(store.path()).expect("state file");
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let lock = fs::symlink_metadata(store.lock_path()).expect("lock file");
+        let lock = fs::symlink_metadata(store.disk.lock_path()).expect("lock file");
         assert!(lock.file_type().is_file());
         assert_eq!(lock.permissions().mode() & 0o777, 0o600);
         let parent = store.path().parent().expect("parent");
         assert!(leftovers(parent).is_empty());
 
-        let first = NEXT_TEMP.load(Ordering::Relaxed);
-        let squatter = store.temp_path(first);
+        let first = NEXT_TEMP.load(std::sync::atomic::Ordering::Relaxed);
+        let squatter = store.disk.temp_path(first);
         fs::write(&squatter, b"squatter").expect("occupy temp name");
         store
             .set_last_space(last_space("s2", 2))
@@ -540,6 +434,25 @@ mod tests {
         let dir = TestDir::new();
         let text = write_one_space(&dir, space_state("s1"));
         assert!(!text.contains("view_state"), "{text}");
+    }
+
+    #[test]
+    fn the_layout_tab_fields_round_trip_and_are_left_out_while_empty() {
+        let dir = TestDir::new();
+        let text = write_one_space(&dir, space_state("s"));
+        assert!(!text.contains("shown_tab"), "{text}");
+        assert!(!text.contains("tab_focus"), "{text}");
+        let (store, _) = store_at(&dir, ID_A);
+        assert_eq!(store.snapshot().spaces["/work/a"].shown_tab, None);
+        assert!(store.snapshot().spaces["/work/a"].tab_focus.is_empty());
+
+        let mut state = space_state("s");
+        state.shown_tab = Some("lt-1".to_string());
+        state.tab_focus = BTreeMap::from([("main".to_string(), "t2".to_string())]);
+        store.set_space_state("/work/a", state.clone()).unwrap();
+        let (reopened, outcome) = store_at(&dir, ID_A);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(reopened.snapshot().spaces["/work/a"], state);
     }
 
     fn seed_file(dir: &TestDir, contents: &str) -> PathBuf {
@@ -741,7 +654,7 @@ mod tests {
         let (store, _) = store_at(&dir, ID_A);
         fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
         let target = dir.path().join("elsewhere");
-        std::os::unix::fs::symlink(&target, store.lock_path()).expect("plant symlink");
+        std::os::unix::fs::symlink(&target, store.disk.lock_path()).expect("plant symlink");
         assert!(matches!(
             store.set_last_space(last_space("s1", 1)),
             Err(StateError::Io(_))

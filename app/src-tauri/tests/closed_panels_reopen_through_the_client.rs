@@ -137,7 +137,7 @@ impl Rig {
             .recv_timeout(DEADLINE)
             .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
         match &event {
-            PanelEvent::Layout(_, _, snapshot) => self.layout = Some(snapshot.root.clone()),
+            PanelEvent::Layout(_, _, snapshot) => self.layout = Some(snapshot.tabs[0].root.clone()),
             PanelEvent::Panels(_, panels) => self.panels = Some(panels.clone()),
             PanelEvent::SpacePlugins(..) | PanelEvent::PanelReply(..) => {}
         }

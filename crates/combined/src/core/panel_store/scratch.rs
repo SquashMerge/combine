@@ -15,12 +15,12 @@ use super::{
 };
 use crate::core::layout_sync::store_error_detail;
 use crate::core::panel_file::{
-    content_file, encode_scratch_meta, encode_view_panel, parse_scratch_meta, parse_view_panel,
+    content_name, encode_scratch_meta, encode_view_panel, parse_scratch_meta, parse_view_panel,
     SCRATCH_FILE, SCRATCH_FILE_MAX_BYTES,
 };
 use crate::core::panels::{panel_folder_refusal, PanelSkip, PANELS_DIR, PANEL_FILE};
 use crate::core::spawn::PanelRead;
-use crate::model::{Lifetime, Millis, SpaceId};
+use crate::model::{Lifetime, Millis, PanelBody, SpaceId};
 use crate::ports::{FileMark, ScratchDir, ScratchListing};
 
 /// Why a scratch folder's name can't be one of ours, if it can't.
@@ -120,6 +120,8 @@ impl SpaceState {
     // ---- close, remove, sweep
 
     /// A scratch panel ends: its record is dropped and remembered as removed.
+    /// A change of the workspace folder with its ID that still waits to settle is kept: until a
+    /// listing or a read finds that folder shadowed, nothing else has it read (#487).
     fn drop_scratch(&mut self, out: &mut Out, id: &str) -> Option<Record> {
         let rec = self.records.remove(id)?;
         out.events.push(PanelEvent::Changed {
@@ -129,7 +131,6 @@ impl SpaceState {
             state: PanelState::Removed,
         });
         self.remember(id, Lifetime::Scratch, rec.file.clone(), rec.revision);
-        self.debounce.remove(id);
         self.reread_at.remove(id);
         self.deferred.remove(id);
         Some(rec)
@@ -219,6 +220,7 @@ impl SpaceState {
                 .get(id)
                 .is_some_and(|rec| rec.lifetime == Lifetime::Scratch && rec.live());
         if ours {
+            out.scratch.ended.push((self.id.clone(), id.to_owned()));
             self.drop_scratch(out, id);
             self.release_shadow(out, id);
         }
@@ -486,6 +488,7 @@ impl SpaceState {
                 self.service(out, id);
             }
         } else {
+            out.scratch.ended.push((self.id.clone(), id.to_owned()));
             if let Some(rec) = self.records.remove(id) {
                 self.remember(id, Lifetime::Scratch, rec.file, rec.revision);
             }
@@ -608,7 +611,7 @@ impl SpaceState {
         }
         match &load.file {
             None if file == PANEL_FILE => self.scratch_json(out, dir, got),
-            Some((parsed, _)) if parsed.body.renderer().map(content_file) == Some(file) => {
+            Some((parsed, _)) if content_name(&parsed.body) == Some(file) => {
                 self.scratch_content(out, dir, file, got, ids);
             }
             None | Some(_) => {}
@@ -620,11 +623,16 @@ impl SpaceState {
         let skip = match got {
             Got::Bytes { bytes, hash } => match parse_view_panel(id, &bytes) {
                 Ok(file) => {
-                    let Some(renderer) = file.body.renderer() else {
-                        self.scratch_skipped(out, dir, "a plugin panel can't be a scratch panel");
+                    let Some(content) = content_name(&file.body) else {
+                        let kind = match file.body {
+                            PanelBody::File(_) => "file",
+                            PanelBody::Web(_) => "web",
+                            PanelBody::Plugin(_) | PanelBody::Static(_) => "plugin",
+                        };
+                        let why = format!("a {kind} panel can't be a scratch panel");
+                        self.scratch_skipped(out, dir, &why);
                         return;
                     };
-                    let content = content_file(renderer);
                     if let Some(load) = self.scratch_reading.get_mut(id) {
                         load.file = Some((file, FileMark::Hash(hash)));
                     }
@@ -824,6 +832,12 @@ impl PanelStore {
     ) {
         let detail = match report.end {
             SaveEnd::Done => {
+                if restore.is_some() {
+                    self.out
+                        .scratch
+                        .ended
+                        .push((space.clone(), dir.panel.clone()));
+                }
                 if let Some(swept) = swept {
                     if self.out.scratch.stamped.get(dir) == Some(&swept) {
                         self.out.scratch.stamped.remove(dir);

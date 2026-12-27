@@ -2,9 +2,9 @@ import type { Terminal } from '@xterm/xterm';
 
 /** The kitty graphics protocol's placeholder cell. */
 const PLACEHOLDER = 0x10eeee;
-/** The row, column and image ID marks a placeholder can carry. */
+/** The marks a placeholder can carry: its row, its column and the image ID's high byte. */
 const MAX_MARKS = 3;
-/** The protocol's own marks, as inclusive ranges (kitty's `rowcolumn-diacritics.txt`). */
+/** The protocol's own marks in order, as inclusive ranges (kitty's `rowcolumn-diacritics.txt`). */
 const MARKS: readonly (readonly [number, number])[] = [
   [0x305, 0x305], [0x30d, 0x30e], [0x310, 0x310], [0x312, 0x312], [0x33d, 0x33f], [0x346, 0x346],
   [0x34a, 0x34c], [0x350, 0x352], [0x357, 0x357], [0x35b, 0x35b], [0x363, 0x36f], [0x483, 0x487],
@@ -23,51 +23,175 @@ const MARKS: readonly (readonly [number, number])[] = [
   [0xaabe, 0xaabf], [0xaac1, 0xaac1], [0xfe20, 0xfe26], [0x10a0f, 0x10a0f], [0x10a38, 0x10a38],
   [0x1d185, 0x1d189], [0x1d1aa, 0x1d1ad], [0x1d242, 0x1d244],
 ];
-const SPACE = 0x20;
+/** Each mark's number: its place in the list, from 0. */
+const MARK_NUMBERS: ReadonlyMap<number, number> = new Map(
+  MARKS.flatMap(([from, to]) => Array.from({ length: to - from + 1 }, (_, i) => from + i)).map(
+    (code, number) => [code, number],
+  ),
+);
+const SPACE = Uint32Array.of(0x20);
 
-const isMark = (code: number): boolean => MARKS.some(([from, to]) => code >= from && code <= to);
+/** xterm's colour encoding: the mode's bits, and a palette index or 24 bits of colour below them. */
+const COLOUR_MODE = 0x3000000;
+const COLOUR_RGB = 0x3000000;
+/** xterm's flag for a cell with an `extended` object. */
+const HAS_EXTENDED = 0x10000000;
+
+/** What a placeholder cell says about its image, as the program printed it. */
+export interface PlaceholderCell {
+  /** The low 24 bits of the image ID, from the foreground colour. */
+  readonly image: number;
+  /** The placement ID, from the underline colour; 0 for any. */
+  readonly placement: number;
+  /** The row, the column and the image ID's high byte: as many of them as were printed. */
+  readonly marks: readonly number[];
+}
+
+/** xterm's extended attributes of a cell; the buffer moves the object with the cell. */
+interface Extended {
+  underlineColor: number;
+  underlineStyle: number;
+  urlId: number;
+  clone(): Extended;
+}
+
+interface Attributes {
+  fg: number;
+  bg: number;
+  extended: Extended;
+  clone(): Attributes;
+}
 
 interface InputHandler {
   print?: (data: Uint32Array, start: number, end: number) => void;
+  _curAttrData?: Attributes;
+  _activeBuffer?: object;
+  saveCursor?: (params?: unknown) => boolean;
+  restoreCursor?: (params?: unknown) => boolean;
   /** xterm sets the join state as it prints and clears it on anything else: a move, a colour. */
   _parser?: { precedingJoinState?: number };
 }
 
+/** The underline colour xterm keeps after `CSI 59 m`, its -1 cut to the colour's bits: no colour. */
+const UNDERLINE_RESET = COLOUR_MODE | 0xffffff;
+
+/** The ID a colour holds: its 24 bits, its palette index, or 0 for the default colour. */
+function colourId(colour: number): number {
+  const mode = colour & COLOUR_MODE;
+  if (mode === 0) return 0;
+  return mode === COLOUR_RGB ? colour & 0xffffff : colour & 0xff;
+}
+
+/** The placeholder cells of one terminal. */
+export class ImagePlaceholders {
+  private readonly cells = new WeakMap<object, PlaceholderCell>();
+  /** The underline colour each screen's cursor was saved with. */
+  private readonly saved = new WeakMap<object, number>();
+  /** xterm's object since a restore, whose colour is another one's, and the colour it stands for. */
+  private restored: { extended: Extended; underlineColor: number } | null = null;
+
+  saveColour(screen: object, { extended }: Attributes): void {
+    this.saved.set(screen, this.underlineColour(extended));
+  }
+
+  /** xterm restores a saved cursor's colours but not its underline colour, the placement ID here. */
+  restoreColour(screen: object, { extended }: Attributes): void {
+    this.restored = { extended, underlineColor: this.saved.get(screen) ?? 0 };
+  }
+
+  /** Any later colour or style gives xterm's attributes another object. */
+  private underlineColour(extended: Extended): number {
+    return this.restored?.extended === extended ? this.restored.underlineColor : extended.underlineColor;
+  }
+
+  /** What a cell read from xterm's buffer says, or undefined when it isn't a placeholder. */
+  read(cell: object): PlaceholderCell | undefined {
+    const { bg, extended } = cell as { bg?: number; extended?: object };
+    // A cell keeps an old object after it is overwritten; the flag says whether it still counts.
+    if (bg === undefined || (bg & HAS_EXTENDED) === 0 || extended === undefined) return undefined;
+    return this.cells.get(extended);
+  }
+
+  /** `attributes` for one placeholder cell, with an `extended` object of its own. */
+  mark(attributes: Attributes, marks: readonly number[]): Attributes {
+    const underlineColor = this.underlineColour(attributes.extended);
+    const own = attributes.clone();
+    own.extended = attributes.extended.clone();
+    if ((own.bg & HAS_EXTENDED) === 0) {
+      // Left over from other text; the flag set below would show it.
+      own.extended.underlineStyle = 0;
+      own.extended.urlId = 0;
+    }
+    own.bg |= HAS_EXTENDED;
+    this.cells.set(own.extended, {
+      image: colourId(attributes.fg),
+      placement: underlineColor === UNDERLINE_RESET ? 0 : colourId(underlineColor),
+      marks,
+    });
+    return own;
+  }
+}
+
 /**
- * Shows image placeholder cells as spaces (#441). Programs that preview images in Ghostty, as
- * Claude Code does, print U+10EEEE with combining marks where the image goes. xterm.js can't draw
- * the image, so the cells would show as missing glyphs. Each keeps its one-cell width.
+ * Prints image placeholder cells as spaces and keeps what they say (#441). Programs that preview
+ * images in Ghostty, as Claude Code does, print U+10EEEE with combining marks where the image goes;
+ * `ImageLayer` draws it there. A cell without its image stays blank, not a missing glyph. Each
+ * keeps its one-cell width, and copying gives spaces. What a cell says is kept by the object xterm
+ * stores beside it, as xterm's own image addon does, so it moves with the cell as the screen
+ * scrolls, reflows and is overwritten.
  *
  * It wraps the step xterm's parser calls with the decoded characters it is about to print, so a
  * hyperlink's URL, a title or a malformed sequence never comes here. xterm has no public hook
  * there: this reads private fields of the exact version package.json pins, and xtermAdapter's
- * tests fail if an upgrade moves them. Without them the glyphs show and nothing else changes.
+ * tests fail if an upgrade moves them. Without them the glyphs show, or the cells stay blank, and
+ * nothing else changes.
  */
-export function blankImagePlaceholders(terminal: Terminal): void {
+export function keepImagePlaceholders(terminal: Terminal): ImagePlaceholders {
+  const placeholders = new ImagePlaceholders();
   const handler = (terminal as unknown as { _core?: { _inputHandler?: InputHandler } })._core
     ?._inputHandler;
   const print = handler?.print;
   const parser = handler?._parser;
-  if (handler === undefined || typeof print !== 'function' || parser === undefined) return;
-  /** How many more marks belong to the last placeholder, which may be in an earlier call. */
-  let marks = 0;
+  if (handler === undefined || typeof print !== 'function' || parser === undefined) return placeholders;
+  for (const [name, note] of [['saveCursor', 'saveColour'], ['restoreCursor', 'restoreColour']] as const) {
+    const run = handler[name];
+    if (run === undefined) continue;
+    handler[name] = (params) => {
+      const done = run.call(handler, params);
+      const { _activeBuffer: screen, _curAttrData: attributes } = handler;
+      if (screen !== undefined && attributes !== undefined) placeholders[note](screen, attributes);
+      return done;
+    };
+  }
+  /** The last placeholder's marks, which may still come in a later call; null after anything else. */
+  let marks: number[] | null = null;
   handler.print = (data, start, end) => {
     // As in xterm, a mark joins the cell before it only if nothing came between them.
-    if (!parser.precedingJoinState) marks = 0;
-    // The kept characters move down in place: the parser never reads a printed range again.
-    let kept = start;
+    if (!parser.precedingJoinState) marks = null;
+    let from = start;
     for (let i = start; i < end; i += 1) {
       const code = data[i] ?? 0;
       if (code === PLACEHOLDER) {
-        data[kept++] = SPACE;
-        marks = MAX_MARKS;
-      } else if (marks > 0 && isMark(code)) {
-        marks -= 1;
-      } else {
-        marks = 0;
-        data[kept++] = code;
+        if (i > from) print.call(handler, data, from, i);
+        from = i + 1;
+        marks = [];
+        const attributes = handler._curAttrData;
+        if (attributes !== undefined) handler._curAttrData = placeholders.mark(attributes, marks);
+        print.call(handler, SPACE, 0, 1);
+        if (attributes !== undefined) handler._curAttrData = attributes;
+      } else if (marks !== null) {
+        const number: number | undefined = marks.length < MAX_MARKS ? MARK_NUMBERS.get(code) : undefined;
+        if (number === undefined) {
+          marks = null;
+          continue;
+        }
+        marks.push(number);
+        from = i + 1;
       }
     }
-    if (kept > start) print.call(handler, data, start, kept);
+    // With no characters left, this only marks the row as changed: a mark may have come in a later
+    // write than its cell, after the cell was drawn.
+    print.call(handler, data, from, end);
   };
+  return placeholders;
 }

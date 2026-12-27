@@ -394,7 +394,7 @@ fn s1_workspace_typed_exclusion() {
     );
 
     rig.listing(&[("list", EntryKind::Symlink)], true);
-    assert_eq!(rig.panels.plugin_panels(&rig.space).len(), 1);
+    assert!(rig.panels.plugin_panels(&rig.space).is_empty());
     let (reports, mut turn) = rig.reconcile();
     assert_eq!(
         reports
@@ -402,7 +402,7 @@ fn s1_workspace_typed_exclusion() {
             .map(|report| report.reason)
             .collect::<Vec<_>>(),
         [ClearReason::LastSetterLost],
-        "a typed symlink excludes a retained workspace record even in a partial listing"
+        "a typed symlink drops a workspace panel even in a partial listing"
     );
     assert_eq!(reports[0].previous_value, non_null(json!("held")));
     assert_eq!(
@@ -422,7 +422,7 @@ fn s1_workspace_typed_exclusion() {
             if panel == "list"
     )));
     rig.workspace_read("list", PANEL_FILE, found(panel_json(reference)));
-    assert_eq!(rig.revision("list"), revision);
+    assert!(rig.revision("list") > revision, "the panel is read afresh");
     assert_eq!(
         rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
         no_setter()
@@ -1099,16 +1099,21 @@ fn s1_directory_return_after_omission() {
         rig.listing(&[], false);
         let (reports, _) = rig.reconcile();
         assert_eq!(reports.len(), usize::from(!saw_symlink));
-        assert_eq!(rig.workspace_reads("list"), [PANEL_FILE]);
-        rig.workspace_read("list", PANEL_FILE, PanelRead::TooLarge { size: 70_000 });
-        assert_eq!(rig.panels.plugin_panels(&rig.space).len(), 1);
+        if saw_symlink {
+            // The symlink dropped the record, so there is nothing to read again.
+            assert!(rig.workspace_reads("list").is_empty());
+        } else {
+            assert_eq!(rig.workspace_reads("list"), [PANEL_FILE]);
+            rig.workspace_read("list", PANEL_FILE, PanelRead::TooLarge { size: 70_000 });
+            assert_eq!(rig.panels.plugin_panels(&rig.space).len(), 1);
+        }
 
         rig.trust(vec![unavailable(plugin.clone())]);
         rig.listing(&[("list", EntryKind::Directory)], false);
         assert_eq!(
             rig.workspace_reads("list"),
             [PANEL_FILE],
-            "a retained record excluded by complete omission needs a new panel.json read"
+            "a directory back after its panel left selection needs a new panel.json read"
         );
         assert_eq!(
             rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),

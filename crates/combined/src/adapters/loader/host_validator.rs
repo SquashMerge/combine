@@ -8,7 +8,8 @@ use std::cell::RefCell;
 use serde_json::Value;
 
 use crate::core::{
-    check_result_records, InvalidOutput, RecordType, RecordTypeRegistry, Schema, SchemaRoot,
+    check_result_records, result_problem, InvalidOutput, RecordType, RecordTypeRegistry, Schema,
+    SchemaRoot,
 };
 use crate::ports::{LoaderOutput, RecordRefusal, RecordSchema};
 
@@ -67,6 +68,12 @@ impl HostValidator {
             schema,
             checked: RefCell::new(None),
         })
+    }
+
+    /// What the daemon would refuse in a result with this text, for `ctx.check`. It leaves the
+    /// kept verdict alone.
+    pub(super) fn problem(&self, text: &str) -> Option<String> {
+        result_problem(self.schema.schema(), &self.record_type, text)
     }
 
     /// Checks the text the run's result stringified to, and keeps the verdict for that text.

@@ -37,6 +37,13 @@
   margin-bottom: 12px;
 }
 
+/* The rail's three actions share one row, filling its width; larger text may still wrap them. */
+.space-management__triggers > button {
+  flex: 1 1 auto;
+  padding-inline: 8px;
+  white-space: nowrap;
+}
+
 .space-management__field {
   display: grid;
   flex: 1;

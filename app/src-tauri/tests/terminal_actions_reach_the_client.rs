@@ -127,6 +127,8 @@ fn subscribe_as_the_agent(daemon: &PanelDaemon) -> WireClient {
             terminal_id: Some(daemon.term.0.strip_prefix("fake:").unwrap().to_string()),
             terminal_socket: Some(daemon.socket().to_string_lossy().into_owned()),
             cwd: Some(daemon.space().0),
+            agent_socket: None,
+            agent_program: None,
         },
     }));
     match wire.recv() {
@@ -311,7 +313,8 @@ fn end_subscription_reaches_the_client() {
             ClientMessage::EndSubscription(EndSubscription {
                 request,
                 space: space.0.clone(),
-                terminal: term.clone(),
+                terminal: Some(term.clone()),
+                session: None,
             })
         })
         .expect("send the end_subscription");
@@ -320,7 +323,8 @@ fn end_subscription_reaches_the_client() {
         TerminalActionReply::SubscriptionEnded(SubscriptionEnded {
             request: unsubscribed,
             space: space.0.clone(),
-            terminal: term.clone(),
+            terminal: Some(term.clone()),
+            session: None,
             ended: false,
         })
     );
@@ -331,7 +335,8 @@ fn end_subscription_reaches_the_client() {
             ClientMessage::EndSubscription(EndSubscription {
                 request,
                 space: space.0.clone(),
-                terminal: nope.clone(),
+                terminal: Some(nope.clone()),
+                session: None,
             })
         })
         .expect("send the end_subscription");
@@ -397,7 +402,8 @@ fn a_subscription_reaches_the_host_list_and_ending_it_clears_it() {
             ClientMessage::EndSubscription(EndSubscription {
                 request,
                 space: space.0.clone(),
-                terminal: term.clone(),
+                terminal: Some(term.clone()),
+                session: None,
             })
         })
         .expect("send the end_subscription");
@@ -406,7 +412,8 @@ fn a_subscription_reaches_the_host_list_and_ending_it_clears_it() {
         TerminalActionReply::SubscriptionEnded(SubscriptionEnded {
             request: ended,
             space: space.0.clone(),
-            terminal: term.clone(),
+            terminal: Some(term.clone()),
+            session: None,
             ended: true,
         })
     );

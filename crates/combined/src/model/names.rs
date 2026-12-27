@@ -100,9 +100,41 @@ fn non_empty(text: String) -> Option<String> {
 
 /// The bidirectional formatting characters a client turns into spaces before it shows daemon
 /// text (Handshake).
-fn is_bidi(c: char) -> bool {
+pub(crate) fn is_bidi(c: char) -> bool {
     matches!(
         c,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// A name as it is seen: without the characters that draw nothing. Two that are equal so can't be
+/// told apart by a reader, whatever their text.
+pub fn seen_name(name: &str) -> String {
+    let drawn: String = name.chars().filter(|c| !draws_nothing(*c)).collect();
+    plain_name(&drawn)
+}
+
+/// Unicode's default ignorable characters, and the braille pattern with no dots.
+pub(crate) fn draws_nothing(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }

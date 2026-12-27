@@ -1,16 +1,19 @@
 import { describe, expect, it } from 'vitest';
+import { oneTab } from '../support/memoryLayoutPort';
 import { plainText } from '../../src/model/markedText';
 import type { HostView } from '../../src/model/hosts';
 import type { HostId } from '../../src/model/ids';
 import { spaceKeyId } from '../../src/model/space';
+import type { LayoutNode } from '../../src/model/layout';
+import { hasMoveTarget } from '../../src/model/tileDrop';
 import type { ActionSession } from '../../src/model/terminalActions';
-import type { PanelState, PanelSummary } from '../../src/model/panels';
+import type { PanelState, PanelSummary, ResultAnnouncement } from '../../src/model/panels';
 import {
   type PalettePanels,
   buildPaletteEntries,
   runPaletteAction,
 } from '../../src/shell/paletteEntries';
-import { HOST_A, HOST_B, agent, host, snapshot, space, terminal } from '../support/snapshots';
+import { HOST_A, HOST_B, agent, host, snapshot, session, space, terminal } from '../support/snapshots';
 
 const connected = { kind: 'connected' } as const;
 const failed = { kind: 'failed', message: 'boom', detail: null } as const;
@@ -266,6 +269,7 @@ describe('paletteEntries', () => {
         'close-panel',
         'pin-panel',
         'add-panel',
+        'open-file',
         'show-active-terminal',
         'switch-space',
         'switch-space',
@@ -308,12 +312,108 @@ describe('paletteEntries', () => {
       expect(calls).toEqual([['tile-1', 'key']]);
     });
 
+    it('offers Open file for the focused tile and runs it on its handler', () => {
+      const entry = (p: PalettePanels) => buildPaletteEntries(sample(), p).find((e) => e.action.kind === 'open-file');
+      const action = { kind: 'open-file', space: alpha, tile: 'tile-1' } as const;
+      expect(entry(panels())).toMatchObject({ label: 'Open file…', detail: 'in alpha', action });
+      expect(entry(panels({ focused: null, focusedTile: null }))).toBeUndefined();
+      const calls: string[] = [];
+      const base = { onSelectSpace: () => {}, onSelectTerminal: () => {}, onRetryHost: () => {} };
+      runPaletteAction(action, { ...base, onOpenFile: (_space, tile) => calls.push(tile) }, 'key');
+      runPaletteAction(action, base);
+      expect(calls).toEqual(['tile-1']);
+    });
+
+    const moveEntries = (p: PalettePanels) =>
+      buildPaletteEntries(sample(), p).filter((e) => e.action.kind === 'move-panel' || e.action.kind === 'move-tile');
+
+    it('offers Move panel to… and Move tile to… after the other panel actions', () => {
+      const entries = buildPaletteEntries(sample(), panels({ canMove: { tab: true, tile: true } }));
+      expect(entries.map((e) => e.action.kind).slice(0, 7)).toEqual([
+        'close-panel',
+        'pin-panel',
+        'add-panel',
+        'open-file',
+        'show-active-terminal',
+        'move-panel',
+        'move-tile',
+      ]);
+      expect(entries[5]).toMatchObject({
+        id: `move-panel:${spaceKeyId(alpha)}:tile-1:wip`,
+        label: 'Move panel to…',
+        detail: 'Wip in alpha',
+        action: { kind: 'move-panel', space: alpha, tile: 'tile-1', panel: 'wip' },
+      });
+      expect(entries[6]).toMatchObject({
+        id: `move-tile:${spaceKeyId(alpha)}:tile-1`,
+        label: 'Move tile to…',
+        detail: 'in alpha',
+        action: { kind: 'move-tile', space: alpha, tile: 'tile-1' },
+      });
+      expect(entries[5]?.group).toBe(entries[0]?.group);
+    });
+
+    it("names a terminal tab by its label in Move panel to…", () => {
+      const [move] = moveEntries(
+        panels({
+          focused: { tile: 'tile-1', panel: '.terminal/i/t1', label: 'claude' },
+          canMove: { tab: true, tile: false },
+        }),
+      );
+      expect(move).toMatchObject({ label: 'Move panel to…', detail: 'claude in alpha' });
+    });
+
+    it('offers no move entry offline or read-only', () => {
+      expect(moveEntries(panels({ canMove: { tab: true, tile: true }, editable: false }))).toEqual([]);
+    });
+
+    it('offers no move entry with nowhere to move', () => {
+      const lone: LayoutNode = { type: 'tile', id: 'tile-1', panels: ['wip'], active: 'wip' };
+      const canMove = {
+        tab: hasMoveTarget(oneTab(lone), { kind: 'tab', tile: 'tile-1', panel: 'wip' }),
+        tile: hasMoveTarget(oneTab(lone), { kind: 'tile', tile: 'tile-1', shown: 'wip' }),
+      };
+      expect(moveEntries(panels({ canMove }))).toEqual([]);
+    });
+
+    it('runs the move entries on their handlers with the opener', () => {
+      const calls: string[][] = [];
+      const base = { onSelectSpace: () => {}, onSelectTerminal: () => {}, onRetryHost: () => {} };
+      const handlers = {
+        ...base,
+        onMovePanel: (_space: unknown, tile: string, panel: string, opener: string) => calls.push([tile, panel, opener]),
+        onMoveTile: (_space: unknown, tile: string, opener: string) => calls.push([tile, opener]),
+      };
+      runPaletteAction({ kind: 'move-panel', space: alpha, tile: 'tile-1', panel: 'wip' }, handlers, 'key');
+      runPaletteAction({ kind: 'move-tile', space: alpha, tile: 'tile-1' }, handlers);
+      expect(calls).toEqual([
+        ['tile-1', 'wip', 'key'],
+        ['tile-1', 'pointer'],
+      ]);
+    });
+
     it('offers Pin panel only for a scratch panel', () => {
       const kinds = buildPaletteEntries(sample(), panels({ focused: { tile: 'tile-1', panel: 'notes' } })).map(
         (e) => e.action.kind,
       );
       expect(kinds).toContain('close-panel');
       expect(kinds).not.toContain('pin-panel');
+    });
+
+    it('offers Show all fields for a panel of records, but no chart and no object', () => {
+      const plugin = (records: number, recordType = 'acme/item@1', kind: { id: string; hash: string } | null = null): PanelSummary => ({
+        ...summary('notes', 'Notes'), renderer: 'records',
+        plugin: { reference: 'acme@1/items', kind, manifestHash: 'm', refresh: null,
+          announcement: { records, recordType } as unknown as ResultAnnouncement },
+      });
+      const offered = (panel: PanelSummary) => buildPaletteEntries(sample(), panels({
+        panels: [panel], focused: { tile: 'tile-1', panel: 'notes' },
+      })).filter((e) => e.action.kind === 'show-fields').map((e) => [e.label, e.detail, e.action]);
+      expect(offered(plugin(2))).toEqual([['Show all fields', 'Notes in alpha', { kind: 'show-fields', space: alpha, panel: 'notes' }]]);
+      expect([offered(plugin(0)), offered(plugin(2, 'combine/series@1')), offered(plugin(2, 'combine/object@1')), offered(summary('notes', 'Notes'))]).toEqual([[], [], [], []]);
+      expect(offered({ ...summary('notes', 'Notes'), renderer: 'records' })).toHaveLength(1);
+      // A kind's own View of them can leave fields out.
+      expect(offered(plugin(2, 'combine/object@1', { id: 'acme/release@1', hash: 'h' }))).toHaveLength(1);
     });
 
     it('offers Close panel for a focused tab missing from the list', () => {
@@ -327,6 +427,7 @@ describe('paletteEntries', () => {
       expect(kinds).not.toContain('close-panel');
       expect(kinds).not.toContain('pin-panel');
       expect(kinds).not.toContain('add-panel');
+      expect(kinds).not.toContain('open-file');
       expect(entries.filter((e) => e.action.kind === 'show-panel').map((e) => e.label)).toEqual(['Notes', 'Wip']);
     });
 
@@ -401,6 +502,28 @@ describe('paletteEntries', () => {
       expect(find(panels({ focused: { tile: 'tile-1', panel: '.active-terminal' } }))).toBeUndefined();
       expect(find(panels({ editable: false }))).toBeUndefined();
       expect(find(panels({ focused: null, focusedTile: 'tile-2' }))?.action).toMatchObject({ tile: 'tile-2' });
+    });
+
+    it('show_the_tracker_here', () => {
+      const find = (p: PalettePanels) => buildPaletteEntries(sample(), p).find((e) => e.action.kind === 'show-tracker');
+      const entry = find(panels({ tracker: true }));
+      expect(entry).toMatchObject({
+        label: 'Show the tracker here', detail: 'in alpha', action: { kind: 'show-tracker', space: alpha, tile: 'tile-1' },
+      });
+      expect(find(panels())).toBeUndefined();
+      expect(find(panels({ tracker: true, editable: false }))).toBeUndefined();
+      expect(find(panels({ tracker: true, focused: { tile: 'tile-1', panel: '.tracker' } }))).toBeUndefined();
+      expect(find(panels({ tracker: true, focused: null, focusedTile: 'tile-2' }))?.action).toMatchObject({ tile: 'tile-2' });
+    });
+
+    it('show_the_web_pages_here', () => {
+      const find = (p: PalettePanels) => buildPaletteEntries(sample(), p).find((e) => e.action.kind === 'show-web');
+      expect(find(panels({ web: true }))).toMatchObject({
+        label: 'Show the web pages here', detail: 'in alpha', action: { kind: 'show-web', space: alpha, tile: 'tile-1' },
+      });
+      expect(find(panels())).toBeUndefined();
+      expect(find(panels({ web: true, editable: false }))).toBeUndefined();
+      expect(find(panels({ web: true, focused: { tile: 'tile-1', panel: '.web' } }))).toBeUndefined();
     });
 
     it('names a focused terminal tab by its label in the Close panel detail', () => {
@@ -576,8 +699,8 @@ describe('paletteEntries', () => {
         [`stop-events:${spaceKeyId(alpha)}:t2:${at}`, 'Stop events: second', 'mac alpha make'],
       ]);
       expect(entries.map((entry) => entry.action)).toEqual([
-        { kind: 'stop-events', space: alpha, terminalId: 't1', session: SESSION },
-        { kind: 'stop-events', space: alpha, terminalId: 't2', session: SESSION },
+        { kind: 'stop-events', space: alpha, target: 't1', session: SESSION },
+        { kind: 'stop-events', space: alpha, target: 't2', session: SESSION },
       ]);
       const focus = buildPaletteEntries(subscribedListing(), null, null, alpha).find((entry) =>
         entry.id.startsWith('terminal:'),
@@ -593,6 +716,31 @@ describe('paletteEntries', () => {
       expect(stops(buildPaletteEntries(listing(), null, null, alpha))).toEqual([]);
     });
 
+    it('stop_events_is_listed_for_each_session_with_no_terminal', () => {
+      const listed = space(HOST_A, '/src/alpha', [terminal('t1', 'first', 'sh', 'running', null, 'inbox')], 'alpha', [
+        session('s12', 'Fix the build'),
+        session('s13'),
+      ]);
+      const elsewhere = space(HOST_A, '/src/zed', [], 'zed', [session('s14', 'Other space')]);
+      const shown = snapshot([host('mac', HOST_A, connected, [listed, elsewhere], { id: 'herdr-core', instance: 'core-a' })]);
+      const entries = stops(buildPaletteEntries(shown, null, null, alpha));
+      expect(entries.map((entry) => [entry.id, entry.label, entry.detail])).toEqual([
+        [`stop-events:${spaceKeyId(alpha)}:t1:${at}`, 'Stop events: first', 'mac alpha sh'],
+        [`stop-events:${spaceKeyId(alpha)}:session:s12:${at}`, 'Stop events: Fix the build (OpenCode)', 'mac alpha'],
+        [`stop-events:${spaceKeyId(alpha)}:session:s13:${at}`, 'Stop events: OpenCode session', 'mac alpha'],
+      ]);
+      expect(entries[1]?.action).toEqual({
+        kind: 'stop-events',
+        space: alpha,
+        target: { session: 's12' },
+        session: SESSION,
+      });
+      expect(entries[1]?.group).toBe(entries[0]?.group);
+      const [live] = shown.hosts;
+      const kept = snapshot([{ ...(live as HostView), spacesLive: false }]);
+      expect(stops(buildPaletteEntries(kept, null, null, alpha))).toEqual([]);
+    });
+
     it('run_palette_action_stop_events_calls_onStopEvents', () => {
       const calls: unknown[] = [];
       const handlers = {
@@ -601,9 +749,9 @@ describe('paletteEntries', () => {
         onRetryHost: () => undefined,
         onStopEvents: (...args: unknown[]) => calls.push(args),
       };
-      runPaletteAction({ kind: 'stop-events', space: alpha, terminalId: 't1' as never, session: SESSION }, handlers, 'key');
+      runPaletteAction({ kind: 'stop-events', space: alpha, target: 't1' as never, session: SESSION }, handlers, 'key');
       runPaletteAction(
-        { kind: 'stop-events', space: alpha, terminalId: 't1' as never, session: SESSION },
+        { kind: 'stop-events', space: alpha, target: 't1' as never, session: SESSION },
         { onSelectSpace: () => undefined, onSelectTerminal: () => undefined, onRetryHost: () => undefined },
       );
       expect(calls).toEqual([[alpha, 't1', SESSION]]);
@@ -663,5 +811,50 @@ describe('paletteEntries', () => {
       const { onOpenSettings: _unused, ...without } = handlers;
       expect(() => runPaletteAction({ kind: 'open-settings' }, without)).not.toThrow();
     });
+  });
+});
+
+describe('layout tab entries', () => {
+  const tabs = [{ id: 'lt-1', label: 'Review' }, { id: 'lt-2', label: 'Tab 3' }];
+  const goTo = (panels: PalettePanels) =>
+    buildPaletteEntries(sample(), panels).filter((entry) => entry.action.kind === 'go-to-tab');
+
+  it('offers each tab not shown, in order, with its folder', () => {
+    const entries = goTo({ ...samplePanels(), otherTabs: tabs });
+    expect(entries.map((entry) => [entry.label, entry.detail])).toEqual([
+      ['Go to tab: Review', 'in alpha'],
+      ['Go to tab: Tab 3', 'in alpha'],
+    ]);
+    expect(entries[0]?.action).toEqual({ kind: 'go-to-tab', space: { hostId: HOST_A, path: '/src/alpha' }, tab: 'lt-1' });
+  });
+
+  it('offers them while the layout cannot be changed', () => {
+    expect(goTo({ ...samplePanels(), editable: false, otherTabs: tabs })).toHaveLength(2);
+  });
+
+  it('come before the panel actions, with the shown tab\'s own first', () => {
+    const tabActions = { shown: 'main', add: true, close: true };
+    const entries = buildPaletteEntries(sample(), { ...samplePanels(), otherTabs: tabs, tabActions });
+    expect(entries.slice(0, 6).map((entry) => entry.action.kind)).toEqual([
+      'new-tab', 'rename-tab', 'close-tab', 'go-to-tab', 'go-to-tab', 'close-panel',
+    ]);
+  });
+
+  it('offers none without other tabs', () => {
+    expect(goTo(samplePanels())).toEqual([]);
+  });
+});
+
+describe('the shown layout tab\'s entries', () => {
+  const entries = (tabActions: PalettePanels['tabActions']) =>
+    buildPaletteEntries(sample(), { ...samplePanels(), tabActions })
+      .filter((entry) => ['new-tab', 'rename-tab', 'close-tab'].includes(entry.action.kind));
+
+  it('offers New tab, Rename tab and Close tab, each only when it can be done', () => {
+    expect(entries({ shown: 'lt-1', add: true, close: true }).map((e) => [e.label, e.detail])).toEqual([
+      ['New tab', 'in alpha'], ['Rename tab…', 'in alpha'], ['Close tab…', 'in alpha'],
+    ]);
+    expect(entries({ shown: 'main', add: false, close: false }).map((e) => e.label)).toEqual(['Rename tab…']);
+    expect(entries(undefined)).toEqual([]);
   });
 });

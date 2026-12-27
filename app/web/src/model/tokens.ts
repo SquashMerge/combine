@@ -12,6 +12,10 @@ export const COLOR = {
   danger: '#ff8a80',
   selection: '#aba5ff4d',
   scrim: '#0b0c1099',
+  diffAdded: '#233c37',
+  diffRemoved: '#35363f',
+  diffChanged: '#32324a',
+  diffMark: '#504f77',
 } as const;
 
 export const BUNDLED_FONT = {

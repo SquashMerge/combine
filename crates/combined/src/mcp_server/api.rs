@@ -1,26 +1,107 @@
 //! The panel API as the tools call it.
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
-use combine_protocol::{DroppedNotice, TermId};
+use combine_protocol::{DroppedNotice, PageHosts, TermId};
 
 use super::CancelKey;
 use crate::core::{
-    ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
-    EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus,
-    SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
-    SubscribeRefusal, Subscribed, TopicList,
+    AgentItem, CallSource, ClientRender, EmitRefusal, EventPoll, EventStreamOpened,
+    EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
+    PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
+    Refreshed, Responded, ResponsePhase, SelectedPanelStatus, SelectedStatusRefusal,
+    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
+    TopicList, TrackerCall, TrackerRefusal,
 };
-use crate::model::{EventCursor, KindRef};
-use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
+use crate::model::{EventCursor, KindRef, SpaceLayout};
+use crate::ports::{
+    BlockCheck, BlockReply, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog,
+};
+
+/// One `respond` call, as the panel API takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RespondArgs {
+    pub panel: String,
+    pub requests: Vec<u64>,
+    pub phase: ResponsePhase,
+    pub text: Option<String>,
+    /// The caller's terminal, only when proven.
+    pub by: Option<TermId>,
+}
+
+/// Why a `respond` call changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RespondError {
+    Panel(PanelApiError),
+    UnknownRequest(u64),
+    RequestClosed(u64),
+    NotSent(u64),
+    ThreadFull,
+}
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
 pub trait PanelApi {
     fn create(&self, create: PanelCreate) -> Result<PanelView, PanelApiError>;
+    /// [`PanelApi::create`], naming the terminal that asks when that is proven: the new panel's
+    /// requests go to it.
+    fn create_by(
+        &self,
+        create: PanelCreate,
+        _creator: Option<TermId>,
+    ) -> Result<PanelView, PanelApiError> {
+        self.create(create)
+    }
+    /// Answers requests of a panel's thread.
+    fn respond(&self, _args: RespondArgs) -> Result<Responded, RespondError> {
+        Err(RespondError::Panel(PanelApiError::Stopped))
+    }
+    /// Adds, changes or removes a Tracker item of the space. `by` is the caller's terminal, only
+    /// when proven. The outer error is the call failing, the inner one the tracker refusing it.
+    fn tracker(
+        &self,
+        _by: Option<TermId>,
+        _call: TrackerCall,
+    ) -> Result<Result<AgentItem, TrackerRefusal>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// The space's Tracker items.
+    fn tracker_list(&self, _by: Option<TermId>) -> Result<Vec<AgentItem>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// The space's layout.
+    fn layout(&self) -> Result<SpaceLayout, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// Whether a tile of the space's layout holds the panel. `LayoutLoading` before the layout's
+    /// first read.
+    fn is_placed(&self, _panel: &str) -> Result<bool, PanelApiError> {
+        Ok(true)
+    }
     fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError>;
+    /// [`PanelApi::update`] of a web panel with the sites it may reach.
+    fn update_page(
+        &self,
+        _id: &str,
+        _update: PanelUpdate,
+        _hosts: PageHosts,
+    ) -> Result<PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
     fn remove(&self, id: &str) -> Result<PanelView, PanelApiError>;
     fn status(&self, id: &str) -> Result<PanelView, PanelApiError>;
+    /// The panel and its source, both of one revision.
+    fn content(&self, _id: &str) -> Result<(PanelView, String), PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// Reads the file a file panel follows again. The receiver hears when that read has ended,
+    /// and is closed at once when there is nothing to read.
+    fn read_file(&self, _id: &str) -> mpsc::Receiver<()> {
+        mpsc::channel().1
+    }
+    /// Checks one Mermaid block of a Markdown panel. An API with no diagram check hangs up.
+    fn check_block(&self, _block: BlockCheck) -> BlockReply {
+        mpsc::channel().1
+    }
     /// A coherent status read, including revision, evaluation and selected run facts.
     fn selected_status(
         &self,
@@ -69,7 +150,7 @@ pub trait PanelApi {
         &self,
         _topic: &str,
         _payload: &str,
-        _terminal: Option<&TermId>,
+        _source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
@@ -110,18 +191,19 @@ pub trait PanelApi {
     ) -> Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
-    /// Subscribes `terminal` to the space's events as prompts typed into it, replacing any
-    /// subscription it has. The outer error is the call failing, the inner one delivery
-    /// refusing the subscription.
+    /// Subscribes `source` to the space's events, replacing any subscription it has: an OpenCode
+    /// session to its own inbox; any other caller's terminal, to the inbox of its session when
+    /// the terminal's agent has one, else as prompts typed into it. The outer error is the call
+    /// failing, the inner one delivery refusing the subscription.
     fn subscribe(
         &self,
-        _terminal: &TermId,
+        _source: &CallSource,
         _patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
-    /// Ends the subscription of `terminal`, whichever channel made it: whether there was one.
-    fn unsubscribe(&self, _terminal: &TermId) -> Result<bool, PanelApiError> {
+    /// Ends the subscription of `source`, whichever channel made it: whether there was one.
+    fn unsubscribe(&self, _source: &CallSource) -> Result<bool, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
     /// What the run scheduler knows of the space's plugin panels, by ID.

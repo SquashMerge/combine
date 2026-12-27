@@ -3,7 +3,7 @@ import type { ReactElement, ReactNode } from 'react';
 import { loadRecordsTable } from '../lazy';
 import type { RecordsTableFactory } from '../lazy';
 import { bindView, errorText } from './binder';
-import type { BoundNode, ViewError, Zone } from './binder';
+import type { BoundAbout, BoundNode, ViewError, Zone } from './binder';
 import { Markdown, useMarkdown } from './markdown';
 import type { MarkdownInput } from './markdown';
 import { LoadMore, PageSentinel, recordCollection } from './LoadMore';
@@ -18,12 +18,16 @@ import type { ViewInteraction } from './viewInteraction';
 import { createViewVisibility } from './viewVisibility';
 import { ViewDiff } from './ViewDiff';
 import { ViewList } from './ViewList';
-import { ViewTable, ViewTablesContext } from './ViewTable';
-import type { ViewTables } from './ViewTable';
+import { ViewSitesContext } from './viewSites';
+import type { ViewSites } from './viewSites';
+import { ViewTable } from './ViewTable';
+import { type DrawnMarkdown, type ViewText, ViewTextsContext } from './viewTexts';
 import './view.css';
 
 export interface ViewProps {
   view: unknown;
+  /** Adds to the bound tree what the View's own records don't say. */
+  join?: ((tree: BoundNode | null) => BoundNode | null) | undefined;
   records: readonly unknown[];
   nowMs: number;
   zone: Zone;
@@ -34,12 +38,13 @@ export interface ViewProps {
   interaction?: ViewInteraction;
   /** Draws Load more after the view when it has a root list or table of the panel's records. */
   paging?: ViewPaging;
-  /** What the panel keeps for the View's tables across its draws. */
-  tables?: ViewTables;
+  /** What the panel keeps for the View's tables and lists across its draws. */
+  sites?: ViewSites;
 }
 
 function inputsOf(tree: BoundNode | null) {
   const markdown: MarkdownInput[] = [];
+  const texts: { path: string; text: string; about: BoundAbout }[] = [];
   let table: string | null = null;
   function visit(node: BoundNode, path: string): void {
     switch (node.node) {
@@ -53,6 +58,7 @@ function inputsOf(tree: BoundNode | null) {
         break;
       case 'markdown':
         markdown.push([`${path}/text`, node.text]);
+        if (node.about !== undefined) texts.push({ path: `${path}/text`, text: node.text, about: node.about });
         break;
       case 'table':
         table ??= path;
@@ -60,7 +66,7 @@ function inputsOf(tree: BoundNode | null) {
     }
   }
   if (tree !== null) visit(tree, '');
-  return { markdown, table };
+  return { markdown, texts, table };
 }
 
 function useTableFactory(needed: boolean) {
@@ -82,7 +88,9 @@ function useTableFactory(needed: boolean) {
 interface Drawing {
   records: readonly unknown[];
   factory: RecordsTableFactory | null;
-  fragments?: ReadonlyMap<string, DocumentFragment>;
+  fragments?: ReadonlyMap<string, DrawnMarkdown>;
+  /** The texts that can be commented on, by their paths. */
+  texts?: ReadonlyMap<string, ViewText>;
   markdownFailed: boolean;
   pageEnd: { collection: RecordCollection; marker: ReactElement } | null;
 }
@@ -136,7 +144,7 @@ function DrawNode({ node, path, drawing }: {
       return <Empty text={node.text} tooltip={node.tooltip} />;
     case 'list':
       return (
-        <ViewList items={node.items} tooltip={node.tooltip} records={drawing.records} pageEnd={pageEnd} drawItem={(item, index) => (
+        <ViewList path={path} items={node.items} tooltip={node.tooltip} records={drawing.records} pageEnd={pageEnd} drawItem={(item, index) => (
           <DrawNode node={item} path={`${path}/items/${index}/item`} drawing={drawing} />
         )} />
       );
@@ -159,11 +167,11 @@ function DrawNode({ node, path, drawing }: {
       return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
     }
     case 'markdown':
-      return <Markdown fragment={drawing.fragments?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} tooltip={node.tooltip} />;
+      return <Markdown fragment={drawing.fragments?.get(`${path}/text`)?.fragment} text={drawing.texts?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} tooltip={node.tooltip} />;
     case 'diff':
       return (
         <div className="combine-view__diff-node" ref={ref} tabIndex={site.tabIndex}>
-          <ViewDiff patch={node.patch} truncated={node.truncated} />
+          <ViewDiff node={node} path={path} />
         </div>
       );
     case 'text':
@@ -205,7 +213,7 @@ function diagnostic(error: ViewError): Diagnostic {
 }
 
 export function View({
-  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, tables,
+  view, join, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, sites,
 }: ViewProps) {
   useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
@@ -213,10 +221,18 @@ export function View({
     () => errors.length === 0 ? bindView(view, records, { now_ms: nowMs, zone }, true) : null,
     [errors, view, records, nowMs, zone],
   );
-  const tree = bound?.ok ? bound.tree : null;
+  const own = bound?.ok ? bound.tree : null;
+  // What another result adds to this one. Readiness and what is loaded are of the View's own.
+  const tree = useMemo(() => (join === undefined || !bound?.ok ? own : join(own)), [bound, join, own]);
   const inputs = useMemo(() => inputsOf(tree), [tree]);
   const table = useTableFactory(inputs.table !== null);
   const markdown = useMarkdown(inputs.markdown);
+  const holder = useContext(ViewTextsContext);
+  const shownTexts = useMemo(() => (
+    holder === undefined || preparing || inputs.texts.length === 0 || !markdown?.ok ? null : holder.prepare(inputs.texts, markdown.fragments)
+  ), [holder, inputs, markdown, preparing]);
+  const texts = useMemo(() => new Map(shownTexts?.map((text) => [text.path, text])), [shownTexts]);
+  useLayoutEffect(() => (shownTexts === null ? undefined : holder?.show(shownTexts)), [holder, shownTexts]);
   const readiness = useMemo((): ViewReadiness => {
     if (errors.length > 0) return { status: 'failed', step: 2, errors: errors.map(diagnostic) };
     if (bound?.ok === false) return { status: 'failed', step: 2, errors: bound.errors.map(diagnostic) };
@@ -266,11 +282,11 @@ export function View({
     [view, visibilityActions, sentinelOnly],
   );
   useLayoutEffect(() => visibility?.mount(), [visibility]);
-  const tableContext = useMemo(() => {
-    if (tables === undefined) return undefined;
+  const siteContext = useMemo(() => {
+    if (sites === undefined) return undefined;
     const root = errors.length === 0 ? recordCollection(view) : null;
-    return { tables, records: root?.node === 'table' ? root.path : null };
-  }, [tables, errors, view]);
+    return { sites, root: root?.path ?? null };
+  }, [sites, errors, view]);
   useLayoutEffect(() => { visibility?.recheck(); });
 
   if (preparing) return null;
@@ -285,6 +301,7 @@ export function View({
     records,
     factory: table?.ok ? table.factory : null,
     fragments: markdown?.ok ? markdown.fragments : undefined,
+    texts,
     markdownFailed: liveMarkdownFailure,
     pageEnd: sentinel !== undefined && collection !== null
       ? { collection, marker: <PageSentinel binding={sentinel} /> } : null,
@@ -293,9 +310,9 @@ export function View({
     <ViewInteractionContext.Provider value={interaction}>
       <ViewVisibilityContext.Provider value={visibility}>
         <ViewBindingContext.Provider value={records[0]}>
-          <ViewTablesContext.Provider value={tableContext}>
+          <ViewSitesContext.Provider value={siteContext}>
             <DrawNode node={tree} path="" drawing={drawing} />
-          </ViewTablesContext.Provider>
+          </ViewSitesContext.Provider>
         </ViewBindingContext.Provider>
         {loadMore}
         {readiness.status === 'failed' && <Alert {...readiness} />}

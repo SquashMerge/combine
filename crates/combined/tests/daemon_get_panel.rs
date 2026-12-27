@@ -28,6 +28,7 @@ fn get_panel(client: &mut WireClient, space: &str, panel: &str, request: u64) {
         request: RequestId(request),
         space: space.to_string(),
         panel: panel.to_string(),
+        from: None,
     }));
 }
 

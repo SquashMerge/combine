@@ -7,11 +7,12 @@ import { parseDecimalU64 as id } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
 import type { DetailView, PanelSummary, SelectionReply } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
+import { giveBackFocus } from '../../src/renderers/view/viewEvents';
 import type { ViewEvent } from '../../src/renderers/view/viewEvents';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { holdDetailActivations, MemoryPanelPort, type HeldDetail } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -123,11 +124,11 @@ async function mount(source: PanelSummary, other: readonly PanelSummary[] = [], 
   layout.onWatch = (_host, _path, current) => { request = current; };
   const layoutSnapshot: LayoutSnapshot = {
     space: PATH, layoutRevision: id('1'), readOnly: false, error: null, dropped: null,
-    root: otherTile ? {
+    tabs: oneTab(otherTile ? {
       type: 'split', dir: 'h', ratio: 0.5,
       a: { type: 'tile', id: 'main', panels: [source.id], active: source.id },
       b: { type: 'tile', id: 'other', panels: other.map(({ id }) => id), active: other[0]!.id },
-    } : { type: 'tile', id: 'main', panels: [source.id, ...other.map(({ id }) => id)], active: source.id },
+    } : { type: 'tile', id: 'main', panels: [source.id, ...other.map(({ id }) => id)], active: source.id }),
   };
   render(<App port={new MemoryHostsPort(snapshot([
     host('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH), space(HOST_A, '/src/beta')]),
@@ -179,6 +180,7 @@ it('open after passive placed redraw', async () => {
   const [owner] = app.owners;
   expect(owner?.source).toEqual({
     sourcePanel: 'placed', firstResultId: '10', targetGeneration: '1', related: { list: 'detail', index: 1 },
+    layoutTab: 'main',
   });
   expect(modal()).toBeNull();
   await app.redraw();
@@ -277,6 +279,7 @@ it.each(matrix)('$label', async ({ context, url, proof, activation, ...scenario 
     expect(app.owners.at(-1)?.source).toEqual({
       sourcePanel: app.source.id, firstResultId: app.source.plugin!.announcement!.resultId, targetGeneration: '1',
       related: isPrivate ? { list: 'record', index: 1, sourceActivation: '2' } : { list: 'detail', index: 1 },
+      layoutTab: 'main',
     });
     expect(app.selection()).toEqual(startingSelection);
     expect(modal()).toBe(original);
@@ -449,6 +452,17 @@ it('source loss plus newer intent cannot present', async () => {
   expect(document.activeElement).toBe(tab);
 });
 
+it('focus a newer draw gives back is no newer intent', async () => {
+  const app = await popup(linkedIssue);
+  userInput(linkControl());
+  const owner = app.owners[1]!;
+  act(() => app.old.update([]));
+  act(() => giveBackFocus(screen.getByRole('tab', { name: 'list' })));
+  app.accept(owner);
+  await app.settle(owner);
+  expect(modal()).not.toBeNull();
+});
+
 it('private source retired but no destination is announced', async () => {
   const app = await popup(linkedIssue);
   userInput(linkControl());
@@ -548,7 +562,7 @@ it('uses the destination approval sheet without undoing selection when review is
   fireEvent.click(review);
   expect(owner.port.manifestSends).toEqual([expect.objectContaining({ space: PATH, panel: '@detail/3/0' })]);
   expect(app.panels.manifestSends).toEqual([]);
-  const cancel = within(screen.getByRole('dialog', { name: 'Approve panel' })).getByRole('button', { name: 'Cancel' });
+  const cancel = within(screen.getByRole('dialog', { name: /^Approve / })).getByRole('button', { name: 'Cancel' });
   expect(document.activeElement).toBe(cancel);
   fireEvent.click(cancel);
   expect(document.activeElement).toBe(review);

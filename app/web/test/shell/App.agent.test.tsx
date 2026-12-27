@@ -9,7 +9,7 @@ import { App } from '../../src/shell/App';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort, defaultLayoutSnapshot } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, defaultLayoutSnapshot, oneTab } from '../support/memoryLayoutPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, agent, host, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
@@ -57,7 +57,7 @@ function stored(activeTerminal: string | null): ClientState {
 
 function followActive(): LayoutSnapshot {
   const root: LayoutNode = { type: 'tile', id: 't1', panels: [ACTIVE_TERMINAL_TAB], active: ACTIVE_TERMINAL_TAB };
-  return { space: ALPHA, layoutRevision: '1' as DecimalU64, root, readOnly: false, error: null, dropped: null };
+  return { space: ALPHA, layoutRevision: '1' as DecimalU64, tabs: oneTab(root), readOnly: false, error: null, dropped: null };
 }
 
 async function mountApp(initial: HostsSnapshot, layout: LayoutSnapshot | null = null, active: string | null = null) {

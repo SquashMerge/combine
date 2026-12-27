@@ -69,6 +69,8 @@ fn entry(state: PanelState, renderer: Renderer) -> PanelSummary {
         created_by: None,
         lifetime: PanelLifetime::Persistent,
         plugin: None,
+        file: None,
+        page: None,
     }
 }
 

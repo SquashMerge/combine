@@ -32,6 +32,7 @@ pub fn space_plugins() -> SpacePlugins {
                     panel_type: s("issue-list"),
                     title: s("Issues"),
                     produces: s("combine/issue@1"),
+                    fills: None,
                     params: vec![
                         ParamListing {
                             name: s("limit"),
@@ -232,6 +233,17 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             ),
         ),
         (
+            "plugin_management",
+            ClientMessage::PluginManagement(PluginManagement {
+                request: RequestId(9),
+                host_id: HostId(s("host")),
+                op: PluginOp::List {},
+            }),
+            control_frame(
+                r#"{"type":"plugin_management","request":9,"host_id":"host","op":{"type":"list"}}"#,
+            ),
+        ),
+        (
             "attach",
             ClientMessage::Attach(Attach {
                 request: RequestId(1),
@@ -331,6 +343,7 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
                 request: RequestId(12),
                 space: s(SPACE),
                 panel: s("classes"),
+                from: None,
             }),
             control_frame(
                 r#"{"type":"get_panel","request":12,"space":"/Users/me/src/trellis","panel":"classes"}"#,
@@ -390,6 +403,67 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"create_and_place","request":24,"space":"/Users/me/src/trellis","plugin":"jira@1/issue-list","params":{"limit":50,"mine":true,"project":"TRL"},"title":null,"tile":"a"}"#,
+            ),
+        ),
+        (
+            "open_file",
+            ClientMessage::OpenFile(OpenFile {
+                request: RequestId(26),
+                space: s(SPACE),
+                path: s("docs/plan.md"),
+                tile: None,
+            }),
+            control_frame(
+                r#"{"type":"open_file","request":26,"space":"/Users/me/src/trellis","path":"docs/plan.md","tile":null}"#,
+            ),
+        ),
+        (
+            "list_files",
+            ClientMessage::ListFiles(ListFiles {
+                request: RequestId(27),
+                space: s(SPACE),
+            }),
+            control_frame(r#"{"type":"list_files","request":27,"space":"/Users/me/src/trellis"}"#),
+        ),
+        (
+            "get_file_base",
+            ClientMessage::GetFileBase(GetFileBase {
+                request: RequestId(28),
+                space: s(SPACE),
+                panel: s("plan"),
+                known: Some(s("1f7a7a472abf3dd9643fd615f6da379c4acb3e3a")),
+                from: None,
+            }),
+            control_frame(
+                r#"{"type":"get_file_base","request":28,"space":"/Users/me/src/trellis","panel":"plan","known":"1f7a7a472abf3dd9643fd615f6da379c4acb3e3a"}"#,
+            ),
+        ),
+        (
+            "get_file_base_part",
+            ClientMessage::GetFileBase(GetFileBase {
+                request: RequestId(29),
+                space: s(SPACE),
+                panel: s("plan"),
+                known: None,
+                from: Some(BasePart {
+                    blob: s("1f7a7a472abf3dd9643fd615f6da379c4acb3e3a"),
+                    offset: 1_046_000,
+                }),
+            }),
+            control_frame(
+                r#"{"type":"get_file_base","request":29,"space":"/Users/me/src/trellis","panel":"plan","from":{"blob":"1f7a7a472abf3dd9643fd615f6da379c4acb3e3a","offset":1046000}}"#,
+            ),
+        ),
+        (
+            "get_snippet",
+            ClientMessage::GetSnippet(GetSnippet {
+                request: RequestId(30),
+                space: s(SPACE),
+                panel: s("plan"),
+                url: s("https://github.com/o/r/blob/9c1185a5c5e9fc54612808977ee8f548b2258d31/a.rs#L1-L2"),
+            }),
+            control_frame(
+                r#"{"type":"get_snippet","request":30,"space":"/Users/me/src/trellis","panel":"plan","url":"https://github.com/o/r/blob/9c1185a5c5e9fc54612808977ee8f548b2258d31/a.rs#L1-L2"}"#,
             ),
         ),
         (
@@ -488,10 +562,11 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             ClientMessage::EndSubscription(EndSubscription {
                 request: RequestId(51),
                 space: s(SPACE),
-                terminal: TermId(s("hc:t8")),
+                terminal: Some(TermId(s("hc:t8"))),
+                session: None,
             }),
             control_frame(
-                r#"{"type":"end_subscription","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
+                r#"{"type":"end_subscription","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","session":null}"#,
             ),
         ),
         (
@@ -522,11 +597,12 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
                     },
                     LayoutOp::RemovePanel {
                         panel: s("scratch-1"),
+                        tile: s("main"),
                     },
                 ],
             }),
             control_frame(
-                r#"{"type":"mutate_layout","request":15,"space":"/Users/me/src/trellis","base_layout_revision":4,"ops":[{"op":"add_panel","panel":"classes","tile":"main"},{"op":"add_panel","panel":"notes","tile":null},{"op":"remove_panel","panel":"scratch-1"}]}"#,
+                r#"{"type":"mutate_layout","request":15,"space":"/Users/me/src/trellis","base_layout_revision":4,"ops":[{"op":"add_panel","panel":"classes","tile":"main"},{"op":"add_panel","panel":"notes","tile":null},{"op":"remove_panel","panel":"scratch-1","tile":"main"}]}"#,
             ),
         ),
         (
@@ -537,10 +613,12 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
                     terminal_id: Some(s("t8")),
                     terminal_socket: Some(s("/tmp/core/demo.sock")),
                     cwd: Some(s("/Users/me/src/trellis/crates")),
+                    agent_socket: None,
+                    agent_program: None,
                 },
             }),
             control_frame(
-                r#"{"type":"mcp_open","request":1,"caller":{"terminal_id":"t8","terminal_socket":"/tmp/core/demo.sock","cwd":"/Users/me/src/trellis/crates"}}"#,
+                r#"{"type":"mcp_open","request":1,"caller":{"terminal_id":"t8","terminal_socket":"/tmp/core/demo.sock","cwd":"/Users/me/src/trellis/crates","agent_socket":null,"agent_program":null}}"#,
             ),
         ),
         (
@@ -551,10 +629,12 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
                     terminal_id: None,
                     terminal_socket: None,
                     cwd: Some(s(SPACE)),
+                    agent_socket: None,
+                    agent_program: None,
                 },
             }),
             control_frame(
-                r#"{"type":"mcp_open","request":2,"caller":{"terminal_id":null,"terminal_socket":null,"cwd":"/Users/me/src/trellis"}}"#,
+                r#"{"type":"mcp_open","request":2,"caller":{"terminal_id":null,"terminal_socket":null,"cwd":"/Users/me/src/trellis","agent_socket":null,"agent_program":null}}"#,
             ),
         ),
         (
@@ -598,6 +678,39 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"space_management_result","request":8,"result":{"type":"inventory","spaces":[{"id":"sp1","name":"Working space","folder":"/work"}]}}"#,
+            ),
+        ),
+        (
+            "plugin_management_result",
+            DaemonMessage::PluginManagementResult(PluginManagementResult {
+                request: RequestId(9),
+                result: PluginOutcome::Listed {
+                    installed: vec![InstalledPlugin {
+                        target: PluginTarget {
+                            name: s("github"),
+                            scope: PluginHome::Host {},
+                        },
+                        release: s("2.2.1"),
+                        plugin_hash: s("cc"),
+                        project: ProjectState::NotProject,
+                        copy: CopyState::Good {},
+                        update: None,
+                        needs_approval: vec![s("gh")],
+                        needs_approval_count: 1,
+                        not_set_up: 0,
+                        missing_programs: Vec::new(),
+                        updated_panels: None,
+                    }],
+                    starters: vec![StarterRow {
+                        name: s("jira"),
+                        release: s("2.1.1"),
+                    }],
+                    starters_missing: false,
+                    settings_unusable: false,
+                },
+            }),
+            control_frame(
+                r#"{"type":"plugin_management_result","request":9,"result":{"type":"listed","installed":[{"target":{"name":"github","scope":{"type":"host"}},"release":"2.2.1","plugin_hash":"cc","project":"not_project","copy":{"type":"good"},"update":null,"needs_approval":["gh"],"needs_approval_count":1,"not_set_up":0,"missing_programs":[],"updated_panels":null}],"starters":[{"name":"jira","release":"2.1.1"}],"starters_missing":false,"settings_unusable":false}}"#,
             ),
         ),
         (
@@ -761,7 +874,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         }),
                         lifetime: PanelLifetime::Persistent,
                         plugin: None,
-                    },
+                        file: None, page: None, },
                     PanelSummary {
                         id: s("flow"),
                         title: None,
@@ -778,7 +891,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         created_by: Some(CreatedBy::User),
                         lifetime: PanelLifetime::Scratch,
                         plugin: None,
-                    },
+                        file: None, page: None, },
                 ],
                 closed: vec![ClosedPanel {
                     id: s("notes"),
@@ -808,6 +921,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     title: None,
                     agent: None,
                     subscribed: None,
+                    prompt_refusal: None,
                     name: s("zsh"),
                 }],
                 spaces: vec![SpaceInfo {
@@ -815,6 +929,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     kind: SpaceKind::Repository,
                     terminals: vec![TermId(s("t8"))],
                     name: s("trellis"),
+                    sessions: Vec::new(),
                 }],
                 backend: BackendInfo {
                     id: s("backend-a"),
@@ -822,7 +937,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 },
             }),
             control_frame(
-                r#"{"type":"terminals","request":7,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"name":"zsh"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8"],"name":"trellis"}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
+                r#"{"type":"terminals","request":7,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"prompt_refusal":null,"name":"zsh"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8"],"name":"trellis","sessions":[]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
             ),
         ),
         (
@@ -840,7 +955,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     created_by: None,
                     lifetime: PanelLifetime::Scratch,
                     plugin: None,
-                }],
+                    file: None, page: None, }],
                 closed: vec![],
                 skipped: vec![SkippedPanel {
                     panel: s("build"),
@@ -864,8 +979,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 state: PanelState::Validated,
                 error: None,
                 descriptor: None,
-                result: None,
-            }),
+                result: None, next: None }),
             control_frame(
                 r#"{"type":"panel","request":12,"space":"/Users/me/src/trellis","id":"classes","revision":7,"renderer":"mermaid","source":"classDiagram\n  Animal <|-- Duck\n","state":"validated","error":null,"descriptor":null,"result":null}"#,
             ),
@@ -998,6 +1112,97 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             ),
         ),
         (
+            "files",
+            DaemonMessage::Files(Files {
+                request: RequestId(27),
+                space: s(SPACE),
+                files: vec![s("README.md"), s("docs/plan.md")],
+                truncated: true,
+            }),
+            control_frame(
+                r#"{"type":"files","request":27,"space":"/Users/me/src/trellis","files":["README.md","docs/plan.md"],"truncated":true}"#,
+            ),
+        ),
+        (
+            "file_base",
+            DaemonMessage::FileBase(FileBase {
+                request: RequestId(28),
+                path: s("docs/plan.md"),
+                base: Some(s("origin/main")),
+                commit: Some(s("9c1185a5c5e9fc54612808977ee8f548b2258d31")),
+                result: FileBaseResult::Text {
+                    blob: s("1f7a7a472abf3dd9643fd615f6da379c4acb3e3a"),
+                    part: s("# Plan\n"),
+                    next: Some(7),
+                },
+            }),
+            control_frame(
+                r##"{"type":"file_base","request":28,"path":"docs/plan.md","base":"origin/main","commit":"9c1185a5c5e9fc54612808977ee8f548b2258d31","result":{"type":"text","blob":"1f7a7a472abf3dd9643fd615f6da379c4acb3e3a","part":"# Plan\n","next":7}}"##,
+            ),
+        ),
+        (
+            "file_base_problem",
+            DaemonMessage::FileBase(FileBase {
+                request: RequestId(29),
+                path: s("docs/plan.md"),
+                base: None,
+                commit: None,
+                result: FileBaseResult::Problem {
+                    code: s("changes_failed"),
+                    message: s("This folder isn't in a git repository."),
+                },
+            }),
+            control_frame(
+                r#"{"type":"file_base","request":29,"path":"docs/plan.md","base":null,"commit":null,"result":{"type":"problem","code":"changes_failed","message":"This folder isn't in a git repository."}}"#,
+            ),
+        ),
+        (
+            "snippet",
+            DaemonMessage::Snippet(Snippet {
+                request: RequestId(30),
+                result: SnippetResult::Lines {
+                    first: 1,
+                    last: 2,
+                    from: SnippetFrom::Project,
+                    lines: vec![s("fn main() {"), s("}")],
+                },
+            }),
+            control_frame(
+                r#"{"type":"snippet","request":30,"result":{"type":"lines","first":1,"last":2,"from":"project","lines":["fn main() {","}"]}}"#,
+            ),
+        ),
+        (
+            "snippet_problem",
+            DaemonMessage::Snippet(Snippet {
+                request: RequestId(31),
+                result: SnippetResult::Problem {
+                    code: s("not_in_project"),
+                    message: s("This commit isn't in this project."),
+                    target: None,
+                },
+            }),
+            control_frame(
+                r#"{"type":"snippet","request":31,"result":{"type":"problem","code":"not_in_project","message":"This commit isn't in this project."}}"#,
+            ),
+        ),
+        (
+            "snippet_review",
+            DaemonMessage::Snippet(Snippet {
+                request: RequestId(32),
+                result: SnippetResult::Problem {
+                    code: s("not_approved"),
+                    message: s("To show these lines, approve GitHub's file source."),
+                    target: Some(PluginTarget {
+                        name: s("github"),
+                        scope: PluginHome::Host {},
+                    }),
+                },
+            }),
+            control_frame(
+                r#"{"type":"snippet","request":32,"result":{"type":"problem","code":"not_approved","message":"To show these lines, approve GitHub's file source.","target":{"name":"github","scope":{"type":"host"}}}}"#,
+            ),
+        ),
+        (
             "setting_saved",
             DaemonMessage::SettingSaved(SettingSaved {
                 request: RequestId(25),
@@ -1050,6 +1255,17 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             ),
         ),
         (
+            "changes_reviews",
+            DaemonMessage::ChangesReviews(Box::new(ChangesReviews {
+                space: s(SPACE),
+                view: None,
+                error: None,
+            })),
+            control_frame(
+                r#"{"type":"changes_reviews","space":"/Users/me/src/trellis","view":null,"error":null}"#,
+            ),
+        ),
+        (
             "panel_pinned",
             DaemonMessage::PanelPinned(PanelPinned {
                 request: RequestId(14),
@@ -1098,11 +1314,12 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             DaemonMessage::SubscriptionEnded(SubscriptionEnded {
                 request: RequestId(51),
                 space: s(SPACE),
-                terminal: TermId(s("hc:t8")),
+                terminal: Some(TermId(s("hc:t8"))),
+                session: None,
                 ended: true,
             }),
             control_frame(
-                r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","ended":true}"#,
+                r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","session":null,"ended":true}"#,
             ),
         ),
         (
@@ -1110,11 +1327,12 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             DaemonMessage::SubscriptionEnded(SubscriptionEnded {
                 request: RequestId(52),
                 space: s(SPACE),
-                terminal: TermId(s("hc:t9")),
+                terminal: Some(TermId(s("hc:t9"))),
+                session: None,
                 ended: false,
             }),
             control_frame(
-                r#"{"type":"subscription_ended","request":52,"space":"/Users/me/src/trellis","terminal":"hc:t9","ended":false}"#,
+                r#"{"type":"subscription_ended","request":52,"space":"/Users/me/src/trellis","terminal":"hc:t9","session":null,"ended":false}"#,
             ),
         ),
         (
@@ -1134,6 +1352,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         title: None,
                         agent: None,
                         subscribed: None,
+                        prompt_refusal: None,
                         name: s("zsh"),
                     },
                     TerminalInfo {
@@ -1148,6 +1367,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         title: None,
                         agent: None,
                         subscribed: Some(SubscriptionDelivery::Prompt),
+                        prompt_refusal: None,
                         name: s("claude"),
                     },
                     TerminalInfo {
@@ -1162,6 +1382,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         title: None,
                         agent: None,
                         subscribed: Some(SubscriptionDelivery::Stream),
+                        prompt_refusal: None,
                         name: s("claude"),
                     },
                 ],
@@ -1170,6 +1391,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     kind: SpaceKind::Repository,
                     terminals: vec![TermId(s("t8")), TermId(s("t9")), TermId(s("t10"))],
                     name: s("trellis"),
+                    sessions: Vec::new(),
                 }],
                 backend: BackendInfo {
                     id: s("backend-a"),
@@ -1177,7 +1399,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 },
             }),
             control_frame(
-                r#"{"type":"terminals","request":null,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"name":"zsh"},{"id":"t9","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"prompt","name":"claude"},{"id":"t10","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"stream","name":"claude"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8","t9","t10"],"name":"trellis"}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
+                r#"{"type":"terminals","request":null,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"prompt_refusal":null,"name":"zsh"},{"id":"t9","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"prompt","prompt_refusal":null,"name":"claude"},{"id":"t10","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"stream","prompt_refusal":null,"name":"claude"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8","t9","t10"],"name":"trellis","sessions":[]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
             ),
         ),
         (

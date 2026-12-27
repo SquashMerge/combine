@@ -2,10 +2,11 @@
 
 use super::outbound::{DetailDelivery, PendingDraw, PendingSelection};
 use combine_protocol::{
-    DaemonMessage, DetailModalView, DetailOutcome, ErrorCode, EventCursor, ExecutionManifest, Kind,
-    PageRequested, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-    PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult, RequestId,
-    SelectionCleared, SelectionSetOutcome, SettingSaved,
+    DaemonMessage, DetailModalView, DetailOutcome, ErrorCode, EventCursor, ExecutionManifest,
+    FileBase, Files, Kind, PageRequested, Panel, PanelApproved, PanelClosed, PanelCreated,
+    PanelPinned, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult,
+    RequestId, SelectionCleared, SelectionSetOutcome, SettingSaved, Snippet, WorktreeChosen,
+    WorktreeCount, Worktrees,
 };
 use serde::Serialize;
 
@@ -14,12 +15,16 @@ use serde::Serialize;
 pub enum SessionPanels {
     List(combine_protocol::Panels),
     Reply(PanelReply),
+    /// A panel's request thread as it is now.
+    Thread(combine_protocol::PanelThreadPush),
     Append(combine_protocol::PanelResultAppend),
     SelectionReply {
         pending: PendingSelection,
         outcome: SelectionOutcome,
     },
     SelectionCleared(SelectionCleared),
+    /// The view behind Reviews beside the watched space's local changes.
+    Reviews(Box<combine_protocol::ChangesReviews>),
     DetailSelection {
         pending: PendingSelection,
         outcome: SelectionOutcome,
@@ -156,8 +161,22 @@ pub enum PanelReply {
     Reopened(PanelReopened),
     /// The daemon made a panel and placed it.
     Created(PanelCreated),
+    /// The daemon listed the project's Markdown files.
+    Files(Files),
+    /// The daemon said what a file panel's file is at the base commit.
+    FileBase(FileBase),
+    /// The daemon said what the lines a permalink names are.
+    Snippet(Snippet),
+    /// The daemon listed the worktrees of a space's repository.
+    Worktrees(Worktrees),
+    /// The daemon counted the files that differ in one.
+    WorktreeCount(WorktreeCount),
+    /// The daemon said what became of the choice of one.
+    WorktreeChosen(WorktreeChosen),
     /// The daemon saved a space setting.
     SettingSaved(SettingSaved),
+    /// The daemon stored a panel request or an action on a thread.
+    ThreadDone(combine_protocol::PanelThreadDone),
     /// The daemon answered a `request_page`: refused, or how the page run ended.
     PageRequested(PageRequested),
     /// A View refresh's semantic reply or operational error, checked against its owner.

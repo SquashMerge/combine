@@ -27,6 +27,7 @@ const READS = ["selected_issue", "selected_pr"];
 const NOT_HELD = LOOKUP + ": the command exited with status 1";
 
 const KEY = /^[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,15}$/;
+const COMMENT_ID = /^[0-9]{1,32}$/;
 const PR_NUMBER = /^[1-9][0-9]{0,9}$/;
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$/;
 
@@ -453,28 +454,38 @@ function detailOf(data, requested, site) {
   requireObject(data.fields, "fields");
   const fields = data.fields;
   const issue = issueOf(fields, key, site);
-  const detail = { issue, body_markdown: markdownOf(fields.description, BODY_BYTES), comments: [] };
+  const detail = {
+    issue,
+    body_markdown: markdownOf(fields.description, BODY_BYTES),
+    comments: [],
+    comments_coverage: "All comments shown",
+  };
 
   const { page, total } = commentPageOf(fields.comment);
+  // Without a total, a page that fits says nothing about coverage.
+  if (total === null) delete detail.comments_coverage;
   const candidates = [];
   for (const raw of page.slice(0, COMMENTS_MAX)) {
-    const comment = commentOf(raw);
+    const comment = commentOf(raw, issue.url);
     candidates.push({ comment, bytes: compactBytes(comment) });
   }
   const all = candidates.reduce(
     (bytes, candidate, index) => bytes + candidate.bytes + (index === 0 ? 0 : 1),
     compactBytes(detail),
   );
-  if (candidates.length === total && all <= DETAIL_BYTES) {
+  if (candidates.length === (total ?? page.length) && all <= DETAIL_BYTES) {
     detail.comments = candidates.map(({ comment }) => comment);
     return detail;
   }
-  // The total takes space itself: budget it before choosing a prefix of whole comments.
-  detail.comments_total = total;
+  // The total or coverage takes space itself: budget it before choosing a prefix of whole comments.
+  delete detail.comments_coverage;
+  if (total === null) detail.comments_coverage = "More comments not counted";
+  else detail.comments_total = total;
   let bytes = compactBytes(detail);
   for (const { comment, bytes: size } of candidates) {
     bytes += size + (detail.comments.length === 0 ? 0 : 1);
-    if (bytes > DETAIL_BYTES) break;
+    // A total must exceed the comments beside it, though it is shorter than the coverage it replaced.
+    if (bytes > DETAIL_BYTES || detail.comments.length + 1 === total) break;
     detail.comments.push(comment);
   }
   return detail;
@@ -558,16 +569,16 @@ function timeOf(value, field) {
   return value.slice(0, 19) + fraction + offset;
 }
 
-// The comments page acli embeds, and the total Jira holds.
+// The comments page acli embeds, and the total Jira holds, or null where it doesn't say.
 function commentPageOf(raw) {
-  if (raw === null || raw === undefined) return { page: [], total: 0 };
+  if (raw === null || raw === undefined) return { page: [], total: null };
   requireObject(raw, "comment");
   const list = raw.comments;
   if (list !== null && list !== undefined && !Array.isArray(list)) {
     throw new Malformed("expected a list for comments");
   }
   const page = list ?? [];
-  let total = page.length;
+  let total = null;
   if (raw.total !== undefined) {
     if (
       !Number.isSafeInteger(raw.total) || raw.total < page.length
@@ -579,7 +590,7 @@ function commentPageOf(raw) {
   return { page, total };
 }
 
-function commentOf(raw) {
+function commentOf(raw, issueUrl) {
   requireObject(raw, "comment");
   let author = "";
   if (raw.author !== null && raw.author !== undefined) {
@@ -590,6 +601,9 @@ function commentOf(raw) {
     author: author === "" ? "Unknown author" : clip(author, AUTHOR_BYTES),
     created_at: timeOf(raw.created, "created"),
     body_markdown: markdownOf(raw.body, COMMENT_BYTES),
+    // Without an ID it is still shown, but can't be commented on in Combine.
+    ...(typeof raw.id === "string" && COMMENT_ID.test(raw.id)
+      ? { id: raw.id, url: issueUrl + "?focusedCommentId=" + raw.id } : {}),
   };
 }
 

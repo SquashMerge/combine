@@ -6,10 +6,13 @@ import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64 } from '../../src/model/ids';
 import { type DetailCall, type DetailView, type ExecutionManifest, type PanelResultContent } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
+import { forgetPopupDiffs } from '../../src/panels/panelViewMemory';
 import { DetailModal } from '../../src/shell/DetailModal';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { thread } from '../support/reviewThreads';
 import { HOST_A } from '../support/snapshots';
 import { FakeResizeObserver } from '../support/terminalDom';
+import { diffBox, geometry } from '../support/viewGeometry';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -54,6 +57,40 @@ function result(source: DetailView, records: JsonObject[], extra: Record<string,
   };
 }
 
+it('32b: keeps the line through wrap in the modal, and keeps wrap, but not the line, in the next one', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const records = [{ path: 'src/config.ts', patch: widePatch, truncated: false }];
+  const lineHeight = (row: HTMLElement) => (row.closest('[data-wrap]') === null ? 18 : 36);
+  for (let opening = 0; opening < 2; opening += 1) {
+    const modal = renderModal([diff]);
+    const sized = geometry({
+      height: 160, width: 440, line: lineHeight, size: (_index, row) => {
+        const last = row.querySelector('.combine-view__diff-lines')?.lastElementChild as HTMLElement | null | undefined;
+        const box = last == null ? null : diffBox(last, lineHeight);
+        return box === null ? 28 : box.top + box.height;
+      },
+    });
+    await modal.draw(diff, 'diff', records);
+    const wrap = await screen.findByRole('button', { name: 'Wrap long lines' });
+    expect(wrap.getAttribute('aria-pressed')).toBe(String(opening === 1));
+    const list = screen.getByTestId<HTMLDivElement>('view-list');
+    const line = () => list.querySelector<HTMLElement>('.combine-view__diff-row[data-new-line="30"]')!;
+    const settle = () => { for (let pass = 0; pass < 3; pass += 1) sized.notify(); };
+    settle();
+    expect(list.scrollTop).toBe(0);
+    list.scrollTop = line().getBoundingClientRect().top - 28;
+    fireEvent.scroll(list);
+    settle();
+    expect(line().getBoundingClientRect().top).toBe(28);
+    fireEvent.click(wrap);
+    settle();
+    expect(wrap.getAttribute('aria-pressed')).toBe(String(opening === 0));
+    expect(line().getBoundingClientRect().top).toBe(28);
+    modal.unmount();
+    vi.restoreAllMocks();
+  }
+});
+
 function renderModal(views: readonly DetailView[]) {
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(440);
@@ -73,7 +110,7 @@ function renderModal(views: readonly DetailView[]) {
   return { ...rendered, port, close, claim, draw, update: (next: readonly DetailView[]) => rendered.rerender(dialog(next)) };
 }
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
+afterEach(() => { forgetPopupDiffs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 it.each(['github', 'jira', 'linear'] as const)('draws the existing issue detail View for the supplied %s fill', async (backend) => {
   const source = view(0, 'issue-detail', 'combine/issue_detail@1');
@@ -126,13 +163,13 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   fireEvent.keyDown(diffTab, { key: ' ' });
   await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: true }],
     { page: { next_cursor: 'page-2', truncated: false } });
-  expect(await screen.findByText('Patch truncated')).toBeTruthy();
+  expect(await screen.findByText('partly loaded')).toBeTruthy();
   expect(screen.queryByText('Mac checks')).toBeNull();
   expect(screen.getByRole('heading', { name: longTitle })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
   const body = screen.getByTestId('detail-body');
   expect(within(body).getByRole('alert').textContent).toContain(longError);
-  expect(within(body).getByRole('region', { name: 'Patch' }).tabIndex).toBe(0);
+  expect(within(body).getByRole('region', { name: 'Patch: src/config.ts' }).tabIndex).toBe(0);
 
   diff.plugin.announcement = { ...diff.plugin.announcement!, mark: 'current' };
   const currentDiff = { ...diff, state: 'validated', error: null } satisfies DetailView;
@@ -148,10 +185,10 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   await act(async () => modal.port.resultSends.at(-1)!.resolve(result(paged,
     [{ path: 'src/import.ts', patch: '', truncated: false }], { page: { next_cursor: null, truncated: true } }, later)));
   expect(await screen.findByText('src/import.ts')).toBeTruthy();
-  expect(screen.getByText('Patch truncated')).toBeTruthy();
+  expect(screen.getByText('partly loaded')).toBeTruthy();
   fireEvent.click(detailTab);
   await waitFor(() => expect(modal.port.resultSends.at(-1)?.panel).toBe(detail.panel));
-  expect(screen.queryByRole('region', { name: 'Patch' })).toBeNull();
+  expect(screen.queryByRole('region', { name: /^Patch/ })).toBeNull();
   fireEvent.click(diffTab);
   await modal.draw(paged, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: true }],
     { page: { next_cursor: 'page-2', truncated: false } });
@@ -160,6 +197,65 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
     [{ path: 'src/import.ts', patch: '', truncated: false }], { page: { next_cursor: null, truncated: true } }, later)));
   expect(await screen.findByText('src/import.ts')).toBeTruthy();
   expect(modal.port.pageRequests).toHaveLength(1);
+});
+
+it('30 and 33: shows the reviewers’ threads again, and closed, in the next popup', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const record = { path: 'src/config.ts', patch: widePatch, truncated: false, threads: {
+    total: 1, all: { total: 1, loaded: 1 }, items: [thread('t', 1, { resolved: true })],
+  } } as unknown as JsonObject;
+  const card = () => document.querySelector<HTMLElement>('[data-thread="t"]');
+  for (let opening = 0; opening < 2; opening += 1) {
+    const modal = renderModal([diff]);
+    await modal.draw(diff, 'diff', [record]);
+    const reviews = await screen.findByRole('button', { name: /^Reviews/ });
+    expect(card()!.dataset.finished).toBe('true');
+    fireEvent.click(within(card()!).getByRole('button'));
+    await waitFor(() => expect(card()!.dataset.finished).toBeUndefined());
+    fireEvent.click(reviews);
+    expect(card()).toBeNull();
+    modal.unmount();
+  }
+});
+
+it('32a: folds a file in the modal, and names and reaches its Patch region', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const modal = renderModal([diff]);
+  await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: false }]);
+  const header = await screen.findByRole('button', { name: 'src/config.ts' });
+  const body = screen.getByTestId('detail-body');
+  const panel = body.querySelector<HTMLElement>('.data-panel')!;
+  // The list is the modal's one scroller, filling the panel.
+  expect([panel.dataset.fill, body.querySelector<HTMLElement>('[data-testid="view-list"]')!.dataset.fill])
+    .toEqual(['true', 'true']);
+  const region = within(body).getByRole('region', { name: 'Patch: src/config.ts' });
+  expect(region.tabIndex).toBe(0);
+  act(() => region.focus());
+  expect(document.activeElement).toBe(region);
+  fireEvent.click(header);
+  expect(header.getAttribute('aria-expanded')).toBe('false');
+  expect(within(body).queryByRole('region', { name: /^Patch/ })).toBeNull();
+  expect(document.activeElement).toBe(header.closest('li'));
+  fireEvent.click(header);
+  expect(within(body).getByRole('region', { name: 'Patch: src/config.ts' }).tabIndex).toBe(0);
+});
+
+it('32c: Escape from a line returns to its file, and the next Escape closes the modal', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const modal = renderModal([diff]);
+  geometry({ height: 160, width: 440, line: () => 18 });
+  await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: false }]);
+  const region = await screen.findByRole('region', { name: 'Patch: src/config.ts' });
+  act(() => region.focus());
+  fireEvent.keyDown(region, { key: 'ArrowDown' });
+  const line = document.activeElement!;
+  expect(line.getAttribute('aria-label')).toMatch(/^Added, line 1:/);
+  expect(fireEvent.keyDown(line, { key: 'Escape' })).toBe(false);
+  expect(modal.close).not.toHaveBeenCalled();
+  const file = region.closest('li')!;
+  expect(document.activeElement).toBe(file);
+  fireEvent.keyDown(file, { key: 'Escape' });
+  expect(modal.close).toHaveBeenCalledTimes(1);
 });
 
 it('shows ordinary loading, empty and failed-without-result states without approving', async () => {
@@ -472,7 +568,7 @@ it('retains the ordinary stale and partial notices alongside the matching record
     { errors: [{ source: 'comments', code: 'timeout', message: 'No comment data' }] });
   expect(await screen.findByText(issue.title)).toBeTruthy();
   expect(screen.getByText('Stale')).toBeTruthy();
-  expect(screen.getByText('Some sources failed: comments (timeout).')).toBeTruthy();
+  expect(screen.getByText('Some sources failed: comments (timeout). No comment data')).toBeTruthy();
 });
 
 it('draws an opted-in future View but cannot use that private View as a selection sender', async () => {
@@ -583,12 +679,12 @@ function untrusted() {
 it('keeps private manifest and approval refusals in the sheet without replaying either action', async () => {
   const modal = await mountNativeDetail({}, 'untrusted');
   fireEvent.click(screen.getByRole('button', { name: 'Review and approve' }));
-  const dialog = screen.getByRole('dialog', { name: 'Approve panel' });
+  const dialog = screen.getByRole('dialog', { name: /^Approve / });
   const sheet = within(dialog);
   const firstRead = [...modal.openingCalls, modal.call('get_execution_manifest', { callId: 1 })];
   expect(invoke.mock.calls).toEqual(firstRead);
   await modal.deliverError('get_execution_manifest', 1);
-  expect(sheet.getByRole('alert').textContent).toBe("Couldn't read the manifest: the detail panel is gone");
+  expect(sheet.getByRole('alert').textContent).toBe("Couldn't read what this panel would run: the detail panel is gone");
   expect(sheet.queryByRole('button', { name: 'Approve' })).toBeNull();
   await advance(60_000);
   expect(invoke.mock.calls).toEqual(firstRead);
@@ -606,8 +702,8 @@ it('keeps private manifest and approval refusals in the sheet without replaying 
   const confirmation = [...retry, modal.call('approve_panel', { callId: 3, manifestHash: shown.manifestHash })];
   expect(invoke.mock.calls).toEqual(confirmation);
   await modal.deliverError('approve_panel', 3);
-  expect(sheet.getByRole('alert').textContent).toBe("The panel's execution manifest changed since it was shown.");
-  expect(sheet.getByRole('button', { name: 'Show the new manifest' })).toBeTruthy();
+  expect(sheet.getByRole('alert').textContent).toBe("This panel changed while you were reading, so nothing was approved.");
+  expect(sheet.getByRole('button', { name: 'Show the new version' })).toBeTruthy();
   await advance(60_000);
   expect(invoke.mock.calls).toEqual(confirmation);
   expect(modal.owner.isLive()).toBe(true);
@@ -621,11 +717,13 @@ it('gives the manifest sheet sole focus, traps Tab and approves exactly the disp
   fireEvent.click(opener);
   expect(modal.port.actions).toHaveLength(0);
   expect(modal.port.manifestSends[0]).toMatchObject({ panel: source.panel, space: scope.space });
-  const sheet = screen.getByRole('dialog', { name: 'Approve panel' });
+  const sheet = screen.getByRole('dialog', { name: /^Approve / });
   expect(document.activeElement).toBe(within(sheet).getByRole('button', { name: 'Cancel' }));
   expect(screen.getByTestId('detail-modal').closest('[inert]')).not.toBeNull();
   await act(async () => modal.port.manifestSends[0]!.resolve(manifest(source.panel)));
   expect(sheet.textContent).toContain(shownHash);
+  // The text that scrolls comes first, so the keyboard can reach it.
+  within(sheet).getByRole('region').focus();
   fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey: true });
   const approve = within(sheet).getByRole('button', { name: 'Approve' });
   expect(document.activeElement).toBe(approve);
@@ -643,7 +741,7 @@ it('passive retirement while approving neither restores focus nor takes it back 
   await act(async () => modal.port.manifestSends[0]!.resolve(manifest(source.panel)));
   fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
   modal.update([]);
-  expect(screen.queryByRole('dialog', { name: 'Approve panel' })).toBeNull();
+  expect(screen.queryByRole('dialog', { name: /^Approve / })).toBeNull();
   expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
   expect(document.activeElement).toBe(document.body);
   await act(async () => modal.port.actions[0]!.resolve());
@@ -671,7 +769,7 @@ it('does not return focus if approval success and terminal state are committed i
     modal.update([]);
   });
   expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
-  expect(screen.queryByRole('dialog', { name: 'Approve panel' })).toBeNull();
+  expect(screen.queryByRole('dialog', { name: /^Approve / })).toBeNull();
   expect(focus).not.toHaveBeenCalled();
   expect(document.activeElement).toBe(document.body);
 });
@@ -724,4 +822,58 @@ it('offers Retry on a private View whose first run failed, through the modal por
   await modal.draw(drawn, 'issue-detail', [{ issue, body_markdown: 'Fixed', comments: [] }]);
   expect(await screen.findByText(issue.title)).toBeTruthy();
   expect(modal.port.refreshRequests).toHaveLength(1);
+});
+
+it('188: Cmd+I shows all of the record from anywhere in the popup, and Escape closes that first', async () => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  const source = view(0, 'issue-detail', 'combine/issue_detail@1');
+  const modal = renderModal([source]);
+  await modal.draw(source, 'issue-detail', [{ issue: { ...issue, native_state: 'triaged' }, body_markdown: '', comments: [] }]);
+  const heading = await screen.findByRole('heading', { name: 'Issue detail' });
+  expect(document.activeElement).toBe(heading);
+  const press = (key: string, more = {}) => fireEvent.keyDown(document.activeElement!, { key, ...more });
+  await waitFor(() => expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn'));
+  press('i', { metaKey: true });
+  const sheet = () => screen.queryByTestId('record-sheet');
+  expect(within(sheet()!).getByText('triaged')).toBeTruthy();
+  expect(document.activeElement).toBe(heading);
+  within(sheet()!).getByRole('button', { name: 'Close' }).focus();
+  press('Escape');
+  expect([sheet(), document.activeElement, modal.close.mock.calls.length]).toEqual([null, heading, 0]);
+  // With the focus nowhere, too.
+  press('i', { metaKey: true });
+  heading.blur();
+  press('Escape');
+  expect([sheet(), modal.close.mock.calls.length]).toEqual([null, 0]);
+  // So is it opened after a click on the popup's text, which takes no focus.
+  press('i', { metaKey: true });
+  expect(sheet()).not.toBeNull();
+  press('i', { metaKey: true });
+  expect(sheet()).toBeNull();
+  press('Escape');
+  expect(modal.close).toHaveBeenCalledTimes(1);
+});
+
+it('188: the sheet takes the part of a long detail that is in sight, and follows its scroll', async () => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  const source = view(0, 'issue-detail', 'combine/issue_detail@1');
+  const modal = renderModal([source]);
+  await modal.draw(source, 'issue-detail', [{ issue, body_markdown: '', comments: [] }]);
+  await waitFor(() => expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn'));
+  const body = screen.getByTestId('detail-body');
+  body.style.overflowY = 'auto';
+  const rect = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this === body) return new DOMRect(0, 100, 800, 600);
+    if (this.matches('.data-panel')) return new DOMRect(0, 100 - body.scrollTop, 800, 2_500);
+    return this.matches('.data-panel-content') ? new DOMRect(0, 130 - body.scrollTop, 800, 2_470) : rect.call(this);
+  });
+  fireEvent.keyDown(document.activeElement!, { key: 'i', metaKey: true });
+  const room = () => document.querySelector<HTMLElement>('.record-sheet-layer')!.style.getPropertyValue('--sheet-room');
+  expect(room()).toBe('570px');
+  for (const [top, left] of [[900, '600px'], [2_300, '200px']] as const) {
+    body.scrollTop = top;
+    fireEvent.scroll(body);
+    expect(room()).toBe(left);
+  }
 });

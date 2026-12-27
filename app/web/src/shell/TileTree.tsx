@@ -1,15 +1,20 @@
-import { useMemo } from 'react';
+import { type MouseEvent, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { listenForShortcut } from './useGlobalShortcut';
 import { useSplitResize, type SetRatio } from './useSplitResize';
+import { useTileDrag, type TileDrag } from './useTileDrag';
+import { type DragSource, type DropTarget, moveKind } from '../model/tileDrop';
 import type { Dict } from '../model/dict';
 import type { TermId } from '../model/ids';
-import { type LayoutNode, type LayoutSnapshot, type SplitDirection, layoutTiles, shownTab } from '../model/layout';
+import { type LayoutNode, type LayoutSnapshot, type LayoutTab, type SplitDirection, firstTileId, layoutTiles, shownPanel } from '../model/layout';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
-import { type SpaceKey } from '../model/space';
+import { type SpaceKey, spaceKeyId } from '../model/space';
 import type { JsonObject } from '../model/records';
-import { type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
+import { type SettingsListing, type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
 import type { TerminalFocusTarget } from '../model/terminalFocus';
 import {
+  TRACKER_TAB,
+  WEB_TAB,
   type TerminalTabEntry,
   type TerminalTabsContext,
   isTerminalTab,
@@ -27,12 +32,54 @@ import { TerminalPanel } from '../panels/TerminalPanel';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
+import { ChangesButton } from '../panels/ChangesButton';
+import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
+import { type ShellThreads, sendHint } from './usePanelThreads';
+import { panelOfName } from '../model/panelThreads';
+import { NO_WEB_PAGES } from '../model/render';
+import type { WebPages } from '../panels/webPages';
+import { WebPage } from './WebPage';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
 
 /** A click with no pointer (`detail` 0) came from a key on the focused ×, or from assistive tech. */
 function closeOpener(detail: number): CloseOpener {
   return detail === 0 ? 'key' : 'pointer';
+}
+
+const TILE_ACTION_PATHS = {
+  'split-right': 'M7 1.5v11',
+  'split-down': 'M1.5 7h11',
+  // Boxed, so it doesn't read as a tab's ×.
+  close: 'M4.75 4.75l4.5 4.5M9.25 4.75l-4.5 4.5',
+} as const;
+
+function TileActionIcon({ action }: { action: keyof typeof TILE_ACTION_PATHS }) {
+  return (
+    <svg
+      aria-hidden="true"
+      focusable="false"
+      width="14"
+      height="14"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+    >
+      <rect x="1.5" y="1.5" width="11" height="11" rx="1.5" />
+      <path d={TILE_ACTION_PATHS[action]} />
+    </svg>
+  );
+}
+
+/** The title of the × of a terminal tab or the Tracker's: it says the terminal keeps running only where the list shows that it is. */
+function removeTabTitle(entry: TerminalTabEntry): string {
+  if (entry.kind === 'tracker') return 'Take the tracker out of this tile';
+  if (entry.kind === 'web') return 'Take the web pages out of this tile';
+  const terminal = entry.kind === 'pinned' || entry.kind === 'follow-active' ? entry.terminal : null;
+  const running = terminal !== null && terminal.state !== 'exited' && terminal.state !== 'unknown';
+  return running ? 'Remove tab (the terminal keeps running)' : 'Remove tab';
 }
 
 const NO_ACTIVE_TERMINAL = 'No active terminal. Pick one in the rail.';
@@ -45,8 +92,18 @@ export type TerminalFocus = TerminalFocusTarget & { request: FocusRequest };
 
 interface TileTreeProps {
   layout: LayoutSnapshot;
+  /** The layout tab drawn, one of `layout.tabs`. */
+  tab: LayoutTab;
+  /** Drawn above the notices and the tab's tiles. */
+  strip: ReactNode;
+  /** News about the layout tabs, beside any other notice. */
+  tabNotice?: string | null;
+  /** The tree is the tab panel of this tab, when the strip has tab roles. */
+  tabPanel?: { id: string; labelledBy: string } | null;
   notice: string | null;
   relatedNotice?: string | null;
+  /** The space's comments that no popup shows any more. */
+  leftComments?: ReactNode;
   error: string | null;
   focusedTile: string | null;
   activeTabs: Readonly<Dict<string>>;
@@ -58,9 +115,21 @@ interface TileTreeProps {
   /** Opens the tile chooser for the tile; the + after the tablist is drawn only with it and a panel port. */
   onAddPanel?: (tile: string) => void;
   onClose: (tile: string) => void;
+  /** Moves a dragged tab or tile; without it nothing can be dragged. */
+  onMove?: (source: DragSource, target: DropTarget) => void;
+  /** The tile a drop on a layout tab's label lands in; the tab's first without it. */
+  tabTile?: (tab: LayoutTab) => string;
+  /** Shows a layout tab a drag was held over. */
+  onHoldTab?: (tab: string) => void;
   /** Sends a split's new ratio; the dividers are drawn without it, but do nothing. */
   onSetRatio?: SetRatio;
   terminalPort: TerminalPort;
+  /** What the Tracker's tab shows; without it, that it is missing. */
+  tracker?: ReactNode;
+  /** What the Web tab shows in a tile; without it, that it is missing. */
+  web?: ((tile: string) => ReactNode) | undefined;
+  /** The app's web pages, for a page in a tab of its own. */
+  webPages?: WebPages | undefined;
   /** What the terminal tabs of this space resolve against; null when the host isn't known. */
   terminalTabs?: TerminalTabsContext | null;
   /** Picks the terminal the follow-active tab shows. */
@@ -80,14 +149,28 @@ interface TileTreeProps {
   pageAttempts?: ReadonlyMap<string, PageAttempts> | null;
   panelPort?: PanelPort;
   openUrlPort?: OpenUrlPort;
+  /** The space's settings as the host last listed them; null until it has. */
+  settings?: SettingsListing | null;
+  /** What a Local changes panel's Reviews is made of. */
+  reviews?: DataPanelProps['reviews'];
+  residents?: DataPanelProps['residents'];
+  /** Goes to a terminal of the space that a line of an Events panel names. */
+  onOpenTerminal?: (terminal: TermId, panel: string) => void;
+  /** The request threads of the space's panels, drawn under each. */
+  threads?: ShellThreads | undefined;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
   onPinPanel?: (panel: string) => void;
   /** Asked for by the Review and approve button of an untrusted plugin panel. */
   onReviewApprove?: (panel: string) => void;
+  onReviewSources?: DataPanelProps['onReviewSources'];
   /** The stored table view state of a panel: undefined while the client state is unknown, null when none. */
   storedTable?: (panel: string) => unknown;
   /** Stores a table panel's view state for the space, or removes it with null. */
   onTableView?: (space: SpaceKey, panel: string, value: JsonObject | null) => void;
+  /** The stored entry of how a panel was left: undefined while the client state is unknown, null when none. */
+  storedView?: (panel: string) => unknown;
+  /** Stores how a panel of the space was left, or removes it with null. */
+  onPanelView?: (space: SpaceKey, panel: string, value: JsonObject | null) => void;
   viewSelection?: DataPanelProps['viewSelection'];
   relatedDetail?: DataPanelProps['relatedDetail'];
   /** Panels with a close or pin in flight. */
@@ -97,10 +180,11 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'notice' | 'relatedNotice' | 'error' | 'actionError'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'tab' | 'strip' | 'tabNotice' | 'tabPanel' | 'notice' | 'relatedNotice' | 'leftComments' | 'error' | 'actionError' | 'onMove' | 'tabTile' | 'onHoldTab'> & {
   node: LayoutNode;
+  drag: TileDrag;
   closable: boolean;
-  /** Every tab the layout holds. */
+  /** Every tab the shown layout tab's tiles hold. */
   openTabs: ReadonlySet<string>;
   /** The layout is read-only: its tabs' × and Pin are disabled, as the palette has no panel actions. */
   readOnly: boolean;
@@ -112,7 +196,7 @@ export const READ_ONLY_TITLE = 'This layout is read-only';
 interface TerminalTabBodyProps {
   tabId: string;
   tile: string;
-  entry: TerminalTabEntry;
+  entry: Exclude<TerminalTabEntry, { kind: 'tracker' | 'web' }>;
   ctx: TerminalTabsContext;
   focused: boolean;
   offline: OfflineReason | null;
@@ -282,7 +366,16 @@ function SplitView({
   );
 }
 
+const subscribeToNothing = (): (() => void) => () => undefined;
+
 function Node({ node, closable, openTabs, ...rest }: NodeProps) {
+  // A removed panel whose typed text this tile keeps.
+  const gonePanel = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () =>
+    node.type === 'tile' && rest.space != null ? (rest.threads?.store.goneIn(rest.space, node.id) ?? '') : '');
+  const shownDrawn = useSyncExternalStore(rest.threads?.store.subscribe ?? subscribeToNothing, () => {
+    const panel = node.type === 'tile' && rest.space != null ? shownPanel(node, rest.activeTabs) : null;
+    return panel !== null && (rest.threads?.store.draws(rest.space!, panel) ?? false);
+  });
   if (node.type === 'split') {
     return <SplitView node={node} closable={closable} openTabs={openTabs} {...rest} />;
   }
@@ -296,6 +389,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onAddPanel,
     onClose,
     terminalPort,
+    tracker,
+    web,
+    webPages,
     terminalTabs = null,
     onSelectActiveTerminal,
     onRepinTerminal,
@@ -307,41 +403,90 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     pageAttempts,
     panelPort,
     openUrlPort,
+    settings,
+    reviews,
+    residents,
+    onOpenTerminal,
+    threads,
     onCloseTab,
     onPinPanel,
     onReviewApprove,
+    onReviewSources,
     storedTable,
     onTableView,
+    storedView,
+    onPanelView,
     viewSelection,
     relatedDetail,
     busyPanels,
     offline = null,
     readOnly,
+    drag,
   } = rest;
   const offlineTitle = offline === null ? undefined : OFFLINE_TITLE[offline];
   // An offline layout disables the tab controls with its reason; a read-only layout disables × and Pin.
   const tabLocked = offline !== null || readOnly;
   const tabLockTitle = offlineTitle ?? (readOnly ? READ_ONLY_TITLE : undefined);
-  const active = shownTab(node, activeTabs);
+  const active = shownPanel(node, activeTabs);
   const focused = focusedTile === node.id;
   const list = panels?.list ?? null;
-  // A tab ID that starts with `.` is a terminal tab, whatever the panel list says.
+  // A tab ID that starts with `.` is a terminal tab, the Tracker's or the Web tab, whatever the panel list says.
   const terminalEntry = (id: string): TerminalTabEntry | null =>
     terminalTabs === null
       ? isTerminalTab(id)
-        ? { kind: 'unknown' }
+        ? { kind: id === TRACKER_TAB ? 'tracker' : id === WEB_TAB ? 'web' : 'unknown' }
         : null
       : terminalTabEntry(id, terminalTabs);
   const activeEntry = active === null ? null : terminalEntry(active);
+  // The thread hangs on the panel a tile shows, never on a terminal tab.
+  const threaded =
+    threads !== undefined && space !== null && active !== null && activeEntry === null
+      ? { threads, space, panel: active }
+      : null;
+  // The text of a removed panel stays in the tile until the user closes it, as a line above the
+  // shown panel's thread where that one has something to show.
+  const kept = gonePanel !== '' && threads !== undefined && space !== null
+    ? { threads, space, panel: gonePanel }
+    : null;
+  // Above the live thread while that one draws, or is of a panel made again under the same ID.
+  const again = kept !== null && active === panelOfName(kept.panel) && panelEntry(list, active).kind === 'listed';
+  const aside = kept !== null && (shownDrawn || again) ? kept : null;
+  const drawn = aside === null ? (kept ?? threaded) : threaded;
+  const shownEntry = active !== null && activeEntry === null ? panelEntry(list, active) : null;
+  const fileShown = shownEntry?.kind === 'listed' && shownEntry.summary.file !== undefined;
+  const source = drag.drag?.source;
+  const tileDragged = source?.kind === 'tile' && source.tile === node.id;
+  const tabDragged = (panel: string): true | undefined =>
+    source?.kind === 'tab' && source.tile === node.id && source.panel === panel ? true : undefined;
+  const clickTab = (event: MouseEvent<HTMLElement>, panel: string): void => {
+    if (drag.swallowClick(event)) {
+      event.stopPropagation();
+      return;
+    }
+    // The thread under the panel goes with it; the tab takes what had the focus there.
+    const under = event.currentTarget.closest('.tile')?.querySelectorAll('.request-thread, .request-removed') ?? [];
+    if ([...under].some((part) => part.contains(document.activeElement))) {
+      event.currentTarget.focus();
+    }
+    onSelectTab(node.id, panel);
+    // Enter on the tab of the page that is shown goes into the page.
+    if (event.detail === 0 && panel === active && space !== null && webPages !== undefined) {
+      webPages.focus({ hostId: space.hostId, space: space.path, panel });
+    }
+  };
   return (
     <div
       className="tile"
       data-tile-id={node.id}
+      data-dragging={tileDragged ? 'true' : undefined}
       aria-current={focused ? 'true' : undefined}
-      onClick={() => onFocus(node.id)}
+      onClick={(event) => {
+        if (drag.swallowClick(event)) return;
+        onFocus(node.id);
+      }}
       onFocus={() => onFocusIn?.(node.id)}
     >
-      <div className="tile-bar">
+      <div className="tile-bar" {...drag.barHandle(node.id, active, node.panels.length)}>
         <div role="tablist" aria-label={`Panels of ${node.id}`}>
           {node.panels.map((panel) => {
             const terminalTab = terminalEntry(panel);
@@ -356,7 +501,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                     data-panel-id={panel}
                     data-panel-entry={terminalTabKind(terminalTab)}
                     aria-selected={panel === active}
-                    onClick={() => onSelectTab(node.id, panel)}
+                    data-dragging={tabDragged(panel)}
+                    {...drag.tabHandle(node.id, panel)}
+                    onClick={(event) => clickTab(event, panel)}
                   >
                     {label}
                   </button>
@@ -365,7 +512,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                       type="button"
                       className="tab-close"
                       aria-label={`Close panel ${label}`}
-                      title={tabLockTitle ?? (pending ? 'Loading…' : 'Close panel')}
+                      title={tabLockTitle ?? (pending ? 'Loading…' : removeTabTitle(terminalTab))}
                       disabled={tabLocked || pending}
                       onClick={(event) => onCloseTab(node.id, panel, closeOpener(event.detail))}
                     >
@@ -390,7 +537,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                   data-panel-id={panel}
                   data-panel-entry={panelPort === undefined ? undefined : tabEntry.kind}
                   aria-selected={panel === active}
-                  onClick={() => onSelectTab(node.id, panel)}
+                  data-dragging={tabDragged(panel)}
+                  {...(busy ? {} : drag.tabHandle(node.id, panel))}
+                  onClick={(event) => clickTab(event, panel)}
                 >
                   <MarkedTextView text={labelMarked} />
                 </button>
@@ -431,37 +580,62 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
             );
           })}
         </div>
-        {panelPort !== undefined && onAddPanel !== undefined && (
+        <div className="tile-actions">
+          {threaded !== null && panelEntry(list, threaded.panel).kind === 'listed' && (
+            <AskButton key={threaded.panel} {...threaded} disabledTitle={offlineTitle} />
+          )}
+          {space !== null && active !== null && fileShown && (
+            <ChangesButton hostId={space.hostId} space={space.path} panelId={active} />
+          )}
+          {panelPort !== undefined && onAddPanel !== undefined && (
+            <button
+              type="button"
+              className="tile-add"
+              aria-label="Add panel"
+              title={tabLockTitle ?? 'Add panel'}
+              disabled={tabLocked}
+              onClick={() => onAddPanel(node.id)}
+            >
+              +
+            </button>
+          )}
           <button
             type="button"
-            className="tile-add"
-            aria-label="Add panel"
-            title={tabLockTitle ?? 'Add panel'}
-            disabled={tabLocked}
-            onClick={() => onAddPanel(node.id)}
+            aria-label="Split right"
+            title={offlineTitle ?? 'Split right'}
+            disabled={offline !== null}
+            onClick={() => onSplit(node.id, 'h')}
           >
-            +
+            <TileActionIcon action="split-right" />
           </button>
-        )}
-        <button type="button" disabled={offline !== null} title={offlineTitle} onClick={() => onSplit(node.id, 'h')}>
-          Split right
-        </button>
-        <button type="button" disabled={offline !== null} title={offlineTitle} onClick={() => onSplit(node.id, 'v')}>
-          Split down
-        </button>
-        <button
-          type="button"
-          disabled={!closable || offline !== null}
-          title={offlineTitle}
-          onClick={() => onClose(node.id)}
-        >
-          Close tile
-        </button>
+          <button
+            type="button"
+            aria-label="Split down"
+            title={offlineTitle ?? 'Split down'}
+            disabled={offline !== null}
+            onClick={() => onSplit(node.id, 'v')}
+          >
+            <TileActionIcon action="split-down" />
+          </button>
+          <button
+            type="button"
+            aria-label="Close tile"
+            title={offlineTitle ?? 'Close tile'}
+            disabled={!closable || offline !== null}
+            onClick={() => onClose(node.id)}
+          >
+            <TileActionIcon action="close" />
+          </button>
+        </div>
       </div>
       <div className="tile-body" role="tabpanel">
         {active === null ? (
           'No panels'
-        ) : activeEntry !== null && terminalTabs !== null ? (
+        ) : activeEntry?.kind === 'tracker' && tracker !== undefined ? (
+          tracker
+        ) : activeEntry?.kind === 'web' && web !== undefined ? (
+          web(node.id)
+        ) : activeEntry !== null && activeEntry.kind !== 'tracker' && activeEntry.kind !== 'web' && terminalTabs !== null ? (
           <TerminalTabBody
             tabId={active}
             tile={node.id}
@@ -500,44 +674,104 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
               port: panelPort,
               ...(openUrlPort === undefined ? {} : { openUrlPort }),
             };
+            if (entry.kind === 'listed' && entry.summary.renderer === 'web') {
+              if (webPages === undefined) return <p className="view-panel-status" role="status">{NO_WEB_PAGES}</p>;
+              return (
+                <WebPage
+                  key={key}
+                  pages={webPages}
+                  page={{ hostId: space.hostId, space: space.path, panel: active }}
+                  summary={entry.summary}
+                  host={{ name: terminalTabs?.hostName ?? space.hostId, connected: panels?.connected ?? false }}
+                  onFocusTile={() => onFocus(node.id)}
+                  openUrlPort={openUrlPort}
+                />
+              );
+            }
             return entry.kind === 'listed' && entry.summary.renderer === 'records' ? (
               <DataPanel
                 key={key}
                 {...common}
                 {...(panels?.nativeSession === undefined ? {} : { nativeSession: panels.nativeSession })}
                 {...(attempts === undefined ? {} : { pageAttempts: attempts })}
+                {...(settings === undefined ? {} : { settings })}
+                {...(reviews === undefined ? {} : { reviews })}
+                {...(residents === undefined ? {} : { residents })}
+                {...(onOpenTerminal === undefined || terminalTabs === null ? {} : { terminals: { listed: terminalTabs.spaceTerminals, instance: terminalTabs.backend?.instance ?? null, open: (id: string) => onOpenTerminal(id as TermId, active) } })}
                 {...(viewSelection === undefined ? {} : { viewSelection })}
                 {...(relatedDetail === undefined ? {} : { relatedDetail })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}
+                {...(onReviewSources === undefined ? {} : { onReviewSources })}
+                {...(threads === undefined ? {} : { threads })}
                 {...(storedTable === undefined ? {} : { storedTable: storedTable(active) })}
                 {...(onTableView === undefined
                   ? {}
                   : { onTableView: (value: JsonObject | null) => onTableView(space, active, value) })}
+                {...(storedView === undefined ? {} : { storedView: storedView(active) })}
+                {...(onPanelView === undefined
+                  ? {}
+                  : { onPanelView: (value: JsonObject | null) => onPanelView(space, active, value) })}
               />
             ) : (
-              <ViewPanel key={key} {...common} />
+              <ViewPanel key={key} {...common} listenForShortcut={listenForShortcut}
+                {...(onReviewSources === undefined ? {} : { onReviewSources })}
+                {...(settings === undefined ? {} : { settings })}
+                {...(threads === undefined ? {} : { threads })} />
             );
           })()
         )}
       </div>
+      {aside !== null && <RemovedText {...aside} />}
+      {drawn !== null && (
+        <RequestThread
+          // One thread for a panel and for the text left of it, so that the box keeps the focus.
+          key={`${spaceKeyId(drawn.space)}/${panelOfName(drawn.panel)}`}
+          {...drawn}
+          tile={node.id}
+          title={tabLabel(list, panelOfName(drawn.panel))}
+          sendHint={sendHint()}
+          offline={offlineTitle ?? (panels?.connected === false ? 'Reconnecting' : null)}
+        />
+      )}
     </div>
   );
 }
 
-export function TileTree({ layout, notice, relatedNotice, error, actionError = null, ...rest }: TileTreeProps) {
+export function TileTree({ layout, tab, strip, notice, relatedNotice, leftComments, error, actionError = null, tabPanel = null, tabNotice = null, onMove, tabTile, onHoldTab, ...rest }: TileTreeProps) {
+  const main = useRef<HTMLElement>(null);
+  const { root } = tab;
+  const drag = useTileDrag({
+    layout: main,
+    enabled: onMove !== undefined && (rest.offline ?? null) === null && !layout.readOnly,
+    kindOf: (source, target) => moveKind(layout.tabs, source, target),
+    onDrop: (source, target) => onMove?.(source, target),
+    space: rest.space == null ? '' : spaceKeyId(rest.space),
+    shown: tab.id,
+    tabs: layout.tabs.map((candidate) => candidate.id),
+    labelTile: (source, id) => {
+      const target = layout.tabs.find((candidate) => candidate.id === id);
+      // The label of the tab the source is in takes no drop.
+      if (target === undefined || layoutTiles(target.root).has(source.tile)) return null;
+      return tabTile?.(target) ?? firstTileId(target.root);
+    },
+    onHold: onHoldTab,
+  });
+  const preview = drag.drag?.preview ?? null;
   const dropped = layout.dropped?.message ?? null;
   const offline = rest.offline ?? null;
   const openTabs = useMemo(
-    () => new Set([...layoutTiles(layout.root).values()].flatMap((tile) => tile.panels)),
-    [layout.root],
+    () => new Set([...layoutTiles(root).values()].flatMap((tile) => tile.panels)),
+    [root],
   );
   return (
     <main
+      ref={main}
       className="layout"
       aria-label="Layout"
       data-read-only={layout.readOnly ? 'true' : undefined}
       data-offline={offline ?? undefined}
     >
+      {strip}
       {layout.error !== null && (
         <p className="layout-error" role="alert">
           {layout.error}
@@ -559,6 +793,11 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
           {actionError}
         </p>
       )}
+      {tabNotice !== null && (
+        <p className="layout-notice" role="status">
+          {tabNotice}
+        </p>
+      )}
       {dropped !== null && (
         <p className="layout-notice" role="status">
           {dropped}
@@ -572,13 +811,36 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
       {relatedNotice != null && (
         <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
       )}
-      <Node
-        node={layout.root}
-        closable={layout.root.type === 'split'}
-        openTabs={openTabs}
-        readOnly={layout.readOnly}
-        {...rest}
-      />
+      {leftComments}
+      {/* Keyed by the tab, so a switch mounts its tiles anew: a terminal attaches again. */}
+      <div
+        className="layout-tab-panel"
+        key={tab.id}
+        {...(tabPanel === null ? {} : { id: tabPanel.id, role: 'tabpanel', 'aria-labelledby': tabPanel.labelledBy })}
+      >
+        <Node
+          node={root}
+          closable={root.type === 'split'}
+          openTabs={openTabs}
+          readOnly={layout.readOnly}
+          drag={drag}
+          {...rest}
+        />
+      </div>
+      {drag.drag !== null && (
+        // Marked as a drag, which the tab shortcuts wait out: the dragged tab may not be drawn.
+        <div className="tile-drop-layer" aria-hidden="true" data-dragging="true">
+          <div className="tile-drop-shield" />
+          {preview !== null && (
+            <div
+              className="tile-drop-preview"
+              data-zone={drag.drag.tab === null ? drag.drag.target?.zone : 'label'}
+              data-holding={drag.drag.holding ? 'true' : undefined}
+              style={preview}
+            />
+          )}
+        </div>
+      )}
     </main>
   );
 }

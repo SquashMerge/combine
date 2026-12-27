@@ -8,23 +8,25 @@ use tokio::task::JoinError;
 
 use crate::core::{
     panel_file_bound, FileWrite, PanelEffect, PanelFolder, PanelRead, SaveEnd, SaveReport,
-    SaveTicket, DS_STORE, PANELS_DIR, PANEL_FILE, PANEL_LIST_MAX, SCRATCH_FILE, SCRATCH_LIST_MAX,
+    SaveTicket, DS_STORE, FOLLOWED_MAX_BYTES, PAGE_INDEX_FILE, PANELS_DIR, PANEL_FILE,
+    PANEL_LIST_MAX, SCRATCH_FILE, SCRATCH_LIST_MAX,
 };
-use crate::model::{ContentHash, SpaceId};
-use crate::ports::{DirListing, FileMark, FileStore, ScratchListing, ScratchStore, StoreError};
+use crate::model::{ContentHash, FollowedPath, SpaceId};
+use crate::ports::{
+    DirListing, FileMark, FileProblem, FileStore, FollowedText, PageFile, PageFiles, ProjectFiles,
+    ScratchListing, ScratchStore, StoreError, PAGE_DIR,
+};
 
 /// The stores the lane's effects use.
 pub(super) struct PanelIo {
     store: Arc<dyn FileStore>,
     scratch: Arc<dyn ScratchStore>,
+    files: Arc<dyn ProjectFiles>,
+    pages: Arc<dyn PageFiles>,
 }
 
 /// What one effect found, for the store's `apply_*` call.
 pub(super) enum LaneOutcome {
-    Watched {
-        space: SpaceId,
-        result: Result<(), StoreError>,
-    },
     Listed {
         space: SpaceId,
         listing: Result<Option<DirListing>, StoreError>,
@@ -37,19 +39,45 @@ pub(super) enum LaneOutcome {
         file: &'static str,
         read: PanelRead,
     },
+    Followed {
+        space: SpaceId,
+        panel: String,
+        path: FollowedPath,
+        read: Result<FollowedText, FileProblem>,
+    },
     Saved {
         ticket: SaveTicket,
+        at: PanelFolder,
+        /// The identity of the workspace folder written in, when it was the same one before.
+        folder: Option<String>,
         report: SaveReport,
     },
     Deleted {
         ticket: SaveTicket,
+        at: PanelFolder,
         report: SaveReport,
     },
 }
 
 impl PanelIo {
-    pub(super) fn new(store: Arc<dyn FileStore>, scratch: Arc<dyn ScratchStore>) -> PanelIo {
-        PanelIo { store, scratch }
+    pub(super) fn new(
+        store: Arc<dyn FileStore>,
+        scratch: Arc<dyn ScratchStore>,
+        files: Arc<dyn ProjectFiles>,
+        pages: Arc<dyn PageFiles>,
+    ) -> PanelIo {
+        PanelIo {
+            store,
+            scratch,
+            files,
+            pages,
+        }
+    }
+
+    /// Sets which project files of `space` are checked for changes ([`ProjectFiles::follow`]).
+    /// It does no file work, so it runs on the server loop.
+    pub(super) fn follow(&self, space: &SpaceId, paths: &[FollowedPath]) {
+        self.files.follow(space, paths);
     }
 
     /// Tells the store which panel folders of `space` the daemon serves
@@ -59,32 +87,38 @@ impl PanelIo {
     }
 
     /// Starts `effect` on a blocking thread, which drives the store's futures to the end. For
-    /// `Watch`, `ListWorkspace`, `ListScratch`, `Read`, `Save` and `Delete` only: the server
-    /// runs `Check` and `Log` itself.
+    /// `ListWorkspace`, `ListScratch`, `Read`, `ReadFollowed`, `Save` and `Delete` only: the
+    /// server runs `Watch`, `Check` and `Log` itself. A `Delete` of a web panel takes `page`, the
+    /// files its page was last read with: those that are still the same go with the panel.
     ///
     /// It must be called inside the server's runtime.
     pub(super) fn start(
         &self,
         effect: PanelEffect,
+        page: Option<Arc<Vec<PageFile>>>,
     ) -> BoxFuture<'static, Result<LaneOutcome, JoinError>> {
         let store = Arc::clone(&self.store);
         let scratch = Arc::clone(&self.scratch);
-        let work = async move { run(&*store, &*scratch, effect).await };
+        let files = Arc::clone(&self.files);
+        let pages = Arc::clone(&self.pages);
+        let work = async move { run(&*store, &*scratch, &*files, &*pages, effect, page).await };
         let handle = tokio::runtime::Handle::current();
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
     }
 }
 
+/// The files a web panel's page was last read with, and what removes them.
+type LastPage<'a> = (&'a dyn PageFiles, Arc<Vec<PageFile>>);
+
 async fn run(
     store: &dyn FileStore,
     scratch: &dyn ScratchStore,
+    project_files: &dyn ProjectFiles,
+    pages: &dyn PageFiles,
     effect: PanelEffect,
+    page: Option<Arc<Vec<PageFile>>>,
 ) -> LaneOutcome {
     match effect {
-        PanelEffect::Watch { space } => {
-            let result = store.watch(&space).await;
-            LaneOutcome::Watched { space, result }
-        }
         PanelEffect::ListWorkspace { space } => {
             let listing = store.list_dir(&space, PANELS_DIR, PANEL_LIST_MAX).await;
             LaneOutcome::Listed { space, listing }
@@ -107,16 +141,37 @@ async fn run(
                 read: PanelRead::from(read),
             }
         }
-        PanelEffect::Save { ticket, at, files } => LaneOutcome::Saved {
-            ticket,
-            report: run_save(store, scratch, &at, files).await,
-        },
-        PanelEffect::Delete { ticket, at, files } => LaneOutcome::Deleted {
-            ticket,
-            report: run_delete(store, scratch, &at, files).await,
-        },
-        PanelEffect::Check { .. } | PanelEffect::Log { .. } => {
-            unreachable!("the server runs checks and log lines itself")
+        PanelEffect::ReadFollowed { space, panel, path } => {
+            let read = project_files.read(&space, &path, FOLLOWED_MAX_BYTES);
+            LaneOutcome::Followed {
+                space,
+                panel,
+                path,
+                read,
+            }
+        }
+        PanelEffect::Save { ticket, at, files } => {
+            let folder = || match &at {
+                PanelFolder::Workspace { space, panel } => pages.folder(space, panel),
+                PanelFolder::Scratch(_) => None,
+            };
+            let before = folder();
+            let report = run_save(store, scratch, &at, files).await;
+            let after = folder().filter(|now| before.as_ref().is_none_or(|before| before == now));
+            LaneOutcome::Saved {
+                ticket,
+                at,
+                folder: after,
+                report,
+            }
+        }
+        PanelEffect::Delete { ticket, at, files } => {
+            let page = page.map(|files| (pages, files));
+            let report = run_delete(store, scratch, &at, files, page).await;
+            LaneOutcome::Deleted { ticket, at, report }
+        }
+        PanelEffect::Watch { .. } | PanelEffect::Check { .. } | PanelEffect::Log { .. } => {
+            unreachable!("the server runs watches, checks and log lines itself")
         }
     }
 }
@@ -126,7 +181,8 @@ async fn run(
 /// A workspace save writes only into the project, never the fallback copy, and compares
 /// each file with what the store last saw right before it writes it. A create or pin lists
 /// the content file first, so `panel.json` is compared up front: nothing is written into a
-/// folder that already holds one. The window between a compare and the rename stays open:
+/// folder that already holds one, nor into one that holds a page, whose files would become part
+/// of the new page. The window between a compare and the rename stays open:
 /// an outside write landing in it is overwritten (at create and pin it runs from the
 /// up-front compare to the content write). A transient error in the up-front read counts
 /// as a conflict. A scratch save is not compared, because only the daemon writes there.
@@ -168,6 +224,16 @@ async fn run_save(
                         end: SaveEnd::Conflict { file: PANEL_FILE },
                     };
                 }
+                let page = format!("{PANELS_DIR}/{panel}/{PAGE_DIR}");
+                let creates_page = files.iter().any(|w| w.file == PAGE_INDEX_FILE);
+                if creates_page && !matches!(store.list_dir(space, &page, 1).await, Ok(None)) {
+                    return SaveReport {
+                        written,
+                        end: SaveEnd::Conflict {
+                            file: PAGE_INDEX_FILE,
+                        },
+                    };
+                }
             }
             for file in files {
                 let path = format!("{PANELS_DIR}/{panel}/{}", file.file);
@@ -203,13 +269,15 @@ async fn run_save(
 
 /// Removes a panel's files. A workspace delete compares every listed file first and removes
 /// nothing when one differs; then it removes them in order, then Finder's `.DS_Store`
-/// (uncompared, and a failure is only logged), then the folder if it is empty. A folder
+/// (uncompared, and a failure is only logged), then what is left of the page a web panel was last
+/// read with, then the folder if it is empty. A folder
 /// that stays behind with no `panel.json` is no panel, so that failure is only logged too.
 async fn run_delete(
     store: &dyn FileStore,
     scratch: &dyn ScratchStore,
     at: &PanelFolder,
     files: Vec<(&'static str, FileMark)>,
+    page: Option<LastPage<'_>>,
 ) -> SaveReport {
     let done = |end| SaveReport {
         written: Vec::new(),
@@ -240,6 +308,9 @@ async fn run_delete(
             let path = format!("{PANELS_DIR}/{panel}/{DS_STORE}");
             if let Err(error) = store.remove_file(space, &path).await {
                 log_remove_failure(&path, &error);
+            }
+            if let Some((pages, files)) = page {
+                pages.remove(space, panel, &files);
             }
             let folder = format!("{PANELS_DIR}/{panel}");
             if let Err(error) = store.remove_dir(space, &folder).await {

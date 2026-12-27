@@ -1,18 +1,21 @@
 //! The DTOs that cross the Tauri boundary, and `DecimalU64`, which keeps 64-bit IDs exact in JS.
 //!
 //! No DTO field is a raw `u64`: a JS number rounds above 2^53, so every protocol counter that
-//! crosses is a decimal string.
+//! crosses is a decimal string. The one exception is a time in milliseconds since the epoch, which
+//! stays far below that.
 
 use std::fmt;
 
 use combine_protocol::{
-    AgentKind, AgentState, AttachmentId, BackendGeneration, Cursor, Epoch, HostId,
-    OwnershipGeneration, RequestId, Seq, SubscriptionDelivery, TermId,
+    AgentKind, AgentState, AttachmentId, BackendGeneration, Cursor, Epoch, HostId, ItemDoneBy,
+    ItemLink, ItemOwner, ItemStatus, OwnerPresence, OwnershipGeneration, Question, RequestId, Seq,
+    SubscriptionDelivery, TermId, TrackerItem,
 };
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::text::{display_text, is_blank};
+use super::text::{display_text, is_blank, whole_text};
+use super::threads::{program, IpcPanelThread};
 
 /// A `u64` that serializes as its canonical decimal string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -135,6 +138,123 @@ pub struct HostView {
     /// The backend that owns the host's terminals, once the daemon has said. Always serialized,
     /// `null` until then.
     pub backend: Option<BackendView>,
+    /// The host's Tracker, in the daemon's order. A dropped host keeps its last one.
+    pub tracker: Vec<TrackerItemView>,
+    /// The newest Tracker was too large to be sent: `tracker` is the last one that was.
+    pub tracker_unsent: bool,
+    /// The questions agents on the host wait for the user with, the oldest first. A dropped host
+    /// keeps its last ones.
+    pub questions: Vec<QuestionView>,
+    /// All that wait, also those `questions` leaves out.
+    pub questions_total: u64,
+}
+
+/// A request of a panel's thread that an agent answered with a question. `space` and `panel` cross
+/// unchanged; the title and the text are made safe to show on one line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionView {
+    pub space: String,
+    pub panel: String,
+    pub request: DecimalU64,
+    pub title: Option<String>,
+    pub text: String,
+    pub asked_ms: u64,
+    pub agent: Option<ItemOwnerView>,
+    pub closed: bool,
+}
+
+impl From<Question> for QuestionView {
+    fn from(question: Question) -> Self {
+        QuestionView {
+            space: question.space,
+            panel: question.panel,
+            request: DecimalU64(question.request),
+            title: panel_title(question.title),
+            text: whole_text(&question.text),
+            asked_ms: question.asked_ms,
+            agent: question.agent.map(Into::into),
+            closed: question.closed,
+        }
+    }
+}
+
+/// One thing an agent registered for the user. `space` and where a link leads cross unchanged; the
+/// titles are made safe to show on one line and are never cut. The detail is Markdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerItemView {
+    pub id: DecimalU64,
+    pub space: String,
+    pub title: String,
+    pub status: ItemStatus,
+    pub detail: Option<String>,
+    pub links: Vec<ItemLink>,
+    pub owner: Option<ItemOwnerView>,
+    pub written_ms: u64,
+    pub checked_ms: u64,
+    pub status_ms: u64,
+    pub done_by: Option<ItemDoneBy>,
+    /// Until when the user has put it off, also once that time has passed.
+    pub postponed_until_ms: Option<u64>,
+    /// The user's Start of the item, while it has one.
+    pub start: Option<IpcPanelThread>,
+}
+
+/// The agent that registered an item. `app` is trimmed, and empty when it named none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemOwnerView {
+    pub terminal: TermId,
+    pub app: String,
+    pub presence: OwnerPresence,
+}
+
+impl From<ItemOwner> for ItemOwnerView {
+    fn from(owner: ItemOwner) -> Self {
+        ItemOwnerView {
+            terminal: owner.terminal,
+            app: program(&owner.app),
+            presence: owner.presence,
+        }
+    }
+}
+
+/// A panel's title as one safe line, or `None` when it shows as nothing.
+fn panel_title(title: Option<String>) -> Option<String> {
+    title
+        .filter(|title| !is_blank(title))
+        .map(|title| whole_text(&title))
+}
+
+fn safe_link(link: ItemLink) -> ItemLink {
+    match link {
+        ItemLink::Panel { id, title } => ItemLink::Panel {
+            id,
+            title: panel_title(title),
+        },
+        link => link,
+    }
+}
+
+impl From<TrackerItem> for TrackerItemView {
+    fn from(item: TrackerItem) -> Self {
+        TrackerItemView {
+            id: DecimalU64(item.id),
+            space: item.space,
+            title: whole_text(&item.title),
+            status: item.status,
+            detail: item.detail,
+            links: item.links.into_iter().map(safe_link).collect(),
+            owner: item.owner.map(Into::into),
+            written_ms: item.written_ms,
+            checked_ms: item.checked_ms,
+            status_ms: item.status_ms,
+            done_by: item.done_by,
+            postponed_until_ms: item.postponed_until_ms,
+            start: item.start.map(Into::into),
+        }
+    }
 }
 
 /// The session a webview action was offered from: the connection number and backend instance of
@@ -212,6 +332,17 @@ pub struct SpaceView {
     /// What the rail calls the space: the daemon's `name` for it.
     pub name: String,
     pub terminals: Vec<TerminalSummary>,
+    /// The space's subscribed sessions that are matched to no terminal.
+    pub sessions: Vec<SessionView>,
+}
+
+/// A subscribed agent session with no terminal, as the daemon names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    pub id: String,
+    pub agent: String,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,13 +361,18 @@ pub struct TerminalSummary {
     pub state: TerminalState,
     /// The program's own status report, `null` when it has made none. Always serialized.
     pub agent: Option<AgentView>,
-    /// The delivery of the event subscription typing into the terminal, `null` when none does.
+    /// The delivery of the event subscription of the terminal's agent, `null` when it has none.
     /// Always serialized.
     pub subscribed: Option<SubscriptionDelivery>,
+    /// The daemon's reason Describe can't reach the terminal's agent, `null` when it can or
+    /// there is no agent. Always serialized.
+    pub prompt_refusal: Option<String>,
+    /// The folder it runs in, as the daemon names it.
+    pub cwd: String,
 }
 
-/// A terminal program's self-reported status. The titles, `app` and `changed_ms` of the wire's
-/// `AgentInfo` are not carried. `msg` and `word` are program text, trimmed for display.
+/// A terminal program's self-reported status. The titles and `changed_ms` of the wire's `AgentInfo`
+/// are not carried. `msg` and `word` are program text, trimmed for display; `app` is never shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentView {
@@ -245,6 +381,7 @@ pub struct AgentView {
     pub kind: Option<AgentKind>,
     pub progress: Option<u8>,
     pub msg: Option<String>,
+    pub app: Option<String>,
     pub turn: DecimalU64,
 }
 
@@ -260,6 +397,10 @@ pub enum TerminalState {
 
 #[cfg(test)]
 mod tests {
+    use combine_protocol::{
+        PanelThread, ThreadAgent, ThreadDelivery, ThreadHold, ThreadMessage, ThreadOrigin,
+        ThreadPhase, ThreadRequest,
+    };
     use serde_json::{json, Value};
 
     use super::*;
@@ -442,6 +583,10 @@ mod tests {
             spaces_live,
             connection_number: DecimalU64(connection_number),
             backend,
+            tracker: Vec::new(),
+            tracker_unsent: false,
+            questions: Vec::new(),
+            questions_total: 0,
         }
     }
 
@@ -460,14 +605,172 @@ mod tests {
             state,
             agent,
             subscribed,
+            prompt_refusal: None,
+            cwd: "/Users/example/src/trellis".to_string(),
         }
+    }
+
+    fn sample_tracker() -> Vec<TrackerItemView> {
+        let terminal = || TermId("hc:t8".to_string());
+        let app = || "claude-code".to_string();
+        let item = |id, title: &str, status| TrackerItem {
+            id,
+            space: "/Users/example/src/trellis".to_string(),
+            title: title.to_string(),
+            status,
+            detail: None,
+            links: Vec::new(),
+            owner: Some(ItemOwner {
+                terminal: terminal(),
+                app: app(),
+                presence: OwnerPresence::Here,
+            }),
+            written_ms: 1_700_000_000_000,
+            checked_ms: 1_700_000_000_000,
+            status_ms: 1_700_000_000_000,
+            done_by: None,
+            postponed_until_ms: None,
+            start: None,
+        };
+        let start = PanelThread {
+            agent: Some(ThreadAgent {
+                terminal: terminal(),
+                app: app(),
+            }),
+            hold: Some(ThreadHold::Blocked),
+            other_app: None,
+            drafts: Vec::new(),
+            requests: vec![ThreadRequest {
+                id: 42,
+                origin: ThreadOrigin::User,
+                reached: false,
+                phase: ThreadPhase::Open,
+                progress: None,
+                messages: vec![ThreadMessage::User {
+                    text: "start item 41".to_string(),
+                    at_ms: 1_700_000_001_000,
+                    queued_ms: 1_700_000_001_000,
+                    delivery: ThreadDelivery::Queued,
+                }],
+                created_ms: 1_700_000_001_000,
+                updated_ms: 1_700_000_001_000,
+                anchor: None,
+            }],
+        };
+        [
+            TrackerItem {
+                detail: Some("It now stops after **3** tries.".to_string()),
+                links: vec![
+                    ItemLink::Url("https://github.com/acme/widgets/pull/12".to_string()),
+                    ItemLink::Panel {
+                        id: "plan".to_string(),
+                        title: Some("Retry plan".to_string()),
+                    },
+                    ItemLink::File("docs/retry.md".to_string()),
+                ],
+                checked_ms: 1_700_000_060_000,
+                ..item(
+                    MIDDLE,
+                    "Review the retry change before I merge",
+                    ItemStatus::WaitingOnOperator,
+                )
+            },
+            TrackerItem {
+                start: Some(start),
+                ..item(41, "Split the loader tests", ItemStatus::Todo)
+            },
+            TrackerItem {
+                owner: None,
+                done_by: Some(ItemDoneBy::User),
+                ..item(7, "Pick a name", ItemStatus::Done)
+            },
+            TrackerItem {
+                postponed_until_ms: Some(1_700_086_400_000),
+                ..item(9, "Renew the certificate", ItemStatus::WaitingOnOperator)
+            },
+        ]
+        .map(TrackerItemView::from)
+        .into()
+    }
+
+    fn sample_questions() -> Vec<QuestionView> {
+        let asked = |request, title: Option<&str>| Question {
+            space: "/Users/example/src/trellis".to_string(),
+            panel: "plan".to_string(),
+            request,
+            title: title.map(str::to_string),
+            text: "Retry three or five times?".to_string(),
+            asked_ms: 1_700_000_000_000,
+            agent: Some(ItemOwner {
+                terminal: TermId("hc:t8".to_string()),
+                app: "claude-code".to_string(),
+                presence: OwnerPresence::Here,
+            }),
+            closed: title.is_none(),
+        };
+        [asked(MIDDLE, Some("Plan")), asked(43, None)]
+            .map(QuestionView::from)
+            .into()
+    }
+
+    #[test]
+    fn a_questions_blank_title_is_none() {
+        for blank in ["", " \n", "\u{202E}\u{2066}"] {
+            let shown = QuestionView::from(Question {
+                space: "/a".to_string(),
+                panel: "plan".to_string(),
+                request: 1,
+                title: Some(blank.to_string()),
+                text: "Which?".to_string(),
+                asked_ms: 1,
+                agent: None,
+                closed: false,
+            });
+            assert_eq!(shown.title, None, "{blank:?}");
+            let link = |title: Option<&str>| ItemLink::Panel {
+                id: "plan".to_string(),
+                title: title.map(str::to_string),
+            };
+            assert_eq!(safe_link(link(Some(blank))), link(None), "{blank:?}");
+            let turned = format!("a{blank}\u{202E}b");
+            assert_eq!(safe_link(link(Some(&turned))), link(Some("a b")));
+        }
+    }
+
+    /// The daemon refuses these; a title that got here anyway still draws as one safe line.
+    #[test]
+    fn an_items_title_and_app_are_cleaned_and_not_cut() {
+        let long = "t".repeat(500);
+        let shown = TrackerItemView::from(TrackerItem {
+            id: 1,
+            space: "/a\u{202E}b".to_string(),
+            title: format!("{long}\n\u{202E}end"),
+            status: ItemStatus::Todo,
+            detail: Some("one\ntwo".to_string()),
+            links: Vec::new(),
+            owner: Some(ItemOwner {
+                terminal: TermId("hc:t8".to_string()),
+                app: " codex\u{200F}".to_string(),
+                presence: OwnerPresence::Gone,
+            }),
+            written_ms: 1,
+            checked_ms: 1,
+            status_ms: 1,
+            done_by: None,
+            postponed_until_ms: None,
+            start: None,
+        });
+        assert_eq!(shown.title, format!("{long} end"));
+        assert_eq!(shown.owner.expect("an owner").app, "codex");
+        assert_eq!(shown.detail.as_deref(), Some("one\ntwo"));
+        assert_eq!(shown.space, "/a\u{202E}b", "a key crosses as it is");
     }
 
     #[test]
     fn snapshot_matches_shared_fixture() {
         let this_mac = "0f8c2a6e-4b1d-4c5e-9a7b-3d2e1f0a9b8c";
         let mini = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
-        let snapshot = HostsSnapshot {
+        let mut snapshot = HostsSnapshot {
             revision: DecimalU64(u64::MAX),
             config: ConfigStatus {
                 path: "/Users/example/Library/Application Support/com.squashmerge.combine/hosts.json".to_string(),
@@ -488,10 +791,12 @@ mod tests {
                                 kind: Some(AgentKind::Permission),
                                 progress: Some(40),
                                 msg: Some("Allow Bash?".to_string()),
+                                app: Some("claude-code".to_string()),
                                 turn: DecimalU64(3),
                             }), Some(SubscriptionDelivery::Prompt)),
                             terminal("hc:t9", "prime-1", "prime-agent run", TerminalState::Running, None, None),
                         ],
+                        sessions: Vec::new(),
                     }],
                     true,
                     1,
@@ -512,6 +817,10 @@ mod tests {
                         key: SpaceKey { host_id: id(mini), path: "/Users/example/src/mimir".to_string() },
                         name: "mimir".to_string(),
                         terminals: Vec::new(),
+                        sessions: vec![
+                            SessionView { id: "s12".to_string(), agent: "OpenCode".to_string(), title: Some("Fix the build".to_string()) },
+                            SessionView { id: "s13".to_string(), agent: "OpenCode".to_string(), title: None },
+                        ],
                     }],
                     false,
                     0,
@@ -533,6 +842,10 @@ mod tests {
                 view("new", None, ConnectionState::Connecting, Vec::new(), false, 0, None),
             ],
         };
+        snapshot.hosts[0].tracker = sample_tracker();
+        snapshot.hosts[0].tracker_unsent = true;
+        snapshot.hosts[0].questions = sample_questions();
+        snapshot.hosts[0].questions_total = 101;
         let file = fixture("hosts-snapshot.json");
         assert_eq!(serde_json::to_value(&snapshot).expect("serialize"), file);
         let parsed: HostsSnapshot = serde_json::from_value(file).expect("deserialize");

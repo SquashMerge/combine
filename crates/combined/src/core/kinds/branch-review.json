@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "title": "Branch reviews",
+  "record": "combine/diff@1",
+  "view": {
+    "node": "list",
+    "item": {
+      "node": "diff",
+      "patch": "/patch",
+      "truncated": "/truncated",
+      "path": "/path",
+      "old_path": "/old_path",
+      "status": "/status",
+      "additions": "/additions",
+      "deletions": "/deletions",
+      "binary": "/binary",
+      "threads": "/threads"
+    },
+    "empty": { "node": "empty", "text": "No review comments on this branch's pull request." }
+  }
+}

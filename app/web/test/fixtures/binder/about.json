@@ -1,0 +1,102 @@
+{
+  "name": "about",
+  "description": "A markdown node's about names its text: null for a member that is left out, null or absent.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "markdown",
+        "value": "/body",
+        "about": {
+          "part": "description",
+          "url": "/url"
+        }
+      },
+      {
+        "node": "list",
+        "items": "/comments",
+        "item": {
+          "node": "markdown",
+          "value": "/body",
+          "about": {
+            "part": "comment",
+            "id": "/id",
+            "author": "/author",
+            "url": "/url"
+          }
+        }
+      }
+    ]
+  },
+  "records": [
+    {
+      "body": "Body",
+      "url": "https://tracker.test/12",
+      "comments": [
+        {
+          "id": "c1",
+          "author": "ann",
+          "url": "https://tracker.test/12#c1",
+          "body": "One"
+        },
+        {
+          "id": null,
+          "body": "Two"
+        }
+      ]
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "markdown",
+          "text": "Body",
+          "about": {
+            "part": "description",
+            "id": null,
+            "author": null,
+            "url": "https://tracker.test/12"
+          }
+        },
+        {
+          "node": "list",
+          "paging": "button",
+          "items": [
+            {
+              "at": "/0/comments/0",
+              "item": {
+                "node": "markdown",
+                "text": "One",
+                "about": {
+                  "part": "comment",
+                  "id": "c1",
+                  "author": "ann",
+                  "url": "https://tracker.test/12#c1"
+                }
+              }
+            },
+            {
+              "at": "/0/comments/1",
+              "item": {
+                "node": "markdown",
+                "text": "Two",
+                "about": {
+                  "part": "comment",
+                  "id": null,
+                  "author": null,
+                  "url": null
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

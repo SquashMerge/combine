@@ -35,6 +35,11 @@ purifier.addHook('beforeSanitizeAttributes', (node) => {
 
 purifier.addHook('uponSanitizeAttribute', (node, data) => {
   const name = data.attrName;
+  if (name === 'data-id') {
+    // A name in the diagram's source, which nothing loads or runs, so its value isn't looked at.
+    data.keepAttr = node.localName === 'g';
+    return;
+  }
   if (name.startsWith('on')) {
     data.keepAttr = false;
   } else if (URL_ATTRIBUTES.has(name)) {
@@ -49,7 +54,9 @@ purifier.addHook('uponSanitizeAttribute', (node, data) => {
 
 const SVG_CONFIG = {
   USE_PROFILES: { svg: true },
-  ADD_ATTR: ['role'],
+  // The ID of a diagram's node or group (`panels/diagramParts.ts`). Any text is safe in it, `a:b` too.
+  ADD_ATTR: ['role', 'data-id'],
+  ADD_URI_SAFE_ATTR: ['data-id'],
   FORBID_TAGS: ['foreignObject', 'style', 'script'],
   ALLOW_ARIA_ATTR: true,
 };

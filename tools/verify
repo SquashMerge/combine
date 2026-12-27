@@ -38,6 +38,11 @@ fi
 
 step() { printf '\n== %s\n' "$*"; }
 
+# Tests that can't run here add a line to this file, and this script ends with them.
+COMBINE_VERIFY_NOT_RUN=$(mktemp "${TMPDIR:-/tmp}/combine-not-run.XXXXXX")
+export COMBINE_VERIFY_NOT_RUN
+trap 'rm -f "$COMBINE_VERIFY_NOT_RUN"' EXIT
+
 rustc --version
 step "rust: format"
 cargo fmt --all --check
@@ -75,15 +80,15 @@ python3 -I -B tools/trellis-check/test_ci_check.py
 if command -v trellis >/dev/null 2>&1 &&
   { [ "${CI:-}" = true ] || [ "${COMBINE_VERIFY_COLD_TRELLIS:-}" = 1 ]; }; then
   # A cold daemon (a CI runner, or the factory verify's fresh checkout, which sets
-  # COMBINE_VERIFY_COLD_TRELLIS=1) can answer index_not_ready or deadline_exceeded at first;
-  # ci-check.sh retries exactly those, and fails at once on anything else.
+  # COMBINE_VERIFY_COLD_TRELLIS=1) can answer that it is still building at first;
+  # ci-check.sh retries exactly those answers, and fails at once on anything else.
   sh tools/trellis-check/ci-check.sh
 elif command -v trellis >/dev/null 2>&1; then
   # Only trellis's exit status passes or fails the step. The summary (counts, and the files in
   # no layer) is for the review AGENTS.md asks of new unknowns; it decides nothing.
   report="${TMPDIR:-/tmp}/combine-trellis-$$.json"
   status=0
-  trellis rules check --format json >"$report" || status=$?
+  python3 -I -B tools/trellis-check/rules_check.py >"$report" || status=$?
   if [ -s "$report" ]; then
     python3 -I -B tools/trellis-check/summary.py "$report" || :
   fi
@@ -105,6 +110,10 @@ python3 -I -B tools/ci-verify/test_ci_verify.py
 # failure would make every later observation a false green.
 step "tools: run-each.sh"
 python3 -I -B tools/run-each/test_run_each.py
+
+# The herdr-core run's cleanup when it is interrupted, with a stand-in hc and core (macOS only).
+step "tools: herdr-core keeper"
+python3 -I -B tools/herdr-core-keeper/test_keeper.py
 
 # The third-party notices tools: the generator, the artifact check and the license text. The real
 # artifact check runs in tools/release/build.
@@ -129,4 +138,12 @@ if [ -f app/web/package-lock.json ]; then
   npm run --prefix app/web check -- --maxWorkers=50%
 fi
 
-printf '\nverify: all checks passed\n'
+if [ -s "$COMBINE_VERIFY_NOT_RUN" ]; then
+  # tools/ci_verify.sh looks for these lines and then records no pass.
+  printf '\n****************************************************************\n'
+  sort -u "$COMBINE_VERIFY_NOT_RUN" | sed 's/^/verify: NOT RUN: /'
+  printf 'verify: what ran passed; run the rest where it can run before you merge\n'
+  printf '****************************************************************\n'
+else
+  printf '\nverify: all checks passed\n'
+fi

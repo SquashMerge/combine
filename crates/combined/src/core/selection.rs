@@ -532,20 +532,27 @@ impl SelectionStore {
         SelectionContext { state, last }
     }
 
-    /// Fold every tab in the authoritative tree, preferring a definite match over
-    /// an indeterminate member irrespective of layout order.
+    /// Fold the named layout tab of the authoritative tree, or every tab with none named,
+    /// preferring a definite match over an indeterminate member irrespective of layout order.
     pub(crate) fn detail_pin(
         &self,
         space: &SpaceId,
         key: &str,
-        root: &crate::model::SplitNode,
+        layout: &crate::model::SpaceLayout,
         panels: &PanelStore,
         compatible: impl Fn(&str) -> Option<bool>,
+        layout_tab: Option<&str>,
     ) -> Option<bool> {
         use crate::model::SplitNode;
         let state = self.spaces.get(space)?;
         let mut unknown = false;
-        let mut nodes = vec![root];
+        // A named tab that the layout doesn't have holds no detail panel.
+        let mut nodes: Vec<&SplitNode> = layout
+            .tabs
+            .iter()
+            .filter(|tab| layout_tab.is_none_or(|named| tab.id.as_str() == named))
+            .map(|tab| &tab.root)
+            .collect();
         while let Some(node) = nodes.pop() {
             match node {
                 SplitNode::Split(split) => nodes.extend([split.a.as_ref(), split.b.as_ref()]),

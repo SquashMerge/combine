@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import type { DetailActivation } from '../../src/ipc/port';
 import { parseDecimalU64 } from '../../src/model/ids';
-import type { DetailScope, DetailSource, SelectionMutation } from '../../src/model/panels';
+import { type DetailScope, type DetailSource, type SelectionMutation, parseDetailEvent } from '../../src/model/panels';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -43,6 +43,12 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it('hands a failed detail view the plugin whose sources need approval', () => {
+  expect(parseDetailEvent(events.detailModal.stateActive)).toMatchObject({
+    event: { views: [{ plugin: { sourceApproval: { name: 'gh', scope: { type: 'host' } } } }] },
+  });
 });
 
 it('adopts only after the ordinary selection receipt has reduced', async () => {

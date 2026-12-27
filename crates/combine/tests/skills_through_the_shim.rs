@@ -61,7 +61,7 @@ fn skills_are_listed_got_read_and_verified_through_the_shim() {
 
     let listed = shim.request_modern("skills/list", json!({}));
     let skills = listed["result"]["skills"].as_array().expect("skills");
-    let names = ["panels", "loaders", "space-events", "plugins"];
+    let names = ["panels", "loaders", "space-events", "plugins", "web-pages"];
     assert_eq!(skills.len(), names.len(), "{listed}");
 
     let mut all_uris = Vec::new();

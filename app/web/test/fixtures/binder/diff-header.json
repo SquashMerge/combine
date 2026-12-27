@@ -1,0 +1,67 @@
+{
+  "name": "diff-header",
+  "description": "The file header members are carried when present; absent and null are omitted, and only a true binary flag is kept.",
+  "view": {
+    "node": "list",
+    "item": {
+      "node": "diff",
+      "patch": "/patch",
+      "path": "/path",
+      "old_path": "/old_path",
+      "status": "/status",
+      "additions": "/additions",
+      "deletions": "/deletions",
+      "binary": "/binary"
+    }
+  },
+  "records": [
+    {
+      "patch": "Binary files differ",
+      "path": "assets/logo.png",
+      "old_path": "assets/old-logo.png",
+      "status": "Renamed",
+      "additions": 0,
+      "deletions": 12,
+      "binary": true
+    },
+    {
+      "patch": "",
+      "path": "src/null.ts",
+      "old_path": null,
+      "status": null,
+      "additions": null,
+      "deletions": null,
+      "binary": null
+    },
+    { "patch": "" },
+    { "patch": "", "path": "src/text.ts", "status": "<b>Odd</b>", "additions": 3, "binary": "true" }
+  ],
+  "inputs": { "now_ms": 0, "zone": 0 },
+  "expected": {
+    "tree": {
+      "node": "list",
+      "paging": "button",
+      "items": [
+        {
+          "at": "/0",
+          "item": {
+            "node": "diff",
+            "patch": "Binary files differ",
+            "path": "assets/logo.png",
+            "old_path": "assets/old-logo.png",
+            "status": "Renamed",
+            "additions": 0,
+            "deletions": 12,
+            "binary": true
+          }
+        },
+        { "at": "/1", "item": { "node": "diff", "patch": "", "path": "src/null.ts" } },
+        { "at": "/2", "item": { "node": "diff", "patch": "" } },
+        {
+          "at": "/3",
+          "item": { "node": "diff", "patch": "", "path": "src/text.ts", "status": "<b>Odd</b>", "additions": 3 }
+        }
+      ]
+    }
+  }
+}

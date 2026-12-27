@@ -119,7 +119,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     </div>
     </div>
     <div class="records-body" style="height: 56px;">
-    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
+    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" data-view-at="/0" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Beta &amp; Co.</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Open">
@@ -132,7 +132,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     </div>
     <div class="records-cell records-cell-time" role="gridcell" title="2026-12-01T11:59:30Z">just now</div>
     </div>
-    <div class="records-row" role="row" aria-rowindex="3" data-position="1" tabindex="-1" style="top: 28px;">
+    <div class="records-row" role="row" aria-rowindex="3" data-position="1" data-view-at="/1" tabindex="-1" style="top: 28px;">
     <div class="records-cell records-cell-text" role="gridcell">Alpha</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Done">
@@ -162,7 +162,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
       true,
       "3",
       "<div class="records-body" style="height: 56px;">
-    <div class="records-row" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
+    <div class="records-row" role="row" aria-rowindex="2" data-position="0" data-view-at="/1" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Alpha</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Done">
@@ -175,7 +175,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     </div>
     <div class="records-cell records-cell-time" role="gridcell" title="2026-12-01T11:58:00Z">2 min ago</div>
     </div>
-    <div class="records-row records-row-link" role="row" aria-rowindex="3" data-position="1" tabindex="-1" style="top: 28px;">
+    <div class="records-row records-row-link" role="row" aria-rowindex="3" data-position="1" data-view-at="/0" tabindex="-1" style="top: 28px;">
     <div class="records-cell records-cell-text" role="gridcell">Beta &amp; Co.</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Open">
@@ -200,7 +200,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
       false,
       "2",
       "<div class="records-body" style="height: 28px;">
-    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
+    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" data-view-at="/0" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Beta &amp; Co.</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Open">
@@ -230,7 +230,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
       false,
       "2",
       "<div class="records-body" style="height: 28px;">
-    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
+    <div class="records-row records-row-link" role="row" aria-rowindex="2" data-position="0" data-view-at="/1" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Beta updated</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Done">
@@ -493,6 +493,27 @@ it('uses the current column policy and hands focus off only when a control goes 
   funnel.focus();
   live.update(projected([score], [row(plain('2')), row(plain('3')), row(plain('1'))]));
   expect(document.activeElement).toBe(search);
+  live.dispose();
+});
+
+it('lets a header that is not sortable take focus but not the tab stop, fresh or after a policy change', async () => {
+  const projection = projected([NAME], [row(plain('First'))]);
+  let sortable = false;
+  const { root, live } = await mountPresented(projection, {
+    cell: () => undefined,
+    column: () => ({ filterable: false, ...(sortable ? { compare: () => 0 } : {}) }),
+  });
+  const header = within(root).getByRole('columnheader', { name: /Name/ });
+  // Unlike a fresh row (#410), a header is built as a tab stop, so the attribute is always there.
+  expect(header.getAttribute('tabindex')).toBe('-1');
+  header.focus();
+  expect(document.activeElement).toBe(header);
+  sortable = true;
+  live.update(projection);
+  expect(header.getAttribute('tabindex')).toBe('0');
+  sortable = false;
+  live.update(projection);
+  expect(header.getAttribute('tabindex')).toBe('-1');
   live.dispose();
 });
 

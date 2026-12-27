@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
 import type { HostId } from '../model/ids';
 import type { PanelTypeListing, SettingsListing, SpacePlugins } from '../model/panels';
-import { EVENTS_REFERENCE } from '../model/builtInPanels';
+import { builtInDescription, isBuiltInPanel } from '../model/builtInPanels';
 import { builtInGroups, neededParams, pickerGroups } from '../model/pluginPicker';
 import type { PanelPort } from '../ipc/port';
 import { PanelParamsForm } from './PanelParamsForm';
@@ -29,6 +29,8 @@ interface PanelPickerProps {
   waiting?: string | null;
   onPlaced: (panel: string) => void;
   onClose: () => void;
+  /** Offered where no plugin is installed; it replaces the picker with the Plugins screen. */
+  onOpenPlugins?: () => void;
 }
 
 type Step = { kind: 'list' } | { kind: 'form'; type: PanelTypeListing; settings: SettingsListing };
@@ -46,7 +48,7 @@ function failureText(error: unknown): string {
 
 /** Where a type of the dialog's plugins stands in the latest listing: its refusal, or null when it can be placed. */
 function refusalFor(listing: SpacePlugins | null, reference: string): string | null {
-  if (reference === EVENTS_REFERENCE) return null;
+  if (isBuiltInPanel(reference)) return null;
   for (const plugin of listing?.plugins ?? []) {
     if (plugin.types.some((type) => type.reference === reference)) {
       return plugin.availability === 'available' ? null : (plugin.message ?? 'The plugin is not available.');
@@ -70,6 +72,7 @@ export function PanelPicker({
   waiting = null,
   onPlaced,
   onClose,
+  onOpenPlugins,
 }: PanelPickerProps) {
   const titleId = useId();
   const dialog = useRef<HTMLDivElement>(null);
@@ -186,9 +189,12 @@ export function PanelPicker({
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       const options = [...root.querySelectorAll<HTMLElement>('[data-picker-option]')];
       const at = options.indexOf(document.activeElement as HTMLElement);
-      if (options.length === 0 || at < 0) return;
+      // The dialog itself has the focus after a press on its own text: start from the end.
+      if (options.length === 0 || (at < 0 && document.activeElement !== root)) return;
       event.preventDefault();
-      const next = (at + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length;
+      const down = event.key === 'ArrowDown';
+      const from = at < 0 && !down ? 0 : at;
+      const next = (from + (down ? 1 : options.length - 1)) % options.length;
       options[next]?.focus();
       return;
     }
@@ -201,6 +207,21 @@ export function PanelPicker({
     const next = at < 0 ? (event.shiftKey ? stops.length - 1 : 0) : (at + delta + stops.length) % stops.length;
     stops[next]?.focus();
   }
+
+  const cancelButton = (
+    <button
+      ref={cancel}
+      type="button"
+      aria-disabled={busy}
+      onKeyDown={onButtonKeyDown}
+      onClick={(event) => {
+        if (heldKeyClick(event)) return;
+        cancelPicker();
+      }}
+    >
+      Cancel
+    </button>
+  );
 
   return (
     <div
@@ -216,6 +237,7 @@ export function PanelPicker({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        tabIndex={-1}
       >
         <h2 id={titleId}>Add a panel</h2>
         {step.kind === 'form' ? (
@@ -228,6 +250,7 @@ export function PanelPicker({
             port={port}
             unavailable={refusalFor(listing, step.type.reference)}
             waiting={waiting}
+            cancel={cancelButton}
             onPlaced={placed}
             onBack={() => {
               backed.current = true;
@@ -239,7 +262,21 @@ export function PanelPicker({
           <>
             {loading && <p className="panel-picker-note">Reading the space's plugins and settings…</p>}
             {noPlugins && (
-              <p className="panel-picker-note">No plugins installed. Install one with combine plugin install.</p>
+              <p className="panel-picker-note">No plugins installed.</p>
+            )}
+            {noPlugins && onOpenPlugins !== undefined && (
+              <button
+                type="button"
+                className="panel-picker-plugins"
+                aria-disabled={busy}
+                onKeyDown={onButtonKeyDown}
+                onClick={(event) => {
+                  if (busy || heldKeyClick(event)) return;
+                  onOpenPlugins();
+                }}
+              >
+                Open Plugins
+              </button>
             )}
             {waiting !== null && <p className="panel-picker-note">{waiting}</p>}
             {placing !== null && <p className="panel-picker-note">Placing…</p>}
@@ -264,6 +301,7 @@ export function PanelPicker({
                   </p>
                 )}
                 {group.types.map((type) => {
+                  const description = builtInDescription(type.reference);
                   const blocked = waiting !== null && listing !== null && neededParams(type, listing.settings).length === 0;
                   const disabled = !group.enabled || loading || busy || blocked;
                   return (
@@ -281,6 +319,11 @@ export function PanelPicker({
                       }}
                     >
                       <span className="panel-picker-title">{type.title}</span>{' '}
+                      {description !== null && (
+                        <>
+                          <span className="panel-picker-description">{description}</span>{' '}
+                        </>
+                      )}
                       <span className="panel-picker-produces">{type.produces}</span>
                     </button>
                   );
@@ -289,20 +332,7 @@ export function PanelPicker({
             ))}
           </>
         )}
-        <div className="confirm-actions">
-          <button
-            ref={cancel}
-            type="button"
-            aria-disabled={busy}
-            onKeyDown={onButtonKeyDown}
-            onClick={(event) => {
-              if (heldKeyClick(event)) return;
-              cancelPicker();
-            }}
-          >
-            Cancel
-          </button>
-        </div>
+        {step.kind === 'list' && <div className="confirm-actions">{cancelButton}</div>}
       </div>
     </div>
   );

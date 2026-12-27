@@ -5,6 +5,7 @@ import {
   placeViewTooltip, VIEW_TOOLTIP_DELAY_MS, VIEW_TOOLTIP_ID,
 } from '../../../src/renderers/view/tooltip';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
+import { geometry as diffGeometry } from '../../support/viewGeometry';
 
 const HEIGHT = 112;
 const ROW = 28;
@@ -257,17 +258,21 @@ describe('AC1', () => {
   });
 
   it.each([
-    ['summary', '.combine-view__diff-summary'],
-    ['paging button', '.combine-view__diff-button:last-child'],
+    ['header button', '.combine-view__diff-header > button'],
+    ['more button', '.combine-view__diff-more'],
   ])('T1: a focused diff %s gets literal tooltip text and Escape restores its description', (_name, selector) => {
+    diffGeometry();
     const literal = '<b title="tip">https://example.test</b>';
     const filler = '😀'.repeat(999 - literal.length);
-    const patch = ['@@ -1,4 +1,4 @@', ' a', ' b', ' c', ' d', ...Array<string>(200).fill('literal')].join('\n');
-    const { container } = render(<>
+    const patch = ['@@ -0,0 +1,600 @@', ...Array<string>(600).fill('+literal')].join('\n');
+    render(<>
       <p id="note">Existing description</p>
-      {show({ node: 'diff', patch: '/patch', tooltip: '/tip' }, [{ patch, tip: literal + filler + 'cut' }])}
+      {show({ node: 'diff', patch: '/patch', path: '/path', tooltip: '/tip' },
+        [{ patch, path: 'src/large.ts', tip: literal + filler + 'cut' }])}
     </>);
     const host = q('.combine-view__diff-node');
+    // A large file starts folded.
+    fireEvent.click(q('.combine-view__diff-header > button'));
     const control = q(selector);
     control.setAttribute('aria-describedby', 'note');
     keyboardFocus(control);
@@ -280,8 +285,8 @@ describe('AC1', () => {
     expect(tip.textContent).toBe(`${literal}${filler}…`);
     expect([...tip.textContent!]).toHaveLength(1_000);
     expect(tip.childElementCount).toBe(0);
-    expect(container.querySelector('[tabindex]')).toBeNull();
-    expect(host.querySelectorAll('summary, button')).toHaveLength(3);
+    expect([...host.querySelectorAll('[tabindex="0"]')]).toEqual([screen.getByRole('region', { name: 'Patch: src/large.ts' })]);
+    expect(host.querySelectorAll('button')).toHaveLength(2);
 
     expect(fireEvent.keyDown(control, { key: 'Escape' })).toBe(true);
     expect(screen.queryByRole('tooltip')).toBeNull();
@@ -738,5 +743,137 @@ describe('placeViewTooltip', () => {
   });
   it('clamps top', () => {
     expect(placeViewTooltip({ left: 0, top: 5, bottom: 295 }, size, view).top).toBe(4);
+  });
+});
+
+describe('a newer draw of a list with the focus', () => {
+  const paths = ['a', 'b'];
+  const focused = new Map();
+  // Another View is there throughout, as the newer one is in a panel, which prepares it hidden.
+  const draw = (result: number) => (
+    <>
+      <View key={result} view={{ node: 'list', item: { node: 'text', value: '/t', tooltip: '/t' } }} nowMs={0} zone={0}
+        records={paths.map((t) => ({ t }))} sites={{ site: () => undefined, pending: () => null, keyAt: (at) => paths[Number(at.slice(1))]!, focused }} />
+      <View key="other" view={{ node: 'text', value: 'other' }} records={[]} nowMs={0} zone={0} />
+    </>
+  );
+  const second = () => document.querySelectorAll<HTMLElement>('.combine-view__list-item')[1]!;
+
+  it('keeps a tooltip dismissed with Escape away, until the focus moves', () => {
+    geometry();
+    const drawn = render(draw(1));
+    keyboardFocus(second());
+    expect(tooltip()?.textContent).toBe('b');
+    fireEvent.keyDown(second(), { key: 'Escape' });
+    for (const result of [2, 3]) {
+      drawn.rerender(draw(result));
+      expect(document.activeElement).toBe(second());
+      expect(tooltip()).toBeNull();
+    }
+    // Nor does the pointer already on the row bring it back.
+    vi.useFakeTimers();
+    hover(second());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()).toBeNull();
+    fireEvent.keyDown(second(), { key: 'ArrowUp' });
+    expect(tooltip()?.textContent).toBe('a');
+  });
+
+  it('keeps one that is shown, and shows none for a clicked row', () => {
+    geometry();
+    const drawn = render(draw(1));
+    keyboardFocus(second());
+    drawn.rerender(draw(2));
+    expect(tooltip()?.textContent).toBe('b');
+    fireEvent.mouseDown(second());
+    fireEvent.keyDown(document.body, { key: 'Shift' });
+    drawn.rerender(draw(3));
+    expect(document.activeElement).toBe(second());
+    expect(tooltip()).toBeNull();
+  });
+
+  it('keeps a dismissed one away from a pointer that rests on the text of the row, until it moves to another node', () => {
+    geometry();
+    const text = () => second().querySelector<HTMLElement>('.combine-view__text')!;
+    const over = (element: Element, clientX: number) => fireEvent.mouseOver(element, { clientX, clientY: 40 });
+    const drawn = render(draw(1));
+    over(text(), 10);
+    fireEvent.mouseMove(text(), { clientX: 14, clientY: 40 });
+    keyboardFocus(second());
+    fireEvent.keyDown(second(), { key: 'Escape' });
+    vi.useFakeTimers();
+    drawn.rerender(draw(2));
+    // WebKit says so for the new text, though the pointer hasn't moved.
+    over(text(), 14);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()).toBeNull();
+    const other = document.querySelector<HTMLElement>('.combine-view__list-item')!;
+    over(other, 20);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('a');
+  });
+
+  it('shows none for the row that stands in for one that is gone', () => {
+    geometry();
+    const drawn = render(draw(1));
+    keyboardFocus(second());
+    expect(tooltip()?.textContent).toBe('b');
+    paths.pop();
+    try {
+      drawn.rerender(draw(2));
+      expect(document.activeElement).toBe(document.querySelector('.combine-view__list-item'));
+      expect(tooltip()).toBeNull();
+    } finally {
+      paths.push('b');
+    }
+  });
+
+  const text = () => second().querySelector<HTMLElement>('.combine-view__text')!;
+  /** The pointer over `element`, where it rested or `by` pixels on. */
+  const over = (element: Element, by = 0) => fireEvent.mouseOver(element, { clientX: 10 + by, clientY: 40 });
+
+  it.each([
+    ['a click', () => fireEvent.mouseDown(text())],
+    ['Escape', () => fireEvent.keyDown(document.body, { key: 'Escape' })],
+  ])('keeps a tooltip dismissed with %s under the pointer away at every refresh', (_name, dismiss) => {
+    geometry();
+    const drawn = render(draw(1));
+    vi.useFakeTimers();
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
+    dismiss();
+    for (const result of [2, 3, 4]) {
+      drawn.rerender(draw(result));
+      over(text());
+      advance(VIEW_TOOLTIP_DELAY_MS);
+      expect(tooltip()).toBeNull();
+    }
+    // A step on the same node, then another node and back.
+    over(text(), 1);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()).toBeNull();
+    over(document.querySelector('.combine-view__text')!, 2);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('a');
+    over(text(), 1);
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
+  });
+
+  it('ends the dismissal under a resting pointer when the focus moves', () => {
+    geometry();
+    const drawn = render(draw(1));
+    vi.useFakeTimers();
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    drawn.rerender(draw(2));
+    keyboardFocus(document.querySelector<HTMLElement>('.combine-view__list-item')!);
+    expect(tooltip()?.textContent).toBe('a');
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    over(text());
+    advance(VIEW_TOOLTIP_DELAY_MS);
+    expect(tooltip()?.textContent).toBe('b');
   });
 });

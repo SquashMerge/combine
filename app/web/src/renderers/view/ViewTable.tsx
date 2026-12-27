@@ -1,8 +1,10 @@
-import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { selectionReveal, type PendingReveal } from '../../model/panelView';
+import type { SiteAccess } from '../../model/panelView';
 import type { Column, TableRow } from '../../model/records';
-import type { TableDraw, TableToolbarSlot, ViewTableMemoryAccess } from '../../model/tableSession';
+import type { TableDraw, TableToolbarSlot } from '../../model/tableSession';
 import type { RecordsTableFactory } from '../lazy';
 import { resolvePointer } from './binder';
 import type { BoundNode, BoundOn } from './binder';
@@ -13,20 +15,11 @@ import { refreshViewTooltip, useViewTooltipOn } from './tooltip';
 import {
   dispatchViewEvent, offersRowDetail, registerViewRows, updateViewVisibility, viewElementIsLive, ViewInteractionContext, ViewVisibilityContext,
 } from './viewEvents';
+import { ViewSitesContext } from './viewSites';
+import type { ViewSites } from './viewSites';
 import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
-
-/** What the panel drawing a View keeps for its tables across its draws. */
-export interface ViewTables {
-  /** Where the table at this node path keeps its sort, free-text box and view state. */
-  memory(path: string): ViewTableMemoryAccess | undefined;
-  /** The panel's status slot, for the table that draws the panel's records. */
-  status?: TableToolbarSlot;
-}
-
-/** The View's tables, and the node path of the table that draws the panel's records, if any. */
-export const ViewTablesContext = createContext<{ tables: ViewTables; records: string | null } | undefined>(undefined);
 
 type Presentation = Parameters<RecordsTableFactory>[2]['presentation'];
 type SortKey =
@@ -155,6 +148,20 @@ function enclosingDisclosures(host: HTMLElement): HTMLDetailsElement[] {
   return disclosures;
 }
 
+/**
+ * Where a table keeps how it was left. Inside a row of the list that draws the panel's records that
+ * is by the row's key, where it has one, so rows added above don't hand it to another row.
+ */
+function sitePath(path: string, { root, sites }: { root: string | null; sites: ViewSites }): string {
+  const rows = `${root}/items/`;
+  if (root === null || !path.startsWith(rows)) return path;
+  const end = path.indexOf('/', rows.length);
+  if (end === -1) return path;
+  const key = sites.keyAt(`/${path.slice(rows.length, end)}`);
+  // Quoted, so a key is never taken for a position.
+  return key === null ? path : `${rows}${JSON.stringify(key)}${path.slice(end)}`;
+}
+
 export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   node: TableNode;
   /** The table's node path in the View, which names what the panel keeps for it. */
@@ -164,12 +171,19 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   pageEnd?: ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
-  const tables = useContext(ViewTablesContext);
+  const context = useContext(ViewSitesContext);
   // Read once, when the table is drawn: it keeps the memory and slot it was drawn with.
-  const kept = useRef<{ memory?: ViewTableMemoryAccess; status?: TableToolbarSlot }>({});
-  const memory = tables?.tables.memory(path);
-  const status = tables?.records === path ? tables.tables.status : undefined;
+  const kept = useRef<{ memory?: SiteAccess; status?: TableToolbarSlot }>({});
+  // Another record can take this row in place, as a snapshot's next page does: its table is another one.
+  const memoryPath = context === undefined ? path : sitePath(path, context);
+  const memory = context?.sites.site(memoryPath);
+  const status = context?.root === path ? context.sites.status : undefined;
   kept.current = { ...(memory === undefined ? {} : { memory }), ...(status === undefined ? {} : { status }) };
+  const contextRef = useRef(context);
+  contextRef.current = context;
+  const drawnTable = useRef<ReturnType<RecordsTableFactory>['live'] | null>(null);
+  /** The sites object the drawn table last took its state from. */
+  const seeded = useRef(context?.sites);
   const visibility = useContext(ViewVisibilityContext);
   const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -181,6 +195,14 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   );
   const pending = useRef(snapshot);
   const sync = useRef<((repaint: boolean) => void) | null>(null);
+
+  // A replaced sites object brings stored state that arrived late. The table takes it before any
+  // other effect lays it out, or it would write what it shows over it.
+  useLayoutEffect(() => {
+    if (seeded.current === context?.sites) return;
+    seeded.current = context?.sites;
+    drawnTable.current?.reseed();
+  });
 
   useLayoutEffect(() => {
     pending.current = snapshot;
@@ -198,6 +220,9 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
     let committed: typeof snapshot | null = null;
     let invalidations: PendingInvalidations | undefined;
     let waitingForLayout = false;
+    let siteAccess: SiteAccess | undefined;
+    // A new selection, to reveal once a page brings its row. A newer draw forgets it.
+    let owed: PendingReveal = { wanted: false, fresh: false };
     let disposed = false;
     let visibilityObserver: MutationObserver | null = null;
     const hasGeometry = () => disclosures.every((details) => details.open)
@@ -244,6 +269,8 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       visibleRows.delete(id);
     }
     function bindRow(id: string, element: HTMLElement, shownAt: readonly number[]) {
+      // As on a list's rows: which record this is, for what is told of it outside the View.
+      element.dataset.viewAt = id;
       if (committed === null || visibility === undefined) return;
       const row = committed.projection.rows.get(id);
       if (row === undefined) return;
@@ -318,6 +345,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         textColumn: (shown) => shown.find(({ id }) => displayed?.textColumns.has(id))?.id,
         matchesSelection: ({ rowId }) => committed !== null &&
           matchesViewSelection(committed.records, committed.interaction?.selection, rowId),
+        selectionShown: () => { owed = { wanted: false, fresh: false }; },
         typeAhead,
         rowPainted: bindRow,
         rowRetired: retireRow,
@@ -362,27 +390,47 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       const reveal = hooked && (waitingForLayout || before?.pointer !== selection?.pointer
         || !sameSelectionValue(before?.held, selection?.held)
         || (selection?.held !== undefined && dataReplaced && !sameSelectionValue(previous?.records, snapshot.records)));
+      // Read before the table is touched: laying it out can bring it back.
+      const returning = siteAccess?.returning() === true;
+      const returned = siteAccess?.returned() === true;
+      const appeared = !sameSelectionValue(before?.held, selection?.held);
+      const resent = selection?.resent === true;
+      const chosen = appeared && !resent && before !== undefined && selection?.held !== undefined;
+      const { quiet, ...rule } = selectionReveal(owed, {
+        returning, returned, appeared, chosen, resent, shownAgain: waitingForLayout,
+      });
+      owed = rule;
       waitingForLayout = false;
       if (dataReplaced) typeAhead.reset();
       committed = snapshot;
       if (table === null) {
         displayed = next;
         const { columns, rows, keys, nowMs } = next.draw;
-        table = factory(columns, rows, { keys, nowMs, presentation, onOpen: () => {}, ...kept.current });
+        siteAccess = kept.current.memory;
+        table = factory(columns, rows, {
+          keys, nowMs, presentation, onOpen: () => {}, ...kept.current,
+          rowKey: (rowId) => {
+            const current = contextRef.current;
+            return current?.root === path ? current.sites.keyAt(rowId) : null;
+          },
+        });
         host.append(table.root);
-        // In the commit that draws it, before the frame is painted: where the last draw was scrolled.
-        table.live.restoreScroll();
+        drawnTable.current = table.live;
+        seeded.current = contextRef.current?.sites;
+        // In the commit that draws it, before the frame is painted: where the last draw was read.
+        table.live.settle();
         setScroller(table.live.scroller);
         table.live.setView();
       } else if (invalidations !== undefined || displayed?.key !== next.key) {
         const retired = invalidations;
         invalidations = undefined;
         displayed = next;
-        table.live.update(next.draw, retired);
-        if (reveal) table.live.syncSelection();
+        table.live.update(next.draw, retired, quiet);
+        if ((reveal || owed.wanted) && table.live.syncSelection(true, quiet, owed.fresh)) owed = { wanted: false, fresh: false };
       } else {
-        if (repaint) table.live.setView();
-        if (hooked && (reveal || (!repaint && snapshot !== previous))) table.live.syncSelection(reveal);
+        if (repaint) table.live.setView(undefined, quiet);
+        if (hooked && (reveal || owed.wanted || (!repaint && snapshot !== previous))
+          && table.live.syncSelection(reveal || owed.wanted, quiet, owed.fresh)) owed = { wanted: false, fresh: false };
       }
       retireDropped(false);
       refreshViewTooltip(host);
@@ -420,10 +468,11 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       table?.live.dispose();
       table?.root.remove();
       table = null;
+      drawnTable.current = null;
       setScroller(null);
       retireDropped(true);
     };
-  }, [factory, hooked, path]);
+  }, [factory, hooked, path, memoryPath]);
 
   return (
     <div className="combine-view__table" data-testid="view-table" data-view-rows="" ref={hostRef}>

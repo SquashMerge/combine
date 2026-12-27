@@ -481,6 +481,7 @@ fn the_cli_record_types_are_the_daemons() {
         "combine/issue_detail@1",
         "combine/pull_request_detail@1",
         "combine/diff@1",
+        "combine/object@1",
     ] {
         alike(name, &bytes(&with("record", json!(name)))).expect("a registry kind");
     }

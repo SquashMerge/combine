@@ -74,9 +74,20 @@ describe('ConfirmEndTerminal', () => {
     fireEvent.keyDown(escape.cancel, { key: 'Escape' });
     expect(escape.onCancel).toHaveBeenCalledTimes(1);
     document.body.innerHTML = '';
-    const backdrop = mount();
-    fireEvent.click(document.querySelector('.confirm-backdrop') as Element);
-    expect(backdrop.onCancel).toHaveBeenCalledTimes(1);
+    const { onCancel } = mount();
+    const backdrop = document.querySelector('.confirm-backdrop') as Element;
+    const press = (from: Element, to: Element) => {
+      fireEvent.mouseDown(from);
+      fireEvent.mouseUp(to);
+      fireEvent.click(backdrop);
+    };
+    // One that begins or ends in the question isn't on the backdrop.
+    const question = document.querySelector('.confirm-close') as Element;
+    press(question, backdrop);
+    press(backdrop, question);
+    expect(onCancel).not.toHaveBeenCalled();
+    press(backdrop, backdrop);
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
   it('Tab moves between the two buttons', () => {

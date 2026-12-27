@@ -2,6 +2,7 @@
 //! A [`HostTrust`] a test sets by hand: the installs, their approved copies and the approvals.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
@@ -11,13 +12,17 @@ use crate::model::{
     parse_plugin_manifest_with_events, plugin_hash, ApprovedPlugin, ManifestApproval, Origin,
     PluginInstall, Scope, TrustFile, ValueApproval,
 };
-use crate::ports::{HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError};
+use crate::ports::{
+    HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError,
+};
 
 struct State {
     snapshot: HostTrustSnapshot,
     recorded: Vec<ManifestApproval>,
     recorded_values: Vec<ValueApproval>,
     fail_records: bool,
+    writes: usize,
+    staged: Vec<LoadedPlugin>,
     hooks: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -41,6 +46,8 @@ impl FixedHostTrust {
                 recorded: Vec::new(),
                 recorded_values: Vec::new(),
                 fail_records: false,
+                writes: 0,
+                staged: Vec::new(),
                 hooks: Vec::new(),
             }),
         }
@@ -72,56 +79,21 @@ impl FixedHostTrust {
         });
     }
 
+    /// Puts `files` in a folder no install names, for [`HostTrust::read_copy`] to find by their
+    /// plugin hash, which it returns.
+    pub fn stage(&self, scope: Scope, files: &[(&str, &str)]) -> String {
+        let loaded = loaded(scope, files);
+        let hash = loaded.install.hash.clone();
+        self.state().staged.push(loaded);
+        hash
+    }
+
     /// Installs a plugin from `files` (path and text), checking the manifest but not its kind
     /// files or loaders. Returns the plugin hash.
     pub fn install(&self, scope: Scope, files: &[(&str, &str)]) -> String {
-        let refs: Vec<(&str, &[u8])> = files
-            .iter()
-            .map(|(path, text)| (*path, text.as_bytes()))
-            .collect();
-        let hash = plugin_hash(&refs);
-        let manifest_text = files
-            .iter()
-            .find(|(path, _)| *path == "plugin.json")
-            .map(|(_, text)| *text)
-            .unwrap_or_default();
-        let manifest =
-            parse_plugin_manifest_with_events(manifest_text.as_bytes(), check_event_schema)
-                .unwrap_or_else(|error| panic!("the test plugin.json is refused: {error}"));
-        let loaders = manifest
-            .panels
-            .values()
-            .filter_map(|panel| {
-                files
-                    .iter()
-                    .find(|(path, _)| *path == panel.loader)
-                    .map(|(path, text)| ((*path).to_string(), Arc::<str>::from(*text)))
-            })
-            .collect();
-        let kinds = manifest
-            .kinds
-            .iter()
-            .filter_map(|name| {
-                let path = format!("kinds/{name}.json");
-                files
-                    .iter()
-                    .find(|(file, _)| *file == path)
-                    .map(|(_, text)| (name.clone(), Arc::<[u8]>::from(text.as_bytes())))
-            })
-            .collect();
-        let install = PluginInstall {
-            scope,
-            name: manifest.name.clone(),
-            release: manifest.release,
-            hash: hash.clone(),
-            at_ms: 0,
-        };
-        let approved = Arc::new(ApprovedPlugin {
-            manifest,
-            hash: hash.clone(),
-            loaders,
-            kinds,
-        });
+        let loaded = loaded(scope, files);
+        let install = loaded.install.clone();
+        let hash = install.hash.clone();
         let (file, mut plugins) = {
             let state = self.state();
             (
@@ -135,10 +107,7 @@ impl FixedHostTrust {
         plugins.retain(|plugin| {
             plugin.install.scope != install.scope || plugin.install.name != install.name
         });
-        plugins.push(LoadedPlugin {
-            install,
-            approved: Ok(approved),
-        });
+        plugins.push(loaded);
         self.set(file, plugins);
         hash
     }
@@ -184,6 +153,11 @@ impl FixedHostTrust {
         self.state().recorded.clone()
     }
 
+    /// How many times approvals were written, however many each write held.
+    pub fn writes(&self) -> usize {
+        self.state().writes
+    }
+
     /// The value approvals written through [`HostTrust::record_value`], in order.
     pub fn recorded_values(&self) -> Vec<ValueApproval> {
         self.state().recorded_values.clone()
@@ -192,6 +166,60 @@ impl FixedHostTrust {
     /// While set, [`HostTrust::record`] and [`HostTrust::record_value`] fail.
     pub fn fail_records(&self, fail: bool) {
         self.state().fail_records = fail;
+    }
+}
+
+/// The plugin `files` make, loaded for `scope`.
+fn loaded(scope: Scope, files: &[(&str, &str)]) -> LoadedPlugin {
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_bytes()))
+        .collect();
+    let hash = plugin_hash(&refs);
+    let manifest_text = files
+        .iter()
+        .find(|(path, _)| *path == "plugin.json")
+        .map(|(_, text)| *text)
+        .unwrap_or_default();
+    let manifest = parse_plugin_manifest_with_events(manifest_text.as_bytes(), check_event_schema)
+        .unwrap_or_else(|error| panic!("the test plugin.json is refused: {error}"));
+    let loaders = manifest
+        .panels
+        .values()
+        .filter_map(|panel| {
+            files
+                .iter()
+                .find(|(path, _)| *path == panel.loader)
+                .map(|(path, text)| ((*path).to_string(), Arc::<str>::from(*text)))
+        })
+        .collect();
+    let kinds = manifest
+        .kinds
+        .iter()
+        .filter_map(|name| {
+            let path = format!("kinds/{name}.json");
+            files
+                .iter()
+                .find(|(file, _)| *file == path)
+                .map(|(_, text)| (name.clone(), Arc::<[u8]>::from(text.as_bytes())))
+        })
+        .collect();
+    let install = PluginInstall {
+        scope,
+        name: manifest.name.clone(),
+        release: manifest.release,
+        hash: hash.clone(),
+        at_ms: 0,
+    };
+    let approved = Arc::new(ApprovedPlugin {
+        manifest,
+        hash,
+        loaders,
+        kinds,
+    });
+    LoadedPlugin {
+        install,
+        approved: Ok(approved),
     }
 }
 
@@ -204,14 +232,17 @@ impl HostTrust for FixedHostTrust {
         self.state().hooks.push(Arc::from(wake));
     }
 
-    fn record(&self, approval: ManifestApproval) -> Result<(), TrustWriteError> {
+    fn record_all(&self, approvals: Vec<ManifestApproval>) -> Result<(), TrustWriteError> {
         if self.state().fail_records {
             return Err(TrustWriteError::Io("a scripted failure".to_string()));
         }
         self.update(|state| {
-            state.recorded.push(approval.clone());
+            state.writes += 1;
+            for approval in approvals {
+                state.recorded.push(approval.clone());
+                state.snapshot.file = Arc::new(state.snapshot.file.with_approval(approval));
+            }
             state.snapshot.state = TrustState::Loaded;
-            state.snapshot.file = Arc::new(state.snapshot.file.with_approval(approval));
         });
         Ok(())
     }
@@ -226,5 +257,38 @@ impl HostTrust for FixedHostTrust {
             state.snapshot.file = Arc::new(state.snapshot.file.with_value(approval));
         });
         Ok(())
+    }
+
+    fn read_copy(&self, _: &Path, install: &PluginInstall) -> Option<LoadedPlugin> {
+        let state = self.state();
+        let same = |copy: &&LoadedPlugin| copy.install == *install;
+        state.staged.iter().find(same).cloned()
+    }
+
+    fn forget_value(&self, approval: &ValueApproval) -> Result<(), TrustWriteError> {
+        if self.state().fail_records {
+            return Err(TrustWriteError::Io("a scripted failure".to_string()));
+        }
+        self.update(|state| {
+            let (space, key) = (&approval.space, &approval.key);
+            let file = &state.snapshot.file;
+            state.snapshot.file = Arc::new(file.without_value(space, key, &approval.value));
+        });
+        Ok(())
+    }
+
+    fn write_page(&self, write: PageWrite) -> Result<(), TrustWriteError> {
+        if self.state().fail_records {
+            return Err(TrustWriteError::Io("a scripted failure".to_string()));
+        }
+        let mut result = Ok(());
+        self.update(|state| match write.apply(&state.snapshot.file) {
+            Some(file) => {
+                state.snapshot.state = TrustState::Loaded;
+                state.snapshot.file = Arc::new(file);
+            }
+            None => result = Err(TrustWriteError::Changed),
+        });
+        result
     }
 }

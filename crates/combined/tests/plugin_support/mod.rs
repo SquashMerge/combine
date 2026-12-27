@@ -11,10 +11,11 @@ use combine_protocol::{
     GetExecutionManifest, GetKind, GetPanelResult, Kind, Layout, PanelResult, PanelSummary, Panels,
     RequestId, TermId,
 };
-use combined::core::{SchedulerLimits, SchedulerSettings};
+use combined::core::{PanelTiming, SchedulerLimits, SchedulerSettings};
 use combined::model::{Scope, SpaceId, ACTIVE_TERMINAL_TAB};
+use combined::ports::{LocalChanges, PluginHost};
 use combined::rpc::ServeOptions;
-use combined::testing::{FixedHostTrust, HeldLoaderEngine, WireClient};
+use combined::testing::{FakeConfig, FixedHostTrust, HeldLoaderEngine, WireClient, TEST_TIMING};
 use serde_json::{json, Value};
 
 use crate::mcp_era::Era;
@@ -170,6 +171,35 @@ impl World {
         World::serving(wire_options())
     }
 
+    /// A world whose local changes panels read `git`.
+    pub fn reading(git: Arc<dyn LocalChanges>) -> World {
+        World::build_with(wire_options(), None, |config| {
+            PanelRig::with_config(PanelServerConfig {
+                local_changes: Some(git),
+                ..config
+            })
+        })
+    }
+
+    /// A world whose plugins `host` manages.
+    pub fn managed_by(host: Arc<dyn PluginHost>) -> World {
+        World::build_with(wire_options(), None, |config| {
+            PanelRig::with_config(PanelServerConfig {
+                plugin_host: Some(host),
+                ..config
+            })
+        })
+    }
+
+    /// A world whose terminals' agents have a status.
+    pub fn with_agents() -> World {
+        World::build_with(wire_options(), None, |config| {
+            let mut backend = FakeConfig::default();
+            backend.capabilities.agent_state = true;
+            PanelRig::with_config_and_backend(config, backend)
+        })
+    }
+
     /// A world whose server flushes at most every `flush_interval`.
     pub fn flushing(flush_interval: Duration) -> World {
         World::serving(ServeOptions {
@@ -191,9 +221,23 @@ impl World {
     /// A world whose file store is a [`StallingStore`] over the rig's memory store, so a read of
     /// the space's settings or lockfile can be held.
     pub fn stalling() -> (World, Arc<StallingStore>) {
+        World::stalling_as(wire_options(), TEST_TIMING)
+    }
+
+    /// [`World::stalling`] with nothing periodic to wake an idle server for half a minute:
+    /// housekeeping is far off and the panel store keeps production's timing.
+    pub fn stalling_quiet() -> (World, Arc<StallingStore>) {
+        let options = ServeOptions {
+            housekeeping: Duration::from_secs(60),
+            ..wire_options()
+        };
+        World::stalling_as(options, PanelTiming::default())
+    }
+
+    fn stalling_as(options: ServeOptions, timing: PanelTiming) -> (World, Arc<StallingStore>) {
         let mut stalling = None;
-        let world = World::build_with(wire_options(), None, |config| {
-            let (rig, store) = PanelRig::stalling_with(config);
+        let world = World::build_with(options, None, |config| {
+            let (rig, store) = PanelRig::stalling_with(PanelServerConfig { timing, ..config });
             stalling = Some(store);
             rig
         });
@@ -495,7 +539,7 @@ pub fn layout_names(layout: &Layout) -> Vec<String> {
     }
     let mut found = Vec::new();
     walk(
-        &serde_json::to_value(&layout.layout.root).unwrap(),
+        &serde_json::to_value(&layout.layout.tabs[0].root).unwrap(),
         &mut found,
     );
     found

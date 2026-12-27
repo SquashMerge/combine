@@ -51,6 +51,7 @@ fn panel_status_shows_a_clients_render_failed(era: Era) {
         request: RequestId(900),
         space: rig.space.0.clone(),
         panel: "a/b".to_string(),
+        from: None,
     }));
     match client.recv() {
         DaemonMessage::Error(error) => {

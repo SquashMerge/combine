@@ -686,7 +686,7 @@ fn the_index_lists_the_built_ins_and_each_plugins_kinds_in_name_order() {
     let list = setter("selected_issue", r#"{"type":"object"}"#);
     let index = indexed(&[acme('a', &list)]);
     let built_ins = index.built_ins();
-    assert_eq!(built_ins.len(), 6);
+    assert_eq!(built_ins.len(), 7);
     assert!(built_ins
         .iter()
         .all(|kind| kind.id().plugin() == "combine" && kind.major() == 1));
@@ -705,8 +705,8 @@ fn list_kinds_lists_the_built_ins_first_then_plugin_kinds_by_reference() {
     let index = indexed(&plugins);
     let listed = list_kinds(SPACE, &plugins, &LockInput::Missing, &index);
     let names = references(&listed);
-    assert_eq!(listed.len(), 10);
-    let (built_ins, plugin_kinds) = names.split_at(6);
+    assert_eq!(listed.len(), 11);
+    let (built_ins, plugin_kinds) = names.split_at(7);
     assert!(built_ins.iter().all(|name| name.starts_with("combine@1/")));
     let mut sorted = built_ins.to_vec();
     sorted.sort();
@@ -715,11 +715,11 @@ fn list_kinds_lists_the_built_ins_first_then_plugin_kinds_by_reference() {
         plugin_kinds,
         ["acme@1/detail", "acme@1/list", "acme@1/prs", "jira@2/seed"]
     );
-    assert!(listed[..6].iter().all(|entry| entry.availability.is_none()));
-    assert!(listed[6..]
+    assert!(listed[..7].iter().all(|entry| entry.availability.is_none()));
+    assert!(listed[7..]
         .iter()
         .all(|entry| entry.availability == Some(ListedAvailability::Available)));
-    assert_eq!(listed[7].kind.id().to_string(), "acme/list");
+    assert_eq!(listed[8].kind.id().to_string(), "acme/list");
 }
 
 #[test]
@@ -729,8 +729,8 @@ fn a_project_install_hides_the_host_install_at_the_same_major() {
     let plugins = [host, project];
     let index = indexed(&plugins);
     let here = list_kinds(SPACE, &plugins, &LockInput::Missing, &index);
-    assert_eq!(&references(&here)[6..], ["acme@1/list"]);
-    assert_eq!(here[6].kind.title(), "Project list");
+    assert_eq!(&references(&here)[7..], ["acme@1/list"]);
+    assert_eq!(here[7].kind.title(), "Project list");
     let chosen = space_kind(
         &reference("acme@1/list"),
         SPACE,
@@ -739,19 +739,19 @@ fn a_project_install_hides_the_host_install_at_the_same_major() {
         &index,
     )
     .unwrap();
-    assert!(Arc::ptr_eq(&chosen, &here[6].kind));
+    assert!(Arc::ptr_eq(&chosen, &here[7].kind));
     let elsewhere = list_kinds("/work/other", &plugins, &LockInput::Missing, &index);
     assert_eq!(
-        &references(&elsewhere)[6..],
+        &references(&elsewhere)[7..],
         ["acme@1/detail", "acme@1/list", "acme@1/prs"]
     );
-    assert_eq!(elsewhere[7].kind.title(), "Sets selected_issue");
+    assert_eq!(elsewhere[8].kind.title(), "Sets selected_issue");
 
     let other_major = [acme('a', &list), project_acme('e', false)];
     let index = indexed(&other_major);
     let both = list_kinds(SPACE, &other_major, &LockInput::Missing, &index);
     assert_eq!(
-        &references(&both)[6..],
+        &references(&both)[7..],
         ["acme@1/detail", "acme@1/list", "acme@1/prs", "acme@2/list"]
     );
 }
@@ -764,8 +764,8 @@ fn a_lockfile_mismatch_lists_its_kinds_and_space_kind_refuses_them() {
     let lock = pin_to_another_release();
     let lock = LockInput::Loaded(&lock);
     let listed = list_kinds(SPACE, &plugins, &lock, &index);
-    assert_eq!(listed.len(), 9);
-    assert!(listed[6..]
+    assert_eq!(listed.len(), 10);
+    assert!(listed[7..]
         .iter()
         .all(|entry| entry.availability == Some(ListedAvailability::LockfileMismatch)));
     let refusal =
@@ -789,8 +789,8 @@ fn an_unusable_lockfile_lists_plugin_kinds_and_space_kind_refuses_all_but_built_
     let index = indexed(&plugins);
     let lock = LockInput::Unusable("it isn't JSON");
     let listed = list_kinds(SPACE, &plugins, &lock, &index);
-    assert_eq!(listed.len(), 9);
-    assert!(listed[6..]
+    assert_eq!(listed.len(), 10);
+    assert!(listed[7..]
         .iter()
         .all(|entry| entry.availability == Some(ListedAvailability::LockfileUnusable)));
     assert_eq!(
@@ -819,7 +819,7 @@ fn an_unusable_install_lists_no_kinds_and_space_kind_gives_its_reason() {
     let plugins = [broken];
     let index = indexed(&plugins);
     let listed = list_kinds(SPACE, &plugins, &LockInput::Missing, &index);
-    assert_eq!(listed.len(), 6);
+    assert_eq!(listed.len(), 7);
     assert!(listed.iter().all(|entry| entry.availability.is_none()));
     assert_eq!(
         space_kind(

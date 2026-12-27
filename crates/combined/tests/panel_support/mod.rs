@@ -54,6 +54,16 @@ struct Hook {
 /// Writes a file as someone outside the daemon would.
 type OutsideWrite = Box<dyn Fn(&SpaceId, &str, Vec<u8>) + Send + Sync>;
 
+/// Whether `pattern`, in which one `*` stands for any text, names `path`.
+fn names(pattern: &str, path: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((before, after)) => path
+            .strip_prefix(before)
+            .is_some_and(|rest| rest.ends_with(after)),
+        None => pattern == path,
+    }
+}
+
 /// A file store with a one-shot hook: on the next read of a path it writes outside, as someone
 /// else would, either just before or just after the read. It wraps a [`MemoryFileStore`]
 /// ([`RacingStore::new`]) or the real [`FsFileStore`] ([`RacingStore::on_disk`]).
@@ -87,7 +97,7 @@ impl RacingStore {
     }
 
     /// The next read of `path` in `space` writes `bytes` outside, `when` told. The hook then
-    /// goes.
+    /// goes. One `*` in `path` stands for any name, such as the ID the daemon gives a panel.
     pub fn arm(&self, space: &SpaceId, path: &str, when: Race, bytes: Vec<u8>) {
         *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(Hook {
             space: space.clone(),
@@ -109,7 +119,7 @@ impl RacingStore {
         let mut hook = self.hook.lock().unwrap_or_else(PoisonError::into_inner);
         if hook
             .as_ref()
-            .is_some_and(|hook| &hook.space == space && hook.path == path)
+            .is_some_and(|hook| &hook.space == space && names(&hook.path, path))
         {
             hook.take()
         } else {
@@ -183,6 +193,10 @@ impl FileStore for RacingStore {
         self.inner.watch(space).await
     }
 
+    async fn unwatch(&self, space: &SpaceId) {
+        self.inner.unwatch(space).await;
+    }
+
     fn changes(&self) -> BoxStream<'static, FileChange> {
         self.inner.changes()
     }
@@ -204,6 +218,7 @@ enum StallKind {
     Write,
     Landed,
     Watch,
+    Unwatch,
 }
 
 struct StallSlot {
@@ -224,10 +239,10 @@ impl Stall {
     }
 }
 
-/// A [`MemoryFileStore`] whose next read or listing of a chosen path blocks its thread, with a
+/// A file store, mostly a [`MemoryFileStore`], whose next read or listing of a chosen path blocks its thread, with a
 /// record of every call it saw.
 pub struct StallingStore {
-    inner: Arc<MemoryFileStore>,
+    inner: Arc<dyn FileStore>,
     slots: Mutex<Vec<StallSlot>>,
     entered: AtomicBool,
     log: Mutex<Vec<StoreOp>>,
@@ -236,7 +251,7 @@ pub struct StallingStore {
 }
 
 impl StallingStore {
-    pub fn new(inner: Arc<MemoryFileStore>) -> StallingStore {
+    pub fn new<S: FileStore + 'static>(inner: Arc<S>) -> StallingStore {
         StallingStore {
             inner,
             slots: Mutex::new(Vec::new()),
@@ -248,7 +263,7 @@ impl StallingStore {
     }
 
     /// The next `read` of `path` in `space` blocks in `recv`, not awaiting, until the returned
-    /// guard is released or dropped.
+    /// guard is released or dropped. One `*` in `path` stands for any name, here and below.
     pub fn stall(&self, space: &SpaceId, path: &str) -> Stall {
         self.arm_stall(StallKind::Read, space, path)
     }
@@ -279,6 +294,11 @@ impl StallingStore {
     /// the memory store, so its watch count doesn't move until it is released.
     pub fn stall_watch(&self, space: &SpaceId) -> Stall {
         self.arm_stall(StallKind::Watch, space, "")
+    }
+
+    /// As [`StallingStore::stall_watch`], for the next `unwatch` of `space`.
+    pub fn stall_unwatch(&self, space: &SpaceId) -> Stall {
+        self.arm_stall(StallKind::Unwatch, space, "")
     }
 
     fn arm_stall(&self, kind: StallKind, space: &SpaceId, path: &str) -> Stall {
@@ -332,9 +352,9 @@ impl StallingStore {
     fn block_if_stalled(&self, kind: StallKind, space: &SpaceId, path: &str) {
         let slot = {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            let at = slots
-                .iter()
-                .position(|slot| slot.kind == kind && &slot.space == space && slot.path == path);
+            let at = slots.iter().position(|slot| {
+                slot.kind == kind && &slot.space == space && names(&slot.path, path)
+            });
             at.map(|at| slots.remove(at))
         };
         if let Some(slot) = slot {
@@ -408,6 +428,15 @@ impl FileStore for StallingStore {
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError> {
         self.block_if_stalled(StallKind::Watch, space, "");
         self.inner.watch(space).await
+    }
+
+    async fn unwatch(&self, space: &SpaceId) {
+        self.block_if_stalled(StallKind::Unwatch, space, "");
+        self.inner.unwatch(space).await;
+    }
+
+    fn served_panels(&self, space: &SpaceId, ids: &[String]) {
+        self.inner.served_panels(space, ids);
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {
@@ -582,6 +611,11 @@ impl PanelRig {
 
     pub fn remove_count(&self, path: &str) -> u64 {
         self.store.remove_count(&self.space, path)
+    }
+
+    /// How many times a panel's text has been read for its links.
+    pub fn link_reads(&self) -> u64 {
+        self.server.stats().link_reads()
     }
 
     pub fn connections(&self) -> usize {

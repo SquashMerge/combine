@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use combine_protocol::{
     Attach, AttachRequestOptions, Attached, AttachmentId, AutomaticReply, BackendGeneration,
-    ClientMessage, CloseReason, Cursor, DaemonMessage, Display, Epoch, ErrorCode, ErrorMessage,
-    Gap, Ownership, OwnershipGeneration, RequestId, Resumed, SpaceManagementOutcome,
-    SpaceManagementRefusalCode, SpaceManagementResult, TermId,
+    ChooseWorktree, ClientMessage, CloseReason, CountWorktree, Cursor, DaemonMessage, Display,
+    Epoch, ErrorCode, ErrorMessage, Gap, ListWorktrees, Ownership, OwnershipGeneration,
+    PluginManagementResult, PluginOutcome, PluginRefusalCode, RequestId, Resumed,
+    SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, TermId,
 };
 
 use super::config::{validate, ConfigError, CoreConfig};
@@ -40,7 +41,11 @@ const UNEXPECTED_SPAWN: &str = "unexpected spawn message";
 const UNEXPECTED_PANEL: &str = "panel requests are answered by the server, not by core";
 const UNEXPECTED_TERMINAL_ACTION: &str =
     "end and remove requests are answered by the server, not by core";
+const UNEXPECTED_PANEL_THREAD: &str = "panel requests aren't served here";
+const UNEXPECTED_ITEM: &str = "act_on_item is answered by the server, not by core";
 const UNEXPECTED_PROMPT: &str = "send_prompt is answered by the server, not by core";
+const UNEXPECTED_APP_URL: &str = "app URLs are handled by the server, not by core";
+const UNEXPECTED_WEB_PAGE: &str = "web pages are handled by the server, not by core";
 const UNEXPECTED_IMAGE_PASTE: &str = "paste_image is answered by the server, not by core";
 const UNEXPECTED_END_SUBSCRIPTION: &str = "end_subscription is answered by the server, not by core";
 const UNKNOWN_TERMINAL: &str = "unknown terminal";
@@ -509,6 +514,16 @@ impl Core {
                     },
                 }),
             ),
+            ClientMessage::PluginManagement(manage) => self.push_control(
+                connection,
+                DaemonMessage::PluginManagementResult(PluginManagementResult {
+                    request: manage.request,
+                    result: PluginOutcome::Refused {
+                        code: PluginRefusalCode::Unavailable,
+                        message: None,
+                    },
+                }),
+            ),
             ClientMessage::GetPanel(get) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
@@ -549,6 +564,43 @@ impl Core {
                 ErrorCode::InvalidRequest,
                 UNEXPECTED_PANEL,
                 Some(create.request),
+                None,
+            ),
+            ClientMessage::OpenFile(open) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(open.request),
+                None,
+            ),
+            ClientMessage::ListFiles(list) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(list.request),
+                None,
+            ),
+            ClientMessage::GetFileBase(get) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(get.request),
+                None,
+            ),
+            ClientMessage::GetSnippet(get) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(get.request),
+                None,
+            ),
+            ClientMessage::ListWorktrees(ListWorktrees { request, .. })
+            | ClientMessage::CountWorktree(CountWorktree { request, .. })
+            | ClientMessage::ChooseWorktree(ChooseWorktree { request, .. }) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(request),
                 None,
             ),
             ClientMessage::SaveSetting(save) => self.send_error(
@@ -636,6 +688,90 @@ impl Core {
                 Some(prompt.request),
                 None,
             ),
+            ClientMessage::SendPanelRequest(send) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL_THREAD,
+                Some(send.request),
+                None,
+            ),
+            ClientMessage::PanelThreadAction(action) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL_THREAD,
+                Some(action.request),
+                None,
+            ),
+            ClientMessage::ActOnItem(act) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_ITEM,
+                Some(act.request),
+                None,
+            ),
+            ClientMessage::SavePanelDraft(save) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL_THREAD,
+                Some(save.request),
+                None,
+            ),
+            ClientMessage::PageVersion(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::ReadPageFile(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::ApprovePage(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::AllowPageChanges(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::RevokePage(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::SaveAppUrls(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_APP_URL,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::ApproveAppUrl(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_APP_URL,
+                Some(ask.request),
+                None,
+            ),
+            ClientMessage::StartForward(ask) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_APP_URL,
+                Some(ask.request),
+                None,
+            ),
             ClientMessage::PasteImage(paste) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
@@ -657,8 +793,15 @@ impl Core {
                 Some(remove.request),
                 None,
             ),
-            // The server answers mcp_open and mcp, records report_render itself and takes the image data of a paste_image (rpc/server.rs); they never reach core.
+            // The server answers mcp_open and mcp, records report_render itself, takes the image data of a paste_image and moves the forwarded streams (rpc/server.rs); they never reach core.
             ClientMessage::McpOpen(_)
+            | ClientMessage::StopForward(_)
+            | ClientMessage::OpenStream(_)
+            | ClientMessage::StreamData(_)
+            | ClientMessage::StreamRoom(_)
+            | ClientMessage::StreamsArrived(_)
+            | ClientMessage::StreamEnd(_)
+            | ClientMessage::StreamClosed(_)
             | ClientMessage::ReportRender(_)
             | ClientMessage::Mcp(_)
             | ClientMessage::ImageData(_) => {}

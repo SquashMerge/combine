@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { dictWith, emptyDict } from '../../src/model/dict';
 import { type LayoutNode, type LayoutSnapshot, parseLayoutEvent } from '../../src/model/layout';
@@ -10,7 +10,7 @@ import { OFFLINE_NOTICE, OFFLINE_TITLE, type OfflineReason } from '../../src/she
 import { TileTree } from '../../src/shell/TileTree';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { stripComments } from '../support/css';
-import { loadLayoutEventFixture } from '../support/memoryLayoutPort';
+import { firstTab, loadLayoutEventFixture, oneTab } from '../support/memoryLayoutPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 
 function fixtureLayout(overrides: Partial<LayoutSnapshot> = {}): LayoutSnapshot {
@@ -30,6 +30,8 @@ function mount(layout: LayoutSnapshot, notice: string | null = null) {
   render(
     <TileTree
       layout={layout}
+      tab={firstTab(layout)}
+      strip={null}
       notice={notice}
       error={null}
       focusedTile="t1"
@@ -60,7 +62,9 @@ describe('TileTree', () => {
     const root: LayoutNode = { type: 'tile', id: 't1', panels: ['a'], active: 'a' };
     render(
       <TileTree
-        layout={fixtureLayout({ root, error: null, dropped: null })}
+        layout={fixtureLayout({ tabs: oneTab(root), error: null, dropped: null })}
+        tab={firstTab(fixtureLayout({ tabs: oneTab(root), error: null, dropped: null }))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t1"
@@ -75,6 +79,22 @@ describe('TileTree', () => {
     const body = tile('t1').getByRole('tabpanel');
     expect(body.textContent).toBe('a');
     expect(body.querySelector('code')?.textContent).toBe('a');
+  });
+
+  it('draws the tracker before there is anything to know of the terminals', () => {
+    const root: LayoutNode = { type: 'tile', id: 't1', panels: ['.tracker', '.other'], active: '.tracker' };
+    const layout = fixtureLayout({ tabs: oneTab(root), error: null, dropped: null });
+    const tree = (tracker?: string) => (
+      <TileTree
+        layout={layout} tab={firstTab(layout)} strip={null} notice={null} error={null} focusedTile="t1" activeTabs={{}} tracker={tracker}
+        onFocus={vi.fn()} onSelectTab={vi.fn()} onSplit={vi.fn()} onClose={vi.fn()} terminalPort={new MemoryTerminalPort()}
+      />
+    );
+    const { rerender } = render(tree('The list'));
+    expect(tile('t1').getByRole('tabpanel').textContent).toBe('The list');
+    expect(tile('t1').getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Tracker', '.other']);
+    rerender(tree());
+    expect(tile('t1').getByRole('tabpanel').textContent).toBe('Panel .tracker is missing');
   });
 
   it('shows invalid-file error banner', () => {
@@ -110,6 +130,8 @@ describe('TileTree', () => {
     render(
       <TileTree
         layout={layout}
+        tab={firstTab(layout)}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t1"
@@ -127,8 +149,22 @@ describe('TileTree', () => {
   });
 
   it('cannot close the only tile', () => {
-    mount(fixtureLayout({ root: { type: 'tile', id: 't1', panels: [], active: null }, error: null }));
+    mount(fixtureLayout({ tabs: oneTab({ type: 'tile', id: 't1', panels: [], active: null }), error: null }));
     expect((screen.getByRole('button', { name: 'Close tile' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('the tile actions are icon buttons that keep their words as name and tooltip', () => {
+    mount(fixtureLayout({ error: null, dropped: null }));
+    const drawings = ['Split right', 'Split down', 'Close tile'].map((name) => {
+      const button = tile('t1').getByRole('button', { name });
+      expect(button.title).toBe(name);
+      expect(button.getAttribute('aria-label')).toBe(name);
+      expect(button.textContent).toBe('');
+      const icon = button.querySelector('svg');
+      expect(icon?.getAttribute('aria-hidden')).toBe('true');
+      return icon?.innerHTML;
+    });
+    expect(new Set(drawings).size).toBe(3);
   });
 });
 
@@ -147,7 +183,9 @@ describe('TileTree with tile IDs that name inherited properties', () => {
       const props = handlers();
       render(
         <TileTree
-          layout={fixtureLayout({ root: { type: 'tile', id, panels: [], active: null }, error: null, dropped: null })}
+          layout={fixtureLayout({ tabs: oneTab({ type: 'tile', id, panels: [], active: null }), error: null, dropped: null })}
+          tab={firstTab(fixtureLayout({ tabs: oneTab({ type: 'tile', id, panels: [], active: null }), error: null, dropped: null }))}
+          strip={null}
           notice={null}
           error={null}
           focusedTile={id}
@@ -167,10 +205,16 @@ describe('TileTree with tile IDs that name inherited properties', () => {
     render(
       <TileTree
         layout={fixtureLayout({
-          root: { type: 'tile', id: '__proto__', panels: ['p1', 'p2'], active: 'p1' },
+          tabs: oneTab({ type: 'tile', id: '__proto__', panels: ['p1', 'p2'], active: 'p1' }),
           error: null,
           dropped: null,
         })}
+        tab={firstTab(fixtureLayout({
+          tabs: oneTab({ type: 'tile', id: '__proto__', panels: ['p1', 'p2'], active: 'p1' }),
+          error: null,
+          dropped: null,
+        }))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile={null}
@@ -196,7 +240,13 @@ describe('TileTree panel controls', () => {
   });
 
   function mountPanels(
-    options: { offline?: OfflineReason | null; actionError?: string | null; busy?: string[]; readOnly?: boolean } = {},
+    options: {
+      offline?: OfflineReason | null;
+      actionError?: string | null;
+      busy?: string[];
+      readOnly?: boolean;
+      onAddPanel?: boolean;
+    } = {},
   ) {
     const handlers = { onCloseTab: vi.fn(), onPinPanel: vi.fn() };
     const onSplit = vi.fn();
@@ -204,6 +254,8 @@ describe('TileTree panel controls', () => {
     render(
       <TileTree
         layout={fixtureLayout({ error: null, dropped: null, readOnly: options.readOnly ?? false })}
+        tab={firstTab(fixtureLayout({ error: null, dropped: null, readOnly: options.readOnly ?? false }))}
+        strip={null}
         notice={null}
         error={null}
         focusedTile="t1"
@@ -230,6 +282,7 @@ describe('TileTree panel controls', () => {
         offline={options.offline ?? null}
         actionError={options.actionError ?? null}
         busyPanels={new Set(options.busy ?? [])}
+        {...(options.onAddPanel === true ? { onAddPanel: vi.fn() } : {})}
         {...handlers}
       />,
     );
@@ -252,6 +305,40 @@ describe('TileTree panel controls', () => {
     fireEvent.click(control('Close panel p2'), { detail: 0 });
     expect(onCloseTab).toHaveBeenLastCalledWith('t1', 'p2', 'key');
     expect(onPinPanel).toHaveBeenCalledWith('p1');
+  });
+
+  it('a tab × is hidden until its tab is hovered, its tab has the keyboard focus or it has the focus', () => {
+    mountPanels();
+    const css = stripComments(readFileSync(join(import.meta.dirname, '../../src/shell/shell.css'), 'utf8'));
+    const found = /@media \(hover: hover\) \{\s*([^{}]+?)\s*\{([^{}]*)\}\s*\}/.exec(css);
+    const [, selector = '', body = ''] = found ?? [];
+    // Nothing that would take away its space or its place in the Tab order.
+    const declared = body.split(';').map((line) => line.trim()).filter((line) => line !== '');
+    expect(declared).toEqual(['opacity: 0', 'pointer-events: none']);
+    expect(selector).toContain(':not(:hover)');
+    expect(selector).toContain('> [role="tab"]:focus-visible');
+    // :focus, not :focus-visible: a × given the focus back after a click must show.
+    expect(selector).toContain('> .tab-close:focus)');
+    const hidden = () => [...document.querySelectorAll(selector)].map((x) => x.getAttribute('aria-label'));
+    expect(hidden()).toEqual(['Close panel p1', 'Close panel p2']);
+    act(() => tile('t1').getByRole('tab', { name: 'p1' }).focus());
+    expect(hidden()).toEqual(['Close panel p2']);
+    act(() => control('Close panel p2').focus());
+    expect(hidden()).toEqual(['Close panel p1']);
+    act(() => control('Pin panel p1').focus());
+    expect(hidden()).toEqual(['Close panel p1', 'Close panel p2']);
+  });
+
+  it('keeps the bar buttons in one group, in keyboard order', () => {
+    mountPanels({ onAddPanel: true });
+    const group = document.querySelector('[data-tile-id="t1"] .tile-actions') as HTMLElement;
+    expect(group.parentElement?.className).toBe('tile-bar');
+    expect([...group.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))).toEqual([
+      'Add panel',
+      'Split right',
+      'Split down',
+      'Close tile',
+    ]);
   });
 
   it('disables a tab control while its panel is busy, and the × stays focusable', () => {
@@ -343,7 +430,7 @@ describe('tile bar containment (shell.css)', () => {
   });
 
   it('keeps tile buttons and tab controls at their natural size', () => {
-    expect(declarations('.tile-bar > button,\n.tile-bar .tab-wrap')).toEqual(
+    expect(declarations('.tile-actions > button,\n.tile-bar .tab-wrap')).toEqual(
       expect.arrayContaining(['flex: none', 'white-space: nowrap']),
     );
   });

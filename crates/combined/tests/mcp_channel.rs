@@ -187,6 +187,8 @@ fn mcp_open_names_the_terminals_space() {
         terminal_id: Some(term.0.strip_prefix("fake:").unwrap().to_string()),
         terminal_socket: Some(socket),
         cwd: Some(server.space.0.clone()),
+        agent_socket: None,
+        agent_program: None,
     };
     let wire = McpWire::open(&server, caller, Era::Legacy);
     assert_eq!(wire.space, other.to_str().unwrap());
@@ -228,6 +230,8 @@ fn mcp_open_without_a_match_is_unknown_caller() {
         terminal_id: None,
         terminal_socket: None,
         cwd: Some("/nowhere".to_string()),
+        agent_socket: None,
+        agent_program: None,
     };
     let error = wire.try_open(nowhere).unwrap_err();
     assert_eq!(error.code, ErrorCode::UnknownCaller);
@@ -248,6 +252,8 @@ fn a_terminal_with_an_empty_cwd_does_not_make_every_caller_match() {
         terminal_id: None,
         terminal_socket: None,
         cwd: Some("/nowhere".to_string()),
+        agent_socket: None,
+        agent_program: None,
     };
     let error = wire.try_open(nowhere).unwrap_err();
     assert_eq!(error.code, ErrorCode::UnknownCaller);
@@ -257,6 +263,8 @@ fn a_terminal_with_an_empty_cwd_does_not_make_every_caller_match() {
         terminal_id: Some(term.0.strip_prefix("fake:").unwrap().to_string()),
         terminal_socket: Some(socket),
         cwd: None,
+        agent_socket: None,
+        agent_program: None,
     };
     let error = wire.try_open(in_empty).unwrap_err();
     assert_eq!(error.code, ErrorCode::UnknownCaller);
@@ -607,7 +615,7 @@ fn raw_create(era: Era, id: &str, panel: &str) -> String {
     let params = mcp_era::params_in(
         era,
         &format!(
-            r#"{{"name":"create_panel","arguments":{{"id":"{panel}","renderer":"markdown","content":"{panel}"}}}}"#
+            r#"{{"name":"create_panel","arguments":{{"id":"{panel}","renderer":"markdown","content":"{panel}","placement":"main"}}}}"#
         ),
     );
     format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{params}}}"#)
@@ -744,7 +752,7 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
     let _hold = server.check.hold("graph TD; A-->B");
     send(
         &mut stream,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_panel","arguments":{"renderer":"mermaid","content":"graph TD; A-->B"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_panel","arguments":{"renderer":"mermaid","content":"graph TD; A-->B","placement":"main"}}}"#,
     );
     assert!(
         wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
@@ -896,6 +904,8 @@ fn a_create_in_flight_when_its_terminal_moves_stays_in_its_space() {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(moved_id.clone()),
+            agent_socket: None,
+            agent_program: None,
         },
         Era::Legacy,
     );

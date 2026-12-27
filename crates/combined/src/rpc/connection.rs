@@ -215,9 +215,16 @@ fn malformed(error: &DecodeError) -> DaemonMessage {
 }
 
 /// Writes one message. A message too large for a frame is replaced by an `internal` error that
-/// names its kind and carries the request it answers, if any.
+/// names its kind and carries the request it answers, if any. A Tracker list is replaced by one
+/// that says it couldn't be sent.
 fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), WriteError> {
     match write_message(out, message) {
+        Err(WriteError::Encode(EncodeError::FrameTooLarge { .. }))
+            if matches!(message, DaemonMessage::Tracker(_)) =>
+        {
+            let unsent = combine_protocol::Tracker { items: None };
+            write_message(out, &DaemonMessage::Tracker(unsent))
+        }
         Err(WriteError::Encode(EncodeError::FrameTooLarge { .. }))
             if !matches!(message, DaemonMessage::SpaceManagementResult(_)) =>
         {
@@ -244,6 +251,15 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
                 }
                 DaemonMessage::SpacePlugins(plugins) => {
                     ("the plugin list".to_string(), plugins.request)
+                }
+                DaemonMessage::Worktrees(list) => {
+                    ("the list of worktrees".to_string(), Some(list.request))
+                }
+                DaemonMessage::WorktreeCount(count) => {
+                    ("the count".to_string(), Some(count.request))
+                }
+                DaemonMessage::WorktreeChosen(chosen) => {
+                    ("the answer".to_string(), Some(chosen.request))
                 }
                 other => (format!("a {} message", other.type_name()), None),
             };
@@ -286,7 +302,13 @@ fn write_side(
                     results_unwritten.fetch_sub(results, Ordering::SeqCst);
                     let receipts = messages
                         .iter()
-                        .filter(|msg| matches!(msg, DaemonMessage::SpaceManagementResult(_)))
+                        .filter(|msg| {
+                            matches!(
+                                msg,
+                                DaemonMessage::SpaceManagementResult(_)
+                                    | DaemonMessage::PluginManagementResult(_)
+                            )
+                        })
                         .count();
                     management.replies.fetch_sub(receipts, Ordering::SeqCst);
                     batches_unwritten.fetch_sub(1, Ordering::SeqCst);
@@ -354,6 +376,29 @@ mod tests {
             Err(WriteError::Encode(EncodeError::FrameTooLarge { .. })),
         ));
         assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_tracker_never_looks_empty() {
+        use combine_protocol::{ItemStatus, Tracker, TrackerItem};
+
+        let item = TrackerItem {
+            id: 1,
+            space: "/work".into(),
+            title: "x".repeat(MAX_FRAME_LEN as usize),
+            status: ItemStatus::Todo,
+            detail: None,
+            links: Vec::new(),
+            owner: None,
+            written_ms: 1,
+            checked_ms: 1,
+            status_ms: 1,
+            done_by: None,
+            postponed_until_ms: None,
+            start: None,
+        };
+        let list = |items| DaemonMessage::Tracker(Tracker { items });
+        assert_eq!(written(list(Some(vec![item]))), list(None));
     }
 
     fn expect_internal(message: DaemonMessage, what: &str, request: RequestId) {
@@ -458,6 +503,22 @@ mod tests {
     }
 
     #[test]
+    fn write_one_names_the_request_of_an_oversize_list_of_worktrees() {
+        let big = combine_protocol::Worktrees {
+            request: RequestId(6),
+            result: combine_protocol::WorktreesResult::Problem {
+                code: "changes_failed".to_string(),
+                message: "\u{1}".repeat(300_000),
+            },
+        };
+        expect_internal(
+            written(DaemonMessage::Worktrees(big)),
+            "the list of worktrees",
+            RequestId(6),
+        );
+    }
+
+    #[test]
     fn write_one_names_the_request_of_an_oversize_panel() {
         let big = Panel {
             request: RequestId(9),
@@ -470,6 +531,7 @@ mod tests {
             error: None,
             descriptor: None,
             result: None,
+            next: None,
         };
         expect_internal(
             written(DaemonMessage::Panel(big)),

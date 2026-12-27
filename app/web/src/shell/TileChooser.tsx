@@ -3,8 +3,10 @@ import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import type { PromptPort, SpawnPort } from '../ipc/port';
 import type { HostId, TermId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
+import { typedNothing } from '../model/terminalActions';
 import {
   DESCRIBE_MAX_LENGTH,
+  type ChooserOption,
   type DescribeOption,
   type ExistingTerminalRow,
   NO_PROMPT_PORT,
@@ -13,6 +15,7 @@ import {
   herdrOption,
   sameDescribe,
   sameRecipient,
+  toldApart,
 } from '../model/tileChooser';
 import { SpawnSourceItems } from './SpawnSourceItems';
 import { addButtonOf, giveFocusTo } from './dialogFocus';
@@ -44,9 +47,25 @@ interface TileChooserProps {
   keyHeld: boolean;
   /** The target tile is a split the daemon has not acknowledged yet. */
   waiting: boolean;
+  /**
+   * The target tile is no longer in the shown layout tab. The chooser then ends, once no request is
+   * out.
+   */
+  left: boolean;
+  /** It ended that way; `failure` is what a request that was out came to, when it failed. */
+  onLeft: (failure: string | null) => void;
   /** Plugin was chosen: the caller closes the chooser and opens the picker. `byKey` says the keyboard chose it. */
   onPlugin: (byKey: boolean, opener: Element | null) => void;
-  onSpawned: (terminal: TermId, instance: string | null) => void;
+  /** The Tracker option; absent when the app has no Tracker. */
+  tracker?: ChooserOption;
+  /** The Web option; absent when the app can't show web pages. */
+  web?: ChooserOption;
+  /** Web was chosen, on the Tracker's terms. */
+  onWeb?: () => void;
+  /** Tracker was chosen, and the focus is out of the dialog: the caller places it and closes the chooser. */
+  onTracker?: () => void;
+  /** `stands`: the tile was in the shown layout tab for as long as the start was out. */
+  onSpawned: (terminal: TermId, instance: string | null, stands: boolean) => void;
   /** The space's terminals for the Herdr step's Existing terminals, from the newest snapshot and layout. */
   existing: readonly ExistingTerminalRow[];
   /**
@@ -56,12 +75,11 @@ interface TileChooserProps {
    */
   onPickExisting: (terminal: TermId, beforePin: () => void) => boolean;
   onSent: () => void;
-  onUnsubmitted: (label: string) => void;
   onClose: () => void;
 }
 
 type Step = 'choices' | 'herdr' | 'describe';
-type OptionKey = 'herdr' | 'plugin' | 'describe';
+type OptionKey = 'herdr' | 'plugin' | 'tracker' | 'web' | 'describe';
 
 const FOCUSABLE =
   'button, input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled])';
@@ -102,7 +120,8 @@ interface HerdrStepProps {
   opener: RefObject<Element | null>;
   heldKeyClick: (event: MouseEvent<HTMLButtonElement>) => boolean;
   onItemKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
-  onBusy: (busy: boolean) => void;
+  /** A start went out or was answered, with the error shown for it. */
+  onRequest: (out: boolean, failure: string | null) => void;
   onSpawned: (terminal: TermId, instance: string | null) => void;
   existing: readonly ExistingTerminalRow[];
   onPickExisting: (terminal: TermId, beforePin: () => void) => boolean;
@@ -122,13 +141,13 @@ function HerdrStep({
   opener,
   heldKeyClick,
   onItemKeyDown,
-  onBusy,
+  onRequest,
   onSpawned,
   existing,
   onPickExisting,
 }: HerdrStepProps) {
   const sources = useSpawnSources(spawnPort, space, connected, true);
-  const { starting } = sources;
+  const { starting, spawnError } = sources;
   const shell = useRef<HTMLButtonElement>(null);
   const headingId = useId();
   const disabled = starting !== null || waiting;
@@ -150,9 +169,9 @@ function HerdrStep({
   }, []);
 
   useEffect(() => {
-    onBusy(starting !== null);
-    return () => onBusy(false);
-  }, [starting]);
+    onRequest(starting !== null, spawnError);
+    return () => onRequest(false, null);
+  }, [starting, spawnError]);
 
   return (
     <>
@@ -216,7 +235,7 @@ function HerdrStep({
 }
 
 /**
- * The "Add to this tile" dialog: Herdr terminal, Plugin or Describe for one tile. It takes the
+ * The "Add to this tile" dialog: Herdr terminal, Plugin, Tracker, Web or Describe for one tile. It takes the
  * focus only when a gesture opens it, and gives it back on close.
  */
 export function TileChooser({
@@ -230,12 +249,17 @@ export function TileChooser({
   describeLatest,
   keyHeld,
   waiting,
+  left,
+  onLeft,
   onPlugin,
+  tracker,
+  onTracker,
+  web,
+  onWeb,
   onSpawned,
   existing,
   onPickExisting,
   onSent,
-  onUnsubmitted,
   onClose,
 }: TileChooserProps) {
   const titleId = useId();
@@ -252,9 +276,15 @@ export function TileChooser({
   const [holding, setHolding] = useState(keyHeld);
   const [step, setStep] = useState<Step>('choices');
   const [starting, setStarting] = useState(false);
+  const [spawnFailure, setSpawnFailure] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [text, setText] = useState('');
   const [failure, setFailure] = useState<string | null>(null);
+  // Set once a request was typed and no start of it was seen, or its send failed with no word on
+  // whether it was typed: the agent may have it, so the next
+  // press of Send asks, and only the one after that sends. `to` holds every terminal that may, with its label.
+  const [resend, setResend] = useState<{ to: ReadonlyMap<TermId, string>; asked: boolean } | null>(null);
+  const asked = resend?.asked === true;
   // The Describe option as shown: read when the chooser opens and replaced when Send finds the
   // recipient changed, so what the user sees is always what Send would use.
   const [shown, setShown] = useState(describeNow);
@@ -263,6 +293,10 @@ export function TileChooser({
   if (shown.enabled) lastRecipient.current = shown;
 
   const busy = starting || sending;
+  // Set for good once the tile left the shown layout tab with a request out: coming back is no choice.
+  const movedOn = useRef(false);
+  if (!busy) movedOn.current = false;
+  else if (left) movedOn.current = true;
   const herdr = herdrOption(spawnPort !== undefined);
   const describe: DescribeOption =
     promptPort === undefined ? { enabled: false, reason: NO_PROMPT_PORT } : shown;
@@ -274,6 +308,7 @@ export function TileChooser({
   const sendState = JSON.stringify([
     sendDisabled,
     describe.enabled ? [describe.agent.id, describe.session.connectionNumber, describe.session.instance] : null,
+    asked,
   ]);
   const sendVersion = useRef({ state: sendState, version: 0 });
   if (sendVersion.current.state !== sendState) {
@@ -359,6 +394,8 @@ export function TileChooser({
       stale = false;
     }
     if (heldKeyClick(event)) return;
+    // The second click of a double-click answers no question the first one brought up.
+    if (asked && event.detail > 1) return;
     if (stale) {
       staleSend();
       return;
@@ -410,6 +447,22 @@ export function TileChooser({
       return before === null || sameRecipient(before, describeLatest) ? null : changedRecipientText(describeLatest.label);
     });
   }, [describeLatest]);
+
+  // A request that is out keeps the dialog past its tile, so its outcome is still seen.
+  const leftWhileOut = useRef(false);
+  useEffect(() => {
+    if (!left) {
+      leftWhileOut.current = false;
+      return;
+    }
+    if (busy) {
+      leftWhileOut.current = true;
+      return;
+    }
+    giveFocusTo(dialog.current, outsideTerminal(opener.current));
+    const lost = failure === null ? spawnFailure : `${failure} The tile is gone, and the text you wrote with it.`;
+    onLeft(leftWhileOut.current ? lost : null);
+  }, [left, busy]);
 
   function endHold() {
     heldKey.current = false;
@@ -497,14 +550,22 @@ export function TileChooser({
     }
     const built = describeRequest(tile, text);
     if (built === null) return;
+    if (resend !== null && !asked) {
+      setResend({ ...resend, asked: true });
+      setFailure(`Send it again? ${toldApart(resend.to, now)} may already have the last one: look there first.`);
+      return;
+    }
+    if (resend !== null) setResend({ ...resend, asked: false });
     setFailure(null);
     setSending(true);
+    const mayHaveIt = () => setResend({ to: new Map(resend?.to).set(now.agent.id, now.label), asked: false });
     let outcome: Awaited<ReturnType<PromptPort['sendPrompt']>>;
     try {
       outcome = await promptPort.sendPrompt(hostId, now.agent.id, built, now.session);
     } catch (error) {
       if (!mounted.current) return;
       setSending(false);
+      if (!typedNothing(error)) mayHaveIt();
       setFailure(`Couldn't send to ${now.label}: ${failureText(error)}`);
       return;
     }
@@ -514,9 +575,14 @@ export function TileChooser({
       setFailure(`${now.label} is waiting on something; try again when it's idle.`);
       return;
     }
+    if (outcome === 'unsubmitted') {
+      setSending(false);
+      mayHaveIt();
+      setFailure(`Typed into ${now.label}, but no start was seen. It may still have arrived: look at its terminal.`);
+      return;
+    }
     giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
-    if (outcome === 'sent') onSent();
-    else onUnsubmitted(now.label);
+    onSent();
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -530,9 +596,12 @@ export function TileChooser({
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       const options = [...root.querySelectorAll<HTMLElement>('[data-chooser-option]')];
       const at = options.indexOf(document.activeElement as HTMLElement);
-      if (options.length === 0 || at < 0) return;
+      // The dialog itself has the focus after a press on its own text: start from the end.
+      if (options.length === 0 || (at < 0 && document.activeElement !== root)) return;
       event.preventDefault();
-      const next = (at + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length;
+      const down = event.key === 'ArrowDown';
+      const from = at < 0 && !down ? 0 : at;
+      const next = (from + (down ? 1 : options.length - 1)) % options.length;
       options[next]?.focus();
       return;
     }
@@ -568,6 +637,26 @@ export function TileChooser({
       reason: null,
       pick: (event) => onPlugin(event.detail === 0, opener.current),
     },
+    ...(tracker === undefined ? [] : [{
+      key: 'tracker' as const,
+      title: 'Tracker',
+      detail: 'What your agents need from you',
+      reason: tracker.enabled ? (waiting ? WAITING_NOTE : null) : tracker.reason,
+      pick: () => {
+        giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
+        onTracker?.();
+      },
+    }]),
+    ...(web === undefined ? [] : [{
+      key: 'web' as const,
+      title: 'Web',
+      detail: 'The web pages your agents made here',
+      reason: web.enabled ? (waiting ? WAITING_NOTE : null) : web.reason,
+      pick: () => {
+        giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
+        onWeb?.();
+      },
+    }]),
     {
       key: 'describe',
       title: 'Describe…',
@@ -585,7 +674,7 @@ export function TileChooser({
         if (event.target === event.currentTarget) cancelChooser();
       }}
     >
-      <div ref={dialog} className="panel-picker" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div ref={dialog} className="panel-picker" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <h2 id={titleId}>Add to this tile</h2>
         {step === 'choices' &&
           options.map((option) => {
@@ -626,8 +715,11 @@ export function TileChooser({
             opener={opener}
             heldKeyClick={heldKeyClick}
             onItemKeyDown={onButtonKeyDown}
-            onBusy={setStarting}
-            onSpawned={onSpawned}
+            onRequest={(out, error) => {
+              setStarting(out);
+              setSpawnFailure(error);
+            }}
+            onSpawned={(terminal, instance) => onSpawned(terminal, instance, !movedOn.current)}
             existing={existing}
             onPickExisting={onPickExisting}
           />
@@ -683,7 +775,7 @@ export function TileChooser({
               onBlur={onSendBlur}
               onClick={onSendClick}
             >
-              {sending ? 'Sending…' : 'Send'}
+              {sending ? 'Sending…' : asked ? 'Send again' : 'Send'}
             </button>
           )}
           <button

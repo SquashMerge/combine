@@ -22,7 +22,9 @@
         "node": "section",
         "title": "Body",
         "collapsible": false,
-        "children": [{ "node": "markdown", "value": "/body_markdown" }]
+        "children": [
+          { "node": "markdown", "value": "/body_markdown", "about": { "part": "description", "url": "/issue/url" } }
+        ]
       },
       {
         "node": "section",
@@ -36,14 +38,14 @@
                 "label": "Comment coverage",
                 "value": {
                   "node": "badge",
-                  "value": "{/comments_total:number|All comments shown}",
+                  "value": "{/comments_total:number}{/comments_coverage}",
                   "tone": "warning",
                   "tones": { "All comments shown": "neutral" }
                 }
               }
             ]
           },
-          { "node": "text", "value": "A number means partial and gives the source total." },
+          { "node": "text", "value": "A number means partial and gives the source total. A blank means the source didn't say." },
           {
             "node": "list",
             "items": "/comments",
@@ -57,7 +59,11 @@
                     { "label": "Created", "value": { "node": "time", "value": "/created_at", "format": "datetime" } }
                   ]
                 },
-                { "node": "markdown", "value": "/body_markdown" }
+                {
+                  "node": "markdown",
+                  "value": "/body_markdown",
+                  "about": { "part": "comment", "id": "/id", "author": "/author", "url": "/url" }
+                }
               ]
             },
             "empty": { "node": "empty", "text": "No comments." }

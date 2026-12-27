@@ -125,6 +125,58 @@ describe('DataPanel paging', () => {
     expect(items()).toEqual(['a', 'b', 'c old', 'd', 'e']);
   });
 
+  it('swaps moved and removed rows in once', async () => {
+    const panel = mount(undefined, ['11']);
+    await panel.draw();
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(2));
+    await act(async () => panel.port.resultSends[1]!.resolve(pageContent('11', [issue(4, 'd')], null)));
+    const drawn = () => screen.queryAllByRole('listitem').map((node) => node.textContent).join();
+    expect(drawn()).toBe('a,b,c old,d');
+    const seen = new Set<string>();
+    const observer = new MutationObserver(() => { seen.add(drawn()); });
+    observer.observe(panel.container, { subtree: true, childList: true, attributes: true, characterData: true });
+
+    act(() => panel.announce(['21'], '20'));
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(3));
+    await act(async () => panel.port.resultSends[2]!.resolve(pageContent('20', [issue(4, 'd'), issue(1, 'a')], 'c2')));
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(4));
+    expect(drawn()).toBe('a,b,c old,d');
+    expect(screen.getByText('loading newer…', { exact: false })).toBeTruthy();
+    await act(async () => panel.port.resultSends[3]!.resolve(pageContent('21', [issue(3, 'c new')], null)));
+    await act(async () => {});
+    observer.disconnect();
+
+    expect(drawn()).toBe('d,a,c new');
+    expect([...seen].filter((rows) => rows !== 'a,b,c old,d')).toEqual(['d,a,c new']);
+  });
+
+  it.each(['before', 'after'])('takes a page listed in place of a gone one, listed %s the failure', async (order) => {
+    const panel = mount(undefined, ['11']);
+    await panel.draw();
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(2));
+    await act(async () => panel.port.resultSends[1]!.resolve(pageContent('11', [issue(4, 'd')], null)));
+    const pull = async (resultId: string, content: ReturnType<typeof pageContent>) => {
+      await waitFor(() => expect(panel.port.resultSends.at(-1)?.resultId).toBe(resultId));
+      await act(async () => panel.port.resultSends.at(-1)!.resolve(content));
+    };
+    const first = pageContent('20', [issue(1, 'a2')], 'c2');
+
+    act(() => panel.announce(['21'], '20'));
+    await pull('20', first);
+    await waitFor(() => expect(panel.port.resultSends.at(-1)?.resultId).toBe('21'));
+    const gone = panel.port.resultSends.at(-1)!;
+    if (order === 'before') act(() => panel.announce(['22'], '20'));
+    await act(async () => gone.reject(new PanelRequestError('result_gone', 'gone')));
+    if (order === 'after') {
+      act(() => panel.announce(['22'], '20'));
+      await pull('20', first);
+    }
+    await pull('22', pageContent('22', [issue(5, 'e')], null));
+
+    expect(items()).toEqual(['a2', 'e']);
+    expect(panel.container.textContent).not.toContain("Couldn't load more");
+  });
+
   it('stops at a page the daemon no longer holds and says so, with no Load more', async () => {
     const panel = mount(undefined, ['11', '12']);
     await panel.draw();

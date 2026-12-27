@@ -1449,7 +1449,7 @@ fn a_permit_waiter_decides_on_the_clock_read_after_its_settings_read() {
         inner: Arc::new(FixedSettings::loaded(&settings_text(entries()))),
         clock: Mutex::new(None),
         armed: std::sync::atomic::AtomicBool::new(false),
-        advance_ms: 1000,
+        advance_ms: 6000,
     });
     let rig = rig_built(
         entries(),
@@ -1461,9 +1461,10 @@ fn a_permit_waiter_decides_on_the_clock_read_after_its_settings_read() {
     thread::scope(|scope| {
         let _release = Release(&rig);
         let held = hold_eight(&rig, scope, 0);
-        let ninth = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":50}"), 100)));
+        let ninth = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":50}"), 5000)));
         assert!(rig.broker.wait_for_waiting(SOURCE_PERMITS + 1));
-        // The ninth's read of the settings after its wake takes 1,000 ms of a 100 ms budget.
+        // The ninth's read of the settings after its wake takes 6 s of a 5 s budget.
+        // The budget is also a real wait, so it is far longer than the test takes.
         watch.armed.store(true, std::sync::atomic::Ordering::SeqCst);
         rig.runner.finish(0, ok("first"));
         settle(&rig, &ninth, SOURCE_PERMITS);
@@ -1478,7 +1479,7 @@ fn a_permit_waiter_decides_on_the_clock_read_after_its_settings_read() {
         assert_summary(
             &ninth.join().unwrap(),
             CliErrorCode::SourceTimeout,
-            "gen: no source permit came free within the call's 100 ms; 8 commands were running",
+            "gen: no source permit came free within the call's 5000 ms; 8 commands were running",
             "timeout",
         );
         for i in 1..SOURCE_PERMITS {
@@ -1486,6 +1487,57 @@ fn a_permit_waiter_decides_on_the_clock_read_after_its_settings_read() {
         }
         for handle in held {
             handle.join().unwrap();
+        }
+    });
+}
+
+/// The rig's settings, read through a watch that counts its reads.
+struct CountedSettings {
+    inner: Arc<FixedSettings>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl SettingsWatch for CountedSettings {
+    fn current(&self) -> SettingsSnapshot {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.current()
+    }
+}
+
+#[test]
+fn calls_that_wait_together_sleep_until_something_changes() {
+    let watch = Arc::new(CountedSettings {
+        inner: Arc::new(FixedSettings::loaded(&settings_text(entries()))),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let rig = rig_built(
+        entries(),
+        |_| Arc::new(Dirs),
+        Some(watch.clone()),
+        SourceLimits::default(),
+    );
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let held = hold_eight(&rig, scope, 0);
+        let ninth = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":50}"), 60_000)));
+        assert!(rig.broker.wait_for_waiting(SOURCE_PERMITS + 1));
+        // A caller that waits for a permit reads the settings each time it wakes.
+        let before = watch.reads.load(std::sync::atomic::Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(300));
+        let woken = watch.reads.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert!(
+            woken < 10,
+            "the waiting call woke {woken} times with nothing changed"
+        );
+
+        rig.runner.finish(0, ok("first"));
+        assert!(rig.runner.wait_for_starts(SOURCE_PERMITS + 1));
+        for i in 1..=SOURCE_PERMITS {
+            rig.runner.finish(i, ok("rest"));
+        }
+        assert!(ninth.join().is_ok());
+        for handle in held {
+            assert!(handle.join().is_ok());
         }
     });
 }

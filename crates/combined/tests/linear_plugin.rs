@@ -5,6 +5,8 @@ mod daemon_support;
 mod linear_support;
 mod panel_support;
 
+use std::time::Duration;
+
 use combine_protocol::{
     ClientMessage, DaemonMessage, GetKind, PageRefusalCode, PageRequestedOutcome,
     PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelState, ParamSource,
@@ -17,7 +19,8 @@ use combined::core::{
 use combined::model::{PluginRef, RefreshPolicy};
 use combined::ports::{HostTrust, LoaderOutput, LoaderRun, RunErrorCode, TraceEntry, TraceKind};
 use linear_support::{
-    shipped_plugins, with_bearer, Answer, Reply, Rig, BEARER, DETAIL_PANEL, LIST_PANEL, PEER_SECRET,
+    shipped_plugins, shipped_timeout, with_bearer, Answer, Reply, Rig, BEARER, DETAIL_PANEL,
+    LIST_PANEL, PEER_SECRET,
 };
 use serde_json::{json, Value};
 
@@ -764,7 +767,7 @@ fn list_preserves_mcp_refusals() {
             &["List_issues", "get_issue"][..],
         ),
     ] {
-        rig.grant(tools, 2250, stale, false);
+        rig.grant(tools, shipped_timeout(), stale, false);
         let generation = if stale {
             rig.approve("list", &manifest.manifest_hash);
             None
@@ -837,7 +840,11 @@ fn list_preserves_mcp_refusals() {
     ] {
         let mut rig = Rig::start(json!({"linear.workspace":"Acme","linear.team":private_team}));
         let called = answer.is_some();
-        rig.grant(&["list_issues"], 2250, false, !called);
+        let timeout = match code {
+            "source_timeout" => 1_000,
+            _ => shipped_timeout(),
+        };
+        rig.grant(&["list_issues"], timeout, false, !called);
         rig.script(answer);
         rig.start_list(json!({}));
         if code == "source_timeout" {
@@ -1073,14 +1080,22 @@ fn assert_detail_record(
     let mut expected = json!({
         "issue":issue,
         "body_markdown":body,
-        "comments":comments["comments"].as_array().unwrap().iter().take(20).map(|comment| json!({
-            "author":comment["author"]["name"],
-            "created_at":comment["createdAt"],
-            "body_markdown":comment["body"]
-        })).collect::<Vec<_>>()
+        "comments":comments["comments"].as_array().unwrap().iter().take(20).map(|comment| {
+            let mut shown = json!({
+                "author":comment["author"]["name"],
+                "created_at":comment["createdAt"],
+                "body_markdown":comment["body"]
+            });
+            if let Some(id) = comment["id"].as_str().filter(|id| id.len() == 36) {
+                shown["id"] = json!(id.to_lowercase());
+            }
+            shown["url"] = issue["url"].clone();
+            shown
+        }).collect::<Vec<_>>()
     });
-    if let Some(total) = total {
-        expected["comments_total"] = json!(total);
+    match total {
+        Some(total) => expected["comments_total"] = json!(total),
+        None => expected["comments_coverage"] = json!("All comments shown"),
     }
     assert_eq!(result, json!({"type":DETAIL_TYPE,"records":[expected]}));
 }
@@ -1098,6 +1113,51 @@ fn assert_detail_unset(rig: &mut Rig, dispatches: usize) {
     rig.assert_calls(&[]);
 }
 
+/// Each of the two calls is slower than the 2,250 ms the plugin's definition first allowed (#424),
+/// and both together fit into the loader's own time.
+#[test]
+fn two_slow_detail_calls_fit_the_shipped_definition_and_one_run() {
+    if !with_bearer("two_slow_detail_calls_fit_the_shipped_definition_and_one_run") {
+        return;
+    }
+    const SLOW: Duration = Duration::from_millis(2_500);
+    let mut rig = Rig::start(settings());
+    let listed = start_list_for_selection(&mut rig);
+    start_detail(&mut rig);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
+    let data = detail_fixture();
+    let comments = comment_page(3);
+    let (issue_sent, issue_held) = tokio::sync::watch::channel(false);
+    let (comments_sent, comments_held) = tokio::sync::watch::channel(false);
+    rig.script([
+        Answer::HeldResult(envelope(data["issue"].clone()), issue_held),
+        Answer::HeldResult(envelope(comments.clone()), comments_held),
+    ]);
+
+    rig.select(&listed["ref"], SelectionReason::Gesture, None);
+    for (calls, sent) in [(1, issue_sent), (2, comments_sent)] {
+        rig.wait_for_tools(calls);
+        std::thread::sleep(SLOW);
+        sent.send_replace(true);
+    }
+
+    rig.run();
+    let draw = detail_draw(&mut rig, None);
+    assert_detail_record(
+        pull_detail(&mut rig, &draw),
+        &listed,
+        &data["issue"]["description"],
+        &comments,
+        None,
+    );
+    rig.assert_tool_calls(&detail_calls());
+}
+
 #[test]
 fn linear_detail_calls_get_issue_then_list_comments() {
     if !with_bearer("linear_detail_calls_get_issue_then_list_comments") {
@@ -1108,16 +1168,20 @@ fn linear_detail_calls_get_issue_then_list_comments() {
     let dispatches = rig.dispatches();
     start_detail(&mut rig);
     assert_detail_unset(&mut rig, dispatches);
-    let shipped: Value =
-        serde_json::from_str(include_str!("../../../plugins/linear/sources.json")).unwrap();
-    let timeout = shipped["mcp"][0]["server"]["timeout_ms"].as_u64().unwrap();
-    assert_eq!(timeout, 8000);
-    rig.grant(&["get_issue", "list_comments"], timeout, false, false);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
 
     let data = detail_fixture();
     let selected = &listed["ref"];
     let mut comments = comment_page(20);
-    comments["comments"][0]["id"] = json!("abcdef12-3456-7890-abcd-000000000101");
+    comments["comments"][0]["id"] = json!("ABCDEF12-3456-7890-abcd-000000000101");
+    // Not one of Linear's: the comment is shown without it.
+    comments["comments"][2]["id"] = json!("comment-3");
+    comments["comments"][3]["id"] = json!(4);
     comments["comments"][1]["parentId"] = comments["comments"][0]["id"].clone();
     comments["cursor"] = json!({"ignored_on_terminal":true});
     let mut issue_reply = envelope(data["issue"].clone());
@@ -1222,28 +1286,19 @@ fn linear_detail_calls_get_issue_then_list_comments() {
         rig.assert_tool_calls(&detail_calls());
     }
 
-    // A refresh without a known total must leave the last valid detail on offer.
-    let original = pull_detail(&mut rig, &draw);
+    // Without a known total the first comments are shown, and said not to be all.
     let mut no_total = comment_page(100);
     no_total["hasNextPage"] = json!(true);
     no_total["cursor"] = json!("next");
     rig.script([envelope(data["issue"].clone()), text(&no_total.to_string())]);
     refresh_detail(&mut rig, &draw);
-    let message = "Linear has more than 100 comments and did not report a total";
-    assert_detail_error(
-        &rig.run(),
-        "continuing comments without a total",
-        "linear/list_comments",
-        message,
-    );
-    let panel = rig.summary("detail", |panel| panel.state == PanelState::Failed);
-    assert_eq!(
-        panel.error.unwrap().message,
-        error_summary("source_failed", message)
-    );
-    let retained = panel.plugin.unwrap().announcement.unwrap();
-    assert_eq!(retained.result_id, draw.result_id);
-    assert_eq!(pull_detail(&mut rig, &retained), original);
+    rig.run();
+    draw = detail_draw(&mut rig, Some(draw.result_id));
+    let result = pull_detail(&mut rig, &draw);
+    let record = &result["records"][0];
+    assert_eq!(record["comments"].as_array().unwrap().len(), 20);
+    assert_eq!(record["comments_coverage"], "More comments not counted");
+    assert!(record.get("comments_total").is_none());
     rig.assert_tool_calls(&detail_calls());
 }
 
@@ -1265,7 +1320,12 @@ fn assert_detail_error(run: &LoaderRun, case: &str, source: &str, message: &str)
 fn assert_rejected_detail(case: &str, issue_reply: Value, comments_reply: Option<Value>) {
     let mut rig = Rig::start(settings());
     let listed = start_list_for_selection(&mut rig);
-    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
     rig.select(&listed["ref"], SelectionReason::Gesture, None);
     let (source, calls) = if comments_reply.is_some() {
         ("linear/list_comments", 2)
@@ -1285,6 +1345,99 @@ fn assert_rejected_detail(case: &str, issue_reply: Value, comments_reply: Option
     );
     assert!(panel.plugin.unwrap().announcement.is_none(), "{case}");
     rig.assert_tool_calls(&detail_calls()[..calls]);
+}
+
+fn detail_run(issue: &Value, comments: &Value) -> Value {
+    let mut rig = Rig::start(settings());
+    let listed = start_list_for_selection(&mut rig);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
+    rig.select(&listed["ref"], SelectionReason::Gesture, None);
+    rig.script([envelope(issue.clone()), envelope(comments.clone())]);
+    start_detail(&mut rig);
+    rig.run();
+    let draw = detail_draw(&mut rig, None);
+    pull_detail(&mut rig, &draw)["records"][0].take()
+}
+
+/// A comment has its own link when Linear gives a usable one, else the issue's, else none. None of
+/// them costs the user the detail.
+#[test]
+fn detail_comments_have_a_link_the_record_takes() {
+    if !with_bearer("detail_comments_have_a_link_the_record_takes") {
+        return;
+    }
+    const ISSUE: &str = "https://linear.app/acme/issue/ENG-1";
+    let own = format!("{ISSUE}#comment-12345678");
+    let mut issue = detail_fixture()["issue"].clone();
+    let mut comments = comment_page(6);
+    for (at, url) in [
+        json!(own),
+        json!(own.replace("https", "HTTPS")),
+        json!(format!("{own}%")),
+        json!("https://example.com/acme/issue/ENG-1#comment-12345678"),
+        json!(7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        comments["comments"][at]["url"] = url;
+    }
+    let long = format!("{ISSUE}/{}", "x".repeat(300));
+    for (url, fallback) in [
+        (ISSUE, json!(ISSUE)),
+        ("HTTPS://linear.app/acme/issue/ENG-1", json!(ISSUE)),
+        (&long, Value::Null),
+    ] {
+        issue["url"] = json!(url);
+        let detail = detail_run(&issue, &comments);
+        let links: Vec<_> = (0..6).map(|at| &detail["comments"][at]["url"]).collect();
+        assert_eq!(
+            links,
+            [
+                &json!(own),
+                &json!(own),
+                &fallback,
+                &fallback,
+                &fallback,
+                &fallback
+            ],
+            "{url}"
+        );
+    }
+}
+
+/// Every part of it is as large as the loader lets it be, and nothing had to give way.
+#[test]
+fn the_largest_detail_is_shown_whole() {
+    if !with_bearer("the_largest_detail_is_shown_whole") {
+        return;
+    }
+    let mut issue = detail_fixture()["issue"].clone();
+    issue["description"] = json!("d".repeat(40_000));
+    let mut comments = comment_page(20);
+    for comment in comments["comments"].as_array_mut().unwrap() {
+        comment["id"] = json!("abcdef12-3456-7890-abcd-000000000101");
+        comment["author"]["name"] = json!("a".repeat(300));
+        comment["body"] = json!("b".repeat(9_000));
+        comment["createdAt"] = json!(format!("2026-04-01T00:00:00.{}Z", "1".repeat(43)));
+        let start = "https://linear.app/acme/issue/ENG-1#";
+        comment["url"] = json!(format!("{start}{}", "c".repeat(300 - start.len())));
+    }
+    let detail = detail_run(&issue, &comments);
+    let shown = detail["comments"].as_array().unwrap();
+    assert_eq!(shown.len(), 20);
+    for comment in shown {
+        assert_eq!(comment["created_at"].as_str().unwrap().len(), 64);
+        assert_eq!(comment["url"].as_str().unwrap().len(), 300);
+        assert_eq!(comment["id"].as_str().unwrap().len(), 36);
+    }
+    // The issue here is far below its own 8 KiB, which leave the sum below 256 KiB.
+    assert!(detail.to_string().len() + 8 * 1024 < 220_000);
 }
 
 #[test]
@@ -1324,11 +1477,15 @@ fn detail_rejects_malformed_replies() {
 
     let mut late_bad_item = comment_page(21);
     late_bad_item["comments"][20]["createdAt"] = json!("2026-04-02T00:59:60+01:00");
+    let mut long_time = comment_page(1);
+    long_time["comments"][0]["createdAt"] =
+        json!(format!("2026-04-01T00:00:00.{}Z", "1".repeat(44)));
     let mut late_bad_author = comment_page(21);
     late_bad_author["comments"][20]["author"]["name"] = json!("");
     for (case, comments) in [
         ("invalid timestamp after comment 20", late_bad_item),
         ("empty author after comment 20", late_bad_author),
+        ("a comment's time over 64 bytes", long_time),
         ("over 100 comments", comment_page(101)),
     ] {
         assert_rejected_detail(case, envelope(issue.clone()), Some(envelope(comments)));
@@ -1388,7 +1545,12 @@ fn detail_rejects_malformed_replies() {
     // A tool error on a later refresh must leave the last complete detail on offer.
     let mut rig = Rig::start(settings());
     let listed = start_list_for_selection(&mut rig);
-    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
     rig.select(&listed["ref"], SelectionReason::Gesture, None);
     rig.script([envelope(issue.clone()), envelope(comment_page(1))]);
     start_detail(&mut rig);
@@ -1449,7 +1611,12 @@ fn detail_resolves_shared_issue_kind() {
 
     let mut rig = Rig::start(settings());
     let listed = start_list_for_selection(&mut rig);
-    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.grant(
+        &["get_issue", "list_comments"],
+        shipped_timeout(),
+        false,
+        false,
+    );
     rig.select(&listed["ref"], SelectionReason::Gesture, None);
     rig.script([
         envelope(detail_fixture()["issue"].clone()),
@@ -1465,7 +1632,7 @@ fn detail_resolves_shared_issue_kind() {
     let contents: Value = serde_json::from_str(result.result.as_str()).unwrap();
     assert_eq!(contents["records"][0]["issue"], listed);
     let execution = linear_execution(&mut rig, "detail");
-    assert_eq!(execution["plugin"]["release"], "1.0.1");
+    assert_eq!(execution["plugin"]["release"], "1.1.0");
     assert_eq!(
         execution["params"],
         json!({"workspace":"Acme","team":"eng"})

@@ -345,14 +345,23 @@ describe('partialNotice', () => {
 
   it('names each failed source once', () => {
     expect(partialNotice([error('jira', 'rate_limited'), error('gh'), error('jira', 'rate_limited')])).toBe(
-      'Some sources failed: jira (rate_limited), gh (source_failed).',
+      'Some sources failed: jira (rate_limited), gh (source_failed). m',
     );
+  });
+
+  it("adds the first error's message as one plain line of at most 256 characters", () => {
+    const say = (message: string) => partialNotice([{ ...error('gh'), message }, error('jira')])!;
+    const head = 'Some sources failed: gh (source_failed), jira (source_failed).';
+    expect(say('Run\n\tthis \u202enow\u0007 ')).toBe(`${head} Run this now`);
+    expect(say(' \n ')).toBe(head);
+    expect(say('é'.repeat(256))).toBe(`${head} ${'é'.repeat(256)}`);
+    expect(say('😀'.repeat(257))).toBe(`${head} ${'😀'.repeat(255)}…`);
   });
 
   it('shows five and counts the rest', () => {
     const errors = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((s) => error(s));
     expect(partialNotice(errors)).toBe(
-      'Some sources failed: a (source_failed), b (source_failed), c (source_failed), d (source_failed), e (source_failed), and 2 more.',
+      'Some sources failed: a (source_failed), b (source_failed), c (source_failed), d (source_failed), e (source_failed), and 2 more. m',
     );
     expect(partialNotice(errors.slice(0, 5))).not.toContain('more');
   });

@@ -119,6 +119,9 @@ fn code_name(code: ErrorCode) -> &'static str {
         ErrorCode::NoAgentStatus => "no_agent_status",
         ErrorCode::TerminalBusy => "terminal_busy",
         ErrorCode::NotOwner => "not_owner",
+        ErrorCode::VersionChanged => "version_changed",
+        ErrorCode::NotApproved => "not_approved",
+        ErrorCode::PageProblem => "page_problem",
         ErrorCode::Internal => "internal",
     }
 }

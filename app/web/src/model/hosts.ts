@@ -8,6 +8,7 @@ import {
   parseHostId,
   parseTermId,
 } from './ids';
+import { type PanelThread, parsePanelThread } from './panelThreads';
 import { type SpaceKey, spaceKeyId } from './space';
 
 export type TerminalState = 'running' | 'waiting' | 'idle' | 'exited' | 'unknown';
@@ -29,11 +30,13 @@ export interface AgentView {
   kind: AgentKind | null;
   progress: number | null;
   msg: string | null;
+  /** The program, as it reports itself. */
+  app: string | null;
   turn: DecimalU64;
 }
 
-/** How an event subscription delivers into a terminal. */
-export type SubscriptionDelivery = 'prompt' | 'stream';
+/** How an event subscription delivers to a terminal's agent. */
+export type SubscriptionDelivery = 'prompt' | 'stream' | 'inbox';
 
 export interface TerminalSummary {
   id: TermId;
@@ -42,8 +45,19 @@ export interface TerminalSummary {
   state: TerminalState;
   /** `null` when the program has made no report, so the row shows no agent badge. */
   agent: AgentView | null;
-  /** The delivery of the subscription that types into the terminal, `null` when none does. */
+  /** The delivery of the subscription of the terminal's agent, `null` when it has none. */
   subscribed: SubscriptionDelivery | null;
+  /** The daemon's reason Describe can't reach the terminal's agent, `null` when it can or there is no agent. */
+  promptRefusal: string | null;
+  /** The folder it runs in. */
+  cwd?: string;
+}
+
+/** A subscribed agent session that is matched to no terminal. */
+export interface SessionView {
+  id: string;
+  agent: string;
+  title: string | null;
 }
 
 export interface SpaceView {
@@ -51,12 +65,71 @@ export interface SpaceView {
   /** What the rail calls the space: the daemon's name for it (herdr's space name, else the folder's). */
   name: string;
   terminals: TerminalSummary[];
+  sessions: SessionView[];
 }
 
 /** The backend that owns a host's terminals. `instance` tells one backend of that kind from another. */
 export interface BackendView {
   id: string;
   instance: string | null;
+}
+
+const ITEM_STATUSES = ['todo', 'in_progress', 'waiting_on_operator', 'blocked', 'done'] as const;
+const PRESENCES = ['here', 'moved', 'other_program', 'gone'] as const;
+
+export type ItemStatus = (typeof ITEM_STATUSES)[number];
+/** Where an item's agent is: in its space, in another one, replaced in its terminal, or gone. */
+export type OwnerPresence = (typeof PRESENCES)[number];
+
+/** The agent that registered an item. `app` is empty when it named no program. */
+export interface ItemOwner {
+  terminal: TermId;
+  app: string;
+  presence: OwnerPresence;
+}
+
+/** Where an item leads: a web page, a panel of its space, or a Markdown file of its folder. */
+export type ItemLink =
+  | { url: string }
+  /** The title as it was when the agent gave the link, one safe line. */
+  | { panel: { id: string; title: string | null } }
+  | { file: string };
+
+/** One thing an agent registered for the user. All text but the title may be anything it wrote. */
+export interface TrackerItem {
+  id: DecimalU64;
+  /** The space's path on the item's host. */
+  space: string;
+  /** One line, safe to show. */
+  title: string;
+  status: ItemStatus;
+  /** Markdown. */
+  detail: string | null;
+  links: ItemLink[];
+  owner: ItemOwner | null;
+  writtenMs: number;
+  checkedMs: number;
+  /** Since when it has its status. */
+  statusMs: number;
+  doneBy: 'agent' | 'user' | null;
+  /** Until when the user has put it off, also once that time has passed. */
+  postponedUntilMs: number | null;
+  /** The user's Start of the item, while it has one. */
+  start: PanelThread | null;
+}
+
+/** A request of a panel's thread that an agent answered with a question. The title and the text are one safe line. */
+export interface Question {
+  /** The space's path on the question's host. */
+  space: string;
+  panel: string;
+  request: DecimalU64;
+  title: string | null;
+  text: string;
+  askedMs: number;
+  /** The agent an answer goes to. */
+  agent: ItemOwner | null;
+  closed: boolean;
 }
 
 export interface HostView {
@@ -70,6 +143,14 @@ export interface HostView {
   connectionNumber: DecimalU64;
   /** `null` until the host's first terminal list has arrived. */
   backend: BackendView | null;
+  /** The host's Tracker, in the daemon's order; the last one of a host that dropped. None is empty. */
+  tracker?: TrackerItem[];
+  /** The newest Tracker was too large to be sent: `tracker` is the last one that was. */
+  trackerUnsent?: boolean;
+  /** The questions that wait for the user, the oldest first; the last ones of a host that dropped. None is empty. */
+  questions?: Question[];
+  /** All that wait, also those `questions` leaves out. */
+  questionsTotal?: number;
 }
 
 export interface ConfigStatus {
@@ -165,13 +246,14 @@ function parseAgent(value: unknown, what: string): AgentView | null {
     kind: kind as AgentKind | null,
     progress,
     msg: nullableStr(r['msg'], `${what}.msg`),
+    app: nullableStr(r['app'], `${what}.app`),
     turn: parseDecimalU64(r['turn']),
   };
 }
 
 function parseSubscribed(value: unknown, what: string): SubscriptionDelivery | null {
-  if (value === null || value === 'prompt' || value === 'stream') return value;
-  throw new ModelError(`${what} must be null, "prompt" or "stream"`);
+  if (value === null || value === 'prompt' || value === 'stream' || value === 'inbox') return value;
+  throw new ModelError(`${what} must be null, "prompt", "stream" or "inbox"`);
 }
 
 function parseTerminal(value: unknown, what: string): TerminalSummary {
@@ -187,6 +269,17 @@ function parseTerminal(value: unknown, what: string): TerminalSummary {
     state: state as TerminalState,
     agent: parseAgent(r['agent'], `${what}.agent`),
     subscribed: parseSubscribed(r['subscribed'], `${what}.subscribed`),
+    promptRefusal: nullableStr(r['promptRefusal'], `${what}.promptRefusal`),
+    ...(r['cwd'] === undefined ? {} : { cwd: str(r['cwd'], `${what}.cwd`) }),
+  };
+}
+
+function parseSession(value: unknown, what: string): SessionView {
+  const r = asRecord(value, what);
+  return {
+    id: str(r['id'], `${what}.id`),
+    agent: str(r['agent'], `${what}.agent`),
+    title: nullableStr(r['title'], `${what}.title`),
   };
 }
 
@@ -202,6 +295,7 @@ function parseSpace(value: unknown, what: string): SpaceView {
     terminals: array(r['terminals'], `${what}.terminals`).map((t, i) =>
       parseTerminal(t, `${what}.terminals[${i}]`),
     ),
+    sessions: array(r['sessions'], `${what}.sessions`).map((s, i) => parseSession(s, `${what}.sessions[${i}]`)),
   };
 }
 
@@ -212,6 +306,102 @@ function parseBackend(value: unknown, what: string): BackendView | null {
     id: str(r['id'], `${what}.id`),
     instance: nullableStr(r['instance'], `${what}.instance`),
   };
+}
+
+function oneOf<T extends string>(words: readonly T[], value: unknown, what: string): T {
+  const word = words.find((known) => known === value);
+  if (word === undefined) throw new ModelError(`${what} is not a known word`);
+  return word;
+}
+
+/** A time a date can hold, or none: an odd one never costs the item its row. */
+const shownTime = (value: unknown): number | null =>
+  typeof value === 'number' && value >= 0 && value <= 8_640_000_000_000_000 ? value : null;
+
+function timeMs(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ModelError(`${what} must be a time in milliseconds`);
+  }
+  return value;
+}
+
+function parseOwner(value: unknown, what = 'item.owner'): ItemOwner | null {
+  if (value === null) return null;
+  const r = asRecord(value, what);
+  return {
+    terminal: parseTermId(r['terminal'], `${what}.terminal`),
+    app: str(r['app'], `${what}.app`),
+    presence: oneOf(PRESENCES, r['presence'], `${what}.presence`),
+  };
+}
+
+function parseItemLink(value: unknown): ItemLink {
+  const link = asRecord(value, 'item.link');
+  if (link['panel'] !== undefined) {
+    const panel = asRecord(link['panel'], 'item.link.panel');
+    return { panel: { id: str(panel['id'], 'item.link.panel.id'), title: nullableStr(panel['title'], 'item.link.panel.title') } };
+  }
+  if (link['file'] !== undefined) return { file: str(link['file'], 'item.link.file') };
+  return { url: str(link['url'], 'item.link.url') };
+}
+
+function parseItem(value: unknown): TrackerItem {
+  const r = asRecord(value, 'item');
+  return {
+    id: parseDecimalU64(r['id']),
+    space: str(r['space'], 'item.space'),
+    title: str(r['title'], 'item.title'),
+    status: oneOf(ITEM_STATUSES, r['status'], 'item.status'),
+    detail: nullableStr(r['detail'], 'item.detail'),
+    links: array(r['links'], 'item.links').map(parseItemLink),
+    owner: parseOwner(r['owner']),
+    writtenMs: timeMs(r['writtenMs'], 'item.writtenMs'),
+    checkedMs: timeMs(r['checkedMs'], 'item.checkedMs'),
+    statusMs: timeMs(r['statusMs'], 'item.statusMs'),
+    doneBy: r['doneBy'] === null ? null : oneOf(['agent', 'user'], r['doneBy'], 'item.doneBy'),
+    postponedUntilMs: shownTime(r['postponedUntilMs']),
+    start: r['start'] === null ? null : parsePanelThread(r['start']),
+  };
+}
+
+/** The items that can be read. One that can't is left out: it must not cost the host its spaces. */
+function parseTracker(value: unknown): TrackerItem[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item: unknown) => {
+    try {
+      return [parseItem(item)];
+    } catch {
+      return [];
+    }
+  });
+}
+
+function parseQuestion(value: unknown): Question {
+  const r = asRecord(value, 'question');
+  return {
+    space: str(r['space'], 'question.space'),
+    panel: str(r['panel'], 'question.panel'),
+    request: parseDecimalU64(r['request']),
+    title: nullableStr(r['title'], 'question.title'),
+    text: str(r['text'], 'question.text'),
+    askedMs: timeMs(r['askedMs'], 'question.askedMs'),
+    agent: parseOwner(r['agent'], 'question.agent'),
+    closed: bool(r['closed'], 'question.closed'),
+  };
+}
+
+const parseCount = (value: unknown): number => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : 0);
+
+/** As `parseTracker`: one question that can't be read is left out. */
+function parseQuestions(value: unknown): Question[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((question: unknown) => {
+    try {
+      return [parseQuestion(question)];
+    } catch {
+      return [];
+    }
+  });
 }
 
 function parseHost(value: unknown, what: string): HostView {
@@ -225,6 +415,10 @@ function parseHost(value: unknown, what: string): HostView {
     spacesLive: bool(r['spacesLive'], `${what}.spacesLive`),
     connectionNumber: parseDecimalU64(r['connectionNumber']),
     backend: parseBackend(r['backend'], `${what}.backend`),
+    tracker: parseTracker(r['tracker']),
+    trackerUnsent: r['trackerUnsent'] === true,
+    questions: parseQuestions(r['questions']),
+    questionsTotal: parseCount(r['questionsTotal']),
   };
   if (host.hostId === null && host.spaces.length > 0) {
     throw new ModelError(`${what} has spaces but no hostId`);

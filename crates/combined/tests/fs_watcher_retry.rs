@@ -63,7 +63,7 @@ fn an_unreadable_project_is_an_error_and_arms_once_readable() {
     chmod(&folder, 0o700);
     watcher.watch(&space).unwrap();
     assert!(watcher.is_armed(&space));
-    assert_eq!(watcher.watched_paths().len(), 2);
+    assert_eq!(watcher.watched_paths().len(), 1);
 }
 
 const CHILD: &str = "COMBINED_ARM_RETRY_CHILD";
@@ -142,8 +142,8 @@ fn child_retries_a_failed_late_arm_under_steady_requests() {
     set_soft_limit(SMALL_LIMIT);
     let (tx, _rx) = mpsc::unbounded_channel();
     let watcher = SpaceWatcher::with_arm_retry(tx, RETRY).unwrap();
-    // 9 spaces, the busy one and the failing one's folder fill the platform's 21 paths but one.
-    for n in 0..9 {
+    // 20 spaces and the busy one fill the platform's 21 paths.
+    for n in 0..20 {
         watcher
             .watch(&space_in(&scratch, &format!("s{n}"), true))
             .unwrap();
@@ -155,18 +155,20 @@ fn child_retries_a_failed_late_arm_under_steady_requests() {
 
     // Its `.workspace/` appears with no path left to watch it with, so the arm fails.
     fs::create_dir(Path::new(&failing.0).join(".workspace")).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(RETRY + Duration::from_millis(500));
     assert!(!watcher.is_armed(&failing));
     set_soft_limit(RAISED_LIMIT);
 
-    // Another space's `.workspace/` comes and goes faster than the retry interval.
+    // Events name another space's `.workspace/` faster than the retry interval, and each has
+    // the watcher look at it. Its mode changes: a removed one is no longer watched, so its
+    // return would bring no event.
     let workspace = Path::new(&busy.0).join(".workspace");
     let deadline = Instant::now() + RETRY * 5;
     while Instant::now() < deadline && !watcher.is_armed(&failing) {
-        let _ = fs::remove_dir_all(&workspace);
-        std::thread::sleep(Duration::from_millis(100));
-        let _ = fs::create_dir(&workspace);
-        std::thread::sleep(Duration::from_millis(100));
+        for mode in [0o700, 0o755] {
+            chmod(&workspace, mode);
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     assert!(
         watcher.is_armed(&failing),

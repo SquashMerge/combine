@@ -1,3 +1,4 @@
+import type { SiteAccess } from '../../model/panelView';
 import type { LogPause } from '../../model/logPause';
 import type { TableSession, TableToolbarSlot } from '../../model/tableSession';
 import { rowIdentities } from '../../model/tableView';
@@ -14,9 +15,10 @@ import {
 } from '../../model/records';
 import { failure, failureFrom } from '../outcome';
 import { drawChart } from './chart';
-import { drawLog } from './log';
+import { drawLog, eventRow, lineRow } from './log';
 import { drawTable } from './table';
 import type { LiveTable, ViewTableOptions } from './table';
+import { drawObjects } from './objects';
 import './records.css';
 
 interface RecordsOptions {
@@ -27,8 +29,12 @@ interface RecordsOptions {
   logPause?: LogPause<DocumentFragment>;
   /** Where a table's view state and live table live, so they outlast this drawing. */
   table?: TableSession<DocumentFragment>;
+  /** Where a table keeps its sort, free-text box and position, so they outlast this drawing. */
+  memory?: SiteAccess;
   /** The panel's slot on a table's toolbar line, right after the row count, for its status. */
   status?: TableToolbarSlot;
+  /** Whether a log is the Events panel's, whose lines say what they are about. */
+  events?: boolean;
 }
 
 function wrapRecords(content: HTMLElement): HTMLElement {
@@ -65,16 +71,22 @@ export async function renderRecords(
           onOpen: options.onOpen,
           nowMs: options.nowMs,
           keys: rowIdentities(result.records, rows),
+          source: { recordType: descriptor.recordType, records: result.records },
           session: options.table,
+          ...(options.memory === undefined ? {} : { memory: options.memory }),
           ...(options.status === undefined ? {} : { status: options.status }),
         }).root;
         break;
       }
       case 'log':
-        content = drawLog(result.records, options.logPause, result.envelopeBytes);
+        content = drawLog(result.records, options.logPause, result.envelopeBytes, descriptor.recordType,
+          options.events === true ? eventRow : lineRow);
         break;
       case 'chart':
         content = drawChart(descriptor.xAxis, result.records);
+        break;
+      case 'object':
+        content = drawObjects(result.records, options.nowMs);
         break;
       case null:
         return failure(`Records of type ${displayCell(descriptor.recordType)} can't be drawn.`);

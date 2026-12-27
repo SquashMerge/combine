@@ -13,32 +13,41 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::mem::take;
 
-use combine_protocol::{CreatedBy, PanelError, PanelState, Renderer, SkippedPanel, MAX_FRAME_LEN};
+use combine_protocol::{
+    CreatedBy, PageHosts, PanelError, PanelState, Renderer, SkippedPanel, MAX_FRAME_LEN,
+};
 
 use crate::core::event_bus::{BuiltIn, BuiltInNote};
 use crate::core::layout_sync::store_error_detail;
 use crate::core::machine::Core;
 use crate::core::panel_file::{
-    clip_text, content_file, created_by_refusal, encode_view_panel, panel_reply_len,
+    clip_text, content_name, created_by_refusal, encode_view_panel, panel_reply_len,
     parse_view_panel, valid_idempotency_key, valid_placement, valid_title, CONTENT_READ_MAX_BYTES,
-    KEY_RULE, PANEL_ERROR_TEXT_MAX, PLACEMENT_RULE, SCRATCH_FILE, SOURCE_MAX_BYTES, TITLE_RULE,
+    KEY_RULE, PAGE_INDEX_FILE, PANEL_ERROR_TEXT_MAX, PLACEMENT_RULE, SCRATCH_FILE,
+    SOURCE_MAX_BYTES, TITLE_RULE,
 };
 use crate::core::panels::{
-    panel_folder_refusal, valid_panel_folder, PanelSkip, MAX_PANELS, PANELS_DIR, PANEL_FILE,
-    PANEL_LIST_MAX, PANEL_MAX_BYTES,
+    panel_folder_refusal, valid_panel_folder, PanelSkip, MAX_PANELS, PANELS_DIR, PANELS_ENTRIES,
+    PANEL_FILE, PANEL_LIST_MAX, PANEL_MAX_BYTES,
 };
+use crate::core::plugins::{chosen_worktree, is_changes_reference, WORKTREE_PARAM};
 use crate::core::records::RecordTypeRegistry;
 use crate::core::records_panel::check_records_file;
 use crate::core::spawn::PanelRead;
+use crate::core::web_pages::PAGE_QUIET_MS;
 use crate::model::{
-    ContentHash, Lifetime, Millis, PanelBody, PluginPanelFile, PluginRef, SpaceId, ViewPanelFile,
+    ContentHash, FollowedPath, Lifetime, Millis, PanelBody, PanelPresence, PluginPanelFile,
+    PluginRef, SpaceId, ViewPanelFile,
 };
 use crate::ports::{
-    DiagramCheckError, DiagramVerdict, DirListing, EntryKind, FileMark, ScratchDir, ScratchListing,
-    StoreError,
+    DiagramCheckError, DiagramVerdict, DirListing, EntryKind, FileMark, FileProblem, FollowedText,
+    ScratchDir, ScratchListing, StoreError, PAGE_FILE_MAX_BYTES,
 };
 
+mod followed;
 mod scratch;
+
+use followed::FollowState;
 
 /// The most diagram checks that run at once.
 pub const MAX_CHECKS_IN_FLIGHT: usize = 2;
@@ -90,8 +99,10 @@ impl Default for PanelTiming {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateOutcome {
     pub view: PanelView,
-    /// False when an idempotency key found the panel an earlier call made.
+    /// False when the answer is a panel the space already had.
     pub created: bool,
+    /// That panel was found by the project file the call asked for, not by its idempotency key.
+    pub same_file: bool,
 }
 
 /// Where a create's first write stands ([`PanelStore::create_landing`]).
@@ -100,6 +111,17 @@ pub enum CreateLanding {
     Writing,
     Landed,
     Lost,
+}
+
+/// How an opened file's panel stands ([`PanelStore::open_landing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenLanding {
+    /// Open, and in its file.
+    Landed,
+    /// Open, with its first write still to land.
+    Writing,
+    /// Closed, gone or showing something else.
+    Gone,
 }
 
 /// A request to make a panel.
@@ -112,7 +134,7 @@ pub struct PanelCreate {
     pub idempotency_key: Option<String>,
     pub created_by: Option<CreatedBy>,
     pub placement: Option<String>,
-    /// The source of a static panel; empty for a plugin panel.
+    /// The source of a static panel; ignored for a plugin or file panel.
     pub content: String,
 }
 
@@ -133,6 +155,8 @@ pub struct PanelView {
     pub revision: u64,
     pub state: PanelState,
     pub error: Option<PanelError>,
+    /// Why the file a file panel follows can't be shown now, while its last text still is.
+    pub followed_problem: Option<PanelError>,
     pub file_error: Option<String>,
     pub dropped: Option<u64>,
     /// The latest read of the panel's files came from the fallback copy.
@@ -193,7 +217,8 @@ pub enum SaveEnd {
 /// Work for the server to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelEffect {
-    /// Start reporting changes in the space; answer nothing.
+    /// Start reporting changes in the space; answer nothing. The effects after it
+    /// wait until it ends.
     Watch {
         space: SpaceId,
     },
@@ -221,6 +246,12 @@ pub enum PanelEffect {
         ticket: SaveTicket,
         at: PanelFolder,
         files: Vec<(&'static str, FileMark)>,
+    },
+    /// Read the project file a panel follows; answer with [`PanelStore::apply_followed`].
+    ReadFollowed {
+        space: SpaceId,
+        panel: String,
+        path: FollowedPath,
     },
     /// Check a Mermaid source; answer with [`PanelStore::apply_check`].
     Check {
@@ -287,6 +318,12 @@ pub enum PanelApiError {
     UnknownSpace,
     SpaceLoading,
     SelectionLoading,
+    /// The space's layout hasn't had its first read, so a placement can't be checked.
+    LayoutLoading,
+    /// The space's layout file is invalid or can't be read.
+    LayoutUnusable {
+        why: String,
+    },
     UnknownPanel {
         id: String,
     },
@@ -358,6 +395,10 @@ impl fmt::Display for PanelApiError {
             }
             PanelApiError::SelectionLoading =>
                 f.write_str("the space's selection bindings are still loading; try again"),
+            PanelApiError::LayoutLoading => {
+                f.write_str("this space's layout is still being read; try again")
+            }
+            PanelApiError::LayoutUnusable { why } => f.write_str(why),
             PanelApiError::UnknownPanel { id } => write!(f, "the space has no panel {id}"),
             PanelApiError::Removed { id } => write!(f, "the panel {id} was removed"),
             PanelApiError::ReadOnly => {
@@ -493,6 +534,10 @@ struct ScratchGlobal {
     stamped: BTreeMap<ScratchDir, Stamp>,
     /// Closes whose delete failed, until the server answers them.
     failures: Vec<DeleteFailure>,
+    /// The scratch panels that ended for good since the server last asked.
+    ended: Vec<(SpaceId, String)>,
+    /// The panels made since the server last asked.
+    made: Vec<(SpaceId, String)>,
 }
 
 impl ScratchGlobal {
@@ -556,6 +601,11 @@ struct Record {
     reopen_refused: Option<ReopenRefusal>,
     /// The last body a `Changed` or `PluginChanged` event told the caller about was a plugin's.
     wire_plugin: bool,
+    /// What is known of the file a file panel follows; unused for the others.
+    follow: FollowState,
+    /// The first file of a web panel's page while it waits to be written ([`PAGE_INDEX_FILE`] is
+    /// then pending); a page is never read back here.
+    index: Option<String>,
 }
 
 impl Record {
@@ -596,12 +646,20 @@ impl Record {
             reopen_wanted: false,
             reopen_refused: None,
             wire_plugin,
+            follow: FollowState::default(),
+            index: None,
         }
     }
 
-    /// The content file of a static panel; a plugin panel has none.
+    /// Drops what waits to be written.
+    fn drop_pending(&mut self) {
+        self.pending.clear();
+        self.index = None;
+    }
+
+    /// The content file of a static panel; the others have none.
     fn content(&self) -> Option<&'static str> {
-        self.file.body.renderer().map(content_file)
+        content_name(&self.file.body)
     }
 
     fn live(&self) -> bool {
@@ -841,6 +899,7 @@ fn records_error(text: &str) -> Option<PanelError> {
 fn content_error(renderer: Renderer, content: &str) -> Option<PanelError> {
     match renderer {
         Renderer::Records => records_error(content),
+        Renderer::Web => None,
         Renderer::Mermaid | Renderer::Markdown => {
             (content.len() > SOURCE_MAX_BYTES).then(|| too_large_source(content.len() as u64))
         }
@@ -913,6 +972,9 @@ struct SpaceState {
     relist_at: Option<Millis>,
     relist_debounce: Option<(Millis, Millis)>,
     folders: BTreeMap<String, FolderState>,
+    /// The panel folders the last listing found, less those deleted since. A folder isn't kept
+    /// as empty or as not read unless it is one of these: its read may come after it went.
+    on_disk: BTreeSet<String>,
     records: BTreeMap<String, Record>,
     selection_incarnation: u64,
     /// Typed observations survive shadow release and partial omission, independently of
@@ -930,6 +992,8 @@ struct SpaceState {
     waiting_scratch: Vec<ScratchDir>,
     /// Scratch folders of this space whose files are being read.
     scratch_reading: BTreeMap<String, ScratchLoad>,
+    /// The space rests: no followed file is read for a change or to try again.
+    follow_rests: bool,
 }
 
 type Signature = (BTreeMap<String, String>, Option<String>);
@@ -947,6 +1011,7 @@ impl SpaceState {
             relist_at: None,
             relist_debounce: None,
             folders: BTreeMap::new(),
+            on_disk: BTreeSet::new(),
             records: BTreeMap::new(),
             selection_incarnation: 0,
             selection_symlinks: BTreeSet::new(),
@@ -959,6 +1024,7 @@ impl SpaceState {
             removed: VecDeque::new(),
             waiting_scratch: Vec::new(),
             scratch_reading: BTreeMap::new(),
+            follow_rests: false,
         }
     }
 
@@ -977,6 +1043,17 @@ impl SpaceState {
         let by_quiet = range.1.saturating_add(Millis(self.timing.debounce_ms));
         let by_wait = range.0.saturating_add(Millis(self.timing.max_wait_ms));
         by_quiet.min(by_wait)
+    }
+
+    /// When a changed panel folder is read. The sites of a web panel are part of its page, which
+    /// is read sooner than another panel's files.
+    fn panel_due(&self, id: &str, range: (Millis, Millis)) -> Millis {
+        let web = |rec: &Record| matches!(rec.file.body, PanelBody::Web(_));
+        let due = self.debounce_due(range);
+        if self.records.get(id).is_some_and(web) {
+            return due.min(range.1.saturating_add(Millis(PAGE_QUIET_MS)));
+        }
+        due
     }
 
     fn update_loaded(&mut self, scratch: &ScratchGlobal) {
@@ -1057,10 +1134,15 @@ impl SpaceState {
             space: self.id.clone(),
             id: id.to_owned(),
             lifetime: rec.lifetime,
-            file: rec.file.clone(),
+            file: shown_file(&rec.file),
             revision: rec.revision,
             state: rec.state,
             error: if rec.live() { rec.error.clone() } else { None },
+            followed_problem: rec
+                .follow
+                .problem_beside_text()
+                .filter(|_| rec.live())
+                .cloned(),
             file_error: rec.file_error.clone(),
             dropped: rec.dropped,
             read_only: rec.read_only,
@@ -1072,10 +1154,11 @@ impl SpaceState {
             space: self.id.clone(),
             id: entry.id.clone(),
             lifetime: entry.lifetime,
-            file: entry.file.clone(),
+            file: shown_file(&entry.file),
             revision: entry.revision,
             state: PanelState::Removed,
             error: None,
+            followed_problem: None,
             file_error: None,
             dropped: None,
             read_only: false,
@@ -1153,7 +1236,10 @@ impl SpaceState {
                 space: self.id.clone(),
                 panel: id.to_owned(),
             },
-            PanelBody::Static(_) | PanelBody::Plugin(_) => PanelEvent::Changed {
+            PanelBody::Static(_)
+            | PanelBody::Plugin(_)
+            | PanelBody::File(_)
+            | PanelBody::Web(_) => PanelEvent::Changed {
                 space: self.id.clone(),
                 panel: id.to_owned(),
                 revision: rec.revision,
@@ -1214,7 +1300,8 @@ impl SpaceState {
     // ---- validation
 
     /// Starts validating the record's current source. `core_error` is what the core's own
-    /// checks found; Markdown ends validated at once and Mermaid is queued.
+    /// checks found; Markdown ends validated at once and Mermaid is queued. A file panel's state
+    /// comes from what was read of its file.
     fn begin_validation(&mut self, out: &mut Out, id: &str, core_error: Option<PanelError>) {
         let renderer = {
             let Some(rec) = self.records.get_mut(id) else {
@@ -1231,6 +1318,10 @@ impl SpaceState {
             rec.reopen_refused = None;
             rec.file.body.renderer()
         };
+        if self.settle_followed(out, id) {
+            self.changed(out, id);
+            return;
+        }
         let Some(renderer) = renderer else {
             // A plugin panel has no source to check; it is usable as soon as its file is read.
             if let Some(rec) = self.records.get_mut(id) {
@@ -1248,7 +1339,9 @@ impl SpaceState {
                     rec.error = Some(error);
                 }
                 None => match renderer {
-                    Renderer::Markdown | Renderer::Records => rec.state = PanelState::Validated,
+                    Renderer::Markdown | Renderer::Records | Renderer::Web => {
+                        rec.state = PanelState::Validated
+                    }
                     Renderer::Mermaid => {
                         rec.wants_check = true;
                         out.enqueue((self.id.clone(), id.to_owned()));
@@ -1268,8 +1361,9 @@ impl SpaceState {
         create: PanelCreate,
         ids: &mut dyn IdSource,
         wall_ms: u64,
+        placement: impl FnOnce() -> Result<(), PanelApiError>,
         guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
-    ) -> Result<(PanelView, bool), PanelApiError> {
+    ) -> Result<CreateOutcome, PanelApiError> {
         if let Some(detail) = &self.listing_failed {
             return Err(PanelApiError::ListingFailed {
                 detail: detail.clone(),
@@ -1283,6 +1377,12 @@ impl SpaceState {
                 field: "lifetime",
                 why: "a plugin panel is persistent".to_owned(),
             });
+        }
+        if create.lifetime == Lifetime::Scratch && matches!(create.body, PanelBody::File(_)) {
+            return Err(invalid_field("lifetime", FILE_LIFETIME_RULE));
+        }
+        if create.lifetime == Lifetime::Scratch && matches!(create.body, PanelBody::Web(_)) {
+            return Err(invalid_field("lifetime", WEB_LIFETIME_RULE));
         }
         if create.lifetime == Lifetime::Persistent
             && create.body.renderer() == Some(Renderer::Records)
@@ -1322,8 +1422,34 @@ impl SpaceState {
                 rec.live() && rec.file.idempotency_key.as_deref() == Some(key.as_str())
             });
             if let Some((id, rec)) = same {
-                return Ok((self.view_of(id, rec), false));
+                return Ok(CreateOutcome {
+                    view: self.view_of(id, rec),
+                    created: false,
+                    same_file: false,
+                });
             }
+        }
+        let followed = match &create.body {
+            PanelBody::File(path) => Some(path.clone()),
+            PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_) => None,
+        };
+        let same_file = |view| CreateOutcome {
+            view,
+            created: false,
+            same_file: true,
+        };
+        if let Some(view) = followed
+            .as_ref()
+            .and_then(|path| self.live_file_panel(path))
+        {
+            return Ok(same_file(view));
+        }
+        placement()?;
+        if let Some(id) = followed
+            .as_ref()
+            .and_then(|path| self.closed_file_panel(path))
+        {
+            return self.show_closed(out, &id, ids).map(same_file);
         }
         let file = ViewPanelFile {
             body: create.body,
@@ -1372,26 +1498,38 @@ impl SpaceState {
                 });
             }
         }
-        if let Some(renderer) = file.body.renderer() {
+        if let PanelBody::Static(renderer) = file.body {
             let encoded = panel_reply_len(&self.id, &id, renderer, &create.content);
             if encoded > MAX_FRAME_LEN as usize {
                 return Err(PanelApiError::TooLarge { encoded });
             }
         }
+        if matches!(file.body, PanelBody::Web(_)) {
+            index_size(&create.content)?;
+            plugin_file_size(&file, "hosts")?;
+        }
 
         let revision = ids.take_id();
+        let mut index = None;
         let content = match file.body {
             PanelBody::Static(_) => create.content,
-            PanelBody::Plugin(_) => String::new(),
+            PanelBody::Web(_) => {
+                index = Some(create.content);
+                String::new()
+            }
+            PanelBody::Plugin(_) | PanelBody::File(_) => String::new(),
         };
         let core_error = file
             .body
             .renderer()
             .and_then(|renderer| content_error(renderer, &content));
-        let content_name = file.body.renderer().map(content_file);
+        let content_name = content_name(&file.body);
         let mut rec = Record::new(file, content, revision);
         rec.hidden = core_error.is_some();
         rec.pending.extend(content_name);
+        rec.pending
+            .extend(index.is_some().then_some(PAGE_INDEX_FILE));
+        rec.index = index;
         rec.pending.insert(PANEL_FILE);
         self.forget(&id);
         self.skipped.remove(&id);
@@ -1412,7 +1550,11 @@ impl SpaceState {
         self.records.insert(id.clone(), rec);
         self.service(out, &id);
         self.begin_validation(out, &id, core_error);
-        self.view_now(&id).map(|view| (view, true))
+        self.view_now(&id).map(|view| CreateOutcome {
+            view,
+            created: true,
+            same_file: false,
+        })
     }
 
     fn view_now(&self, id: &str) -> Result<PanelView, PanelApiError> {
@@ -1427,6 +1569,7 @@ impl SpaceState {
         out: &mut Out,
         id: &str,
         update: PanelUpdate,
+        hosts: Option<PageHosts>,
         ids: &mut dyn IdSource,
         wall_ms: u64,
     ) -> Result<PanelView, PanelApiError> {
@@ -1445,6 +1588,13 @@ impl SpaceState {
         if update.content.is_some() && rec.file.body.renderer() == Some(Renderer::Records) {
             return Err(invalid_field("content", RECORDS_CONTENT_RULE));
         }
+        if update.content.is_some() && matches!(rec.file.body, PanelBody::File(_)) {
+            return Err(invalid_field("content", FILE_CONTENT_RULE));
+        }
+        let web = matches!(rec.file.body, PanelBody::Web(_));
+        if hosts.is_some() && !web {
+            return Err(invalid_field("hosts", "goes only with a web panel"));
+        }
         if rec.read_only {
             return Err(PanelApiError::ReadOnly);
         }
@@ -1456,13 +1606,13 @@ impl SpaceState {
                 return Err(invalid_field("title", TITLE_RULE));
             }
         }
-        if update.content.is_none() && update.title.is_none() {
+        if update.content.is_none() && update.title.is_none() && hosts.is_none() {
             return Err(invalid_field(
                 "update",
-                "must change the content or the title",
+                "must change the content or the title, or a web panel's hosts",
             ));
         }
-        if update.title.is_some() {
+        if update.title.is_some() || hosts.is_some() {
             if let Some(reason) = &rec.invalid {
                 return Err(PanelApiError::PanelFileInvalid {
                     reason: reason.clone(),
@@ -1479,6 +1629,18 @@ impl SpaceState {
             let mut file = rec.file.clone();
             file.title = title.clone();
             plugin_file_size(&file, "title")?;
+        }
+        if web {
+            let mut file = rec.file.clone();
+            if let Some(title) = &update.title {
+                file.title = title.clone();
+            }
+            if let Some(hosts) = &hosts {
+                file.body = PanelBody::Web(hosts.clone());
+            }
+            let field = if hosts.is_some() { "hosts" } else { "title" };
+            plugin_file_size(&file, field)?;
+            index_size(update.content.as_deref().unwrap_or_default())?;
         }
 
         let revision = ids.take_id();
@@ -1497,7 +1659,12 @@ impl SpaceState {
             rec.dropped = None;
             rec.save_retry_at = None;
             core_error = rec.core_error.clone();
-            if let Some(content) = update.content {
+            if web {
+                if let Some(content) = update.content {
+                    rec.index = Some(content);
+                    rec.pending.insert(PAGE_INDEX_FILE);
+                }
+            } else if let Some(content) = update.content {
                 core_error = rec
                     .file
                     .body
@@ -1513,9 +1680,80 @@ impl SpaceState {
                     rec.pending.insert(PANEL_FILE);
                 }
             }
+            if let Some(body) = hosts.map(PanelBody::Web) {
+                // Written even when it says so already: the sites widen once this save has landed.
+                rec.file.body = body;
+                rec.pending.insert(PANEL_FILE);
+            }
         }
         self.service(out, id);
         self.begin_validation(out, id, core_error);
+        self.view_now(id)
+    }
+
+    /// Makes the local changes panel `id` show `worktree`, its `panel.json`'s parameter.
+    fn show_worktree(
+        &mut self,
+        out: &mut Out,
+        id: &str,
+        worktree: Option<&str>,
+        ids: &mut dyn IdSource,
+        wall_ms: u64,
+    ) -> Result<PanelView, PanelApiError> {
+        let Some(rec) = self.records.get(id) else {
+            return self.missing(&out.scratch, id, Missing::Refuse);
+        };
+        if !rec.live() {
+            return Err(PanelApiError::Removed { id: id.to_owned() });
+        }
+        if rec.read_only {
+            return Err(PanelApiError::ReadOnly);
+        }
+        if let Some(unread) = &rec.unread {
+            return Err(unread_refusal(id, unread));
+        }
+        if let Some(reason) = &rec.invalid {
+            return Err(PanelApiError::PanelFileInvalid {
+                reason: reason.clone(),
+            });
+        }
+        let mut file = rec.file.clone();
+        let params = match &mut file.body {
+            PanelBody::Plugin(plugin) if is_changes_reference(&plugin.reference) => {
+                &mut plugin.params
+            }
+            _ => {
+                let why = "only a local changes panel shows a worktree";
+                return Err(invalid_field("worktree", why));
+            }
+        };
+        match worktree {
+            Some(path) => params.insert(WORKTREE_PARAM.to_owned(), path.into()),
+            None => params.remove(WORKTREE_PARAM),
+        };
+        if file == rec.file {
+            return self.view_now(id);
+        }
+        plugin_file_size(&file, "worktree")?;
+
+        let revision = ids.take_id();
+        let dir = self.scratch_dir(id);
+        if let Some(rec) = self.records.get_mut(id) {
+            if rec.lifetime == Lifetime::Scratch || rec.pinning {
+                if let Some(stamp) = out.scratch.stamped.get_mut(&dir) {
+                    stamp.changed_at_ms = wall_ms;
+                }
+                if rec.lifetime == Lifetime::Scratch {
+                    rec.pending.insert(SCRATCH_FILE);
+                }
+            }
+            rec.revision = revision;
+            rec.dropped = None;
+            rec.save_retry_at = None;
+            rec.file = file;
+            rec.pending.insert(PANEL_FILE);
+        }
+        self.service(out, id);
         self.view_now(id)
     }
 
@@ -1551,8 +1789,11 @@ impl SpaceState {
         }
         rec.state = PanelState::Removed;
         rec.closed = true;
+        rec.drop_followed();
         rec.selection_member = None;
-        rec.pending.clear();
+        // What is dropped here is written if the panel is shown again as it is kept.
+        rec.save_failed |= rec.pending.contains(PANEL_FILE);
+        rec.drop_pending();
         rec.save_retry_at = None;
         rec.wants_check = false;
         rec.check_retry_at = None;
@@ -1625,7 +1866,7 @@ impl SpaceState {
         if let Some(rec) = self.records.get_mut(id) {
             rec.before_remove = Some((rec.state, rec.error.take()));
             rec.state = PanelState::Removed;
-            rec.pending.clear();
+            rec.drop_pending();
             rec.save_retry_at = None;
             rec.wants_check = false;
             rec.check_retry_at = None;
@@ -1690,6 +1931,13 @@ impl SpaceState {
                 expected: if create { None } else { Some(rec.known.1) },
             });
         }
+        if let Some(index) = &rec.index {
+            files.push(FileWrite {
+                file: PAGE_INDEX_FILE,
+                bytes: index.as_bytes().to_vec(),
+                expected: None,
+            });
+        }
         if rec.pending.contains(PANEL_FILE) {
             files.push(FileWrite {
                 file: PANEL_FILE,
@@ -1724,6 +1972,8 @@ impl SpaceState {
             if rec.lifetime == Lifetime::Persistent {
                 if rec.busy.is_some() || rec.delete_wanted {
                     self.deferred.insert(id.to_owned());
+                } else if self.folders.get(id) == Some(&FolderState::Symlink) {
+                    self.drop_persistent(out, id);
                 } else {
                     self.emit_read(out, id, PANEL_FILE);
                 }
@@ -1733,6 +1983,10 @@ impl SpaceState {
         if self.scratch_held(id) {
             let symlink = self.shadow_symlink(id);
             self.shadow(id, symlink);
+            if !self.on_disk.contains(id) {
+                // The change may be that the folder went.
+                self.list(out);
+            }
             return;
         }
         match self.folders.get(id).copied() {
@@ -1747,8 +2001,26 @@ impl SpaceState {
         }
     }
 
+    /// A folder no listing found isn't noted as not read in a full space: it may be gone, so the
+    /// space is listed instead.
     fn first_sight(&mut self, out: &mut Out, id: &str) {
-        self.admit_folder(out, id, self.count());
+        let held = self.count();
+        if held < MAX_PANELS || self.on_disk.contains(id) {
+            self.admit_folder(out, id, held);
+        } else {
+            self.folders.remove(id);
+            self.list(out);
+        }
+    }
+
+    /// Asks for a listing, unless one is about to start.
+    fn list(&self, out: &mut Out) {
+        let list = PanelEffect::ListWorkspace {
+            space: self.id.clone(),
+        };
+        if !out.effects.contains(&list) {
+            out.effects.push(list);
+        }
     }
 
     /// A folder the store doesn't read yet becomes `Reading` while the space holds fewer than
@@ -1801,6 +2073,8 @@ impl SpaceState {
         for (file, hash) in &report.written {
             if *file == PANEL_FILE {
                 rec.known.0 = FileMark::Hash(*hash);
+            } else if *file == PAGE_INDEX_FILE {
+                rec.index = None;
             } else {
                 rec.known.1 = FileMark::Hash(*hash);
             }
@@ -1816,7 +2090,7 @@ impl SpaceState {
                 self.selection_symlinks.contains(id),
             );
         }
-        let create_conflict = matches!(&report.end, SaveEnd::Conflict { file } if *file == PANEL_FILE)
+        let create_conflict = matches!(&report.end, SaveEnd::Conflict { file } if matches!(*file, PANEL_FILE | PAGE_INDEX_FILE))
             && rec.is_create_save();
         match report.end {
             SaveEnd::Done => {
@@ -1860,7 +2134,7 @@ impl SpaceState {
         }
     }
 
-    /// A create found a `panel.json`: the record is dropped as an outside removal drops it, and
+    /// A create found a `panel.json`, or a page: the record is dropped as an outside removal drops it, and
     /// the folder is read as found.
     fn create_gives_way(&mut self, out: &mut Out, id: &str) {
         let Some(rec) = self.records.remove(id) else {
@@ -1872,7 +2146,7 @@ impl SpaceState {
         self.log(
             out,
             format!(
-                "the panel {id} of {} isn't created: .workspace/{PANELS_DIR}/{id}/{PANEL_FILE} changed while it was written; the folder is read instead",
+                "the panel {id} of {} isn't created: .workspace/{PANELS_DIR}/{id} already holds a panel's files; the folder is read instead",
                 self.id.0
             ),
         );
@@ -1897,11 +2171,13 @@ impl SpaceState {
                 self.debounce.remove(id);
                 self.reread_at.remove(id);
                 self.deferred.remove(id);
-                self.folders.insert(id.to_owned(), FolderState::Empty);
+                // The folder isn't known any more, so the listing has it read if it is still
+                // there: files may have been written again since they were deleted (#487).
+                self.folders.remove(id);
+                self.on_disk.remove(id);
                 self.skipped.remove(id);
-                out.effects.push(PanelEffect::ListWorkspace {
-                    space: self.id.clone(),
-                });
+                out.scratch.ended.push((self.id.clone(), id.to_owned()));
+                self.list(out);
             }
             SaveEnd::Conflict { .. } => {
                 if take(&mut rec.selection_delete_symlink) {
@@ -1911,10 +2187,13 @@ impl SpaceState {
                     rec.state = state;
                     rec.error = error;
                 }
-                if rec.state == PanelState::Validating {
+                let (state, revision) = (rec.state, rec.revision);
+                if !self.settle_followed(out, id) && state == PanelState::Validating {
                     let key = (self.id.clone(), id.to_owned());
-                    if out.in_flight.get(&key) != Some(&rec.revision) {
-                        rec.wants_check = true;
+                    if out.in_flight.get(&key) != Some(&revision) {
+                        if let Some(rec) = self.records.get_mut(id) {
+                            rec.wants_check = true;
+                        }
                         out.enqueue(key);
                     }
                 }
@@ -1956,6 +2235,11 @@ impl SpaceState {
             return;
         }
         if stale {
+            return;
+        }
+        if self.folders.get(id) == Some(&FolderState::Symlink) {
+            // Asked for before the listing that found the symlink, or by a write's conflict.
+            self.drop_persistent(out, id);
             return;
         }
         let (got, fallback) = split_read(read);
@@ -2010,10 +2294,10 @@ impl SpaceState {
                         self.folders.insert(id.to_owned(), FolderState::Reading);
                         self.skipped.remove(id);
                     }
-                    match parsed.file.body.renderer() {
-                        Some(renderer) => {
+                    match content_name(&parsed.file.body) {
+                        Some(content) => {
                             self.reading.insert(id.to_owned(), parsed);
-                            self.emit_read(out, id, content_file(renderer));
+                            self.emit_read(out, id, content);
                         }
                         None => {
                             self.reading.remove(id);
@@ -2026,28 +2310,34 @@ impl SpaceState {
         }
     }
 
-    fn json_missing(&mut self, out: &mut Out, id: &str) {
+    /// The folder no longer offers a panel: a record of it leaves the space, remembered as
+    /// removed. Whether there was one. A change that still waits to settle is kept: it can be
+    /// newer than the read that found no panel (#487).
+    fn drop_persistent(&mut self, out: &mut Out, id: &str) -> bool {
         self.reading.remove(id);
-        self.debounce.remove(id);
         self.reread_at.remove(id);
         self.deferred.remove(id);
+        let Some(rec) = self.records.remove(id) else {
+            return false;
+        };
+        let listed = rec.live() || rec.closed;
+        self.remember(id, rec.lifetime, rec.file.clone(), rec.revision);
+        if listed {
+            out.events.push(self.dropped_event(id, &rec));
+        }
+        true
+    }
+
+    fn json_missing(&mut self, out: &mut Out, id: &str) {
         self.skipped.remove(id);
-        match self.records.remove(id) {
-            Some(rec) => {
-                self.selection_symlinks.remove(id);
-                let listed = rec.live() || rec.closed;
-                self.remember(id, rec.lifetime, rec.file.clone(), rec.revision);
-                if listed {
-                    out.events.push(self.dropped_event(id, &rec));
-                }
-                self.folders.insert(id.to_owned(), FolderState::Empty);
-                out.effects.push(PanelEffect::ListWorkspace {
-                    space: self.id.clone(),
-                });
-            }
-            None => {
-                self.folders.insert(id.to_owned(), FolderState::Empty);
-            }
+        if self.drop_persistent(out, id) {
+            self.selection_symlinks.remove(id);
+            self.list(out);
+        }
+        if self.on_disk.contains(id) {
+            self.folders.insert(id.to_owned(), FolderState::Empty);
+        } else {
+            self.folders.remove(id);
         }
     }
 
@@ -2141,7 +2431,7 @@ impl SpaceState {
         let Some(parsed) = self.reading.get(id) else {
             return;
         };
-        if parsed.file.body.renderer().map(content_file) != Some(file) {
+        if content_name(&parsed.file.body) != Some(file) {
             return;
         }
         let Some(parsed) = self.reading.remove(id) else {
@@ -2151,7 +2441,7 @@ impl SpaceState {
     }
 
     /// Both files of the panel were read: `got` is the content file's result, and `Missing` for a
-    /// plugin panel, which has none.
+    /// plugin or file panel, which has none.
     #[allow(clippy::too_many_arguments)]
     fn finish_read(
         &mut self,
@@ -2164,6 +2454,7 @@ impl SpaceState {
         ids: &mut dyn IdSource,
     ) {
         let renderer = parsed.file.body.renderer();
+        let content = content_name(&parsed.file.body);
         let reopening = self.records.get(id).is_some_and(|rec| rec.reopen_wanted);
         let (mark, source, core_error) = match got {
             Got::Failed(detail) => {
@@ -2174,8 +2465,8 @@ impl SpaceState {
                         rec.known.0 = parsed.json_mark;
                     }
                 }
-                if let Some(renderer) = renderer {
-                    self.read_failed(out, id, content_file(renderer), detail, now);
+                if let Some(content) = content {
+                    self.read_failed(out, id, content, detail, now);
                 }
                 return;
             }
@@ -2191,7 +2482,9 @@ impl SpaceState {
                 String::new(),
                 Some(match renderer {
                     Some(Renderer::Records) => too_large_records(size),
-                    Some(Renderer::Mermaid | Renderer::Markdown) | None => too_large_source(size),
+                    Some(Renderer::Mermaid | Renderer::Markdown | Renderer::Web) | None => {
+                        too_large_source(size)
+                    }
                 }),
             ),
             Got::Bytes { bytes, hash } => match renderer {
@@ -2242,7 +2535,7 @@ impl SpaceState {
                 if rec.reopen_wanted {
                     // A reopen shows a panel only when a load would: missing
                     // content is refused here, though discovery reads it as empty.
-                    let refusal = match (renderer.map(content_file), &core_error, &pair.1) {
+                    let refusal = match (content, &core_error, &pair.1) {
                         (Some(file), _, FileMark::Missing) => {
                             Some(ReopenRefusal::ContentMissing { file })
                         }
@@ -2274,11 +2567,16 @@ impl SpaceState {
                 }
                 rec.conflict_read = false;
                 rec.revision = ids.take_id();
+                let same_file = matches!((&rec.file.body, &parsed.file.body),
+                    (PanelBody::File(old), PanelBody::File(new)) if old == new);
                 rec.file = parsed.file;
                 if rec.selection_reference().is_none() {
                     rec.selection_omitted = false;
                 }
-                rec.source = source;
+                if !same_file {
+                    rec.source = source;
+                    rec.follow = FollowState::default();
+                }
                 rec.hidden = false;
                 rec.known = pair;
                 rec.file_error = None;
@@ -2287,7 +2585,7 @@ impl SpaceState {
                 rec.save_retry_at = None;
                 if !rec.pending.is_empty() {
                     rec.dropped = Some(old_revision);
-                    rec.pending.clear();
+                    rec.drop_pending();
                 }
                 self.reread_at.remove(id);
                 self.begin_validation(out, id, core_error);
@@ -2315,6 +2613,10 @@ impl SpaceState {
     // ---- outside changes
 
     fn on_change(&mut self, path: &str, now: Millis) {
+        if path == PANELS_ENTRIES {
+            bump_range(&mut self.relist_debounce, now);
+            return;
+        }
         if path == PANELS_DIR {
             bump_range(&mut self.relist_debounce, now);
             let known: Vec<String> = self
@@ -2365,6 +2667,20 @@ impl SpaceState {
         bump(&mut self.debounce, id, now);
     }
 
+    /// Asks for the panel folder and every known panel now, where a change waits to settle.
+    fn reread(&mut self, out: &mut Out, now: Millis) {
+        self.on_change(PANELS_DIR, now);
+        self.relist_debounce = None;
+        self.relist_at = None;
+        out.effects.push(PanelEffect::ListWorkspace {
+            space: self.id.clone(),
+        });
+        for id in std::mem::take(&mut self.debounce).into_keys() {
+            self.reread_at.remove(&id);
+            self.request_read(out, &id);
+        }
+    }
+
     fn on_listing(
         &mut self,
         out: &mut Out,
@@ -2394,6 +2710,7 @@ impl SpaceState {
             .collect();
         names.sort_by(|a, b| a.0.cmp(&b.0));
         let listed: BTreeSet<String> = names.iter().map(|(name, _)| name.clone()).collect();
+        self.on_disk.clone_from(&listed);
         let complete = !truncated
             && names
                 .iter()
@@ -2432,6 +2749,11 @@ impl SpaceState {
                 .get(&name)
                 .is_some_and(|rec| rec.lifetime == Lifetime::Persistent);
             if persistent {
+                if self.folders.get(&name) == Some(&FolderState::Symlink) {
+                    // The link went while a save or delete ran: the read after it decides.
+                    self.folders.insert(name.clone(), FolderState::Panel);
+                    self.skipped.remove(&name);
+                }
                 self.request_read(out, &name);
             } else {
                 self.folders.remove(&name);
@@ -2443,11 +2765,19 @@ impl SpaceState {
                 self.folders.insert(name.clone(), FolderState::Symlink);
                 self.skipped
                     .insert(name.clone(), PanelSkip::Symlink.reason());
+                if self.records.contains_key(name) {
+                    // The panel leaves the space now, or once its save or delete ends.
+                    self.request_read(out, name);
+                }
                 continue;
             }
             if self.folders.get(name) == Some(&FolderState::Symlink) {
-                self.folders.remove(name);
                 self.skipped.remove(name);
+                if self.records.contains_key(name) {
+                    self.folders.insert(name.clone(), FolderState::Panel);
+                } else {
+                    self.folders.remove(name);
+                }
             }
             let known = self.records.contains_key(name)
                 || self
@@ -2533,7 +2863,7 @@ impl SpaceState {
         let mut due: BTreeSet<String> = self
             .debounce
             .iter()
-            .filter(|(_, range)| self.debounce_due(**range) <= now)
+            .filter(|(id, range)| self.panel_due(id, **range) <= now)
             .map(|(id, _)| id.clone())
             .collect();
         due.extend(
@@ -2547,6 +2877,7 @@ impl SpaceState {
             self.reread_at.remove(&id);
             self.request_read(out, &id);
         }
+        self.tick_followed(out, now);
         let retries: Vec<String> = self
             .records
             .iter()
@@ -2579,8 +2910,8 @@ impl SpaceState {
     fn next_deadline(&self) -> Option<Millis> {
         let debounces = self
             .debounce
-            .values()
-            .map(|range| self.debounce_due(*range));
+            .iter()
+            .map(|(id, range)| self.panel_due(id, *range));
         let relist = self
             .relist_debounce
             .map(|range| self.debounce_due(range))
@@ -2594,6 +2925,7 @@ impl SpaceState {
             .chain(rereads)
             .chain(saves)
             .chain(checks)
+            .chain(self.followed_deadline())
             .min()
     }
 
@@ -2670,9 +3002,24 @@ fn bump_range(range: &mut Option<(Millis, Millis)>, now: Millis) {
     *range = Some((first, now));
 }
 
+const WEB_LIFETIME_RULE: &str = "a web page is persistent";
+const INDEX_SIZE_RULE: &str = "must be at most 10 MB, as any file of a page";
 const RECORDS_LIFETIME_RULE: &str =
     "a records panel is a scratch panel; the user pins it to keep it";
 const RECORDS_CONTENT_RULE: &str = "a records panel's records can't be changed; create a new panel";
+
+const FILE_LIFETIME_RULE: &str = "must be persistent: a file panel is never a scratch panel";
+const FILE_CONTENT_RULE: &str =
+    "can't be changed: a file panel has no content; edit the file itself";
+
+/// `file` as it is shown: a file panel without a title has its path as one.
+fn shown_file(file: &ViewPanelFile) -> ViewPanelFile {
+    let mut shown = file.clone();
+    if let (None, PanelBody::File(path)) = (&shown.title, &shown.body) {
+        shown.title = Some(path.as_str().to_owned());
+    }
+    shown
+}
 
 fn invalid_field(field: &'static str, rule: &str) -> PanelApiError {
     PanelApiError::InvalidField {
@@ -2691,6 +3038,14 @@ fn plugin_file_size(file: &ViewPanelFile, field: &'static str) -> Result<(), Pan
                 "{field} would make panel.json {encoded} bytes; the limit is {PANEL_MAX_BYTES}"
             ),
         });
+    }
+    Ok(())
+}
+
+/// Refuses a page's first file past what a page may hold.
+fn index_size(content: &str) -> Result<(), PanelApiError> {
+    if content.len() as u64 > PAGE_FILE_MAX_BYTES {
+        return Err(invalid_field("content", INDEX_SIZE_RULE));
     }
     Ok(())
 }
@@ -2807,11 +3162,13 @@ impl PanelStore {
         wall_ms: u64,
         ids: &mut dyn IdSource,
     ) -> Result<CreateOutcome, PanelApiError> {
-        self.create_guarded(space, create, now, wall_ms, ids, |_| Ok(()))
+        self.create_guarded(space, create, now, wall_ms, ids, || Ok(()), |_| Ok(()))
     }
 
-    /// Checks prospective plugin membership after ordinary validation and live retries,
-    /// but before allocating either identity or producing any store effect.
+    /// After a live retry has been answered, `placement` checks that the new panel has a tile to
+    /// go in; `guard` checks prospective plugin membership after the remaining validation. Both
+    /// run before allocating either identity or producing any store effect.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_guarded(
         &mut self,
         space: &SpaceId,
@@ -2819,15 +3176,22 @@ impl PanelStore {
         _now: Millis,
         wall_ms: u64,
         ids: &mut dyn IdSource,
+        placement: impl FnOnce() -> Result<(), PanelApiError>,
         guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
     ) -> Result<CreateOutcome, PanelApiError> {
         let result = self
             .in_space(space, |state, out| {
-                state.create(out, create, ids, wall_ms, guard)
+                state.create(out, create, ids, wall_ms, placement, guard)
             })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
-        result.map(|(view, created)| CreateOutcome { view, created })
+        if let Ok(outcome) = &result {
+            if outcome.created {
+                let made = (space.clone(), outcome.view.id.clone());
+                self.out.scratch.made.push(made);
+            }
+        }
+        result
     }
 
     pub fn update(
@@ -2839,13 +3203,85 @@ impl PanelStore {
         wall_ms: u64,
         ids: &mut dyn IdSource,
     ) -> Result<PanelView, PanelApiError> {
+        self.update_page(space, id, update, None, wall_ms, ids)
+    }
+
+    /// [`PanelStore::update`], which for a web panel can set its sites too. The `content` of one
+    /// is the page's first file.
+    pub fn update_page(
+        &mut self,
+        space: &SpaceId,
+        id: &str,
+        update: PanelUpdate,
+        hosts: Option<PageHosts>,
+        wall_ms: u64,
+        ids: &mut dyn IdSource,
+    ) -> Result<PanelView, PanelApiError> {
         let result = self
             .in_space(space, |state, out| {
-                state.update(out, id, update, ids, wall_ms)
+                state.update(out, id, update, hosts, ids, wall_ms)
             })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
         result
+    }
+
+    /// Makes a local changes panel show the worktree at `worktree`, or the space's folder.
+    pub fn show_worktree(
+        &mut self,
+        space: &SpaceId,
+        id: &str,
+        worktree: Option<&str>,
+        wall_ms: u64,
+        ids: &mut dyn IdSource,
+    ) -> Result<PanelView, PanelApiError> {
+        let result = self
+            .in_space(space, |state, out| {
+                state.show_worktree(out, id, worktree, ids, wall_ms)
+            })
+            .unwrap_or(Err(PanelApiError::UnknownSpace));
+        self.finish();
+        result
+    }
+
+    /// Whether the `panel.json` of the local changes panel `id` holds the choice of `worktree`,
+    /// asked while nothing is written or read: `Err` with why it couldn't be written, or `None`
+    /// when something else is there.
+    pub fn worktree_saved(
+        &self,
+        space: &SpaceId,
+        id: &str,
+        worktree: Option<&str>,
+    ) -> Result<(), Option<String>> {
+        let rec = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id));
+        let rec = rec.filter(|rec| rec.live()).ok_or(None)?;
+        let chosen = match &rec.file.body {
+            PanelBody::Plugin(file) => chosen_worktree(file),
+            _ => return Err(None),
+        };
+        if chosen.as_deref() != worktree {
+            return Err(None);
+        }
+        match rec.save_failed {
+            true => Err(rec.file_error.clone()),
+            false => Ok(()),
+        }
+    }
+
+    /// The live web panels of the space, with the sites each names.
+    pub fn web_panels(&self, space: &SpaceId) -> Vec<(String, PageHosts)> {
+        let records = self.spaces.get(space).into_iter();
+        records
+            .flat_map(|state| &state.records)
+            .filter(|(_, rec)| rec.live() && !rec.is_create_save())
+            .filter_map(|(id, rec)| match &rec.file.body {
+                PanelBody::Web(hosts) => Some((id.clone(), hosts.clone())),
+                PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::File(_) => None,
+            })
+            .collect()
     }
 
     pub fn remove(
@@ -3034,7 +3470,7 @@ impl PanelStore {
                     file: file.clone(),
                     created_by: rec.file.created_by.clone(),
                 }),
-                PanelBody::Static(_) => None,
+                PanelBody::Static(_) | PanelBody::File(_) | PanelBody::Web(_) => None,
             })
             .collect()
     }
@@ -3121,6 +3557,22 @@ impl PanelStore {
         }
     }
 
+    /// How the panel `id` that an open of `path` found or made stands, whatever its revision: the
+    /// file's text may have changed since.
+    pub fn open_landing(&self, space: &SpaceId, id: &str, path: &FollowedPath) -> OpenLanding {
+        let rec = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id))
+            .filter(|rec| rec.live())
+            .filter(|rec| matches!(&rec.file.body, PanelBody::File(shown) if shown == path));
+        match rec {
+            None => OpenLanding::Gone,
+            Some(rec) if rec.is_create_save() => OpenLanding::Writing,
+            Some(_) => OpenLanding::Landed,
+        }
+    }
+
     /// Whether the panel is, or was last known to be, a plugin panel: live, closed or removed.
     pub fn is_plugin_panel(&self, space: &SpaceId, id: &str) -> bool {
         let Some(state) = self.spaces.get(space) else {
@@ -3168,6 +3620,68 @@ impl PanelStore {
         if let Some(state) = self.spaces.get_mut(space) {
             state.on_change(path, now);
         }
+    }
+
+    /// The project files the space's live panels follow, each once.
+    pub fn followed_files(&self, space: &SpaceId) -> Vec<FollowedPath> {
+        self.spaces
+            .get(space)
+            .map(SpaceState::followed_files)
+            .unwrap_or_default()
+    }
+
+    /// The paths of the space's file panels, those of live panels before those of closed ones.
+    pub fn file_panel_paths(&self, space: &SpaceId) -> Vec<FollowedPath> {
+        self.spaces
+            .get(space)
+            .map(SpaceState::file_panel_paths)
+            .unwrap_or_default()
+    }
+
+    /// Says whether the space rests. While it does, no followed file is read for a change or to
+    /// try again; what is due then is read once the space no longer rests.
+    pub fn rest_followed(&mut self, space: &SpaceId, rests: bool) {
+        if let Some(state) = self.spaces.get_mut(space) {
+            state.follow_rests = rests;
+        }
+    }
+
+    /// A project file that panels of the space follow may have changed.
+    pub fn apply_followed_change(&mut self, space: &SpaceId, path: &FollowedPath, now: Millis) {
+        if let Some(state) = self.spaces.get_mut(space) {
+            state.followed_changed(path, now);
+        }
+    }
+
+    /// Asks for the file a live panel follows to be read now. Whether a read is on its way; its
+    /// result comes back through [`PanelStore::apply_followed`].
+    pub fn read_followed_now(&mut self, space: &SpaceId, id: &str) -> bool {
+        let asked = self.in_space(space, |state, out| state.read_followed_now(out, id));
+        self.finish();
+        asked.unwrap_or(false)
+    }
+
+    /// What a [`PanelEffect::ReadFollowed`] found. Dropped when the panel follows another file by
+    /// now.
+    pub fn apply_followed(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        path: &FollowedPath,
+        read: Result<FollowedText, FileProblem>,
+        now: Millis,
+        ids: &mut dyn IdSource,
+    ) {
+        self.in_space(space, |state, out| {
+            state.on_followed(out, panel, path, read, now, ids);
+        });
+        self.finish();
+    }
+
+    /// Reads the space's panels again at once: nothing reported its changes for a while.
+    pub fn reread(&mut self, space: &SpaceId, now: Millis) {
+        self.in_space(space, |state, out| state.reread(out, now));
+        self.finish();
     }
 
     pub fn apply_listing(
@@ -3310,6 +3824,58 @@ impl PanelStore {
     /// The closes and removes whose scratch folder couldn't be deleted since the last call.
     pub fn take_delete_failures(&mut self) -> Vec<DeleteFailure> {
         std::mem::take(&mut self.out.scratch.failures)
+    }
+
+    /// The panels made since the last call, by any create. Whatever the server still holds
+    /// under one of their IDs was another panel's.
+    pub fn take_made(&mut self) -> Vec<(SpaceId, String)> {
+        std::mem::take(&mut self.out.scratch.made)
+    }
+
+    /// The panels removed for good since the last call: a remove whose delete is done, and a
+    /// scratch panel's close, expiry, or close during a pin that didn't work. A workspace panel
+    /// may hold the ID of an ended scratch panel. A folder that only disappeared isn't one.
+    pub fn take_ended(&mut self) -> Vec<(SpaceId, String)> {
+        std::mem::take(&mut self.out.scratch.ended)
+    }
+
+    /// Whether the panel can be seen now, is out of sight for a while, or is gone. A panel is
+    /// gone only once nothing that is out could still show it.
+    pub fn presence(&self, space: &SpaceId, id: &str) -> PanelPresence {
+        let Some(state) = self.spaces.get(space).filter(|state| state.loaded) else {
+            return PanelPresence::Away;
+        };
+        if let Some(record) = state.records.get(id) {
+            return if record.live() && record.unread.is_none() {
+                PanelPresence::Shown
+            } else {
+                PanelPresence::Away
+            };
+        }
+        let unsettled = state.skipped.contains_key(id)
+            || state.reading.contains_key(id)
+            || state.reads_out.contains_key(id)
+            || state.folders.get(id) == Some(&FolderState::Reading)
+            || state.scratch_loading(&self.out.scratch, Some(id))
+            || self.close_pending(space, id);
+        if unsettled {
+            return PanelPresence::Away;
+        }
+        let cut_short = state.list_error().is_some() || self.out.scratch.list_failed.is_some();
+        if state.remembered(id).is_none() && cut_short {
+            PanelPresence::Away
+        } else {
+            PanelPresence::Gone
+        }
+    }
+
+    /// The panel was closed, and can be reopened.
+    pub fn is_closed(&self, space: &SpaceId, id: &str) -> bool {
+        let record = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id));
+        record.is_some_and(|record| record.closed)
     }
 
     /// A close or remove of this scratch panel waits for its folder's delete to end.

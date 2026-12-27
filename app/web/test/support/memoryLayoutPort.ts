@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import type { LayoutPort, Unsubscribe } from '../../src/ipc/port';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import { decimalU64FromBigInt } from '../../src/model/ids';
-import type { LayoutEvent, LayoutOp, LayoutSnapshot } from '../../src/model/layout';
+import type { LayoutEvent, LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab } from '../../src/model/layout';
 
 type Listener = (event: LayoutEvent) => void;
 
@@ -17,6 +17,11 @@ export type LayoutCall =
       baseLayoutRevision: DecimalU64;
       ops: LayoutOp[];
     };
+
+/** The tabs of a layout nobody has added one to: `root` in the unnamed tab `main`. */
+export function oneTab(root: LayoutNode): LayoutTab[] {
+  return [{ id: 'main', name: null, root }];
+}
 
 export class MemoryLayoutPort implements LayoutPort {
   readonly calls: LayoutCall[] = [];
@@ -82,12 +87,18 @@ export class MemoryLayoutPort implements LayoutPort {
   }
 }
 
+export function firstTab(layout: LayoutSnapshot): LayoutTab {
+  const [first] = layout.tabs;
+  if (first === undefined) throw new Error('a layout has no tabs');
+  return first;
+}
+
 /** The layout a fresh space starts with in the daemon: one tile, `main`, holding the follow-active tab. */
 export function defaultLayoutSnapshot(space: string, layoutRevision = '1' as DecimalU64): LayoutSnapshot {
   return {
     space,
     layoutRevision,
-    root: { type: 'tile', id: 'main', panels: ['.active-terminal'], active: '.active-terminal' },
+    tabs: oneTab({ type: 'tile', id: 'main', panels: ['.active-terminal'], active: '.active-terminal' }),
     readOnly: false,
     error: null,
     dropped: null,

@@ -353,6 +353,13 @@ fn envelope_json_spells_every_field() {
         cause: None,
         payload: r#"{"a":1}"#.to_owned(),
         schema_digest: None,
+        emitter: None,
+        program: None,
+        // What a line of the Events panel adds stays out of what others get.
+        about: combined::model::EventAbout {
+            name: Some("builder".to_owned()),
+            titles: vec!["A title".to_owned()],
+        },
     };
     assert_eq!(
         event.to_json(),
@@ -915,12 +922,12 @@ fn selected_descriptors_keep_holder_source_order_and_builtin_capacity_policy() {
     };
     let mut events = bus(limits);
     let mut ids = Ids::new();
-    events.publish_selected(selected.clone(), at(1), &mut ids);
+    events.publish_selected(selected.clone(), None, at(1), &mut ids);
     let mut cleared = selected.clone();
     cleared.source = EventSource::Client { connection: 8 };
     cleared.provenance = Provenance::Automatic;
     cleared.payload = serde_json::json!({"key":"selected_pr","value":null});
-    events.publish_selected(cleared.clone(), at(2), &mut ids);
+    events.publish_selected(cleared.clone(), None, at(2), &mut ids);
     let read = events.read(&project, None);
     assert_eq!(
         read.events
@@ -944,7 +951,7 @@ fn selected_descriptors_keep_holder_source_order_and_builtin_capacity_policy() {
         ..EventLimits::default()
     });
     let mut unused = Ids::new();
-    full.publish_selected(selected.clone(), at(1), &mut unused);
+    full.publish_selected(selected.clone(), None, at(1), &mut unused);
     assert_eq!(
         full.ring_len(&project),
         1,
@@ -956,7 +963,7 @@ fn selected_descriptors_keep_holder_source_order_and_builtin_capacity_policy() {
         let mut exhausted = bus(EventLimits::default());
         exhausted.seed_append_counters(&project, u64::MAX, 1);
         let mut unused = Ids::new();
-        exhausted.publish_selected(selected, at(1), &mut unused);
+        exhausted.publish_selected(selected, None, at(1), &mut unused);
         assert_eq!(exhausted.ring_len(&project), 0);
         assert_eq!(
             unused.drawn, 0,
@@ -1601,6 +1608,7 @@ fn empty_refresh() -> RefreshedEvent<'static> {
         count: 0,
         as_of: "2024-06-01T00:00:00Z",
         refs: &[],
+        titles: &[],
     }
 }
 
@@ -1799,6 +1807,7 @@ fn s2_refresh_payload_preserves_whole_refs_and_normalizes_only_event_time() {
                     count,
                     as_of: &as_of,
                     refs: &refs,
+                    titles: &[],
                 },
                 at(50),
                 None,

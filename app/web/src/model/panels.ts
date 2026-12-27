@@ -1,8 +1,11 @@
 import { type DecimalU64, type HostId, ModelError, asRecord, parseDecimalU64 } from './ids';
 import { noteRecordBytes } from './logRetention';
-import { type JsonObject, type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
+import { type JsonObject, type RecordsDescriptor, type RecordsResult, displayCell, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
-import type { MarkedText } from './markedText';
+import { type MarkedText, plainText } from './markedText';
+import { type DiffSubject, type PanelThread, parseDiffSubject, parsePanelThread } from './panelThreads';
+import { type PluginTarget, parsePluginTarget } from './pluginManagement';
+import { folderName } from './space';
 import type { SkippedPanel } from './spawn';
 
 export type PanelState =
@@ -20,6 +23,74 @@ export interface PanelError {
   line: number | null;
   column: number | null;
   snippet: string | null;
+}
+
+/** What a file panel's file is at the base commit. `text` is the whole text of the blob `blob`; `absent` is no such file. */
+export type BaseVersion =
+  | { type: 'same' }
+  | { type: 'absent' }
+  | { type: 'text'; blob: string; text: string }
+  /** `message` is a sentence for the user. */
+  | { type: 'problem'; code: string; message: string };
+
+/** `path` is the file, as the panel's `file` names it. `base` is the name compared with, null when the automatic one couldn't be told; `commit` is null before the first commit and beside a problem git had. */
+export interface FileBase {
+  path: string;
+  base: string | null;
+  commit: string | null;
+  version: BaseVersion;
+}
+
+/** One `file_base` reply: of a text the part at hand, and where the part after it starts. */
+export interface FileBasePart {
+  path: string;
+  base: string | null;
+  commit: string | null;
+  result: Exclude<BaseVersion, { type: 'text' }> | { type: 'text'; blob: string; part: string; next: number | null };
+}
+
+/** The lines a permalink names, from `first` up to `last` of which `lines` may hold only the start, or why there are none. */
+export type SnippetResult =
+  | { type: 'lines'; first: number; last: number; from: 'project' | 'github'; lines: string[] }
+  /** `message` is a sentence for the user. */
+  /** `target` is the plugin whose sources the user has yet to approve. */
+  | { type: 'problem'; code: string; message: string; target?: PluginTarget };
+
+/** A worktree of the repository a space is in. */
+export interface Worktree {
+  /** What a choice of it sends back. */
+  path: string;
+  /** Null when none is checked out. */
+  branch: string | null;
+  /** Null before the first commit. */
+  commit: string | null;
+  /** When it last changed as far as the host knows; null when it knows nothing. */
+  changedMs: number | null;
+  locked: boolean;
+  /** The one the space's folder is in. */
+  own: boolean;
+}
+
+/** The space's own first, then the newest first; `leftOut` weren't sent for their number. */
+export interface WorktreeList {
+  worktrees: Worktree[];
+  leftOut: number;
+}
+
+/** `message` is a sentence for the user. */
+interface WorktreeProblem { type: 'problem'; code: string; message: string }
+type WorktreesResult = ({ type: 'list' } & WorktreeList) | WorktreeProblem;
+/** `stopped`: another count, or none, was asked for since. */
+export type WorktreeCount =
+  /** `files` is null when only the time was asked for. */
+  | { type: 'count'; files: number | null; changedMs: number | null }
+  | { type: 'stopped' }
+  | WorktreeProblem;
+
+/** A project's Markdown files, by path in the project; `truncated` when a bound left files out, or may have. */
+export interface ProjectFiles {
+  files: string[];
+  truncated: boolean;
 }
 
 export type CreatedBy = { type: 'user' } | { type: 'agent'; slot: string | null };
@@ -57,6 +128,30 @@ export interface ResultAnnouncement {
    * the daemon holds none: the parser never produces an empty list.
    */
   laterPages?: readonly DecimalU64[];
+  /** What the result is of, when it was loaded for a selection. */
+  subject?: DiffSubject;
+  /** What the result is a diff of; only the built-in Local changes panel's has it (protocol 24). */
+  changes?: ResultChanges;
+}
+
+/** What git is in the middle of in the space's folder. */
+export type GitOperation = 'merge' | 'rebase' | 'cherry_pick' | 'revert';
+
+/** What a Local changes result compares, and what it leaves out. */
+export interface ResultChanges {
+  /** The name compared with: `origin/main`, `HEAD`, or what was chosen. */
+  base: string;
+  /** The base commit's ID; null before the first commit. */
+  commit: string | null;
+  /** The current branch; null when none is checked out. */
+  branch: string | null;
+  doing: GitOperation | null;
+  conflicts: number;
+  newFilesLeftOut: number;
+  /** The space's folder inside the repository, ending in `/`; absent at its top. */
+  prefix?: string;
+  /** The worktree it was read in; absent for the space's own folder. */
+  worktree?: string;
 }
 
 /** The most later pages the daemon announces for a result. */
@@ -76,6 +171,12 @@ export interface PluginPanel {
    * protocol 23). A Retry names it, so it reruns only that failure.
    */
   failedGeneration?: DecimalU64;
+  /** The plugin with a source not approved on the host, while the panel has failed. */
+  sourceApproval?: PluginTarget;
+  /** The worktree a Local changes panel was made to show; absent for the space's folder. */
+  worktree?: string;
+  /** The topics an Events panel shows, with a space between them (protocol 25). */
+  topics?: string;
 }
 
 /** The currently resolved fill, which need not have produced the last good result. */
@@ -95,6 +196,43 @@ export interface PanelSummary {
   lifetime: PanelLifetime;
   /** Null for a static panel. The parsers always fill it; a missing field reads as null. */
   plugin?: PluginPanel | null;
+  /** The project file the panel shows; absent when it shows none. */
+  file?: FollowedFile;
+  /** A web panel's page; absent on any other panel. */
+  page?: PageSummary;
+}
+
+const PAGE_ASKS = ['found', 'elsewhere', 'changed', 'sites', 'revoked', 'no_identity'] as const;
+export type PageAskReason = (typeof PAGE_ASKS)[number];
+
+/** What a host says of a web panel's page. */
+export interface PageSummary {
+  /** Null until its files were first read whole. */
+  version: string | null;
+  /** The sites it may reach, or `*` alone for any; empty for none. */
+  hosts: string[];
+  files: DecimalU64;
+  bytes: DecimalU64;
+  /** Later versions load without asking. */
+  madeHere: boolean;
+  /** Why the version waits for the user; null while it may load. */
+  ask: PageAskReason | null;
+  /** The sites it wasn't allowed yet, while `ask` is `sites`. */
+  newHosts: string[];
+  /** Files that differ from the version last allowed, and how many more. */
+  changed: string[];
+  changedMore: DecimalU64;
+  /** Why the files, as they are now, aren't `version`. */
+  problem: string | null;
+}
+
+/**
+ * `path` is relative to the project's folder. `problem` says why the file can't be shown now, while
+ * the panel still shows its last text.
+ */
+export interface FollowedFile {
+  path: string;
+  problem?: string;
 }
 
 /** A persistent panel closed this run, its files kept; ⌘K can reopen it. */
@@ -124,6 +262,8 @@ export interface PanelContent {
   descriptor?: RecordsDescriptor | null;
   /** A records panel's result, else null. The parsers always fill it; a missing field reads as null. */
   result?: RecordsResult | null;
+  /** The byte offset of the next part of a file panel's text; absent on the last part. */
+  next?: number;
 }
 
 /** A plugin panel's current result, as a pull answers it. */
@@ -206,6 +346,8 @@ export interface PanelTypeListing {
   panelType: string;
   title: string;
   produces: string;
+  /** The kind the type fills; absent for one that draws its records itself. */
+  fills?: string;
   params: ParamListing[];
 }
 
@@ -261,7 +403,14 @@ export type PanelsChanged =
   | { kind: 'approved'; hostId: string; request: DecimalU64; space: string; panel: string; manifestHash: string }
   | { kind: 'closed' | 'pinned' | 'reopened'; hostId: string; request: DecimalU64; space: string; panel: string }
   | { kind: 'space_plugins'; hostId: string; request: DecimalU64 | null; plugins: SpacePlugins }
+  | { kind: 'changes_reviews'; hostId: string; nativeSession: DecimalU64; reviews: ChangesReviews }
   | { kind: 'created'; hostId: string; request: DecimalU64; space: string; panel: string }
+  | ({ kind: 'files'; hostId: string; request: DecimalU64; space: string } & ProjectFiles)
+  | ({ kind: 'file_base'; hostId: string; request: DecimalU64 } & FileBasePart)
+  | { kind: 'snippet'; hostId: string; request: DecimalU64; result: SnippetResult }
+  | { kind: 'worktrees'; hostId: string; request: DecimalU64; result: WorktreesResult }
+  | { kind: 'worktree_count'; hostId: string; request: DecimalU64; result: WorktreeCount }
+  | { kind: 'worktree_chosen'; hostId: string; request: DecimalU64; result: { type: 'chosen' } | WorktreeProblem }
   | { kind: 'setting_saved'; hostId: string; request: DecimalU64; space: string; key: string; approved: boolean }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | {
@@ -278,6 +427,8 @@ export type PanelsChanged =
   | { kind: 'disconnected'; hostId: string; nativeSession: DecimalU64 }
   | PageRequested
   | SelectionReply
+  | { kind: 'thread'; hostId: string; nativeSession: DecimalU64; space: string; panel: string; thread: PanelThread | null }
+  | { kind: 'thread_done'; hostId: string; request: DecimalU64; space: string; panel: string; id: DecimalU64 | null; differs: boolean }
   | { kind: 'selection_cleared'; hostId: string; nativeSession: DecimalU64; space: string; key: string; reason: 'no_setter' | 'schema_changed' | 'schema_disagreement' };
 
 /** How the daemon answered a `request_page`. */
@@ -347,6 +498,8 @@ export interface DetailRowOrigin {
 export interface DetailSource extends DetailRowOrigin {
   sourcePanel: string;
   targetGeneration?: DecimalU64;
+  /** The layout tab the window shows: only a detail panel in it counts as visible. */
+  layoutTab?: string;
 }
 
 export interface RelatedDetailSource {
@@ -354,6 +507,15 @@ export interface RelatedDetailSource {
   firstResultId: DecimalU64;
   targetGeneration?: DecimalU64;
   related: { list: 'detail' | 'record'; index: number; sourceActivation?: DecimalU64 };
+  layoutTab?: string;
+}
+
+/** What fills Reviews beside the Local changes panels of a space. Without a view or an error there is none. */
+export interface ChangesReviews {
+  space: string;
+  view: DetailView | null;
+  /** `git.reviews` names nothing that could be run. */
+  error: PanelError | null;
 }
 
 export interface DetailView {
@@ -417,6 +579,17 @@ export function parseDetailEvent(value: unknown): Omit<DetailScope, 'hostId'> & 
   };
 }
 
+function parseDetailView(value: unknown): DetailView {
+  const view = asRecord(value, 'detail view');
+  detailFields(view, 'panel', 'title', 'state', 'error', 'plugin');
+  const plugin = parsePlugin(view.plugin, 'detail plugin');
+  if (plugin === null) throw new ModelError('invalid detail view');
+  return {
+    panel: str(view.panel, 'detail panel'), plugin, title: str(view.title, 'detail title'),
+    state: panelState(view.state, 'detail state'), error: parseError(view.error, 'detail error'),
+  };
+}
+
 function parseDetailBody(e: Record<string, unknown>): DetailEvent {
   if (e.type === 'admission') {
     detailFields(e, 'type', 'mutation', 'request', 'detailOutcome');
@@ -431,14 +604,10 @@ function parseDetailBody(e: Record<string, unknown>): DetailEvent {
     const views = array(e.views, 'detail views');
     if (views.length > 3) throw new ModelError('too many detail views');
     return { type: 'state', views: views.map((value) => {
-      const view = asRecord(value, 'detail view');
-      detailFields(view, 'panel', 'title', 'state', 'error', 'plugin');
-      const panel = str(view.panel, 'detail panel');
-      const plugin = parsePlugin(view.plugin, 'detail plugin');
-      if (plugin === null || handles.has(panel)) throw new ModelError('invalid detail view');
-      handles.add(panel);
-      return { panel, plugin, title: str(view.title, 'detail title'), state: panelState(view.state, 'detail state'),
-        error: parseError(view.error, 'detail error') };
+      const view = parseDetailView(value);
+      if (handles.has(view.panel)) throw new ModelError('invalid detail view');
+      handles.add(view.panel);
+      return view;
     }) };
   }
   if (e.type !== 'error' && e.type !== 'reply') throw new ModelError('invalid detail event type');
@@ -566,6 +735,15 @@ export interface SelectionMutation extends SelectionAddress {
   valueJson: string | null;
   reason: 'gesture' | 'cleared' | 'restore';
   expectedJson?: string;
+  /** Where a gesture's value was chosen. A detail gesture's own source says it instead. */
+  chosenIn?: ChosenIn;
+}
+
+/** A record of one result of a panel, a first or a later page. */
+export interface ChosenIn {
+  panel: string;
+  resultId: DecimalU64;
+  row: number;
 }
 
 export interface RelatedSelectionMutation extends SelectionAddress {
@@ -573,13 +751,14 @@ export interface RelatedSelectionMutation extends SelectionAddress {
   key?: never;
   valueJson?: never;
   expectedJson?: never;
+  chosenIn?: never;
 }
 
 export function isRelatedSelectionKey(key: string): boolean {
   return key === 'selected_issue' || key === 'selected_pr';
 }
 
-export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' }>;
+export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
 
 /** What the host sends for a space whose panels it has not read yet. */
 export const PANELS_LOADING = "the space's panels are loading";
@@ -636,8 +815,8 @@ function array(value: unknown, what: string): unknown[] {
 }
 
 function renderer(value: unknown, what: string): RendererName {
-  if (value !== 'mermaid' && value !== 'markdown' && value !== 'records') {
-    throw new ModelError(`${what} must be "mermaid", "markdown" or "records"`);
+  if (value !== 'mermaid' && value !== 'markdown' && value !== 'records' && value !== 'web') {
+    throw new ModelError(`${what} must be "mermaid", "markdown", "records" or "web"`);
   }
   return value;
 }
@@ -715,6 +894,8 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
   }
   const targetGeneration = r['targetGeneration'];
   const laterPages = r['laterPages'];
+  const subject = r['subject'];
+  const changes = r['changes'];
   return {
     resultId: parseDecimalU64(r['resultId']),
     generation: parseDecimalU64(r['generation']),
@@ -730,6 +911,28 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
     mark,
     freshPublication: omittedFalse(r['freshPublication'], `${what}.freshPublication`),
     ...(laterPages === undefined ? {} : { laterPages: parseLaterPages(laterPages, `${what}.laterPages`) }),
+    ...(subject === undefined ? {} : { subject: parseDiffSubject(subject, `${what}.subject`) }),
+    ...(changes === undefined ? {} : { changes: parseChanges(changes, `${what}.changes`) }),
+  };
+}
+
+const GIT_OPERATIONS: readonly string[] = ['merge', 'rebase', 'cherry_pick', 'revert'] satisfies GitOperation[];
+
+function parseChanges(value: unknown, what: string): ResultChanges {
+  const r = asRecord(value, what);
+  const doing = r['doing'];
+  if (doing !== null && !(typeof doing === 'string' && GIT_OPERATIONS.includes(doing))) {
+    throw new ModelError(`${what}.doing is not a known operation`);
+  }
+  return {
+    base: str(r['base'], `${what}.base`),
+    commit: r['commit'] === null ? null : str(r['commit'], `${what}.commit`),
+    branch: r['branch'] === null ? null : str(r['branch'], `${what}.branch`),
+    doing: doing as GitOperation | null,
+    conflicts: count(r['conflicts'], `${what}.conflicts`),
+    newFilesLeftOut: count(r['newFilesLeftOut'], `${what}.newFilesLeftOut`),
+    ...(r['prefix'] === undefined ? {} : { prefix: str(r['prefix'], `${what}.prefix`) }),
+    ...(r['worktree'] === undefined ? {} : { worktree: str(r['worktree'], `${what}.worktree`) }),
   };
 }
 
@@ -790,6 +993,7 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
   if (failedGeneration !== undefined && r['announcement'] !== null) {
     throw new ModelError(`${what}.failedGeneration needs a null announcement`);
   }
+  const sourceApproval = r['sourceApproval'];
   return {
     reference: str(r['reference'], `${what}.reference`),
     kind: parsePanelKind(r['kind'], `${what}.kind`),
@@ -798,6 +1002,9 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
     announcement: parseAnnouncement(r['announcement'], `${what}.announcement`),
     selectionEmpty,
     ...(failedGeneration === undefined ? {} : { failedGeneration: parseDecimalU64(failedGeneration) }),
+    ...(sourceApproval === undefined ? {} : { sourceApproval: parsePluginTarget(sourceApproval) }),
+    ...(r['worktree'] === undefined ? {} : { worktree: str(r['worktree'], `${what}.worktree`) }),
+    ...(r['topics'] === undefined ? {} : { topics: str(r['topics'], `${what}.topics`) }),
   };
 }
 
@@ -821,8 +1028,39 @@ function parseRecordsResult(value: unknown, what: string, recordBytes: unknown, 
   return result;
 }
 
+function parseFollowedFile(value: unknown, what: string): FollowedFile {
+  const r = asRecord(value, what);
+  const problem = r['problem'];
+  return {
+    path: str(r['path'], `${what}.path`),
+    ...(problem === undefined ? {} : { problem: str(problem, `${what}.problem`) }),
+  };
+}
+
+function parsePage(value: unknown, what: string): PageSummary {
+  const r = asRecord(value, what);
+  const texts = (key: string) => array(r[key], `${what}.${key}`).map((text, i) => str(text, `${what}.${key}[${i}]`));
+  const ask = PAGE_ASKS.find((known) => known === r['ask']) ?? null;
+  // A reason this app doesn't know still means that the page may not load.
+  if (ask === null && r['ask'] !== null) throw new ModelError(`${what}.ask is unknown`);
+  if (typeof r['madeHere'] !== 'boolean') throw new ModelError(`${what}.madeHere must be a boolean`);
+  return {
+    version: nullableStr(r['version'], `${what}.version`),
+    hosts: texts('hosts'),
+    files: parseDecimalU64(r['files']),
+    bytes: parseDecimalU64(r['bytes']),
+    madeHere: r['madeHere'],
+    ask,
+    newHosts: texts('newHosts'),
+    changed: texts('changed'),
+    changedMore: parseDecimalU64(r['changedMore']),
+    problem: nullableStr(r['problem'], `${what}.problem`),
+  };
+}
+
 function parseSummary(value: unknown, what: string): PanelSummary {
   const r = asRecord(value, what);
+  const file = r['file'];
   return {
     id: str(r['id'], `${what}.id`),
     title: nullableStr(r['title'], `${what}.title`),
@@ -833,6 +1071,8 @@ function parseSummary(value: unknown, what: string): PanelSummary {
     createdBy: parseCreatedBy(r['createdBy'], `${what}.createdBy`),
     lifetime: parseLifetime(r['lifetime'], `${what}.lifetime`),
     plugin: parsePlugin(r['plugin'], `${what}.plugin`),
+    ...(file === undefined ? {} : { file: parseFollowedFile(file, `${what}.file`) }),
+    ...(r['page'] === undefined ? {} : { page: parsePage(r['page'], `${what}.page`) }),
   };
 }
 
@@ -869,6 +1109,7 @@ function parseList(value: unknown): PanelList {
 
 function parseContent(value: unknown): PanelContent {
   const r = asRecord(value, 'panel content');
+  const next = r['next'] === undefined ? undefined : partOffset(r['next'], 'panel content.next');
   return {
     space: str(r['space'], 'panel content.space'),
     id: str(r['id'], 'panel content.id'),
@@ -885,6 +1126,7 @@ function parseContent(value: unknown): PanelContent {
       r['result'] === null || r['result'] === undefined
         ? null
         : parseRecordsResult(r['result'], 'panel content.result', r['recordBytes'], r['envelopeBytes']),
+    ...(next === undefined ? {} : { next }),
   };
 }
 
@@ -1009,6 +1251,7 @@ function parsePanelType(value: unknown, what: string): PanelTypeListing {
     panelType: str(r['panelType'], `${what}.panelType`),
     title: str(r['title'], `${what}.title`),
     produces: str(r['produces'], `${what}.produces`),
+    ...(r['fills'] === undefined ? {} : { fills: str(r['fills'], `${what}.fills`) }),
     params: array(r['params'], `${what}.params`).map((p, i) =>
       parseParamListing(p, `${what}.params[${i}]`),
     ),
@@ -1111,6 +1354,17 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         hash: r['hash'],
         definitionJson: r['definitionJson'],
       };
+    case 'changes_reviews':
+      return {
+        kind: 'changes_reviews',
+        hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
+        reviews: {
+          space: str(r['space'], 'panels event.space'),
+          view: r['view'] === null ? null : parseDetailView(r['view']),
+          error: parseError(r['error'], 'panels event.error'),
+        },
+      };
     case 'manifest':
       return {
         kind: 'manifest',
@@ -1152,6 +1406,38 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         space: str(r['space'], 'panels event.space'),
         panel: str(r['panel'], 'panels event.panel'),
       };
+    case 'files':
+      return {
+        kind: 'files',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        space: str(r['space'], 'panels event.space'),
+        files: array(r['files'], 'panels event.files').map((file, i) => str(file, `panels event.files[${String(i)}]`)),
+        truncated: bool(r['truncated'], 'panels event.truncated'),
+      };
+    case 'file_base':
+      return {
+        kind: 'file_base',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        path: str(r['path'], 'panels event.path'),
+        base: r['base'] === null ? null : str(r['base'], 'panels event.base'),
+        commit: r['commit'] === null ? null : str(r['commit'], 'panels event.commit'),
+        result: parseBaseResult(r['result']),
+      };
+    case 'snippet':
+      return {
+        kind: 'snippet',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        result: parseSnippetResult(r['result']),
+      };
+    case 'worktrees':
+      return { kind: 'worktrees', hostId, request: parseDecimalU64(r['request']), result: parseWorktrees(r['result']) };
+    case 'worktree_count':
+      return { kind: 'worktree_count', hostId, request: parseDecimalU64(r['request']), result: parseWorktreeCount(r['result']) };
+    case 'worktree_chosen':
+      return { kind: 'worktree_chosen', hostId, request: parseDecimalU64(r['request']), result: parseWorktreeChosen(r['result']) };
     case 'setting_saved':
       return {
         kind: 'setting_saved',
@@ -1185,6 +1471,25 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       return { kind: 'disconnected', hostId, nativeSession: parseDecimalU64(r['nativeSession']) };
     case 'page_requested':
       return parsePageRequested(r, hostId);
+    case 'thread':
+      return {
+        kind: 'thread',
+        hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+        thread: r['thread'] === null ? null : parsePanelThread(r['thread']),
+      };
+    case 'thread_done':
+      return {
+        kind: 'thread_done',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+        id: r['id'] === null ? null : parseDecimalU64(r['id']),
+        differs: r['differs'] === true,
+      };
     case 'selection_reply': {
       const base = {
         kind: 'selection_reply' as const, hostId,
@@ -1213,7 +1518,110 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     }
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "setting_saved", "error", "append" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "file_base", "snippet", "worktrees", "worktree_count", "worktree_chosen", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
+  }
+}
+
+/** Where a later part of a text starts, in bytes. */
+function partOffset(value: unknown, at: string): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+  throw new Error(`${at}: expected a byte offset`);
+}
+
+const WORKTREE_AT = 'panels event.result';
+
+const worktreeProblem = (r: Record<string, unknown>): WorktreeProblem => {
+  if (r['type'] !== 'problem') throw new ModelError(`${WORKTREE_AT}.type is not known`);
+  return { type: 'problem', code: str(r['code'], `${WORKTREE_AT}.code`), message: str(r['message'], `${WORKTREE_AT}.message`) };
+};
+
+function parseWorktrees(value: unknown): WorktreesResult {
+  const r = asRecord(value, WORKTREE_AT);
+  if (r['type'] !== 'list') return worktreeProblem(r);
+  return {
+    type: 'list',
+    worktrees: array(r['worktrees'], `${WORKTREE_AT}.worktrees`).map((each, i): Worktree => {
+      const what = `${WORKTREE_AT}.worktrees[${String(i)}]`;
+      const worktree = asRecord(each, what);
+      return {
+        path: str(worktree['path'], `${what}.path`),
+        branch: nullableStr(worktree['branch'], `${what}.branch`),
+        commit: nullableStr(worktree['commit'], `${what}.commit`),
+        changedMs: worktree['changedMs'] === null ? null : count(worktree['changedMs'], `${what}.changedMs`),
+        locked: omittedFalse(worktree['locked'], `${what}.locked`),
+        own: omittedFalse(worktree['own'], `${what}.own`),
+      };
+    }),
+    leftOut: count(r['leftOut'], `${WORKTREE_AT}.leftOut`),
+  };
+}
+
+function parseWorktreeCount(value: unknown): WorktreeCount {
+  const r = asRecord(value, WORKTREE_AT);
+  if (r['type'] === 'stopped') return { type: 'stopped' };
+  if (r['type'] !== 'count') return worktreeProblem(r);
+  return {
+    type: 'count',
+    files: r['files'] === null ? null : count(r['files'], `${WORKTREE_AT}.files`),
+    changedMs: r['changedMs'] === null ? null : count(r['changedMs'], `${WORKTREE_AT}.changedMs`),
+  };
+}
+
+function parseWorktreeChosen(value: unknown): { type: 'chosen' } | WorktreeProblem {
+  const r = asRecord(value, WORKTREE_AT);
+  return r['type'] === 'chosen' ? { type: 'chosen' } : worktreeProblem(r);
+}
+
+function parseSnippetResult(value: unknown): SnippetResult {
+  const at = 'panels event.result';
+  const r = asRecord(value, at);
+  const line = (name: string): number => {
+    const found = r[name];
+    if (typeof found === 'number' && Number.isSafeInteger(found) && found > 0) return found;
+    throw new ModelError(`${at}.${name} must be a line number`);
+  };
+  switch (r['type']) {
+    case 'lines': {
+      const from = r['from'];
+      if (from !== 'project' && from !== 'github') throw new ModelError(`${at}.from must be "project" or "github"`);
+      return {
+        type: 'lines',
+        first: line('first'),
+        last: line('last'),
+        from,
+        lines: array(r['lines'], `${at}.lines`).map((text, i) => str(text, `${at}.lines[${String(i)}]`)),
+      };
+    }
+    case 'problem':
+      return {
+        type: 'problem',
+        code: str(r['code'], `${at}.code`),
+        message: str(r['message'], `${at}.message`),
+        ...(r['target'] === undefined ? {} : { target: parsePluginTarget(r['target']) }),
+      };
+    default:
+      throw new ModelError(`${at}.type must be "lines" or "problem"`);
+  }
+}
+
+function parseBaseResult(value: unknown): FileBasePart['result'] {
+  const at = 'panels event.result';
+  const r = asRecord(value, at);
+  switch (r['type']) {
+    case 'same':
+    case 'absent':
+      return { type: r['type'] };
+    case 'text':
+      return {
+        type: 'text',
+        blob: str(r['blob'], `${at}.blob`),
+        part: str(r['part'], `${at}.part`),
+        next: r['next'] === undefined ? null : partOffset(r['next'], `${at}.next`),
+      };
+    case 'problem':
+      return { type: 'problem', code: str(r['code'], `${at}.code`), message: str(r['message'], `${at}.message`) };
+    default:
+      throw new ModelError(`${at}.type must be "same", "text", "absent" or "problem"`);
   }
 }
 
@@ -1242,17 +1650,34 @@ export function closedPanelLabel(list: PanelList | null, id: string): string {
   return list?.closedPanels.find((panel) => panel.id === id)?.title ?? id;
 }
 
-/** The listed panel's title, or the ID when it has none or is not listed. */
+/**
+ * What to call the worktree a Local changes panel shows, or null for the space's own folder: its
+ * branch as the newest result has it, else its folder's name.
+ */
+export function worktreeName(plugin: PluginPanel | null | undefined): string | null {
+  if (plugin?.worktree === undefined) return null;
+  const changes = plugin.announcement?.changes;
+  const branch = changes !== undefined && changes.worktree === plugin.worktree ? changes.branch : null;
+  return displayCell(branch ?? folderName(plugin.worktree));
+}
+
+/** The panel's title, or its ID as code when it has none. The worktree it shows follows. */
+export function panelLabelMarked({ id, title, plugin }: PanelSummary): MarkedText {
+  const worktree = worktreeName(plugin);
+  if (worktree === null) return title ?? [{ code: id }];
+  return [title ?? { code: id }, ` · ${worktree}`];
+}
+
+/** The listed panel's title, or the ID when it has none or is not listed. The worktree it shows follows. */
 export function tabLabel(list: PanelList | null, id: string): string {
   const entry = panelEntry(list, id);
-  return entry.kind === 'listed' ? (entry.summary.title ?? id) : id;
+  return entry.kind === 'listed' ? plainText(panelLabelMarked(entry.summary)) : id;
 }
 
 /** `tabLabel`, with a bare panel ID marked as code. */
 export function tabLabelMarked(list: PanelList | null, id: string): MarkedText {
   const entry = panelEntry(list, id);
-  const title = entry.kind === 'listed' ? entry.summary.title : null;
-  return title ?? [{ code: id }];
+  return entry.kind === 'listed' ? panelLabelMarked(entry.summary) : [{ code: id }];
 }
 
 /**
@@ -1286,9 +1711,13 @@ export class PanelRequestError extends Error {
 export const PANEL_FETCH_TIMEOUT_MS = 30_000;
 /** A page run waits in the loader queue, then runs for up to 10 s plus its grace. */
 export const PAGE_REQUEST_TIMEOUT_MS = 120_000;
+/** Asking for a file at the base waits for the host's running git, then for its own, each up to 30 s. */
+export const FILE_BASE_TIMEOUT_MS = 90_000;
+/** A count makes way for every read and check of the host's. */
+export const WORKTREE_COUNT_TIMEOUT_MS = 180_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
-type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' }>;
+type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
 
 interface PendingWait {
   hostId: string;
@@ -1303,15 +1732,24 @@ function replyKey(hostId: string, request: DecimalU64): string {
 
 /**
  * Matches each reply to a `get_panel`, `get_panel_result`, `get_kind`, `get_execution_manifest`, `approve_panel`,
- * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting` or `request_page` request to the call that waits for it, whichever of the two comes first.
+ * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting`, `request_page`, `send_panel_request`,
+ * `save_panel_draft` or `act_on_panel_thread` request to the call that waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
   private readonly pending = new Map<string, PendingWait>();
   private readonly early = new Map<string, ReplyEvent>();
 
-  /** Resolves with the panel a `get_panel` request asked for. */
-  async wait(hostId: HostId | string, request: DecimalU64): Promise<PanelContent> {
-    const event = await this.waitEvent(hostId, request);
+  /**
+   * Resolves with the panel a `get_panel` request asked for. `timeoutMs` is what is left of
+   * `totalMs`, the time the timeout's message names.
+   */
+  async wait(
+    hostId: HostId | string,
+    request: DecimalU64,
+    timeoutMs?: number,
+    totalMs?: number,
+  ): Promise<PanelContent> {
+    const event = await this.waitEvent(hostId, request, timeoutMs, totalMs);
     if (event.kind === 'panel') return event.panel;
     throw unexpectedReply();
   }
@@ -1361,17 +1799,67 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
-  /** Resolves with the ID of the panel a `create_and_place` request made. */
+  /** Resolves with the ID of the panel a `create_and_place` made, or an `open_file` found or made. */
   async waitCreated(hostId: HostId | string, request: DecimalU64): Promise<string> {
     const event = await this.waitEvent(hostId, request);
     if (event.kind === 'created') return event.panel;
     throw unexpectedReply();
   }
 
+  /** Resolves with the files a `list_files` request asked for. */
+  async waitFiles(hostId: HostId | string, request: DecimalU64): Promise<ProjectFiles> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind === 'files') return { files: event.files, truncated: event.truncated };
+    throw unexpectedReply();
+  }
+
+  /** Resolves with one part of the answer to a `get_file_base`. `timeoutMs` is what is left of the whole wait. */
+  async waitFileBase(hostId: HostId | string, request: DecimalU64, timeoutMs: number): Promise<FileBasePart> {
+    const event = await this.waitEvent(hostId, request, timeoutMs, FILE_BASE_TIMEOUT_MS);
+    if (event.kind === 'file_base') return { path: event.path, base: event.base, commit: event.commit, result: event.result };
+    throw unexpectedReply();
+  }
+
+  /** Resolves with the answer to a `get_snippet`, which waits its turn at the host's git as a `get_file_base` does. */
+  async waitSnippet(hostId: HostId | string, request: DecimalU64): Promise<SnippetResult> {
+    const event = await this.waitEvent(hostId, request, FILE_BASE_TIMEOUT_MS, FILE_BASE_TIMEOUT_MS);
+    if (event.kind === 'snippet') return event.result;
+    throw unexpectedReply();
+  }
+
+  /** Resolves with the answer to a `list_worktrees`. The host does one thing with git at a time. */
+  async waitWorktrees(hostId: HostId | string, request: DecimalU64): Promise<WorktreeList> {
+    const event = await this.waitEvent(hostId, request, FILE_BASE_TIMEOUT_MS, FILE_BASE_TIMEOUT_MS);
+    if (event.kind !== 'worktrees') throw unexpectedReply();
+    if (event.result.type === 'problem') throw new PanelRequestError(event.result.code, event.result.message);
+    return { worktrees: event.result.worktrees, leftOut: event.result.leftOut };
+  }
+
+  /** Resolves with the answer to a `count_worktree`, for which the host does everything else first. */
+  async waitWorktreeCount(hostId: HostId | string, request: DecimalU64): Promise<WorktreeCount> {
+    const event = await this.waitEvent(hostId, request, WORKTREE_COUNT_TIMEOUT_MS, WORKTREE_COUNT_TIMEOUT_MS);
+    if (event.kind === 'worktree_count') return event.result;
+    throw unexpectedReply();
+  }
+
+  /** Resolves when a `choose_worktree` is stored. */
+  async waitWorktreeChosen(hostId: HostId | string, request: DecimalU64): Promise<void> {
+    const event = await this.waitEvent(hostId, request, FILE_BASE_TIMEOUT_MS, FILE_BASE_TIMEOUT_MS);
+    if (event.kind !== 'worktree_chosen') throw unexpectedReply();
+    if (event.result.type === 'problem') throw new PanelRequestError(event.result.code, event.result.message);
+  }
+
   /** Resolves when a `save_setting` request is answered; `approved` is false when the value was saved but its approval was not recorded. */
   async waitSettingSaved(hostId: HostId | string, request: DecimalU64): Promise<{ approved: boolean }> {
     const event = await this.waitEvent(hostId, request);
     if (event.kind === 'setting_saved') return { approved: event.approved };
+    throw unexpectedReply();
+  }
+
+  /** Resolves when a panel request or thread action is stored: its ID, or `null`, and `differs`. */
+  async waitThreadDone(hostId: HostId | string, request: DecimalU64): Promise<{ id: DecimalU64 | null; differs: boolean }> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind === 'thread_done') return { id: event.id, differs: event.differs };
     throw unexpectedReply();
   }
 
@@ -1395,6 +1883,7 @@ export class PanelReplies {
     hostId: HostId | string,
     request: DecimalU64,
     timeoutMs: number = PANEL_FETCH_TIMEOUT_MS,
+    totalMs: number = timeoutMs,
   ): Promise<ReplyEvent> {
     const key = replyKey(hostId, request);
     const buffered = this.early.get(key);
@@ -1411,14 +1900,14 @@ export class PanelReplies {
     return new Promise<ReplyEvent>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
-        reject(new PanelRequestError(null, `No reply from the host within ${timeoutMs / 1000} s.`));
+        reject(noReply(totalMs));
       }, timeoutMs);
       this.pending.set(key, { hostId, resolve, reject, timer });
     });
   }
 
   onEvent(event: PanelsChanged): void {
-    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'selection_reply' || event.kind === 'selection_cleared') return;
+    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'selection_reply' || event.kind === 'selection_cleared' || event.kind === 'thread' || event.kind === 'changes_reviews') return;
     if (event.kind === 'disconnected') {
       for (const [key, wait] of [...this.pending]) {
         if (wait.hostId !== event.hostId) continue;
@@ -1467,14 +1956,24 @@ interface Waiting<T, A> {
   panel: string;
   arg: A;
   urgent: boolean;
+  signal: AbortSignal | undefined;
   resolve: (content: T) => void;
   reject: (error: PanelRequestError) => void;
 }
 
 interface HostQueue<T, A> {
   inFlight: number;
+  /** The panels with a call sent, where a panel has one at a time. */
+  running: Set<string>;
   waiting: Waiting<T, A>[];
 }
+
+/** Why a call ended without its answer when a newer one, or nobody, wants it. */
+export const superseded = (): PanelRequestError =>
+  new PanelRequestError('superseded', 'A newer request replaced this one.');
+
+export const noReply = (timeoutMs: number): PanelRequestError =>
+  new PanelRequestError(null, `No reply from the host within ${timeoutMs / 1000} s.`);
 
 function waitingKey(space: string, panel: string): string {
   return JSON.stringify([space, panel]);
@@ -1485,19 +1984,30 @@ function waitingKey(space: string, panel: string): string {
  * `get_panel_result` calls (with the result ID as `A`) for results, so a screen of panel tiles never
  * has more replies outstanding than the daemon tolerates. The rest wait: urgent ones first, then
  * in call order. A waiting call is replaced by a newer one for the same panel; a sent one is not.
+ *
+ * With `onePerPanel`, a panel has one call sent at a time and a newer one waits for it. `send` can
+ * ask `stopped` between its requests: whether a newer call waits, or the caller's signal is aborted.
  */
 export class PanelFetchQueue<T = PanelContent, A = void> {
   private readonly hosts = new Map<string, HostQueue<T, A>>();
 
   constructor(
-    private readonly send: (hostId: HostId, space: string, panel: string, arg: A) => Promise<T>,
+    private readonly send: (
+      hostId: HostId,
+      space: string,
+      panel: string,
+      arg: A,
+      stopped: () => boolean,
+    ) => Promise<T>,
     private readonly limit: number = PANEL_FETCHES_IN_FLIGHT,
+    private readonly onePerPanel: boolean = false,
   ) {}
 
-  fetch(hostId: HostId, space: string, panel: string, urgent: boolean, arg: A): Promise<T> {
+  /** A call whose `signal` is aborted while it waits is never sent. */
+  fetch(hostId: HostId, space: string, panel: string, urgent: boolean, arg: A, signal?: AbortSignal): Promise<T> {
     const host = this.hostQueue(hostId);
     return new Promise<T>((resolve, reject) => {
-      const call: Waiting<T, A> = { space, panel, arg, urgent, resolve, reject };
+      const call: Waiting<T, A> = { space, panel, arg, urgent, signal, resolve, reject };
       const key = waitingKey(space, panel);
       const at = host.waiting.findIndex((w) => waitingKey(w.space, w.panel) === key);
       const replaced = at < 0 ? undefined : host.waiting[at];
@@ -1506,7 +2016,7 @@ export class PanelFetchQueue<T = PanelContent, A = void> {
       } else {
         call.urgent = urgent || replaced.urgent;
         host.waiting[at] = call;
-        replaced.reject(new PanelRequestError('superseded', 'A newer request replaced this one.'));
+        replaced.reject(superseded());
       }
       this.pump(hostId, host);
     });
@@ -1528,25 +2038,36 @@ export class PanelFetchQueue<T = PanelContent, A = void> {
   private hostQueue(hostId: HostId): HostQueue<T, A> {
     let host = this.hosts.get(hostId);
     if (host === undefined) {
-      host = { inFlight: 0, waiting: [] };
+      host = { inFlight: 0, running: new Set(), waiting: [] };
       this.hosts.set(hostId, host);
     }
     return host;
   }
 
   private pump(hostId: HostId, host: HostQueue<T, A>): void {
-    while (host.inFlight < this.limit && host.waiting.length > 0) {
-      const urgent = host.waiting.findIndex((call) => call.urgent);
-      const [next] = host.waiting.splice(urgent < 0 ? 0 : urgent, 1);
+    const dropped = host.waiting.filter((call) => call.signal?.aborted === true);
+    if (dropped.length > 0) {
+      host.waiting = host.waiting.filter((call) => !dropped.includes(call));
+      for (const call of dropped) call.reject(superseded());
+    }
+    while (host.inFlight < this.limit) {
+      const ready = host.waiting.filter((call) => !host.running.has(waitingKey(call.space, call.panel)));
+      const next = ready.find((call) => call.urgent) ?? ready[0];
       if (next === undefined) return;
+      host.waiting.splice(host.waiting.indexOf(next), 1);
+      const key = waitingKey(next.space, next.panel);
       host.inFlight += 1;
+      if (this.onePerPanel) host.running.add(key);
+      const stopped = (): boolean =>
+        next.signal?.aborted === true || host.waiting.some((call) => waitingKey(call.space, call.panel) === key);
       const done = (): void => {
         host.inFlight -= 1;
+        host.running.delete(key);
         this.pump(hostId, host);
       };
       let sent: Promise<T>;
       try {
-        sent = this.send(hostId, next.space, next.panel, next.arg);
+        sent = this.send(hostId, next.space, next.panel, next.arg, stopped);
       } catch (cause) {
         sent = Promise.reject(cause);
       }

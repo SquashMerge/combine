@@ -43,7 +43,8 @@ export interface ViewInteraction {
   enabled(): boolean;
   send(request: ViewGestureRequest): void;
   visibility?: ViewVisibilityActions;
-  selection?: { pointer: string; held?: SelectionValue; canClear(): boolean };
+  /** `resent`: the held value is the one the app itself sent again after a restart or a reconnect. */
+  selection?: { pointer: string; held?: SelectionValue; resent?: boolean; canClear(): boolean };
   /** This intake can use exact row provenance to propose a private detail View. */
   detailRows?: boolean;
   /** Only eligible detail draws provide this intake; it is not an authored action. */

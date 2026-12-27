@@ -1,0 +1,373 @@
+/* Web pages (#458). A page's native view may lie under this document. One element then paints the
+   canvas behind everything, with a hole at each page, and nothing between it and a hole paints a
+   background of its own; what is drawn beside a hole paints its own. */
+.web-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: var(--ink);
+  pointer-events: none;
+}
+
+html[data-web-hole],
+html[data-web-hole] body,
+html[data-web-hole] .layout,
+.tile:has(.web-page[data-drawn="true"]) {
+  background: transparent;
+}
+
+.tile:has(.web-page[data-drawn="true"]) :is(.tile-bar, .web-strip, .web-head, .web-row, .web-console),
+.tile:has(.web-page[data-drawn="true"]) > .request-thread {
+  background: var(--surface);
+}
+
+.tile-body:has(> .web-tile, > .web-page) {
+  padding: 0;
+}
+
+.web-tile > .view-panel-status {
+  padding: 16px;
+}
+
+.web-tile,
+.web-page {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+}
+
+.web-tile > .web-page {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.web-strip,
+.web-head,
+.web-row,
+.web-console {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--raised);
+}
+
+.web-strip [role="tablist"] {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.web-strip .tab-wrap {
+  flex: none;
+  white-space: nowrap;
+}
+
+.web-strip [role="tab"] {
+  height: 34px;
+  padding: 0 10px;
+  color: var(--text-muted);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 8px 8px 0 0;
+  font-weight: 400;
+}
+
+.web-strip [role="tab"][aria-selected="true"] {
+  color: var(--text);
+  border-bottom-color: var(--lavender);
+  font-weight: 600;
+}
+
+.web-state,
+.web-new {
+  color: var(--amber);
+}
+
+.web-head {
+  min-height: 34px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* The app URL dialog's fields, and an app's own buttons (#520). */
+.web-steps {
+  display: flex;
+  flex: none;
+}
+
+.web-steps button {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  font-size: 15px;
+}
+
+.web-strip .web-add {
+  flex: none;
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.app-url-dialog {
+  box-sizing: border-box;
+  max-width: calc(100vw - 32px);
+  /* The backdrop keeps 15vh above it. */
+  max-height: calc(85vh - 16px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.app-url-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.app-url-field input {
+  min-height: 34px;
+  padding: 0 10px;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+.app-url-dialog .app-url-field p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.app-url-dialog [role="alert"] {
+  color: var(--danger);
+}
+
+.web-globe {
+  flex: none;
+}
+
+.web-title,
+.web-by,
+.web-link,
+.web-last {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-title {
+  flex: 0 1 auto;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.web-by {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.web-head .web-reach {
+  display: block;
+  flex: none;
+  max-width: 50%;
+  min-height: 24px;
+  padding: 0 8px;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-reach[data-any="true"],
+.web-sites[data-any="true"] strong {
+  color: var(--amber);
+}
+
+.web-menu {
+  position: relative;
+  flex: none;
+}
+
+.web-menu > button {
+  min-height: 24px;
+  padding: 0 8px;
+}
+
+.web-menu > [role="menu"] {
+  position: fixed;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: 260px;
+  padding: 4px;
+  overflow-y: auto;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+.web-menu [role="menuitem"] {
+  justify-content: flex-start;
+  min-height: 32px;
+  border: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.web-row {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 6px 12px;
+  max-height: 30%;
+  overflow-y: auto;
+}
+
+.web-link {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.web-hole {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* A native view has square corners: the frame keeps them, and the grip of a divider beside the tile,
+   clear of it. */
+.web-page[data-drawn="true"] > .web-hole {
+  margin: 0 4px 4px;
+  box-shadow: 0 0 0 4px var(--surface);
+}
+
+.web-words {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+
+.web-words p,
+.web-card p,
+.web-sites p {
+  margin: 0;
+}
+
+.web-detail,
+.web-card-by {
+  color: var(--text-muted);
+}
+
+.web-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  max-width: 560px;
+  margin: 16px;
+  padding: 16px 20px;
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+
+.web-card h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.web-card .web-changed {
+  color: var(--amber);
+}
+
+.web-card .web-changed:empty {
+  display: none;
+}
+
+.web-card label {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.web-card input {
+  flex: none;
+  margin: 0;
+}
+
+.web-card [role="alert"] {
+  color: var(--danger);
+}
+
+.web-sites ul {
+  margin: 4px 0 0;
+  padding-left: 20px;
+}
+
+.web-console {
+  align-items: flex-start;
+  max-height: 40%;
+  border-top: 1px solid var(--raised);
+  border-bottom: 0;
+  font-size: 12px;
+}
+
+.web-console > button {
+  flex: none;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.web-console ol {
+  flex: 1 1 0;
+  align-self: stretch;
+  min-width: 0;
+  max-height: 160px;
+  margin: 4px 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.web-console ol,
+.web-last {
+  font-family: var(--font-mono);
+  line-height: 18px;
+}
+
+.web-last {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 4px 0;
+}
+
+.web-errors,
+.web-console [data-level="error"] {
+  color: var(--danger);
+}
+
+.web-console [data-level="warn"],
+.web-console [data-level="refused"] {
+  color: var(--amber);
+}

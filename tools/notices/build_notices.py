@@ -81,8 +81,9 @@ RUST_TARGETS = (
     "aarch64-unknown-linux-gnu",
 )
 # The release builds, as tools/release/build runs them: the daemon and its CLI in one cargo build
-# (`--bin combined --bin combine`), and the app (tauri build). "{version}" is the workspace
-# version; `combine@` keeps the package apart from any dependency of the same name.
+# (`-p combined -p combine@<version>`, so combine-app's features don't reach it), and the app
+# (tauri build). "{version}" is the workspace version; `combine@` keeps the package apart from any
+# dependency of the same name.
 RUST_BUILDS = (
     ("combined, combine", ("combined", "combine@{version}")),
     ("combine-app", ("combine-app",)),

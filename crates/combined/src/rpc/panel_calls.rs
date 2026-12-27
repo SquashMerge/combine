@@ -4,20 +4,21 @@ use std::sync::Arc;
 #[cfg(feature = "test-support")]
 use std::sync::{mpsc as thread, Mutex, PoisonError};
 
-use combine_protocol::{DroppedNotice, TermId};
+use combine_protocol::{DroppedNotice, PageHosts, Renderer, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
-    ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
-    EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList,
-    PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed,
-    SelectedPanelStatus, SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal,
-    StatusSelector, SubscribeRefusal, Subscribed, TopicList,
+    AgentItem, CallSource, ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened,
+    EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
+    PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
+    Refreshed, Responded, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
+    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList, TrackerCall,
+    TrackerRefusal,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
-use crate::mcp_server::CancelKey;
-use crate::model::{EventCursor, KindRef, SpaceId};
+use crate::mcp_server::{CancelKey, RespondArgs, RespondError};
+use crate::model::{EventCursor, KindRef, SpaceId, SpaceLayout};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -25,12 +26,47 @@ pub enum PanelCall {
     Create {
         space: SpaceId,
         create: PanelCreate,
+        /// An agent's create of a panel that goes in a tile: refused unless its placement
+        /// names one.
+        needs_placement: bool,
+        /// The proven terminal of the agent that asks.
+        creator: Option<TermId>,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
+    },
+    Respond {
+        space: SpaceId,
+        args: RespondArgs,
+        reply: oneshot::Sender<Result<Result<Responded, RespondError>, PanelApiError>>,
+    },
+    /// An agent's call on the space's tracker items. The outer error is the call failing, the
+    /// inner one the tracker refusing it.
+    Tracker {
+        space: SpaceId,
+        /// The proven terminal of the agent that calls.
+        by: Option<TermId>,
+        call: TrackerCall,
+        reply: oneshot::Sender<Result<Result<AgentItem, TrackerRefusal>, PanelApiError>>,
+    },
+    TrackerList {
+        space: SpaceId,
+        by: Option<TermId>,
+        reply: oneshot::Sender<Result<Vec<AgentItem>, PanelApiError>>,
+    },
+    Layout {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<SpaceLayout, PanelApiError>>,
+    },
+    Placed {
+        space: SpaceId,
+        id: String,
+        reply: oneshot::Sender<Result<bool, PanelApiError>>,
     },
     Update {
         space: SpaceId,
         id: String,
         update: PanelUpdate,
+        /// The sites to set, for a web panel only.
+        hosts: Option<PageHosts>,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
     },
     Remove {
@@ -57,6 +93,13 @@ pub enum PanelCall {
         space: SpaceId,
         id: String,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
+    },
+    /// Reads the file of a file panel again. `reply` hears when that read has ended, and is
+    /// dropped when there is nothing to read.
+    ReadFile {
+        space: SpaceId,
+        id: String,
+        reply: std::sync::mpsc::Sender<()>,
     },
     SelectedStatus {
         space: SpaceId,
@@ -91,7 +134,7 @@ pub enum PanelCall {
     Emit {
         conn: Option<ConnectionId>,
         space: SpaceId,
-        terminal: Option<TermId>,
+        source: CallSource,
         topic: String,
         payload: String,
         reply: oneshot::Sender<Result<Result<EventCursor, EmitRefusal>, PanelApiError>>,
@@ -134,19 +177,19 @@ pub enum PanelCall {
         reply:
             oneshot::Sender<Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError>>,
     },
-    /// Subscribes `terminal` to the space's events from the MCP channel of `conn`. The outer
+    /// Subscribes `source` to the space's events from the MCP channel of `conn`. The outer
     /// error is the call failing, the inner one delivery refusing the subscription.
     Subscribe {
         space: SpaceId,
         conn: ConnectionId,
-        terminal: TermId,
+        source: CallSource,
         patterns: Vec<String>,
         reply: oneshot::Sender<Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>>,
     },
-    /// Ends the subscription of `terminal`, whichever channel made it. Answers whether there was
+    /// Ends the subscription of `source`, whichever channel made it. Answers whether there was
     /// one.
     Unsubscribe {
-        terminal: TermId,
+        source: CallSource,
         reply: oneshot::Sender<Result<bool, PanelApiError>>,
     },
     /// Answers with what the run scheduler knows of the space's plugin panels.
@@ -253,6 +296,77 @@ impl PanelHandle {
         self.call(|reply| PanelCall::Create {
             space: space.clone(),
             create,
+            needs_placement: false,
+            creator: None,
+            reply,
+        })
+    }
+
+    /// [`PanelHandle::create`] for an agent: the placement must name a tile of the space's
+    /// layout, except for a records panel, which goes in none.
+    pub fn create_for_agent(
+        &self,
+        space: &SpaceId,
+        create: PanelCreate,
+        creator: Option<TermId>,
+    ) -> Result<PanelView, PanelApiError> {
+        let needs_placement = create.body.renderer() != Some(Renderer::Records);
+        self.call(|reply| PanelCall::Create {
+            space: space.clone(),
+            create,
+            needs_placement,
+            creator,
+            reply,
+        })
+    }
+
+    pub fn respond(&self, space: &SpaceId, args: RespondArgs) -> Result<Responded, RespondError> {
+        self.call(|reply| PanelCall::Respond {
+            space: space.clone(),
+            args,
+            reply,
+        })
+        .map_err(RespondError::Panel)?
+    }
+
+    /// An agent's call on the space's tracker items. `by` is its terminal, only when proven.
+    pub fn tracker(
+        &self,
+        space: &SpaceId,
+        by: Option<TermId>,
+        call: TrackerCall,
+    ) -> Result<Result<AgentItem, TrackerRefusal>, PanelApiError> {
+        self.call(|reply| PanelCall::Tracker {
+            space: space.clone(),
+            by,
+            call,
+            reply,
+        })
+    }
+
+    pub fn tracker_list(
+        &self,
+        space: &SpaceId,
+        by: Option<TermId>,
+    ) -> Result<Vec<AgentItem>, PanelApiError> {
+        self.call(|reply| PanelCall::TrackerList {
+            space: space.clone(),
+            by,
+            reply,
+        })
+    }
+
+    pub fn layout(&self, space: &SpaceId) -> Result<SpaceLayout, PanelApiError> {
+        self.call(|reply| PanelCall::Layout {
+            space: space.clone(),
+            reply,
+        })
+    }
+
+    pub fn is_placed(&self, space: &SpaceId, id: &str) -> Result<bool, PanelApiError> {
+        self.call(|reply| PanelCall::Placed {
+            space: space.clone(),
+            id: id.to_owned(),
             reply,
         })
     }
@@ -263,10 +377,22 @@ impl PanelHandle {
         id: &str,
         update: PanelUpdate,
     ) -> Result<PanelView, PanelApiError> {
+        self.update_page(space, id, update, None)
+    }
+
+    /// [`PanelHandle::update`], which can set a web panel's sites too.
+    pub fn update_page(
+        &self,
+        space: &SpaceId,
+        id: &str,
+        update: PanelUpdate,
+        hosts: Option<PageHosts>,
+    ) -> Result<PanelView, PanelApiError> {
         self.call(|reply| PanelCall::Update {
             space: space.clone(),
             id: id.to_owned(),
             update,
+            hosts,
             reply,
         })
     }
@@ -309,6 +435,17 @@ impl PanelHandle {
             id: id.to_owned(),
             reply,
         })
+    }
+
+    pub fn read_file(&self, space: &SpaceId, id: &str) -> std::sync::mpsc::Receiver<()> {
+        let (reply, ended) = std::sync::mpsc::channel();
+        // A stopped server drops the sender, as when there is nothing to read.
+        drop(self.0.blocking_send(PanelCall::ReadFile {
+            space: space.clone(),
+            id: id.to_owned(),
+            reply,
+        }));
+        ended
     }
 
     pub fn selected_status(
@@ -368,7 +505,10 @@ impl PanelHandle {
         self.call(|reply| PanelCall::Emit {
             conn: None,
             space: space.clone(),
-            terminal,
+            source: CallSource {
+                terminal,
+                session: None,
+            },
             topic: topic.to_owned(),
             payload: payload.to_owned(),
             reply,
@@ -381,14 +521,14 @@ impl PanelHandle {
         space: SpaceId,
         topic: &str,
         payload: &str,
-        terminal: Option<TermId>,
+        source: CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         #[cfg(feature = "test-support")]
         self.await_mcp_handoff();
         self.call(|reply| PanelCall::Emit {
             conn: Some(conn),
             space,
-            terminal,
+            source,
             topic: topic.to_owned(),
             payload: payload.to_owned(),
             reply,
@@ -495,26 +635,26 @@ impl PanelHandle {
         })
     }
 
-    /// Subscribes `terminal` to the space's events, from the MCP channel of `conn`.
+    /// Subscribes `source` to the space's events, from the MCP channel of `conn`.
     pub fn subscribe(
         &self,
         space: &SpaceId,
         conn: ConnectionId,
-        terminal: TermId,
+        source: CallSource,
         patterns: Vec<String>,
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.call(|reply| PanelCall::Subscribe {
             space: space.clone(),
             conn,
-            terminal,
+            source,
             patterns,
             reply,
         })
     }
 
-    /// Ends the subscription of `terminal`: whether there was one.
-    pub fn unsubscribe(&self, terminal: TermId) -> Result<bool, PanelApiError> {
-        self.call(|reply| PanelCall::Unsubscribe { terminal, reply })
+    /// Ends the subscription of `source`: whether there was one.
+    pub fn unsubscribe(&self, source: CallSource) -> Result<bool, PanelApiError> {
+        self.call(|reply| PanelCall::Unsubscribe { source, reply })
     }
 
     /// What the run scheduler knows of the space's plugin panels.
@@ -606,6 +746,8 @@ impl PanelHandle {
         self.call_async(|reply| PanelCall::Create {
             space: space.clone(),
             create,
+            needs_placement: false,
+            creator: None,
             reply,
         })
         .await
@@ -621,6 +763,7 @@ impl PanelHandle {
             space: space.clone(),
             id: id.to_owned(),
             update,
+            hosts: None,
             reply,
         })
         .await
@@ -725,7 +868,10 @@ impl PanelHandle {
         self.call_async(|reply| PanelCall::Emit {
             conn: None,
             space: space.clone(),
-            terminal,
+            source: CallSource {
+                terminal,
+                session: None,
+            },
             topic: topic.to_owned(),
             payload: payload.to_owned(),
             reply,

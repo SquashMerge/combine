@@ -4,11 +4,11 @@
 //! `detail` fields, `config.error`, backend IDs and terminal text. `Dropped.reason` and
 //! `Failed.message` are Combine text and are stored whole.
 
-use combine_protocol::HostId;
+use combine_protocol::{HostId, Questions, TrackerItem};
 
 use super::model::{
     BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
-    HostsSnapshot, SpaceView,
+    HostsSnapshot, QuestionView, SpaceView, TrackerItemView,
 };
 use super::text::{display_text, is_blank};
 
@@ -36,6 +36,15 @@ impl HostRegistry {
 
     pub fn host(&self, name: &str) -> Option<&HostView> {
         self.hosts.iter().find(|h| h.name == name)
+    }
+
+    /// The name `hosts.json` gives the host with this ID.
+    pub fn name_of(&self, host_id: &HostId) -> Option<&str> {
+        let host = self
+            .hosts
+            .iter()
+            .find(|host| host.host_id.as_ref() == Some(host_id));
+        host.map(|host| host.name.as_str())
     }
 
     pub fn set_connection(&mut self, name: &str, state: ConnectionState) {
@@ -106,6 +115,44 @@ impl HostRegistry {
         }
     }
 
+    /// Replaces the Tracker of the host with this ID, and says whether that changed anything. With
+    /// `None`, a list too large to be sent, the last one stays and is marked as such.
+    pub fn replace_tracker(&mut self, host_id: &HostId, items: Option<Vec<TrackerItem>>) -> bool {
+        let host = self
+            .hosts
+            .iter_mut()
+            .find(|host| host.host_id.as_ref() == Some(host_id));
+        let Some(host) = host else { return false };
+        let unsent = items.is_none();
+        let items: Option<Vec<TrackerItemView>> =
+            items.map(|items| items.into_iter().map(Into::into).collect());
+        let changed = items.as_ref().is_some_and(|items| *items != host.tracker);
+        if !changed && host.tracker_unsent == unsent {
+            return false;
+        }
+        host.tracker = items.unwrap_or_else(|| std::mem::take(&mut host.tracker));
+        host.tracker_unsent = unsent;
+        self.revision += 1;
+        true
+    }
+
+    /// Replaces the questions of the host with this ID, and says whether that changed anything.
+    pub fn replace_questions(&mut self, host_id: &HostId, list: Questions) -> bool {
+        let host = self
+            .hosts
+            .iter_mut()
+            .find(|host| host.host_id.as_ref() == Some(host_id));
+        let Some(host) = host else { return false };
+        let questions: Vec<QuestionView> = list.questions.into_iter().map(Into::into).collect();
+        if host.questions == questions && host.questions_total == list.total {
+            return false;
+        }
+        host.questions = questions;
+        host.questions_total = list.total;
+        self.revision += 1;
+        true
+    }
+
     /// Whether the host with this ID is connected, with a live list from the connection and the
     /// backend instance `expected` names.
     pub fn is_current_session(&self, host_id: &HostId, expected: &ExpectedSession) -> bool {
@@ -148,7 +195,7 @@ impl HostRegistry {
 mod tests {
     use std::path::PathBuf;
 
-    use combine_protocol::{AgentState, TermId};
+    use combine_protocol::{AgentState, ItemStatus, TermId};
 
     use super::super::config::StoreError;
     use super::super::failure::SshFailure;
@@ -175,6 +222,10 @@ mod tests {
             spaces_live: false,
             connection_number: DecimalU64(0),
             backend: None,
+            tracker: Vec::new(),
+            tracker_unsent: false,
+            questions: Vec::new(),
+            questions_total: 0,
         }
     }
 
@@ -193,6 +244,7 @@ mod tests {
             },
             terminals,
             name: "work".to_string(),
+            sessions: Vec::new(),
         }
     }
 
@@ -204,6 +256,8 @@ mod tests {
             state: TerminalState::Running,
             agent: None,
             subscribed: None,
+            prompt_refusal: None,
+            cwd: "/work".to_string(),
         }
     }
 
@@ -365,6 +419,7 @@ mod tests {
             kind: None,
             progress: None,
             msg: Some("m".repeat(400)),
+            app: None,
             turn: DecimalU64(1),
         });
         let mut blank = terminal("t2", "b", "b");
@@ -374,6 +429,7 @@ mod tests {
             kind: None,
             progress: None,
             msg: Some("\u{1b}".to_string()),
+            app: None,
             turn: DecimalU64(2),
         });
         registry.replace_spaces(
@@ -519,5 +575,66 @@ mod tests {
         assert_eq!(registry.snapshot().hosts[0].host_id, Some(host_id(HOST_A)));
         registry.set_connection("mini", ConnectionState::Connected);
         assert_eq!(registry.snapshot().revision, DecimalU64(2));
+    }
+
+    #[test]
+    fn a_tracker_goes_to_the_host_it_names() {
+        let item = TrackerItem {
+            id: 7,
+            space: "/work".to_string(),
+            title: "Review it".to_string(),
+            status: ItemStatus::WaitingOnOperator,
+            detail: None,
+            links: Vec::new(),
+            owner: None,
+            written_ms: 1,
+            checked_ms: 1,
+            status_ms: 1,
+            done_by: None,
+            postponed_until_ms: None,
+            start: None,
+        };
+        let hosts = vec![host("a", Some(HOST_A)), host("b", Some(HOST_B))];
+        let mut registry = HostRegistry::new(config(None), hosts);
+        let ids = |registry: &HostRegistry| -> Vec<Vec<u64>> {
+            let hosts = registry.snapshot().hosts;
+            let ids = |host: &HostView| host.tracker.iter().map(|item| item.id.0).collect();
+            hosts.iter().map(ids).collect()
+        };
+        let list = || Some(vec![item.clone()]);
+        assert!(registry.replace_tracker(&host_id(HOST_B), list()));
+        assert_eq!(ids(&registry), [vec![], vec![7]]);
+        assert!(!registry.replace_tracker(&host_id(HOST_B), list()));
+        // One that couldn't be sent leaves the last one, and says so until one comes.
+        let unsent = |registry: &HostRegistry| registry.snapshot().hosts[1].tracker_unsent;
+        assert!(registry.replace_tracker(&host_id(HOST_B), None));
+        assert!(!registry.replace_tracker(&host_id(HOST_B), None));
+        assert_eq!(
+            (ids(&registry), unsent(&registry)),
+            (vec![vec![], vec![7]], true)
+        );
+        assert!(registry.replace_tracker(&host_id(HOST_B), list()));
+        assert!(!unsent(&registry));
+        assert!(registry.replace_tracker(&host_id(HOST_B), Some(Vec::new())));
+        assert_eq!(ids(&registry), [Vec::<u64>::new(), vec![]]);
+    }
+
+    #[test]
+    fn questions_go_to_the_host_they_name() {
+        let hosts = vec![host("a", Some(HOST_A)), host("b", Some(HOST_B))];
+        let mut registry = HostRegistry::new(config(None), hosts);
+        let list = |total| Questions {
+            total,
+            questions: Vec::new(),
+        };
+        assert!(registry.replace_questions(&host_id(HOST_B), list(3)));
+        let totals = |registry: &HostRegistry| {
+            let hosts = registry.snapshot().hosts;
+            [hosts[0].questions_total, hosts[1].questions_total]
+        };
+        assert_eq!(totals(&registry), [0, 3]);
+        assert!(!registry.replace_questions(&host_id(HOST_B), list(3)));
+        assert!(registry.replace_questions(&host_id(HOST_B), list(0)));
+        assert_eq!(totals(&registry), [0, 0]);
     }
 }

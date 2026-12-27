@@ -18,7 +18,7 @@ use crate::ports::{
     ApprovedMcp, CacheState, CatalogEntry, ChangeListener, ChangeSignal, CliAnswer, CliCall,
     CliCommand, CliErrorCode, CliSources, CliValue, CommandEnd, CommandFailure, McpCall,
     McpCancelHandle, McpDefinition, McpFailure, McpGrant, McpResult, McpRunner,
-    McpStdioReservation, McpTime, McpTool, Monotonic, ProjectDirs, RunningCommand,
+    McpStdioReservation, McpTime, McpTool, Monotonic, ProjectDirs, ReplyCheck, RunningCommand,
     SettingsSnapshot, SettingsWatch, SourceCatalog, SourceRunner, StreamRefusal, StreamSpec,
     TraceOutcome, WallClock, CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES, RUN_MARGIN_MS,
 };
@@ -119,6 +119,8 @@ impl SourceBroker {
                 limits,
                 state: Mutex::new(State::new()),
                 changed: Condvar::new(),
+                #[cfg(feature = "test-support")]
+                hooks: Condvar::new(),
                 mcp_changed: ChangeSignal::new(),
             }),
         }
@@ -137,7 +139,7 @@ impl SourceBroker {
         while state.waiting < count {
             let (guard, result) = self
                 .shared
-                .changed
+                .hooks
                 .wait_timeout(state, HOOK_BOUND)
                 .unwrap_or_else(PoisonError::into_inner);
             state = guard;
@@ -160,7 +162,7 @@ impl SourceBroker {
         while state.rechecked < state.recheck_target {
             let (guard, result) = self
                 .shared
-                .changed
+                .hooks
                 .wait_timeout(state, HOOK_BOUND)
                 .unwrap_or_else(PoisonError::into_inner);
             state = guard;
@@ -174,7 +176,11 @@ impl SourceBroker {
 
 impl CliSources for SourceBroker {
     fn run(&self, call: CliCall) -> CliAnswer {
-        self.shared.run(call)
+        self.shared.run(call, None)
+    }
+
+    fn run_pinned(&self, call: CliCall, definition_hash: &str, check: ReplyCheck) -> CliAnswer {
+        self.shared.run(call, Some((definition_hash, check)))
     }
 
     fn list_sources(&self) -> SourceCatalog {
@@ -298,6 +304,8 @@ struct CliKey {
     label: String,
     argv: Vec<String>,
     hash: String,
+    /// Its reply is checked before it is cached.
+    checked: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -376,6 +384,8 @@ enum Failure {
     Cancelled,
     NotUtf8,
     NotJson,
+    /// A checked call's reply wasn't what it asked for.
+    Broken,
 }
 
 type Outcome = Result<(CliValue, u64), Failure>;
@@ -785,7 +795,12 @@ struct Shared {
     parts: SourceParts,
     limits: SourceLimits,
     state: Mutex<State>,
+    /// Wakes blocked CLI callers: a permit or an outcome came. A caller never signals it only
+    /// because it waits, or two of them would keep each other awake.
     changed: Condvar,
+    /// Wakes the test hooks that count blocked callers.
+    #[cfg(feature = "test-support")]
+    hooks: Condvar,
     /// Wakes MCP calls waiting on admission, and retirements waiting on an idle label.
     mcp_changed: ChangeSignal,
 }
@@ -806,11 +821,17 @@ fn failure_answer(label: &str, failure: Failure, timeout_ms: u64) -> CliAnswer {
             CliErrorCode::SourceFailed,
             "the command couldn't be started",
         ),
-        Failure::Command(CommandFailure::Status(status)) => refused(
-            label,
-            CliErrorCode::SourceFailed,
-            &format!("the command exited with status {status}"),
-        ),
+        Failure::Command(CommandFailure::Status(status)) => {
+            let mut answer = refused(
+                label,
+                CliErrorCode::SourceFailed,
+                &format!("the command exited with status {status}"),
+            );
+            if let Err(error) = &mut answer.result {
+                error.status = Some(status);
+            }
+            answer
+        }
         Failure::Command(CommandFailure::Signal) => refused(
             label,
             CliErrorCode::SourceFailed,
@@ -827,6 +848,11 @@ fn failure_answer(label: &str, failure: Failure, timeout_ms: u64) -> CliAnswer {
             label,
             CliErrorCode::SourceFailed,
             "the command's output couldn't be read",
+        ),
+        Failure::Broken => refused(
+            label,
+            CliErrorCode::SourceFailed,
+            "the output isn't the reply that was asked for",
         ),
         Failure::NotUtf8 => refused(
             label,
@@ -918,7 +944,8 @@ impl Shared {
             *seen = Some(state.recheck_epoch);
         }
         state.waiting += 1;
-        self.changed.notify_all();
+        #[cfg(feature = "test-support")]
+        self.hooks.notify_all();
         let wait = Duration::from_millis(deadline.0.saturating_sub(now.0));
         let (mut state, _) = self
             .changed
@@ -929,7 +956,8 @@ impl Shared {
         if seen.is_some_and(|epoch| epoch < state.recheck_epoch) {
             *seen = Some(state.recheck_epoch);
             state.rechecked += 1;
-            self.changed.notify_all();
+            #[cfg(feature = "test-support")]
+            self.hooks.notify_all();
         }
         (state, now)
     }
@@ -965,14 +993,15 @@ impl Shared {
     /// starting anything; no command starts after the deadline, and an outcome seen only after
     /// it is a timeout. Each admission decides on the settings read just before it (after the
     /// checks, and again after every wait) and on the clock read after them.
-    fn run(self: &Arc<Self>, call: CliCall) -> CliAnswer {
+    fn run(self: &Arc<Self>, call: CliCall, pinned: Option<(&str, ReplyCheck)>) -> CliAnswer {
         let arrived = self.parts.clock.now();
         let snapshot = self.snapshot();
         let settings = &snapshot.settings;
         let entry = match settings.entry(&call.label) {
             Some(entry)
                 if settings.state(entry) == EntryState::Approved
-                    && entry.mode_or_default() == SourceMode::Run =>
+                    && entry.mode_or_default() == SourceMode::Run
+                    && pinned.is_none_or(|(hash, _)| entry.definition_hash == hash) =>
             {
                 entry
             }
@@ -1009,7 +1038,9 @@ impl Shared {
             label: label.to_owned(),
             argv,
             hash: entry.definition_hash.clone(),
+            checked: pinned.is_some(),
         };
+        let check = pinned.map(|(_, check)| check);
         let key = Key::Cli(cli_key.clone());
         let not_found = entry.not_found.as_ref().and_then(|declared| {
             let check = settings.entry(&declared.check)?;
@@ -1021,6 +1052,7 @@ impl Shared {
                     label: check.label.clone(),
                     argv,
                     hash: check.definition_hash.clone(),
+                    checked: false,
                 }),
             })
         });
@@ -1109,10 +1141,10 @@ impl Shared {
                     timeout_ms,
                 };
                 let shared = Arc::clone(self);
-                let running = self
-                    .parts
-                    .runner
-                    .start(command, Box::new(move |end| shared.finish(id, output, end)));
+                let running = self.parts.runner.start(
+                    command,
+                    Box::new(move |end| shared.finish(id, output, check, end)),
+                );
                 state = self.lock();
                 if let Some(fetch) = state.fetches.get_mut(&id) {
                     if fetch.waiters == 0 {
@@ -1207,8 +1239,13 @@ impl Shared {
     }
 
     /// Fetch `id`'s command ended. Its output is checked before the broker's lock is taken.
-    fn finish(&self, id: u64, output: OutputFormat, end: CommandEnd) {
-        let outcome = outcome_of(end, output, self.parts.wall.now_unix_ms());
+    fn finish(&self, id: u64, output: OutputFormat, check: Option<ReplyCheck>, end: CommandEnd) {
+        let mut outcome = outcome_of(end, output, self.parts.wall.now_unix_ms());
+        if let (Ok((value, _)), Some(check)) = (&outcome, check) {
+            if !check(value) {
+                outcome = Err(Failure::Broken);
+            }
+        }
         let mut state = self.lock();
         self.release_permit(&mut state);
         let Some(fetch) = state.fetches.get(&id) else {

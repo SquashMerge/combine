@@ -16,16 +16,23 @@ use crate::adapters::fs::file_store::{FsFileStore, FsHostDirectories};
 use crate::adapters::fs::git_probe::FsGitProbe;
 use crate::adapters::fs::host_id;
 use crate::adapters::fs::host_trust::FsHostTrust;
+use crate::adapters::fs::page_files::FsPageFiles;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
+use crate::adapters::fs::project_files::FsProjectFiles;
 use crate::adapters::fs::scratch_store::FsScratchStore;
+use crate::adapters::fs::thread_store::FsThreadStore;
+use crate::adapters::fs::tracker_store::FsTrackerStore;
+use crate::adapters::git::{GitConfig, GitLocalChanges};
 use crate::adapters::loader::{DiagramLimits, LoaderLimits};
+use crate::adapters::loopback::HostLoopback;
 use crate::core::{
     Core, CoreConfig, Driver, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
     TerminalList,
 };
 use crate::mcp_server::StderrAudit;
 use crate::ports::{
-    FileStore, McpProcessSpawner, NoHostTrust, TerminalBackend, ViewCheck, WallClock,
+    AgentInbox, FileStore, McpProcessSpawner, NoAgentInbox, NoCliSources, NoHostTrust,
+    NoPluginHost, NoThreadStore, NoTrackerStore, TerminalBackend, ViewCheck, WallClock,
 };
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
@@ -45,6 +52,7 @@ pub mod config;
 pub mod diagram;
 pub mod fd_limit;
 pub mod ids;
+mod inbox;
 pub mod loader;
 pub mod panels;
 pub mod plugins;
@@ -239,27 +247,41 @@ pub fn server_parts_with_panels(
     };
     let mut terminals = TerminalList::new(Box::new(FsGitProbe), backend_info);
     terminals.set_agent_state(backend.capabilities().agent_state);
+    let clock = MonotonicClock::new();
+    let project_files = FsProjectFiles::start().map_err(|error| {
+        StartError::Runtime(format!("cannot start the check of followed files: {error}"))
+    })?;
     Ok(ServerParts {
         driver: Driver::new(core, backend),
         terminals,
         host_id,
         ids,
-        clock: MonotonicClock::new(),
+        clock,
+        unused_clock: Arc::new(clock),
         file_store,
         layout_timing,
+        threads: Arc::new(NoThreadStore),
+        tracker: Arc::new(NoTrackerStore),
         project_dirs: Box::new(FsProjectDirs),
         host_directories: Arc::new(FsHostDirectories),
         diagram_check: panels.diagram_check,
         wall_clock: panels.wall_clock,
         scratch: panels.scratch,
+        project_files: Arc::new(project_files),
+        page_files: Arc::new(FsPageFiles),
+        loopback: Arc::new(HostLoopback),
         panel_timing: panels.timing,
         panel_calls: None,
         caller_identity: None,
         mcp_audit: Arc::new(StderrAudit),
         loader_engine: panels.loader,
+        local_changes: panels::default_local_changes(),
+        sources: Arc::new(NoCliSources),
         host_trust: Arc::new(NoHostTrust),
         scheduler: SchedulerSettings::production(),
         streams: None,
+        plugin_host: Arc::new(NoPluginHost),
+        agent_inbox: Arc::new(NoAgentInbox),
     })
 }
 
@@ -458,6 +480,7 @@ struct Startup {
     config_dir: Option<PathBuf>,
     settings: Option<PathBuf>,
     home: Option<PathBuf>,
+    agent_inbox: Arc<dyn AgentInbox>,
     mcp_spawner: Arc<dyn McpProcessSpawner>,
     #[cfg(feature = "test-support")]
     mcp_https_fixture: Option<crate::adapters::sources::HttpsFixture>,
@@ -496,6 +519,7 @@ impl Startup {
             config_dir: config::config_dir(config_flag, env),
             settings: config::settings_path(config_flag, env),
             home: env.home.clone(),
+            agent_inbox: inbox::build(env),
             mcp_spawner,
             #[cfg(feature = "test-support")]
             mcp_https_fixture,
@@ -521,10 +545,12 @@ impl Startup {
             config_dir,
             settings,
             home,
+            agent_inbox,
             mcp_spawner,
             #[cfg(feature = "test-support")]
             mcp_https_fixture,
         } = self;
+        let helper_config = config_dir.clone();
         let Some(host_trust) = prepare_trust(config_dir, inputs.checker, shutdown.as_mut()).await?
         else {
             return Ok(Served::Cancelled);
@@ -534,13 +560,25 @@ impl Startup {
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
         let wiring = sources::build_with_mcp(
             settings,
-            home,
+            home.clone(),
             Arc::clone(&wall),
             mcp_spawner,
             #[cfg(feature = "test-support")]
             mcp_https_fixture,
         );
         let mcp = Arc::clone(&wiring.mcp);
+        let local_changes = GitLocalChanges::new(GitConfig::new(
+            data_dir.path().to_path_buf(),
+            home.clone().map(PathBuf::into_os_string),
+        ))
+        .map_err(|error| StartError::Runtime(format!("cannot prepare git reads: {error}")))?;
+        let plugin_host = plugins::helper(
+            helper_config,
+            std::env::current_exe().ok(),
+            home,
+            host_trust.0.clone(),
+            wiring.reread_settings,
+        );
         let served = async {
             let Some(backend) = rpc::until_shutdown(shutdown.as_mut(), inputs.backend).await else {
                 return Ok(Served::Cancelled);
@@ -563,12 +601,18 @@ impl Startup {
                     loader: loader::build_with_mcp(
                         inputs.loader_limits,
                         Arc::clone(&wall),
-                        wiring.sources,
+                        Arc::clone(&wiring.sources),
                         wiring.mcp_sources,
                     ),
                 },
             )?;
             parts.caller_identity = backend::caller_identity(&resolved.backend);
+            parts.plugin_host = plugin_host;
+            parts.threads = Arc::new(FsThreadStore::new(data_dir.threads()));
+            parts.tracker = Arc::new(FsTrackerStore::new(data_dir.tracker_json()));
+            parts.agent_inbox = agent_inbox;
+            parts.sources = wiring.sources;
+            parts.local_changes = Arc::new(local_changes);
             parts.streams = Some(StreamParts {
                 runner: wiring.streams,
                 lane: loader::build_lane(wall),
@@ -826,6 +870,7 @@ mod v2_startup {
     async fn shipped_kinds_are_checked_before_serving_with_or_without_host_trust() {
         let registry = KindRegistry::with_built_ins().unwrap();
         let shipped = [
+            "branch-review",
             "checks",
             "diff",
             "issue-detail",
@@ -963,7 +1008,7 @@ mod v2_startup {
             assert!(matches!(error, StartError::Runtime(_)));
             assert_eq!(
                 error.to_string(),
-                format!("the kind combine/checks: {reason}")
+                format!("the kind combine/branch-review: {reason}")
             );
             assert_no_listener(&dir);
         }
@@ -1022,8 +1067,8 @@ mod v2_startup {
     fn shipped_kinds_share_the_remainder_and_reject_a_late_pass() {
         struct Advance {
             ms: Arc<AtomicU64>,
-            checks: Value,
-            diff: Value,
+            first: Value,
+            second: Value,
         }
         impl ViewCheck for Advance {
             fn check(
@@ -1035,11 +1080,11 @@ mod v2_startup {
                 let view: Value = serde_json::from_str(view).unwrap();
                 assert!(!expired());
                 if self.ms.load(Ordering::Relaxed) == 0 {
-                    assert_eq!(view, self.checks);
+                    assert_eq!(view, self.first);
                     self.ms.store(700, Ordering::Relaxed);
                     assert!(!expired());
                 } else {
-                    assert_eq!(view, self.diff);
+                    assert_eq!(view, self.second);
                     self.ms.store(999, Ordering::Relaxed);
                     assert!(!expired());
                     self.ms.store(1000, Ordering::Relaxed);
@@ -1054,15 +1099,15 @@ mod v2_startup {
         let registry = KindRegistry::with_built_ins().unwrap();
         let checker = Advance {
             ms: ms.clone(),
-            checks: shipped_view(&registry, "checks"),
-            diff: shipped_view(&registry, "diff"),
+            first: shipped_view(&registry, "branch-review"),
+            second: shipped_view(&registry, "checks"),
         };
         let result = panels::check_shipped(&checker, &Arc::default(), move || {
             base + Duration::from_millis(ms.load(Ordering::Relaxed))
         });
         assert_eq!(
             result.unwrap_err().to_string(),
-            "the kind combine/diff: the view check could not finish (time limit)"
+            "the kind combine/checks: the view check could not finish (time limit)"
         );
     }
 

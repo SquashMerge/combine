@@ -54,7 +54,7 @@ export function withCspProbe(port: PanelPort, win: Window = window): PanelPort {
 
   return {
     onPanelsEvent: (listener) => port.onPanelsEvent(listener),
-    fetchPanel: (hostId, space, panel, urgent) => port.fetchPanel(hostId, space, panel, urgent),
+    fetchPanel: (hostId, space, panel, urgent, signal) => port.fetchPanel(hostId, space, panel, urgent, signal),
     fetchResult: (hostId, space, panel, resultId, urgent) =>
       port.fetchResult(hostId, space, panel, resultId, urgent),
     requestPage: (hostId, space, panel, cursor) => port.requestPage(hostId, space, panel, cursor),
@@ -70,7 +70,19 @@ export function withCspProbe(port: PanelPort, win: Window = window): PanelPort {
     reopenPanel: (hostId, space, panel, tile) => port.reopenPanel(hostId, space, panel, tile),
     createAndPlace: (hostId, space, plugin, params, title, tile) =>
       port.createAndPlace(hostId, space, plugin, params, title, tile),
+    openFile: (hostId, space, path, tile) => port.openFile(hostId, space, path, tile),
+    listFiles: (hostId, space) => port.listFiles(hostId, space),
+    fetchSnippet: (hostId, space, panel, url) => port.fetchSnippet(hostId, space, panel, url),
+    listWorktrees: (hostId, space) => port.listWorktrees(hostId, space),
+    countWorktree: (hostId, space, panel, path, files) => port.countWorktree(hostId, space, panel, path, files),
+    chooseWorktree: (hostId, space, panel, path) => port.chooseWorktree(hostId, space, panel, path),
+    fetchFileBase: (hostId, space, panel, known, signal) =>
+      port.fetchFileBase(hostId, space, panel, known, signal),
     setSelection: (mutation) => port.setSelection(mutation),
+    sendPanelRequest: (hostId, request, expected) => port.sendPanelRequest(hostId, request, expected),
+    savePanelDraft: (hostId, draft, expected) => port.savePanelDraft(hostId, draft, expected),
+    actOnPanelThread: (hostId, space, panel, action, expected) =>
+      port.actOnPanelThread(hostId, space, panel, action, expected),
     saveSetting: (hostId, space, key, value, expected) =>
       port.saveSetting(hostId, space, key, value, expected),
     reportRender(hostId, report) {

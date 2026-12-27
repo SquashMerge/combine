@@ -62,6 +62,22 @@ class Run {
 }
 
 describe('viewPanelMachine fetching', () => {
+  it('forgets everything about the file it showed when the path changes, and nothing at the first list', () => {
+    const file = (revision: string, path: string): PanelEntry => {
+      const entry = listed(revision);
+      if (entry.kind !== 'listed') throw new Error('expected a listed entry');
+      return { ...entry, summary: { ...entry.summary, file: { path } } };
+    };
+    const run = new Run();
+    expect(run.entry(file('5', 'a.md')).map((e) => e.kind)).toEqual(['fetch']);
+    expect(run.entry(file('6', 'b.md'))).toEqual([
+      { kind: 'clear' },
+      { kind: 'fetch', token: 2, revision: '6', urgent: false },
+    ]);
+    expect(run.send({ kind: 'fetched', token: 1, content: content('5') })).toEqual([]);
+    expect(run.state.latestAccepted).toBeNull();
+  });
+
   it('F1 fetches a connected validated revision, urgent when focused', () => {
     const run = new Run();
     run.focused = true;
@@ -191,6 +207,14 @@ describe('viewPanelMachine fetching', () => {
     const effects = run.send({ kind: 'rendered', token: 4, outcome: okOutcome() });
     expect(effects.map((e) => e.kind)).toEqual(['show', 'report']);
     expect(run.state.shown).toEqual({ revision: '6', status: 'rendered', error: null });
+  });
+
+  it('F5 hands on the source lines that came with the drawing, and none that did not', () => {
+    const run = new Run();
+    const lines = [[1, 1], [3, 4]] as const;
+    run.show('6', { ok: true, fragment: document.createDocumentFragment(), lines });
+    run.show('7');
+    expect(run.effects.flatMap((effect) => (effect.kind === 'show' ? [effect.lines] : []))).toEqual([lines, undefined]);
   });
 
   it('F5 shows a render failure as an error and clears the content', () => {

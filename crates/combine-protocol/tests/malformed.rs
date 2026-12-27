@@ -135,7 +135,7 @@ fn reader_rejects_oversize_length_before_reading_payload() {
 
 #[test]
 fn unknown_kinds_are_typed_errors() {
-    for kind in [0u8, 6, 7, 127, 255] {
+    for kind in [0u8, 8, 9, 127, 255] {
         let buf = frame(kind, &[0; 24]);
         let expected = Err(DecodeError::UnknownKind { kind });
         assert_eq!(
@@ -153,10 +153,12 @@ fn unknown_kinds_are_typed_errors() {
 
 #[test]
 fn kinds_from_the_other_direction_are_unknown() {
-    assert_eq!(
-        ClientMessage::decode(&frame(2, &[0; 24])),
-        Err(DecodeError::UnknownKind { kind: 2 })
-    );
+    for kind in [2, 6] {
+        assert_eq!(
+            ClientMessage::decode(&frame(kind, &[0; 24])),
+            Err(DecodeError::UnknownKind { kind })
+        );
+    }
     for kind in [3, 4, 5] {
         assert_eq!(
             DaemonMessage::decode(&frame(kind, &[0; 24])),
@@ -172,13 +174,13 @@ fn every_kind_byte_fails_cleanly() {
         let client = ClientMessage::decode(&buf);
         match kind {
             1 => assert!(is_bad_json(client), "client kind {kind}"),
-            3..=5 => assert!(client.is_ok(), "client kind {kind}"),
+            3..=5 | 7 => assert!(client.is_ok(), "client kind {kind}"),
             _ => assert_eq!(client, Err(DecodeError::UnknownKind { kind })),
         }
         let daemon = DaemonMessage::decode(&buf);
         match kind {
             1 => assert!(is_bad_json(daemon), "daemon kind {kind}"),
-            2 => assert!(daemon.is_ok(), "daemon kind {kind}"),
+            2 | 6 | 7 => assert!(daemon.is_ok(), "daemon kind {kind}"),
             _ => assert_eq!(daemon, Err(DecodeError::UnknownKind { kind })),
         }
     }
@@ -186,7 +188,7 @@ fn every_kind_byte_fails_cleanly() {
 
 #[test]
 fn short_binary_payloads_are_typed_errors() {
-    for (len, kind, needed) in [(23, 2u8, 24usize), (0, 2, 24)] {
+    for (len, kind, needed) in [(23, 2u8, 24usize), (0, 2, 24), (23, 6, 24)] {
         assert_eq!(
             DaemonMessage::decode(&frame(kind, &vec![0; len])),
             Err(DecodeError::ShortPayload {
@@ -260,6 +262,10 @@ fn v5_message_types_keep_their_direction() {
         "reopen_panel",
         "mcp_open",
         "create_and_place",
+        "open_file",
+        "list_files",
+        "get_file_base",
+        "get_snippet",
         "save_setting",
         "end_subscription",
     ] {
@@ -283,6 +289,9 @@ fn v5_message_types_keep_their_direction() {
         "panel_reopened",
         "mcp_opened",
         "panel_created",
+        "files",
+        "file_base",
+        "snippet",
         "setting_saved",
         "space_plugins",
         "subscription_ended",

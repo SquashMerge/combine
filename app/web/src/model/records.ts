@@ -4,7 +4,7 @@ import { envelopeBytes } from './logRetention';
 
 export type ColumnKind = 'text' | 'number' | 'time' | 'url' | 'state' | 'user' | 'tags';
 export type XAxis = 'time' | 'category';
-export type ViewKind = 'table' | 'log' | 'chart';
+export type ViewKind = 'table' | 'log' | 'chart' | 'object';
 export type Tone = 'neutral' | 'muted' | 'success' | 'danger' | 'amber';
 
 export interface Column {
@@ -191,6 +191,8 @@ export function viewKind(recordType: string): ViewKind | null {
       return 'log';
     case 'series':
       return 'chart';
+    case 'object':
+      return 'object';
     default:
       return null;
   }
@@ -307,8 +309,11 @@ export const STALE_GRACE_MIN_MS = 30_000;
 /**
  * A failed last run, or an interval panel whose result is overdue: now is at least the interval,
  * plus a grace of half the interval and at least {@link STALE_GRACE_MIN_MS}, after `finishedMs`,
- * the end of the run that made it. The daemon starts the next run an interval after that end, so
- * the grace covers that run, its pull and its draw, and a refresh on time never reads stale.
+ * the end of the run that made it. On success the daemon starts the next run an interval after the
+ * last one published, which for most runs is that end, so the grace covers that run, its pull and
+ * its draw. A failed attempt arms the interval again, from when it failed.
+ * A background refresh that loads later pages publishes after that end, so a slow one can make the
+ * list read stale for a while although its refreshes run on time.
  */
 export function isStale(
   mark: 'current' | 'failed',
@@ -324,7 +329,18 @@ export function isStale(
 
 const NOTICE_SOURCES = 5;
 
-/** One line naming the sources that failed, or null when none did. */
+/** The most characters of a loader's error message a notice shows. */
+const NOTICE_MESSAGE_CHARS = 256;
+
+/** A loader's text as one plain line, cut with `…`. */
+function noticeMessage(message: string): string {
+  const characters = [...displayCell(message).replace(/\s+/gu, ' ').trim()];
+  return characters.length <= NOTICE_MESSAGE_CHARS
+    ? characters.join('')
+    : `${characters.slice(0, NOTICE_MESSAGE_CHARS - 1).join('').trimEnd()}…`;
+}
+
+/** One line naming the sources that failed, with the first one's message, or null when none did. */
 export function partialNotice(errors: readonly ResultError[]): string | null {
   const named: string[] = [];
   for (const error of errors) {
@@ -335,7 +351,8 @@ export function partialNotice(errors: readonly ResultError[]): string | null {
   const shown = named.slice(0, NOTICE_SOURCES);
   const more = named.length - shown.length;
   const tail = more > 0 ? `, and ${more} more` : '';
-  return `Some sources failed: ${shown.join(', ')}${tail}.`;
+  const message = noticeMessage(errors[0]!.message);
+  return `Some sources failed: ${shown.join(', ')}${tail}.${message === '' ? '' : ` ${message}`}`;
 }
 
 export function showingFirst(count: number): string {

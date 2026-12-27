@@ -48,6 +48,7 @@ fn sync(client: &mut WireClient, rig: &PanelRig) {
         request: RequestId(900),
         space: rig.space.0.clone(),
         panel: "a/b".to_string(),
+        from: None,
     }));
     match client.recv() {
         DaemonMessage::Error(error) => {

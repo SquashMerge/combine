@@ -126,7 +126,7 @@ def installed_case(root, extracted, starters, *, replace):
         return result
 
     noop = without_terminal()
-    assert noop.returncode == 0 and b"Up to date: linear 1.0.1" in noop.stdout, noop
+    assert noop.returncode == 0 and b"Up to date: linear 1.1.0" in noop.stdout, noop
     tree.rename(prefix / "removed-starters")
     # Even a valid starter tree at cwd cannot substitute for the installed one.
     shutil.copytree(extracted / RESOURCE_DIR, cwd / RESOURCE_DIR)

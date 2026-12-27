@@ -1,7 +1,10 @@
 //! Daemon core: spaces, attachment logs, ownership and the driver; no I/O.
 
+mod agent_programs;
+mod app_urls;
 mod caller;
 mod canonical;
+mod change_checks;
 mod config;
 mod driver;
 mod effects;
@@ -19,7 +22,9 @@ mod layout_sync;
 mod log;
 mod machine;
 mod names;
+mod note_diagrams;
 mod ownership;
+mod page_trust;
 mod panel_file;
 mod panel_store;
 mod panel_wire;
@@ -27,6 +32,7 @@ mod panels;
 mod params;
 mod plugin_listing;
 mod plugins;
+mod questions;
 mod records;
 mod records_panel;
 mod render_status;
@@ -34,6 +40,8 @@ mod scheduler;
 mod scheduler_cache;
 mod selection;
 mod settings_edit;
+mod snippet_source;
+mod source_approval;
 mod sources;
 mod spaces;
 mod spawn;
@@ -41,11 +49,30 @@ mod status_push;
 mod streams;
 mod terminal_actions;
 mod terminal_list;
+mod threads;
+mod tracker;
 mod trust;
+mod watch_pause;
+mod web_pages;
+mod worktree_list;
 
 pub use crate::model::SelectionContext;
+pub use change_checks::{
+    BaseTicket, ChangeJob, ChangeJobs, ChangesKey, CountFate, CountTicket, Ended, JobTicket,
+    ReadFate,
+};
 
-pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
+pub use worktree_list::WorktreeTimes;
+
+pub use agent_programs::{
+    agent_program, describe_refusal, dollar, events_refusal, message_box_refusal, typed_text,
+    unknown_session_refusal, unseen_refusal, AgentProgram, Dollar, MessageBox, AGENT_PROGRAMS,
+};
+pub use app_urls::{
+    app_url_allowed, app_url_approval, app_url_list, app_url_standing, app_urls_typed,
+    forward_refusal, Forward, Forwards, StreamOut, StreamRefusal, FORWARDS_MAX,
+};
+pub use caller::{ignores_claim, resolve_caller, CallSource, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};
 pub use config::{ConfigError, CoreConfig, EVENT_OVERHEAD};
 pub use driver::{Driver, MAX_QUEUED_COMMANDS};
@@ -58,16 +85,15 @@ pub use event_bus::{
 pub(crate) use event_bus::{check_mcp_emit, CheckedPluginEvent, EventAttribution};
 pub use event_delivery::{
     check_patterns, check_prompt_text, escape_text, event_from, event_line, one_line_json,
-    pattern_matches, prompt_header, prompt_timeout_message, prompt_unverified_message,
-    unverified_app_message, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport,
-    DeliveryView, EventDelivery, PatternRefusal, PromptRefusal, PromptStart, SendTicket, SlotView,
-    SubscribeRefusal, SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX,
-    PATTERN_MAX_BYTES, SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD,
-    VERIFIED_APPS,
+    pattern_matches, prompt_header, prompt_timeout_message, DeliveryEffect, DeliveryFacts,
+    DeliveryLimits, DeliveryReport, DeliveryResult, DeliveryView, EventDelivery, PatternRefusal,
+    PromptRefusal, PromptStart, SendTicket, SendTo, SlotView, SubscribeNote, SubscribeRefusal,
+    SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES,
+    SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD,
 };
 pub use event_projection::{
-    parse_topics_param, projection_line, render, select, Projection, ProjectionInput,
-    ProjectionLine, TopicsRefusal, LINE_TEXT_MAX_BYTES,
+    parse_topics_param, projection_line, render, select, LineParts, Projection, ProjectionInput,
+    ProjectionLine, TopicsRefusal, LINE_TEXT_MAX_BYTES, PAYLOAD_PIECE_CHARS,
 };
 pub use event_reads::{
     check_agent_patterns, AgentPatternRefusal, EventFilter, EventPoll, EventType, AGENT_EVENTS_TYPE,
@@ -101,14 +127,15 @@ pub use kinds::{
     BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
 };
 pub use layout::{
-    apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
-    parse_layout, target_tile, tile_holding, touched_with_origins, validate_layout, AppliedOps,
-    FieldPath, LayoutError, LayoutOp, Origins, SplitKey, LAYOUT_MAX_BYTES, LAYOUT_MAX_DEPTH,
+    apply_ops, default_layout, diff_fields, encode_layout, first_tile, has_tile, identity_origins,
+    parse_layout, tab_tile_holding, target_tile, tile_holding, touched_with_origins,
+    validate_layout, AppliedOps, FieldPath, LayoutError, LayoutOp, OpReach, Origins, SplitKey,
+    LAYOUT_MAX_BYTES, LAYOUT_MAX_DEPTH, LAYOUT_MAX_TABS, LAYOUT_TAB_NAME_MAX_BYTES,
 };
 pub use layout_sync::{
     dropped_notice, layout_snapshot, ops_from_wire, DroppedBatch, LayoutEffect, LayoutRead,
-    LayoutReply, LayoutTiming, LayoutWritten, Layouts, MutateError, SpaceLayoutStatus, WatchError,
-    WriteStart, LAYOUT_FILE, MAX_WIRE_OPS,
+    LayoutReply, LayoutTiming, LayoutUnread, LayoutWritten, Layouts, MutateError,
+    SpaceLayoutStatus, WatchError, WriteStart, LAYOUT_FILE, MAX_WIRE_OPS,
 };
 pub use log::{AckError, Appended, EventLog, LogEnd, LogLimits, LogStats, ResumeError};
 pub use machine::{Core, OwnershipState};
@@ -116,31 +143,43 @@ pub use names::{
     folder_name, group_space_name, plain_name, terminal_name, NAME_LABEL, NAME_LABEL_MAX_BYTES,
     NAME_MAX_CHARS,
 };
+pub use note_diagrams::{
+    mermaid_blocks, one_line_message, MermaidBlock, MermaidScan, NoteDiagramLimits,
+    BLOCK_SOURCE_REFUSED, DIAGRAMS_REFUSED, NOTE_DIAGRAM_LIMITS, NOTE_SOURCE_REFUSED,
+    NOTE_SVG_REFUSED,
+};
 pub use ownership::{OwnershipChange, TerminalOwnership};
+pub use page_trust::{
+    page_clicked, page_made, page_narrowed, page_sites_set, page_standing, PageAsk,
+    PageClickRefusal, PageNow, PageRecords, PageStanding,
+};
 pub use panel_file::{
-    clip_text, content_file, created_by_refusal, encode_scratch_meta, encode_view_panel,
-    panel_file_bound, panel_reply_len, parse_scratch_meta, parse_view_panel, valid_idempotency_key,
-    valid_placement, valid_slot, valid_title, ScratchMeta, CONTENT_READ_MAX_BYTES, DS_STORE,
-    IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE, MERMAID_FILE, PANEL_ERROR_TEXT_MAX, RECORDS_FILE,
-    SCRATCH_FILE, SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
+    clip_text, content_file, content_name, created_by_refusal, encode_scratch_meta,
+    encode_view_panel, followed_path, panel_file_bound, panel_reply_len, parse_scratch_meta,
+    parse_view_panel, valid_idempotency_key, valid_placement, valid_slot, valid_title, ScratchMeta,
+    CONTENT_READ_MAX_BYTES, DS_STORE, FOLLOWED_MAX_BYTES, IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE,
+    MERMAID_FILE, PAGE_INDEX_FILE, PANEL_ERROR_TEXT_MAX, RECORDS_FILE, SCRATCH_FILE,
+    SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use panel_store::{
-    CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, PanelApiError, PanelCreate,
-    PanelEffect, PanelEvent, PanelFolder, PanelList, PanelStore, PanelTiming, PanelUpdate,
-    PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket,
+    CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, OpenLanding, PanelApiError,
+    PanelCreate, PanelEffect, PanelEvent, PanelFolder, PanelList, PanelStore, PanelTiming,
+    PanelUpdate, PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket,
     MAX_CHECKS_IN_FLIGHT, REMOVED_IDS_MAX, SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
 };
 pub use panel_wire::{
-    closed_summary, events_type_listing, execution_manifest_reply, panel_error_code, panel_reply,
-    panel_result, panel_summary, panels_loading, panels_message, pin_answer, space_plugins,
-    CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE, PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE,
-    SKIPPED_TRIMMED, TRIMMED_REASON,
+    changes_type_listing, closed_summary, events_type_listing, execution_manifest_reply,
+    file_base_reply, github_failure, github_snippet, panel_error_code, panel_part, panel_reply,
+    panel_result, panel_summary, panels_loading, panels_message, panels_message_with_settings,
+    pin_answer, snippet_reply, snippet_unapproved, snippet_unsourced, space_plugins,
+    CLOSED_TRIMMED, PANELS_LOADING, PART_REFUSED, PIN_UNDONE, PLUGINS_TRIMMED_REASON,
+    PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
 };
 pub use panels::{
     normalize_cwd, panel_folder_refusal, parse_terminal_panel, shell_spec, template_info,
     template_spec, valid_panel_folder, CwdRefusal, PanelSkip, TerminalTemplate, DEFAULT_COLS,
-    DEFAULT_ROWS, MAX_PANELS, PANELS_DIR, PANEL_FILE, PANEL_ID_MAX_BYTES, PANEL_LIST_MAX,
-    PANEL_MAX_BYTES, REASON_MAX_BYTES,
+    DEFAULT_ROWS, MAX_PANELS, PANELS_DIR, PANELS_ENTRIES, PANEL_FILE, PANEL_ID_MAX_BYTES,
+    PANEL_LIST_MAX, PANEL_MAX_BYTES, REASON_MAX_BYTES,
 };
 pub use params::{
     check_panel_params, check_value, resolve_params, ParamLevel, ParamResolution, ParamsProblem,
@@ -152,15 +191,19 @@ pub use plugin_listing::{
 };
 pub use plugins::{
     check_plugin, chosen_install, events_descriptor, events_facts, events_param_schema,
-    events_params_digest, is_events_reference, kind_descriptor, panel_descriptor, resolve,
-    usable_install, Availability, EventDeclaration, EventInstall, LockInput, PluginEventTopics,
-    PluginFacts, Resolved, EVENTS_REFERENCE,
+    events_params_digest, is_changes_reference, is_events_reference, kind_descriptor,
+    panel_descriptor, resolve, usable_install, Availability, EventDeclaration, EventInstall,
+    LockInput, PluginEventTopics, PluginFacts, Resolved, EVENTS_REFERENCE,
+};
+pub use questions::{
+    open_questions, question_title, short_line, OpenQuestion, QUESTIONS_MAX, QUESTION_TEXT_BYTES,
+    QUESTION_TITLE_BYTES,
 };
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,
     empty_with_errors_summary, finish_lines_run, finish_run, finish_scheduled_run,
-    format_rfc3339_ms, paging_of, parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType,
-    Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
+    format_rfc3339_ms, paging_of, parse_rfc3339_ms, result_problem, valid_url, Column, ColumnSpec,
+    ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
     PreparedScheduledResult, RecordType, RecordTypeRegistry, ResultOutcome, ResultPage,
     ResultShape, RunDescriptor, RunFailure, RunReport, ScheduledPreparation, Schema, SchemaError,
     SchemaRefusal, SchemaRoot, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES,
@@ -179,16 +222,17 @@ pub use render_status::{
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
 pub use scheduler::{
-    AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ClientView, CreateRefusal,
-    ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus, LastRun, ManifestRefusal,
-    ManifestView, PageRefusal, PageRunState, PanelAnnouncement, PluginPanelStatus, Priority,
-    ProjectOrder, PublicationContext, RefreshRefusal, Refreshed, ResultKind, ResultRefusal,
-    RunDone, RunOrder, RunOutcome, RunStatus, RunTicket, ScheduledResult, Scheduler,
-    SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectedPanelStatus,
-    SelectedStatusRefusal, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector,
-    TrustStatus, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS,
-    JUMP_STREAK_MAX, MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESULTS_MAX_BYTES,
-    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ChangesOrder, ChangesSummary,
+    ClientView, CreateRefusal, ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus,
+    LastRun, ManifestRefusal, ManifestView, PageRefusal, PageRunState, PanelAnnouncement,
+    PluginPanelStatus, Priority, ProjectOrder, PublicationContext, RefDigest, RefreshRefusal,
+    Refreshed, ResultKind, ResultRefusal, RowTitles, RunDone, RunOrder, RunOutcome, RunStatus,
+    RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
+    SchedulerTiming, SelectedPanelStatus, SelectedStatusRefusal, SelectionReadRefusal,
+    SelectionRefreshRefusal, StatusSelector, TrustStatus, UserApproval,
+    ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX,
+    MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESTORE_PAGES_MAX, RESULTS_MAX_BYTES,
+    SPEC_HOST_RUNS, SPEC_SPACE_RUNS, UPDATED_PANELS_BYTES_MAX,
 };
 pub(crate) use scheduler::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 #[cfg(feature = "test-support")]
@@ -199,7 +243,10 @@ pub use selection::{
     SelectionTurn, SelectionView, SelectionViewError, SELECTION_VALUE_MAX_BYTES,
 };
 pub use settings_edit::{
-    check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,
+    check_setting, edit_app_urls, edit_setting, same_setting_value, SaveRefusal, SettingEdit,
+};
+pub use snippet_source::{
+    snippet_args, snippet_entry, snippet_plugin, snippet_reply_whole, SNIPPET_SOURCE,
 };
 pub use sources::{
     McpAdmission, McpClock, McpOutcome, McpPending, McpRetire, McpStart, McpTimeoutNotice,
@@ -220,8 +267,28 @@ pub use terminal_actions::{
     MAX_TERMINAL_ACTIONS_IN_FLIGHT,
 };
 pub use terminal_list::{Departure, ListChange, TerminalList};
+pub use threads::{
+    add_draft, add_request, add_request_in, anchor_worktree, answer_question, close_request,
+    comment_sent, decode_thread, edit_draft, encode_thread, finish_send, hold, is_worktree_path,
+    keyed, oldest_queued, other_program, release, remove, respond, restore_thread, rewrite_draft,
+    send_drafts, sent_differs, take_prompt, take_start, taken_out, Batch, Hold, HoldFacts, Keyed,
+    Parts, Responded, Response, ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX,
+    FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
+};
+pub use tracker::{
+    decode_items, encode_items, start_text, start_thread_id, started_item, AgentItem, ItemCall,
+    ItemFields, Tracker, TrackerCall, TrackerRefusal, DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS,
+    ITEM_DETAIL_MAX_BYTES, ITEM_LINKS_MAX, ITEM_LINK_MAX_BYTES, ITEM_TITLE_MAX_BYTES,
+    OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
+};
 pub use trust::{
     agent_approval, creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind,
-    ManifestRead, PanelKinds, Problem, ProblemCode, TrustView, EXECUTION_MANIFEST_VERSION,
-    VALUE_DERIVE_CANDIDATES_MAX,
+    ManifestRead, PanelKinds, Problem, ProblemCode, TrustView, UpdateAdds,
+    EXECUTION_MANIFEST_VERSION, VALUE_DERIVE_CANDIDATES_MAX,
+};
+pub use watch_pause::{WatchChanges, WatchPause, WATCH_GRACE};
+pub use web_pages::{
+    page_version, PageMade, VersionFiles, WebPageRefusal, WebPageStatus, WebPages,
+    PAGE_CHANGED_MAX, PAGE_QUIET_MS, PAGE_WAIT_MAX_MS,
 };

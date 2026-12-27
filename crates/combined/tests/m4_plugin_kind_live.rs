@@ -78,6 +78,10 @@ struct Lane {
 
 impl Lane {
     fn from_launcher() -> Self {
+        // The keeper takes end-of-file on the lane's descriptor 9 to mean this binary has exited,
+        // so no program it starts may hold it.
+        // SAFETY: sets a flag on a descriptor number; fails harmlessly when it isn't open.
+        unsafe { libc::fcntl(9, libc::F_SETFD, libc::FD_CLOEXEC) };
         assert!(
             !env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("HC_")),
             "the test must not inherit an hc environment"
@@ -363,6 +367,7 @@ fn exercise(socket: &Path, space: &str, host: &HostId, terminal: &TermId, lane: 
         value: SelectionJson::new(page["records"][0]["id"].to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     // The follower's new draw can arrive before or after the reply.
     let mut applied = None;

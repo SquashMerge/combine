@@ -356,6 +356,11 @@
   align-items: baseline;
 }
 
+/* The line whose fields are shown beside the log. */
+.records-log-line[aria-current] {
+  background: var(--selection);
+}
+
 .records-log-time {
   flex: none;
   color: var(--text-muted);
@@ -364,6 +369,57 @@
 .records-log-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* A line of the Events panel. What an agent does stands out; what happens around it doesn't. */
+.records-log-line[data-quiet] .records-log-text {
+  color: var(--text-muted);
+}
+
+.records-event-name {
+  font-weight: 600;
+}
+
+.records-event-name[role='link'] {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--control-border);
+  text-underline-offset: 3px;
+}
+
+.records-event-name[role='link']:hover {
+  text-decoration-color: currentColor;
+}
+
+.records-event-name:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+.records-event-state .records-glyph {
+  margin-right: 0.4em;
+  vertical-align: -1px;
+}
+
+.records-event-state:is([data-state='blocked'], [data-state='error']) {
+  font-weight: 700;
+}
+
+.records-event-quote {
+  color: var(--text-muted);
+  quotes: '\201c' '\201d';
+  unicode-bidi: isolate;
+}
+
+/* Told to a screen reader; the quotation marks tell it to everyone else. */
+.records-event-said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .records-log-pause {
@@ -456,4 +512,25 @@
 
 .records-series-5 {
   --series: var(--series-5);
+}
+
+.records-objects {
+  padding: 8px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 18px;
+  overflow: auto;
+}
+
+.records-object + .records-object {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--control-border);
+}
+
+.records-object > h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
 }

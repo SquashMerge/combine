@@ -135,9 +135,11 @@ for target in $targets; do
     *) echo "build: unknown target $target" >&2; exit 2 ;;
   esac
 
-  # The daemon and the CLI, without test-support. The binary names pick the packages, since a
-  # dependency is also called `combine`.
-  cargo build --release --locked --target "$target" --bin combined --bin combine </dev/null
+  # The daemon and the CLI, without test-support. Naming the packages keeps combine-app out of the
+  # feature resolution, so the daemon compiles exactly the crates tools/notices/build_notices.py
+  # lists for it (a test keeps the two in step). The CLI needs its version: a dependency is also
+  # called `combine`.
+  cargo build --release --locked --target "$target" -p combined -p "combine@$version" --bin combined --bin combine </dev/null
   bin="$CARGO_TARGET_DIR/$target/release"
   name="combined-$version-$target"
   stage="$scratch/$name"

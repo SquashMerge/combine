@@ -224,7 +224,7 @@ describe('resolveLook following herdr', () => {
 describe('look helpers', () => {
   it('maps every look variable, in order', () => {
     expect(Object.keys(lookVariables(DEFAULT_LOOK))).toEqual([...LOOK_VARIABLE_NAMES]);
-    expect(LOOK_VARIABLE_NAMES).toHaveLength(24);
+    expect(LOOK_VARIABLE_NAMES).toHaveLength(29);
   });
 
   it('maps theme colours to the variables', () => {

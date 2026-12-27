@@ -19,6 +19,7 @@ pub struct DaemonEnv {
     pub hc_session: Option<String>,
     pub xdg_runtime_dir: Option<PathBuf>,
     pub xdg_state_home: Option<PathBuf>,
+    pub claude_config_dir: Option<PathBuf>,
 }
 
 impl DaemonEnv {
@@ -32,6 +33,7 @@ impl DaemonEnv {
             hc_session: var("HC_SESSION").and_then(|value| value.into_string().ok()),
             xdg_runtime_dir: var("XDG_RUNTIME_DIR").map(PathBuf::from),
             xdg_state_home: var("XDG_STATE_HOME").map(PathBuf::from),
+            claude_config_dir: var("CLAUDE_CONFIG_DIR").map(PathBuf::from),
         }
     }
 

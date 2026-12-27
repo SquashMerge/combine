@@ -11,7 +11,7 @@ import { App } from '../../src/shell/App';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
-import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
@@ -71,7 +71,7 @@ function hostsOf(
 }
 
 function layoutOf(root: LayoutNode, revision = '1', readOnly = false): LayoutSnapshot {
-  return { space: PATH, layoutRevision: revision as DecimalU64, root, readOnly, error: null, dropped: null };
+  return { space: PATH, layoutRevision: revision as DecimalU64, tabs: oneTab(root), readOnly, error: null, dropped: null };
 }
 
 const t1: LayoutNode = { type: 'tile', id: 't1', panels: [ACTIVE_TERMINAL_TAB], active: ACTIVE_TERMINAL_TAB };
@@ -150,7 +150,7 @@ async function setup({ hosts = hostsOf(), root = twoTiles, withSpawn = false, wi
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
-  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(2));
   act(() => layoutPort.push(HOST_A, layoutOf(root)));
   act(() => panelPort.emit(listEvent()));
   act(() => panelPort.emitSpacePlugins(HOST_A, listing));
@@ -397,6 +397,105 @@ describe('App tile chooser Herdr terminal', () => {
     expect(
       clientStatePort.writes.slice(writes).some((write) => write.kind === 'space' && write.state.activeTerminal === 'sh2'),
     ).toBe(false);
+  });
+
+  /** A start that is out, asked for in t2 of the first of two layout tabs. */
+  async function startOut() {
+    const view = await setup({ withSpawn: true });
+    const tabs = (root: LayoutNode, revision: string): LayoutSnapshot => ({
+      ...layoutOf(root, revision),
+      tabs: [
+        ...oneTab(root),
+        { id: 'other', name: 'Other', root: { type: 'tile', id: 't9', panels: ['p9'], active: 'p9' } },
+      ],
+    });
+    act(() => view.layoutPort.push(HOST_A, tabs(twoTiles, '2')));
+    view.spawnPort.deferSpawn();
+    fireEvent.click(plus('t2'));
+    fireEvent.click(option('herdr'), { detail: 1 });
+    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Shell/ }), { detail: 1 });
+    });
+    expect(view.spawnPort.pendingSpawnCount()).toBe(1);
+    return { ...view, tabs };
+  }
+  const focusedTile = () => document.querySelector('[data-tile-id][aria-current="true"]')?.getAttribute('data-tile-id');
+
+  it('a_start_whose_layout_tab_was_left_and_shown_again_stays_behind', async () => {
+    const { layoutPort, hostsPort, spawnPort, tabs } = await startOut();
+    for (const name of ['Other', 'Tab 1']) {
+      fireEvent.click(screen.getByRole('tab', { name }), { detail: 1 });
+      await act(async () => {});
+    }
+    expect(chooser()).not.toBeNull();
+    await act(async () => spawnPort.resolveSpawn('sh2' as TermId));
+    act(() => hostsPort.push(withShell2()));
+    await act(async () => {});
+    expect(layoutPort.calls.at(-1)).toMatchObject({ kind: 'mutate', ops: [{ op: 'add_panel', panel: pin('sh2'), tile: 't2' }] });
+    const request = String(layoutPort.calls.filter(({ kind }) => kind === 'watch' || kind === 'mutate').length) as DecimalU64;
+    const placed = { ...twoTiles, b: { type: 'tile', id: 't2', panels: ['p2', pin('sh2')], active: pin('sh2') } } as LayoutNode;
+    act(() => layoutPort.push(HOST_A, tabs(placed, '3'), request));
+    await act(async () => {});
+    expect(tile('t2').getByRole('tab', { selected: true }).getAttribute('data-panel-id')).toBe('p2');
+  });
+
+  it('a_start_whose_layout_tab_was_closed_leaves_the_active_terminal_alone', async () => {
+    const { layoutPort, hostsPort, clientStatePort, spawnPort } = await startOut();
+    const other: LayoutNode = { type: 'tile', id: 't9', panels: [ACTIVE_TERMINAL_TAB], active: ACTIVE_TERMINAL_TAB };
+    act(() => layoutPort.push(HOST_A, { ...layoutOf(other, '3'), tabs: [{ id: 'other', name: 'Other', root: other }] }));
+    await act(async () => {});
+    const shown = () => tile('t9').getByRole('tab', { selected: true }).textContent;
+    const before = shown();
+    expect(before).toContain('claude');
+    const calls = layoutPort.calls.length;
+    await act(async () => spawnPort.resolveSpawn('sh2' as TermId));
+    expect(chooser()).toBeNull();
+    act(() => hostsPort.push(withShell2()));
+    await act(async () => {});
+    expect(shown()).toBe(before);
+    expect(clientStatePort.writes.some((write) => write.kind === 'space' && write.state.activeTerminal === 'sh2')).toBe(false);
+    expect(layoutPort.calls).toHaveLength(calls);
+  });
+
+  it('a_layout_tab_chosen_while_a_start_is_out_stands_after_the_reply', async () => {
+    const { layoutPort, hostsPort, spawnPort, tabs } = await startOut();
+    fireEvent.click(screen.getByRole('tab', { name: 'Other' }), { detail: 1 });
+    await act(async () => {});
+    await act(async () => spawnPort.resolveSpawn('sh2' as TermId));
+    expect(chooser()).toBeNull();
+    const focus = document.activeElement;
+    act(() => hostsPort.push(withShell2()));
+    await act(async () => {});
+    // It is placed where it was asked for.
+    expect(layoutPort.calls.at(-1)).toMatchObject({ kind: 'mutate', ops: [{ op: 'add_panel', panel: pin('sh2'), tile: 't2' }] });
+    const request = String(layoutPort.calls.filter(({ kind }) => kind === 'watch' || kind === 'mutate').length) as DecimalU64;
+    const placed = { ...twoTiles, b: { type: 'tile', id: 't2', panels: ['p2', pin('sh2')], active: pin('sh2') } } as LayoutNode;
+    act(() => layoutPort.push(HOST_A, tabs(placed, '3'), request));
+    await act(async () => {});
+    expect(focusedTile()).toBe('t9');
+    expect(document.activeElement).toBe(focus);
+    fireEvent.click(screen.getByRole('tab', { name: 'Tab 1' }), { detail: 1 });
+    await act(async () => {});
+    expect(tile('t2').getByRole('tab', { selected: true }).getAttribute('data-panel-id')).toBe('p2');
+  });
+
+  it('a_start_answered_after_the_space_was_left_places_nothing_and_closes_no_other_chooser', async () => {
+    const { layoutPort, hostsPort, spawnPort, tabs } = await startOut();
+    fireEvent.click(screen.getByRole('button', { name: /^other/ }), { detail: 1 });
+    await act(async () => {});
+    expect(chooser()).toBeNull();
+    fireEvent.click(document.querySelector<HTMLElement>('.space-button:not([aria-current="true"])')!, { detail: 1 });
+    act(() => layoutPort.push(HOST_A, tabs(twoTiles, '3')));
+    await act(async () => {});
+    fireEvent.click(plus('t1'));
+    expect(chooser()).not.toBeNull();
+    const calls = layoutPort.calls.length;
+    await act(async () => spawnPort.resolveSpawn('sh2' as TermId));
+    act(() => hostsPort.push(withShell2()));
+    await act(async () => {});
+    expect(chooser()).not.toBeNull();
+    expect(layoutPort.calls).toHaveLength(calls);
   });
 
   it('herdr_falls_back_to_the_active_terminal_when_the_tile_is_gone', async () => {
@@ -842,15 +941,32 @@ describe('App tile chooser Describe', () => {
     });
   });
 
-  it('an_unsubmitted_request_closes_the_chooser_and_says_so', async () => {
+  it('a refusal that arrives before Send', async () => {
+    const { hostsPort, promptPort } = await setup();
+    clickAgentTile();
+    fireEvent.click(plus('t2'));
+    await toDescribe();
+    const reason = "Combine can't type a prompt into this agent yet.";
+    const refused = { ...CLAUDE, promptRefusal: reason };
+    act(() => hostsPort.push(hostsOf({ terminals: [refused, SHELL], revision: '2' })));
+    await act(async () => {});
+    await send();
+    expect(screen.getByRole('alert').textContent).toBe(reason);
+    expect(promptPort.calls).toHaveLength(0);
+    expect(isDisabled(within(chooser() as HTMLElement).getByRole('button', { name: 'Send' }))).toBe(true);
+  });
+
+  it('an_unsubmitted_request_stays_in_the_chooser_and_says_so', async () => {
     const { promptPort } = await setup();
     promptPort.setOutcome('unsubmitted');
     clickAgentTile();
     fireEvent.click(plus('t2'));
     await toDescribe();
     await send();
-    expect(chooser()).toBeNull();
-    expect(screen.getByText('Pasted into claude but not submitted: press Enter there.')).toBeTruthy();
+    expect(chooser()).not.toBeNull();
+    expect(within(chooser() as HTMLElement).getByRole('alert').textContent).toBe(
+      "Typed into claude, but no start was seen. It may still have arrived: look at its terminal.",
+    );
   });
 
   it('describe_uses_the_prompt_port_and_no_terminal_input', async () => {
@@ -917,7 +1033,8 @@ describe('App tile chooser focus', () => {
     expect(promptPort.calls).toHaveLength(1);
     expect(document.activeElement).toBe(plus('t2'));
 
-    // The target tile is gone by the time of the send, so its + is too: still not into the terminal.
+    // The target tile goes while the chooser is open: the chooser is dropped, nothing is sent, and
+    // the focus is still not handed into the terminal.
     inTerminal.focus();
     fireEvent.click(plus('t2'));
     await toDescribe();
@@ -926,9 +1043,8 @@ describe('App tile chooser focus', () => {
     act(() => layoutPort.push(HOST_A, layoutOf({ ...twoTiles, b: t3 } as LayoutNode, '2')));
     await waitFor(() => expect(document.querySelector('[data-tile-id="t2"]')).toBeNull());
     expect(inTerminal.isConnected).toBe(true);
-    await send();
-    expect(promptPort.calls).toHaveLength(2);
     expect(chooser()).toBeNull();
+    expect(promptPort.calls).toHaveLength(1);
     expect(document.activeElement).not.toBe(inTerminal);
     expect(document.querySelector('.terminal-view')?.contains(document.activeElement)).toBe(false);
   });

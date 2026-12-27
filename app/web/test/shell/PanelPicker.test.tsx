@@ -5,6 +5,7 @@ import { PanelRequestError } from '../../src/model/panels';
 import type { ParamListing, PanelTypeListing, PluginEntry, SettingsListing, SpacePlugins } from '../../src/model/panels';
 import { PanelPicker } from '../../src/shell/PanelPicker';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { focusAsAPressDoes } from '../support/focusAsAPressDoes';
 
 const HOST = 'host-1' as HostId;
 
@@ -116,7 +117,7 @@ describe('PanelPicker list', () => {
 
   it('says_no_plugins_installed_when_empty', () => {
     mount(listingOf([]));
-    expect(screen.getByText('No plugins installed. Install one with combine plugin install.')).toBeTruthy();
+    expect(screen.getByText('No plugins installed.')).toBeTruthy();
   });
 
   it('disables every option while the settings are loading, and reads the listing', () => {
@@ -139,6 +140,27 @@ describe('PanelPicker list', () => {
   });
 });
 
+describe('PanelPicker with no plugins', () => {
+  it('offers the Plugins screen, only where there is one to open', () => {
+    mount(listingOf([]));
+    expect(screen.queryByRole('button', { name: 'Open Plugins' })).toBeNull();
+    document.body.replaceChildren();
+    const onOpenPlugins = vi.fn();
+    render(<PanelPicker hostId={HOST} space="/work" tile="t1" listing={listingOf([])} port={new MemoryPanelPort()}
+      onPlaced={() => undefined} onClose={() => undefined} onOpenPlugins={onOpenPlugins} />);
+    const open = screen.getByRole('button', { name: 'Open Plugins' });
+    expect(document.activeElement).toBe(option('Events combine/log@1'));
+    fireEvent.click(open);
+    expect(onOpenPlugins).toHaveBeenCalledOnce();
+  });
+
+  it('draws no button beside installed plugins', () => {
+    render(<PanelPicker hostId={HOST} space="/work" tile="t1" listing={listingOf([entry()])} port={new MemoryPanelPort()}
+      onPlaced={() => undefined} onClose={() => undefined} onOpenPlugins={() => undefined} />);
+    expect(screen.queryByRole('button', { name: 'Open Plugins' })).toBeNull();
+  });
+});
+
 describe('PanelPicker built-in Events', () => {
   it('built_in_events_is_listed_after_the_plugins', () => {
     mount(listingOf([entry()]));
@@ -155,29 +177,155 @@ describe('PanelPicker built-in Events', () => {
 
   it('with_no_plugins_the_note_shows_and_events_is_first_focused', () => {
     mount(listingOf([]));
-    expect(screen.getByText('No plugins installed. Install one with combine plugin install.')).toBeTruthy();
+    expect(screen.getByText('No plugins installed.')).toBeTruthy();
     expect(document.activeElement).toBe(option('Events combine/log@1'));
   });
 
-  it('events_opens_the_form_and_places_it', async () => {
-    const { port, onPlaced } = mount(listingOf([]));
+  const openEvents = (port = new MemoryPanelPort()) => {
+    const mounted = mount(listingOf([]), { port });
     fireEvent.click(option('Events combine/log@1'));
+    return mounted;
+  };
+  const box = (name: string) => screen.getByRole('checkbox', { name }) as HTMLInputElement;
+  const ticked = () => (screen.getAllByRole('checkbox') as HTMLInputElement[])
+    .filter((el) => el.checked).map((el) => el.labels?.[0]?.textContent);
+  const place = () => screen.getByRole('button', { name: 'Place' });
+  const described = (el: HTMLElement) => (el.getAttribute('aria-describedby') ?? '').split(' ')
+    .map((id) => document.getElementById(id)?.textContent).join(' ');
+  const DEFAULTS = 'agent.status agent.turn agent/*';
+
+  it('events_opens_with_the_agents_choices_ticked_and_places_at_once', async () => {
+    const { port, onPlaced } = openEvents();
     expect(port.creates).toHaveLength(0);
-    expect(screen.getByRole('textbox', { name: 'topics' })).toBeTruthy();
-    expect(screen.queryByRole('spinbutton', { name: 'keep' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
-    expect(screen.getByRole('spinbutton', { name: 'keep' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'topics' }), { target: { value: 'agent.*' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Place' }));
-    expect(port.creates).toHaveLength(1);
-    expect(port.creates[0]).toMatchObject({
-      hostId: HOST,
-      space: '/work',
-      plugin: 'combine@1/events',
-      params: { topics: 'agent.*' },
-      title: 'Events',
-      tile: 't1',
-    });
+    expect(screen.getByRole('group', { name: 'Events to show' }).tagName).toBe('FIELDSET');
+    expect(ticked()).toEqual(["Agents' status and turns", 'Messages between agents']);
+    expect(document.activeElement).toBe(box("Agents' status and turns"));
+    for (const el of screen.getAllByRole('checkbox')) expect(described(el)).not.toBe('');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Other parameters' })).toBeNull();
+    expect(disabled(place())).toBe(false);
+    fireEvent.click(place());
+    expect(port.creates).toMatchObject([
+      { hostId: HOST, space: '/work', plugin: 'combine@1/events', title: 'Events', tile: 't1' },
+    ]);
+    expect(port.creates[0]?.params).toEqual({ topics: DEFAULTS });
+    // What was sent is what stays on screen while the answer is out.
+    fireEvent.click(box('Terminals'));
+    expect(box('Terminals').checked).toBe(false);
+    await act(async () => port.creates[0]?.resolve('p1'));
+    expect(onPlaced).toHaveBeenCalledWith('p1');
+  });
+
+  it('events_combines_the_ticked_choices_with_typed_topics_once_each', () => {
+    const { port } = openEvents();
+    fireEvent.click(box('Messages between agents'));
+    fireEvent.click(box('Terminals'));
+    const specific = box('Specific topics…');
+    expect(specific.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(specific);
+    expect(specific.getAttribute('aria-expanded')).toBe('true');
+    expect(disabled(place())).toBe(false);
+    const topics = screen.getByRole('textbox', { name: 'Topics' });
+    expect(described(topics)).toContain('terminal.finished');
+    fireEvent.change(topics, { target: { value: ' agent/build.*  terminal.finished agent.turn agent/build.* ' } });
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ topics: 'agent.status agent.turn terminal.* agent/build.*' });
+  });
+
+  it('events_says_why_nothing_chosen_or_a_malformed_topic_cannot_be_placed', () => {
+    const { port } = openEvents();
+    fireEvent.click(box("Agents' status and turns"));
+    fireEvent.click(box('Messages between agents'));
+    const reason = screen.getByText('Choose at least one kind of event.');
+    expect(reason.getAttribute('role')).toBe('status');
+    expect(disabled(place())).toBe(true);
+    expect(described(place())).toBe(reason.textContent);
+    fireEvent.click(place());
+    fireEvent.click(box('Specific topics…'));
+    const topics = screen.getByRole('textbox', { name: 'Topics' });
+    expect(described(topics)).toContain('Type a topic, or choose a kind of event.');
+    fireEvent.change(topics, { target: { value: 'agent/done terminal' } });
+    expect(described(topics)).toContain("“terminal” isn't a topic.");
+    expect(topics.getAttribute('aria-invalid')).toBe('true');
+    fireEvent.click(place());
+    expect(port.creates).toHaveLength(0);
+    fireEvent.change(topics, { target: { value: 'agent/done' } });
+    expect(topics.getAttribute('aria-invalid')).toBe('false');
+    expect(place().hasAttribute('aria-describedby')).toBe(false);
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ topics: 'agent/done' });
+  });
+
+  it('events_leaves_out_typed_topics_when_the_field_is_put_away', () => {
+    const { port } = openEvents();
+    fireEvent.click(box('Specific topics…'));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Topics' }), { target: { value: 'nope' } });
+    expect(disabled(place())).toBe(true);
+    fireEvent.click(box('Specific topics…'));
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ topics: DEFAULTS });
+  });
+
+  it('events_keep_is_asked_in_the_open_and_sent_only_when_changed', () => {
+    const { port } = openEvents();
+    const keep = screen.getByRole('spinbutton', { name: 'Events to keep' }) as HTMLInputElement;
+    expect(keep.value).toBe('50');
+    expect(described(keep)).toContain('From 1 to 200.');
+    fireEvent.change(keep, { target: { value: '201' } });
+    expect(described(keep)).toContain('Must be at most 200.');
+    expect(disabled(place())).toBe(true);
+    fireEvent.change(keep, { target: { value: '' } });
+    expect(disabled(place())).toBe(true);
+    fireEvent.change(keep, { target: { value: '120' } });
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ topics: DEFAULTS, keep: 120 });
+  });
+
+  it('a_refused_events_place_says_so_and_keeps_what_was_chosen', async () => {
+    const { port, onPlaced } = openEvents();
+    fireEvent.click(box('Panels'));
+    fireEvent.click(place());
+    await act(async () => port.creates[0]?.reject(new PanelRequestError('panel_limit', 'too many panels')));
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't place the panel: too many panels");
+    expect(box('Panels').checked).toBe(true);
+    expect(onPlaced).not.toHaveBeenCalled();
+    fireEvent.click(place());
+    expect(port.creates[1]?.params).toEqual({ topics: `${DEFAULTS} panel.*` });
+  });
+
+  it('back_from_events_lands_on_the_list_and_the_form_starts_over', () => {
+    openEvents();
+    fireEvent.click(box('Panels'));
+    fireEvent.click(option('Back'));
+    expect(document.activeElement).toBe(option('Events combine/log@1'));
+    fireEvent.click(option('Events combine/log@1'));
+    expect(box('Panels').checked).toBe(false);
+    expect(document.activeElement).toBe(box("Agents' status and turns"));
+  });
+
+  it('the_form_has_one_row_of_buttons_inside_the_tab_trap_and_escape_closes_it', () => {
+    const { onClose } = openEvents();
+    const row = [...(place().parentElement?.querySelectorAll('button') ?? [])];
+    expect(row.map((el) => el.textContent)).toEqual(['Back', 'Cancel', 'Place']);
+    expect(screen.getAllByRole('button', { name: 'Cancel' })).toHaveLength(1);
+    const dialog = screen.getByRole('dialog');
+    place().focus();
+    fireEvent.keyDown(dialog, { key: 'Tab' });
+    expect(document.activeElement).toBe(box("Agents' status and turns"));
+    fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(place());
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('local_changes_says_what_it_shows_and_is_placed_at_once', async () => {
+    const { port, onPlaced } = mount(listingOf([]));
+    const changes = option(/^Local changes/);
+    expect(changes.textContent).toContain("What has changed in this project's files, against a branch or commit");
+    fireEvent.click(changes);
+    expect(port.creates).toMatchObject([
+      { hostId: HOST, space: '/work', plugin: 'combine@1/changes', params: {}, title: 'Local changes', tile: 't1' },
+    ]);
     await act(async () => port.creates[0]?.resolve('p1'));
     expect(onPlaced).toHaveBeenCalledWith('p1');
   });
@@ -303,7 +451,11 @@ describe('PanelPicker focus', () => {
     fireEvent.keyDown(dialog, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(option('Events combine/log@1'));
     fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(option(/^Local changes/));
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(option('Pull requests table'));
+    fireEvent.keyDown(dialog, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(option(/^Local changes/));
     fireEvent.keyDown(dialog, { key: 'ArrowUp' });
     expect(document.activeElement).toBe(option('Events combine/log@1'));
     fireEvent.keyDown(dialog, { key: 'ArrowUp' });
@@ -414,5 +566,30 @@ describe('PanelPicker held Enter', () => {
     fireEvent.keyUp(document.body, { key: 'Enter' });
     fireEvent.click(option('Pull requests table'), { detail: 0 });
     expect(port.creates).toHaveLength(1);
+  });
+});
+
+describe('PanelPicker after a press on its own text', () => {
+  it('keeps the arrows, the Tab trap and Escape, and returns the focus', () => {
+    const opener = document.body.appendChild(document.createElement('button'));
+    opener.focus();
+    const { onClose } = mount(listingOf([entry()]));
+    const dialog = screen.getByRole('dialog');
+    // As the app's shell is: a focusable ancestor, which a press lands on if the dialog can't take it.
+    (dialog.parentElement?.parentElement as HTMLElement).tabIndex = -1;
+    const options = [...dialog.querySelectorAll<HTMLElement>('[data-picker-option]')];
+    const buttons = [...dialog.querySelectorAll<HTMLElement>('button')];
+    const afterPress = (name: string, init: object = {}) => {
+      focusAsAPressDoes(screen.getByRole('heading', { name: 'Add a panel' }));
+      fireEvent.keyDown(document.activeElement as Element, { key: name, ...init });
+      return document.activeElement;
+    };
+    expect(afterPress('ArrowDown')).toBe(options[0]);
+    expect(afterPress('ArrowUp')).toBe(options[options.length - 1]);
+    expect(afterPress('Tab')).toBe(buttons[0]);
+    expect(afterPress('Tab', { shiftKey: true })).toBe(buttons[buttons.length - 1]);
+    afterPress('Escape');
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(opener);
   });
 });

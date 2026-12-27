@@ -8,6 +8,7 @@ use tauri::State;
 
 use crate::hosts::model::DecimalU64;
 use crate::state::model::{ClientSpaceState, ClientStateFile, LastSpace};
+use crate::state::popups::{Popup, PopupBox, PopupBoxes};
 use crate::state::service::{ClientStateView, ClientStates};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -47,6 +48,10 @@ pub struct ClientSpaceStateDto {
     pub selection_state: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub view_state: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_tab: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tab_focus: BTreeMap<String, String>,
 }
 
 impl From<ClientSpaceState> for ClientSpaceStateDto {
@@ -67,6 +72,8 @@ impl From<ClientSpaceState> for ClientSpaceStateDto {
                 })
                 .collect(),
             view_state: s.view_state,
+            shown_tab: s.shown_tab,
+            tab_focus: s.tab_focus,
         }
     }
 }
@@ -86,6 +93,8 @@ impl TryFrom<ClientSpaceStateDto> for ClientSpaceState {
                 .map(|(key, text)| serde_json::from_str(&text).map(|value| (key, value)))
                 .collect::<Result<_, _>>()?,
             view_state: s.view_state,
+            shown_tab: s.shown_tab,
+            tab_focus: s.tab_focus,
         })
     }
 }
@@ -194,6 +203,24 @@ pub fn set_host_collapsed(
         .map_err(|err| err.to_string())
 }
 
+/// Where the user left the app's popups; a popup that was never moved is left out.
+#[tauri::command]
+pub fn popup_boxes(boxes: State<'_, PopupBoxes>) -> BTreeMap<Popup, PopupBox> {
+    boxes.load()
+}
+
+/// Stores where the user left one popup, or forgets it when `place` is null.
+#[tauri::command]
+pub fn set_popup_box(
+    boxes: State<'_, PopupBoxes>,
+    popup: Popup,
+    place: Option<PopupBox>,
+) -> Result<(), String> {
+    boxes
+        .set(popup, place)
+        .map_err(|err| format!("could not write the popups' places: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +286,23 @@ mod tests {
     }
 
     #[test]
+    fn popup_places_cross_as_the_webview_reads_and_sends_them() {
+        let fixture = |name: &str| -> Value {
+            let path = format!("{}/../web/test/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture is readable"))
+                .expect("fixture is JSON")
+        };
+        let places = fixture("popup-boxes.json");
+        let read: BTreeMap<Popup, PopupBox> =
+            serde_json::from_value(places.clone()).expect("reads");
+        assert_eq!(read.len(), 2);
+        assert_eq!(serde_json::to_value(read).expect("serialize"), places);
+        let commands = &fixture("ipc-contract.json")["commands"];
+        assert_eq!(commands["popupBoxes"], "popup_boxes");
+        assert_eq!(commands["setPopupBox"], "set_popup_box");
+    }
+
+    #[test]
     fn dto_matches_fixture() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -281,6 +325,8 @@ mod tests {
                     active_tabs: BTreeMap::from([("t1".to_string(), "p2".to_string())]),
                     selection_state: BTreeMap::new(),
                     view_state: BTreeMap::new(),
+                    shown_tab: None,
+                    tab_focus: BTreeMap::new(),
                 },
             )]),
             space_order: Vec::new(),
@@ -308,6 +354,20 @@ mod tests {
         })
     }
 
+    fn panel_view() -> Value {
+        serde_json::json!({
+            "version": 1,
+            "kind": "k1",
+            "sites": {
+                "/children/0": {
+                    "sort": { "id": "view-column-1", "descending": true },
+                    "query": "bug",
+                    "place": { "key": "\"ISS-41\"", "index": 40, "offset": -10, "left": 120 }
+                }
+            }
+        })
+    }
+
     #[test]
     fn dto_with_view_state_matches_fixture() {
         let fixture = view_state_fixture();
@@ -319,8 +379,13 @@ mod tests {
             selection_state: BTreeMap::new(),
             view_state: BTreeMap::from([(
                 "p1".to_string(),
-                BTreeMap::from([("table".to_string(), table_view())]),
+                BTreeMap::from([
+                    ("table".to_string(), table_view()),
+                    ("view".to_string(), panel_view()),
+                ]),
             )]),
+            shown_tab: None,
+            tab_focus: BTreeMap::new(),
         };
         let dto = ClientStateDto {
             version: 1,
@@ -347,6 +412,30 @@ mod tests {
         assert!(without.view_state.is_empty());
         let state: ClientSpaceState = without.try_into().expect("valid selection text");
         assert!(state.view_state.is_empty());
+    }
+
+    #[test]
+    fn the_layout_tab_fields_cross_the_dto_both_ways_and_are_left_out_while_empty() {
+        let json = serde_json::json!({
+            "spaceId": "s", "focusedTile": "r1", "activeTerminal": null, "activeTabs": {},
+            "shownTab": "lt-1", "tabFocus": {"main": "t2"}
+        });
+        let dto: ClientSpaceStateDto = serde_json::from_value(json.clone()).expect("reads");
+        let state: ClientSpaceState = dto.try_into().expect("valid selection text");
+        assert_eq!(state.shown_tab.as_deref(), Some("lt-1"));
+        assert_eq!(state.tab_focus["main"], "t2");
+        assert_eq!(
+            serde_json::to_value(ClientSpaceStateDto::from(state.clone())).expect("serialize"),
+            json
+        );
+        let bare = ClientSpaceState {
+            shown_tab: None,
+            tab_focus: BTreeMap::new(),
+            ..state
+        };
+        let written = serde_json::to_value(ClientSpaceStateDto::from(bare)).expect("serialize");
+        assert!(written.get("shownTab").is_none(), "{written}");
+        assert!(written.get("tabFocus").is_none(), "{written}");
     }
 
     fn rail_fixture() -> Value {

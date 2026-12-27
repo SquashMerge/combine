@@ -1,12 +1,25 @@
 import type { TerminalActionPort } from '../../src/ipc/port';
-import type { HostId, TermId } from '../../src/model/ids';
-import { type ActionSession, TerminalActionError } from '../../src/model/terminalActions';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
+import {
+  type ActionSession,
+  type ItemAction,
+  type SubscriptionTarget,
+  TerminalActionError,
+} from '../../src/model/terminalActions';
 
 export interface TerminalActionCall {
   method: 'endTerminal' | 'removeTerminal' | 'endSubscription';
   hostId: HostId;
   space: string;
-  terminal: TermId;
+  /** The terminal named, or for `endSubscription` the session. */
+  terminal: SubscriptionTarget;
+  expected: ActionSession;
+}
+
+export interface ItemCall {
+  hostId: HostId;
+  item: DecimalU64;
+  action: ItemAction;
   expected: ActionSession;
 }
 
@@ -19,6 +32,7 @@ type Script = { kind: 'ok' } | { kind: 'error'; error: Error } | { kind: 'defer'
 
 export class MemoryTerminalActionPort implements TerminalActionPort {
   readonly calls: TerminalActionCall[] = [];
+  readonly itemCalls: ItemCall[] = [];
   private script: Script = { kind: 'ok' };
   private readonly pending: Deferred[] = [];
   private ended = true;
@@ -68,11 +82,16 @@ export class MemoryTerminalActionPort implements TerminalActionPort {
   endSubscription(
     hostId: HostId,
     space: string,
-    terminal: TermId,
+    target: SubscriptionTarget,
     expected: ActionSession,
   ): Promise<boolean> {
-    this.calls.push({ method: 'endSubscription', hostId, space, terminal, expected });
+    this.calls.push({ method: 'endSubscription', hostId, space, terminal: target, expected });
     return this.answer().then(() => this.ended);
+  }
+
+  actOnItem(hostId: HostId, item: DecimalU64, action: ItemAction, expected: ActionSession): Promise<void> {
+    this.itemCalls.push({ hostId, item, action, expected });
+    return this.answer();
   }
 
   private answer(): Promise<void> {

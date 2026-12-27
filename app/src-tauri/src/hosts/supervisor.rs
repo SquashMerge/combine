@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use combine_protocol::{
     read_message, DaemonMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels,
-    ReadError, RequestId, SpacePlugins,
+    Questions, ReadError, RequestId, SpacePlugins, TrackerItem,
 };
 
+use super::app_urls::AppUrlTraffic;
 use super::backoff::Backoff;
 use super::config::StoreError;
 use super::failure::classify;
@@ -29,6 +30,7 @@ use super::panels::PanelReply;
 use super::spawn::SpawnReply;
 use super::terminal_actions::TerminalActionReply;
 use super::text::is_blank;
+use super::web_pages::PageTraffic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
@@ -145,14 +147,20 @@ pub trait HostEvents: Send + Sync {
             SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
             SessionPanels::SelectionReply { .. }
             | SessionPanels::SelectionCleared(_)
+            | SessionPanels::Reviews(_)
             | SessionPanels::DetailSelection { .. }
-            | SessionPanels::Detail(_) => {}
+            | SessionPanels::Detail(_)
+            | SessionPanels::Thread(_) => {}
         }
     }
     fn connection(&self, name: &str, state: ConnectionState);
     fn host_id(&self, name: &str, host_id: &HostId);
     /// The seam S4 uses to publish a host's spaces.
     fn spaces(&self, host_id: &HostId, spaces: Vec<SpaceView>, backend: BackendView);
+    /// The host's whole Tracker, in place of the one before; `None` is one too large to be sent.
+    fn tracker(&self, _host_id: &HostId, _items: Option<Vec<TrackerItem>>) {}
+    /// The questions that wait for the user on the host, all of them again.
+    fn questions(&self, _host_id: &HostId, _questions: Questions) {}
     /// A space's layout: the reply to a request, or a push when `request` is `None`.
     fn layout(&self, _host_id: &HostId, _request: Option<RequestId>, _snapshot: LayoutSnapshot) {}
     /// The daemon refused a layout request. `message` is trimmed external text.
@@ -174,12 +182,17 @@ pub trait HostEvents: Send + Sync {
     fn space_plugins(&self, _host_id: &HostId, _plugins: SpacePlugins) {}
     /// A reply to a panel fetch, or the end of the session that could still answer one.
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
+    /// What the host says of its web pages, in order.
+    fn page_traffic(&self, _host_id: &HostId, _native_session: u64, _traffic: PageTraffic) {}
+    fn app_urls(&self, _host_id: &HostId, _native_session: u64, _traffic: AppUrlTraffic) {}
     /// A reply to an end or remove request, or the end of the session that could still answer one.
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
     /// Records a streaming loader appended to a panel's result, pushed with no request.
     fn panel_result_append(&self, _host_id: &HostId, _append: &PanelResultAppend) {}
     /// A management receipt or transport failure for one enqueued operation.
     fn management_reply(&self, _reply: super::outbound::ManagementReply) {}
+    /// The same for a plugin management request.
+    fn plugin_management_reply(&self, _reply: super::outbound::PluginReply) {}
 }
 
 pub struct SessionIo<'a> {
