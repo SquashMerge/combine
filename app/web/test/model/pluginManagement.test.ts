@@ -37,10 +37,10 @@ describe('parsePluginOutcome', () => {
     const all = cases.map(({ result }) => result);
     const has = (key: string, values: unknown[]) => expect([...seen(all, key)]).toEqual(expect.arrayContaining(values));
     expect(new Set(all.map((result) => result['type']))).toEqual(
-      new Set(['listed', 'review', 'done', 'partial', 'unknown', 'refused']),
+      new Set(['listed', 'review', 'done', 'partial', 'panels_approved', 'unknown', 'refused']),
     );
     expect(new Set(cases.map(({ op }) => (op.type === 'preview' ? op.of.type : op.type)))).toEqual(
-      new Set(['list', 'confirm', 'starter', 'folder', 'sources', 'uninstall']),
+      new Set(['list', 'confirm', 'approve_panels', 'starter', 'folder', 'sources', 'uninstall']),
     );
     has('review', ['install', 'sources', 'uninstall']);
     has('action', ['install', 'update', 'replace', 'repair', 'up_to_date']);
@@ -50,6 +50,7 @@ describe('parsePluginOutcome', () => {
     has('change', ['same', 'added', 'changed', 'removed']);
     has('added', [true, false]);
     expect(new Set([...seen(all, 'kept_sources')])).toEqual(new Set(['known', 'copy_unusable', 'settings_unusable']));
+    has('reason', ['changed', 'gone', 'not_ready']);
     has('kind', ['cli', 'mcp']);
     has('state', ['approved', 'approve', 'approve_changed', 'add_tools', 'add', 'replace', 'missing']);
     has('code', ['changed', 'expired', 'busy', 'too_large', 'unavailable', 'update_combine', 'refused']);
@@ -93,6 +94,20 @@ describe('parsePluginOutcome', () => {
     ['an unknown project state', altered('listed', (r) => { r.installed[0].project = 'gone'; })],
     ['an unknown copy fix', altered('listed', (r) => { r.installed[2].copy.fix = 'folder'; })],
     ['fewer approvals than names', altered('listed', (r) => { r.installed[0].needs_approval_count = 1; })],
+    ['a plugin without its hash', altered('listed', (r) => { delete r.installed[0].plugin_hash; })],
+    ['absent updated panels', altered('listed', (r) => { delete r.installed[0].updated_panels; })],
+    ['an updated panel without its hash', altered('review', (r) => { delete r.updated_panels.panels[0].manifest_hash; })],
+    ['an updated panel without its approval', altered('review', (r) => { delete r.updated_panels.panels[0].approved_hash; })],
+    ['a repeated updated panel', altered('review', (r) => { r.updated_panels.panels.push(r.updated_panels.panels[0]); })],
+    ['updated panels without their count', altered('review', (r) => { delete r.updated_panels.more; })],
+    ['a panel left that was not asked for', altered('panels_approved', (_r, op) => { op.panels.pop(); op.panels.pop(); })],
+    ['an unknown reason', altered('panels_approved', (r) => { r.not_approved[0].reason = 'busy'; })],
+    ['a panel approval for a confirm', altered('panels_approved', (_r, op) => { op.type = 'confirm'; })],
+    ['an absent missing program list', altered('listed', (r) => { delete r.installed[0].missing_programs; })],
+    ['a repeated missing program', altered('listed', (r) => { r.installed[0].missing_programs[1].name = 'acli'; })],
+    ['a missing program without its sign-in', altered('listed', (r) => { delete r.installed[0].missing_programs[0].sign_in; })],
+    ['a missing program without where it is', altered('listed', (r) => { delete r.installed[0].missing_programs[0].found; })],
+    ['an absent count of sources to set up', altered('listed', (r) => { delete r.installed[0].not_set_up; })],
     ['a numeric offer', altered('review', (r) => { r.offer = 7; })],
     ['an absent offer', altered('review', (r) => { delete r.offer; })],
     ['an unknown action', altered('review', (r) => { r.review.action = { type: 'downgrade' }; })],

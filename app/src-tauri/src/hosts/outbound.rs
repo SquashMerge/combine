@@ -282,6 +282,7 @@ fn plugin_matches(op: &PluginOp, outcome: &PluginOutcome) -> bool {
         (Op::Confirm { .. }, Reply::Done { .. } | Reply::Partial { .. } | Reply::Unknown {}) => {
             true
         }
+        (Op::ApprovePanels { .. }, Reply::PanelsApproved { .. } | Reply::Unknown {}) => true,
         _ => false,
     }
 }

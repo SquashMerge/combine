@@ -65,6 +65,8 @@ mod detail_modal;
 pub(crate) use detail_modal::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 mod paging;
 mod reviews;
+mod updated_panels;
+pub use updated_panels::UPDATED_PANELS_BYTES_MAX;
 
 pub type RefDigest = [u8; 32];
 
@@ -1126,6 +1128,9 @@ struct PanelSched {
     dependent: bool,
     /// The last approved manifest, also across a temporary kind resolution failure.
     approved_manifest: Option<PriorManifest>,
+    /// What the panel was last approved to run, kept while it waits for another approval, so
+    /// that an update of its plugin can be told from any other change (#527).
+    in_use: Option<updated_panels::InUse>,
     selection_priority: Priority,
     explicit_incarnation: Option<SelectionIncarnation>,
     clients: BTreeMap<ConnectionId, TargetState>,
@@ -1180,6 +1185,7 @@ impl PanelSched {
             shared: TargetState::default(),
             dependent: false,
             approved_manifest: None,
+            in_use: None,
             selection_priority: Priority::Initial,
             explicit_incarnation: None,
             clients: BTreeMap::new(),
@@ -5066,6 +5072,9 @@ impl Scheduler {
             // Inserting a newer candidate can also displace a value-derived approval within
             // this space's bounded search, even if no overlay entry was evicted.
             self.recheck_shared_kind_fallbacks((!evicts).then_some(space));
+        }
+        if let Some(panel) = self.panel_mut(key) {
+            updated_panels::note_in_use(&mut panel.in_use, &eval);
         }
         self.apply_evaluation(key, eval);
     }

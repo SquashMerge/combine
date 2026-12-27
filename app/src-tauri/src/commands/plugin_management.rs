@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use combine_protocol::{HostId, PluginOp, PluginOutcome, PluginReview};
+use combine_protocol::{HostId, PluginOp, PluginOutcome, PluginReview, UpdatedPanels};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -32,6 +32,7 @@ enum IpcResult {
         r#type: &'static str,
         offer: Option<DecimalU64>,
         review: Box<PluginReview>,
+        updated_panels: Option<UpdatedPanels>,
     },
     AsSent(PluginOutcome),
 }
@@ -39,10 +40,15 @@ enum IpcResult {
 impl From<PluginOutcome> for IpcResult {
     fn from(result: PluginOutcome) -> Self {
         match result {
-            PluginOutcome::Review { offer, review } => Self::Review {
+            PluginOutcome::Review {
+                offer,
+                review,
+                updated_panels,
+            } => Self::Review {
                 r#type: "review",
                 offer: offer.map(DecimalU64),
                 review,
+                updated_panels,
             },
             other => Self::AsSent(other),
         }

@@ -512,7 +512,7 @@ fn plugin_management_runs_the_combine_beside_the_daemon() {
         .unwrap();
     assert!(installed.success());
     let reply = format!(
-        r#"{{"version":{PROTOCOL_VERSION},"outcome":{{"type":"listed","installed":[],"starters":[],"starters_missing":true,"settings_unusable":true}},"digest":null}}"#
+        r#"{{"version":{PROTOCOL_VERSION},"outcome":{{"type":"listed","installed":[],"starters":[],"starters_missing":true,"settings_unusable":true}},"digest":null,"copy":null}}"#
     );
     write_executable(
         &bin.join("combine"),

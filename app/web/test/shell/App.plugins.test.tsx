@@ -30,7 +30,7 @@ const TARGET = { name: 'github', scope: { type: 'host' } } as const;
 const mini = host('mini', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH)], { id: 'herdr-core', instance: 'core-a' });
 const listed = { type: 'listed', installed: [], starters: [], starters_missing: false, settings_unusable: false };
 const sources = {
-  type: 'review', offer: null,
+  type: 'review', offer: null, updated_panels: null,
   review: { type: 'sources', target: TARGET, release: '2.2.1', sources: [] },
 };
 

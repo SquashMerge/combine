@@ -13,7 +13,7 @@ use combine_protocol::{
 };
 use combined::core::{PanelTiming, SchedulerLimits, SchedulerSettings};
 use combined::model::{Scope, SpaceId, ACTIVE_TERMINAL_TAB};
-use combined::ports::LocalChanges;
+use combined::ports::{LocalChanges, PluginHost};
 use combined::rpc::ServeOptions;
 use combined::testing::{FixedHostTrust, HeldLoaderEngine, WireClient, TEST_TIMING};
 use serde_json::{json, Value};
@@ -176,6 +176,16 @@ impl World {
         World::build_with(wire_options(), None, |config| {
             PanelRig::with_config(PanelServerConfig {
                 local_changes: Some(git),
+                ..config
+            })
+        })
+    }
+
+    /// A world whose plugins `host` manages.
+    pub fn managed_by(host: Arc<dyn PluginHost>) -> World {
+        World::build_with(wire_options(), None, |config| {
+            PanelRig::with_config(PanelServerConfig {
+                plugin_host: Some(host),
                 ..config
             })
         })

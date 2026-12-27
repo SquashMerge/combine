@@ -2,6 +2,7 @@
 //! and the approved execution manifests.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::model::{
@@ -97,10 +98,22 @@ pub trait HostTrust: Send + Sync {
     fn on_change(&self, wake: Box<dyn Fn() + Send + Sync>);
 
     /// Blocking: adds an approval under the file's lock, after which the snapshot holds it.
-    fn record(&self, approval: ManifestApproval) -> Result<(), TrustWriteError>;
+    fn record(&self, approval: ManifestApproval) -> Result<(), TrustWriteError> {
+        self.record_all(vec![approval])
+    }
+
+    /// Blocking: adds the approvals in one write under the file's lock, all or none, after which
+    /// the snapshot holds them.
+    fn record_all(&self, approvals: Vec<ManifestApproval>) -> Result<(), TrustWriteError>;
 
     /// Blocking: adds a value approval under the file's lock, after which the snapshot holds it.
     fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError>;
+
+    /// Blocking: the plugin in `folder` as `install` would run it, or `None` when the folder
+    /// doesn't hold exactly those files. It installs and approves nothing.
+    fn read_copy(&self, _folder: &Path, _install: &PluginInstall) -> Option<LoadedPlugin> {
+        None
+    }
 }
 
 /// No trust file: every read answers [`HostTrustSnapshot::missing`] and nothing can be recorded.
@@ -114,7 +127,7 @@ impl HostTrust for NoHostTrust {
 
     fn on_change(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
 
-    fn record(&self, _approval: ManifestApproval) -> Result<(), TrustWriteError> {
+    fn record_all(&self, _approvals: Vec<ManifestApproval>) -> Result<(), TrustWriteError> {
         Err(TrustWriteError::NoFile)
     }
 

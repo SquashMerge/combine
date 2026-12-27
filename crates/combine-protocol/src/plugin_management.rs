@@ -43,6 +43,11 @@ const KINDS: usize = 32;
 /// The sources a new copy no longer declares, and the plugins that refresh on an event.
 const REMOVED_SOURCES: usize = 64;
 const REFRESHES: usize = 64;
+/// The panels one offer names, and one request approves.
+pub const UPDATED_PANELS_MAX: usize = 64;
+/// The commands an offer names, which is what one plugin can declare; and its tools.
+const UPDATED_COMMANDS: usize = 64;
+const UPDATED_TOOLS: usize = 64;
 
 object_record! {
     pub struct PluginTarget {
@@ -95,12 +100,93 @@ impl PluginManagement {
 }
 
 tagged_object! {
-    /// `confirm` carries only the offer a review gave.
+    /// `confirm` carries only the offer a review gave. `approve_panels` approves what an
+    /// [`UpdatedPanels`] named, each panel only while its manifest still has the hash sent.
     pub enum PluginOp {
         "list" => List {},
         "preview" => Preview { of: PluginPreview },
         "confirm" => Confirm { offer: u64 },
+        "approve_panels" => ApprovePanels {
+            #[serde(deserialize_with = "list::<_, _, UPDATED_PANELS_MAX>")]
+            panels: Vec<PanelManifest>,
+        },
     }
+}
+
+object_record! {
+    /// A panel, the execution manifest the user was shown for it, and the approved one that what
+    /// is new in it was told against.
+    pub struct PanelManifest {
+        #[serde(deserialize_with = "text::<_, PATH_BYTES>")]
+        pub space: String,
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub panel: String,
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub manifest_hash: String,
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub approved_hash: String,
+    }
+}
+
+object_record! {
+    /// The panels approved before whose manifest an update of their plugin alone changes, with
+    /// what the update lets them do that their approvals didn't cover.
+    pub struct UpdatedPanels {
+        #[serde(deserialize_with = "list::<_, _, UPDATED_PANELS_MAX>")]
+        pub panels: Vec<UpdatedPanel>,
+        /// How many more there are than `panels` holds.
+        pub more: u32,
+        /// The CLI labels some of the approvals didn't cover.
+        #[serde(deserialize_with = "names::<_, UPDATED_COMMANDS>")]
+        pub commands: Vec<String>,
+        /// The `server/tool` names some of the approvals didn't cover.
+        #[serde(deserialize_with = "names::<_, UPDATED_TOOLS>")]
+        pub tools: Vec<String>,
+        /// The kinds whose contract isn't the approved one.
+        #[serde(deserialize_with = "names::<_, KINDS>")]
+        pub kinds: Vec<String>,
+    }
+}
+
+object_record! {
+    pub struct UpdatedPanel {
+        #[serde(deserialize_with = "text::<_, PATH_BYTES>")]
+        pub space: String,
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub panel: String,
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub title: String,
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub manifest_hash: String,
+        /// The manifest it was last approved to run, which this offer compares with.
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub approved_hash: String,
+    }
+}
+
+object_record! {
+    /// A panel an `approve_panels` left as it was.
+    pub struct PanelNotApproved {
+        #[serde(deserialize_with = "text::<_, PATH_BYTES>")]
+        pub space: String,
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub panel: String,
+        pub reason: NotApprovedReason,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotApprovedReason {
+    /// It runs something else than the user was shown, or more than the update changed.
+    Changed,
+    /// It was approved to run something else since, so what the user was shown as new may leave
+    /// something out.
+    ApprovalChanged,
+    /// The space has no such panel any more.
+    Gone,
+    /// What it runs isn't known now: its files are being read, or its plugin can't be used.
+    NotReady,
 }
 
 tagged_object! {
@@ -141,7 +227,8 @@ impl PluginManagementResult {
 }
 
 tagged_object! {
-    /// A `review` with no offer has nothing to confirm.
+    /// A `review` with no offer has nothing to confirm. After `panels_approved`, every panel of
+    /// the request that isn't in `not_approved` is approved.
     pub enum PluginOutcome {
         "listed" => Listed {
             #[serde(deserialize_with = "list::<_, _, PLUGINS>")]
@@ -156,6 +243,10 @@ tagged_object! {
             offer: Option<u64>,
             // Boxed so that a review doesn't set the size of every `DaemonMessage`.
             review: Box<PluginReview>,
+            /// The panels an update would leave waiting for an approval. Only the daemon knows
+            /// them, so the helper's is null.
+            #[serde(deserialize_with = "Deserialize::deserialize")]
+            updated_panels: Option<UpdatedPanels>,
         },
         "done" => Done {
             #[serde(deserialize_with = "optional_text::<_, NAME_BYTES>")]
@@ -169,6 +260,10 @@ tagged_object! {
             message: String,
             plugin_changed: bool,
             sources_changed: bool,
+        },
+        "panels_approved" => PanelsApproved {
+            #[serde(deserialize_with = "list::<_, _, UPDATED_PANELS_MAX>")]
+            not_approved: Vec<PanelNotApproved>,
         },
         "unknown" => Unknown {},
         "refused" => Refused {
@@ -211,11 +306,15 @@ pub enum PluginRefusalCode {
 
 object_record! {
     /// `needs_approval` names the first [`NEEDS_APPROVAL_NAMES_MAX`] of the
-    /// `needs_approval_count` sources that aren't approved.
+    /// `needs_approval_count` sources that wait only for an approval. `not_set_up` counts those
+    /// the host has no definition of, whose program isn't in `missing_programs`.
     pub struct InstalledPlugin {
         pub target: PluginTarget,
         #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
         pub release: String,
+        /// The installed copy this entry is about: `updated_panels` are of the same one.
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub plugin_hash: String,
         pub project: ProjectState,
         pub copy: CopyState,
         #[serde(deserialize_with = "optional_text::<_, NAME_BYTES>")]
@@ -224,6 +323,30 @@ object_record! {
         pub needs_approval: Vec<String>,
         #[serde(deserialize_with = "source_count")]
         pub needs_approval_count: u32,
+        #[serde(deserialize_with = "source_count")]
+        pub not_set_up: u32,
+        #[serde(deserialize_with = "list::<_, _, SOURCES>")]
+        pub missing_programs: Vec<MissingProgram>,
+        /// The panels its last update left waiting for an approval. Only the daemon knows them,
+        /// so the helper's is null.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        pub updated_panels: Option<UpdatedPanels>,
+    }
+}
+
+object_record! {
+    /// A program a plugin's sources run that the host doesn't have.
+    pub struct MissingProgram {
+        /// Its name, or its full path when a stored source gives one.
+        #[serde(deserialize_with = "text::<_, PATH_BYTES>")]
+        pub name: String,
+        /// The command that signs in, for a program the shipped plugins use.
+        #[serde(deserialize_with = "optional_text::<_, NAME_BYTES>")]
+        pub sign_in: Option<String>,
+        /// Where the program is now, when only a stored source's path is out of date: the
+        /// starter's review puts it in.
+        #[serde(deserialize_with = "optional_text::<_, PATH_BYTES>")]
+        pub found: Option<String>,
     }
 }
 
@@ -492,13 +615,17 @@ tagged_object! {
 }
 
 object_record! {
-    /// What the plugin helper answers. `digest` binds a later commit to this review.
+    /// What the plugin helper answers. `digest` binds a later commit to this review. `copy` is
+    /// the folder a reviewed install was read from, which the daemon reads for the panels the
+    /// install would change; it goes no further.
     pub struct PluginHelperReply {
         pub version: u32,
         #[serde(deserialize_with = "outcome")]
         pub outcome: PluginOutcome,
         #[serde(deserialize_with = "optional_text::<_, NAME_BYTES>")]
         pub digest: Option<String>,
+        #[serde(deserialize_with = "optional_text::<_, PATH_BYTES>")]
+        pub copy: Option<String>,
     }
 }
 

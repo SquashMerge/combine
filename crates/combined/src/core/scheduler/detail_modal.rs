@@ -1344,6 +1344,7 @@ impl DetailTarget {
                 shared: TargetState::default(),
                 dependent: true,
                 approved_manifest: None,
+                in_use: None,
                 selection_priority: Priority::Initial,
                 explicit_incarnation: None,
                 clients: [(

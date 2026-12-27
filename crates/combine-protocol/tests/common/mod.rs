@@ -691,11 +691,15 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                             scope: PluginHome::Host {},
                         },
                         release: s("2.2.1"),
+                        plugin_hash: s("cc"),
                         project: ProjectState::NotProject,
                         copy: CopyState::Good {},
                         update: None,
                         needs_approval: vec![s("gh")],
                         needs_approval_count: 1,
+                        not_set_up: 0,
+                        missing_programs: Vec::new(),
+                        updated_panels: None,
                     }],
                     starters: vec![StarterRow {
                         name: s("jira"),
@@ -706,7 +710,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 },
             }),
             control_frame(
-                r#"{"type":"plugin_management_result","request":9,"result":{"type":"listed","installed":[{"target":{"name":"github","scope":{"type":"host"}},"release":"2.2.1","project":"not_project","copy":{"type":"good"},"update":null,"needs_approval":["gh"],"needs_approval_count":1}],"starters":[{"name":"jira","release":"2.1.1"}],"starters_missing":false,"settings_unusable":false}}"#,
+                r#"{"type":"plugin_management_result","request":9,"result":{"type":"listed","installed":[{"target":{"name":"github","scope":{"type":"host"}},"release":"2.2.1","plugin_hash":"cc","project":"not_project","copy":{"type":"good"},"update":null,"needs_approval":["gh"],"needs_approval_count":1,"not_set_up":0,"missing_programs":[],"updated_panels":null}],"starters":[{"name":"jira","release":"2.1.1"}],"starters_missing":false,"settings_unusable":false}}"#,
             ),
         ),
         (

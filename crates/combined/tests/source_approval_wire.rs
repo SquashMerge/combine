@@ -616,6 +616,7 @@ impl PluginHost for Grants {
                         release: "1.0.0".into(),
                         sources: Vec::new(),
                     }),
+                    updated_panels: None,
                 },
                 Some("digest".to_owned()),
             ),
@@ -636,6 +637,7 @@ impl PluginHost for Grants {
             version: PROTOCOL_VERSION,
             outcome,
             digest,
+            copy: None,
         })
     }
 

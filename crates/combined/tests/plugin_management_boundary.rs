@@ -62,6 +62,7 @@ fn an_mcp_connection_cannot_manage_plugins() {
         (2, PluginOp::List {}),
         (3, PluginOp::Preview { of }),
         (4, PluginOp::Confirm { offer: 1 }),
+        (5, PluginOp::ApprovePanels { panels: Vec::new() }),
     ] {
         channel.send(&ClientMessage::PluginManagement(PluginManagement {
             request: RequestId(request),

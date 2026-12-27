@@ -126,6 +126,7 @@ fn reply(outcome: PluginOutcome, digest: Option<&str>) -> Reply {
         version: PROTOCOL_VERSION,
         outcome,
         digest: digest.map(str::to_string),
+        copy: None,
     })
 }
 
@@ -134,6 +135,7 @@ fn review(review: PluginReview, digest: Option<&str>) -> Reply {
         PluginOutcome::Review {
             offer: None,
             review: Box::new(review),
+            updated_panels: None,
         },
         digest,
     )
@@ -304,6 +306,7 @@ fn nothing_is_installed_without_a_confirm() {
         PluginOutcome::Review {
             offer: Some(99),
             review: Box::new(install(Vec::new())),
+            updated_panels: None,
         },
         None,
     ));
@@ -665,6 +668,7 @@ fn a_target_reaches_the_helper_and_the_client_as_it_was_sent() {
             PluginOutcome::Review {
                 offer: Some(offer),
                 review,
+                ..
             } => {
                 assert_eq!(*review, shown);
                 offer

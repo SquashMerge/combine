@@ -291,6 +291,12 @@ fn done() -> PluginOutcome {
     }
 }
 
+fn approved() -> PluginOutcome {
+    PluginOutcome::PanelsApproved {
+        not_approved: vec![],
+    }
+}
+
 fn uninstall_review(name: &str) -> PluginOutcome {
     PluginOutcome::Review {
         offer: Some(u64::MAX),
@@ -303,6 +309,7 @@ fn uninstall_review(name: &str) -> PluginOutcome {
             refreshes: vec![],
             unchecked: vec![],
         }),
+        updated_panels: None,
     }
 }
 
@@ -372,6 +379,8 @@ fn a_reply_must_answer_its_request() {
         (PluginOp::List {}, done()),
         (PluginOp::List {}, PluginOutcome::Unknown {}),
         (PluginOp::Confirm { offer: 1 }, listed()),
+        (PluginOp::ApprovePanels { panels: vec![] }, done()),
+        (PluginOp::Confirm { offer: 1 }, approved()),
         (uninstall.clone(), uninstall_review("linear")),
         (
             PluginOp::Preview {
@@ -403,6 +412,11 @@ fn a_reply_must_answer_its_request() {
         (uninstall, uninstall_review("github")),
         (PluginOp::Confirm { offer: 1 }, PluginOutcome::Unknown {}),
         (PluginOp::Confirm { offer: 1 }, refused),
+        (PluginOp::ApprovePanels { panels: vec![] }, approved()),
+        (
+            PluginOp::ApprovePanels { panels: vec![] },
+            PluginOutcome::Unknown {},
+        ),
     ] {
         let request = rig.enqueue(&expected, op);
         answer(&mut rig.peer, request, result.clone());

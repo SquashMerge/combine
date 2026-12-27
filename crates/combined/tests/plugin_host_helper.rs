@@ -114,6 +114,7 @@ fn helper_reply(outcome: PluginOutcome, digest: Option<&str>) -> String {
         version: PROTOCOL_VERSION,
         outcome,
         digest: digest.map(str::to_string),
+        copy: None,
     })
     .unwrap()
 }
@@ -301,6 +302,7 @@ fn a_silent_commit_is_unknown() {
             refreshes: Vec::new(),
             unchecked: Vec::new(),
         }),
+        updated_panels: None,
     };
     fs::write(rig.path("reply"), helper_reply(review, Some("digest-1"))).unwrap();
     let program = rig.script(

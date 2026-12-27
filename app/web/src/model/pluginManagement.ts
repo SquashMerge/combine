@@ -47,13 +47,29 @@ export type PluginPreview =
 export type PluginOp =
   | { type: 'list' }
   | { type: 'preview'; of: PluginPreview }
-  | { type: 'confirm'; offer: DecimalU64 };
+  | { type: 'confirm'; offer: DecimalU64 }
+  /** Approves each panel only while its manifest still has the hash the user was shown. */
+  | { type: 'approve_panels'; panels: PanelManifest[] };
+
+/** Whether the op can change the host: such a request runs to its receipt. */
+export function isPluginWrite(op: PluginOp): boolean {
+  return op.type === 'confirm' || op.type === 'approve_panels';
+}
+
+export interface PanelManifest {
+  space: string;
+  panel: string;
+  manifest_hash: string;
+  /** The approved manifest that `manifest_hash` was compared with. */
+  approved_hash: string;
+}
 
 const PROJECT_STATES = ['not_project', 'present', 'missing', 'unknown'] as const;
 const COPY_FIXES = ['repair', 'update', 'reinstall'] as const;
 const FILE_CHANGES = ['same', 'added', 'changed', 'removed'] as const;
 const SOURCE_KINDS = ['cli', 'mcp'] as const;
 const SOURCE_STATES = ['approved', 'approve', 'approve_changed', 'add_tools', 'add', 'replace', 'missing'] as const;
+const NOT_APPROVED_REASONS = ['changed', 'approval_changed', 'gone', 'not_ready'] as const;
 const REFUSAL_CODES = [
   'changed', 'expired', 'busy', 'too_large', 'unavailable', 'update_combine', 'refused',
 ] as const;
@@ -63,19 +79,61 @@ export type CopyFix = (typeof COPY_FIXES)[number];
 export type FileChange = (typeof FILE_CHANGES)[number];
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 export type SourceState = (typeof SOURCE_STATES)[number];
+export type NotApprovedReason = (typeof NOT_APPROVED_REASONS)[number];
 export type PluginRefusalCode = (typeof REFUSAL_CODES)[number];
 
 export type CopyState = { type: 'good' } | { type: 'differs' } | { type: 'unusable'; fix: CopyFix };
 
+/** `title` is raw, as are the names and paths. */
+export interface UpdatedPanel extends PanelManifest {
+  title: string;
+}
+
+/**
+ * The panels the user approved before that only an update of their plugin makes ask again, and
+ * what the update lets them use that wasn't approved for them.
+ */
+export interface UpdatedPanels {
+  panels: UpdatedPanel[];
+  /** How many more there are than `panels` holds. */
+  more: number;
+  /** CLI labels, and tools as `server/tool`. */
+  commands: string[];
+  tools: string[];
+  kinds: string[];
+}
+
+export interface PanelNotApproved {
+  space: string;
+  panel: string;
+  reason: NotApprovedReason;
+}
+
+/** A program a plugin runs that its host doesn't have: a raw name or full path. */
+export interface MissingProgram {
+  name: string;
+  /** The command that signs in, where the host knows it. */
+  sign_in: string | null;
+  /** Where it is now, when only the path stored for it is out of date. */
+  found: string | null;
+}
+
 export interface InstalledPlugin {
   target: PluginTarget;
   release: string;
+  /** The installed copy, which `updated_panels` are of. */
+  plugin_hash: string;
   project: ProjectState;
   copy: CopyState;
   update: string | null;
-  /** The first of the `needs_approval_count` sources that aren't approved. */
+  /** The first of the `needs_approval_count` sources that wait only for an approval. */
   needs_approval: string[];
   needs_approval_count: number;
+  /** How many sources the host has no definition of, but for those of a missing program. */
+  not_set_up: number;
+  missing_programs: MissingProgram[];
+  /** The panels its last update left waiting for an approval. */
+  updated_panels: UpdatedPanels | null;
 }
 
 export interface StarterRow {
@@ -169,9 +227,15 @@ export type PluginOutcome =
     starters_missing: boolean; settings_unusable: boolean;
   }
   /** A review with no offer has nothing to confirm. */
-  | { type: 'review'; offer: DecimalU64 | null; review: PluginReview }
+  | {
+    type: 'review'; offer: DecimalU64 | null; review: PluginReview;
+    /** The panels confirming the review would leave waiting for an approval. */
+    updated_panels: UpdatedPanels | null;
+  }
   | { type: 'done'; release: string | null; guidance: string | null; needs_approval: boolean }
   | { type: 'partial'; message: string; plugin_changed: boolean; sources_changed: boolean }
+  /** Every other panel of the request is approved. */
+  | { type: 'panels_approved'; not_approved: PanelNotApproved[] }
   | { type: 'unknown' }
   | { type: 'refused'; code: PluginRefusalCode; message: string | null };
 
@@ -250,6 +314,30 @@ function copyState(value: unknown): CopyState {
   }
 }
 
+function samePanel(a: { space: string; panel: string }, b: { space: string; panel: string }): boolean {
+  return a.space === b.space && a.panel === b.panel;
+}
+
+const panelKey = (row: { space: string; panel: string }) => JSON.stringify([row.space, row.panel]);
+
+function updatedPanels(value: unknown): UpdatedPanels | null {
+  if (value === null) return null;
+  const row = record(value);
+  return {
+    panels: unique(list(row['panels'], (item) => {
+      const panel = record(item);
+      return {
+        space: text(panel['space']), panel: text(panel['panel']), title: text(panel['title']),
+        manifest_hash: text(panel['manifest_hash']), approved_hash: text(panel['approved_hash']),
+      };
+    }), panelKey),
+    more: count(row['more']),
+    commands: texts(row['commands']),
+    tools: texts(row['tools']),
+    kinds: texts(row['kinds']),
+  };
+}
+
 function installed(value: unknown): InstalledPlugin {
   const row = record(value);
   const needs_approval = texts(row['needs_approval']);
@@ -258,11 +346,18 @@ function installed(value: unknown): InstalledPlugin {
   return {
     target: parsePluginTarget(row['target']),
     release: text(row['release']),
+    plugin_hash: text(row['plugin_hash']),
     project: member(row['project'], PROJECT_STATES, 'project state'),
     copy: copyState(row['copy']),
     update: optionalText(row['update']),
     needs_approval,
     needs_approval_count,
+    not_set_up: count(row['not_set_up']),
+    missing_programs: unique(list(row['missing_programs'], (item) => {
+      const program = record(item);
+      return { name: text(program['name']), sign_in: optionalText(program['sign_in']), found: optionalText(program['found']) };
+    }), (program) => program.name),
+    updated_panels: updatedPanels(row['updated_panels']),
   };
 }
 
@@ -423,6 +518,7 @@ export function parsePluginOutcome(value: unknown, op: PluginOp): PluginOutcome 
         type,
         offer: row['offer'] === null ? null : parseDecimalU64(row['offer']),
         review: pluginReview(row['review'], op.of),
+        updated_panels: updatedPanels(row['updated_panels']),
       };
     case 'done':
       if (op.type !== 'confirm') break;
@@ -436,8 +532,20 @@ export function parsePluginOutcome(value: unknown, op: PluginOp): PluginOutcome 
         type, message: text(row['message']),
         plugin_changed: bool(row['plugin_changed']), sources_changed: bool(row['sources_changed']),
       };
+    case 'panels_approved': {
+      if (op.type !== 'approve_panels') break;
+      const not_approved = unique(list(row['not_approved'], (item) => {
+        const left = record(item);
+        return {
+          space: text(left['space']), panel: text(left['panel']),
+          reason: member(left['reason'], NOT_APPROVED_REASONS, 'reason'),
+        };
+      }), panelKey);
+      if (!not_approved.every((left) => op.panels.some((asked) => samePanel(asked, left)))) break;
+      return { type, not_approved };
+    }
     case 'unknown':
-      if (op.type !== 'confirm') break;
+      if (!isPluginWrite(op)) break;
       return { type };
   }
   return invalid('result for this operation');
