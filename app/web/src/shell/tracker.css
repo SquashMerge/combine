@@ -441,8 +441,9 @@
   gap: 10px;
 }
 
+/* Takes no room, but stays in the accessibility tree: a screen reader says what comes into it. */
 .tracker-says:empty {
-  display: none;
+  position: absolute;
 }
 
 .tracker-says {

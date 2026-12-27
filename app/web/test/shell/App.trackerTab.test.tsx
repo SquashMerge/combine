@@ -457,7 +457,7 @@ describe('the filter follows', () => {
 
   it('the host of a list that could not be sent', () => {
     const other = { hostId: 'other' as HostId, text: 'Theirs' };
-    const view = { unsent: [other, { hostId: HOST_A, text: 'Ours' }], waiting: 0, waitingIn: new Map(), groups: [] };
+    const view = { unsent: [other, { hostId: HOST_A, text: 'Ours' }], waiting: 0, waitingIn: new Map(), lists: new Map(), groups: [] };
     const at = { space: SPACES[0]!.key, agent: null };
     expect(filterTracker(view, 'all', at).unsent).toHaveLength(2);
     for (const filter of ['space', 'agent'] as const) expect(filterTracker(view, filter, at).unsent.map(({ text }) => text)).toEqual(['Ours']);

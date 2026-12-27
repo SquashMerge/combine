@@ -25,6 +25,7 @@ import type { HostId, TermId } from '../model/ids';
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
 import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
 import type { HostsPort } from '../ipc/port';
+import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { StateGlyph, type GlyphShape } from '../panels/StateGlyph';
 import { connectionShape, describeConnection } from './connectionText';
 import type { CloseOpener } from './closeQuestion';
@@ -125,6 +126,11 @@ interface HostSectionProps {
   onShowWaiting: SpaceRailProps['onShowWaiting'];
 }
 
+interface FocusedNumber {
+  number: Element;
+  row: Element | null;
+}
+
 function AttentionParts({ parts }: { parts: readonly AttentionPart[] }) {
   return parts.map((part) => (
     <span key={part.state} data-state={part.state}>
@@ -208,6 +214,17 @@ function HostSection({
     // The row keeps its node, and React gives the focus back to it; it may now be out of view.
     if (typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'nearest' });
   });
+  // The number of a space that goes at 0 leaves the focus it had on the space.
+  const focusedNumber = (): FocusedNumber | null => {
+    const number = document.activeElement;
+    return number?.matches('.space-waiting') === true && list.current?.contains(number) === true
+      ? { number, row: number.closest('.space-row') } : null;
+  };
+  const keepOnSpace = (read: unknown): void => {
+    const was = read as FocusedNumber | null;
+    if (was === null || was.number.isConnected || document.activeElement !== document.body) return;
+    was.row?.querySelector<HTMLElement>('.space-button')?.focus();
+  };
   const summary =
     collapsed && live && hostId !== null ? attentionParts(hostAttention(host.spaces, seen, hostId)) : [];
   const retry = (): void => {
@@ -264,6 +281,7 @@ function HostSection({
           )}
         </>
       )}
+      <BeforeUpdate read={focusedNumber} after={keepOnSpace} />
       <ul ref={list} id={listId} hidden={collapsed}>
         {spaces.map((space, index) => {
           const id = spaceKeyId(space.key);

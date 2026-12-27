@@ -224,7 +224,7 @@ describe('it follows the item', () => {
   it.each([
     ['item', [item(1)], {}, 'Item 1', "This item isn't in the Tracker any more."],
     ['question', [], { questions: [question(7)], questionsTotal: 1 }, 'Question 7', "This question doesn't wait for an answer any more."],
-  ] as const)('and says so when the %s goes, for good', async (_what, items, patch, title, text) => {
+  ] as const)('and says so when the %s goes, and follows it if it is listed again', async (_what, items, patch, title, text) => {
     const { push } = mount([...items], patch as Partial<HostView>);
     open(title);
     expect(says()).toBe('');
@@ -232,11 +232,72 @@ describe('it follows the item', () => {
     expect(says()).toBe(text);
     expect(popup().textContent).toContain(title);
     expect(names()).toEqual([]);
-    // Its ID may come again, for another one.
     push([...items], patch as Partial<HostView>);
-    expect(says()).toBe(text);
+    expect(says()).toBe('');
+    expect(names()).toContain('Go to terminal');
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     expect(closed()).toBe(true);
+  });
+
+  it('does not call a question gone that its host has no room to list, and lets it come back', async () => {
+    const asked = question(7);
+    const { push } = mount([], { questions: [asked], questionsTotal: 1 });
+    open('Question 7');
+    await typed(() => push([], { questions: [question(3)], questionsTotal: 2 }));
+    expect(says()).toBe("mini has more questions than it can list, so this one isn't shown now. It may still wait for you.");
+    expect(names()).toEqual([]);
+    push([], { questions: [asked], questionsTotal: 1 });
+    expect(says()).toBe('');
+    expect(names()).toContain('Answer on the panel');
+    push([], { questions: [question(3)], questionsTotal: 1 });
+    expect(says()).toBe("This question doesn't wait for an answer any more.");
+  });
+
+  it('nor an item while its list could not be sent, nor anything while the host is away', () => {
+    const { push } = mount([item(1)]);
+    open('Item 1');
+    push([], { trackerUnsent: true });
+    expect(says()).toBe("The newest list of mini couldn't be sent, so this item isn't shown now. It may still be open.");
+    push([], { connection: DROPPED });
+    expect(says()).toBe('mini is offline. This is how it was.');
+    push([item(1)]);
+    expect(says()).toBe('');
+  });
+
+  it('keeps the focus in it when the detail with the focused link is replaced, and takes it from nowhere else', async () => {
+    const { push } = mount([item(1, { detail: '[first](https://a.example/1)' })]);
+    open('Item 1');
+    const link = (await screen.findByText('first')).closest('a')!;
+    act(() => link.focus());
+    push([item(1, { detail: '[second](https://a.example/2)' })]);
+    await screen.findByText('second');
+    expect(document.activeElement).toBe(heading());
+    act(() => button('Done').focus());
+    push([item(1, { detail: '[third](https://a.example/3)' })]);
+    await screen.findByText('third');
+    expect(document.activeElement).toBe(button('Done'));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(closed()).toBe(true);
+  });
+
+  it('has the links of the detail as plain text once the item has gone, and back with it; an offline host changes none', async () => {
+    const one = item(1, { detail: 'See [the page](https://a.example/1).' });
+    const { push, pages } = mount([one]);
+    open('Item 1');
+    const link = (await screen.findByText('the page')).closest('a')!;
+    act(() => link.focus());
+    push([]);
+    const detail = popup().querySelector('.tracker-detail')!;
+    expect(detail.textContent).toContain('See the page.');
+    expect(detail.querySelector('a')).toBeNull();
+    expect(document.activeElement).toBe(heading());
+    fireEvent.click(screen.getByText(/the page/));
+    await settle();
+    expect(pages.urls).toEqual([]);
+    push([one], { connection: DROPPED });
+    fireEvent.click(screen.getByText('the page'));
+    await settle();
+    expect(pages.urls).toEqual(['https://a.example/1']);
   });
 
   it.each([

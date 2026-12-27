@@ -273,6 +273,18 @@ describe('the number on a space (#540)', () => {
     expect(actions.itemCalls).toEqual([]);
   });
 
+  it('leaves the focus on the space when it goes at 0', async () => {
+    const { push } = await mountApp(ITEMS);
+    act(() => number('widgets')!.focus());
+    await push([item(3, { space: HERE })]);
+    expect(number('widgets')).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'widgets' }));
+    expect(shownSpace()).toBe('alpha');
+    // Of a space without the focus it takes none.
+    await push([]);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'widgets' }));
+  });
+
   it('and the second half of a double click on it opens no item', async () => {
     await mountApp(ITEMS);
     click(number('widgets')!);

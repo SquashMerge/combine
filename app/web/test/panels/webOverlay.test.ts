@@ -114,6 +114,17 @@ it('goes below for the popup of a Tracker item, wherever that is moved to', asyn
   expect(under()).toBe(true);
 });
 
+it('is below for as long as the popup of a Tracker item is open, since its backdrop is over the window', async () => {
+  const backdrop = box(0, 0, 800, 600, { class: 'confirm-backdrop detail-modal-backdrop' });
+  backdrop.append(box(500, 500, 50, 50, { class: 'detail-modal tracker-popup', role: 'dialog' }));
+  document.body.append(backdrop);
+  await settle();
+  expect(under()).toBe(true);
+  backdrop.remove();
+  await settle();
+  expect(under()).toBe(false);
+});
+
 it('stays above for one that is beside it', async () => {
   document.body.append(box(300, 100, 50, 50, { role: 'menu' }));
   await settle();
